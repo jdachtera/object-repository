@@ -7,9 +7,9 @@
 import { describe, it, expect, vi } from "vitest";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "./sqlite/D1Backend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text, integer } from "../properties/factories.js";
+import { text, integer, array } from "../properties/factories.js";
 import { eq, gt } from "../expressions/index.js";
-import { inc } from "../repository/patch.js";
+import { inc, push, addToSet, pull } from "../repository/patch.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -106,5 +106,19 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     await items.persist();
     expect(await items.all().count()).toBe(1);
     expect((await items.get(doc.uuid))!.title).toBe("v2");
+  });
+
+  it("push / addToSet / pull store real JSON arrays, not JSON strings", async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const orm = new RepositoryManager({ backend: new D1Backend(d1) });
+    const users = orm.define({ name: "Tagged", properties: { name: text(), tags: array<string>() } });
+    const user = users.createInstance({ name: "x", tags: ["a"] });
+    users.save(user);
+    await users.persist();
+
+    expect((await users.patch(user.uuid, { tags: push("b", "c") }))!.tags).toEqual(["a", "b", "c"]);
+    expect((await users.patch(user.uuid, { tags: addToSet("c", "d") }))!.tags).toEqual(["a", "b", "c", "d"]);
+    expect((await users.patch(user.uuid, { tags: pull("b") }))!.tags).toEqual(["a", "c", "d"]);
+    expect((await users.get(user.uuid))!.tags).toEqual(["a", "c", "d"]);
   });
 });

@@ -501,13 +501,15 @@ function aggregateSql(agg: AggregateStage): Sql {
 /**
  * SQL building a new JSON array for `push`/`addToSet`/`pull`. `current` is the `json_extract` of the
  * field; the new values bind as a JSON-array param (`?`). Ordering is preserved; scalar elements.
+ * The result is wrapped in `json(...)`: a bare subquery result is TEXT, so `json_set` would store the
+ * array as a JSON *string* instead of a nested array (the subtype is lost across the subquery).
  */
 function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string {
   const existing = `COALESCE(${current}, json('[]'))`;
   if (kind === "pull") {
     return (
-      `(SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
-      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k)`
+      `json((SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
+      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k))`
     );
   }
   const newRows =
@@ -515,8 +517,8 @@ function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string
       ? `SELECT 1 AS s, key AS k, value FROM json_each(?) WHERE value NOT IN (SELECT value FROM json_each(${existing}))`
       : `SELECT 1 AS s, key AS k, value FROM json_each(?)`;
   return (
-    `(SELECT json_group_array(value) FROM (` +
-    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k)`
+    `json((SELECT json_group_array(value) FROM (` +
+    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k))`
   );
 }
 
