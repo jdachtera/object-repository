@@ -255,7 +255,9 @@ rebuild and why.
 Define the wire contract once (serialized backend ops), then implement transports against it:
 
 - **`http`** — request/response ops (query, save, pull, push).
-- **`ws` / SSE** — the server→client `changes()` feed.
+- **`ws` / SSE** — the server→client `changes()` feed. The WS server side runs on a `ws` server
+  (`attachWebSocketServer`) or inside a Cloudflare Durable Object with hibernation
+  (`DurableObjectSocketHost`, docs/durable-object-host.md); both speak the same frames.
 - **`in-process`** — direct call, no serialization. The same app runs embedded with no server,
   and the server + policy + adapter stack becomes unit-testable with zero network.
 

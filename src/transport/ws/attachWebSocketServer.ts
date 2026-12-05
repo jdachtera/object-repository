@@ -1,7 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
-import type { WireRequest } from "../../core/Transport.ts";
 import type { BackendAdapter } from "../BackendAdapter.ts";
+import { eventFrame, replyToFrame } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
 interface SocketLike {
@@ -48,7 +48,7 @@ export function attachWebSocketServer(
     void Promise.resolve(contextFor(request))
       .then((ctx) => {
         const unsubscribe = adapter.subscribe((event) => {
-          socket.send(JSON.stringify({ type: "event", event }));
+          socket.send(eventFrame(event));
         }, ctx);
 
         socket.on("message", (data) => {
@@ -68,16 +68,6 @@ async function handleMessage(
   data: string,
   ctx: Context
 ): Promise<void> {
-  let message: { type?: string; id?: number; op?: WireRequest };
-  try {
-    message = JSON.parse(data) as typeof message;
-  } catch {
-    return; // garbage frame from some client — ignore it, don't take the server down
-  }
-  if (message.type === "request" && message.op) {
-    // `adapter.handle` catches backend errors and returns an error response, so this won't throw for a
-    // well-formed request; the outer `.catch` covers a send failure or a structurally invalid `op`.
-    const response = await adapter.handle(message.op, ctx);
-    socket.send(JSON.stringify({ type: "response", id: message.id, response }));
-  }
+  const reply = await replyToFrame(adapter, data, ctx);
+  if (reply !== null) socket.send(reply);
 }
