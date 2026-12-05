@@ -138,4 +138,13 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect((await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) }))!.used).toBe(3);
     expect(await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) })).toBeNull();
   });
+
+  it("insert-only create reports inserted from batch meta.changes", async () => {
+    const orm = new RepositoryManager({ backend: new D1Backend(new FakeD1(new DatabaseSync(":memory:"))) });
+    const users = orm.define({ name: "User", properties: { name: text() } });
+    expect((await users.create({ uuid: "u1", name: "first" }, { onConflict: "ignore" })).inserted).toBe(true);
+    expect((await users.create({ uuid: "u1", name: "second" }, { onConflict: "ignore" })).inserted).toBe(false);
+    expect((await users.get("u1"))!.name).toBe("first");
+    await expect(users.create({ uuid: "u1", name: "third" })).rejects.toThrow();
+  });
 });

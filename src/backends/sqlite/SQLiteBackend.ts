@@ -5,6 +5,7 @@ import type {
   ChangeListener,
   CountingBackend,
   IndexSpec,
+  InsertMode,
   MultiPatchingBackend,
   PatchOp,
   PatchingBackend,
@@ -58,7 +59,7 @@ export interface SqliteDatabase {
    * driver with no interactive transaction — Cloudflare D1 — provides this instead (mapping to
    * `db.batch(...)`), and the backend then never issues a bare `BEGIN`.
    */
-  batchWrite?(writes: SqliteWrite[]): Awaitable<void>;
+  batchWrite?(writes: SqliteWrite[]): Awaitable<unknown[] | void>;
 }
 /**
  * Rows a write changed. node:sqlite / better-sqlite3 report `changes`; Cloudflare D1 nests it as
@@ -76,7 +77,8 @@ const CAPABILITIES: Capabilities = {
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
   transactions: true,
-  changeFeed: true
+  changeFeed: true,
+  insertOnly: true
 };
 
 /**
@@ -259,11 +261,11 @@ export class SQLiteBackend
     return changedRows(result);
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     // Just queue — tables are ensured in `persist` (an async driver can't be awaited from a sync
     // `save`). No column to scope down to (one JSON blob column, ARCHITECTURE.md §12), so `dirty` is
     // accepted for interface uniformity but unused; every write is a full-record replace.
-    this.saveQueue.push({ model, record, dirty });
+    this.saveQueue.push({ model, record, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -271,31 +273,36 @@ export class SQLiteBackend
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const saved = this.saveQueue;
+    const queued = this.saveQueue;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
-    for (const change of saved) {
+    for (const change of queued) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
         change.record.uuid = generateUuid();
       }
     }
-    for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensureTable(model);
+    for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
 
     const writes: SqliteWrite[] = [];
-    for (const change of saved) {
+    for (const change of queued) {
+      // "fail" is a bare INSERT (a duplicate uuid raises and aborts the whole batch); "ignore" is a
+      // no-op on conflict, and its change count tells us below whether the row really went in.
+      const onConflict =
+        change.insert === "fail" ? "" : change.insert === "ignore" ? "ON CONFLICT(uuid) DO NOTHING" : "ON CONFLICT(uuid) DO UPDATE SET data = excluded.data";
       writes.push({
-        sql:
-          `INSERT INTO ${ident(change.model)} (uuid, data) VALUES (?, ?) ` +
-          `ON CONFLICT(uuid) DO UPDATE SET data = excluded.data`,
+        sql: `INSERT INTO ${ident(change.model)} (uuid, data) VALUES (?, ?) ${onConflict}`.trimEnd(),
         params: [String(change.record.uuid), JSON.stringify(change.record)]
       });
     }
     for (const change of removed) {
       writes.push({ sql: `DELETE FROM ${ident(change.model)} WHERE uuid = ?`, params: [String(change.record.uuid)] });
     }
-    await this.runAtomic(writes);
+    const counts = await this.runAtomic(writes);
+    // Writes are ordered saves-then-removes, so counts[i] lines up with queued[i]. A driver that
+    // reports no counts (a fake batch) is treated as "everything written".
+    const saved = queued.filter((change, i) => change.insert !== "ignore" || counts[i] === undefined || counts[i]! > 0);
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -311,16 +318,18 @@ export class SQLiteBackend
    * (`db.batch`); otherwise the writes are bracketed with `BEGIN`/`COMMIT` via `exec` (interactive
    * drivers like `node:sqlite`), rolling back on error.
    */
-  private async runAtomic(writes: SqliteWrite[]): Promise<void> {
-    if (writes.length === 0) return;
+  private async runAtomic(writes: SqliteWrite[]): Promise<(number | undefined)[]> {
+    if (writes.length === 0) return [];
     if (this.db.batchWrite) {
-      await this.db.batchWrite(writes);
-      return;
+      const results = await this.db.batchWrite(writes);
+      return writes.map((_, i) => (Array.isArray(results) && results[i] !== undefined ? changedRows(results[i]) : undefined));
     }
     await this.db.exec("BEGIN");
     try {
-      for (const write of writes) await this.db.prepare(write.sql).run(...write.params);
+      const counts: number[] = [];
+      for (const write of writes) counts.push(changedRows(await this.db.prepare(write.sql).run(...write.params)));
       await this.db.exec("COMMIT");
+      return counts;
     } catch (error) {
       await this.db.exec("ROLLBACK");
       throw error;

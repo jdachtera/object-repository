@@ -37,7 +37,7 @@ export interface Backend<_T = JsonObject> {
    * backend *may* use it to write only those fields instead of the whole record, but `record` is
    * always the complete, authoritative row, so ignoring `dirty` is always correct.
    */
-  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[]): void;
+  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void;
 
   /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
   remove(model: string, record: JsonObject, ctx: Context): void;
@@ -62,6 +62,13 @@ export interface Backend<_T = JsonObject> {
   changes(listener: ChangeListener, ctx: Context): Unsubscribe;
 }
 
+/**
+ * Insert-only write (`Repository.create`): `"fail"` raises if the uuid exists, `"ignore"` leaves the
+ * existing record untouched and omits it from `PersistResult.saved`. Only honored when
+ * `capabilities.insertOnly` is true.
+ */
+export type InsertMode = "fail" | "ignore";
+
 export interface PersistResult {
   saved: PersistedChange[];
   removed: PersistedChange[];
@@ -73,6 +80,8 @@ export interface PersistedChange {
   record: JsonObject;
   /** See `Backend.save`'s `dirty` param — carried through the queue so `persist()` can use it. */
   dirty?: readonly string[];
+  /** Set when queued via `save(..., insert)`: this write must not overwrite an existing record. */
+  insert?: InsertMode;
 }
 
 /** One field of an index, with sort direction. */

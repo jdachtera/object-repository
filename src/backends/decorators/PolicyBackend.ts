@@ -4,6 +4,7 @@ import type {
   CountingBackend,
   FieldSpec,
   IndexSpec,
+  InsertMode,
   PersistResult,
   RawQueryable,
   SchemaAwareBackend,
@@ -100,9 +101,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return (await this.inner.query(rewritten, ctx)).length;
   }
 
-  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     this.authorizeWrite(model, record, ctx);
-    this.inner.save(model, record, ctx, dirty);
+    this.inner.save(model, record, ctx, dirty, insert);
   }
 
   remove(model: string, record: JsonObject, ctx: Context): void {

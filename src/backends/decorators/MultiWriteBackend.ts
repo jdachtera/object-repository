@@ -78,7 +78,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   const wrapped: Backend &
     Partial<CountingBackend & AggregatingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & SchemaAwareBackend> = {
     // Reads mirror the primary; `transactions` is off — cross-store 2PC isn't offered.
-    capabilities: { ...primary.capabilities, transactions: false },
+    capabilities: { ...primary.capabilities, transactions: false, insertOnly: false }, // fan-out has no single "was it inserted" answer
     query: (plan, ctx) => primary.query(plan, ctx),
     queryUuids: (plan, ctx) => primary.queryUuids(plan, ctx),
 

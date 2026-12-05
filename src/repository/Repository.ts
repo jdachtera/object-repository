@@ -1,4 +1,4 @@
-import type { Backend } from "../core/Backend.ts";
+import type { Backend, InsertMode } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, sameValue, type PatchSpec, type PatchSpecFor } from "./patch.ts";
@@ -307,6 +307,35 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.enqueueSave(row as Record_, new Set());
     await this.persist();
     return row as InferModel<P>;
+  }
+
+  /**
+   * Insert-only write: `create(data, { onConflict })` never overwrites. `"fail"` (default) throws if
+   * the uuid already exists; `"ignore"` leaves the existing record alone and resolves
+   * `{ inserted: false }` (create-if-absent counters, link-once). Persists immediately; to batch it
+   * with other writes use `queueCreate` + `persist()`.
+   */
+  async create(
+    data: Partial<InferModel<P>> = {},
+    options?: { onConflict?: InsertMode }
+  ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
+    this.assertImmediateWriteAllowed("create()");
+    const instance = this.queueCreate(data, options);
+    const result = await this.backend.persist(this.ctx);
+    const uuid = String((instance as Record_).uuid);
+    const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
+    if (!inserted) this.cache.deleteInstance(uuid); // the instance never reached the store
+    return { inserted, instance };
+  }
+
+  /** Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. */
+  queueCreate(data: Partial<InferModel<P>> = {}, options?: { onConflict?: InsertMode }): InferModel<P> {
+    if (!this.backend.capabilities.insertOnly) {
+      throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
+    }
+    const instance = this.createInstance(data);
+    this.enqueueSave(instance as Record_, new Set(), options?.onConflict ?? "fail");
+    return instance;
   }
 
   async persist(): Promise<this> {
@@ -962,7 +991,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   // --- writes (with inverse maintenance) -----------------------------------------------------
 
   /** Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. */
-  private enqueueSave(instance: Record_, visited: Set<object>): void {
+  private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode): void {
     if (visited.has(instance)) return;
     visited.add(instance);
 
@@ -972,7 +1001,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.cache.setInstance(uuid, instance as InferModel<P>);
     this.maintainInverse(instance, visited);
     const record = this.serialize(instance);
-    this.backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record));
+    this.backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
   }
 
   /**

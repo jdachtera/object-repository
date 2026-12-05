@@ -3,6 +3,7 @@ import type {
   ChangeListener,
   CountingBackend,
   IndexSpec,
+  InsertMode,
   PersistResult,
   SchemaAwareBackend,
   Unsubscribe
@@ -67,9 +68,9 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     return (await this.inner.query(plan, ctx)).length;
   }
 
-  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     this.hooks.beforeSave?.(model, record, ctx);
-    this.inner.save(model, record, ctx, dirty);
+    this.inner.save(model, record, ctx, dirty, insert);
   }
 
   remove(model: string, record: JsonObject, ctx: Context): void {

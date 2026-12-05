@@ -44,7 +44,7 @@ export class D1Backend extends SQLiteBackend {
       exec: async (sql) => void (await d1.prepare(sql).run()),
       prepare: statement,
       // D1's only atomicity primitive: run the bound writes as one transaction.
-      batchWrite: async (writes: SqliteWrite[]) => void (await d1.batch(writes.map((w) => d1.prepare(w.sql).bind(...w.params)))),
+      batchWrite: (writes: SqliteWrite[]) => d1.batch(writes.map((w) => d1.prepare(w.sql).bind(...w.params))),
     };
   }
 }
