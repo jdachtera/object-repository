@@ -25,6 +25,7 @@ import { arithFragment, negFragment, concatFragment, coalesceFragment } from "..
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
 export type Awaitable<T> = T | Promise<T>;
@@ -102,6 +103,7 @@ export class SQLiteBackend
 
   private readonly db: SqliteDatabase;
   private readonly tables = new Set<string>();
+  private readonly uniqueIndexes = new Map<string, UniqueIndexInfo>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
@@ -121,6 +123,7 @@ export class SQLiteBackend
       // Index names are developer-supplied and may contain characters that aren't valid in a bare SQL
       // identifier (e.g. a compound index named "songId-userId"); fold those to `_` before quoting.
       const name = ident(`${model}_${index.name}_idx`.replace(/[^A-Za-z0-9_]/g, "_"));
+      if (index.unique) this.uniqueIndexes.set(name.slice(1, -1), { model, fields: index.fields.map((f) => f.path) });
       await this.db.exec(
         `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${name} ON ${ident(model)} (${cols})`
       );
@@ -214,10 +217,16 @@ export class SQLiteBackend
   async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
     await this.ensureTable(model);
     const update = patchDataExpr(ops);
-    await this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid);
+    await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid)
+    );
   }
 
-  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
+    return this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx));
+  }
+
+  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
     await this.ensureTable(model);
     const w = compile(where);
     const readThenWrite = async () => {
@@ -255,9 +264,9 @@ export class SQLiteBackend
     const update = patchDataExpr(ops);
     const w = compile(where);
     // SET params bind before WHERE params (they appear first in the statement).
-    const result = await this.db
-      .prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`)
-      .run(...update.params, ...coerce(w.params));
+    const result = await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`).run(...update.params, ...coerce(w.params))
+    );
     return changedRows(result);
   }
 
@@ -299,7 +308,7 @@ export class SQLiteBackend
     for (const change of removed) {
       writes.push({ sql: `DELETE FROM ${ident(change.model)} WHERE uuid = ?`, params: [String(change.record.uuid)] });
     }
-    const counts = await this.runAtomic(writes);
+    const counts = await this.mapUnique(() => this.runAtomic(writes));
     // Writes are ordered saves-then-removes, so counts[i] lines up with queued[i]. A driver that
     // reports no counts (a fake batch) is treated as "everything written".
     const saved = queued.filter((change, i) => change.insert !== "ignore" || counts[i] === undefined || counts[i]! > 0);
@@ -333,6 +342,15 @@ export class SQLiteBackend
     } catch (error) {
       await this.db.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  /** Surface a raw unique-index violation as the typed `UniqueConstraintError` (the revision guard needs it). */
+  private async mapUnique<T>(run: () => Awaitable<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      throw mapUniqueError(error, this.uniqueIndexes) ?? error;
     }
   }
 
