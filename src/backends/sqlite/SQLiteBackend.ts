@@ -70,6 +70,16 @@ function changedRows(result: unknown): number {
   const r = result as { changes?: number | bigint; meta?: { changes?: number } } | undefined;
   return Number(r?.changes ?? r?.meta?.changes ?? 0);
 }
+
+export interface SqliteBackendOptions {
+  /**
+   * Create tables and indexes on first use (default `true`). Set `false` when migrations own the schema:
+   * `registerModel` then issues no DDL (it only records unique-index names so constraint failures still map
+   * to `UniqueConstraintError`) and queries never `CREATE TABLE`. The migrated index names must match what
+   * `registerModel` would have built (`<model>_<index>_idx`).
+   */
+  ensureSchema?: boolean;
+}
 type SqliteParam = string | number | bigint | null | Uint8Array;
 
 const CAPABILITIES: Capabilities = {
@@ -108,8 +118,11 @@ export class SQLiteBackend
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
 
-  constructor(database: SqliteDatabase) {
+  private readonly ensureSchema: boolean;
+
+  constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {
     this.db = database;
+    this.ensureSchema = options.ensureSchema ?? true;
   }
 
   async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
@@ -124,6 +137,7 @@ export class SQLiteBackend
       // identifier (e.g. a compound index named "songId-userId"); fold those to `_` before quoting.
       const name = ident(`${model}_${index.name}_idx`.replace(/[^A-Za-z0-9_]/g, "_"));
       if (index.unique) this.uniqueIndexes.set(name.slice(1, -1), { model, fields: index.fields.map((f) => f.path) });
+      if (!this.ensureSchema) continue;
       await this.db.exec(
         `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${name} ON ${ident(model)} (${cols})`
       );
@@ -371,7 +385,7 @@ export class SQLiteBackend
   }
 
   private async ensureTable(model: string): Promise<void> {
-    if (this.tables.has(model)) return;
+    if (!this.ensureSchema || this.tables.has(model)) return;
     await this.db.exec(`CREATE TABLE IF NOT EXISTS ${ident(model)} (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
     this.tables.add(model);
   }

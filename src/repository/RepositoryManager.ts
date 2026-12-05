@@ -142,7 +142,11 @@ export class RepositoryManager {
 
     // Let schema-aware backends (IndexedDB, SQL) provision stores/indexes/columns from the metadata.
     if (isSchemaAware(this.backend)) {
-      void this.backend.registerModel(config.name, indexSpecs(typed, config.indexes), fieldSpecs(typed));
+      // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
+      // (fatal on Workers/Node). The backend re-attempts lazily on first use and surfaces the error there.
+      void Promise.resolve(this.backend.registerModel(config.name, indexSpecs(typed, config.indexes), fieldSpecs(typed))).catch(
+        () => {}
+      );
     }
 
     return repository;
