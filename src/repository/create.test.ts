@@ -37,6 +37,16 @@ function runSuite(name: string, makeBackend: () => Backend) {
       await counters.create({ uuid: "c1", label: "first", n: 1 });
       await expect(counters.create({ uuid: "c1", label: "second", n: 2 })).rejects.toThrow();
       expect((await counters.all().list()).map((c) => c.label)).toEqual(["first"]);
+      // the failed insert must not leave a phantom instance in the identity cache
+      expect((await counters.get("c1"))!.label).toBe("first");
+    });
+
+    it("a failed queueCreate batch does not poison the cache", async () => {
+      const counters = setup();
+      await counters.create({ uuid: "c1", label: "first", n: 1 });
+      counters.queueCreate({ uuid: "c1", label: "second", n: 2 });
+      await expect(counters.persist()).rejects.toThrow();
+      expect((await counters.get("c1"))!.label).toBe("first");
     });
 
     it("works inside a persist batch: ignored inserts do not affect their neighbours", async () => {

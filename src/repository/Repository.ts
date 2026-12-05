@@ -321,8 +321,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
     this.assertImmediateWriteAllowed("create()");
     const instance = this.queueCreate(data, options);
-    const result = await this.backend.persist(this.ctx);
     const uuid = String((instance as Record_).uuid);
+    let result;
+    try {
+      result = await this.backend.persist(this.ctx);
+    } catch (error) {
+      // enqueueSave already cached the phantom instance; a failed insert (onConflict "fail") must not
+      // leave it shadowing the row the store still holds.
+      this.evictPendingCreates();
+      throw error;
+    }
+    this.pendingCreates.clear();
     const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
     if (!inserted) this.cache.deleteInstance(uuid); // the instance never reached the store
     return { inserted, instance };
@@ -334,13 +343,28 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
     }
     const instance = this.createInstance(data);
+    this.pendingCreates.add(String((instance as Record_).uuid));
     this.enqueueSave(instance as Record_, new Set(), options?.onConflict ?? "fail");
     return instance;
   }
 
   async persist(): Promise<this> {
-    await this.backend.persist(this.ctx);
+    try {
+      await this.backend.persist(this.ctx);
+    } catch (error) {
+      this.evictPendingCreates(); // a failed insert batch must not leave phantom instances cached
+      throw error;
+    }
+    this.pendingCreates.clear();
     return this;
+  }
+
+  /** Uuids queued by `queueCreate` and not yet persisted — evicted from the identity cache if the flush throws. */
+  private readonly pendingCreates = new Set<string>();
+
+  private evictPendingCreates(): void {
+    for (const uuid of this.pendingCreates) this.cache.deleteInstance(uuid);
+    this.pendingCreates.clear();
   }
 
   /**
