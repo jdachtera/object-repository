@@ -5,7 +5,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { inc, mul, set, unset, push, addToSet, pull } from "./patch.js";
-import { eq, exists, gt, field, mul as mulExpr, cond, cmp } from "../expressions/index.js";
+import { eq, exists, gt, lte, field, mul as mulExpr, cond, cmp } from "../expressions/index.js";
 import { text, integer, array } from "../properties/factories.js";
 import type { Backend } from "../core/Backend.js";
 
@@ -132,6 +132,22 @@ function runSuite(name: string, makeBackend: () => Backend) {
       expect((await items.all().filter(eq("status", "ok")).list())[0]!.stock).toBe(105);
     });
 
+    it("conditional patch returns null when the guard fails", async () => {
+      const orm = new RepositoryManager({ backend: makeBackend() });
+      const days = orm.define({ name: "Day", properties: { used: integer(), tier: text() } });
+      const day = days.createInstance({ used: 8, tier: "a" });
+      days.save(day);
+      await days.persist();
+
+      const ok = await days.patch(day.uuid, { used: inc(2) }, { where: lte("used", 8) });
+      expect(ok!.used).toBe(10);
+      // guard now fails: nothing is written and the caller sees null
+      expect(await days.patch(day.uuid, { used: inc(2), tier: set("b") }, { where: lte("used", 8) })).toBeNull();
+      const reloaded = (await days.get(day.uuid))!;
+      expect([reloaded.used, reloaded.tier]).toEqual([10, "a"]);
+      expect(await days.patch("missing", { used: inc(1) }, { where: lte("used", 100) })).toBeNull();
+    });
+
     it("returns null when the record does not exist", async () => {
       const orm = new RepositoryManager({ backend: makeBackend() });
       const accounts = orm.define({ name: "Account", properties: { balance: integer(), tier: text() } });
@@ -148,3 +164,23 @@ runSuite(
   "IndexedDBBackend (fallback)",
   () => new IndexedDBBackend({ factory: new IDBFactory(), keyRange: IDBKeyRange, name: `patch-idb-${idb++}` })
 );
+
+describe("patchWhere count on the native path", () => {
+  it("patchWhere count = rows changed when a concurrent write invalidates the pre-query", async () => {
+    const backend = new SQLiteBackend(new DatabaseSync(":memory:"));
+    const orm = new RepositoryManager({ backend });
+    const items = orm.define({ name: "Item", properties: { stock: integer(), status: text() } });
+    for (const stock of [0, 0, 0]) items.save(items.createInstance({ stock, status: "ok" }));
+    await items.persist();
+
+    // Between the id pre-query and the UPDATE, a concurrent writer moves one row out of the filter.
+    const queryUuids = backend.queryUuids.bind(backend);
+    backend.queryUuids = async (...args) => {
+      const ids = await queryUuids(...args);
+      await backend.patch("Item", ids[0]!, { stock: { kind: "set", value: 9 } }, args[1]);
+      return ids;
+    };
+
+    expect(await items.patchWhere(eq("stock", 0), { status: set("oos") })).toBe(2);
+  });
+});

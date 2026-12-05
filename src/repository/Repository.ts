@@ -4,7 +4,7 @@ import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, sameValue, type PatchSpec, type PatchSpecFor } from "./patch.ts";
 import { neededFields, allScalarsSelection, type Selection } from "./projection.ts";
 import { isValueExpr } from "../expressions/values.ts";
-import { eq } from "../expressions/builders.ts";
+import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import type { QueryPlan, AggregatePlan, AggregateResultRow, WindowPlan } from "../core/QueryPlan.ts";
 import { generateUuid } from "../core/uuid.ts";
@@ -349,11 +349,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>): Promise<InferModel<P> | null> {
+  /**
+   * With `{ where }` the patch is conditional: it applies only if the record also matches the guard
+   * (`patch(id, { used: inc(n) }, { where: lte("used", cap - n) })`) and resolves `null` — writing
+   * nothing — when the record is missing or the guard fails. On a backend with `patchMany` the guard
+   * and the write are one `UPDATE ... WHERE`, so concurrent callers can't both pass it (spend caps,
+   * revoke). Elsewhere it is read-then-write: correct, but not atomic against another writer.
+   */
+  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression }): Promise<InferModel<P> | null> {
     this.assertImmediateWriteAllowed("patch()");
     const ops = normalizePatch(spec);
     this.stampUpdatedAt(ops);
-    if (isPatching(this.backend)) {
+    if (options?.where) {
+      if (!(await this.patchGuarded(uuid, ops, options.where))) return null;
+    } else if (isPatching(this.backend)) {
       await this.backend.patch(this.modelName, uuid, ops, this.ctx);
     } else {
       const [row] = await this.backend.query(this.planFor(eq("uuid", uuid)), this.ctx);
@@ -368,10 +377,26 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this.get(uuid);
   }
 
+  /** Apply `ops` to `uuid` only if `guard` also holds; resolves whether a record changed. */
+  private async patchGuarded(uuid: Uuid, ops: Record<string, PatchOp>, guard: Expression): Promise<boolean> {
+    // Same preprocessing as `patchWhere`, so policy/relation rewrites apply to the guard too.
+    const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
+    if (isMultiPatching(this.backend)) {
+      return (await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx)) > 0;
+    }
+    const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
+    const [row] = await this.backend.query(plan, this.ctx);
+    if (!row) return false;
+    applyPatch(row, ops);
+    this.backend.save(this.modelName, row, this.ctx);
+    await this.backend.persist(this.ctx);
+    return true;
+  }
+
   /**
    * Atomically mutate every record matching `filter` — `patchWhere(lt("stock", 1), { status: set("oos") })`.
    * Uses the backend's native set-update (`updateMany` / SQL `UPDATE ... WHERE`) when available, else
-   * falls back to query-then-write. Returns the number of records matched. `filter` is preprocessed so
+   * falls back to query-then-write. Returns the number of records the store actually changed. `filter` is preprocessed so
    * policy/relation rewrites apply exactly as they do for a normal query.
    */
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
@@ -382,11 +407,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
 
     let uuids: Uuid[];
+    let changed = 0;
     if (isMultiPatching(this.backend)) {
-      // Ids only (cheap) — for precise cache invalidation and the matched-count return; the heavy
-      // field rewrite stays server-side in `patchMany`.
+      // Ids only (cheap) — for precise cache invalidation; the heavy field rewrite stays server-side
+      // in `patchMany`. The returned count is the store's own: a concurrent write can change the
+      // matching set between the pre-query and the update, so `uuids.length` may be stale.
       uuids = await this.backend.queryUuids(plan, this.ctx);
-      if (uuids.length) await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx);
+      if (uuids.length) changed = await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx);
     } else {
       const rows = await this.backend.query(plan, this.ctx);
       uuids = rows.map((row) => String(row.uuid));
@@ -395,11 +422,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.backend.save(this.modelName, row, this.ctx);
       }
       if (rows.length) await this.backend.persist(this.ctx);
+      changed = rows.length;
     }
 
     this.cache.invalidateResults();
     for (const uuid of uuids) this.cache.deleteInstance(uuid);
-    return uuids.length;
+    return changed;
   }
 
   /**

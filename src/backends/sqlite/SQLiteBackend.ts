@@ -60,6 +60,14 @@ export interface SqliteDatabase {
    */
   batchWrite?(writes: SqliteWrite[]): Awaitable<void>;
 }
+/**
+ * Rows a write changed. node:sqlite / better-sqlite3 report `changes`; Cloudflare D1 nests it as
+ * `meta.changes` (its `run()` result is `{ success, meta }`), which the D1 adapter passes through.
+ */
+function changedRows(result: unknown): number {
+  const r = result as { changes?: number | bigint; meta?: { changes?: number } } | undefined;
+  return Number(r?.changes ?? r?.meta?.changes ?? 0);
+}
 type SqliteParam = string | number | bigint | null | Uint8Array;
 
 const CAPABILITIES: Capabilities = {
@@ -248,7 +256,7 @@ export class SQLiteBackend
     const result = await this.db
       .prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`)
       .run(...update.params, ...coerce(w.params));
-    return Number((result as { changes?: number }).changes ?? 0);
+    return changedRows(result);
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
