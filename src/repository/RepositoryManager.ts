@@ -45,7 +45,9 @@ export interface RepositoryManagerOptions {
   /**
    * Called when a schema-aware backend fails to provision a model (table/index DDL). `define()` is
    * synchronous, so the failure cannot be thrown there; it is reported here (default: `console.error`)
-   * and also rejects `ready()`. Indexes (and unique-constraint mapping) are NOT retried lazily.
+   * and also rejects `ready()`. Whether the backend tries again is its own: the SQL backends provision
+   * the model again on its next operation (which fails until provisioning succeeds), SQLite only creates
+   * a missing table again, and indexes (and unique-constraint mapping) are otherwise NOT retried.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
@@ -483,7 +485,7 @@ export class RepositoryManager {
     if (!def || !isSchemaAware(this.backend)) return;
     // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
     // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
-    // Only table creation is retried lazily by the backend; indexes and unique-constraint mapping are not.
+    // Whether the backend retries lazily is its own (see `onProvisionError`).
     let provisioned: Promise<void>;
     try {
       provisioned = Promise.resolve(

@@ -45,8 +45,11 @@ export function lowerToSql(
       for (const index of op.indexes ?? []) {
         if (index.text || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
         const paths = index.fields.map((f) => f.path);
-        if (!paths.every((path) => path === "uuid" || types.has(path))) continue; // no column to index
-        statements.push(ddl(dialect.createIndex(op.model, physicalIndexName(op.model, index.name), paths, !!index.unique, types)));
+        // No column to index: provisioning keys a unique one on the field's JSON value once the model is
+        // registered (`SqlBackend.provision`), and leaves a non-unique one out.
+        if (!paths.every((path) => path === "uuid" || types.has(path))) continue;
+        const name = physicalIndexName(op.model, index.name, dialect.maxIdentifierLength);
+        statements.push(ddl(dialect.createIndex(op.model, name, paths, !!index.unique, types)));
       }
       return statements;
     }
@@ -99,16 +102,17 @@ export function lowerToSql(
     case "addIndex": {
       if (op.index.text || op.index.ttlSeconds !== undefined) return null; // not expressible here
       const paths = op.index.fields.map((field) => field.path);
-      // A nested path or a field held in the JSON overflow has no column to index: decline, the way
-      // provisioning skips such an index, rather than emit DDL that throws.
+      // A nested path or a field held in the JSON overflow has no column to index: decline. The reference
+      // executor then registers the model with the index, and provisioning keys a unique one on the
+      // field's JSON value (a non-unique one is left out).
       if (!paths.every((path) => path === "uuid" || present.has(path))) return null;
       const types = op.columnTypes ? new Map(Object.entries(op.columnTypes)) : columnTypes;
-      const name = op.exactName ? op.index.name : physicalIndexName(op.model, op.index.name);
+      const name = op.exactName ? op.index.name : physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength);
       return [ddl(dialect.createIndex(op.model, name, paths, !!op.index.unique, types))];
     }
 
     case "dropIndex":
-      return [ddl(dialect.dropIndex(op.model, physicalIndexName(op.model, op.index)))];
+      return [ddl(dialect.dropIndex(op.model, physicalIndexName(op.model, op.index, dialect.maxIdentifierLength)))];
 
     case "rawSql":
       // A statement written for another engine is not ours to run.

@@ -41,7 +41,7 @@ describe("MySqlBackend emits columnar MySQL SQL and adapts the driver shape", ()
     await be.registerModel("Users", [], USER_FIELDS);
 
     expect(conn.find("CREATE").sql).toBe(
-      "CREATE TABLE IF NOT EXISTS `Users` (`uuid` varchar(64) PRIMARY KEY, `name` text, `age` bigint, `_extra` longtext) COLLATE=utf8mb4_bin"
+      "CREATE TABLE IF NOT EXISTS `Users` (`uuid` varchar(255) PRIMARY KEY, `name` longtext, `age` bigint, `_extra` longtext) COLLATE=utf8mb4_0900_bin"
     );
 
     be.save("Users", { uuid: "u1", name: "Ann", age: 30 }, ctx);

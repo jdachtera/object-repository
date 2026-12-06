@@ -249,7 +249,7 @@ it.fails("BUG: patchWhere({ annulled: true }) throws on SQLite (ThreadEvents::an
 // MYSQL_TYPES.text = "text" (the comment there says "no length cap").
 // Confirmed as a plain `it`: "Data too long for column 'body' at row 1".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEXT = 64 KiB)", async (context) => {
+it("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEXT = 64 KiB)", async (context) => {
   const backend = await engine("MySQL", () => context.skip());
   const { m } = await helpdesk(backend);
   const body = "还是着火了".repeat(5000);

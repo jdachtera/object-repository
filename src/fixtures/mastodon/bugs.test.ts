@@ -285,7 +285,7 @@ it.fails("BUG mastodon-7: pg-mem repeats rows for repeated IN values (Account.wh
 // column 'text'" and the status is dropped. Same defect as zammad-6 / osticket-7, still present.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-8: MySQL rejects a federated status whose text is over 64 KB ('Data too long for column text')", async () => {
+it("BUG mastodon-8: MySQL rejects a federated status whose text is over 64 KB ('Data too long for column text')", async () => {
   const backend = await engine("MySQL");
   const orm = new RepositoryManager({ backend });
   const statuses = orm.define({ name: "ma_bug8_statuses", properties: { text: text() } });

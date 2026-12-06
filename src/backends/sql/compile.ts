@@ -86,9 +86,9 @@ function isJsonScalar(value: JsonValue): value is string | number | boolean {
  * A **top-level undeclared** property lives whole in `_extra` — e.g. a to-one relation reference
  * (stored under the relation name) or any undeclared field. Routing it here lets a relation filter push
  * down (`(_extra -> 'customer') = ?`) instead of hitting a non-existent column, matching `getPath`
- * exactly for scalar `=`/`$in`.
+ * exactly for scalar `=`/`$in`. Provisioning keys a unique index over such a field the same way.
  */
-function jsonSource(property: string, columns?: ReadonlyMap<string, string>): { column: string; path: string[] } | null {
+export function jsonSource(property: string, columns?: ReadonlyMap<string, string>): { column: string; path: string[] } | null {
   if (!columns) return null;
   const segments = property.split(".");
   if (!segments.every((s) => TOP.test(s))) return null; // identifier-only segments (injection guard)

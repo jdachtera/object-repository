@@ -109,7 +109,7 @@ for (const name of ["SQLite", "MySQL", "Mongo"]) {
 // `COLLATE=utf8mb4_bin` precisely so comparisons match the reference's `===` (dialect.ts createTable);
 // a NO PAD binary collation (utf8mb4_0900_bin) would.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: MySQL treats 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique indexes [MySQL]", async (ctx) => {
+it("BUG: MySQL treats 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique indexes [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     wp.postmeta.save(wp.postmeta.createInstance({ uuid: "1", meta_id: 1, post_id: 10, meta_key: "color", meta_value: "blue" }));
@@ -132,7 +132,7 @@ it.fails("BUG: MySQL treats 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and uni
 // cap → never truncates long strings", and the README says MySQL TEXT columns fix "varchar(255)
 // truncation"; `text({ length })` is advisory and ignored. MySQL strict mode rejects the row.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
+it("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     const content = `<!-- wp:html -->${"<svg><path d='M0 0L10 10'/></svg>".repeat(2_500)}<!-- /wp:html -->`; // ~80 KB
@@ -253,7 +253,7 @@ const uniqueOverRelation: Scenario = async (backend) => {
   return { duplicate: duplicate.startsWith("rejected"), rows: (await tt.all().listUuids()).sort() };
 };
 for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it.fails(`BUG: a unique index over a relationToOne field is silently not created [${name}]`, async (ctx) => {
+  it(`BUG: a unique index over a relationToOne field is silently not created [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), uniqueOverRelation);
   });
 }

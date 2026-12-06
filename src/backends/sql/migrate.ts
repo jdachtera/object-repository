@@ -121,7 +121,7 @@ class Recorder implements SchemaBuilder {
 }
 
 /** `CREATE TABLE _object_repository_migrations (name <id> PRIMARY KEY, applied_at <bigint>)` for this dialect.
- *  The name PK uses the bounded identifier type (`text` on Postgres, `varchar(64)` on MySQL) — MySQL
+ *  The name PK uses the bounded identifier type (`text` on Postgres, `varchar(255)` on MySQL) — MySQL
  *  can't index an unbounded TEXT column without a key length, so a short-identifier column is correct. */
 function trackingDdl(dialect: SqlDialect): string {
   return `CREATE TABLE IF NOT EXISTS ${dialect.ref(MIGRATIONS_TABLE)} (${dialect.column("name")} ${dialect.columnType(

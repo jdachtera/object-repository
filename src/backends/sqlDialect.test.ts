@@ -7,7 +7,8 @@
  */
 import { describe, it, expect } from "vitest";
 import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";
-import { postgresDialect as PG, mysqlDialect as MY } from "./sql/dialect.js";
+import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName, legacyIndexName } from "./sql/dialect.js";
+import { lowerToSql } from "./sql/lower.js";
 import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul } from "../expressions/index.js";
 import type { AggregatePlan } from "../core/QueryPlan.js";
 
@@ -147,7 +148,8 @@ describe("SQL dialect compilation (columnar)", () => {
     for (const tag of ["uuid", "text", "json", "array", "embedded", "scalar", "someCustomTag"]) {
       expect(PG.columnType(tag)).toBe(`text COLLATE "C"`);
     }
-    expect(MY.columnType("text")).toBe("text"); // real TEXT column — no varchar(255) truncation
+    expect(MY.columnType("text")).toBe("longtext"); // not TEXT, which stops at 65,535 bytes (wordpress-4 …)
+    expect(MY.columnType("uuid")).toBe("varchar(255)"); // a caller-chosen key of up to 255 chars (nextcloud-1)
     expect(MY.columnType("boolean")).toBe("tinyint(1)");
 
     const create = PG.createTable("Song", [
@@ -172,16 +174,33 @@ describe("SQL dialect compilation (columnar)", () => {
       { name: "title", type: "text" },
       { name: "plays", type: "integer" }
     ]);
-    expect(myCreate).toContain("`uuid` varchar(64) PRIMARY KEY"); // uuid PK stays varchar (indexable), not TEXT
-    expect(myCreate).toContain("`title` text"); // real TEXT column, no truncation
+    expect(myCreate).toBe(
+      "CREATE TABLE IF NOT EXISTS `Song` (`uuid` varchar(255) PRIMARY KEY, `title` longtext, `plays` bigint, `_extra` longtext) COLLATE=utf8mb4_0900_bin"
+    ); // uuid PK stays varchar (indexable); NO PAD binary collation (wordpress-3)
     // Without column types, columns index whole; with them, a TEXT-backed column gets a (255) prefix.
     expect(MY.createIndex("Song", "by_title", ["title"], false)).toBe("CREATE INDEX `by_title` ON `Song` (`title`)");
     expect(MY.createIndex("Song", "by_title", ["title"], false, new Map([["title", "text"]]))).toBe(
       "CREATE INDEX `by_title` ON `Song` (`title`(255))"
     );
-    // a compound index prefixes only the TEXT column, not the numeric one
+    // A unique index keys a TEXT column on a hash of its whole value too, after the columns (discourse-2);
+    // the numeric column indexes whole.
+    const hash = (column: string) => `(CAST(UNHEX(SHA2(\`${column}\`, 256)) AS BINARY(32)))`;
     expect(MY.createIndex("Song", "ti_pl", ["title", "plays"], true, new Map([["title", "text"], ["plays", "integer"]]))).toBe(
-      "CREATE UNIQUE INDEX `ti_pl` ON `Song` (`title`(255), `plays`)"
+      `CREATE UNIQUE INDEX \`ti_pl\` ON \`Song\` (\`title\`(255), \`plays\`, ${hash("title")})`
+    );
+    // Several TEXT columns share InnoDB's 3072-byte key: their prefixes shrink to fit, evenly.
+    const texts = new Map([["a", "text"], ["b", "json"], ["c", "text"], ["d", "text"]]);
+    expect(MY.createIndex("Song", "abcd", ["a", "b", "c", "d"], false, texts)).toBe("CREATE INDEX `abcd` ON `Song` (`a`(192), `b`(192), `c`(192), `d`(192))");
+    expect(MY.createIndex("Song", "abc", ["uuid", "a", "c"], true, texts)).toBe(
+      `CREATE UNIQUE INDEX \`abc\` ON \`Song\` (\`uuid\`, \`a\`(248), \`c\`(248), ${hash("a")}, ${hash("c")})`
+    );
+    // A JSON key part (a relation in the overflow) is a hash of its JSON text, NULL for a JSON null.
+    const term = "JSON_EXTRACT(`_extra`, '$.term')";
+    expect(MY.createIndex("Song", "rel", [{ column: "_extra", path: ["term"] }, "plays"], true, new Map([["plays", "integer"]]))).toBe(
+      `CREATE UNIQUE INDEX \`rel\` ON \`Song\` (\`plays\`, (CAST(UNHEX(SHA2(CASE WHEN JSON_TYPE(${term}) <> 'NULL' THEN CAST(${term} AS CHAR CHARACTER SET utf8mb4) END, 256)) AS BINARY(32))))`
+    );
+    expect(PG.createIndex("Song", "rel", [{ column: "_extra", path: ["meta", "term"] }, "plays"], true)).toBe(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "rel" ON "Song" ((CASE WHEN ("_extra"::jsonb -> 'meta' ->> 'term') IS NOT NULL THEN ("_extra"::jsonb -> 'meta' -> 'term') END), "plays")`
     );
     expect(MY.upsertMany("Song", ["uuid", "title"], 2)).toBe(
       "INSERT INTO `Song` (`uuid`, `title`) VALUES (?, ?), (?, ?) ON DUPLICATE KEY UPDATE `title` = VALUES(`title`)"
@@ -191,6 +210,29 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(PG.upsertMany("Song", ["uuid", "title"], 2)).toBe(
       `INSERT INTO "Song" ("uuid", "title") VALUES ($1, $2), ($3, $4) ON CONFLICT (uuid) DO UPDATE SET "title" = excluded."title"`
     );
+  });
+
+  it("an index name longer than the engine keeps ends in a hash of the whole name, within the limit", () => {
+    const declared = "index_issue_relations_on_issue_from_id_and_issue_to_id"; // Redmine's (redmine-3)
+    expect(physicalIndexName("rm_relations", "by_from")).toBe("rm_relations_by_from"); // unchanged within the limit
+    expect(physicalIndexName("rm", "songId-userId")).toBe("rm_songId_userId");
+    const pg = physicalIndexName("rm_issue_relations", declared, PG.maxIdentifierLength);
+    const my = physicalIndexName("rm_issue_relations", declared, MY.maxIdentifierLength);
+    expect([pg.length, my.length]).toEqual([63, 64]);
+    expect(pg).toMatch(/^rm_issue_relations_index_issue_relations_on_issue_from_[0-9a-f]{8}$/);
+    expect(physicalIndexName("rm_issue_relations", declared, 63)).toBe(pg); // stable
+    // Two names that share their first 63 characters stay two indexes.
+    expect(physicalIndexName("rm_issue_relations", `${declared}_and_type`, 63)).not.toBe(pg);
+    // A name of exactly 64 characters was built on MySQL, and still is under that name.
+    expect(physicalIndexName("m", "x".repeat(62), MY.maxIdentifierLength)).toBe(`m_${"x".repeat(62)}`);
+    // Postgres cut such a name to its first 63 characters before: the name an earlier release's index has.
+    expect(legacyIndexName("rm_issue_relations", declared, PG)).toBe(`rm_issue_relations_${declared}`.slice(0, 63));
+    expect(legacyIndexName("rm_issue_relations", declared, MY)).toBeNull(); // MySQL refused it: none was built
+    expect(legacyIndexName("rm", "short", PG)).toBeNull();
+    // Migration lowering names it the same way, so a migration's dropIndex finds what provisioning built.
+    const drop = (dialect: typeof PG) => lowerToSql({ kind: "dropIndex", model: "rm_issue_relations", index: declared }, dialect, new Set())![0]!.sql;
+    expect(drop(PG)).toBe(`DROP INDEX IF EXISTS "${pg}"`);
+    expect(drop(MY)).toBe(`DROP INDEX \`${my}\` ON \`rm_issue_relations\``);
   });
 
   it("upsertMany's optional updateColumns restricts the DO UPDATE / ON DUPLICATE KEY set (dirty-field tracking)", () => {

@@ -33,11 +33,11 @@ describe("lowering to Postgres", () => {
       fields: [{ name: "email", type: "text" }],
       indexes: [
         { name: "email", fields: [{ path: "email" }], unique: true },
-        { name: "nested", fields: [{ path: "profile.city" }] } // no column: skipped, as provisioning skips it
+        { name: "nested", fields: [{ path: "profile.city" }] } // no column: skipped, as provisioning skips a non-unique one
       ]
     };
     expect((lowerToSql(op, mysqlDialect, new Set()) ?? []).map((s) => s.sql).slice(1)).toEqual([
-      "CREATE UNIQUE INDEX `User_email` ON `User` (`email`(255))"
+      "CREATE UNIQUE INDEX `User_email` ON `User` (`email`(255), (CAST(UNHEX(SHA2(`email`, 256)) AS BINARY(32))))"
     ]);
   });
 
@@ -156,7 +156,7 @@ describe("lowering to MySQL", () => {
       mysqlDialect,
       present
     )!;
-    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255))");
+    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))");
   });
 
   it("keeps the exact name of an index made by the legacy createIndex alias", () => {

@@ -193,15 +193,15 @@ for (const name of ["SQLite", "MySQL"]) {
 // mail) is lost. 30,000 characters of German/CJK text (≈ 75 KB) suffice. Ran as plain `it`: "Data too
 // long for column 'body' at row 1". (Same root cause as osticket-7; still present.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-6: MySQL rejects an article body over 64 KB ('Data too long for column body')", async () => {
+it("BUG zammad-6: MySQL rejects an article body over 64 KB ('Data too long for column body')", async () => {
   const backend = await engine("MySQL");
   const orm = new RepositoryManager({ backend });
   const articles = orm.define({ name: "zm_bug_long_articles", properties: { ticket_id: integer(), body: text() } });
   await orm.ready();
-  const body = "Grüße 你好 ".repeat(3_000); // 30,000 chars, 54,000 bytes … doubled below
+  const body = "Grüße 你好 ".repeat(3_000); // 27,000 chars, 45,000 bytes … doubled below: 90,000 bytes
   articles.save(articles.createInstance({ uuid: "1", ticket_id: 1, body: body + body }));
   await articles.persist();
-  expect((await articles.get("1"))!.body.length).toBe(60_000);
+  expect((await articles.get("1"))!.body.length).toBe(54_000);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

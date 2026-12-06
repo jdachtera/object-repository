@@ -107,7 +107,7 @@ describe("redmine bugs", () => {
   // relies on the index to prevent ("so that uniqueness index in DB is triggered on concurrent access").
   // Postgres truncates to 63 characters and builds it. Confirmed as a plain `it`: the second insert
   // resolves, "expected 'accepted' to be 'rejected'".
-  it.fails("redmine-3: MySQL silently drops a unique index whose physical name exceeds 64 characters", async (context) => {
+  it("redmine-3: MySQL silently drops a unique index whose physical name exceeds 64 characters", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const errors: unknown[] = [];
@@ -200,7 +200,7 @@ describe("redmine bugs", () => {
   // Redmine makes issues.description and journals.notes 16 MB on MySQL (20161010081301 /
   // 20161010081600) because pasted logs and stack traces exceed 64 KB routinely. Confirmed as a plain
   // `it`: "Data too long for column 'notes' at row 1".
-  it.fails("redmine-5: a 70 KB journal note is refused on MySQL", async (context) => {
+  it("redmine-5: a 70 KB journal note is refused on MySQL", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const journals = new RepositoryManager({ backend }).define({ name: "rm_journals", properties: { journalized_id: integer(), notes: text() } });

@@ -477,7 +477,7 @@ describe("Postgres (real engine)", () => {
     users.save(users.createInstance({ email: "a@x.io" })); // duplicate
     const err = await users.persist().catch((e) => e);
     expect(err).toBeInstanceOf(UniqueConstraintError); // friendly error, not a raw pg error
-    expect(seen.some((s) => /SELECT uuid FROM "prechk_pg" WHERE uuid NOT IN/.test(s))).toBe(true); // pre-check ran
+    expect(seen.some((s) => /SELECT uuid FROM "prechk_pg" WHERE NOT \(uuid IN/.test(s))).toBe(true); // pre-check ran
     expect(await users.all().count()).toBe(1); // nothing extra landed
 
     // compound unique key on a real engine (pg-mem can't run the compound pre-check SELECT)
@@ -567,7 +567,8 @@ describe("Postgres (real engine)", () => {
     backend.save("dedupe_pg", { uuid: "u1", email: "a@x" }, ctx);
     backend.save("dedupe_pg", { uuid: "u2", email: "a@x" }, ctx);
     await backend.persist(ctx);
-    await backend.registerModel("dedupe_pg", [byEmail], models.dedupe_pg.fields); // over duplicates: fails quietly
+    // Over duplicates: the index can't be built, and registration says so (it was swallowed before).
+    await expect(backend.registerModel("dedupe_pg", [byEmail], models.dedupe_pg.fields)).rejects.toThrow(/index "email" could not be created/);
 
     await runMigrations(
       backend,
@@ -900,7 +901,7 @@ describe("MySQL (real engine)", () => {
     expect(seen.some((s) => /`age`\s+IS\s+NOT\s+NULL/i.test(s))).toBe(true);
   });
 
-  it("stores long text without truncation (TEXT column, not varchar(255))", async () => {
+  it("stores long text without truncation (LONGTEXT column, not varchar(255))", async () => {
     if (!pool) return;
     const orm = new RepositoryManager({ backend: new MySqlBackend(pool) });
     const docs = orm.define({ name: "longtext_my", properties: { body: text() } });
@@ -975,8 +976,9 @@ describe("MySQL (real engine)", () => {
     await runMigrations(backend, [{ name: "0001_idx", up: (m) => m.addIndex("idxmig_my", index) }], {
       models: { idxmig_my: { fields: [{ name: "email", type: "text" }], indexes: [index] } }
     });
-    const [rows] = (await pool.query("SHOW INDEX FROM `idxmig_my` WHERE Key_name = 'idxmig_my_email'")) as unknown as [Array<{ Sub_part: number }>];
-    expect(rows.map((row) => row.Sub_part)).toEqual([255]);
+    const [rows] = (await pool.query("SHOW INDEX FROM `idxmig_my` WHERE Key_name = 'idxmig_my_email'")) as unknown as [Array<{ Sub_part: number | null; Expression: string | null }>];
+    // The (255) prefix, then — unique — a hash of the whole value (a functional key part).
+    expect(rows.map((row) => [row.Sub_part, row.Expression])).toEqual([[255, null], [null, "cast(unhex(sha2(`email`,256)) as char(32) charset binary)"]]);
   });
 
   it("a migration creates a model's indexes table-scoped and prefix-lengthed", async () => {

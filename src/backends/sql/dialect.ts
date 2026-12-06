@@ -30,8 +30,22 @@ function pageBound(value: number): number {
   return value;
 }
 
+/**
+ * One key part of an index: a column by name, or a value inside a column that holds JSON — a field of
+ * an `embedded` subdocument, or a field kept in the `_extra` overflow (a to-one relation's uuid, a field
+ * the model never declared). Path segments are identifiers. A JSON part is keyed on the value's JSON,
+ * type-exactly, with a JSON `null` and a missing key both left out (a key with a null part isn't
+ * enforced, as for a column).
+ */
+export type IndexKey = string | { readonly column: string; readonly path: readonly string[] };
+
 export interface SqlDialect {
   readonly name: "postgres" | "mysql";
+  /**
+   * The longest identifier the engine keeps, in characters (every name built here is ASCII): Postgres
+   * cuts longer ones to 63 bytes, MySQL refuses one over 64. See `physicalIndexName`.
+   */
+  readonly maxIdentifierLength: number;
   /** A quoted column reference for a top-level property. */
   column(name: string): string;
   /**
@@ -71,9 +85,13 @@ export interface SqlDialect {
   ref(model: string): string;
   /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
   createTable(model: string, fields: FieldSpec[]): string;
-  /** `CREATE [UNIQUE] INDEX … ON <table> (<cols>)`. `columnTypes` (name → stored-type tag) lets a
-   *  dialect add a key-length prefix to TEXT-backed columns (MySQL); Postgres ignores it. */
-  createIndex(model: string, name: string, columns: string[], unique: boolean, columnTypes?: ReadonlyMap<string, string>): string;
+  /**
+   * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
+   * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
+   * `mysqlIndexColumns`); Postgres ignores it. A JSON key part (`IndexKey`) is an expression over its
+   * column — meant for a unique index, whose constraint it enforces; it serves no lookup.
+   */
+  createIndex(model: string, name: string, keys: IndexKey[], unique: boolean, columnTypes?: ReadonlyMap<string, string>): string;
   /** `DROP INDEX` — engine-specific (Postgres by name, MySQL scoped to the table). */
   dropIndex(model: string, name: string): string;
   /**
@@ -128,9 +146,9 @@ export interface SqlDialect {
 /**
  * Every text-backed Postgres column — the uuid key, `text`, and the JSON-string types — is declared
  * `COLLATE "C"`, so ORDER BY, `<`/`>`, OFFSET and keyset pages, a window's ORDER BY and MIN/MAX compare
- * by code point, as the reference does (and SQLite's BINARY, MySQL's utf8mb4_bin and Mongo). Left to the
- * database default — `en_US.utf8` on the stock images — Postgres orders linguistically: case and accents
- * fold and punctuation is skipped, so "apple" < "Banana" and "featured" < "feature-request".
+ * by code point, as the reference does (and SQLite's BINARY, MySQL's utf8mb4_0900_bin and Mongo). Left to
+ * the database default — `en_US.utf8` on the stock images — Postgres orders linguistically: case and
+ * accents fold and punctuation is skipped, so "apple" < "Banana" and "featured" < "feature-request".
  *
  * It belongs on the column, not in each query: a plain btree index still serves the sort, and pg-mem
  * can't parse an expression-level COLLATE. A table created before keeps its collation (`CREATE TABLE IF
@@ -178,11 +196,15 @@ function pgTruncate(q: string): string {
 }
 
 const MYSQL_TYPES: Record<string, string> = {
-  uuid: "varchar(64)", // a 32-char uuid PK — indexable directly, no prefix needed
-  // `text` is a real MySQL TEXT column (no length cap → never truncates long strings). Because a TEXT
-  // column can't be indexed without a key length, an index over it gets a `(255)` prefix in
-  // `createIndex` (255×4B < InnoDB's 3072B key limit). Same story for the longtext-backed JSON types.
-  text: "text",
+  // The uuid primary key: a varchar, so it indexes whole. 255 characters, like the key a caller may
+  // choose (a composite natural key, a hash, a URL), within InnoDB's 3072-byte key at 4 bytes a char.
+  uuid: "varchar(255)",
+  // LONGTEXT, like the JSON-string types below: TEXT stops at 65,535 bytes — some 16,000 characters of
+  // CJK — and refuses (or, outside strict mode, cuts) a longer value that every other engine stores.
+  // MEDIUMTEXT would stop at 16 MB instead; LONGTEXT leaves `max_allowed_packet` as the only limit, as
+  // for the JSON types, and costs one byte more per value. A TEXT-backed column indexes on a key-length
+  // prefix (and a hash, when unique): see `mysqlIndexColumns`.
+  text: "longtext",
   integer: "bigint",
   float: "double",
   boolean: "tinyint(1)",
@@ -193,10 +215,37 @@ const MYSQL_TYPES: Record<string, string> = {
   scalar: "longtext"
 };
 
+/**
+ * The collation of every MySQL table: binary, so `=`/`IN`/unique/ORDER BY compare code points with case
+ * and accents significant, as the reference's `===` does, and NO PAD, so a trailing space is significant
+ * too. MySQL's default `utf8mb4_0900_ai_ci` folds case and accents; `utf8mb4_bin` is binary but PAD SPACE
+ * ('blue' = 'blue ', in a unique key as well). Needs MySQL 8.0.17 or later.
+ */
+export const MYSQL_COLLATION = "utf8mb4_0900_bin";
+
 /** MySQL stored-type tags backed by a TEXT/BLOB column — an index over one needs a key-length prefix. */
 export const MYSQL_PREFIXED_TYPES = new Set(["text", "json", "array", "embedded", "scalar"]);
 /** Chars of an indexed TEXT column MySQL indexes (255×4B utf8mb4 < InnoDB's 3072B key limit). */
 export const MYSQL_INDEX_PREFIX = 255;
+/** InnoDB's longest index key (DYNAMIC and COMPRESSED rows), in bytes. */
+const INNODB_MAX_KEY_BYTES = 3072;
+/** Key bytes of a column that indexes whole, by stored-type tag (utf8mb4 takes 4 bytes a character). */
+const MYSQL_KEY_BYTES: Record<string, number> = { uuid: 255 * 4, integer: 8, float: 8, date: 8, boolean: 1 };
+/** Key bytes of a hash key part (`mysqlHash`). */
+export const MYSQL_HASH_BYTES = 32;
+
+/** Key bytes of a column that indexes whole, by its stored-type tag (`uuid` for the primary key). */
+export function mysqlWholeBytes(tag: string | undefined): number {
+  return MYSQL_KEY_BYTES[tag ?? ""] ?? 0;
+}
+
+/**
+ * The key-length prefix, in characters, that fits `texts` TEXT-backed columns into one index key next
+ * to parts taking `fixedBytes`: split evenly, and at most `MYSQL_INDEX_PREFIX` each.
+ */
+export function mysqlPrefixLength(fixedBytes: number, texts: number): number {
+  return Math.min(MYSQL_INDEX_PREFIX, Math.floor((INNODB_MAX_KEY_BYTES - fixedBytes) / (4 * texts)));
+}
 
 /** Reserved overflow column: fields with no declared scalar column (e.g. embedded relations) live here as JSON. */
 export const OVERFLOW_COLUMN = "_extra";
@@ -208,19 +257,55 @@ function columnDefs(fields: FieldSpec[], types: Record<string, string>, quote: (
   return cols.join(", ");
 }
 
+/** A functional key part over the SHA-256 of a string expression: 32 bytes, NULL where it is NULL. */
+export function mysqlHash(sql: string): string {
+  return `(CAST(UNHEX(SHA2(${sql}, 256)) AS BINARY(32)))`;
+}
+
+/** The JSON text of a JSON key part's value, or NULL where it is a JSON `null` or missing. */
+function mysqlJsonText(key: { column: string; path: readonly string[] }): string {
+  const value = `JSON_EXTRACT(\`${ident(key.column)}\`, '$.${key.path.map((s) => ident(s)).join(".")}')`;
+  return `CASE WHEN JSON_TYPE(${value}) <> 'NULL' THEN CAST(${value} AS CHAR CHARACTER SET utf8mb4) END`;
+}
+
 /**
- * MySQL index column list, adding a `(255)` key-length prefix to any TEXT/longtext-backed column
- * (indexing a TEXT column without a prefix is an error). `columnTypes` maps a column to its stored
- * type tag; `uuid` and numeric columns index whole. When the map is absent (no schema info) the
- * columns index whole — the caller supplies it in real provisioning.
+ * A MySQL index's key parts. A TEXT/longtext-backed column can't be indexed whole (MySQL refuses it
+ * without a key length), so it is keyed on a prefix of its first `MYSQL_INDEX_PREFIX` characters — fewer
+ * when several share the 3072-byte key, split evenly. That serves lookups, but a prefix alone would make
+ * a unique index refuse two values that only share it: a unique index also keys each such column on a
+ * hash of its whole value (MySQL 8.0.13 or later), after the column parts so that `col = ?` and `IN`
+ * still use the prefix. A JSON key part is a hash of the value's JSON text, which MySQL can't index
+ * otherwise. `columnTypes` maps a column to its stored-type tag; `uuid` and the numeric columns index
+ * whole. Without it (no schema info) every column indexes whole.
  */
-function mysqlIndexColumns(columns: string[], columnTypes?: ReadonlyMap<string, string>): string {
-  return columns
-    .map((c) => {
-      const prefix = columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(c) ?? "") ? `(${MYSQL_INDEX_PREFIX})` : "";
-      return `\`${ident(c)}\`${prefix}`;
-    })
-    .join(", ");
+function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, unique: boolean): string {
+  const prefixed = (column: string) => columnTypes !== undefined && MYSQL_PREFIXED_TYPES.has(columnTypes.get(column) ?? "");
+  const hashes: string[] = [];
+  let fixedBytes = 0;
+  let texts = 0;
+  for (const key of keys) {
+    if (typeof key !== "string") hashes.push(mysqlHash(mysqlJsonText(key)));
+    else if (prefixed(key)) {
+      texts++;
+      if (unique) hashes.push(mysqlHash(`\`${ident(key)}\``));
+    } else fixedBytes += mysqlWholeBytes(key === "uuid" ? "uuid" : columnTypes?.get(key));
+  }
+  fixedBytes += hashes.length * MYSQL_HASH_BYTES;
+  const prefix = texts ? mysqlPrefixLength(fixedBytes, texts) : 0;
+  const columns = keys
+    .filter((key): key is string => typeof key === "string")
+    .map((column) => `\`${ident(column)}\`${prefixed(column) ? `(${prefix})` : ""}`);
+  return [...columns, ...hashes].join(", ");
+}
+
+/** The Postgres JSON key part: the value as `jsonb` (type-exact), NULL where it is a JSON `null` or missing. */
+function pgJsonKey(key: { column: string; path: readonly string[] }): string {
+  const segments = key.path.map((s) => `'${ident(s)}'`);
+  const head = `"${ident(key.column)}"::jsonb${segments.slice(0, -1).map((s) => ` -> ${s}`).join("")}`;
+  const last = segments[segments.length - 1]!;
+  // `->>` reads a JSON null as SQL NULL, where `->` reads it as the jsonb `null`, which a unique index
+  // would count as equal to another. (pg-mem has no `NULLIF` over jsonb, nor `jsonb_typeof`.)
+  return `(CASE WHEN (${head} ->> ${last}) IS NOT NULL THEN (${head} -> ${last}) END)`;
 }
 
 /**
@@ -230,6 +315,7 @@ function mysqlIndexColumns(columns: string[], columnTypes?: ReadonlyMap<string, 
 function postgres(types: Record<string, string>, collation?: SqlDialect["collation"]): SqlDialect {
   const dialect: SqlDialect = {
     name: "postgres",
+    maxIdentifierLength: 63,
     column: (n) => `"${ident(n)}"`,
     // A `->` per segment rather than `#> '{a,b}'`: the same jsonb on Postgres for identifier segments,
     // and pg-mem can't parse `#>`.
@@ -245,8 +331,10 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     },
     ref: (m) => `"${ident(m)}"`,
     createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
-    createIndex: (m, name, cols, unique) =>
-      `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${cols.map((c) => `"${ident(c)}"`).join(", ")})`,
+    createIndex: (m, name, keys, unique) =>
+      `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${keys
+        .map((key) => (typeof key === "string" ? `"${ident(key)}"` : pgJsonKey(key)))
+        .join(", ")})`,
     dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
     columnsQuery: (m) => ({
       sql: `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
@@ -296,6 +384,7 @@ export const postgresDialect: SqlDialect = postgres(PG_TYPES, {
 
 export const mysqlDialect: SqlDialect = {
   name: "mysql",
+  maxIdentifierLength: 64,
   column: (n) => `\`${ident(n)}\``,
   jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '$.${path.map((s) => ident(s)).join(".")}')`,
   jsonValue: () => "CAST(? AS JSON)",
@@ -304,12 +393,12 @@ export const mysqlDialect: SqlDialect = {
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,
-  // COLLATE=utf8mb4_bin makes every string column case- and accent-sensitive for `=`/`IN`/unique/ORDER
-  // BY, matching the in-memory reference (JS `===`); MySQL's default `utf8mb4_0900_ai_ci` folds case.
+  // The table's collation (`MYSQL_COLLATION`) is every string column's, including a column added later.
+  // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
-    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=utf8mb4_bin`,
-  createIndex: (m, name, cols, unique, columnTypes) =>
-    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(cols, columnTypes)})`,
+    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
+  createIndex: (m, name, keys, unique, columnTypes) =>
+    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
   columnsQuery: (m) => ({
     sql: `SELECT column_name AS column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
@@ -353,9 +442,35 @@ export const mysqlDialect: SqlDialect = {
  * that table unconstrained. `<model>_<name>` keeps it per-table; characters that aren't valid in an
  * identifier (a developer-supplied `songId-userId`) fold to `_`. Provisioning and migration lowering
  * both use this, so a migration's `dropIndex` finds what `define()` built.
+ *
+ * A name longer than the engine keeps (`limit`, the dialect's `maxIdentifierLength`) is cut and ends in
+ * a hash of the whole name: MySQL refuses a name over 64 characters, and Postgres cuts one to 63 bytes,
+ * so two names sharing their first 63 characters were one index there, the second skipped by `IF NOT
+ * EXISTS`. A name within the limit is unchanged. (Before, Postgres kept such an index under its first 63
+ * characters: `legacyIndexName`.)
  */
-export function physicalIndexName(model: string, name: string): string {
-  return `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
+export function physicalIndexName(model: string, name: string, limit = 63): string {
+  const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
+  return full.length <= limit ? full : `${full.slice(0, limit - 9)}_${fnv1a(full)}`;
+}
+
+/**
+ * The name Postgres gave an index whose full name is longer than it keeps, before `physicalIndexName`
+ * shortened such names itself: the first 63 characters. `null` where the name fits (it is unchanged).
+ */
+export function legacyIndexName(model: string, name: string, dialect: SqlDialect): string | null {
+  const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
+  return dialect.name === "postgres" && full.length > dialect.maxIdentifierLength ? full.slice(0, dialect.maxIdentifierLength) : null;
+}
+
+/** 32-bit FNV-1a, as 8 hex digits. */
+function fnv1a(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */

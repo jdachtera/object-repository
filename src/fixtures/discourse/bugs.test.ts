@@ -119,7 +119,7 @@ describe("discourse bugs", () => {
   // Confirmed as a plain `it`: "Duplicate entry 'https://blog.example.com/2026/01/a-very-long-article-slug-a-very'
   // for key 'dc_topic_embeds.dc_topic_embeds_embed_url'".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-2: two embed URLs that differ after character 255 collide on MySQL's unique (255) prefix index [MySQL]", async (context) => {
+  it("discourse-2: two embed URLs that differ after character 255 collide on MySQL's unique (255) prefix index [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -268,7 +268,7 @@ describe("discourse bugs", () => {
   // (`MYSQL_TYPES.text = "text"` in src/backends/sql/dialect.ts; the comment there says "no length cap").
   // Confirmed as a plain `it`: "Data too long for column 'raw' at row 1".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-7: a 32,000-character Chinese post (96 KB) is refused on MySQL [MySQL]", async (context) => {
+  it("discourse-7: a 32,000-character Chinese post (96 KB) is refused on MySQL [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

@@ -149,7 +149,7 @@ describe("BUG MySQL stores text() as TEXT and rejects values over 65,535 bytes",
   it("reference stores it", async () => {
     expect((await scenario(engines.reference())).same).toBe(true);
   });
-  it.fails("BUG: MySQL throws 'Data too long' for an 80 KB product description", async (ctx) => {
+  it("BUG: MySQL throws 'Data too long' for an 80 KB product description", async (ctx) => {
     expect(await scenario(await open("MySQL", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
   });
 });

@@ -167,7 +167,7 @@ describe("ghost bugs", () => {
   // discourse-7. Suspected cause: src/backends/sql/dialect.ts MYSQL_TYPES.text = "text".
   // Confirmed as a plain `it`: "Data too long for column 'lexical' at row 1".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-4 BUG: a 100 KB lexical document is refused (TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
+  it("ghost-4 BUG: a 100 KB lexical document is refused (TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
     await agrees("MySQL", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       const lexical = JSON.stringify({ root: { children: Array.from({ length: 2500 }, (_, i) => ({ type: "paragraph", text: `Absatz ${i} — Grüße 👋` })) } });

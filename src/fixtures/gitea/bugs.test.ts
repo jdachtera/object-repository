@@ -175,7 +175,7 @@ describe("gitea bugs", () => {
   // body (a pasted log, a long RFC-style proposal, a 25,000-character CJK description) or a review comment's
   // diff hunk is refused with "Data too long for column 'content'" on MySQL only. Confirmed as a plain `it`:
   // "Data too long for column 'content' at row 1".
-  it.fails("gitea-4: a 70 KB issue body is refused [MySQL]", async (context) => {
+  it("gitea-4: a 70 KB issue body is refused [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

@@ -62,7 +62,7 @@ const outcome = async (write: () => Promise<unknown>): Promise<string> => {
 // stores it. Nothing documents a length limit, and createInstance accepts any non-empty string.
 // Plain-`it` run: write "error: Data too long for column 'uuid' at row 1", value null (reference: "ok", "yes").
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-1: a composite-key uuid over 64 characters is refused by MySQL only [MySQL]", async (ctx) => {
+it("nextcloud-1: a composite-key uuid over 64 characters is refused by MySQL only [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const { nc } = await emptyNextcloud(backend);
     const userid = "8f3a6f10-1d4c-4bde-9b3e-2a6d0e5c7f11"; // an LDAP entryUUID as Nextcloud uid
