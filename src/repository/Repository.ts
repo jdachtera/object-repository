@@ -311,7 +311,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Insert-only write: `create(data, { onConflict })` never overwrites. `"fail"` (default) throws if
-   * the uuid already exists; `"ignore"` leaves the existing record alone and resolves
+   * the uuid already exists (a `UniqueConstraintError` on every backend); `"ignore"` leaves the existing record alone and resolves
    * `{ inserted: false }` (create-if-absent counters, link-once). Persists immediately; to batch it
    * with other writes use `queueCreate` + `persist()`.
    */

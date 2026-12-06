@@ -145,7 +145,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend {
       if (change.insert) {
         const key = `${change.model}\u0000${String(change.record.uuid)}`;
         if (claimed.has(key) || this.modelStore(change.model).has(change.record.uuid as Uuid)) {
-          if (change.insert === "fail") throw new Error(`Insert conflict: "${change.model}" ${String(change.record.uuid)} already exists.`);
+          if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
           continue;
         }
         claimed.add(key);

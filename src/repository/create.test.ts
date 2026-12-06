@@ -3,6 +3,7 @@ import { RepositoryManager } from "./RepositoryManager.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { text, integer } from "../properties/factories.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -39,6 +40,13 @@ function runSuite(name: string, makeBackend: () => Backend) {
       expect((await counters.all().list()).map((c) => c.label)).toEqual(["first"]);
       // the failed insert must not leave a phantom instance in the identity cache
       expect((await counters.get("c1"))!.label).toBe("first");
+    });
+
+    it("onConflict fail throws a UniqueConstraintError on every backend", async () => {
+      const counters = setup();
+      await counters.create({ uuid: "c1", label: "first", n: 1 });
+      const err = await counters.create({ uuid: "c1", label: "second", n: 2 }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UniqueConstraintError);
     });
 
     it("a failed queueCreate batch does not poison the cache", async () => {
