@@ -546,5 +546,7 @@ The SQLite backend's driver seam is **async-tolerant** (`T | Promise<T>`), so th
 backend runs over a synchronous embedded driver (`node:sqlite`, `better-sqlite3`) on the server and
 over an asynchronous, batch-only one on the edge — `new D1Backend(env.DB)` is a thin preset for
 **Cloudflare D1** (async binding style + `db.batch` for atomic writes), the same way `PostgresBackend`
-/ `MySqlBackend` are presets over `SqlBackend`. See `ARCHITECTURE.md` for the design, and
+/ `MySqlBackend` are presets over `SqlBackend`. See `ARCHITECTURE.md` for the design,
+[`docs/CLOUD_DATABASES.md`](./docs/CLOUD_DATABASES.md) for which managed cloud databases work with which
+backend (and what a DynamoDB backend would take), and
 [`docs/PRODUCTION_ROADMAP.md`](./docs/PRODUCTION_ROADMAP.md) for what's next.

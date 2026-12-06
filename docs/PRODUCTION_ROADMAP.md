@@ -350,6 +350,33 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       the live path: multi-hop relation tracking and precise (non-coarse) related-model relevance.
 - [ ] **Docs + guides.** Long-form usage guides beyond the README/JSDoc; broader edge-case and
       driver-quirk coverage.
+- [ ] **Issues found by the cloud-database study** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md)). These were
+      read from the code but not yet reproduced. Each needs a failing test, then a fix:
+  - [ ] Postgres provisioning reads `information_schema.columns` and `pg_indexes` by table name only
+        (`dialect.ts` `columnsQuery` / `indexesQuery` / `columnTypesQuery`). A same-named table in
+        another schema (Supabase's `auth.users`) is taken for the model's table, so `CREATE TABLE` is
+        skipped and the first write fails. Filter by `current_schema()`.
+  - [ ] SQL provisioning swallows `ADD COLUMN` and `CREATE INDEX` failures (`.catch(() => {})` in
+        `SqlBackend`), so a declared unique index can be missing with no error. Report them through
+        `onProvisionError`, as a failed `registerModel` already is.
+  - [ ] Relation loads build one unbounded `in("uuid", ids)` list (`Repository.ts`, the to-many loader
+        and the missing-baseline reload; the stale reload is already chunked). D1 binds at most about
+        100 parameters per query, so loading more related records than that throws there.
+  - [ ] Mongo `ttlSeconds` indexes are created but never expire anything: TTL only acts on BSON
+        dates, and the library stores dates as epoch-ms numbers. Store a BSON date alongside, refuse
+        `ttlSeconds` on Mongo, or document it.
+  - [ ] `Backend.changes` is documented as allowed to be a no-op and `discardPending` is optional, but
+        the Repository's caches are kept fresh only from change events, and without `discardPending`
+        a failed migration page or a rolled-back transaction is committed by the next `persist`. Make
+        the contract say so, or make them required.
+- [ ] **Cloud database compatibility** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4). A MongoBackend
+      option to drop the `$type` partial filter on unique indexes (DocumentDB and Firestore's MongoDB
+      compatibility reject it), a Turso/libSQL preset, and a way to override `transactionalDdl`
+      (CockroachDB).
+- [ ] **DynamoDB backend** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §6). Feasible, about 10–14 weeks to
+      this repository's bar, after the decisions in §6.7. It needs a core capability for the most
+      records one `persist` can commit atomically, so the migration runner and `copyBackend` size
+      their pages to fit a 100-action transaction.
 
 ## Already strong (keep the edge)
 
