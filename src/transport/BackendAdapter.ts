@@ -100,7 +100,7 @@ export class BackendAdapter implements TransportAdapter {
           for (const change of [...saves, ...removes]) {
             if (!this.modelAllowed(change.model)) return err("FORBIDDEN_MODEL", `Model "${change.model}" is not exposed.`);
           }
-          for (const change of saves) this.backend.save(change.model, change.record, ctx);
+          for (const change of saves) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
           for (const change of removes) this.backend.remove(change.model, change.record, ctx);
           return ok(await this.backend.persist(ctx));
         }

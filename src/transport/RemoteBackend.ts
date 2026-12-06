@@ -2,6 +2,7 @@ import type {
   Backend,
   ChangeEvent,
   ChangeListener,
+  InsertMode,
   PersistResult,
   PersistedChange,
   Unsubscribe
@@ -70,8 +71,12 @@ export class RemoteBackend implements Backend {
     return expect(response) as AggregateResultRow[];
   }
 
-  save(model: string, record: JsonObject, _ctx: Context): void {
-    this.saves.push({ model, record });
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
+    // `insert` must reach the server's `save`, else `create({onConflict})` silently becomes an upsert.
+    const change: PersistedChange = { model, record };
+    if (dirty) change.dirty = dirty;
+    if (insert) change.insert = insert;
+    this.saves.push(change);
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {

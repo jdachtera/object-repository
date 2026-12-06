@@ -3,6 +3,8 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { RemoteBackend } from "./RemoteBackend.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { text } from "../properties/factories.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/builders.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
@@ -24,6 +26,20 @@ describe("RemoteBackend", () => {
     remote.remove("U", { uuid: "a", n: 1 }, ctx);
     await remote.persist(ctx);
     expect(await remote.query(plan, ctx)).toHaveLength(1);
+  });
+
+  it("create() over a transport honors onConflict instead of upserting", async () => {
+    const inner = new InMemoryBackend();
+    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter(inner)), inner.capabilities);
+    const orm = new RepositoryManager({ backend: remote });
+    const counters = orm.define({ name: "Counter", properties: { label: text() } });
+    await counters.create({ uuid: "x", label: "first" });
+
+    await expect(counters.create({ uuid: "x", label: "second" }, { onConflict: "fail" })).rejects.toThrow();
+    const ignored = await counters.create({ uuid: "x", label: "third" }, { onConflict: "ignore" });
+    expect(ignored.inserted).toBe(false);
+    const rows = await remote.query({ model: "Counter", where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect(rows.map((r) => r.label)).toEqual(["first"]);
   });
 
   it("changes() is a no-op unsubscribe when the transport has no subscribe channel", () => {
