@@ -472,7 +472,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = this.mirrorOps(normalizePatch(spec));
+    const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
     this.stampUpdatedAt(ops);
     if (options?.where) {
       if (!(await this.patchGuarded(uuid, ops, options.where))) return null;
@@ -517,7 +517,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     this.assertImmediateWriteAllowed("patchWhere()");
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = this.mirrorOps(normalizePatch(spec));
+    const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
     this.stampUpdatedAt(ops);
     const pre = await this.preprocessWhere(filter.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
@@ -601,6 +601,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty | undefined;
       return !property || property.kind === "scalar";
     });
+  }
+
+  /**
+   * Validate + encode the value of each `set` op on a scalar field to its stored form, exactly as
+   * `encodeFields` does for `create`/`save`/`upsert` — so `patch({ meta: { a: 1 } })` on a `json()`
+   * field stores the string, and a `date()` stores epoch ms. Every other op (`setExpr`, `inc`, array
+   * ops, `unset`) and any field that isn't a declared scalar passes through untouched.
+   */
+  private encodePatchOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
+    for (const [name, op] of Object.entries(ops)) {
+      const property = this.properties[name] as AnyProperty | undefined;
+      if (op.kind === "set" && property?.kind === "scalar") {
+        ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
+      }
+    }
+    return ops;
   }
 
   /** Validate + encode the provided scalar fields to their stored JSON form. */

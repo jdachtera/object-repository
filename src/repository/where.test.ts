@@ -62,13 +62,14 @@ describe("where() — typed filters", () => {
   it("type-checks patch specs (compile-time)", () => {
     const users = orm();
     const id = "00000000-0000-0000-0000-000000000000" as const;
+    // Compile-time checks only: each call is caught so a runtime validation rejection stays handled.
     // valid — a raw value, and a PatchOp
-    void users.patch(id, { name: "x", age: inc(1) });
+    void users.patch(id, { name: "x", age: inc(1) }).catch(() => {});
 
     // @ts-expect-error — unknown field name
-    void users.patch(id, { naem: "x" });
+    void users.patch(id, { naem: "x" }).catch(() => {});
     // @ts-expect-error — wrong value type (age is a number)
-    void users.patch(id, { age: "old" });
+    void users.patch(id, { age: "old" }).catch(() => {});
     expect(true).toBe(true);
   });
 });
