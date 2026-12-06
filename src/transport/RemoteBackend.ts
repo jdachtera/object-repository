@@ -124,7 +124,15 @@ export class RemoteBackend implements Backend {
     this.saves = [];
     this.removes = [];
     const response = await this.send({ method: "persist", params }, ctx);
-    return expect(response) as PersistResult;
+    const result = expect(response) as PersistResult;
+    // With no upstream feed (a transport without push), nothing else would tell this client's caches
+    // about its own write: report it from the reply. With one, the server's events are the report, and
+    // reporting the reply as well would deliver each event twice.
+    if (!this.subscription) {
+      for (const change of result.saved) this.fanout({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+      for (const change of result.removed) this.fanout({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    }
+    return result;
   }
 
   discardPending(): void {

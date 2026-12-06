@@ -16,7 +16,9 @@ import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
-import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionState } from "./Repository.ts";
+import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
+import { PendingWrites } from "./pendingWrites.ts";
+import { UnitOfWork } from "./unitOfWork.ts";
 
 /** The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`). */
 export interface TimestampProperties {
@@ -129,6 +131,14 @@ export class RepositoryManager {
   >();
   /** Shared with every repository so an immediately-persisting write can refuse to escape a transaction. */
   private readonly txState: TransactionState = { mode: "none" };
+  /**
+   * Transactions open on this manager. They can end in any order (two requests' transactions
+   * interleave), so the mode goes back to "none" when the last one ends — not when the most recent
+   * one's predecessor did.
+   */
+  private openTransactions = 0;
+  /** Writes the outer repositories queued on the backend and haven't flushed, so a failed flush can drop them. */
+  private readonly pending = new PendingWrites();
   /** Which compatibility windows the store says have closed — read once a model declares one. */
   private readonly windows = new WindowState();
   private windowsLoaded = false;
@@ -206,7 +216,7 @@ export class RepositoryManager {
       config.timestamps ? TIMESTAMP_FIELDS : null,
       softDelete,
       this.generateId,
-      { state: this.txState, scoped: false },
+      { state: this.txState, scoped: false, pending: this.pending },
       this.windows
     );
     // Registered by name so relations resolve their target regardless of definition order.
@@ -244,9 +254,12 @@ export class RepositoryManager {
    *
    *   await orm.transaction(async () => { accounts.save(from); accounts.save(to); });
    *
-   * On a backend with real transactions (Postgres / MySQL / SQLite), `fn` also receives a `tx`
-   * **scope** whose repositories are **interactive**: a write you `persist()` through a `tx`
-   * repository is visible to a later read through the same `tx` repository, before commit —
+   * `fn` also receives a `tx` **scope**: its repositories (`tx.repository(name)`) write into this
+   * transaction alone, whatever else runs concurrently on the same backend.
+   *
+   * On a backend with interactive transactions (Postgres / MySQL), the `tx` repositories read and write
+   * on the transaction's own connection: a write you `persist()` through one is visible to a later read
+   * through the same scope, before commit, and `patch`/`upsert` run inside the transaction —
    *
    *   await orm.transaction(async (tx) => {
    *     const accounts = tx.repository<typeof accounts>("Account");
@@ -255,12 +268,23 @@ export class RepositoryManager {
    *     await accounts.persist();                   // now visible to the next tx read
    *   });
    *
-   * Writes made through the *outer* repositories inside `fn` are folded into the same transaction, so
-   * mixing the two still commits atomically. If `fn` throws, nothing is persisted, the DB transaction
-   * rolls back, and queued writes are discarded — but instances you mutated in memory are not reverted
-   * (re-fetch after a failure). On a backend without transactions (in-memory, IndexedDB) this degrades
-   * to write-batching: `fn` runs, then its queued writes flush once; the `tx` scope still works but
-   * offers no uncommitted-read isolation.
+   * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
+   * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
+   * returns. There a `tx` repository's `persist()` writes nothing yet (and a query doesn't see the
+   * transaction's own writes); `patch`/`patchWhere`/`upsert`/`create`, which can't be held, are refused.
+   *
+   * If `fn` throws, nothing it wrote through the `tx` scope is stored: the DB transaction rolls back,
+   * or the unit of work is dropped. Instances you mutated in memory are not reverted (re-fetch after a
+   * failure). Once it commits, the outer repositories' cached instances take the committed values
+   * (except fields edited and not yet saved here).
+   *
+   * Writes made through the *outer* repositories inside `fn` go to the backend's own queue, which they
+   * share with every other caller: they commit with the transaction (folded into it, on Postgres /
+   * MySQL), and a throw discards that queue. An outer `persist()` inside `fn` commits at once. Code that
+   * runs concurrently with other writers should write through `tx.repository()`.
+   *
+   * A batching backend must be able to drop its queue (`Backend.discardPending`), or the rolled-back
+   * writes would be committed by the next `persist()`; a backend without it is refused.
    */
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
@@ -268,49 +292,90 @@ export class RepositoryManager {
     // committed with the transaction.
     await this.windows.release();
     await this.windows.ready;
-    const prevMode = this.txState.mode;
     if (isTransactional(this.backend)) {
-      return this.backend.transaction(async (txBackend) => {
-        const scope = this.scopeOver(txBackend);
-        this.txState.mode = "interactive";
-        try {
-          return await fn(scope.scope);
-        } finally {
-          this.txState.mode = prevMode;
-          scope.dispose();
-        }
-      }, this.ctx);
+      try {
+        return await this.backend.transaction(async (txBackend) => {
+          const scope = this.scopeOver(txBackend);
+          this.enterTransaction("interactive");
+          try {
+            return await fn(scope.scope);
+          } finally {
+            this.leaveTransaction();
+            scope.dispose();
+          }
+        }, this.ctx);
+      } catch (error) {
+        // The backend discarded the outer queue with the transaction: what it held was never stored.
+        PendingWrites.drop(this.pending.take());
+        throw error;
+      }
     }
-    const scope = this.scopeOver(this.backend);
-    this.txState.mode = "batching";
+    if (typeof this.backend.discardPending !== "function") {
+      throw new Error(
+        "transaction() needs a backend that can drop queued writes (`discardPending`) when it has no interactive `transaction()`: without it, a rolled-back transaction's writes would be committed by the next persist(). Implement discardPending on the backend (and forward it through any decorator)."
+      );
+    }
+    const unit = new UnitOfWork(this.backend);
+    const scope = this.scopeOver(unit.view);
+    this.enterTransaction("batching");
     let result: T;
     try {
       result = await fn(scope.scope);
     } catch (error) {
-      this.backend.discardPending?.();
+      // The unit's own writes are just dropped. Writes made through the outer repositories inside `fn`
+      // are on the backend's queue: discard them, and stop serving the instances they carried.
+      this.backend.discardPending();
+      PendingWrites.drop(this.pending.take());
       throw error;
     } finally {
-      this.txState.mode = prevMode;
+      this.leaveTransaction();
       scope.dispose();
     }
-    await this.backend.persist(this.ctx);
+    // Commit: the unit's writes join the backend's queue (after anything the outer repositories queued),
+    // and the flush takes it in the same synchronous turn — no other transaction's writes in between.
+    const taken = this.pending.take();
+    try {
+      try {
+        unit.replay();
+      } catch (error) {
+        // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
+        // whole, so drop what was queued already.
+        this.backend.discardPending();
+        throw error;
+      }
+      await this.backend.persist(this.ctx);
+    } catch (error) {
+      PendingWrites.drop(taken);
+      throw error;
+    }
     return result;
+  }
+
+  private enterTransaction(mode: TransactionMode): void {
+    this.openTransactions++;
+    this.txState.mode = mode;
+  }
+
+  private leaveTransaction(): void {
+    if (--this.openTransactions === 0) this.txState.mode = "none";
   }
 
   /**
    * Build a transaction scope over `backend` — a fresh set of repositories (one per defined model)
-   * bound to it, resolving relations amongst themselves. Over a tx-scoped backend these are the
-   * interactive repositories `fn` reads and writes through. `dispose()` unsubscribes them from the
-   * change feed once the transaction ends (they're single-use).
+   * bound to it, resolving relations amongst themselves: over a tx-scoped backend the interactive
+   * repositories `fn` reads and writes through, over a unit of work the batching ones. `dispose()`
+   * unsubscribes them from the change feed once the transaction ends (they're single-use).
    */
   private scopeOver(backend: Backend): { scope: TransactionScope; dispose: () => void } {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const registry = new Map<string, Repository<any>>();
     const resolve = (model: string) => registry.get(model);
+    // The scope's repositories write through their own queue (the tx connection's, or the unit's).
+    const pending = new PendingWrites();
     for (const [name, def] of this.defs) {
       registry.set(
         name,
-        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true }, this.windows)
+        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true, pending }, this.windows)
       );
     }
     const scope: TransactionScope = {
@@ -387,7 +452,13 @@ export class RepositoryManager {
     // it wrote them for. Left queued, the runner's first flush would commit them with its own writes,
     // and a failed run's discard would drop them.
     await this.windows.release();
-    await this.backend.persist(this.ctx);
+    const taken = this.pending.take();
+    try {
+      await this.backend.persist(this.ctx);
+    } catch (error) {
+      PendingWrites.drop(taken);
+      throw error;
+    }
     this.txState.migrating = what;
     try {
       return await body();

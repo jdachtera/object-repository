@@ -103,14 +103,21 @@ export interface Capabilities {
   sortPushdown: boolean;
   /** Can resolve relations via a native join. */
   joins: boolean;
-  /** Supports atomic multi-write transactions. */
+  /**
+   * One `persist()` is atomic: every write it flushes is stored, or none is. Not the same as interactive
+   * transactions (read-your-writes inside `orm.transaction`), which a backend offers by implementing
+   * `TransactionalBackend` — in-memory, IndexedDB and SQLite set this without that.
+   */
   transactions: boolean;
   /**
    * `false` when a schema change commits the open transaction (MySQL): such a transaction can't make
    * a migration phase atomic, so the runner journals its progress page by page instead. Unset: true.
    */
   transactionalDdl?: boolean;
-  /** Can emit a server→client change feed (see `Backend.changes`). */
+  /**
+   * Can emit a server→client change feed (see `Backend.changes`). Whatever this says, a backend reports
+   * its own committed writes on `changes`: the Repository's caches depend on it.
+   */
   changeFeed: boolean;
   /** Honors `save`'s insert-only mode (`Repository.create`). Absent/false = refused up front rather than silently overwriting. */
   insertOnly?: boolean;

@@ -90,6 +90,12 @@ const CAPABILITIES: Capabilities = {
   ranges: true,
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
+  // One persist is atomic (BEGIN … COMMIT, or one D1 batch). There is deliberately no interactive
+  // `transaction()`: the driver is one connection, so a transaction held open across `await`s would
+  // share its uncommitted state and its COMMIT/ROLLBACK with everything else running on it — or would
+  // have to make all of that wait, deadlocking the callback the moment it awaits work outside the
+  // transaction. `orm.transaction` batches here instead: each transaction gets a unit of work of its
+  // own and commits it as one flush.
   transactions: true,
   changeFeed: true,
   insertOnly: true

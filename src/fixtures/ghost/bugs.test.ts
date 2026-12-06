@@ -210,7 +210,7 @@ describe("ghost bugs", () => {
   // ["free", "vip"] } vs expected { afterCommit: "paid", stored: ["paid", "vip"] }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "SQLite", "Postgres", "Mongo"]) {
-    it.fails(`ghost-6 BUG: outer get() returns the pre-transaction member and saving it reverts the committed status [${name}]`, async (ctx) => {
+    it(`ghost-6 BUG: outer get() returns the pre-transaction member and saving it reverts the committed status [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       try {
         const { orm, g } = await ghost(backend);

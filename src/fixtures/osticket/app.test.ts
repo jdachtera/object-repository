@@ -186,9 +186,13 @@ ostCase(
 // (SQLite, Mongo); on Postgres/MySQL/in-memory/IndexedDB a conditional patch is read-then-write (documented),
 // so truly concurrent writers can still both pass it. (A failed guard also leaves a second process's query
 // cache stale — bugs.test.ts osticket-1/osticket-2.)
+// The two managers share one backend object, and so its change feed: when A commits, B's loaded (and not yet
+// edited) sequence takes A's `next` before B increments it, so the counter ends at 1002 rather than losing A's
+// increment. Both requests were still issued 1000. Between two real processes, which share no feed, B writes
+// 1001 over A's 1001 and A's increment is lost as well.
 ostCase(
   "GAP Sequence::__next without SELECT … FOR UPDATE: naive port duplicates, compare-and-set recovers",
-  { naive: { a: 1000, b: 1000, stored: 1001 }, cas: { a: 1001, b: 1002, bAttempts: 2, stored: 1003 } },
+  { naive: { a: 1000, b: 1000, stored: 1002 }, cas: { a: 1002, b: 1003, bAttempts: 2, stored: 1004 } },
   async (backend) => {
     const a = await helpdesk(backend);
     const b = await open(backend); // a second PHP request on the same database

@@ -388,7 +388,7 @@ it.fails("BUG mastodon-10: Mongo keeps the conversation of a Create whose status
 // (`evictPendingCreates`); `save()` does not. Shown on the reference — every engine behaves the same.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-11: after a refused insert (duplicate favourite), get(uuid) still returns the phantom instance", async () => {
+it("BUG mastodon-11: after a refused insert (duplicate favourite), get(uuid) still returns the phantom instance", async () => {
   const orm = new RepositoryManager({ backend: engines.reference() });
   const favourites = orm.define({
     name: "ma_bug11_favourites",

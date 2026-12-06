@@ -98,6 +98,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly schema: SchemaAdvertisement | undefined;
   /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
+  /**
+   * The cached field versions of every record saved since the last flush, as they were before its first
+   * such save — so a discarded or failed write doesn't leave versions behind for edits that never
+   * landed (they would outrank a peer's real edit of those fields).
+   */
+  private unflushed = new Map<string, Record<string, string> | undefined>();
 
   private cursor: SyncCursor | null = null;
   /** The handshake is a per-session check, not a per-reconcile one. */
@@ -156,6 +162,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.fieldLevel) {
       const key = `${model}\0${uuid}`;
       const prior = this.fieldVersions.get(key);
+      if (!this.unflushed.has(key)) this.unflushed.set(key, prior);
       // No prior versions cached → treat as an insert and version every present field. With a prior,
       // bump only the changed fields (`dirty`; undefined = a no-op save = nothing changed), carrying
       // the rest forward — so a stale value never re-clobbers a concurrent edit to another field.
@@ -196,8 +203,32 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.local.save(OUTBOX_MODEL, { uuid: generateUuid(), change } as unknown as JsonObject, ctx);
   }
 
-  persist(ctx: Context): Promise<PersistResult> {
-    return this.local.persist(ctx);
+  async persist(ctx: Context): Promise<PersistResult> {
+    const unflushed = this.unflushed;
+    this.unflushed = new Map();
+    try {
+      return await this.local.persist(ctx);
+    } catch (error) {
+      this.restoreFieldVersions(unflushed); // the local store dropped the batch
+      throw error;
+    }
+  }
+
+  /**
+   * Drop the queued writes — the stamped records and their outbox entries both sit in the local
+   * store's queue — so a rolled-back transaction neither lands locally nor replicates.
+   */
+  discardPending(): void {
+    this.local.discardPending?.();
+    this.restoreFieldVersions(this.unflushed);
+    this.unflushed = new Map();
+  }
+
+  private restoreFieldVersions(unflushed: Map<string, Record<string, string> | undefined>): void {
+    for (const [key, prior] of unflushed) {
+      if (prior) this.fieldVersions.set(key, prior);
+      else this.fieldVersions.delete(key);
+    }
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {

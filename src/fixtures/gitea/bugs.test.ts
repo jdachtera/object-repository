@@ -279,7 +279,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite", "IndexedDB", "Mongo"]) {
-    it.fails(`gitea-7: a failing transaction discards a concurrent committed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a failing transaction discards a concurrent committed transaction's writes [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, false)).toEqual({ a: "committed", b: "rolled back", stored: ["A"] });
@@ -287,7 +287,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite"]) {
-    it.fails(`gitea-7: a committing transaction persists a concurrent failed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a committing transaction persists a concurrent failed transaction's writes [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, true)).toEqual({ a: "rolled back", b: "committed", stored: ["B"] });

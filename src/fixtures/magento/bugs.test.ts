@@ -166,7 +166,7 @@ describe("BUG get(uuid) returns an instance whose insert failed", () => {
   // (Repository.evictPendingCreates), `save()` does not. Plain-`it` failure on the reference:
   //   expected { uuid: 'ur:99', … } to be null
   // Suspected cause: src/repository/Repository.ts persist() only evicts `pendingCreates`; createInstance() caches.
-  it.fails("BUG: after a unique violation, get(uuid) returns the record the store refused", async () => {
+  it("BUG: after a unique violation, get(uuid) returns the record the store refused", async () => {
     const backend = engines.reference();
     const { m } = await boot(backend, defineUrlRewrite);
     m.urlRewrite.save(m.urlRewrite.createInstance({ uuid: "ur:1", url_rewrite_id: 1, entity_type: "product", entity_id: 10, request_path: "a.html", target_path: "x", store_id: 1 }));
@@ -215,11 +215,11 @@ describe("BUG a persist() inside orm.transaction() is not rolled back on in-memo
       if (backend) expect([name, await scenario(backend)]).toEqual([name, 0]);
     }
   });
-  it.fails("BUG: the reference keeps the order after the transaction threw", async () => {
+  it("BUG: the reference keeps the order after the transaction threw", async () => {
     expect(await scenario(engines.reference())).toBe(0);
   });
   for (const name of ["SQLite", "IndexedDB", "Mongo"]) {
-    it.fails(`BUG: ${name} keeps the order after the transaction threw`, async (ctx) => {
+    it(`BUG: ${name} keeps the order after the transaction threw`, async (ctx) => {
       expect(await scenario(await open(name, () => ctx.skip()))).toBe(0);
     });
   }

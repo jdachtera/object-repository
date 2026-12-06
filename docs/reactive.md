@@ -81,9 +81,10 @@ secondaries: [remote] })` so reads/liveness come from the fast local primary.
 optimistically, then revert-and-replay if the server rejects the mutation." The model is CRDT-ish LWW
 convergence, not rebased mutators. Two consequences worth knowing:
 
-- A failed `persist()` (e.g. a validation or unique-constraint throw) does **not** revert the mutated
-  in-memory instance — it stays changed in the identity map. Re-read it (`repo.get(uuid)`) to snap back
-  to stored state, or don't mutate the live instance in place until the write succeeds.
+- A failed `persist()` (e.g. a unique-constraint throw) does **not** revert the mutated in-memory
+  instance you hold. It does drop every instance that flush carried from the identity map, so
+  `repo.get(uuid)` reads the stored state again (and `null` for a record that was never stored). Re-read
+  to snap back, or don't mutate the live instance in place until the write succeeds.
 - For domains that genuinely need transactional rollback of a speculative change (inventory, balances),
   gate the optimistic display yourself and reconcile on the confirmed change event, rather than relying
   on LWW to "undo" it.

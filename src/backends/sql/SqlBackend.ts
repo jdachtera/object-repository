@@ -129,6 +129,8 @@ export class SqlBackend
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
+  /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
+  private held: ChangeEvent[] | null = null;
 
   constructor(dialect: SqlDialect, executor: SqlExecutor, options: SqlBackendOptions = {}) {
     this.dialect = dialect;
@@ -830,7 +832,11 @@ export class SqlBackend
       });
       // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
       // model) is now true of the database, so this backend must stop encoding against the old one.
-      if (scoped) this.adoptSchema(scoped);
+      // And what it wrote is now stored: only now do this backend's listeners hear of it.
+      if (scoped) {
+        this.adoptSchema(scoped);
+        for (const event of scoped.held ?? []) this.emit(event);
+      }
       return result;
     } catch (error) {
       this.discardPending();
@@ -858,17 +864,18 @@ export class SqlBackend
   }
 
   /**
-   * A backend bound to a transaction's executor: same dialect, and it *shares* this backend's schema,
-   * provisioning memo (so it runs no DDL), and change listeners (so writes it flushes invalidate the
-   * same repositories' caches). Its executor has no nested `transaction`, so `persist` writes straight
-   * onto the tx connection rather than opening a second `BEGIN`.
+   * A backend bound to a transaction's executor: same dialect, and it *shares* this backend's schema
+   * and provisioning memo (so it runs no DDL). Its executor has no nested `transaction`, so `persist`
+   * writes straight onto the tx connection rather than opening a second `BEGIN`. The events its writes
+   * produce reach its own listeners (the transaction's repositories) at once, and this backend's only
+   * when the transaction commits — a rolled-back write must not move the outer caches.
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
     const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck });
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
-    this.listeners.forEach((listener) => scoped.listeners.add(listener)); // snapshot; emits reach outer caches
+    scoped.held = [];
     return scoped;
   }
 
@@ -881,6 +888,7 @@ export class SqlBackend
 
   private emit(event: ChangeEvent): void {
     for (const listener of this.listeners) listener(event);
+    this.held?.push(event);
   }
 
   // --- schema / columns ------------------------------------------------------------------------

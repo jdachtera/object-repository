@@ -44,22 +44,43 @@ export interface Backend<_T = JsonObject> {
   /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
   remove(model: string, record: JsonObject, ctx: Context): void;
 
-  /** Flush queued writes/removes. Resolves with what changed (drives cache + changelog). */
+  /**
+   * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
+   * whole queue in the call's first synchronous step, before any `await`; a flush that fails leaves
+   * nothing queued (and, where `capabilities.transactions` is set, stores none of it).
+   */
   persist(ctx: Context): Promise<PersistResult>;
 
   /**
-   * Drop queued-but-unpersisted writes/removes without applying them — the rollback path for
-   * `RepositoryManager.transaction` when its callback throws before the flush. Optional; a backend
-   * that buffers a unit of work implements it.
+   * Drop queued-but-unpersisted writes/removes without applying them.
+   *
+   * Required in practice by every backend without an interactive `transaction()`: it is how
+   * `RepositoryManager.transaction` rolls back writes queued through the outer repositories when its
+   * callback throws, and how a migration drops a page that failed half-queued. Without it, the next
+   * `persist()` — anyone's — commits what was rolled back. So `RepositoryManager.transaction()`,
+   * `migrate()` and `rollback()` refuse such a backend rather than leave it to chance. A decorator that
+   * forwards writes to an inner backend must forward this too.
+   *
+   * Optional in the type only so that a backend that never runs those (a read model, a test double)
+   * needn't implement it.
    */
   discardPending?(): void;
 
   // --- reactivity --------------------------------------------------------------------------
 
   /**
-   * Subscribe to changes. Required because sync is *push*, not just pull (§7): the
-   * request/response methods can only answer "the value now". Backends that cannot emit a
-   * feed (`capabilities.changeFeed === false`) return a no-op unsubscribe.
+   * Subscribe to changes. Required because sync is *push*, not just pull (§7): the request/response
+   * methods can only answer "the value now".
+   *
+   * The Repository keeps its caches fresh from this feed alone — the query-result cache, the identity
+   * map, and the write baselines its dirty diff and field preservation work from (Repository.ts, the
+   * constructor's handler). A `persist()` does not refresh them itself. So every write this backend
+   * commits must be reported here: one `saved` event with the full stored record per saved record and
+   * one `removed` event per removal, once the write has committed (never for one that rolls back) —
+   * an in-process store before the call that committed it resolves. A backend that doesn't is not a
+   * valid `Backend`: its own writes leave every cached query stale. What may be missing is only what
+   * this backend can't observe: writes other processes make to the same store (`capabilities.changeFeed`
+   * says whether those are reported).
    */
   changes(listener: ChangeListener, ctx: Context): Unsubscribe;
 }
@@ -431,8 +452,11 @@ export function isRawQueryable(backend: object): backend is RawQueryable {
  * Optional capability: run `fn` inside a real, *interactive* backend transaction. `fn` receives a
  * tx-scoped `Backend` — writes it persists are visible to reads it issues on that same scoped backend
  * *before* commit, which the plain write-batching `persist` can't do (its writes only land at flush).
- * `fn` returning commits; throwing rolls back and re-throws. Backends without engine-level isolation
- * (in-memory, IndexedDB) omit this and the manager falls back to write-batching.
+ * `fn` returning commits; throwing rolls back, drops this backend's queue, and re-throws. The change
+ * events of writes made inside reach this backend's listeners only once the transaction commits.
+ * Each call must be isolated from every other one in flight (its own connection). Backends without
+ * that (in-memory, IndexedDB, SQLite's single connection, Mongo) omit this, and the manager gives each
+ * transaction a unit of work of its own instead (write-batching).
  */
 export interface TransactionalBackend {
   transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T>;
