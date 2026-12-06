@@ -311,7 +311,7 @@ describe("gitea bugs", () => {
   // other engine — the "New Repository → Owner" dropdown and every `ORDER BY name` user/org/repo list (explore
   // pages, keyset cursors over names) differ by store. Confirmed as a plain `it`: "expected [ 'acme', 'Go-Gitea' ]
   // to deeply equal [ 'Go-Gitea', 'acme' ]".
-  it.fails("gitea-8: organizations ordered by name follow the database collation [Postgres]", async (context) => {
+  it("gitea-8: organizations ordered by name follow the database collation [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

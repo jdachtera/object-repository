@@ -291,7 +291,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received ["Ärzte","beta","Import 2024-02","import-legacy","VIP"] vs the
   // reference's ["Import 2024-02","VIP","beta","import-legacy","Ärzte"].
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-9 BUG: labels ORDER BY name follow the database collation [Postgres]", async (ctx) => {
+  it("ghost-9 BUG: labels ORDER BY name follow the database collation [Postgres]", async (ctx) => {
     await agrees("Postgres", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       g.labels.save(g.labels.createInstance({ name: "Ärzte", slug: "arzte", created_at: NOW }));

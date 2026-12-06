@@ -106,6 +106,26 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(compileValue(sw, PG)).toEqual({ sql: `CASE WHEN ("t" = ?) THEN 1 ELSE 0 END`, params: ["a"] });
   });
 
+  it("mod binds an operand's params once per place the dialect's truncation names it", () => {
+    // `a % (t = 'x' ? 8 : 3)`: the divisor carries a bound string, and Postgres's truncation repeats
+    // its argument (a corrected CAST, since pg-mem has no trunc()).
+    const divisor = {
+      type: "cond" as const,
+      test: { type: "vcompare" as const, op: "=" as const, left: { type: "field" as const, path: "t" }, right: { type: "lit" as const, value: "x" } },
+      then: { type: "lit" as const, value: 8 },
+      otherwise: { type: "lit" as const, value: 3 }
+    };
+    const modulo = { type: "arith" as const, op: "%" as const, operands: [{ type: "field" as const, path: "a" }, divisor] };
+    for (const d of [PG, MY]) {
+      const out = compileValue(modulo, d)!;
+      expect(out.sql.split("?").length - 1).toBe(out.params.length);
+      expect(new Set(out.params)).toEqual(new Set(["x"]));
+    }
+    expect(compileValue(modulo, PG)!.sql).not.toContain("trunc(");
+    expect(compileValue(modulo, PG)!.params).toHaveLength(2 + 7); // WHEN and A's divisor, then 7 in the truncation
+    expect(compileValue(modulo, MY)!.params).toHaveLength(3); // WHEN, A's divisor, truncate(x, 0)
+  });
+
   it("returns null for value ops it can't emit (date parts), so the backend scans", () => {
     expect(compileValue({ type: "datepart", part: "year", operand: { type: "field", path: "ts" } }, PG)).toBeNull();
     expect(compileValue({ type: "datestring", format: "%Y", operand: { type: "field", path: "ts" } }, MY)).toBeNull();
@@ -123,6 +143,10 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(PG.columnType("integer")).toBe("bigint");
     expect(PG.columnType("boolean")).toBe("boolean");
     expect(PG.columnType("date")).toBe("bigint");
+    // Every text-backed column orders by code point, whatever the database's collation (wordpress-1 …).
+    for (const tag of ["uuid", "text", "json", "array", "embedded", "scalar", "someCustomTag"]) {
+      expect(PG.columnType(tag)).toBe(`text COLLATE "C"`);
+    }
     expect(MY.columnType("text")).toBe("text"); // real TEXT column — no varchar(255) truncation
     expect(MY.columnType("boolean")).toBe("tinyint(1)");
 
@@ -131,7 +155,7 @@ describe("SQL dialect compilation (columnar)", () => {
       { name: "plays", type: "integer" }
     ]);
     expect(create).toBe(
-      `CREATE TABLE IF NOT EXISTS "Song" ("uuid" text PRIMARY KEY, "title" text, "plays" bigint, "_extra" text)`
+      `CREATE TABLE IF NOT EXISTS "Song" ("uuid" text COLLATE "C" PRIMARY KEY, "title" text COLLATE "C", "plays" bigint, "_extra" text COLLATE "C")`
     );
     expect(PG.upsert("Song", ["uuid", "title", "_extra"])).toBe(
       `INSERT INTO "Song" ("uuid", "title", "_extra") VALUES ($1, $2, $3) ON CONFLICT (uuid) DO UPDATE SET "title" = excluded."title", "_extra" = excluded."_extra"`

@@ -129,6 +129,8 @@ export class SqlBackend
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
+  /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
+  private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
 
   constructor(dialect: SqlDialect, executor: SqlExecutor, options: SqlBackendOptions = {}) {
     this.dialect = dialect;
@@ -199,7 +201,8 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
-      let statements = lowerToSql(op, this.dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined);
+      const dialect = await this.alterDialect();
+      let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined);
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
       if (retypeThenRewrite(op)) {
@@ -442,11 +445,12 @@ export class SqlBackend
       return columns;
     };
     const previews: string[][] = [];
+    const dialect = await this.alterDialect();
     for (const op of ops) {
       const present = "model" in op ? await columnsOf(op.model) : new Set<string>();
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       const native = op.kind !== "copyField" || (await this.copiesAsStored(op, await catalogOf(op.model)));
-      const statements = native ? (lowerToSql(op, this.dialect, present, types) ?? []) : [];
+      const statements = native ? (lowerToSql(op, dialect, present, types) ?? []) : [];
       previews.push(statements.map((statement) => statement.sql));
       if ("model" in op) {
         followColumns(present, op);
@@ -620,13 +624,13 @@ export class SqlBackend
    * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
    * so define models against the post-migration shape.
    */
-  migrate(migrations: Migration[]): Promise<MigrationReport> {
-    return runMigrations(this.exec, this.dialect, migrations, () => Date.now());
+  async migrate(migrations: Migration[]): Promise<MigrationReport> {
+    return runMigrations(this.exec, await this.alterDialect(), migrations, () => Date.now());
   }
 
   /** Revert the `count` most-recently-applied migrations that declare a `down` (default 1). */
-  rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
-    return rollbackMigrations(this.exec, this.dialect, migrations, count);
+  async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
+    return rollbackMigrations(this.exec, await this.alterDialect(), migrations, count);
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
@@ -865,6 +869,7 @@ export class SqlBackend
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
     const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck });
+    scoped.collationAnswer = this.collationAnswer;
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
@@ -927,6 +932,28 @@ export class SqlBackend
     return [...buckets.values()];
   }
 
+  /**
+   * The dialect to build ALTER TABLE statements with: this backend's, unless its column types name a
+   * collation the server has none of (`SqlDialect.collation` — pg-mem, which refuses one in ADD COLUMN
+   * and ALTER COLUMN … TYPE). Asked once, and only once an ALTER is due: CREATE TABLE never needs it, so
+   * a backend that only creates tables never asks. A failed probe (a dropped connection) is asked again
+   * next time rather than remembered as "no collations".
+   */
+  private alterDialect(): Promise<SqlDialect> {
+    const { dialect } = this;
+    const collation = dialect.collation;
+    if (!collation) return Promise.resolve(dialect);
+    const memo = this.collationAnswer;
+    if (!memo.dialect) {
+      const answer = this.exec.run(collation.probe, []).then((rows) => (rows.length > 0 ? dialect : collation.withoutCollation()));
+      memo.dialect = answer;
+      answer.catch(() => {
+        if (memo.dialect === answer) delete memo.dialect;
+      });
+    }
+    return memo.dialect;
+  }
+
   private ensure(model: string): Promise<unknown> {
     let pending = this.provisioned.get(model);
     if (!pending) {
@@ -959,7 +986,8 @@ export class SqlBackend
     if (present.size > 0) {
       for (const f of fields) {
         if (!present.has(f.name)) {
-          await this.exec.run(this.dialect.addColumn(model, f.name, this.dialect.columnType(f.type)), []).catch(() => {});
+          const dialect = await this.alterDialect();
+          await this.exec.run(dialect.addColumn(model, f.name, dialect.columnType(f.type)), []).catch(() => {});
         }
       }
     }

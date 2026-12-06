@@ -63,7 +63,7 @@ async function sortedGroups(backend: Backend) {
     after: (await groups.all().filter(gt("name", "S")).list()).map((g) => g.name).sort()
   };
 }
-it.fails("BUG zammad-1: Postgres sorts/compares text by its collation (Group.sorted, filter_by_name)", async () => {
+it("BUG zammad-1: Postgres sorts/compares text by its collation (Group.sorted, filter_by_name)", async () => {
   const { reference, engine } = await both("Postgres", sortedGroups);
   expect(reference.sorted).toEqual(["Billing", "Sales", "Zentrale", "archiv", "sales intern", "Ärger-Management", "äpfel"]);
   expect(engine).toEqual(reference);
@@ -291,7 +291,7 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
 // uuid)` — throws there; live Postgres and the other engines answer it. app.test.ts reads the (tiny)
 // states table with the relation eager-loaded instead. Ran as plain `it`: the pg-mem parse error.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-10: pg-mem crashes on a relationToOne filter (Ticket::State by state_type.name)", async () => {
+it("BUG zammad-10: pg-mem crashes on a relationToOne filter (Ticket::State by state_type.name)", async () => {
   const backend = await engine("Postgres (pg-mem)");
   const orm = new RepositoryManager({ backend });
   const m = defineZammadModels(orm);

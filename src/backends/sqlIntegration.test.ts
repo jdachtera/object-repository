@@ -4,8 +4,9 @@
  * enforcement). Connection: `PG_URL` / `MYSQL_URL` if set, else the local defaults; if an engine
  * isn't reachable the block soft-skips, so it never breaks the build offline.
  *
- * This is the harness the JSON-path push-down work needs — pg-mem can't run the type-exact `jsonb #>`
- * operators, so nested-path push-down can only be verified against a real engine here.
+ * This is the harness the JSON-path push-down work needs — pg-mem's jsonb equality isn't type-exact (it
+ * takes `0`, `false` and `""` for each other), so nested-path push-down is verified against a real
+ * engine here.
  */
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";
@@ -148,7 +149,7 @@ describe("Postgres (real engine)", () => {
     expect(await t.all().count()).toBe(1); // the n:2 row was really rolled back
   });
 
-  it("nested-path eq/in pushes down to jsonb #> and matches the in-memory reference", async () => {
+  it("nested-path eq/in pushes down to a jsonb extraction and matches the in-memory reference", async () => {
     if (!pool) return;
     const reference = new InMemoryBackend();
     await seedNested(reference);
@@ -168,10 +169,10 @@ describe("Postgres (real engine)", () => {
     for (const where of NESTED_QUERIES) {
       expect(await idsFor(spy, where), JSON.stringify(where.serialize())).toEqual(await idsFor(reference, where));
     }
-    expect(seen.some((s) => s.includes("#>"))).toBe(true); // ran as JSON extraction, not a scan
+    expect(seen.some((s) => s.includes(`"_extra"::jsonb -> 'meta' -> 'level'`))).toBe(true); // ran as JSON extraction, not a scan
   });
 
-  it("embedded() dotted-path filter pushes down to jsonb #> and matches the in-memory reference", async () => {
+  it("embedded() dotted-path filter pushes down to a jsonb extraction and matches the in-memory reference", async () => {
     if (!pool) return;
     const seed = (backend: Backend) => {
       const orm = new RepositoryManager({ backend });
@@ -198,7 +199,7 @@ describe("Postgres (real engine)", () => {
     const names = (r: { all(): { filter(e: Expression): { sort(f: string): { list(): Promise<{ name: string }[]> } } } }) =>
       r.all().filter(eq("subscription.status", "active")).sort("name").list();
     expect((await names(users)).map((u) => u.name)).toEqual((await names(refUsers)).map((u) => u.name));
-    expect(seen.some((s) => s.includes("#>"))).toBe(true); // pushed down, not a scan
+    expect(seen.some((s) => s.includes(`"subscription"::jsonb -> 'status'`))).toBe(true); // pushed down, not a scan
   });
 
   it("windowed() rank() pushes down to RANK() OVER (…) and matches the in-memory reference", async () => {
@@ -425,7 +426,7 @@ describe("Postgres (real engine)", () => {
     const refs = async (r: typeof orders) => (await r.all().filter(eq("customer.country", "DE")).sort("ref").list()).map((o) => o.ref);
     expect(await refs(orders)).toEqual(await refs(ref)); // matches the in-memory reference (was a crash before)
     expect(await refs(orders)).toEqual(["o1"]);
-    expect(seen.some((s) => s.includes("#>"))).toBe(true); // the relation ref filter pushed down to _extra
+    expect(seen.some((s) => s.includes(`"_extra"::jsonb -> 'customer'`))).toBe(true); // the relation ref filter pushed down to _extra
   });
 
   it("soft-delete's live filter pushes down to deletedAt IS NULL (opt-in)", async () => {

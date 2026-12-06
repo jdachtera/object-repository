@@ -216,7 +216,7 @@ describe("redmine bugs", () => {
   // own fixture names, "eCookbook" < "OnlineStore" on Postgres but not elsewhere, so the same tree gets
   // different lft/rgt (and a keyset cursor over a name skips rows). Confirmed as a plain `it`:
   // "expected [ 'eCookbook' ] to deeply equal []".
-  it.fails("redmine-6: siblings with name < 'OnlineStore' include 'eCookbook' on live Postgres", async (context) => {
+  it("redmine-6: siblings with name < 'OnlineStore' include 'eCookbook' on live Postgres", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const projects = new RepositoryManager({ backend }).define({ name: "rm_projects", properties: { name: text(), parent_id: integer(), rgt: integer() } });

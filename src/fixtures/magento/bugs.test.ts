@@ -86,7 +86,7 @@ describe("BUG Postgres text order/comparison follows the database collation (en_
     }
   });
 
-  it.fails("BUG: Postgres ORDER BY path / sku and `sku < 'MH01'` disagree with the reference", async (ctx) => {
+  it("BUG: Postgres ORDER BY path / sku and `sku < 'MH01'` disagree with the reference", async (ctx) => {
     const backend = await open("Postgres", () => ctx.skip());
     expect(await scenario(backend)).toEqual(await scenario(engines.reference()));
   });
@@ -395,7 +395,7 @@ describe("BUG (pg-mem only) cross-relation filter on a to-one reference crashes"
   it("reference resolves the relation filter", async () => {
     expect(await scenario(engines.reference())).toEqual(["24-MB01"]);
   });
-  it.fails("BUG: pg-mem fails to parse the pushed-down relation filter", async (ctx) => {
+  it("BUG: pg-mem fails to parse the pushed-down relation filter", async (ctx) => {
     expect(await scenario(await open("Postgres (pg-mem)", () => ctx.skip()))).toEqual(["24-MB01"]);
   });
 });

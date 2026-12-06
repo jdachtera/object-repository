@@ -85,7 +85,7 @@ function isJsonScalar(value: JsonValue): value is string | number | boolean {
  *
  * A **top-level undeclared** property lives whole in `_extra` — e.g. a to-one relation reference
  * (stored under the relation name) or any undeclared field. Routing it here lets a relation filter push
- * down (`(_extra #> '{customer}') = ?`) instead of hitting a non-existent column, matching `getPath`
+ * down (`(_extra -> 'customer') = ?`) instead of hitting a non-existent column, matching `getPath`
  * exactly for scalar `=`/`$in`.
  */
 function jsonSource(property: string, columns?: ReadonlyMap<string, string>): { column: string; path: string[] } | null {

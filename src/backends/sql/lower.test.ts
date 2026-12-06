@@ -21,7 +21,7 @@ describe("lowering to Postgres", () => {
         indexes: [{ name: "by_name", fields: [{ path: "name" }] }]
       })
     ).toEqual([
-      `CREATE TABLE IF NOT EXISTS "User" ("uuid" text PRIMARY KEY, "name" text, "_extra" text)`,
+      `CREATE TABLE IF NOT EXISTS "User" ("uuid" text COLLATE "C" PRIMARY KEY, "name" text COLLATE "C", "_extra" text COLLATE "C")`,
       `CREATE INDEX IF NOT EXISTS "User_by_name" ON "User" ("name")` // scoped: index names are schema-global
     ]);
   });
@@ -81,7 +81,7 @@ describe("lowering to Postgres", () => {
       postgresDialect,
       present
     )!;
-    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN "tier" text`);
+    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN "tier" text COLLATE "C"`);
     expect(statements[1]!.sql).toBe(`UPDATE "User" SET "tier" = $1 WHERE "tier" IS NULL`);
     expect(statements[1]!.params).toEqual(["free"]);
   });

@@ -169,7 +169,7 @@ it.fails("nextcloud-4: upsert with a field in both set and setOnInsert throws [M
 // each database's collation; the library promises one order.)
 // Plain-`it` run: expected [ "Charlie", "alice" ], received [ "alice", "bob" ].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-5: usersInGroup ORDER BY uid pages differently on live Postgres [Postgres]", async (ctx) => {
+it("nextcloud-5: usersInGroup ORDER BY uid pages differently on live Postgres [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const { nc } = await nextcloud(backend);
     return (await nc.groupUser.all().filter(eq("gid", "staff")).sort("uid").slice(0, 2).list()).map((m) => m.uid);

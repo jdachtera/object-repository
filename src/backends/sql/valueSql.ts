@@ -20,8 +20,20 @@ export interface SqlFragment {
 const zero = (part: SqlFragment): string => `COALESCE(${part.sql}, 0)`;
 
 /** Truncate-toward-zero for the mod formula. SQLite's default (`CAST … AS INTEGER`) truncates; the SQL
- *  engines pass their own (`trunc()` / `truncate(x,0)`) because CAST *rounds* there. */
+ *  engines pass their own (a corrected CAST / `truncate(x,0)`) because CAST *rounds* there. */
 const defaultTruncate = (sql: string): string => `CAST(${sql} AS INTEGER)`;
+
+/** Stands for the operand while a dialect's truncation is rendered; never valid SQL, so never a clash. */
+const OPERAND = "\u0000operand\u0000";
+
+/**
+ * `truncate(q)`, with q's params bound once for every place the truncation names it: Postgres's builds
+ * on CAST and comparisons and repeats its argument (see `SqlDialect.truncate`).
+ */
+function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
+  const pieces = truncate(OPERAND).split(OPERAND);
+  return { sql: pieces.join(q.sql), params: pieces.slice(1).flatMap(() => q.params) };
+}
 
 /**
  * Arithmetic over already-compiled operands. Each operand is `COALESCE`d to 0 because the in-memory
@@ -31,7 +43,8 @@ const defaultTruncate = (sql: string): string => `CAST(${sql} AS INTEGER)`;
  *    for integer operands, so force float with `* 1.0`.
  *  - `%` is the JS remainder (`b === 0 ? 0 : a % b`), truncated toward zero — `a - b * trunc(a / b)`.
  *    A bare `%` errors on Postgres for floats and truncates to integer on SQLite; this formula matches
- *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`).
+ *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`), and may
+ *    name its argument more than once (see `truncated`).
  * Both are wrapped in a `CASE` that returns 0 for a zero divisor. Division/modulo are binary here.
  */
 export function arithFragment(op: ArithOp, parts: SqlFragment[], truncate: (sql: string) => string = defaultTruncate): SqlFragment {
@@ -45,9 +58,10 @@ export function arithFragment(op: ArithOp, parts: SqlFragment[], truncate: (sql:
         params: [...b.params, ...a.params, ...b.params] // WHEN(b), then a, b in the ELSE
       };
     }
+    const t = truncated({ sql: `${A} * 1.0 / ${B}`, params: [...a.params, ...b.params] }, truncate);
     return {
-      sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${truncate(`${A} * 1.0 / ${B}`)}) END)`,
-      params: [...b.params, ...a.params, ...b.params, ...a.params, ...b.params] // WHEN(b), a, b, a, b
+      sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${t.sql}) END)`,
+      params: [...b.params, ...a.params, ...b.params, ...t.params] // WHEN(b), a, b, then the truncation's
     };
   }
   return { sql: `(${parts.map(zero).join(` ${op} `)})`, params: parts.flatMap((part) => part.params) };

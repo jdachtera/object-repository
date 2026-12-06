@@ -294,7 +294,7 @@ it.fails("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async 
 // columns), or decline to push down there. Cause: src/backends/sql/valueSql.ts (mod formula) +
 // postgresDialect.truncate. Confirmed as a plain `it`: "function trunc(float) does not exist".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async (context) => {
+it("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async (context) => {
   const backend = await engine("Postgres (pg-mem)", () => context.skip());
   const { m } = await helpdesk(backend);
   expect((await m.threadEntry.all().filter(hasBitMod("flags", ENTRY_FLAG.HIDDEN)).list()).map((e) => e.id)).toEqual([1005]);

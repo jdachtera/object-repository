@@ -248,7 +248,7 @@ describe("discourse bugs", () => {
   // engine — but it is one of the harness's engines, so app.test.ts runs that case on every engine but pg-mem.
   // Confirmed as a plain `it`: "💔 Your query failed to parse. Unexpected op_compare token: ">"" (the `#>`).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-6: eq on an embedded dotted path (notifications.data.display_username) fails to parse [Postgres (pg-mem)]", async (context) => {
+  it("discourse-6: eq on an embedded dotted path (notifications.data.display_username) fails to parse [Postgres (pg-mem)]", async (context) => {
     const backend = await open("Postgres (pg-mem)");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -373,7 +373,7 @@ describe("discourse bugs", () => {
   // Confirmed as a plain `it`: "expected [ 'faq', 'featured', 'feature-request', 'ux' ] to deeply equal
   // [ 'faq', 'feature-request', 'featured', 'ux' ]".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-11: tags ORDER BY name puts 'featured' before 'feature-request' on live Postgres [Postgres]", async (context) => {
+  it("discourse-11: tags ORDER BY name puts 'featured' before 'feature-request' on live Postgres [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

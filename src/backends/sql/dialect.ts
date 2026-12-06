@@ -37,13 +37,25 @@ export interface SqlDialect {
   /**
    * Type-preserving JSON extraction from `column` at a dotted `path` — for pushing down `=`/`IN` on a
    * nested field (an embedded subdocument in the `_extra` overflow, or inside a `json()` column). Pair
-   * with `jsonValue()`; both sides are compared as JSON so it stays type-exact (`5` ≠ `"5"`).
+   * with `jsonValue()`; both sides are compared as JSON so it stays type-exact (`5` ≠ `"5"`). Path
+   * segments are identifiers (no array indexes).
    */
   jsonExtract(column: string, path: string[]): string;
   /** Placeholder that parses a bound JSON-text param into a comparable JSON value (`?::jsonb` / `CAST(? AS JSON)`). */
   jsonValue(): string;
-  /** The SQL column type for a stored-field-type tag (`text`/`integer`/`boolean`/…). */
+  /**
+   * The SQL column type for a stored-field-type tag (`text`/`integer`/`boolean`/…), collation included:
+   * on Postgres every text-backed tag is `text COLLATE "C"` (see `PG_TEXT`).
+   */
   columnType(fieldType: string): string;
+  /**
+   * Set where `columnType` names a collation an engine may not support (Postgres's `COLLATE "C"`).
+   * `probe` is a catalog query that returns a row where the server has collations; where it returns
+   * none, the backend builds its ALTER TABLE statements with `withoutCollation()` instead. That is
+   * pg-mem: it refuses `COLLATE` in `ADD COLUMN` and `ALTER COLUMN … TYPE` (it accepts and ignores it in
+   * `CREATE TABLE`), and its text order is already the reference's.
+   */
+  readonly collation?: { readonly probe: string; withoutCollation(): SqlDialect };
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
@@ -64,11 +76,16 @@ export interface SqlDialect {
   createIndex(model: string, name: string, columns: string[], unique: boolean, columnTypes?: ReadonlyMap<string, string>): string;
   /** `DROP INDEX` — engine-specific (Postgres by name, MySQL scoped to the table). */
   dropIndex(model: string, name: string): string;
-  /** Query the existing column names of a table (for additive migration). Rows expose `column_name`. */
+  /**
+   * Query the existing column names of a table (for additive migration). Rows expose `column_name`.
+   * The catalog probes look only where an unqualified table name is created: Postgres's
+   * `current_schema()`, MySQL's `DATABASE()`. A table of the same name elsewhere (Supabase's
+   * `auth.users`) is not the model's.
+   */
   columnsQuery(model: string): { sql: string; params: unknown[] };
-  /** Query the names of a table's existing indexes. Rows expose `name`. */
+  /** Query the names of a table's existing indexes, in the same schema as `columnsQuery`. Rows expose `name`. */
   indexesQuery(model: string): { sql: string; params: unknown[] };
-  /** Query a table's columns with their engine types. Rows expose `column_name` and `data_type`. */
+  /** Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose `column_name` and `data_type`. */
   columnTypesQuery(model: string): { sql: string; params: unknown[] };
   /** `ALTER TABLE <table> ADD COLUMN <col> <type>` — add a newly-declared field to an existing table. */
   addColumn(model: string, name: string, type: string): string;
@@ -96,8 +113,11 @@ export interface SqlDialect {
   deleteMany(model: string, count: number): string;
   /** `LIMIT/OFFSET` clause (numbers inlined, validated by the caller). */
   paging(limit: number | null, offset: number): string;
-  /** Truncate-toward-zero a numeric SQL expression (for the `%` mod formula) — `trunc()` on Postgres,
-   *  `truncate(x, 0)` on MySQL (a plain `CAST … AS INTEGER` rounds on both, so it can't be shared). */
+  /**
+   * Truncate-toward-zero a numeric SQL expression (for the `%` mod formula): `truncate(x, 0)` on MySQL,
+   * and on Postgres a `CAST … AS bigint` corrected toward zero (see `pgTruncate`). A plain CAST rounds on
+   * both, so it can't be shared. It may name `sql` more than once, but must bind no parameter of its own.
+   */
   truncate(sql: string): string;
   /** The `NULLS FIRST/LAST` suffix for an `ORDER BY` key so null ordering matches the in-memory
    *  reference (ASC → nulls first, DESC → nulls last). Postgres defaults the other way and needs it
@@ -105,18 +125,57 @@ export interface SqlDialect {
   nullsOrder(descending: boolean): string;
 }
 
+/**
+ * Every text-backed Postgres column — the uuid key, `text`, and the JSON-string types — is declared
+ * `COLLATE "C"`, so ORDER BY, `<`/`>`, OFFSET and keyset pages, a window's ORDER BY and MIN/MAX compare
+ * by code point, as the reference does (and SQLite's BINARY, MySQL's utf8mb4_bin and Mongo). Left to the
+ * database default — `en_US.utf8` on the stock images — Postgres orders linguistically: case and accents
+ * fold and punctuation is skipped, so "apple" < "Banana" and "featured" < "feature-request".
+ *
+ * It belongs on the column, not in each query: a plain btree index still serves the sort, and pg-mem
+ * can't parse an expression-level COLLATE. A table created before keeps its collation (`CREATE TABLE IF
+ * NOT EXISTS` leaves it alone, and provisioning never alters an existing column); the upgrade notes
+ * give the `ALTER TABLE … ALTER COLUMN … TYPE text COLLATE "C"` that moves one.
+ */
+const PG_TEXT = 'text COLLATE "C"';
+
 const PG_TYPES: Record<string, string> = {
-  uuid: "text", // the uuid primary key column type
-  text: "text",
+  uuid: PG_TEXT, // the uuid primary key column type
+  text: PG_TEXT,
   integer: "bigint",
   float: "double precision",
   boolean: "boolean",
   date: "bigint", // epoch milliseconds
-  json: "text", // the json() codec already stores a JSON *string*; keep it opaque
-  array: "text", // stored as a JSON string (stringify on write, parse on read)
-  embedded: "text", // a JSON string too; a nested filter casts it to jsonb for extraction
-  scalar: "text"
+  json: PG_TEXT, // the json() codec already stores a JSON *string*; keep it opaque
+  array: PG_TEXT, // stored as a JSON string (stringify on write, parse on read)
+  embedded: PG_TEXT, // a JSON string too; a nested filter casts it to jsonb for extraction
+  scalar: PG_TEXT
 };
+
+/** The same types without the collation, for an engine that has none (`SqlDialect.collation`). */
+const PG_PLAIN_TYPES: Record<string, string> = Object.fromEntries(
+  Object.entries(PG_TYPES).map(([tag, type]) => [tag, type === PG_TEXT ? "text" : type])
+);
+
+/**
+ * Whether the server keeps a collation catalog. Asked of `information_schema` so that it answers on
+ * every engine instead of failing on some: real Postgres lists `pg_catalog.pg_collation`, pg-mem lists
+ * no catalog table at all.
+ */
+const PG_COLLATION_PROBE =
+  "SELECT 1 AS ok FROM information_schema.columns WHERE table_schema = 'pg_catalog' AND table_name = 'pg_collation' AND column_name = 'collname'";
+
+/**
+ * Truncate toward zero with only CAST and comparisons, which pg-mem runs too (it has no `trunc()`,
+ * `floor()` or `%`). CAST rounds to one of the two neighbouring integers — half away from zero for
+ * numeric, half to even for double precision, `Math.round` on pg-mem — and the CASE steps it back
+ * toward zero. Same result as `trunc()` for |q| < 2^63; past that the CAST overflows ("bigint out of
+ * range"), where `trunc()` gave a remainder already wrong: the quotient had no fraction bits left.
+ */
+function pgTruncate(q: string): string {
+  const cast = `CAST(${q} AS bigint)`;
+  return `(${cast} - CASE WHEN ${q} >= 0 AND ${cast} > ${q} THEN 1 WHEN ${q} < 0 AND ${cast} < ${q} THEN -1 ELSE 0 END)`;
+}
 
 const MYSQL_TYPES: Record<string, string> = {
   uuid: "varchar(64)", // a 32-char uuid PK — indexable directly, no prefix needed
@@ -164,53 +223,76 @@ function mysqlIndexColumns(columns: string[], columnTypes?: ReadonlyMap<string, 
     .join(", ");
 }
 
-export const postgresDialect: SqlDialect = {
-  name: "postgres",
-  column: (n) => `"${ident(n)}"`,
-  jsonExtract: (column, path) => `("${ident(column)}"::jsonb #> '{${path.map((s) => ident(s)).join(",")}}')`,
-  jsonValue: () => "?::jsonb",
-  columnType: (t) => PG_TYPES[t] ?? PG_TYPES.scalar!,
-  concat: (parts) => `(${parts.join(" || ")})`,
-  likeMatch: (column) => `${column} LIKE ?`,
-  finalize: (sql) => {
-    let i = 0;
-    return sql.replace(/\?/g, () => `$${++i}`);
-  },
-  ref: (m) => `"${ident(m)}"`,
-  createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, PG_TYPES, (n) => `"${n}"`)})`,
-  createIndex: (m, name, cols, unique) =>
-    `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${cols.map((c) => `"${ident(c)}"`).join(", ")})`,
-  dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
-  columnsQuery: (m) => ({ sql: `SELECT column_name FROM information_schema.columns WHERE table_name = $1`, params: [ident(m)] }),
-  indexesQuery: (m) => ({ sql: `SELECT indexname AS name FROM pg_indexes WHERE tablename = $1`, params: [ident(m)] }),
-  columnTypesQuery: (m) => ({
-    sql: `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = $1`,
-    params: [ident(m)]
-  }),
-  addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN "${ident(name)}" ${type}`,
-  dropTable: (m) => `DROP TABLE IF EXISTS "${ident(m)}"`,
-  dropColumn: (m, name) => `ALTER TABLE "${ident(m)}" DROP COLUMN "${ident(name)}"`,
-  renameColumn: (m, from, to) => `ALTER TABLE "${ident(m)}" RENAME COLUMN "${ident(from)}" TO "${ident(to)}"`,
-  alterColumnType: (m, name, type) => `ALTER TABLE "${ident(m)}" ALTER COLUMN "${ident(name)}" TYPE ${type}`,
-  upsert: (m, columns) => postgresDialect.upsertMany(m, columns, 1),
-  upsertMany: (m, columns, rows, updateColumns) => {
-    const cols = columns.map((c) => `"${ident(c)}"`);
-    let n = 0;
-    const tuples = Array.from({ length: rows }, () => `(${columns.map(() => `$${++n}`).join(", ")})`);
-    const setCols = updateColumns ?? columns.filter((c) => c !== "uuid");
-    const sets = setCols.map((c) => `"${ident(c)}" = excluded."${ident(c)}"`);
-    return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) DO UPDATE SET ${sets.join(", ")}`;
-  },
-  deleteByUuid: (m) => `DELETE FROM "${ident(m)}" WHERE uuid = $1`,
-  deleteMany: (m, count) => `DELETE FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")})`,
-  paging: (limit, offset) => {
-    if (limit === null && offset === 0) return "";
-    if (limit === null) return ` OFFSET ${pageBound(offset)}`;
-    return ` LIMIT ${pageBound(limit)} OFFSET ${pageBound(offset)}`;
-  },
-  truncate: (sql) => `trunc(${sql})`,
-  nullsOrder: (descending) => (descending ? " NULLS LAST" : " NULLS FIRST")
-};
+/**
+ * The Postgres dialect over a column-type table: `PG_TYPES` (text columns `COLLATE "C"`), or
+ * `PG_PLAIN_TYPES` for an engine without collations, which `collation` hands out.
+ */
+function postgres(types: Record<string, string>, collation?: SqlDialect["collation"]): SqlDialect {
+  const dialect: SqlDialect = {
+    name: "postgres",
+    column: (n) => `"${ident(n)}"`,
+    // A `->` per segment rather than `#> '{a,b}'`: the same jsonb on Postgres for identifier segments,
+    // and pg-mem can't parse `#>`.
+    jsonExtract: (column, path) => `("${ident(column)}"::jsonb${path.map((s) => ` -> '${ident(s)}'`).join("")})`,
+    jsonValue: () => "?::jsonb",
+    columnType: (t) => types[t] ?? types.scalar!,
+    collation,
+    concat: (parts) => `(${parts.join(" || ")})`,
+    likeMatch: (column) => `${column} LIKE ?`,
+    finalize: (sql) => {
+      let i = 0;
+      return sql.replace(/\?/g, () => `$${++i}`);
+    },
+    ref: (m) => `"${ident(m)}"`,
+    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
+    createIndex: (m, name, cols, unique) =>
+      `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${cols.map((c) => `"${ident(c)}"`).join(", ")})`,
+    dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
+    columnsQuery: (m) => ({
+      sql: `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
+      params: [ident(m)]
+    }),
+    indexesQuery: (m) => ({
+      sql: `SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1`,
+      params: [ident(m)]
+    }),
+    columnTypesQuery: (m) => ({
+      sql: `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
+      params: [ident(m)]
+    }),
+    addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN "${ident(name)}" ${type}`,
+    dropTable: (m) => `DROP TABLE IF EXISTS "${ident(m)}"`,
+    dropColumn: (m, name) => `ALTER TABLE "${ident(m)}" DROP COLUMN "${ident(name)}"`,
+    renameColumn: (m, from, to) => `ALTER TABLE "${ident(m)}" RENAME COLUMN "${ident(from)}" TO "${ident(to)}"`,
+    alterColumnType: (m, name, type) => `ALTER TABLE "${ident(m)}" ALTER COLUMN "${ident(name)}" TYPE ${type}`,
+    upsert: (m, columns) => dialect.upsertMany(m, columns, 1),
+    upsertMany: (m, columns, rows, updateColumns) => {
+      const cols = columns.map((c) => `"${ident(c)}"`);
+      let n = 0;
+      const tuples = Array.from({ length: rows }, () => `(${columns.map(() => `$${++n}`).join(", ")})`);
+      const setCols = updateColumns ?? columns.filter((c) => c !== "uuid");
+      const sets = setCols.map((c) => `"${ident(c)}" = excluded."${ident(c)}"`);
+      return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) DO UPDATE SET ${sets.join(", ")}`;
+    },
+    deleteByUuid: (m) => `DELETE FROM "${ident(m)}" WHERE uuid = $1`,
+    deleteMany: (m, count) => `DELETE FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")})`,
+    paging: (limit, offset) => {
+      if (limit === null && offset === 0) return "";
+      if (limit === null) return ` OFFSET ${pageBound(offset)}`;
+      return ` LIMIT ${pageBound(limit)} OFFSET ${pageBound(offset)}`;
+    },
+    truncate: pgTruncate,
+    nullsOrder: (descending) => (descending ? " NULLS LAST" : " NULLS FIRST")
+  };
+  return dialect;
+}
+
+let postgresWithoutCollation: SqlDialect | undefined;
+
+export const postgresDialect: SqlDialect = postgres(PG_TYPES, {
+  probe: PG_COLLATION_PROBE,
+  withoutCollation: () => (postgresWithoutCollation ??= postgres(PG_PLAIN_TYPES))
+});
 
 export const mysqlDialect: SqlDialect = {
   name: "mysql",

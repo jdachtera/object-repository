@@ -68,7 +68,7 @@ const outcome = async (write: () => Promise<unknown>) => {
 // linguistic ("about us" after "aboutface", "apple" before "Banana") and `gt("name", "B")` drops "apple".
 // pg-mem, SQLite, MySQL (utf8mb4_bin), IndexedDB and Mongo all agree with the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: live Postgres sorts and range-compares text by the database collation, not the reference order [Postgres]", async (ctx) => {
+it("BUG: live Postgres sorts and range-compares text by the database collation, not the reference order [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     ["apple", "Banana", "cherry", "about us", "aboutface"].forEach((name, i) =>
@@ -308,7 +308,7 @@ for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MyS
 // `("_extra"::jsonb #> '{post}') IN (…)`. pg-mem cannot parse `#>` ("Unexpected op_compare token");
 // real Postgres can. (The fixture's own models keep integer FKs and semi-join, partly for this reason.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsupported) [Postgres (pg-mem)]", async (ctx) => {
+it("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsupported) [Postgres (pg-mem)]", async (ctx) => {
   await agrees("Postgres (pg-mem)", () => ctx.skip(), async (backend) => {
     const orm = new RepositoryManager({ backend });
     const posts = orm.define({ name: "wp_posts", properties: { ID: integer(), post_type: text() } });

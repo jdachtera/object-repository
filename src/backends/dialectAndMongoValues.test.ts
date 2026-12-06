@@ -32,7 +32,10 @@ describe("SQL dialect statement builders", () => {
       " LIMIT 18446744073709551615 OFFSET 5",
       " LIMIT 10 OFFSET 5"
     ]);
-    expect(pg.truncate("x")).toBe("trunc(x)");
+    // CAST rounds; the CASE steps it back toward zero (pg-mem has no trunc()).
+    expect(pg.truncate("x")).toBe(
+      "(CAST(x AS bigint) - CASE WHEN x >= 0 AND CAST(x AS bigint) > x THEN 1 WHEN x < 0 AND CAST(x AS bigint) < x THEN -1 ELSE 0 END)"
+    );
     expect(my.truncate("x")).toBe("truncate(x, 0)");
     expect([pg.nullsOrder(true), pg.nullsOrder(false)]).toEqual([" NULLS LAST", " NULLS FIRST"]);
     expect([my.nullsOrder(true), my.nullsOrder(false)]).toEqual(["", ""]);
@@ -57,7 +60,11 @@ describe("SQL dialect statement builders", () => {
       for (const q of [d.columnsQuery("T"), d.indexesQuery("T"), d.columnTypesQuery("T")]) expect(q.params).toEqual(["T"]);
     }
     expect(pg.indexesQuery("T").sql).toContain("pg_indexes");
-    expect(my.columnsQuery("T").sql).toContain("DATABASE()");
+    // Only where an unqualified name is created: a same-named table in another schema (Supabase's
+    // auth.users) or database is not the model's.
+    expect(pg.indexesQuery("T").sql).toContain("schemaname = current_schema()");
+    for (const q of [pg.columnsQuery("T"), pg.columnTypesQuery("T")]) expect(q.sql).toContain("table_schema = current_schema()");
+    for (const q of [my.columnsQuery("T"), my.indexesQuery("T"), my.columnTypesQuery("T")]) expect(q.sql).toContain("table_schema = DATABASE()");
   });
 });
 
