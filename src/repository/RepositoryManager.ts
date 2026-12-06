@@ -37,6 +37,12 @@ export interface RepositoryManagerOptions {
    * — e.g. `() => new ObjectId().toString()` alongside a Mongo `objectIdIdentity`.
    */
   generateId?: () => string;
+  /**
+   * Called when a schema-aware backend fails to provision a model (table/index DDL). `define()` is
+   * synchronous, so the failure cannot be thrown there; it is reported here (default: `console.error`)
+   * and also rejects `ready()`. Indexes (and unique-constraint mapping) are NOT retried lazily.
+   */
+  onProvisionError?: (model: string, error: unknown) => void;
 }
 
 export interface DefineConfig<P extends PropertyMap> {
@@ -107,10 +113,20 @@ export class RepositoryManager {
   /** Shared with every repository so an immediately-persisting write can refuse to escape a transaction. */
   private readonly txState: TransactionState = { mode: "none" };
 
+  private readonly onProvisionError: (model: string, error: unknown) => void;
+  private readonly provisioning: Promise<void>[] = [];
+
   constructor(options: RepositoryManagerOptions = {}) {
+    this.onProvisionError =
+      options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
     this.ctx = options.context ?? SYSTEM_CONTEXT;
     this.generateId = options.generateId;
+  }
+
+  /** Resolves once every defined model is provisioned; rejects with the first provisioning failure. */
+  async ready(): Promise<void> {
+    await Promise.all(this.provisioning);
   }
 
   /** Define a model and get back a repository typed by its property map. */
@@ -143,10 +159,13 @@ export class RepositoryManager {
     // Let schema-aware backends (IndexedDB, SQL) provision stores/indexes/columns from the metadata.
     if (isSchemaAware(this.backend)) {
       // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
-      // (fatal on Workers/Node). The backend re-attempts lazily on first use and surfaces the error there.
-      void Promise.resolve(this.backend.registerModel(config.name, indexSpecs(typed, config.indexes), fieldSpecs(typed))).catch(
-        () => {}
+      // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
+      // Only table creation is retried lazily by the backend; indexes and unique-constraint mapping are not.
+      const provisioned = Promise.resolve(
+        this.backend.registerModel(config.name, indexSpecs(typed, config.indexes), fieldSpecs(typed))
       );
+      this.provisioning.push(provisioned);
+      provisioned.catch((error) => this.onProvisionError(config.name, error));
     }
 
     return repository;
