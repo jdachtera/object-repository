@@ -1,9 +1,10 @@
 import type { ChangeEvent, Unsubscribe } from "../../core/Backend.ts";
+import type { SchemaAdvertisement } from "../../core/schema.ts";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import type { BackendAdapter } from "../BackendAdapter.ts";
-import { eventFrame, replyToFrame } from "./frames.ts";
+import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
 
 /**
  * The server socket as the Workers hibernation API hands it out. Structural, so the library needs
@@ -50,6 +51,8 @@ interface Attachment {
   host: "object-repository";
   id: string;
   ctx: Context;
+  /** The schema advertisement of the socket's last `subscribe` frame; judged again on every wake. */
+  schema?: SchemaAdvertisement;
 }
 
 // Only 1000 and the application range may be passed to `close()`; 1005/1006 etc. throw.
@@ -127,8 +130,27 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       this.safeClose(socket, 1008, "Unknown connection.");
       return;
     }
-    this.ensureFeed(socket);
     const data = typeof message === "string" ? message : new TextDecoder().decode(message);
+    const subscribe = subscribeMessage(data);
+    if (subscribe) {
+      // The client (re)opening its feed with its schema advertisement: judged afresh every time, as the
+      // `ws` host does, and kept on the socket so a wake after hibernation judges the same one.
+      const next: Attachment = { ...attachment };
+      if (subscribe.schema === undefined) delete next.schema;
+      else next.schema = subscribe.schema;
+      try {
+        socket.serializeAttachment(next);
+      } catch {
+        // too large to keep: judged now, and the feed is rebuilt from the old one after a wake
+      }
+      const refusal = this.refusal(subscribe.schema);
+      if (refusal) {
+        this.unsubscribe(attachment.id);
+        this.trySend(socket, errorFrame(refusal));
+      } else this.ensureFeed(socket);
+      return;
+    }
+    this.ensureFeed(socket);
     try {
       const reply = await replyToFrame(this.adapter, data, attachment.ctx);
       if (reply !== null) socket.send(reply);
@@ -157,7 +179,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
   publish(events: readonly ChangeEvent[]): void {
     for (const socket of this.state.getWebSockets()) {
       const attachment = this.attachmentOf(socket);
-      if (!attachment) continue;
+      if (!attachment || this.refusal(attachment.schema)) continue; // a refused subscriber gets no events
       for (const event of events) {
         if (this.options.visible && !this.options.visible(event, attachment.ctx)) continue;
         if (!this.trySend(socket, eventFrame(event))) break;
@@ -171,9 +193,18 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     this.feeds.clear();
   }
 
+  /**
+   * The adapter's verdict on a subscriber's schema advertisement (`null`: admitted). A feed carries the
+   * same records a query returns, so a client refused on requests must not keep receiving events.
+   */
+  private refusal(schema: SchemaAdvertisement | undefined): ReturnType<NonNullable<BackendAdapter["admitSubscriber"]>> {
+    return this.adapter.admitSubscriber?.(schema) ?? null;
+  }
+
   private ensureFeed(socket: S): void {
     const attachment = this.attachmentOf(socket);
     if (!attachment || this.feeds.has(attachment.id)) return;
+    if (this.refusal(attachment.schema)) return; // not admitted (yet): a `subscribe` frame may admit it
     const { id } = attachment;
     const unsubscribe = this.adapter.subscribe((event) => {
       // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.

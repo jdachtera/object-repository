@@ -248,6 +248,34 @@ describe("DurableObjectSocketHost", () => {
     await expect(host.upgrade(request)).rejects.toThrow(/WebSocketPair/);
   });
 
+  it("feeds only subscribers whose schema advertisement the server admits, across hibernation", async () => {
+    const inner = new InMemoryBackend();
+    const adapter = new BackendAdapter(inner, undefined, commands, undefined, undefined, { schemaVersion: 3, minSupportedSchemaVersion: 2 });
+    const room = new FakeRoom(adapter, { context: identityFromUrl });
+    const current = connect(room, "alice");
+    const stale = connect(room, "bob");
+    const currentEvents: ChangeEvent[] = [];
+    const staleEvents: ChangeEvent[] = [];
+    current.subscribe({ method: "changes", params: {}, schema: { schemaVersion: 3, minSupportedSchemaVersion: 2 } }, (e) => currentEvents.push(e as ChangeEvent), SYSTEM_CONTEXT);
+    stale.subscribe({ method: "changes", params: {}, schema: { schemaVersion: 1, minSupportedSchemaVersion: 0 } }, (e) => staleEvents.push(e as ChangeEvent), SYSTEM_CONTEXT);
+    await vi.waitFor(() => {
+      expect(room.state.sockets).toHaveLength(2);
+      expect(room.state.sockets.every((s) => s.attachment?.includes('"schema"'))).toBe(true);
+    });
+    // The refused one is told why, on its socket.
+    expect(room.state.sockets.some((s) => s.sent.some((frame) => frame.includes('"type":"error"')))).toBe(true);
+
+    await write(inner, "Note", { text: "one" });
+    expect(currentEvents).toHaveLength(1);
+    expect(staleEvents).toHaveLength(0);
+
+    room.hibernate(); // the verdict rides the attachment, so a wake judges the same advertisement
+    await write(inner, "Note", { text: "two" });
+    room.host.publish([{ model: "Note", type: "saved", record: { uuid: "p", text: "published" } } as never]);
+    expect(currentEvents).toHaveLength(3);
+    expect(staleEvents).toHaveLength(0);
+  });
+
   it("fans the change feed out per socket through the policy below the adapter", async () => {
     const inner = new InMemoryBackend();
     const ownerOnly = new PolicyBackend(inner, { read: (_model, ctx) => eq("owner", ctx.identity?.id ?? "") });

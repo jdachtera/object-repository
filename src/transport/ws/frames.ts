@@ -1,6 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { ChangeEvent } from "../../core/Backend.ts";
-import type { WireRequest } from "../../core/Transport.ts";
+import type { WireError, WireRequest } from "../../core/Transport.ts";
 import type { BackendAdapter } from "../BackendAdapter.ts";
 
 /**
@@ -11,6 +11,24 @@ import type { BackendAdapter } from "../BackendAdapter.ts";
 /** Encode a pushed change-feed event. */
 export function eventFrame(event: ChangeEvent): string {
   return JSON.stringify({ type: "event", event });
+}
+
+/** Encode a refusal that answers no request (a `subscribe` the server will not admit). */
+export function errorFrame(error: WireError): string {
+  return JSON.stringify({ type: "error", error });
+}
+
+/**
+ * A `{ type: "subscribe", schema }` frame — the client (re)opening its change feed with its schema
+ * advertisement, sent on every new socket — or `null` for anything else.
+ */
+export function subscribeMessage(data: string): { schema: WireRequest["schema"] } | null {
+  try {
+    const message = JSON.parse(data) as { type?: string; schema?: WireRequest["schema"] };
+    return message?.type === "subscribe" ? { schema: message.schema } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

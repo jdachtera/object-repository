@@ -8,6 +8,7 @@ import { SQLiteBackend, type SqliteDatabase } from "./SQLiteBackend.ts";
 import { RepositoryManager } from "../../repository/RepositoryManager.ts";
 import { text } from "../../properties/factories.ts";
 import { UniqueConstraintError } from "../util/unique.js";
+import type { MigrationBuilder } from "../../migrations/types.ts";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -82,5 +83,43 @@ describe("ensureSchema: false", () => {
     await docs.persist();
     expect(await docs.all().count()).toBe(1);
     expect(seen.filter((s) => DDL.test(s))).toEqual([]);
+  });
+  it("migrate() still builds the schema on D1: journal, lease, createModel and addIndex", async () => {
+    const raw = new DatabaseSync(":memory:");
+    const stmt = (sql: string): D1PreparedStatement => {
+      let params: unknown[] = [];
+      const s: D1PreparedStatement = {
+        bind: (...p) => ((params = p), s),
+        all: async <T,>() => ({ results: raw.prepare(sql).all(...(params as never[])) as T[] }),
+        run: async () => ({ success: true, meta: { changes: Number(raw.prepare(sql).run(...(params as never[])).changes) } })
+      };
+      return s;
+    };
+    const d1: D1Database = {
+      prepare: (sql) => stmt(sql),
+      batch: async (list) => Promise.all(list.map((s) => s.run())),
+      exec: async (sql) => void raw.exec(sql)
+    };
+    const backend = new D1Backend(d1, { ensureSchema: false });
+    const orm = new RepositoryManager({ backend });
+    const migrations = [
+      {
+        name: "0001_acct",
+        up: (m: MigrationBuilder) => {
+          m.createModel("Acct", [{ name: "email", type: "text" }], [{ name: "email", fields: [{ path: "email" }], unique: true }]);
+          m.addIndex("Acct", { name: "email2", fields: [{ path: "email" }] });
+        }
+      }
+    ];
+    const report = await orm.migrate(migrations);
+    expect(report.applied).toEqual(["0001_acct"]);
+    const tables = raw.prepare(`SELECT name FROM sqlite_master WHERE type IN ('table','index') ORDER BY name`).all().map((r) => r.name);
+    expect(tables).toEqual(expect.arrayContaining(["Acct", "Acct_email_idx", "Acct_email2_idx", "_object_repository_migration_log"]));
+
+    const accts = orm.define({ name: "Acct", properties: { email: text() }, indexes: [{ name: "email", fields: ["email"], unique: true }] });
+    await orm.ready();
+    await accts.create({ email: "a@x" });
+    await expect(accts.create({ email: "a@x" })).rejects.toBeInstanceOf(UniqueConstraintError);
+    expect((await orm.migrate(migrations)).applied).toEqual([]); // the journal remembers
   });
 });

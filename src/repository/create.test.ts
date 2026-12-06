@@ -5,6 +5,7 @@ import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { text, integer } from "../properties/factories.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
+import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -88,3 +89,5 @@ function runSuite(name: string, makeBackend: () => Backend) {
 
 runSuite("InMemoryBackend", () => new InMemoryBackend());
 runSuite("SQLiteBackend", () => new SQLiteBackend(new DatabaseSync(":memory:")));
+// PolicyBackend holds writes until persist (to check the stored row): the insert mode must ride along.
+runSuite("PolicyBackend(InMemoryBackend)", () => new PolicyBackend(new InMemoryBackend(), { read: () => null, write: () => true }));

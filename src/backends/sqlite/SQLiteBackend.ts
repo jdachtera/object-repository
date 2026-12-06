@@ -6,6 +6,7 @@ import type {
   CountingBackend,
   IndexSpec,
   InsertMode,
+  LeasingBackend,
   MultiPatchingBackend,
   PatchOp,
   PatchingBackend,
@@ -17,8 +18,10 @@ import type {
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, SortKey, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, TextMode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
+import { RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import type { Expression } from "../../expressions/Expression.ts";
+import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import { arithFragment, negFragment, concatFragment, coalesceFragment } from "../sql/valueSql.ts";
@@ -107,7 +110,8 @@ export class SQLiteBackend
     PatchingBackend,
     MultiPatchingBackend,
     UpsertingBackend,
-    AggregatingBackend
+    AggregatingBackend,
+    LeasingBackend
 {
   readonly capabilities = CAPABILITIES;
 
@@ -128,20 +132,58 @@ export class SQLiteBackend
   async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
     await this.ensureTable(model);
     for (const index of indexes) {
-      // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. `where`
-      // (partial) is skipped too — a full index stays correct, and SQLite's UNIQUE already treats
-      // NULLs as distinct, which covers the "unique among present values" partial-unique case.
-      if (index.text || index.ttlSeconds !== undefined) continue;
-      const cols = index.fields.map((f) => `${jsonExtract(f.path)}${f.descending ? " DESC" : ""}`).join(", ");
-      // Index names are developer-supplied and may contain characters that aren't valid in a bare SQL
-      // identifier (e.g. a compound index named "songId-userId"); fold those to `_` before quoting.
-      const name = ident(`${model}_${index.name}_idx`.replace(/[^A-Za-z0-9_]/g, "_"));
-      if (index.unique) this.uniqueIndexes.set(name.slice(1, -1), { model, fields: index.fields.map((f) => f.path) });
-      if (!this.ensureSchema) continue;
-      await this.db.exec(
-        `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${name} ON ${ident(model)} (${cols})`
-      );
+      this.recordUnique(model, index);
+      if (this.ensureSchema) await this.createIndex(model, index);
     }
+  }
+
+  /** Remember a unique index's physical name, so a constraint failure maps to `UniqueConstraintError`. */
+  private recordUnique(model: string, index: IndexSpec): void {
+    if (index.unique) this.uniqueIndexes.set(indexName(model, index.name).slice(1, -1), { model, fields: index.fields.map((f) => f.path) });
+  }
+
+  private async createIndex(model: string, index: IndexSpec): Promise<void> {
+    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. `where`
+    // (partial) is skipped too — a full index stays correct, and SQLite's UNIQUE already treats
+    // NULLs as distinct, which covers the "unique among present values" partial-unique case.
+    if (index.text || index.ttlSeconds !== undefined) return;
+    const cols = index.fields.map((f) => `${jsonExtract(f.path)}${f.descending ? " DESC" : ""}`).join(", ");
+    await this.db.exec(
+      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})`
+    );
+  }
+
+  /**
+   * Index DDL, the only migration operations SQLite realizes natively. Registration only ever adds
+   * indexes, so without this a migration's `dropIndex` would leave the index — and its constraint —
+   * in place while the journal said it had gone. Everything else declines to the reference executor.
+   *
+   * These are migration-owned DDL, so they run even with `ensureSchema: false` (that option only stops
+   * provisioning *on use*). For the same reason `createModel` is lowered when `ensureSchema` is off:
+   * registration then issues no DDL, so the reference executor's register-only `createModel` would
+   * leave the table missing.
+   */
+  async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+    if (op.kind === "createModel" && !this.ensureSchema) {
+      await this.ensureTable(op.model, true);
+      for (const index of op.indexes ?? []) {
+        this.recordUnique(op.model, index);
+        await this.createIndex(op.model, index);
+      }
+      return { rows: 0 };
+    }
+    if (op.kind === "addIndex") {
+      await this.ensureTable(op.model, true);
+      this.recordUnique(op.model, op.index);
+      await this.createIndex(op.model, op.index);
+      return { rows: 0 };
+    }
+    if (op.kind === "dropIndex") {
+      await this.db.exec(`DROP INDEX IF EXISTS ${indexName(op.model, op.index)}`);
+      this.uniqueIndexes.delete(indexName(op.model, op.index).slice(1, -1));
+      return { rows: 0 };
+    }
+    return null;
   }
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
@@ -373,6 +415,32 @@ export class SQLiteBackend
     this.removeQueue = [];
   }
 
+  /**
+   * One conditional upsert: the claim lands only if the row is absent, expired, or already ours. A
+   * single statement is atomic on its own, so this holds on a batch-only driver (D1) as well.
+   */
+  async acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
+    await this.ensureTable(model);
+    const table = ident(model);
+    const data = JSON.stringify({ uuid: key, owner, expiresAt: now + ttlMs });
+    await this.db
+      .prepare(
+        `INSERT INTO ${table} (uuid, data) VALUES (?, ?) ON CONFLICT(uuid) DO UPDATE SET data = excluded.data ` +
+          `WHERE COALESCE(json_extract(${table}.data, '$.expiresAt'), 0) <= ? OR json_extract(${table}.data, '$.owner') = ?`
+      )
+      .run(key, data, now, owner);
+    const rows = (await this.db.prepare(`SELECT json_extract(data, '$.owner') AS owner FROM ${table} WHERE uuid = ?`).all(key)) as {
+      owner: unknown;
+    }[];
+    return rows[0]?.owner === owner;
+  }
+
+  async releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
+    await this.ensureTable(model);
+    const table = ident(model);
+    await this.db.prepare(`DELETE FROM ${table} WHERE uuid = ? AND json_extract(data, '$.owner') = ?`).run(key, owner);
+  }
+
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {
     this.listeners.add(listener);
     return () => {
@@ -384,8 +452,15 @@ export class SQLiteBackend
     for (const listener of this.listeners) listener(event);
   }
 
-  private async ensureTable(model: string): Promise<void> {
-    if (!this.ensureSchema || this.tables.has(model)) return;
+  /**
+   * `CREATE TABLE IF NOT EXISTS`, once per model. Skipped with `ensureSchema: false` — except for the
+   * migration runner's own journal/state tables (`_object_repository_*`), which no user migration
+   * creates, and for migration-owned DDL (`force`): migrations own the schema, so `migrate()` must still
+   * be able to build it.
+   */
+  private async ensureTable(model: string, force = false): Promise<void> {
+    if (this.tables.has(model)) return;
+    if (!this.ensureSchema && !force && !model.startsWith(RESERVED_MODEL_PREFIX)) return;
     await this.db.exec(`CREATE TABLE IF NOT EXISTS ${ident(model)} (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
     this.tables.add(model);
   }
@@ -729,9 +804,20 @@ function orderClause(order: SortKey[]): string {
   return ` ORDER BY ${keys.join(", ")}`;
 }
 
+function pageBound(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid paging bound ${JSON.stringify(value)}: expected a non-negative integer.`);
+  }
+  return value;
+}
+
 function pagingClause(paging: QueryPlan["paging"]): string {
-  if (paging.end !== undefined) return ` LIMIT ${paging.end - paging.start} OFFSET ${paging.start}`;
-  if (paging.start > 0) return ` LIMIT -1 OFFSET ${paging.start}`;
+  // Bounds are interpolated, and over a transport they come from the client: whole numbers only. An
+  // empty or inverted window is `LIMIT 0` — SQLite reads a negative LIMIT as "no limit" and would
+  // hand back every row, past any page-size cap.
+  const start = pageBound(paging.start);
+  if (paging.end !== undefined) return ` LIMIT ${Math.max(0, pageBound(paging.end) - start)} OFFSET ${start}`;
+  if (start > 0) return ` LIMIT -1 OFFSET ${start}`;
   return "";
 }
 
@@ -745,6 +831,14 @@ function coerce(params: JsonValue[]): SqliteParam[] {
 }
 
 /** Identifiers (model names) are developer-controlled, but validate to keep SQL injection-free. */
+/**
+ * An index's physical name. Developer-supplied names may contain characters that aren't valid in a
+ * bare identifier (a compound index named "songId-userId"); those fold to `_` before quoting.
+ */
+function indexName(model: string, name: string): string {
+  return ident(`${model}_${name}_idx`.replace(/[^A-Za-z0-9_]/g, "_"));
+}
+
 function ident(name: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
     throw new Error(`Invalid SQL identifier: ${JSON.stringify(name)}`);
