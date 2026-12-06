@@ -360,7 +360,9 @@ export class MongoBackend
 
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     const result = await this.db.collection(model).updateMany(this.filter(model, where), compileMongoUpdate(ops));
-    return Number((result as { modifiedCount?: number }).modifiedCount ?? 0);
+    // `matchedCount` first: a conditional patch that matched but rewrote identical values still passed its guard.
+    const counts = result as { matchedCount?: number; modifiedCount?: number };
+    return Number(counts.matchedCount ?? counts.modifiedCount ?? 0);
   }
 
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {

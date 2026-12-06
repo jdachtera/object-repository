@@ -5,6 +5,7 @@ import type {
   CountingBackend,
   FieldSpec,
   IndexSpec,
+  InsertMode,
   PersistResult,
   RawQueryable,
   SchemaAwareBackend,
@@ -41,6 +42,8 @@ interface PendingWrite {
   record: JsonObject;
   ctx: Context;
   dirty?: readonly string[];
+  /** Insert-only mode from `save(..., insert)`, forwarded to the inner backend at `persist`. */
+  insert?: InsertMode;
 }
 
 export interface AccessPolicy {
@@ -169,7 +172,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * Queue a write. The record as sent is checked now, so a plainly forbidden write fails where it is
    * made; the stored row it would replace is checked at `persist`, which is where the store can be read.
    */
-  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     // No uuid (or an empty one) is a fresh insert, which the store gives a new uuid; any other
     // non-string would skip the stored-row check below yet still name a row once a store stringifies it.
     const uuid = record.uuid;
@@ -177,7 +180,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       throw new PolicyError(`Write to "${model}" denied: a record's uuid must be a string.`);
     }
     this.authorizeWrite(model, record, ctx);
-    this.pending.push({ kind: "save", model, record, ctx, dirty });
+    this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, ctx: Context): void {
@@ -204,7 +207,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     this.pending = [];
     await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
     for (const change of pending) {
-      if (change.kind === "save") this.inner.save(change.model, change.record, change.ctx, change.dirty);
+      if (change.kind === "save") this.inner.save(change.model, change.record, change.ctx, change.dirty, change.insert);
       else this.inner.remove(change.model, change.record, change.ctx);
     }
     return this.inner.persist(ctx);
@@ -215,6 +218,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const groups = new Map<string, PendingWrite[]>();
     for (const change of pending) {
       if (typeof change.record.uuid !== "string" || !change.record.uuid) continue; // a fresh insert
+      // An insert-only write never replaces a stored row (the inner backend refuses or skips it), so
+      // there is no stored row to authorize — but only when the inner backend actually honours `insert`.
+      if (change.insert && this.inner.capabilities.insertOnly) continue;
       const key = `${change.model}\0${this.contextKey(change.ctx)}`;
       groups.set(key, [...(groups.get(key) ?? []), change]);
     }

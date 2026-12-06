@@ -1,10 +1,10 @@
-import type { Backend } from "../core/Backend.ts";
+import type { Backend, InsertMode } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, sameValue, type PatchSpec, type PatchSpecFor } from "./patch.ts";
 import { neededFields, allScalarsSelection, type Selection } from "./projection.ts";
 import { isValueExpr } from "../expressions/values.ts";
-import { eq } from "../expressions/builders.ts";
+import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
 import type { QueryPlan, AggregatePlan, AggregateResultRow, WindowPlan } from "../core/QueryPlan.ts";
@@ -351,13 +351,68 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return row as InferModel<P>;
   }
 
+  /**
+   * Insert-only write: `create(data, { onConflict })` never overwrites. `"fail"` (default) throws if
+   * the uuid already exists (a `UniqueConstraintError` on every backend); `"ignore"` leaves the existing record alone and resolves
+   * `{ inserted: false }` (create-if-absent counters, link-once). Persists immediately; to batch it
+   * with other writes use `queueCreate` + `persist()`.
+   */
+  async create(
+    data: Partial<InferModel<P>> = {},
+    options?: { onConflict?: InsertMode }
+  ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
+    this.assertImmediateWriteAllowed("create()");
+    const instance = this.queueCreate(data, options);
+    const uuid = String((instance as Record_).uuid);
+    let result;
+    try {
+      // A create held back while the journal was being read (see `enqueueSave`) must go out with it.
+      await this.windows?.release();
+      result = await this.backend.persist(this.ctx);
+    } catch (error) {
+      // enqueueSave already cached the phantom instance; a failed insert (onConflict "fail") must not
+      // leave it shadowing the row the store still holds.
+      this.evictPendingCreates();
+      throw error;
+    }
+    this.pendingCreates.clear();
+    const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
+    if (!inserted) this.cache.deleteInstance(uuid); // the instance never reached the store
+    return { inserted, instance };
+  }
+
+  /** Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. */
+  queueCreate(data: Partial<InferModel<P>> = {}, options?: { onConflict?: InsertMode }): InferModel<P> {
+    if (!this.backend.capabilities.insertOnly) {
+      throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
+    }
+    const instance = this.createInstance(data);
+    this.pendingCreates.add(String((instance as Record_).uuid));
+    this.enqueueSave(instance as Record_, new Set(), options?.onConflict ?? "fail");
+    return instance;
+  }
+
   async persist(): Promise<this> {
     this.assertNotMigrating("persist()");
     // Saves held back while the journal was being read — this repository's and any other's, since a
     // save cascades across models — go out now that it's known which windows are open.
     await this.windows?.release();
-    await this.backend.persist(this.ctx);
+    try {
+      await this.backend.persist(this.ctx);
+    } catch (error) {
+      this.evictPendingCreates(); // a failed insert batch must not leave phantom instances cached
+      throw error;
+    }
+    this.pendingCreates.clear();
     return this;
+  }
+
+  /** Uuids queued by `queueCreate` and not yet persisted — evicted from the identity cache if the flush throws. */
+  private readonly pendingCreates = new Set<string>();
+
+  private evictPendingCreates(): void {
+    for (const uuid of this.pendingCreates) this.cache.deleteInstance(uuid);
+    this.pendingCreates.clear();
   }
 
   /**
@@ -405,14 +460,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>): Promise<InferModel<P> | null> {
+  /**
+   * With `{ where }` the patch is conditional: it applies only if the record also matches the guard
+   * (`patch(id, { used: inc(n) }, { where: lte("used", cap - n) })`) and resolves `null` — writing
+   * nothing — when the record is missing or the guard fails. On a backend with `patchMany` the guard
+   * and the write are one `UPDATE ... WHERE`, so concurrent callers can't both pass it (spend caps,
+   * revoke). Elsewhere it is read-then-write: correct, but not atomic against another writer.
+   */
+  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression }): Promise<InferModel<P> | null> {
     this.assertImmediateWriteAllowed("patch()");
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
     const ops = this.mirrorOps(normalizePatch(spec));
     this.stampUpdatedAt(ops);
-    if (isPatching(this.backend)) {
+    if (options?.where) {
+      if (!(await this.patchGuarded(uuid, ops, options.where))) return null;
+    } else if (isPatching(this.backend)) {
       await this.backend.patch(this.modelName, uuid, ops, this.ctx);
     } else {
       const [row] = await this.backend.query(this.planFor(eq("uuid", uuid)), this.ctx);
@@ -427,10 +491,27 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this.get(uuid);
   }
 
+  /** Apply `ops` to `uuid` only if `guard` also holds; resolves whether a record changed. */
+  private async patchGuarded(uuid: Uuid, ops: Record<string, PatchOp>, guard: Expression): Promise<boolean> {
+    // Same preprocessing as `patchWhere`, so policy/relation rewrites apply to the guard too.
+    const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
+    pre.node = substituteNode(pre.node, this.mirrors); // a guard naming a renamed field reads the live one
+    if (isMultiPatching(this.backend)) {
+      return (await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx)) > 0;
+    }
+    const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
+    const [row] = await this.backend.query(plan, this.ctx);
+    if (!row) return false;
+    applyPatch(row, ops);
+    this.backend.save(this.modelName, row, this.ctx);
+    await this.backend.persist(this.ctx);
+    return true;
+  }
+
   /**
    * Atomically mutate every record matching `filter` — `patchWhere(lt("stock", 1), { status: set("oos") })`.
    * Uses the backend's native set-update (`updateMany` / SQL `UPDATE ... WHERE`) when available, else
-   * falls back to query-then-write. Returns the number of records matched. `filter` is preprocessed so
+   * falls back to query-then-write. Returns the number of records the store actually changed. `filter` is preprocessed so
    * policy/relation rewrites apply exactly as they do for a normal query.
    */
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
@@ -443,11 +524,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
 
     let uuids: Uuid[];
+    let changed = 0;
     if (isMultiPatching(this.backend)) {
-      // Ids only (cheap) — for precise cache invalidation and the matched-count return; the heavy
-      // field rewrite stays server-side in `patchMany`.
+      // Ids only (cheap) — for precise cache invalidation; the heavy field rewrite stays server-side
+      // in `patchMany`. The returned count is the store's own: a concurrent write can change the
+      // matching set between the pre-query and the update, so `uuids.length` may be stale.
       uuids = await this.backend.queryUuids(plan, this.ctx);
-      if (uuids.length) await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx);
+      if (uuids.length) changed = await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx);
     } else {
       const rows = await this.backend.query(plan, this.ctx);
       uuids = rows.map((row) => String(row.uuid));
@@ -456,11 +539,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.backend.save(this.modelName, row, this.ctx);
       }
       if (rows.length) await this.backend.persist(this.ctx);
+      changed = rows.length;
     }
 
     this.cache.invalidateResults();
     for (const uuid of uuids) this.cache.deleteInstance(uuid);
-    return uuids.length;
+    return changed;
   }
 
   /**
@@ -1223,7 +1307,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   // --- writes (with inverse maintenance) -----------------------------------------------------
 
   /** Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. */
-  private enqueueSave(instance: Record_, visited: Set<object>): void {
+  private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
     visited.add(instance);
@@ -1239,17 +1323,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
       this.windows.hold(instance, () => {
         if (this.mirrors.size > 0) this.syncMirrors(instance);
-        this.write(instance);
+        this.write(instance, insert);
       });
       return;
     }
-    this.write(instance);
+    this.write(instance, insert);
   }
 
-  private write(instance: Record_): void {
+  private write(instance: Record_, insert?: InsertMode): void {
     const uuid = instance.uuid as Uuid;
     const record = this.serialize(instance);
-    this.backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record));
+    this.backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
   }
 
   /**

@@ -3,6 +3,7 @@ import type {
   ChangeEvent,
   ChangeListener,
   IndexSpec,
+  InsertMode,
   LeasingBackend,
   PersistResult,
   PersistedChange,
@@ -24,7 +25,8 @@ const CAPABILITIES: Capabilities = {
   sortPushdown: false,
   joins: false,
   transactions: true,
-  changeFeed: true
+  changeFeed: true,
+  insertOnly: true
 };
 
 /**
@@ -88,8 +90,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     return items.map((item) => String(item.uuid));
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
-    this.saveQueue.push({ model, record, dirty });
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
+    this.saveQueue.push({ model, record, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -97,16 +99,19 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const saved = this.saveQueue;
+    const queued = this.saveQueue;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
-    for (const change of saved) {
+    for (const change of queued) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
         change.record.uuid = generateUuid();
       }
     }
+    // Insert-only writes: decide against the store *and* earlier inserts in this batch, before
+    // anything is mutated, so "fail" leaves the store untouched and "ignore" drops the write.
+    const saved = this.applyInsertModes(queued);
 
     // Enforce unique constraints *before* mutating the store, so a violation leaves it untouched.
     this.checkUnique(saved, removed);
@@ -138,6 +143,23 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     }
 
     return { saved, removed };
+  }
+
+  private applyInsertModes(queued: PersistedChange[]): PersistedChange[] {
+    const claimed = new Set<string>();
+    const kept: PersistedChange[] = [];
+    for (const change of queued) {
+      if (change.insert) {
+        const key = `${change.model}\u0000${String(change.record.uuid)}`;
+        if (claimed.has(key) || this.modelStore(change.model).has(change.record.uuid as Uuid)) {
+          if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
+          continue;
+        }
+        claimed.add(key);
+      }
+      kept.push(change);
+    }
+    return kept;
   }
 
   discardPending(): void {

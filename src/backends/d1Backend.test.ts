@@ -7,9 +7,9 @@
 import { describe, it, expect, vi } from "vitest";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "./sqlite/D1Backend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text, integer } from "../properties/factories.js";
-import { eq, gt } from "../expressions/index.js";
-import { inc } from "../repository/patch.js";
+import { text, integer, array } from "../properties/factories.js";
+import { eq, gt, lte } from "../expressions/index.js";
+import { inc, push, addToSet, pull } from "../repository/patch.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -48,7 +48,9 @@ class FakeStmt implements D1PreparedStatement {
     return { results: this.db.prepare(this.sql).all(...(this.params as never[])) as T[] };
   }
   async run(): Promise<unknown> {
-    return this.db.prepare(this.sql).run(...(this.params as never[]));
+    const { changes } = this.db.prepare(this.sql).run(...(this.params as never[]));
+    // D1's real result shape: the row count lives under `meta`, not at the top level.
+    return { success: true, meta: { changes: Number(changes) } };
   }
 }
 
@@ -106,5 +108,43 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     await items.persist();
     expect(await items.all().count()).toBe(1);
     expect((await items.get(doc.uuid))!.title).toBe("v2");
+  });
+
+  it("push / addToSet / pull store real JSON arrays, not JSON strings", async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const orm = new RepositoryManager({ backend: new D1Backend(d1) });
+    const users = orm.define({ name: "Tagged", properties: { name: text(), tags: array<string>() } });
+    const user = users.createInstance({ name: "x", tags: ["a"] });
+    users.save(user);
+    await users.persist();
+
+    expect((await users.patch(user.uuid, { tags: push("b", "c") }))!.tags).toEqual(["a", "b", "c"]);
+    expect((await users.patch(user.uuid, { tags: addToSet("c", "d") }))!.tags).toEqual(["a", "b", "c", "d"]);
+    expect((await users.patch(user.uuid, { tags: pull("b") }))!.tags).toEqual(["a", "c", "d"]);
+    expect((await users.get(user.uuid))!.tags).toEqual(["a", "c", "d"]);
+  });
+
+  it("patchWhere and a conditional patch count rows via D1's meta.changes", async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const orm = new RepositoryManager({ backend: new D1Backend(d1) });
+    const days = orm.define({ name: "Day", properties: { used: integer() } });
+    const a = days.createInstance({ used: 1 });
+    days.save(a);
+    days.save(days.createInstance({ used: 5 }));
+    await days.persist();
+
+    expect(await days.patchWhere(gt("used", 0), { used: inc(1) })).toBe(2);
+    expect(await days.patchWhere(gt("used", 100), { used: inc(1) })).toBe(0);
+    expect((await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) }))!.used).toBe(3);
+    expect(await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) })).toBeNull();
+  });
+
+  it("insert-only create reports inserted from batch meta.changes", async () => {
+    const orm = new RepositoryManager({ backend: new D1Backend(new FakeD1(new DatabaseSync(":memory:"))) });
+    const users = orm.define({ name: "User", properties: { name: text() } });
+    expect((await users.create({ uuid: "u1", name: "first" }, { onConflict: "ignore" })).inserted).toBe(true);
+    expect((await users.create({ uuid: "u1", name: "second" }, { onConflict: "ignore" })).inserted).toBe(false);
+    expect((await users.get("u1"))!.name).toBe("first");
+    await expect(users.create({ uuid: "u1", name: "third" })).rejects.toThrow();
   });
 });

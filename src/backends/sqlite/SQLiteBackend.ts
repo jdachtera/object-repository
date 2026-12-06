@@ -5,6 +5,7 @@ import type {
   ChangeListener,
   CountingBackend,
   IndexSpec,
+  InsertMode,
   LeasingBackend,
   MultiPatchingBackend,
   PatchOp,
@@ -17,6 +18,7 @@ import type {
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, SortKey, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, TextMode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
+import { RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -26,6 +28,7 @@ import { arithFragment, negFragment, concatFragment, coalesceFragment } from "..
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
 export type Awaitable<T> = T | Promise<T>;
@@ -60,7 +63,25 @@ export interface SqliteDatabase {
    * driver with no interactive transaction — Cloudflare D1 — provides this instead (mapping to
    * `db.batch(...)`), and the backend then never issues a bare `BEGIN`.
    */
-  batchWrite?(writes: SqliteWrite[]): Awaitable<void>;
+  batchWrite?(writes: SqliteWrite[]): Awaitable<unknown[] | void>;
+}
+/**
+ * Rows a write changed. node:sqlite / better-sqlite3 report `changes`; Cloudflare D1 nests it as
+ * `meta.changes` (its `run()` result is `{ success, meta }`), which the D1 adapter passes through.
+ */
+function changedRows(result: unknown): number {
+  const r = result as { changes?: number | bigint; meta?: { changes?: number } } | undefined;
+  return Number(r?.changes ?? r?.meta?.changes ?? 0);
+}
+
+export interface SqliteBackendOptions {
+  /**
+   * Create tables and indexes on first use (default `true`). Set `false` when migrations own the schema:
+   * `registerModel` then issues no DDL (it only records unique-index names so constraint failures still map
+   * to `UniqueConstraintError`) and queries never `CREATE TABLE`. The migrated index names must match what
+   * `registerModel` would have built (`<model>_<index>_idx`).
+   */
+  ensureSchema?: boolean;
 }
 type SqliteParam = string | number | bigint | null | Uint8Array;
 
@@ -70,7 +91,8 @@ const CAPABILITIES: Capabilities = {
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
   transactions: true,
-  changeFeed: true
+  changeFeed: true,
+  insertOnly: true
 };
 
 /**
@@ -95,17 +117,29 @@ export class SQLiteBackend
 
   private readonly db: SqliteDatabase;
   private readonly tables = new Set<string>();
+  private readonly uniqueIndexes = new Map<string, UniqueIndexInfo>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
 
-  constructor(database: SqliteDatabase) {
+  private readonly ensureSchema: boolean;
+
+  constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {
     this.db = database;
+    this.ensureSchema = options.ensureSchema ?? true;
   }
 
   async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
     await this.ensureTable(model);
-    for (const index of indexes) await this.createIndex(model, index);
+    for (const index of indexes) {
+      this.recordUnique(model, index);
+      if (this.ensureSchema) await this.createIndex(model, index);
+    }
+  }
+
+  /** Remember a unique index's physical name, so a constraint failure maps to `UniqueConstraintError`. */
+  private recordUnique(model: string, index: IndexSpec): void {
+    if (index.unique) this.uniqueIndexes.set(indexName(model, index.name).slice(1, -1), { model, fields: index.fields.map((f) => f.path) });
   }
 
   private async createIndex(model: string, index: IndexSpec): Promise<void> {
@@ -123,15 +157,30 @@ export class SQLiteBackend
    * Index DDL, the only migration operations SQLite realizes natively. Registration only ever adds
    * indexes, so without this a migration's `dropIndex` would leave the index — and its constraint —
    * in place while the journal said it had gone. Everything else declines to the reference executor.
+   *
+   * These are migration-owned DDL, so they run even with `ensureSchema: false` (that option only stops
+   * provisioning *on use*). For the same reason `createModel` is lowered when `ensureSchema` is off:
+   * registration then issues no DDL, so the reference executor's register-only `createModel` would
+   * leave the table missing.
    */
   async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+    if (op.kind === "createModel" && !this.ensureSchema) {
+      await this.ensureTable(op.model, true);
+      for (const index of op.indexes ?? []) {
+        this.recordUnique(op.model, index);
+        await this.createIndex(op.model, index);
+      }
+      return { rows: 0 };
+    }
     if (op.kind === "addIndex") {
-      await this.ensureTable(op.model);
+      await this.ensureTable(op.model, true);
+      this.recordUnique(op.model, op.index);
       await this.createIndex(op.model, op.index);
       return { rows: 0 };
     }
     if (op.kind === "dropIndex") {
       await this.db.exec(`DROP INDEX IF EXISTS ${indexName(op.model, op.index)}`);
+      this.uniqueIndexes.delete(indexName(op.model, op.index).slice(1, -1));
       return { rows: 0 };
     }
     return null;
@@ -224,10 +273,16 @@ export class SQLiteBackend
   async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
     await this.ensureTable(model);
     const update = patchDataExpr(ops);
-    await this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid);
+    await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid)
+    );
   }
 
-  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
+    return this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx));
+  }
+
+  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
     await this.ensureTable(model);
     const w = compile(where);
     const readThenWrite = async () => {
@@ -265,17 +320,17 @@ export class SQLiteBackend
     const update = patchDataExpr(ops);
     const w = compile(where);
     // SET params bind before WHERE params (they appear first in the statement).
-    const result = await this.db
-      .prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`)
-      .run(...update.params, ...coerce(w.params));
-    return Number((result as { changes?: number }).changes ?? 0);
+    const result = await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`).run(...update.params, ...coerce(w.params))
+    );
+    return changedRows(result);
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     // Just queue — tables are ensured in `persist` (an async driver can't be awaited from a sync
     // `save`). No column to scope down to (one JSON blob column, ARCHITECTURE.md §12), so `dirty` is
     // accepted for interface uniformity but unused; every write is a full-record replace.
-    this.saveQueue.push({ model, record, dirty });
+    this.saveQueue.push({ model, record, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -283,31 +338,36 @@ export class SQLiteBackend
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const saved = this.saveQueue;
+    const queued = this.saveQueue;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
-    for (const change of saved) {
+    for (const change of queued) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
         change.record.uuid = generateUuid();
       }
     }
-    for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensureTable(model);
+    for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
 
     const writes: SqliteWrite[] = [];
-    for (const change of saved) {
+    for (const change of queued) {
+      // "fail" is a bare INSERT (a duplicate uuid raises and aborts the whole batch); "ignore" is a
+      // no-op on conflict, and its change count tells us below whether the row really went in.
+      const onConflict =
+        change.insert === "fail" ? "" : change.insert === "ignore" ? "ON CONFLICT(uuid) DO NOTHING" : "ON CONFLICT(uuid) DO UPDATE SET data = excluded.data";
       writes.push({
-        sql:
-          `INSERT INTO ${ident(change.model)} (uuid, data) VALUES (?, ?) ` +
-          `ON CONFLICT(uuid) DO UPDATE SET data = excluded.data`,
+        sql: `INSERT INTO ${ident(change.model)} (uuid, data) VALUES (?, ?) ${onConflict}`.trimEnd(),
         params: [String(change.record.uuid), JSON.stringify(change.record)]
       });
     }
     for (const change of removed) {
       writes.push({ sql: `DELETE FROM ${ident(change.model)} WHERE uuid = ?`, params: [String(change.record.uuid)] });
     }
-    await this.runAtomic(writes);
+    const counts = await this.mapUnique(() => this.runAtomic(writes));
+    // Writes are ordered saves-then-removes, so counts[i] lines up with queued[i]. A driver that
+    // reports no counts (a fake batch) is treated as "everything written".
+    const saved = queued.filter((change, i) => change.insert !== "ignore" || counts[i] === undefined || counts[i]! > 0);
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -323,19 +383,30 @@ export class SQLiteBackend
    * (`db.batch`); otherwise the writes are bracketed with `BEGIN`/`COMMIT` via `exec` (interactive
    * drivers like `node:sqlite`), rolling back on error.
    */
-  private async runAtomic(writes: SqliteWrite[]): Promise<void> {
-    if (writes.length === 0) return;
+  private async runAtomic(writes: SqliteWrite[]): Promise<(number | undefined)[]> {
+    if (writes.length === 0) return [];
     if (this.db.batchWrite) {
-      await this.db.batchWrite(writes);
-      return;
+      const results = await this.db.batchWrite(writes);
+      return writes.map((_, i) => (Array.isArray(results) && results[i] !== undefined ? changedRows(results[i]) : undefined));
     }
     await this.db.exec("BEGIN");
     try {
-      for (const write of writes) await this.db.prepare(write.sql).run(...write.params);
+      const counts: number[] = [];
+      for (const write of writes) counts.push(changedRows(await this.db.prepare(write.sql).run(...write.params)));
       await this.db.exec("COMMIT");
+      return counts;
     } catch (error) {
       await this.db.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  /** Surface a raw unique-index violation as the typed `UniqueConstraintError` (the revision guard needs it). */
+  private async mapUnique<T>(run: () => Awaitable<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      throw mapUniqueError(error, this.uniqueIndexes) ?? error;
     }
   }
 
@@ -381,8 +452,15 @@ export class SQLiteBackend
     for (const listener of this.listeners) listener(event);
   }
 
-  private async ensureTable(model: string): Promise<void> {
+  /**
+   * `CREATE TABLE IF NOT EXISTS`, once per model. Skipped with `ensureSchema: false` — except for the
+   * migration runner's own journal/state tables (`_object_repository_*`), which no user migration
+   * creates, and for migration-owned DDL (`force`): migrations own the schema, so `migrate()` must still
+   * be able to build it.
+   */
+  private async ensureTable(model: string, force = false): Promise<void> {
     if (this.tables.has(model)) return;
+    if (!this.ensureSchema && !force && !model.startsWith(RESERVED_MODEL_PREFIX)) return;
     await this.db.exec(`CREATE TABLE IF NOT EXISTS ${ident(model)} (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
     this.tables.add(model);
   }
@@ -547,13 +625,15 @@ function aggregateSql(agg: AggregateStage): Sql {
 /**
  * SQL building a new JSON array for `push`/`addToSet`/`pull`. `current` is the `json_extract` of the
  * field; the new values bind as a JSON-array param (`?`). Ordering is preserved; scalar elements.
+ * The result is wrapped in `json(...)`: a bare subquery result is TEXT, so `json_set` would store the
+ * array as a JSON *string* instead of a nested array (the subtype is lost across the subquery).
  */
 function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string {
   const existing = `COALESCE(${current}, json('[]'))`;
   if (kind === "pull") {
     return (
-      `(SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
-      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k)`
+      `json((SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
+      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k))`
     );
   }
   const newRows =
@@ -561,8 +641,8 @@ function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string
       ? `SELECT 1 AS s, key AS k, value FROM json_each(?) WHERE value NOT IN (SELECT value FROM json_each(${existing}))`
       : `SELECT 1 AS s, key AS k, value FROM json_each(?)`;
   return (
-    `(SELECT json_group_array(value) FROM (` +
-    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k)`
+    `json((SELECT json_group_array(value) FROM (` +
+    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k))`
   );
 }
 

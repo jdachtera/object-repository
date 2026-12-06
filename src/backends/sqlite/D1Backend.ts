@@ -1,4 +1,4 @@
-import { SQLiteBackend, type SqliteDatabase, type SqliteStatement, type SqliteWrite } from "./SQLiteBackend.ts";
+import { SQLiteBackend, type SqliteBackendOptions, type SqliteDatabase, type SqliteStatement, type SqliteWrite } from "./SQLiteBackend.ts";
 
 /**
  * The slice of Cloudflare D1's `D1Database` this backend needs — enough to bind and run statements and
@@ -29,8 +29,8 @@ export interface D1PreparedStatement {
  * `unique` so the store rejects a racing duplicate insert.
  */
 export class D1Backend extends SQLiteBackend {
-  constructor(d1: D1Database) {
-    super(D1Backend.adapt(d1));
+  constructor(d1: D1Database, options?: SqliteBackendOptions) {
+    super(D1Backend.adapt(d1), options);
   }
 
   /** Map a `D1Database` onto the `SqliteDatabase` seam: bind params per statement, batch = one tx. */
@@ -44,7 +44,7 @@ export class D1Backend extends SQLiteBackend {
       exec: async (sql) => void (await d1.prepare(sql).run()),
       prepare: statement,
       // D1's only atomicity primitive: run the bound writes as one transaction.
-      batchWrite: async (writes: SqliteWrite[]) => void (await d1.batch(writes.map((w) => d1.prepare(w.sql).bind(...w.params)))),
+      batchWrite: (writes: SqliteWrite[]) => d1.batch(writes.map((w) => d1.prepare(w.sql).bind(...w.params))),
     };
   }
 }

@@ -97,8 +97,36 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   duplicates, the upgrade fails. A tab still running an older build, which doesn't close on
   `versionchange`, blocks the upgrade (`SchemaUpgradeBlockedError`) until it is closed.
 
+### SQLite / D1, `create()` and provisioning
+
+- **`patchWhere` returns the number of records the store changed**, not the number it matched first.
+  On D1 the count comes from `meta.changes`.
+- **SQLite/D1 unique violations throw `UniqueConstraintError`**, as does an insert-only conflict on the
+  in-memory backend. Code that matched the driver's own `SQLITE_CONSTRAINT` error should catch
+  `UniqueConstraintError` instead.
+- **SQLite/D1 store `push`/`addToSet`/`pull` results as JSON arrays.** Before, a patch with one of these
+  ops wrote the array as a JSON *string*. Rows written that way by an earlier build stay strings until
+  rewritten.
+- **Provisioning failures are reported.** A `registerModel` that rejects (failed `CREATE TABLE`/`INDEX`)
+  is passed to `RepositoryManager({ onProvisionError })` (default: `console.error`) and rejects
+  `orm.ready()`, instead of being swallowed. `ready()` also waits for models that declare a
+  compatibility window, which are registered only once the journal has been read.
+- **`ensureSchema: false` still lets `migrate()` build the schema.** The option stops provisioning *on
+  use* only. The runner's own tables (`_object_repository_*`) are created on demand, and a migration's
+  `createModel`, `addIndex` and `dropIndex` run their DDL.
+- **`create()` over `RemoteBackend` needs a server of this release.** The client now forwards the insert
+  mode; an older server ignores it and the create overwrites. `PolicyBackend` forwards it too, and skips
+  its stored-row check for an insert-only write (nothing is replaced) when the backend below honours
+  `insertOnly`.
+- **`DurableObjectSocketHost` judges `subscribe` frames like the `ws` host.** Against a versioned
+  `BackendAdapter`, a socket gets change events, including `publish()`ed ones, only while its last
+  advertisement is admitted. The verdict is kept on the socket's attachment, so it survives hibernation.
+
 ## New, opt-in
 
+- `repo.create()` / `queueCreate()` with `onConflict`, conditional `patch(uuid, spec, { where })`,
+  `SqliteBackendOptions.ensureSchema`, `RepositoryManager({ onProvisionError })` / `orm.ready()`, and
+  `DurableObjectSocketHost` (see the README and `docs/durable-object-host.md`).
 - `RepositoryManager({ schema })`, `orm.migrate()`, `orm.plan()` / `formatPlan()`, `orm.rollback()`,
   `orm.refreshSchemaState()`, and compatibility windows on properties (`deprecatedSince`, `mirrors`).
 - The portable operation set: `createModel`, `dropModel`, `addField`, `dropField`, `renameField`,

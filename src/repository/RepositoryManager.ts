@@ -43,6 +43,12 @@ export interface RepositoryManagerOptions {
    */
   generateId?: () => string;
   /**
+   * Called when a schema-aware backend fails to provision a model (table/index DDL). `define()` is
+   * synchronous, so the failure cannot be thrown there; it is reported here (default: `console.error`)
+   * and also rejects `ready()`. Indexes (and unique-constraint mapping) are NOT retried lazily.
+   */
+  onProvisionError?: (model: string, error: unknown) => void;
+  /**
    * The schema versions this build declares (ARCHITECTURE.md §13). Omitting it means ungated — every
    * migration operation applies immediately, the behaviour that predates the gate.
    */
@@ -135,7 +141,12 @@ export class RepositoryManager {
   /** The applied journal rows this process knows about; newer ones changed the store behind it. */
   private seenApplied: Map<string, JournalRow> | null = null;
 
+  private readonly onProvisionError: (model: string, error: unknown) => void;
+  private readonly provisioning: Promise<void>[] = [];
+
   constructor(options: RepositoryManagerOptions = {}) {
+    this.onProvisionError =
+      options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
     this.ctx = options.context ?? SYSTEM_CONTEXT;
     this.generateId = options.generateId;
@@ -161,6 +172,16 @@ export class RepositoryManager {
           });
       });
     }
+  }
+
+  /**
+   * Resolves once every defined model is provisioned; rejects with the first provisioning failure. A
+   * model declaring a compatibility window is registered only after the journal is read, so that wait
+   * is included.
+   */
+  async ready(): Promise<void> {
+    await this.windows.ready;
+    await Promise.all(this.provisioning);
   }
 
   /** Define a model and get back a repository typed by its property map. */
@@ -460,11 +481,23 @@ export class RepositoryManager {
   private register(model: string): void {
     const def = this.defs.get(model);
     if (!def || !isSchemaAware(this.backend)) return;
-    void this.backend.registerModel(
-      model,
-      indexSpecs(def.properties, def.indexes),
-      fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy))
-    );
+    // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
+    // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
+    // Only table creation is retried lazily by the backend; indexes and unique-constraint mapping are not.
+    let provisioned: Promise<void>;
+    try {
+      provisioned = Promise.resolve(
+        this.backend.registerModel(
+          model,
+          indexSpecs(def.properties, def.indexes),
+          fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy))
+        )
+      );
+    } catch (error) {
+      provisioned = Promise.reject(error);
+    }
+    this.provisioning.push(provisioned);
+    provisioned.catch((error) => this.onProvisionError(model, error));
   }
 
   /**

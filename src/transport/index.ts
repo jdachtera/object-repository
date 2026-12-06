@@ -18,3 +18,9 @@ export { attachWebSocketServer } from "./ws/attachWebSocketServer.ts";
 export type { WebSocketServerOptions } from "./ws/attachWebSocketServer.ts";
 export { command, commandClient, invokeCommand, executeCommand, CommandError, isChangeDeliverable, requireIdentity, requireRole } from "./command.ts";
 export type { Command, CommandMap, CommandMiddleware, CommandClient, CommandClientOptions, CommandReply, ChangeDeliverable } from "./command.ts";
+export { DurableObjectSocketHost } from "./ws/DurableObjectSocketHost.ts";
+export type {
+  DurableObjectSocketHostOptions,
+  DurableObjectStateLike,
+  HibernatableSocket
+} from "./ws/DurableObjectSocketHost.ts";

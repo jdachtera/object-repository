@@ -126,7 +126,7 @@ export class BackendAdapter implements TransportAdapter {
             const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
-          for (const change of saves) this.backend.save(change.model, change.record, ctx);
+          for (const change of saves) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
           for (const change of removes) this.backend.remove(change.model, change.record, ctx);
           return ok(await this.backend.persist(ctx));
         }

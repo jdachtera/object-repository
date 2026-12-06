@@ -2,6 +2,7 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireError, WireRequest } from "../../core/Transport.ts";
 import type { BackendAdapter } from "../BackendAdapter.ts";
+import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
 interface SocketLike {
@@ -66,7 +67,7 @@ export function attachWebSocketServer(
         return refusal;
       }
       unsubscribe ??= adapter.subscribe((event) => {
-        socket.send(JSON.stringify({ type: "event", event }));
+        socket.send(eventFrame(event));
       }, resolved);
       return null;
     };
@@ -74,7 +75,7 @@ export function attachWebSocketServer(
       const subscribe = subscribeMessage(data);
       if (subscribe) {
         const error = admit(subscribe.schema, resolved);
-        if (error) socket.send(JSON.stringify({ type: "error", error }));
+        if (error) socket.send(errorFrame(error));
         return;
       }
       // Never let a malformed frame or a failed send become an unhandled rejection. Contain it.
@@ -103,32 +104,12 @@ export function attachWebSocketServer(
   });
 }
 
-/** A `{ type: "subscribe", schema }` frame, or `null` for anything else. */
-function subscribeMessage(data: string): { schema: WireRequest["schema"] } | null {
-  try {
-    const message = JSON.parse(data) as { type?: string; schema?: WireRequest["schema"] };
-    return message?.type === "subscribe" ? { schema: message.schema } : null;
-  } catch {
-    return null;
-  }
-}
-
 async function handleMessage(
   adapter: BackendAdapter,
   socket: SocketLike,
   data: string,
   ctx: Context
 ): Promise<void> {
-  let message: { type?: string; id?: number; op?: WireRequest };
-  try {
-    message = JSON.parse(data) as typeof message;
-  } catch {
-    return; // garbage frame from some client — ignore it, don't take the server down
-  }
-  if (message.type === "request" && message.op) {
-    // `adapter.handle` catches backend errors and returns an error response, so this won't throw for a
-    // well-formed request; the outer `.catch` covers a send failure or a structurally invalid `op`.
-    const response = await adapter.handle(message.op, ctx);
-    socket.send(JSON.stringify({ type: "response", id: message.id, response }));
-  }
+  const reply = await replyToFrame(adapter, data, ctx);
+  if (reply !== null) socket.send(reply);
 }

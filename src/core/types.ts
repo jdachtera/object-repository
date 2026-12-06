@@ -112,6 +112,8 @@ export interface Capabilities {
   transactionalDdl?: boolean;
   /** Can emit a server→client change feed (see `Backend.changes`). */
   changeFeed: boolean;
+  /** Honors `save`'s insert-only mode (`Repository.create`). Absent/false = refused up front rather than silently overwriting. */
+  insertOnly?: boolean;
 }
 
 export interface SortKey {

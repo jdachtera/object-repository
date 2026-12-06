@@ -41,6 +41,7 @@ export type {
   CompilingBackend,
   PersistResult,
   PersistedChange,
+  InsertMode,
   IndexSpec,
   IndexField,
   FieldSpec,
