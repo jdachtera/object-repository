@@ -347,6 +347,33 @@ lagging secondary is reconciled by re-running `copyBackend`), or pass `onSeconda
 log-and-tolerate. Cross-store interactive transactions aren't offered, so the manager falls back to
 write-batching — which still fans out.
 
+### Insert-only writes, conditional patch, and SQLite schema ownership
+
+```ts
+// create-if-absent / link-once: never overwrites an existing uuid
+const { inserted, instance } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "ignore" });
+counters.queueCreate({ uuid: "c2" });  // batch with other writes, then `await counters.persist()`
+
+// conditional patch: applies only if the guard also holds; resolves null (writing nothing) otherwise
+const updated = await wallets.patch(id, { used: inc(n) }, { where: lte("used", cap - n) });
+```
+
+- **`create` / `queueCreate` with `onConflict`** (`"fail"` default throws on an existing uuid; `"ignore"`
+  resolves `{ inserted: false }`). Only backends with `capabilities.insertOnly` support it: **in-memory
+  and SQLite/D1**. Mongo, Postgres/MySQL, IndexedDB, `SyncBackend` and `MultiWriteBackend` would overwrite
+  on conflict, so `create` **throws** there; use `save` or `upsert` instead.
+- **Conditional `patch(uuid, spec, { where })`** is atomic (guard and write are one `UPDATE ... WHERE`)
+  only on backends with `patchMany`. Elsewhere it is read-then-write: correct, but not atomic against
+  another writer.
+- **`patchWhere` returns the number of records the store actually changed**, not the number matched.
+- **Unique violations on SQLite/D1** are mapped to `UniqueConstraintError` (exported from the core entry).
+- **`new SQLiteBackend(db, { ensureSchema: false })`** for when migrations own the schema: no
+  `CREATE TABLE`/`CREATE INDEX` is issued, but unique-index names are still recorded so violations map
+  to `UniqueConstraintError`. Your migrated indexes must be named `<model>_<index>_idx` (characters
+  outside `[A-Za-z0-9_]` folded to `_`).
+- Running the WebSocket transport inside a Cloudflare Durable Object: see `docs/durable-object-host.md`
+  in the repository (not shipped in the npm package).
+
 ### Cross-engine caveats
 
 The library targets exact parity across backends, but a few things are genuinely engine-specific and
