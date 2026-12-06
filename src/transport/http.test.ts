@@ -83,4 +83,33 @@ describe("HTTP transport", () => {
       server.close();
     }
   });
+
+  it("calls the headers function fresh on each RPC and SSE request", async () => {
+    const inner = new InMemoryBackend();
+    const seenAuth: string[] = [];
+    const listener = createRequestListener(new BackendAdapter(inner), {
+      context: (req) => {
+        if (typeof req.headers.authorization === "string") seenAuth.push(req.headers.authorization);
+        return ctx;
+      },
+    });
+    const server = createServer(listener);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    let call = 0;
+    const transport = new HttpTransport(url, {
+      headers: () => ({ authorization: `Bearer tok-${++call}` }),
+    });
+    try {
+      await transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx);
+      await transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx);
+      const unsub = transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
+      await vi.waitFor(() => expect(seenAuth).toHaveLength(3), { timeout: 2000 });
+      unsub();
+      expect(seenAuth).toEqual(["Bearer tok-1", "Bearer tok-2", "Bearer tok-3"]);
+    } finally {
+      server.close();
+    }
+  });
 });

@@ -103,4 +103,37 @@ describe("WebSocket transport", () => {
     handlers.close!({}); // server/socket dropped — the reply will never arrive
     await expect(inflight).rejects.toThrow(/closed/i);
   });
+
+  it("supports a connect factory (headers seen by server) and invokes onClose", async () => {
+    const inner = new InMemoryBackend();
+    const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    attachWebSocketServer(wss, new BackendAdapter(inner), {
+      context: (req) => {
+        seenHeaders.push(req.headers);
+        return { identity: { id: String(req.headers["x-agent-token"] ?? "") } };
+      },
+    });
+    await new Promise<void>((resolve) => wss.on("listening", resolve));
+    const url = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`;
+
+    let closedCount = 0;
+    const transport = new WebSocketTransport(url, {
+      connect: (u) => new WsClient(u, { headers: { "x-agent-token": "lst_secret" } }) as unknown as never,
+      onClose: () => {
+        closedCount += 1;
+      },
+    });
+    try {
+      const res = await transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx);
+      expect(res.ok).toBe(true);
+      expect(seenHeaders).toHaveLength(1);
+      expect(seenHeaders[0]!["x-agent-token"]).toBe("lst_secret");
+      transport.close();
+      await vi.waitFor(() => expect(closedCount).toBe(1), { timeout: 2000 });
+    } finally {
+      transport.close();
+      wss.close();
+    }
+  });
 });

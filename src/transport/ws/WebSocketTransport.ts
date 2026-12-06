@@ -2,19 +2,23 @@ import type { Context } from "../../core/types.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
 
 /** Minimal browser-style WebSocket surface, so the transport works with the global or `ws`. */
-interface WebSocketLike {
+export interface WebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(): void;
   addEventListener(type: string, listener: (event: { data?: unknown }) => void): void;
 }
-type WebSocketCtor = new (url: string) => WebSocketLike;
+export type WebSocketCtor = new (url: string) => WebSocketLike;
 
 const OPEN = 1;
 
 export interface WebSocketTransportOptions {
   /** WebSocket constructor (defaults to the global; inject `ws` in Node tests). */
   WebSocket?: WebSocketCtor;
+  /** Custom socket factory (e.g. to pass headers or an undici/proxy dispatcher). */
+  connect?: (url: string) => WebSocketLike | Promise<WebSocketLike>;
+  /** Called when the underlying socket closes. */
+  onClose?: () => void;
 }
 
 interface ResponseMessage {
@@ -96,26 +100,73 @@ export class WebSocketTransport implements Transport {
     if (this.socket && this.socket.readyState === OPEN) return Promise.resolve(this.socket);
     if (this.connecting) return this.connecting;
 
-    const Ctor = this.options.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
-    if (!Ctor) throw new Error("No WebSocket implementation available; pass options.WebSocket.");
-
-    this.connecting = new Promise<WebSocketLike>((resolve, reject) => {
-      const socket = new Ctor(this.url);
-      socket.addEventListener("open", () => {
+    const attach = (
+      socket: WebSocketLike,
+      alreadyOpenCheck: boolean,
+      resolve: (s: WebSocketLike) => void,
+      reject: (e: Error) => void
+    ) => {
+      let settled = false;
+      const onOpen = () => {
         this.socket = socket;
         if (this.listeners.size > 0) this.sendSubscribe(socket);
-        resolve(socket);
-      });
+        if (!settled) {
+          settled = true;
+          resolve(socket);
+        }
+      };
+      socket.addEventListener("open", onOpen);
       socket.addEventListener("error", () => {
-        reject(new Error("WebSocket connection failed"));
+        this.connecting = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error("WebSocket connection failed"));
+        }
         this.failAllPending("WebSocket connection error");
       });
       socket.addEventListener("message", (event) => this.handleMessage(String(event.data ?? "")));
       socket.addEventListener("close", () => {
         this.socket = null;
         this.connecting = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error("WebSocket connection closed"));
+        }
         this.failAllPending("WebSocket connection closed");
+        this.options.onClose?.();
       });
+      if (alreadyOpenCheck && socket.readyState === OPEN) onOpen();
+    };
+
+    if (this.options.connect) {
+      let maybeSocket: WebSocketLike | Promise<WebSocketLike>;
+      try {
+        maybeSocket = this.options.connect(this.url);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      if (typeof (maybeSocket as Promise<WebSocketLike>)?.then === "function") {
+        this.connecting = (maybeSocket as Promise<WebSocketLike>).then(
+          (socket) => new Promise<WebSocketLike>((resolve, reject) => attach(socket, true, resolve, reject)),
+          (err) => {
+            this.connecting = null;
+            this.failAllPending("WebSocket connection failed");
+            throw err;
+          }
+        );
+        return this.connecting;
+      }
+      this.connecting = new Promise<WebSocketLike>((resolve, reject) =>
+        attach(maybeSocket as WebSocketLike, false, resolve, reject)
+      );
+      return this.connecting;
+    }
+
+    const Ctor = this.options.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
+    if (!Ctor) throw new Error("No WebSocket implementation available; pass options.WebSocket or options.connect.");
+
+    this.connecting = new Promise<WebSocketLike>((resolve, reject) => {
+      attach(new Ctor(this.url), false, resolve, reject);
     });
     return this.connecting;
   }

@@ -8,6 +8,8 @@ export interface HttpTransportOptions {
   rpcPath?: string;
   /** Path for the SSE change feed (default `/changes`). */
   changesPath?: string;
+  /** Extra headers sent on every RPC and SSE request (functions are evaluated per request). */
+  headers?: Record<string, string> | (() => Record<string, string>);
 }
 
 /**
@@ -20,6 +22,7 @@ export class HttpTransport implements Transport {
   private readonly fetchImpl: typeof fetch;
   private readonly rpcPath: string;
   private readonly changesPath: string;
+  private readonly extraHeaders?: Record<string, string> | (() => Record<string, string>);
 
   constructor(
     private readonly baseUrl: string,
@@ -30,12 +33,18 @@ export class HttpTransport implements Transport {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.rpcPath = options.rpcPath ?? "/rpc";
     this.changesPath = options.changesPath ?? "/changes";
+    this.extraHeaders = options.headers;
+  }
+
+  private resolveHeaders(): Record<string, string> {
+    if (!this.extraHeaders) return {};
+    return typeof this.extraHeaders === "function" ? this.extraHeaders() : this.extraHeaders;
   }
 
   async request(op: WireRequest, _ctx: Context): Promise<WireResponse> {
     const response = await this.fetchImpl(this.baseUrl + this.rpcPath, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...this.resolveHeaders(), "content-type": "application/json" },
       body: JSON.stringify(op)
     });
     return (await response.json()) as WireResponse;
@@ -50,7 +59,11 @@ export class HttpTransport implements Transport {
   private async stream(signal: AbortSignal, onEvent: (event: unknown) => void, schema: WireRequest["schema"]): Promise<void> {
     try {
       const response = await this.fetchImpl(this.baseUrl + this.changesPath, {
-        headers: { accept: "text/event-stream", ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}) },
+        headers: {
+          ...this.resolveHeaders(),
+          accept: "text/event-stream",
+          ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {})
+        },
         signal
       });
       if (!response.ok) return; // refused (a stale client) or unavailable: no events to deliver
