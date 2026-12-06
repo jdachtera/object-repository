@@ -319,7 +319,7 @@ async function findOrCreateCounter(backend: Backend) {
   await counters.upsert(eq("generator", "Increment"), { setOnInsert: { content: "0" } });
   return { rows: await counters.all().count(), withGenerator: await counters.all().filter(eq("generator", "Increment")).count() };
 }
-it.fails("BUG zammad-11: Mongo upsert copies the match's equality fields into the new row, other engines don't", async () => {
+it("BUG zammad-11: Mongo upsert copies the match's equality fields into the new row, other engines don't", async () => {
   const { reference, engine } = await both("Mongo", findOrCreateCounter);
   expect(engine).toEqual(reference);
 });

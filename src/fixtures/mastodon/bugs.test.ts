@@ -159,10 +159,13 @@ for (const name of ["SQLite", "Mongo"]) {
 // account's first post leaves last_status_at NULL on SQLite (and on Mongo for rows that never had the
 // field). Postgres/MySQL/IndexedDB/pg-mem agree with the reference. Workaround in services.ts:
 // `cmp(coalesce(field, 0), "<", t)`.
+// This case now agrees: `nullable()` carries a schema of its own, so a computed patch into it is read,
+// computed in JS and checked against that schema on every engine (C43). The compiled comparison itself
+// is unchanged — a native patch into a plain `integer()` field, or an `expr` filter, still differs.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch differently from the reference (GREATEST over NULL last_status_at)`, async () => {
+  it(`BUG mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch differently from the reference (GREATEST over NULL last_status_at)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const stats = orm.define({ name: "ma_bug4_account_stats", properties: { statuses_count: integer({ default: 0 }), last_status_at: nullable(integer()) } });

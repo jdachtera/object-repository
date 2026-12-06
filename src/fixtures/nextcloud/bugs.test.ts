@@ -126,7 +126,7 @@ for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
 // Plain-`it` run: received `creation_time: undefined` / isNull [5], expected 0 / [].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`nextcloud-3: a row inserted by upsert() lacks the property defaults [${name}]`, async (ctx) => {
+  it(`nextcloud-3: a row inserted by upsert() lacks the property defaults [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const { nc } = await emptyNextcloud(backend);
       await nc.filecacheExtended.upsert(eq("fileid", 5), { set: { upload_time: T }, setOnInsert: { fileid: 5 } });
@@ -149,7 +149,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // Plain-`it` run: "MongoServerError: Updating the path 'upload_time' would create a conflict at
 // 'upload_time'".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-4: upsert with a field in both set and setOnInsert throws [Mongo]", async (ctx) => {
+it("nextcloud-4: upsert with a field in both set and setOnInsert throws [Mongo]", async (ctx) => {
   await agrees("Mongo", () => ctx.skip(), async (backend) => {
     const { nc } = await emptyNextcloud(backend);
     const setExtensionValues = (fileid: number, values: { upload_time: number }) =>
@@ -185,7 +185,7 @@ it.fails("nextcloud-5: usersInGroup ORDER BY uid pages differently on live Postg
 // Plain-`it` run: expected [ [ 5, 1765000000 ] ], received [].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`nextcloud-6: setExtensionValues' upsert ignores the uuid given in setOnInsert [${name}]`, async (ctx) => {
+  it(`nextcloud-6: setExtensionValues' upsert ignores the uuid given in setOnInsert [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const { nc } = await emptyNextcloud(backend);
       await nc.filecacheExtended.upsert(eq("fileid", 5), { set: { upload_time: T }, setOnInsert: { uuid: "5", fileid: 5, creation_time: 0 } });

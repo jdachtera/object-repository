@@ -271,7 +271,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received { byId: null, … } vs { byId: "comments_enabled", … }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["SQLite", "Mongo"]) {
-    it.fails(`ghost-8 BUG: a setting upserted with an application-minted ObjectId gets a different id [${name}]`, async (ctx) => {
+    it(`ghost-8 BUG: a setting upserted with an application-minted ObjectId gets a different id [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const { g } = await ghost(backend);
         const id = objectId(NOW, 0x5e7);

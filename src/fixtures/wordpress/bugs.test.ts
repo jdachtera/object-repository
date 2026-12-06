@@ -152,7 +152,7 @@ it.fails("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, n
 // and a later `get(n)` finds nothing.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG: upsert() ignores the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
+  it(`BUG: upsert() ignores the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       await wp.options.upsert(eq("option_name", "siteurl"), {

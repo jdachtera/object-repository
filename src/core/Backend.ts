@@ -414,6 +414,11 @@ export function isMultiPatching(backend: object): backend is MultiPatchingBacken
  * `upsert: true`). `set` applies on both insert and update; `setOnInsert` only on insert. A store
  * that can do this race-free implements it; otherwise the Repository falls back to read-then-write
  * (correct, but not atomic). Records are the stored JSON form.
+ *
+ * `setOnInsert` is the whole record an insert creates — its `uuid`, the match's equality fields,
+ * defaults, empty relations — less the fields in `set`, which never repeat there: the new record is
+ * `{ ...setOnInsert, ...set }`, nothing taken from `where` (Mongo's server copies the filter's equality
+ * fields into an upserted document; `setOnInsert` already holds the declared ones).
  */
 export interface UpsertingBackend {
   upsert(

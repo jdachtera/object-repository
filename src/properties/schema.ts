@@ -60,6 +60,9 @@ function builtin<Output>(
   };
 }
 
+/** Whether `schema` is one of the built-ins below (the default of `text()`, `integer()`, …). */
+export const isBuiltinSchema = (schema: StandardSchemaV1): boolean => schema["~standard"].vendor === "orm-builtin";
+
 export const stringSchema = (): StandardSchemaV1<unknown, string> =>
   builtin((v): v is string => typeof v === "string", "Expected a string");
 

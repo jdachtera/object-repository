@@ -75,50 +75,66 @@ describe("gitea bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // gitea-2 · A computed write (`patch`/`patchWhere` with a value expression) into an `integer()` column is
-  // neither validated nor coerced, so a non-integer result has three different fates: the reference, SQLite,
-  // IndexedDB and Mongo store 66.66666666666667 in the integer column; MySQL rounds it to 67 (BIGINT
-  // assignment); Postgres and pg-mem refuse the whole UPDATE ("invalid input syntax for type bigint"). A
-  // literal `set` is validated (`integer()`'s schema rejects 66.6); `setExpr` skips `encodePatchOps`'
-  // validation and the SQL backends bind the computed result into a BIGINT column. Gitea:
+  // gitea-2 · A computed write (`patch`/`patchWhere` with a value expression) into an `integer()` column was
+  // neither validated nor coerced, so a non-integer result had three different fates: the reference, SQLite,
+  // IndexedDB and Mongo stored 66.66666666666667 in the integer column; MySQL rounded it to 67 (BIGINT
+  // assignment); Postgres and pg-mem refused the whole UPDATE ("invalid input syntax for type bigint"). A
+  // literal `set` is validated (`integer()`'s schema rejects 66.6); `setExpr` skipped `encodePatchOps`'
+  // validation and the SQL backends bound the computed result into a BIGINT column. Gitea:
   // UpdateMilestoneCounters' `completeness = 100*num_closed_issues/(CASE WHEN num_issues > 0 THEN num_issues
   // ELSE 1 END)` — integer division in every Gitea database (2 of 3 closed → 66); `div` is float division by
-  // design, so the literal port writes 66.67/67/error. Expected: one outcome on every engine (reject a
-  // non-integer for an integer() column, or truncate it consistently). Confirmed as plain `it`s: "expected
-  // false to be true" (reference: Number.isInteger(66.666…)), "expected 67 to be 66.66666666666667" (MySQL),
-  // and 'invalid input syntax for type bigint: "66.66666666666667"' (Postgres).
-  async function completenessAfterPatch(backend: Backend): Promise<number> {
+  // design, so the literal port writes 66.67/67/error. Expected, and now the case: one outcome on every engine —
+  // the computed value is held to the field's schema like a literal, so 66.67 is refused with "Expected an
+  // integer" and nothing is written (the reference was wrong to store it). Confirmed as plain `it`s before the
+  // fix: "expected false to be true" (reference: Number.isInteger(66.666…)), "expected 67 to be
+  // 66.66666666666667" (MySQL), and 'invalid input syntax for type bigint: "66.66666666666667"' (Postgres).
+  async function completenessAfterPatch(backend: Backend): Promise<{ outcome: string; stored: number }> {
     const orm = new RepositoryManager({ backend });
     const milestones = orm.define({ name: "gt_milestone", properties: { id: integer(), is_closed: boolean(), num_issues: integer(), num_closed_issues: integer(), completeness: integer() } });
     await orm.ready();
     milestones.save(milestones.createInstance({ uuid: "1", id: 1, is_closed: false, num_issues: 3, num_closed_issues: 2, completeness: 33 }));
     await milestones.persist();
-    await milestones.patchWhere(eq("id", 1), {
-      completeness: cond(
-        allOf(cmp(field("is_closed"), "=", true), cmp(field("num_issues"), "=", 0)),
-        100,
-        div(mul(100, field("num_closed_issues")), cond(cmp(field("num_issues"), ">", 0), field("num_issues"), 1))
-      )
-    });
+    let outcome = "written";
+    try {
+      await milestones.patchWhere(eq("id", 1), {
+        completeness: cond(
+          allOf(cmp(field("is_closed"), "=", true), cmp(field("num_issues"), "=", 0)),
+          100,
+          div(mul(100, field("num_closed_issues")), cond(cmp(field("num_issues"), ">", 0), field("num_issues"), 1))
+        )
+      });
+    } catch (error) {
+      outcome = `refused: ${(error as Error).name}: ${(error as Error).message}`;
+    }
     const fresh = new RepositoryManager({ backend }).define({ name: "gt_milestone", properties: { completeness: integer() } });
-    return (await fresh.get("1"))!.completeness;
+    return { outcome, stored: (await fresh.get("1"))!.completeness };
   }
 
-  it.fails("gitea-2: a computed patch stores 66.666… in an integer() column [reference]", async () => {
-    expect(Number.isInteger(await completenessAfterPatch(engines.reference()))).toBe(true);
+  const refused = { outcome: "refused: ValidationError: Expected an integer", stored: 33 };
+
+  it("gitea-2: a computed patch of 66.666… into an integer() column is refused [reference]", async () => {
+    expect(await completenessAfterPatch(engines.reference())).toEqual(refused);
   });
 
-  it.fails("gitea-2: the same computed patch is rounded to 67 on MySQL (reference stores 66.666…) [MySQL]", async (context) => {
+  it("gitea-2: the same computed patch is refused, not rounded to 67 [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
-    expect(await completenessAfterPatch(backend)).toBe(200 / 3);
+    expect(await completenessAfterPatch(backend)).toEqual(refused);
   });
 
-  it.fails("gitea-2: the same computed patch is refused by Postgres [Postgres]", async (context) => {
+  it("gitea-2: the same computed patch is refused by the schema, not by the database [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
-    await expect(completenessAfterPatch(backend)).resolves.toBeTypeOf("number");
+    expect(await completenessAfterPatch(backend)).toEqual(refused);
   });
+
+  for (const engine of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Mongo"]) {
+    it(`gitea-2: the same computed patch is refused [${engine}]`, async (context) => {
+      const backend = await open(engine);
+      if (!backend) return context.skip();
+      expect(await completenessAfterPatch(backend)).toEqual(refused);
+    });
+  }
 
   // The workaround the port uses (and the integer division Gitea means): truncate via `x - x % n`, which every
   // engine but pg-mem (no trunc(): osticket-9) computes to a whole number — shown on the reference and MySQL.

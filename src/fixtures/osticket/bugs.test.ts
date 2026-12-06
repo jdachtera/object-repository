@@ -218,7 +218,7 @@ async function cdataUpserts(backend: Backend) {
   await m.ticketCdata.upsert(eq("ticket_id", 9), { set: { subject: "nine again" } });
   return (await m.ticketCdata.all().list()).map((row) => [row.ticket_id ?? null, row.subject]).sort();
 }
-it.fails("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields, the reference does not", async (context) => {
+it("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields, the reference does not", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   expect(await cdataUpserts(backend)).toEqual(await cdataUpserts(engines.reference()));
 });
