@@ -33,7 +33,7 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
 import type { AggregatePlan, AggregateResultRow, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
 import { compileAggregate, compileWhere, compileWindow } from "./compile.ts";
 import { encodeValue, fieldTypeOfColumn, MYSQL_INDEX_PREFIX, MYSQL_PREFIXED_TYPES, OVERFLOW_COLUMN, physicalIndexName, type SqlDialect } from "./dialect.ts";
@@ -565,7 +565,7 @@ export class SqlBackend
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
-    const agg = this.schemas.has(plan.model) ? compileAggregate(plan, this.dialect) : null;
+    const agg = this.schemas.has(plan.model) ? compileAggregate(plan, this.dialect, this.columnTypes(plan.model)) : null;
     if (where && agg) {
       const sql = this.dialect.finalize(
         `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`
@@ -573,7 +573,7 @@ export class SqlBackend
       const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
-        values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, Number(row[`a${i}`] ?? 0)]))
+        values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
     }
     const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
@@ -1100,6 +1100,25 @@ function decodeValue(type: string, value: unknown): JsonValue {
 }
 
 /** Coerce filter params to driver-bindable values (booleans → 1/0, objects → JSON text). */
+/**
+ * An aggregate column's value, as `compileAggregate`'s `finish` says: the column itself (0 for an empty
+ * group); a group's values summed or averaged with the reference's compensated sum — Postgres hands back
+ * an array (an int8 or numeric one as strings), MySQL a JSON array; or an exact `SUM` over a `COUNT`.
+ */
+function finishAggregate(op: string, finish: "values" | "ratio" | undefined, row: Record<string, unknown>, i: number): number {
+  const raw = row[`a${i}`];
+  if (finish === "ratio") {
+    const count = Number(row[`c${i}`] ?? 0);
+    return count ? Number(raw) / count : 0;
+  }
+  if (finish !== "values") return Number(raw ?? 0);
+  const list = typeof raw === "string" ? (JSON.parse(raw) as unknown[]) : Array.isArray(raw) ? raw : [];
+  const nums = list.map((v) => (typeof v === "string" ? Number(v) : v)).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  if (nums.length === 0) return 0;
+  const sum = compensatedSum(nums);
+  return op === "avg" ? sum / nums.length : sum;
+}
+
 function coerce(params: JsonValue[]): unknown[] {
   return params.map((value) => {
     if (typeof value === "boolean") return value ? 1 : 0;

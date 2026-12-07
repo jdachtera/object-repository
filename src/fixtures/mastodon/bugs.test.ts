@@ -133,7 +133,7 @@ it.fails("BUG mastodon-2: Mongo refuses a second participant set that shares one
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG mastodon-3: ${name} matches eq(array, [...]) (find_or_initialize_by participant_account_ids), the reference never does`, async () => {
+  it(`BUG mastodon-3: ${name} matches eq(array, [...]) (find_or_initialize_by participant_account_ids), the reference never does`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const inbox = orm.define({ name: "ma_bug3_account_conversations", properties: { participant_account_ids: array<string>() } });

@@ -55,6 +55,37 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(w(exists("x"), MY)).toBeNull();
   });
 
+  it("sum/avg stay exact: a non-integer number's values come back, an integer AVG is SUM over COUNT", () => {
+    const columns = new Map([["region", "text"], ["price", "float"], ["qty", "integer"], ["day", "date"]]);
+    const plan: AggregatePlan = {
+      model: "Sale",
+      where: { type: "all" },
+      groupBy: [],
+      aggregates: [
+        { name: "total", op: "sum", value: { type: "field", path: "price" } },
+        { name: "mean", op: "avg", value: { type: "field", path: "price" } },
+        { name: "units", op: "sum", value: { type: "field", path: "qty" } },
+        { name: "perLine", op: "avg", value: { type: "field", path: "qty" } },
+        { name: "lineTotal", op: "sum", value: mul(field("price"), field("qty")).serialize() },
+        { name: "padded", op: "sum", value: { type: "coalesce", operands: [{ type: "field", path: "price" }, { type: "lit", value: null }, { type: "lit", value: 0 }] } },
+        { name: "late", op: "avg", value: { type: "field", path: "day" } },
+        { name: "top", op: "max", value: { type: "field", path: "price" } },
+        { name: "label", op: "sum", value: { type: "field", path: "region" } } // not a number: as before
+      ]
+    };
+    const pg = compileAggregate(plan, PG, columns)!;
+    expect(pg.columns).toBe(
+      `array_agg("price") AS a0, array_agg("price") AS a1, COALESCE(SUM("qty"), 0) AS a2, SUM("qty") AS a3, COUNT("qty") AS c3, ` +
+        `array_agg((COALESCE("price", 0) * COALESCE("qty", 0))) AS a4, array_agg(COALESCE("price", NULL, 0)) AS a5, SUM("day") AS a6, COUNT("day") AS c6, ` +
+        `COALESCE(MAX("price"), 0) AS a7, COALESCE(SUM("region"), 0) AS a8`
+    );
+    expect(pg.finish).toEqual(["values", "values", undefined, "ratio", "values", "values", "ratio"]);
+    expect(compileAggregate(plan, MY, columns)!.columns).toContain("JSON_ARRAYAGG(`price`) AS a0");
+    // Without the column types a field isn't known to be a number: the plain reductions, as before.
+    expect(compileAggregate(plan, PG)!.finish?.slice(0, 4)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(compileAggregate({ ...plan, aggregates: plan.aggregates.slice(0, 4) }, PG)!.finish).toBeUndefined();
+  });
+
   it("aggregate compiles to GROUP BY with COALESCE'd reductions over columns", () => {
     const plan: AggregatePlan = {
       model: "Sale",

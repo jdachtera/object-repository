@@ -90,7 +90,7 @@ it.fails("BUG: live Postgres sorts and range-compares text by the database colla
 // UTF-8) compare code points, so "😀" (U+1F600) sorts AFTER it. IndexedDB and Postgres match the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  it.fails(`BUG: emoji vs U+E000–U+FFFF characters sort by UTF-16 code unit on the reference, by code point here [${name}]`, async (ctx) => {
+  it(`BUG: emoji vs U+E000–U+FFFF characters sort by UTF-16 code unit on the reference, by code point here [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       ["Zebra", "😀 Smileys", "ｱﾆﾒ halfwidth", "日本"].forEach((n, i) =>
@@ -342,7 +342,7 @@ it.fails("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsuppo
 // (app.test.ts pins integer cents as the workaround).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG: SUM over float() differs from the reference in the last bits [${name}]`, async (ctx) => {
+  it(`BUG: SUM over float() differs from the reference in the last bits [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       [0.1, 0.2, 0.3].forEach((price, i) =>

@@ -86,9 +86,10 @@ async function sortedTags(backend: Backend) {
   return (await items.all().sort("name").list()).map((i) => i.name);
 }
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  it.fails(`BUG zammad-2: ${name} orders emoji after U+FF01 (code point), the reference before (UTF-16)`, async () => {
+  // Fixed: the reference orders by code point too (expressions/nodes.ts compareText), so "！bang" first.
+  it(`BUG zammad-2: ${name} orders emoji after U+FF01 (code point), the reference before (UTF-16)`, async () => {
     const { reference, engine } = await both(name, sortedTags);
-    expect(reference).toEqual(["Störung", "vpn", "🔥hot", "！bang"]);
+    expect(reference).toEqual(["Störung", "vpn", "！bang", "🔥hot"]);
     expect(engine).toEqual(reference);
   });
 }
@@ -143,7 +144,7 @@ async function floatSum(backend: Backend) {
   return ta.all().aggregate((a) => ({ s: a.sum("time_unit") }));
 }
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to 0.6, the reference to 0.6000000000000001`, async () => {
+  it(`BUG zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to 0.6, the reference to 0.6000000000000001`, async () => {
     const { reference, engine } = await both(name, floatSum);
     expect(engine).toEqual(reference);
   });

@@ -259,10 +259,49 @@ export interface AggregateSql {
   params: JsonValue[];
   /** Just the group-key params — bound a second time for the trailing GROUP BY expressions. */
   groupParams: JsonValue[];
+  /**
+   * How each aggregate's `a<i>` column becomes its value, parallel to `plan.aggregates` (`finishAggregate`):
+   * absent or `undefined` is the column itself; `"values"` a group's values, summed (or averaged) with
+   * the reference's compensated sum; `"ratio"` an exact `SUM` (`a<i>`) over a `COUNT` (`c<i>`).
+   */
+  finish?: Array<"values" | "ratio" | undefined>;
 }
 
-/** Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down. */
-export function compileAggregate(plan: AggregatePlan, d: SqlDialect): AggregateSql | null {
+/**
+ * What a sum/avg reduces over, as far as the SQL is concerned: `"integer"` for an integer-valued column
+ * (`integer()`, `date()` epoch ms), whose `SUM` is exact; `"number"` for any other numeric value, whose
+ * native `SUM`/`AVG` (a plain double sum in scan order) is not; `null` when it can't be told.
+ */
+function numericKind(node: ValueNode, columns?: ReadonlyMap<string, string>): "integer" | "number" | null {
+  switch (node.type) {
+    case "field": {
+      const type = columns?.get(node.path);
+      return type === "integer" || type === "date" ? "integer" : type === "float" ? "number" : null;
+    }
+    case "lit":
+      return typeof node.value === "number" ? "number" : null;
+    case "arith":
+    case "neg":
+      return "number"; // a null operand counts as 0 (`valueSql`), so it is always a number
+    case "coalesce": {
+      const kinds = node.operands.filter((o) => !(o.type === "lit" && o.value === null)).map((o) => numericKind(o, columns));
+      return kinds.length > 0 && kinds.every((kind) => kind !== null) ? "number" : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down.
+ *
+ * `sum`/`avg` must equal the reference's compensated sum (`compensatedSum`), and Postgres and MySQL add
+ * plainly in scan order (0.1 + 0.2 + 0.3 is 0.6000000000000001 there). With `columns` (the model's column
+ * types) a sum over a non-integer number returns the group's values instead (`array_agg` /
+ * `JSON_ARRAYAGG`) for the backend to sum; an integer `SUM` stays (exact), and an integer `AVG` becomes
+ * that exact `SUM` over a `COUNT`, divided by the backend (MySQL's own `AVG` keeps four decimals).
+ */
+export function compileAggregate(plan: AggregatePlan, d: SqlDialect, columns?: ReadonlyMap<string, string>): AggregateSql | null {
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
   const groupCols: string[] = [];
@@ -275,6 +314,7 @@ export function compileAggregate(plan: AggregatePlan, d: SqlDialect): AggregateS
   }
   const aggParams: JsonValue[] = [];
   const aggCols: string[] = [];
+  const finish: Array<"values" | "ratio" | undefined> = [];
   for (let i = 0; i < plan.aggregates.length; i++) {
     const agg = plan.aggregates[i]!;
     if (agg.op === "count") {
@@ -289,10 +329,23 @@ export function compileAggregate(plan: AggregatePlan, d: SqlDialect): AggregateS
       aggCols.push(`COUNT(DISTINCT ${v.sql}) AS a${i}`);
       continue;
     }
+    const kind = agg.op === "sum" || agg.op === "avg" ? numericKind(agg.value!, columns) : null;
+    if (kind === "number") {
+      aggCols.push(`${d.name === "mysql" ? "JSON_ARRAYAGG" : "array_agg"}(${v.sql}) AS a${i}`);
+      finish[i] = "values";
+      continue;
+    }
+    if (kind === "integer" && agg.op === "avg") {
+      aggParams.push(...v.params); // the value appears twice
+      aggCols.push(`SUM(${v.sql}) AS a${i}, COUNT(${v.sql}) AS c${i}`);
+      finish[i] = "ratio";
+      continue;
+    }
     aggCols.push(`COALESCE(${AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
   }
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : "";
-  return { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...groupParams, ...aggParams], groupParams };
+  const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...groupParams, ...aggParams], groupParams };
+  return finish.length ? { ...sql, finish } : sql;
 }
 
 const WINDOW_FN: Record<WindowFnKind, string> = { rowNumber: "ROW_NUMBER()", rank: "RANK()", denseRank: "DENSE_RANK()" };

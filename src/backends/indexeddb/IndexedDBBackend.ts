@@ -179,10 +179,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       return range ? { index: indexName(node.property), range } : null;
     }
     if (node.type === "between" && indexed.has(node.property)) {
-      return {
-        index: indexName(node.property),
-        range: this.keyRange.bound(node.lowerEnd as IDBValidKey, node.upperEnd as IDBValidKey, false, false)
-      };
+      const range = boundFor(node.lowerEnd, node.upperEnd, this.keyRange);
+      return range ? { index: indexName(node.property), range } : null;
     }
     return null;
   }
@@ -560,10 +558,8 @@ class IndexHintVisitor implements ExpressionVisitor<IndexHint | null> {
 
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): IndexHint | null {
     if (!this.indexed.has(property)) return null;
-    return {
-      index: indexName(property),
-      range: this.keyRange.bound(lowerEnd as IDBValidKey, upperEnd as IDBValidKey, false, false)
-    };
+    const range = boundFor(lowerEnd, upperEnd, this.keyRange);
+    return range ? { index: indexName(property), range } : null;
   }
 
   // `in`/`contains`/`or`/`not`/`expr` aren't a single contiguous range — fall back to a scan.
@@ -615,11 +611,32 @@ function indexName(property: string): string | null {
   return property === "uuid" ? null : property;
 }
 
+/**
+ * Whether an index range bounded by `value` selects what the reference does. IndexedDB orders string
+ * keys by UTF-16 code unit, the reference (like every other store) by code point; the two orders agree
+ * against a bound with no code unit at or above 0xD800 (surrogates and U+E000–U+FFFF), so a bound with
+ * one gets no index range — the store is scanned and `scan()` filters it exactly.
+ */
+function orderedLikeTheReference(value: unknown): boolean {
+  return typeof value !== "string" || !/[\uD800-\uFFFF]/.test(value);
+}
+
+/** `IDBKeyRange.bound` over `[lowerEnd, upperEnd]`, or `null` where it can't stand for `between`. */
+function boundFor(lowerEnd: JsonValue, upperEnd: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  if (!orderedLikeTheReference(lowerEnd) || !orderedLikeTheReference(upperEnd)) return null;
+  try {
+    return keyRange.bound(lowerEnd as IDBValidKey, upperEnd as IDBValidKey, false, false);
+  } catch {
+    return null; // a lower end above the upper (DataError): it matches nothing, which the scan finds
+  }
+}
+
 function rangeFor(
   comparator: Comparator,
   value: IDBValidKey,
   keyRange: typeof IDBKeyRange
 ): IDBKeyRange | null {
+  if (comparator !== "=" && !orderedLikeTheReference(value)) return null;
   switch (comparator) {
     case "=":
       return keyRange.only(value);

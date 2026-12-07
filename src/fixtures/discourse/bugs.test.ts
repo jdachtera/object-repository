@@ -169,7 +169,7 @@ describe("discourse bugs", () => {
     return (await options.all().filter(eq("theme_ids", [3])).list()).map((o) => o.user_id);
   };
   for (const name of ["reference", "IndexedDB", "Postgres", "MySQL"]) {
-    it.fails(`discourse-3: UserOption.where(theme_ids: [3]) matches nothing [${name}]`, async (context) => {
+    it(`discourse-3: UserOption.where(theme_ids: [3]) matches nothing [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await themeOptionsOn(backend)).toEqual([2]);

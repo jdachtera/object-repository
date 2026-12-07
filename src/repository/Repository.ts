@@ -1228,6 +1228,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     switch (node.type) {
       case "nin": {
+        const membership = this.arrayMembership(node);
+        if (membership) return { node: (await this.preprocessWhere(membership)).node, rewritten: true };
         const folded = this.foldComparand(node);
         return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
       }
@@ -1243,6 +1245,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
               `Filter by a stored field, or filter in memory after the query.`
           );
         }
+        const membership = node.type === "in" ? this.arrayMembership(node) : null;
+        if (membership) return { node: (await this.preprocessWhere(membership)).node, rewritten: true };
         const folded = node.type === "contains" ? foldNulComparand(node, this.properties) : this.foldComparand(node);
         if (folded) return { node: folded, rewritten: true };
         // Array-element equality: on a declared `array()` field, `eq(field, scalar)` means "the array
@@ -1299,6 +1303,30 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       default:
         return { node, rewritten: false };
     }
+  }
+
+  /**
+   * `in`/`nin` on a declared `array()` field, spelled as the `eq` each member stands for — so a list
+   * means the same as an `or` of `eq`s on every engine: a scalar member is an element of the array (as
+   * `eq(field, scalar)` is, see `preprocessWhere`), an array member the whole array, exactly and in order
+   * (`eq(field, [...])`), and `nin` is the negation (an absent field matches it). Mongo's `$in` reads a
+   * scalar member as membership, the reference and SQLite compared it with the whole array — so the
+   * same list matched on one engine and not on the others. `null` when the node isn't one of these.
+   *
+   * `nin` is spelled member by member (`!=` an array, not `contains` a scalar), each of which every
+   * engine matches on an absent field, rather than as `not(or(…))`, which SQL evaluates to NULL there.
+   */
+  private arrayMembership(node: Extract<ExpressionNode, { type: "in" | "nin" }>): ExpressionNode | null {
+    if (node.values.length === 0 || node.property.includes(".")) return null;
+    const property = this.properties[node.property] as AnyProperty | undefined;
+    if (property?.kind !== "scalar" || property.type !== "array") return null;
+    const negated = node.type === "nin";
+    const members: ExpressionNode[] = node.values.map((value): ExpressionNode => {
+      if (value === null || Array.isArray(value)) return { type: "compare", property: node.property, comparator: negated ? "!=" : "=", value };
+      const contains: ExpressionNode = { type: "contains", property: node.property, value };
+      return negated ? { type: "not", expression: contains } : contains;
+    });
+    return members.length === 1 ? members[0]! : { type: negated ? "and" : "or", expressions: members };
   }
 
   /**

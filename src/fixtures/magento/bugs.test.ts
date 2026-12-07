@@ -117,13 +117,15 @@ describe("BUG sum/avg of float() money differ between the reference and SQLite/M
     return m.order.all().filter(eq("status", "complete")).aggregate((a) => ({ sum: a.sum("base_grand_total"), avg: a.avg("base_grand_total") }));
   };
 
-  it("reference (naive left-to-right sum)", async () => {
-    expect((await scenario(engines.reference())).sum).toBe(10.1 + 20.2 + 30.3); // 60.599999999999994
+  // Fixed by summing with compensation on the reference (aggregateReduce.ts compensatedSum), as SQLite and
+  // Mongo do; Postgres and MySQL now sum each group's values the same way.
+  it("reference (compensated sum; it was a naive left-to-right sum)", async () => {
+    expect((await scenario(engines.reference())).sum).toBe(60.6); // was 10.1 + 20.2 + 30.3 = 60.599999999999994
   });
-  it.fails("BUG: SQLite sum/avg disagree with the reference", async (ctx) => {
+  it("BUG: SQLite sum/avg disagree with the reference", async (ctx) => {
     expect(await scenario(await open("SQLite", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
   });
-  it.fails("BUG: Mongo sum/avg disagree with the reference", async (ctx) => {
+  it("BUG: Mongo sum/avg disagree with the reference", async (ctx) => {
     expect(await scenario(await open("Mongo", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
   });
 });

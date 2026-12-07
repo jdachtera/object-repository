@@ -13,6 +13,7 @@
 import type { SortKey, JsonObject, JsonValue } from "../core/types.ts";
 import type { WindowPlan, WindowFn } from "../core/QueryPlan.ts";
 import { parseValue } from "./values.ts";
+import { compareText } from "./nodes.ts";
 
 /** Compare two rows by the plan's order keys (nulls first, matching `scan.ts`). Returns -1/0/1. */
 function orderComparator(order: readonly SortKey[]): (a: JsonObject, b: JsonObject) => number {
@@ -33,6 +34,7 @@ function compareForRank(a: JsonValue | undefined, b: JsonValue | undefined): num
   const bn = b === null || b === undefined;
   if (an || bn) return an === bn ? 0 : an ? -1 : 1;
   if (typeof a !== typeof b) return 0;
+  if (typeof a === "string") return compareText(a, b as string); // by code point, as the stores rank
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
