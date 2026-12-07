@@ -761,12 +761,14 @@ function declaresWindow(properties: PropertyMap): boolean {
  * Property names a store keeps for itself, compared without case (MySQL column names ignore it), with
  * what holds them. A property by one of these names collided with the store's own: the columnar SQL
  * stores listed the column twice and provisioning failed, while the reference, SQLite, IndexedDB and
- * Mongo silently made a `uuid` property the record identity (and Mongo dropped `_id` on read).
+ * Mongo silently made a `uuid` property the record identity (and Mongo dropped `_id`, and `__ttl`, on
+ * read).
  */
 const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
   ["uuid", "the record identity, which every store keys records by (set it with createInstance({ uuid }))"],
   ["_extra", "the SQL stores' overflow column for fields without a column of their own (OVERFLOW_COLUMN)"],
   ["_id", "Mongo's document key"],
+  ["__ttl", "the Mongo backend's BSON date copies of a model's TTL fields, which it strips from every read"],
   ...[...RESERVED_RECORD_FIELDS].map((name): [string, string] => [name.toLowerCase(), "the sync layer's bookkeeping on every stored record"])
 ]);
 
