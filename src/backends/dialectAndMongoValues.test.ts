@@ -87,9 +87,9 @@ describe("Mongo value-expression compilation", () => {
   });
 
   it("passes a timezone through to date operators and $dateToString", () => {
-    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: "$t" }, timezone: "Europe/Berlin" } });
+    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: { $toLong: "$t" } }, timezone: "Europe/Berlin" } });
     expect(compile(dateToString(field("t"), "%Y", "UTC"))).toEqual({
-      $dateToString: { format: "%Y", date: { $toDate: "$t" }, timezone: "UTC" }
+      $dateToString: { format: "%Y", date: { $toDate: { $toLong: "$t" } }, timezone: "UTC" }
     });
   });
 

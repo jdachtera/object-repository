@@ -151,7 +151,7 @@ export async function updateEntry(nc: Nextcloud, storage: number, fileid: number
  * keyed on the fileid column. The column defaults (`creation_time`/`upload_time` NOT NULL DEFAULT 0)
  * are spelled out in `setOnInsert` because the native upsert path of SQLite and Mongo does not apply
  * property defaults to the row it inserts (bug nextcloud-3) — and only for the fields `set` doesn't
- * carry, because Mongo rejects a field named in both (bug nextcloud-4).
+ * carry, as Mongo used to reject a field named in both (nextcloud-4, fixed: `set` wins).
  */
 export async function setExtensionValues(nc: Nextcloud, fileid: number, values: { creation_time?: number; upload_time?: number; metadata_etag?: string }) {
   const defaults = Object.fromEntries(Object.entries({ creation_time: 0, upload_time: 0 }).filter(([k]) => !(k in values)));

@@ -541,9 +541,9 @@ ghCase(
 // stored uuid array keeps its order on every engine, so `post.tags` comes back in sort_order order and
 // tags[0] is the primary tag; `tag:[news,tech]` is a relation-path filter (`inList("tags.slug", …)`) the
 // library rewrites into a semi-join. Not used for the main models because (a) `primary_tag:x` needs "the
-// FIRST element is x", and there is no array-index path (QUERY_SURFACE §4), (b) the pivot has its own id and
-// payload, and (c) a relation filter whose target side matches nothing throws on Mongo (BUG ghost-2) — so
-// this case only filters on slugs that exist.
+// FIRST element is x", and there is no array-index path (QUERY_SURFACE §4), and (b) the pivot has its own id
+// and payload. (This case filters only on slugs that exist; a target side that matches nothing threw on Mongo
+// until ghost-2 was fixed, and is covered there.)
 ghCase(
   "SUPPORTED relationToMany as ordered m2m — array order survives every engine, tags.slug relation filter, reorder",
   {
@@ -762,8 +762,8 @@ const membersOrder = (g: GhostModels, where: Expression) => g.members.all().filt
 // with/without an ACTIVE newsletter — Finn counts: his archived digest doesn't matter, his premium does),
 // `search=` (Member.searchQuery: name/email LIKE, ASCII case folding), default order created_at DESC, id DESC
 // with three members imported in the same second (the ObjectId breaks the tie), offset paging + total.
-// (Keyset `page()` over this exact order duplicates/drops members on Mongo — BUG ghost-1 — so the port pages
-// with OFFSET, as Ghost does.)
+// The port pages with OFFSET, as Ghost does. (Keyset `page()` over this exact order duplicated and dropped
+// members on Mongo until ghost-1 was fixed; that pin covers it.)
 ghCase(
   "SUPPORTED members browse — label/status NQL semi-joins, subscribed:true/false, ci search, created_at DESC + id DESC ties, offset page",
   {

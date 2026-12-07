@@ -631,6 +631,13 @@ export class MongoBackend
     return matched;
   }
 
+  /**
+   * One `updateOne` with `upsert: true`: `set` goes to `$set`, `setOnInsert` to `$setOnInsert`. An insert
+   * creates `{ ...setOnInsert, ...set }` and an update applies `set` alone (`UpsertingBackend`), so a field
+   * in both halves is written by `set`. `setOnInsert` may be the whole record an insert creates — its
+   * `uuid` (stored under the identity field) and the match's equality fields included; Mongo seeds an
+   * upserted document from the filter's equality fields too, and `$setOnInsert` writes over them.
+   */
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
     await this.ensure(model);
     const update: Record<string, object> = {};
@@ -645,6 +652,12 @@ export class MongoBackend
       if (at) (from === set ? mappedSet : mappedInsert)[ttlShadow(path)] = at;
       else if (from === set) unsetCopies[ttlShadow(path)] = "";
     }
+    // `set` wins: the server refuses an update naming one path — or a path and one inside it — under two
+    // operators ("Updating the path 'x' would create a conflict at 'x'"), and checks that before it looks
+    // for a match, so an update failed as well as an insert. `$setOnInsert` keeps only the fields `$set` and
+    // `$unset` don't write, compared by stored name (`uuid` is the identity field by then).
+    const written = [...Object.keys(mappedSet), ...Object.keys(unsetCopies)];
+    for (const key of Object.keys(mappedInsert)) if (written.some((path) => overlaps(path, key))) delete mappedInsert[key];
     if (Object.keys(mappedSet).length) update.$set = mappedSet;
     if (Object.keys(mappedInsert).length) update.$setOnInsert = mappedInsert;
     if (Object.keys(unsetCopies).length) update.$unset = unsetCopies;
@@ -973,9 +986,16 @@ export class MongoBackend
 function findOptions(plan: QueryPlan, identity: MongoIdentity): MongoFindOptions {
   const options: MongoFindOptions = {};
   if (plan.order.length) {
-    options.sort = Object.fromEntries(
-      plan.order.map((key) => [key.property === "uuid" ? identity.field : key.property, key.descending ? -1 : 1])
-    );
+    // Sort keys are lexicographic, so a repeated key's first occurrence decides and a later one changes
+    // nothing — as the reference and SQL's ORDER BY have it, and as `page()`'s keyset seek assumes when it
+    // appends `uuid` to a sort already holding it. A document's later key would keep the first one's
+    // position but take its own direction, so each stored field is set once, by its first occurrence.
+    const sort: Record<string, 1 | -1> = {};
+    for (const key of plan.order) {
+      const field = key.property === "uuid" ? identity.field : key.property;
+      if (!(field in sort)) sort[field] = key.descending ? -1 : 1;
+    }
+    options.sort = sort;
   }
   if (plan.paging.start > 0) options.skip = plan.paging.start;
   if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
@@ -1048,6 +1068,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
     const compiled = predicate.compile(new MongoVisitor());
+    // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
+    // matches only an element that is itself a document. Any element will do, so: a non-empty array.
+    if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
     // A predicate on the `value` sentinel targets the *scalar element itself*. `$elemMatch` requires an
     // object, so a bare value (`{value: "de"}` → `"de"`) must be wrapped as `{$eq: "de"}` — a raw
     // `{$elemMatch: "de"}` is rejected by Mongo. An operator body (`{$gt: 5}`) is already valid.
@@ -1086,10 +1109,16 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
     return { [this.prop(property)]: { $regex: textRegexSource(value, mode, caseInsensitive) } };
   }
+  // Mongo refuses an empty `$and` or `$or` ("argument must be a non-empty array"), and the library builds
+  // an empty `or()` itself (a `relationToMany` filter whose target matches nothing). An empty `and()`
+  // matches everything, as `all()` does; an empty `or()` matches nothing: `_id` holds a value in every
+  // document, never one of no values, and the planner answers that without reading a document.
   and(expressions: readonly Expression[]): MongoFilter {
+    if (expressions.length === 0) return {};
     return { $and: expressions.map((expression) => expression.compile(this)) };
   }
   or(expressions: readonly Expression[]): MongoFilter {
+    if (expressions.length === 0) return { _id: { $in: [] } };
     return { $or: expressions.map((expression) => expression.compile(this)) };
   }
   not(expression: Expression): MongoFilter {
@@ -1369,6 +1398,17 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Mongo
   return { $or: [{ $eq: [orNull(l), orNull(r)] }, ordered] };
 }
 
+/**
+ * A stored date (epoch ms) as the BSON date Mongo's date operators take. The driver writes a whole number
+ * that fits in 32 bits as an int — every date within ±24.8 days of 1970-01-01 — and `$toDate` refuses an
+ * int ("Unsupported conversion from int to date"), failing the whole command over one such document; so
+ * `$toLong` first, which takes an int, long, double or decimal (truncating a fraction toward zero, as a
+ * JS Date does) and passes null and missing through.
+ */
+function toMongoDate(operand: ValueExpr): MongoExpr {
+  return { $toDate: { $toLong: operand.compile(MONGO_VALUES) } };
+}
+
 /** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */
 const MONGO_VALUES: ValueVisitor<MongoExpr> = {
   field: (path) => `$${path}`,
@@ -1392,14 +1432,14 @@ const MONGO_VALUES: ValueVisitor<MongoExpr> = {
     return compiled.reduceRight((rest, head) => ({ $ifNull: [head, rest] }));
   },
   datepart: (part, operand, timezone) => {
-    // Stored as epoch ms → `$toDate` rehydrates a Date; the date operators default to UTC, and Mongo's
+    // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
     // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
     // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-    const date = { $toDate: operand.compile(MONGO_VALUES) };
+    const date = toMongoDate(operand);
     return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
   },
   datestring: (format, operand, timezone) => ({
-    $dateToString: { format, date: { $toDate: operand.compile(MONGO_VALUES) }, ...(timezone ? { timezone } : {}) }
+    $dateToString: { format, date: toMongoDate(operand), ...(timezone ? { timezone } : {}) }
   }),
   vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => ({ $and: operands.map((operand) => operand.compile(MONGO_VALUES)) }),

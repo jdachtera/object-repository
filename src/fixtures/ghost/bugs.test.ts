@@ -67,7 +67,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received pages [["m7","m6","m5"],["m1","m2","m3"],["m1","m2"]] vs the
   // reference's [["m7","m6","m5"],["m4","m3","m2"],["m1"]]; idDesc likewise out of order.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-1 BUG: keyset page() over `created_at DESC, id DESC` (and `id DESC`) duplicates and skips members [Mongo]", async (ctx) => {
+  it("ghost-1 BUG: keyset page() over `created_at DESC, id DESC` (and `id DESC`) duplicates and skips members [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       const orm = new RepositoryManager({ backend });
       const members = orm.define({ name: "gh_members", properties: { email: text(), created_at: date() } });
@@ -108,7 +108,7 @@ describe("ghost bugs", () => {
   // an `or()` of zero terms.
   // Confirmed as a plain `it`: "$or argument must be a non-empty array" (MongoServerError).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-2 BUG: `tag:<missing>` through a relationToMany filter (and or()/and() with no terms) throws on Mongo", async (ctx) => {
+  it("ghost-2 BUG: `tag:<missing>` through a relationToMany filter (and or()/and() with no terms) throws on Mongo", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       type Tag = { uuid: string; slug: string };
       const orm = new RepositoryManager({ backend });

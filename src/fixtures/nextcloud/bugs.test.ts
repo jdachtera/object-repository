@@ -149,7 +149,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // Plain-`it` run: "MongoServerError: Updating the path 'upload_time' would create a conflict at
 // 'upload_time'".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-4: upsert with a field in both set and setOnInsert throws [Mongo]", async (ctx) => {
+it("nextcloud-4: upsert with a field in both set and setOnInsert throws [Mongo]", async (ctx) => {
   await agrees("Mongo", () => ctx.skip(), async (backend) => {
     const { nc } = await emptyNextcloud(backend);
     const setExtensionValues = (fileid: number, values: { upload_time: number }) =>

@@ -337,7 +337,7 @@ describe("discourse bugs", () => {
     const byDay = await users.all().groupByExpr(dateToString(field("date_of_birth"), "%m-%d"), (a) => ({ n: a.count() }));
     return { byMonth: byMonth.map((g) => [Number(g.key), g.n]).sort((a, b) => a[0]! - b[0]!), byDay: byDay.map((g) => String(g.key)).sort() };
   };
-  it.fails("discourse-9: birthdays grouped by month fail when a date_of_birth is within 24.8 days of the epoch [Mongo]", async (context) => {
+  it("discourse-9: birthdays grouped by month fail when a date_of_birth is within 24.8 days of the epoch [Mongo]", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
     expect(await birthdays(backend)).toEqual({ byMonth: [[1, 2], [12, 1]], byDay: ["01-10", "01-12", "12-20"] });
