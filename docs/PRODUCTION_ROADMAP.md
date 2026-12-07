@@ -380,23 +380,16 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
         Checked at runtime, not in the type: `transaction()` on a batching backend and
         `migrate()`/`rollback()` refuse a backend without it. `SyncBackend` gained `discardPending`, and
         `RemoteBackend` reports its own writes when its transport has no push (`backendContract.test.ts`).
-- [ ] **Bugs found while fixing the fixture findings, not yet fixed.** Each was seen while fixing a
-      neighbouring bug and is outside the clusters fixed in this release:
-  - [ ] Postgres: `groupByExpr`/`groupByMany` over an expression with a bound text parameter
-        (`concat(field("label"), "!")`) throws "must appear in the GROUP BY clause": `compileAggregate`
-        repeats the key in GROUP BY with fresh placeholders. GROUP BY ordinal positions, as SQLite does.
-  - [ ] SQLite/D1: date parts of a pre-1970 instant with a non-zero millisecond part land one second
-        late (`(x) / 1000` is integer division); `/ 1000.0` fixes it.
-  - [ ] SQL: `not(eq(field, x))` drops rows where the field is absent (NOT over NULL), where the
-        reference keeps them; `neq` is right. Also `negate(field(flag))` over a null flag.
-  - [ ] SQLite: `select()` returns boolean fields as 1/0, and `select()` computed fields evaluate over
-        decoded instances, so `cmp(field("due"), "<", ms)` over a `date()` there is never true.
-  - [ ] Mongo: a pipeline-form update (a patch with a `setExpr`) drops `push`/`addToSet`/`pull` ops in
-        the same patch; `$eq` with an array also matches a stored array holding it as an element.
-  - [ ] IndexedDB: a unique index over an `array()` holding a non-key element (a boolean, null or
-        object) isn't enforced at all.
-  - [ ] Cross-process cache staleness (a second process's `list()`/`get()` keep serving rows another
-        process changed): an open design decision, pinned as `it.fails` by osticket-1 and zammad-12.
+- [ ] **Open bugs** ([OPEN_BUGS.md](OPEN_BUGS.md)). An independent review of the fixture-bug fixes found
+      64 more bugs, each reproduced twice and listed with a failing test: 11 high, 24 introduced by
+      those fixes. The list also carries the three bugs recorded before the review, and the
+      neighbouring bugs the fixes noted but left alone.
+- [ ] **What real applications need that the library can't express** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)):
+      21 gaps from the ten application fixtures, grouped by how much they matter. Atomic `inc` and
+      guarded patches on Postgres/MySQL, and the full-table read behind one uncompilable condition,
+      come first.
+- [ ] **Cross-process cache staleness** (a second process's `list()`/`get()` keep serving rows another
+      process changed): an open design decision, pinned as `it.fails` by osticket-1 and zammad-12.
 - [ ] **Cloud database compatibility** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4). A MongoBackend
       option to drop the `$type` partial filter on unique indexes (DocumentDB and Firestore's MongoDB
       compatibility reject it), a Turso/libSQL preset, and a way to override `transactionalDdl`

@@ -1,0 +1,71 @@
+# What real applications need that object-repository doesn't do yet
+
+We ported the core schema and queries of 10 open-source applications into cross-engine fixtures under
+`src/fixtures/`: WordPress, Magento, Redmine, osTicket, Zammad, Discourse, Mastodon, Nextcloud, Gitea
+and Ghost. Each fixture runs every operation on all six engines (SQLite, IndexedDB, pg-mem, Postgres,
+MySQL, Mongo) and requires the same result as the in-memory reference.
+
+The port found two kinds of problem:
+
+- **Bugs**, where an engine gave a different answer from the reference, or the library broke its own
+  contract. They were verified independently and fixed, each with a regression test; see each
+  fixture's README. A later review of those fixes found more bugs, listed in
+  [OPEN_BUGS.md](OPEN_BUGS.md).
+- **Gaps**, where an application needs something the library has no way to express. Each gap below was
+  checked by a design review against the code. Its "what it would take" estimate comes from that
+  review, and assumes the tests run on every engine.
+
+This page lists the gaps, grouped by how much they matter, so we can decide which to build.
+
+## Correctness under concurrency, and silent behaviour: recommended next
+
+These affect applications that work correctly today on one process and one connection, then break in
+production.
+
+| Gap | Apps | What it would take |
+|---|---|---|
+| **Atomic `inc` and guarded patch on Postgres/MySQL/IndexedDB/in-memory.** `SqlBackend` has no native `patch`/`patchMany`, so `patch(uuid, { qty: inc(-1) })` and a `where`-guarded patch are read, then write. Concurrent writers lose increments (live Postgres lost 2 of 5 concurrent `inc(-1)`), and an optimistic lock (`lock_version`) lets two writers win. | Magento, Discourse, Nextcloud, Redmine, Mastodon | About a week. One `UPDATE … SET x = x + ? WHERE <guard>` on SQL (JSON ops for `_extra` fields), one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
+| **Caches don't see other processes' writes.** A repository's result cache and identity map are refreshed only by its own process's change feed. Over a shared Postgres, MySQL or Mongo, a second app instance keeps serving rows another instance changed, and a CAS retry loop on a stale row never ends. | osTicket, Zammad (and any multi-instance server) | Prototyped in about 15 lines: a `sharedStore` capability on SQL/Mongo that makes `list()` and `get()` read through to the store (object identity stays). The decision is the default: correctness (read through) versus today's cache hits. An opt-in cross-process feed (LISTEN/NOTIFY, change streams) can bring caching back later. |
+| **One uncompilable condition makes a SQL query read the whole table.** `compileWhere` is all or nothing. A `startsWith` value containing `_` or `%`, a case-insensitive match, or equality on a `boolean()` turns the whole query into `SELECT *` filtered in memory, with no warning. The results are right; the cost isn't. | Nextcloud | 1–2 days. Compile the parts that can be compiled as a superset `WHERE`, and re-check in memory, as `scan()` already does. |
+| **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, Mongo; SQLite until it got a real `transaction()`). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
+| **No portable insert-if-absent, and no single unique-violation error.** `create({ onConflict })` works only on in-memory and SQLite. Elsewhere `save()` with a natural uuid silently overwrites. | Magento, Zammad, Nextcloud, Gitea | 1–2 weeks: `insertOnly` on Postgres, MySQL, Mongo and IndexedDB, and `UniqueConstraintError` from every engine. |
+
+## Common application features
+
+| Gap | Apps | What it would take |
+|---|---|---|
+| **Nullable scalars.** `date()`, `integer()` and `text()` refuse `null`, and the model types have no `null`. Apps clear dates and ids all the time. | osTicket, Zammad, Ghost, Mastodon | 1–2 days: `{ nullable: true }` on each factory, and `null` read back the same on every engine. |
+| **Delete by filter.** There is `patchWhere` but no `removeWhere`, and relations have no cascades. | 8 of 10 | 1–2 days for `removeWhere`; 1–2 weeks for `ON DELETE CASCADE / SET NULL` on relations. |
+| **Sequences and increment-and-return.** No auto-increment, no `UPDATE … RETURNING`, no row lock. | 6 of 10 | 2–3 weeks, after atomic patch: `patch(…, { returning })` from the same statement, plus a `sequence()` helper. |
+| **Case-insensitive equality, unique keys and ordering.** No `lower()`, no expression index. | 9 of 10 | 1–2 days for an ASCII `lower()`/`upper()` value expression; 1–2 weeks for case-insensitive unique keys (a maintained shadow column). |
+| **Sort by an expression, and choosing where NULLs go.** `sort()` takes field names only, and NULLs always sort first ascending. | 7 of 10 | About 1–1.5 weeks, including keyset paging over expressions. |
+| **Cast text to a number** (EAV values: `meta_value_num`, custom fields). | WordPress, Redmine, Discourse | 1–2 days for `toNumber()`/`toInt()`; sorting by it needs the item above. |
+| **64-bit integers.** `integer()` is exact only to 2^53. | 6 of 10 | 1–2 days for ids as validated strings (now that unsafe integers are refused and `scalar()` filters work on SQL); 1–2 weeks for a native `bigint()` type. |
+| **Exact decimals for money.** | WordPress, Magento, Zammad | 3–5 days for a scaled-integer `decimal({ scale })`; 2–3 weeks for native `numeric`/`decimal`/Decimal128. |
+| **`min`/`max`/`sum` of nothing is `0`, not `null`.** | Redmine | 1–2 days, opt in per aggregate (`{ empty: null }`), so today's results don't change. |
+| **Reading soft-deleted rows through `get()` and relations.** | osTicket | Half a day to a day: `includeDeleted` on `get`/`getMany` and per relation. |
+
+## Larger extensions to the query model
+
+| Gap | Apps | What it would take |
+|---|---|---|
+| **Joins, correlated `EXISTS`, anti-joins, `HAVING`.** Today every join is one query per table, joined by IN-lists in the app. | 7 of 10 | In phases: same-backend subquery for relation filters (days), correlated semi/anti-joins (1–2 weeks), `HAVING` with order and limit on aggregates (2–3 days). |
+| **Recursive queries for trees and threads.** | Discourse, Mastodon, Ghost | 3–5 weeks in all, a `$graphLookup`-shaped `recurse()` stage; an in-memory version first (3–5 days). |
+| **Non-numeric aggregates and per-group rows** (string `MAX`, `array_agg`, top-N per group). | osTicket, Mastodon | 3–5 days for typed `min`/`max`/`first`/`push`; 2–4 days for a QUALIFY-style filter on `windowed()`. |
+| **String functions in value expressions** (`substr`, `strLen`, `replaceAll`, `md5`), for set-based subtree moves. | Magento, Nextcloud | 2–4 days, plus 1–2 for `md5`. |
+| **Bitwise flags.** | osTicket, Nextcloud | Half a day for `hasBits`-style builders over the existing `mod()`; 2 days for native operators. |
+| **Dotted-path updates inside `embedded()` values.** | Discourse | 2–4 days; meanwhile, refuse dotted keys in `patch` instead of mishandling them (half a day). |
+| **Conditional insert** (insert only if another row exists). | Mastodon | 2–4 days. |
+| **Unicode and accent-insensitive text matching** (documented as ASCII only). | 5 of 10 | 1–2 days to scan with Unicode folding; 1–2 weeks to push it down with a folded shadow column. |
+| **Full-text search with ranking** (documented as out of scope; `orm.raw` per engine). | Magento, osTicket, Discourse, Mastodon | About a day to give SQLite `raw()` and document a per-engine recipe; 2–4 weeks for a portable `textSearch()`. |
+
+## Not gaps after all
+
+Three fixture findings were expressible with what exists. The fixtures should be relabelled as
+supported:
+
+- integer division and `floor`, as `div(sub(a, mod(a, b)), b)`; a named `idiv()` would only be sugar;
+- zoned date bucketing on SQLite, written as Magento itself writes it (a `switchExpr` over the time
+  zone's DST transitions);
+- Magento's counter update, as `patchWhere(…, inc(±n))`. Instance edits across overlapping queries
+  don't compose: `list()` refreshes cached instances in place. The docs should say so.

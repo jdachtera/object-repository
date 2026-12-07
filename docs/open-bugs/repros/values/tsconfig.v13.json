@@ -1,0 +1,1 @@
+{ "extends": "../../tsconfig.json", "compilerOptions": { "rootDir": "..", "noUnusedLocals": false }, "include": ["./valuesVerified.test.ts"] }

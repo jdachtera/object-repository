@@ -595,5 +595,8 @@ over an asynchronous, batch-only one on the edge — `new D1Backend(env.DB)` is 
 **Cloudflare D1** (async binding style + `db.batch` for atomic writes), the same way `PostgresBackend`
 / `MySqlBackend` are presets over `SqlBackend`. See `ARCHITECTURE.md` for the design,
 [`docs/CLOUD_DATABASES.md`](./docs/CLOUD_DATABASES.md) for which managed cloud databases work with which
-backend (and what a DynamoDB backend would take), and
-[`docs/PRODUCTION_ROADMAP.md`](./docs/PRODUCTION_ROADMAP.md) for what's next.
+backend (and what a DynamoDB backend would take),
+[`docs/PRODUCTION_ROADMAP.md`](./docs/PRODUCTION_ROADMAP.md) for what's next,
+[`docs/OPEN_BUGS.md`](./docs/OPEN_BUGS.md) for known bugs, and
+[`docs/REAL_WORLD_GAPS.md`](./docs/REAL_WORLD_GAPS.md) for what real applications need that the library
+doesn't do yet.
