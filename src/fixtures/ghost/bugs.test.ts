@@ -246,7 +246,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference/IndexedDB received [["a",2,0],["b",1,0]] vs [["a",2,1],["b",1,1]].
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "IndexedDB"]) {
-    it.fails(`ghost-7 BUG: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts 0 [${name}]`, async (ctx) => {
+    it(`ghost-7 BUG: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts 0 [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       const orm = new RepositoryManager({ backend });
       const recipients = orm.define({ name: "gh_email_recipients", properties: { member_id: text(), opened_at: date() } });

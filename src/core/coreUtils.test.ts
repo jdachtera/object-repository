@@ -8,7 +8,7 @@ import { neededFields, valueFieldPaths, projectValue, allScalarsSelection } from
 import { liveQuery } from "../repository/liveQuery.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
-import { field, add, concat, coalesce } from "../expressions/index.ts";
+import { field, add, concat, coalesce, neg, cmp, allOf, anyOf, negate, cond, switchExpr, year, dateToString } from "../expressions/index.ts";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -80,6 +80,25 @@ describe("projection helpers", () => {
 
   it("walks neg/lit nodes when collecting expression paths", () => {
     expect(valueFieldPaths(add(field("p"), 1) as never)).toEqual(["p"]);
+    expect(valueFieldPaths(neg(field("q")) as never)).toEqual(["q"]);
+  });
+
+  it("walks every value-node type: comparisons, boolean logic, conditionals and date parts", () => {
+    expect(valueFieldPaths(cmp(field("a"), ">", field("b")))).toEqual(["a", "b"]);
+    expect(valueFieldPaths(allOf(field("a"), cmp(field("b"), "=", 1)))).toEqual(["a", "b"]);
+    expect(valueFieldPaths(anyOf(field("a"), field("b")))).toEqual(["a", "b"]);
+    expect(valueFieldPaths(negate(field("a")))).toEqual(["a"]);
+    expect(valueFieldPaths(cond(field("t"), field("a"), field("b")))).toEqual(["t", "a", "b"]);
+    expect(valueFieldPaths(switchExpr([[field("w1"), field("a")], [field("w2"), 2]], field("z")))).toEqual(["w1", "a", "w2", "z"]);
+    expect(valueFieldPaths(year(field("d")))).toEqual(["d"]);
+    expect(valueFieldPaths(dateToString(field("d"), "%Y"))).toEqual(["d"]);
+    // nested under a node the old walk did handle
+    expect(valueFieldPaths(coalesce(cond(cmp(field("x"), "=", 0), 1, field("y")), 3))).toEqual(["x", "y"]);
+    expect(neededFields({ key: cond(cmp(field("deadline"), "=", 0), 1, field("deadline.at")) }).sort()).toEqual(["deadline"]);
+  });
+
+  it("refuses a value node it doesn't know, rather than fetching too little", () => {
+    expect(() => valueFieldPaths({ serialize: () => ({ type: "mystery" }) } as never)).toThrow(/mystery/);
   });
 
   it("projects nested objects, arrays, nulls and expressions", () => {

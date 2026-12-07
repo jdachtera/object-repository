@@ -2,7 +2,9 @@ import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
-import { neededFields, allScalarsSelection, type Selection } from "./projection.ts";
+import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
+import { decodeGroupKey, foldMistypedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { isValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
@@ -16,7 +18,7 @@ import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { inList, contains, or, not, isNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { QueryCache } from "./QueryCache.ts";
-import { QueryCollection, type Queryable, type ReadOptions } from "./QueryCollection.ts";
+import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
 import { substitutePlan, substituteAggregate, substituteWindow, substituteNode, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
 import type { MigrationOp } from "../migrations/types.ts";
@@ -984,16 +986,55 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * Push a grouped aggregate down to the backend when it can do it natively; `null` signals the
-   * caller (`QueryCollection`) to reduce in memory instead. The `where` is preprocessed first so
-   * policy/relation rewrites apply exactly as they do for a normal query.
+   * Run a grouped aggregate (ARCHITECTURE.md §11). The backend computes it natively when it can;
+   * otherwise it is reduced here, with the shared reference reducer, over the *stored* rows — the rows
+   * a native `GROUP BY`/`$group` reduces, so the numbers agree: a `date()` reduces as its epoch ms (`max`
+   * of a date is a number, `cmp(field("due"), "<", ms)` holds), a codec'd field as its stored value.
+   * The `where` is preprocessed first so policy/relation rewrites apply exactly as for a query.
+   *
+   * Either way each key comes back as `decodeGroupKey` gives it — a plain field as an instance holds it,
+   * a relation as the related record's uuid, a computed key as the JSON value of its expression's type —
+   * whatever form the driver returned it in. A key whose stored value has no fixed type is grouped over
+   * the stored rows (see `pushableGroupKey`). A computed (virtual) field is refused: no store holds it.
    */
-  async runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<AggregateResultRow[] | null> {
-    if (!isAggregating(this.backend)) return null;
+  async runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]> {
+    this.guardAggregate(plan);
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const pre = await this.preprocessWhere(plan.where);
     const effective = substituteAggregate(pre.rewritten ? { ...plan, where: pre.node } : plan, this.mirrors);
-    return this.backend.aggregate(effective, this.ctx);
+    const backend = this.backend;
+    const rows =
+      isAggregating(backend) && plan.groupBy.every((node) => pushableGroupKey(node, this.properties))
+        ? await backend.aggregate(effective, this.ctx)
+        : await this.reduceStored(effective);
+    // Keys are decoded by the plan as the model declares it: `effective` may read a field under the
+    // name an open compatibility window still stores it as.
+    return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: row.values }));
+  }
+
+  /** Reduce an aggregate over the stored rows its filter matches — what `BackendAdapter` does too. */
+  private async reduceStored(plan: AggregatePlan): Promise<AggregateResultRow[]> {
+    const rows = await this.backend.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, this.ctx);
+    warnIfUnbounded(this.modelName, rows.length);
+    return reduceAggregatePlan(plan, rows);
+  }
+
+  /**
+   * Refuse to group or reduce by a computed/virtual field: it is in no stored row on any engine, so it
+   * would read as absent everywhere — a silent null key or zero, as a filter or sort by one would be.
+   */
+  private guardAggregate(plan: AggregatePlan): void {
+    if (this.computedFields.size === 0) return;
+    const nodes = [...plan.groupBy, ...plan.aggregates.flatMap((stage) => (stage.value ? [stage.value] : []))];
+    for (const path of nodes.flatMap(valueNodePaths)) {
+      const head = path.split(".")[0]!;
+      if (this.computedFields.has(head)) {
+        throw new Error(
+          `Cannot group or aggregate "${this.modelName}" by computed field "${head}" — it is not stored. ` +
+            `Use a stored field, or compute it in memory over list().`
+        );
+      }
+    }
   }
 
   /**
@@ -1121,7 +1162,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * predicate on Order is resolved by sub-querying the Customer repository for matching uuids and
    * rewriting to a local uuid filter (`in`/`contains`). Portable — it runs on every backend; a
    * native JOIN/$lookup would be the per-backend optimization of this same rewrite. Embedded paths
-   * and nested scalar paths pass through untouched (the backend handles them).
+   * and nested scalar paths pass through untouched (the backend handles them). A comparison whose
+   * comparand has the wrong JSON type for its field is folded to the reference's answer first
+   * (`foldComparand`), so no engine gets to coerce it.
    */
   private async preprocessWhere(
     node: ExpressionNode
@@ -1130,6 +1173,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // which windows are still open.
     if (this.mirrors.size > 0) await this.windows?.ready;
     switch (node.type) {
+      case "nin": {
+        const folded = this.foldComparand(node);
+        return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
+      }
       case "compare":
       case "in":
       case "contains":
@@ -1141,6 +1188,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             `Cannot filter "${this.modelName}" by computed field "${node.property}" — it is not stored. ` +
               `Filter by a stored field, or filter in memory after the query.`
           );
+        }
+        if (node.type !== "contains") {
+          const folded = this.foldComparand(node);
+          if (folded) return { node: folded, rewritten: true };
         }
         // Array-element equality: on a declared `array()` field, `eq(field, scalar)` means "the array
         // *contains* scalar" (Mongo's `{ field: scalar }` semantics) — whole-array-vs-scalar equality
@@ -1192,6 +1243,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       default:
         return { node, rewritten: false };
     }
+  }
+
+  /**
+   * A comparison on a field whose stored values all have one JSON type (the uuid, or a declared scalar
+   * of a built-in type), whose comparand has another — `eq("count", "5")`, `gt("title", 9)` — folded to
+   * the reference's type-exact answer (`foldMistypedComparand`); `null` when the comparands fit. Done
+   * here so every read path and every write guard gets it before any engine coerces the comparand.
+   */
+  private foldComparand(node: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
+    const type = storedJsonType(this.properties, node.property);
+    return type ? foldMistypedComparand(node, type) : null;
   }
 
   // --- relation loading (cross-repository entry points) --------------------------------------

@@ -37,7 +37,7 @@ describe("gitea bugs", () => {
   // a port would project instead of sorting in the database. Confirmed as a plain `it`: "expected [ null, null ]
   // to deeply equal [ 253370764800, 1767225600 ]".
   for (const engine of ["reference", "SQLite", "Postgres"]) {
-    it.fails(`gitea-1: select({ key: cond(…) }) evaluates without the fields it reads [${engine}]`, async (context) => {
+    it(`gitea-1: select({ key: cond(…) }) evaluates without the fields it reads [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });
@@ -53,7 +53,7 @@ describe("gitea bugs", () => {
 
   // Confirmed as a plain `it`: "expected [ 1970, 1970 ] to deeply equal [ 1970, 2026 ]" (datePart) and, with the
   // first assertion removed, "expected [ 2, 2 ] to deeply equal [ 1, 2 ]" (switchExpr over allOf).
-  it.fails("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) read missing fields [reference]", async () => {
+  it("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) read missing fields [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const milestones = orm.define({ name: "gt_milestone", properties: { id: integer(), is_closed: boolean(), num_issues: integer(), deadline_unix: integer() } });
     milestones.save(milestones.createInstance({ uuid: "1", id: 1, is_closed: true, num_issues: 0, deadline_unix: 0 }));
@@ -212,7 +212,7 @@ describe("gitea bugs", () => {
   // timestamp the client plots; a string "1767225600" makes `timestamp - offset` arithmetic in the caller go wrong
   // (`"1767225600" + 900` concatenates). Confirmed as plain `it`s: "expected '1767225600' to be type of 'number'".
   for (const engine of ["Postgres", "MySQL"]) {
-    it.fails(`gitea-5: heatmap bucket keys (x - x % 900) come back as strings [${engine}]`, async (context) => {
+    it(`gitea-5: heatmap bucket keys (x - x % 900) come back as strings [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });

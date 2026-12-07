@@ -228,7 +228,7 @@ describe("discourse bugs", () => {
     return rows.map((g) => g.key).sort((a, b) => Number(a[0]) - Number(b[0]));
   };
   for (const name of ["SQLite", "MySQL", "Postgres"]) {
-    it.fails(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as raw driver values [${name}]`, async (context) => {
+    it(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as raw driver values [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await feedKeys(backend)).toEqual([
@@ -354,7 +354,7 @@ describe("discourse bugs", () => {
   // reads the newest post with ORDER BY created_at DESC LIMIT 1 instead.
   // Confirmed as a plain `it`: "expected +0 to be 1767607200000".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-10: Topic.reset_highest's MAX(created_at) is 0 on the reference [reference]", async () => {
+  it("discourse-10: Topic.reset_highest's MAX(created_at) is 0 on the reference [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const posts = orm.define({ name: "dc_posts", properties: { topic_id: integer(), created_at: date() } });
     posts.save(posts.createInstance({ uuid: "107", topic_id: 11, created_at: utc(2026, 1, 4) }));

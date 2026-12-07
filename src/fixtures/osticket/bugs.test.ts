@@ -270,13 +270,15 @@ it.fails("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEX
 // (`key: plan.groupBy.map((_, i) => row[`g${i}`])`, no decodeValue).
 // Confirmed as plain `it`s: Postgres keys were ["1", …]; SQLite keys were [0, 1].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: groupBy over an integer column returns string keys on Postgres", async (context) => {
+it("BUG: groupBy over an integer column returns string keys on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   const { m } = await helpdesk(backend);
   const stats = await m.threadEvent.all().filter(eq("thread_type", OBJ.TICKET)).groupBy("event_id", (a) => ({ n: a.count() }));
-  expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(6);
+  // The seed holds 7 ticket "created" events on every engine, the reference included (the 6 first pinned
+  // here was a miscount the string key hid: the lookup missed before it could compare).
+  expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(7);
 });
-it.fails("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (context) => {
+it("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   const byAnswered = await m.ticket.all().groupBy("isanswered", (a) => ({ n: a.count() }));

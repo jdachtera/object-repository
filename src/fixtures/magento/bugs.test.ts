@@ -261,10 +261,10 @@ describe("BUG SQL groupBy keys are not decoded: Postgres integer keys come back 
   it("reference keys keep their types", async () => {
     expect(await counts(engines.reference())).toEqual({ perCategory: [[3, 1], [4, 2]], perActive: [[false, 1], [true, 2]] });
   });
-  it.fails("BUG: Postgres integer group keys are strings", async (ctx) => {
+  it("BUG: Postgres integer group keys are strings", async (ctx) => {
     expect((await counts(await open("Postgres", () => ctx.skip()))).perCategory).toEqual([[3, 1], [4, 2]]);
   });
-  it.fails("BUG: MySQL boolean group keys are 0/1", async (ctx) => {
+  it("BUG: MySQL boolean group keys are 0/1", async (ctx) => {
     expect((await counts(await open("MySQL", () => ctx.skip()))).perActive).toEqual([[false, 1], [true, 2]]);
   });
 });

@@ -97,7 +97,7 @@ it.fails("nextcloud-1: a composite-key uuid over 64 characters is refused by MyS
 // the reference returns [] for all four.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it.fails(`nextcloud-2: a string comparand on an integer column (and vice versa) is coerced here, type-exact on the reference [${name}]`, async (ctx) => {
+  it(`nextcloud-2: a string comparand on an integer column (and vice versa) is coerced here, type-exact on the reference [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const { nc } = await emptyNextcloud(backend);
       nc.systemtagObjectMapping.save(nc.systemtagObjectMapping.createInstance({ uuid: "a", objecttype: "files", objectid: "12", systemtagid: 1 }));
@@ -242,7 +242,7 @@ it.fails("nextcloud-8: patchWhere setting a boolean column throws [SQLite]", asy
 // `Map<number, count>` built from it misses every tag on Postgres only.
 // Plain-`it` run: expected [ [ 1, 4 ], [ 2, 2 ], [ 3, 1 ] ], received keys "1", "2", "3".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-9: groupBy over an integer column returns string keys [Postgres]", async (ctx) => {
+it("nextcloud-9: groupBy over an integer column returns string keys [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const { nc } = await nextcloud(backend);
     const usage = await nc.systemtagObjectMapping.all().filter(eq("objecttype", "files")).groupBy("systemtagid", (a) => ({ files: a.count() }));

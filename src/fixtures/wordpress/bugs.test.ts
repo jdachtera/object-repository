@@ -171,7 +171,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // `map.get(postId)` silently misses on Postgres (app.test.ts coerces with Number() for this reason).
 // Cause: SqlBackend.aggregate() returns `row["g<i>"]` as-is, while query rows go through decodeValue().
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: groupBy over an integer() column returns string keys [Postgres]", async (ctx) => {
+it("BUG: groupBy over an integer() column returns string keys [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     for (const [id, post, approved] of [[1, 10, "0"], [2, 10, "0"], [3, 11, "0"], [4, 11, "1"]] as const) {
@@ -183,7 +183,7 @@ it.fails("BUG: groupBy over an integer() column returns string keys [Postgres]",
   });
 });
 
-it.fails("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async (ctx) => {
+it("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const orm = new RepositoryManager({ backend });
     const links = orm.define({ name: "wp_links", properties: { link_name: text(), link_visible: boolean() } });
@@ -202,6 +202,8 @@ it.fails("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async 
 // Post OBJECT; SQLite and Mongo push down and key by the stored uuid STRING; Postgres, pg-mem and MySQL
 // push down a GROUP BY on a column that does not exist (the relation lives in the `_extra` JSON) and
 // throw. The typed result says `key: T["post"]` (an object).
+// Decided: the key is the related record's uuid on every engine (QueryCollection.groupBy, typed
+// `GroupKey`), so each engine is held to that, the reference included.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const groupByRelation: Scenario = async (backend) => {
   const orm = new RepositoryManager({ backend });
@@ -219,10 +221,19 @@ const groupByRelation: Scenario = async (backend) => {
   const groups = await comments.all().groupBy("post", (a) => ({ n: a.count() }));
   return groups.map((g) => [typeof g.key === "object" && g.key ? `object ${(g.key as { uuid: string }).uuid}` : `${typeof g.key} ${String(g.key)}`, g.n]).sort();
 };
-for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
-  it.fails(`BUG: groupBy over a relationToOne field — object key on the reference, uuid or a crash here [${name}]`, async (ctx) => {
-    await agrees(name, () => ctx.skip(), groupByRelation);
-  });
+for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
+  // Postgres, pg-mem and MySQL still push the GROUP BY down onto the missing column and throw.
+  (["Postgres (pg-mem)", "Postgres", "MySQL"].includes(name) ? it.fails : it)(
+    `BUG: groupBy over a relationToOne field — object key on the reference, uuid or a crash here [${name}]`,
+    async (ctx) => {
+      const backend = name === "reference" ? engines.reference() : await open(name, () => ctx.skip());
+      try {
+        expect(await groupByRelation(backend)).toEqual([["string 10", 2], ["string 11", 1]]);
+      } finally {
+        (backend as Partial<{ close(): void }>).close?.();
+      }
+    }
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

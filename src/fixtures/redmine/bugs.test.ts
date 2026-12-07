@@ -47,7 +47,7 @@ describe("redmine bugs", () => {
   // for derived parent dates), Version#start_date (`fixed_issues.minimum(:start_date)`), Version#due_date
   // fallbacks, and "overdue issues" counts. The parent's start date becomes 1970-01-01 on the reference.
   // Confirmed as a plain `it`: "expected +0 to be 1767657600000".
-  it.fails("redmine-1: minimum(:start_date) over children is 0 on the reference (hydrated Dates are not numbers)", async () => {
+  it("redmine-1: minimum(:start_date) over children is 0 on the reference (hydrated Dates are not numbers)", async () => {
     const issues = await seedChildren(engines.reference());
     const { first } = await issues.all().filter(eq("parent_id", 1)).aggregate((a) => ({ first: a.min(field("start_date")) }));
     expect(first).toBe(utc(2026, 1, 6).getTime());
@@ -61,7 +61,7 @@ describe("redmine bugs", () => {
 
   // Confirmed as a plain `it`: "expected +0 to be 1" (IndexedDB has no aggregate push-down and inherits
   // the reference's fallback).
-  it.fails("redmine-1: an overdue count (sum of cond(due_date < today)) is 0 on IndexedDB", async () => {
+  it("redmine-1: an overdue count (sum of cond(due_date < today)) is 0 on IndexedDB", async () => {
     const issues = await seedChildren((await open("IndexedDB"))!);
     const today = utc(2026, 1, 12).getTime();
     const { overdue } = await issues.all().filter(eq("fixed_version_id", 2)).aggregate((a) => ({ overdue: a.sum(cond(cmp(field("due_date"), "<", today), 1, 0)) }));
@@ -77,7 +77,7 @@ describe("redmine bugs", () => {
   // Version#load_counts group by `issue_statuses.is_closed`. Confirmed as a plain `it`: "expected
   // 1767657600000 to be an instance of Date" (SQLite) and "expected 1 to be true" (SQLite boolean).
   for (const name of ["SQLite", "Mongo"]) {
-    it.fails(`redmine-2: groupBy("spent_on") returns a number, not a Date, on ${name}`, async (context) => {
+    it(`redmine-2: groupBy("spent_on") returns a number, not a Date, on ${name}`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       const entries = new RepositoryManager({ backend }).define({ name: "rm_time_entries", properties: { hours: float(), spent_on: date() } });
@@ -89,7 +89,7 @@ describe("redmine bugs", () => {
     });
   }
 
-  it.fails("redmine-2: groupBy over a boolean (issue_statuses.is_closed) returns 1, not true, on SQLite", async () => {
+  it("redmine-2: groupBy over a boolean (issue_statuses.is_closed) returns 1, not true, on SQLite", async () => {
     const statuses = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_issue_statuses", properties: { name: text(), is_closed: boolean() } });
     statuses.save(statuses.createInstance({ uuid: "5", name: "Closed", is_closed: true }));
     await statuses.persist();
