@@ -30,6 +30,7 @@ import { UniqueConstraintError, uniqueKey, uniqueKeySets, sameBatchConflict } fr
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
+import { nullability } from "../sql/valueSql.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
 const ALL_RECORDS: ExpressionNode = all().serialize();
@@ -141,6 +142,18 @@ function toStoredFields(
 
 /** Every BSON type a stored value can have but `null`: what a unique index's key fields must hold. */
 const NON_NULL_TYPES = ["double", "string", "object", "array", "binData", "objectId", "bool", "date", "int", "long", "decimal"];
+
+/** How many keys one `$in` holds when `patchMany` updates and reads back the documents it matched. */
+const KEY_CHUNK = 10_000;
+
+/**
+ * The documents an `updateMany` matched — `matchedCount` first: a conditional patch that matched but
+ * rewrote identical values still passed its guard.
+ */
+function matchedCount(result: unknown): number {
+  const counts = result as { matchedCount?: number; modifiedCount?: number };
+  return Number(counts.matchedCount ?? counts.modifiedCount ?? 0);
+}
 
 /** The `{ key: encodedId }` filter selecting one record by its model id. */
 function keyFilter(id: string, identity: MongoIdentity): MongoFilter {
@@ -320,8 +333,16 @@ export class MongoBackend
     }));
   }
 
+  /**
+   * The native writes — `patch`, `patchMany` and `upsert` — announce what they wrote on the change feed,
+   * as `persist()` does: a `saved` event per document, carrying the document as stored after the write
+   * (read back by its key, `emitWritten`), so live queries re-run and every other repository on this
+   * backend drops its cached results and refreshes its write baseline.
+   */
   async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
-    await this.db.collection(model).updateOne(keyFilter(uuid, this.identityFor(model)), compileMongoUpdate(ops));
+    const key = keyFilter(uuid, this.identityFor(model));
+    await this.db.collection(model).updateOne(key, compileMongoUpdate(ops));
+    await this.emitWritten(model, key);
   }
 
   /**
@@ -332,10 +353,12 @@ export class MongoBackend
    * and as a single `updateMany` with `$unset` it costs one round-trip instead of paging the whole
    * collection through the client.
    */
-  async lowerMigrationOp(op: MigrationOp, ctx: Context): Promise<{ rows: number } | null> {
+  async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
     if (op.kind === "dropField") {
-      const rows = await this.patchMany(op.model, ALL_RECORDS, { [op.field]: { kind: "unset" } }, ctx);
-      return { rows };
+      // Store maintenance, not an application write: one `updateMany`, with no document read back or
+      // announced (`patchMany` would read every document of the collection back for the change feed).
+      const result = await this.db.collection(op.model).updateMany(this.filter(op.model, ALL_RECORDS), compileMongoUpdate({ [op.field]: { kind: "unset" } }));
+      return { rows: matchedCount(result) };
     }
     if (op.kind === "addIndex") {
       await this.provisionIndexes(op.model, [op.index]);
@@ -358,11 +381,27 @@ export class MongoBackend
     return null;
   }
 
+  /**
+   * One `updateMany` over the documents `where` matches. Their keys are read first, and the update is
+   * held to them: the filter may no longer match a document once it is written (`patchWhere(eq("seen",
+   * false), { seen: true })`), so the documents are read back — and announced — by key. A document that
+   * comes to match the filter between the two is left alone, as if the patch had run first; the guard of
+   * a conditional patch is still checked by the update itself. The keys go `KEY_CHUNK` at a time, so a
+   * command stays well inside Mongo's 16 MB.
+   */
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
-    const result = await this.db.collection(model).updateMany(this.filter(model, where), compileMongoUpdate(ops));
-    // `matchedCount` first: a conditional patch that matched but rewrote identical values still passed its guard.
-    const counts = result as { matchedCount?: number; modifiedCount?: number };
-    return Number(counts.matchedCount ?? counts.modifiedCount ?? 0);
+    const collection = this.db.collection(model);
+    const field = this.identityFor(model).field;
+    const filter = this.filter(model, where);
+    const update = compileMongoUpdate(ops);
+    const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
+    let matched = 0;
+    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
+      const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
+      matched += matchedCount(await collection.updateMany({ $and: [filter, byKey] }, update));
+      await this.emitWritten(model, byKey);
+    }
+    return matched;
   }
 
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
@@ -371,7 +410,25 @@ export class MongoBackend
     const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model));
     if (Object.keys(mappedSet).length) update.$set = mappedSet;
     if (Object.keys(mappedInsert).length) update.$setOnInsert = mappedInsert;
-    await this.db.collection(model).updateOne(this.filter(model, where), update, { upsert: true });
+    const collection = this.db.collection(model);
+    const filter = this.filter(model, where);
+    // The key of the document an update would land on, read first: `set` may change the very fields
+    // `where` matches, so the written document is read back by its key, not by `where`.
+    const field = this.identityFor(model).field;
+    const [found] = await collection.find(filter, { limit: 1, projection: { [field]: 1 } }).toArray();
+    const result = (await collection.updateOne(filter, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
+    // An insert reports the new document's `_id` (the driver's `upsertedId`).
+    if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
+    else if (found) await this.emitWritten(model, { [field]: found[field] });
+  }
+
+  /** Read back the documents `filter` selects and announce each as `saved`, in its stored state. */
+  private async emitWritten(model: string, filter: MongoFilter): Promise<void> {
+    const docs = await this.db.collection(model).find(filter).toArray();
+    for (const doc of docs) {
+      const record = fromStored(doc, model, this.identityFor(model));
+      this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
+    }
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
@@ -597,8 +654,8 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return { [prop]: { [MONGO_OP[comparator]]: v } };
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
-    // Computed comparisons use the aggregation-expression form via $expr.
-    return { $expr: { [MONGO_CMP[comparator]]: [left.compile(MONGO_VALUES), right.compile(MONGO_VALUES)] } };
+    // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
+    return { $expr: compareValues(comparator, left, right) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
@@ -805,6 +862,30 @@ const ARITH_MONGO: Record<ArithOp, string> = {
 
 type MongoExpr = unknown;
 
+/**
+ * Compare two value expressions as the reference does (`compareJson`): two-valued, with a missing field
+ * read as null. Bare aggregation comparisons don't: they order by BSON type, missing and null below
+ * every number (so `$lte: ["$qty", "$min_qty"]` held for a null `qty`), and `$eq` tells a missing field
+ * from null (so `$eq: ["$x", null]` missed a document without `x`). Here `=`/`!=` read a missing side as
+ * null (`$ifNull`) where both sides may be null, so null equals null; an ordering holds only between two
+ * present values (`$gt: [v, null]` is false for null and for missing); and `<=`/`>=` also hold when both
+ * sides are null. A side that can't be null (`nullability`, shared with the SQL compilers) is left bare.
+ */
+function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): MongoExpr {
+  const leftCan = nullability(left.serialize());
+  const rightCan = nullability(right.serialize());
+  const l = left.compile(MONGO_VALUES);
+  const r = right.compile(MONGO_VALUES);
+  const orNull = (value: MongoExpr) => ({ $ifNull: [value, null] });
+  const bothNullable = leftCan !== "never" && rightCan !== "never";
+  if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? [orNull(l), orNull(r)] : [l, r] };
+  const present = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])].map((value) => ({ $gt: [value, null] }));
+  const compared = { [MONGO_CMP[op]]: [l, r] };
+  const ordered = present.length ? { $and: [...present, compared] } : compared;
+  if (op === "<" || op === ">" || !bothNullable) return ordered;
+  return { $or: [{ $eq: [orNull(l), orNull(r)] }, ordered] };
+}
+
 /** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */
 const MONGO_VALUES: ValueVisitor<MongoExpr> = {
   field: (path) => `$${path}`,
@@ -837,7 +918,7 @@ const MONGO_VALUES: ValueVisitor<MongoExpr> = {
   datestring: (format, operand, timezone) => ({
     $dateToString: { format, date: { $toDate: operand.compile(MONGO_VALUES) }, ...(timezone ? { timezone } : {}) }
   }),
-  vcompare: (op, left, right) => ({ [MONGO_CMP[op]]: [left.compile(MONGO_VALUES), right.compile(MONGO_VALUES)] }),
+  vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => ({ $and: operands.map((operand) => operand.compile(MONGO_VALUES)) }),
   vor: (operands) => ({ $or: operands.map((operand) => operand.compile(MONGO_VALUES)) }),
   vnot: (operand) => ({ $not: [operand.compile(MONGO_VALUES)] }),

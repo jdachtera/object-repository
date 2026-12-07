@@ -231,7 +231,7 @@ describe("redmine bugs", () => {
   // the raw JS boolean ("Provided value cannot be bound to SQLite parameter 1"). Redmine:
   // Enumeration#check_default (`Enumeration.where(type:).update_all(is_default: false)`), Project#close's
   // siblings, Journal private_notes toggles. Confirmed as a plain `it`: that TypeError.
-  it.fails("redmine-8: Enumeration#check_default update_all(is_default: false) throws on SQLite", async () => {
+  it("redmine-8: Enumeration#check_default update_all(is_default: false) throws on SQLite", async () => {
     const enums = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_enumerations", properties: { type: text(), name: text(), is_default: boolean() } });
     enums.save(enums.createInstance({ uuid: "5", type: "IssuePriority", name: "Normal", is_default: true }));
     await enums.persist();

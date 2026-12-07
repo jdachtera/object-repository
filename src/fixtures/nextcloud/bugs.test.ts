@@ -227,7 +227,7 @@ it.fails("nextcloud-7: a failed moveFromCache transaction leaves the subtree hal
 // files_sharing reminder job runs `UPDATE share SET reminder_sent = true WHERE id = ?`.
 // Plain-`it` run: "TypeError: Provided value cannot be bound to SQLite parameter 1."
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-8: patchWhere setting a boolean column throws [SQLite]", async (ctx) => {
+it("nextcloud-8: patchWhere setting a boolean column throws [SQLite]", async (ctx) => {
   await agrees("SQLite", () => ctx.skip(), async (backend) => {
     const { nc } = await nextcloud(backend);
     const changed = await outcome(() => nc.share.patchWhere(and(eq("share_type", 0), eq("id", 1)), { reminder_sent: true }));

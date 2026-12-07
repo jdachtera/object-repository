@@ -217,7 +217,7 @@ describe("gitea bugs", () => {
   // `UPDATE issue SET is_closed = true, closed_unix = ? WHERE id = ? AND is_closed = false` (every close/reopen/
   // merge) and deleteTimes' `UPDATE tracked_time SET deleted = true WHERE …`. The port uses read + save().
   // Confirmed as plain `it`s: "Provided value cannot be bound to SQLite parameter 1."
-  it.fails("gitea-6: closing an issue with a guarded boolean patch throws [SQLite]", async () => {
+  it("gitea-6: closing an issue with a guarded boolean patch throws [SQLite]", async () => {
     const orm = new RepositoryManager({ backend: (await open("SQLite"))! });
     const issues = orm.define({ name: "gt_issue", properties: { is_closed: boolean(), closed_unix: integer() } });
     issues.save(issues.createInstance({ uuid: "1", is_closed: false, closed_unix: 0 }));
@@ -226,7 +226,7 @@ describe("gitea bugs", () => {
     expect(closed?.is_closed).toBe(true);
   });
 
-  it.fails("gitea-6: deleteTimes' patchWhere({ deleted: true }) throws [SQLite]", async () => {
+  it("gitea-6: deleteTimes' patchWhere({ deleted: true }) throws [SQLite]", async () => {
     const orm = new RepositoryManager({ backend: (await open("SQLite"))! });
     const times = orm.define({ name: "gt_tracked_time", properties: { issue_id: integer(), user_id: integer(), time: integer(), deleted: boolean() } });
     times.save(times.createInstance({ uuid: "1", issue_id: 1, user_id: 3, time: 3600, deleted: false }));

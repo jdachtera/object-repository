@@ -192,7 +192,7 @@ describe("discourse bugs", () => {
   // as read + save (app.test.ts `updateAllBoolean`).
   // Confirmed as a plain `it`: "TypeError: Provided value cannot be bound to SQLite parameter 1."
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-4: Notification.read — update_all(read: true) as patchWhere throws on SQLite [SQLite]", async (context) => {
+  it("discourse-4: Notification.read — update_all(read: true) as patchWhere throws on SQLite [SQLite]", async (context) => {
     const backend = await open("SQLite");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

@@ -363,6 +363,9 @@ export type PatchOp =
  * Optional capability: apply field mutations to one record atomically, server-side — an `inc`/`mul`
  * avoids the read-modify-write race a whole-record upsert has. Backends that can't (in-memory,
  * IndexedDB) omit it, and the Repository falls back to read-modify-write.
+ *
+ * Like `persist`, a native write announces itself on `changes`: a `saved` event for each record it
+ * wrote, carrying the record as stored after the write (the same holds for `patchMany` and `upsert`).
  */
 export interface PatchingBackend {
   patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void>;

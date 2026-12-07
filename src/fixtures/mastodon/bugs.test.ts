@@ -162,7 +162,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch differently from the reference (GREATEST over NULL last_status_at)`, async () => {
+  it(`BUG mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch differently from the reference (GREATEST over NULL last_status_at)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const stats = orm.define({ name: "ma_bug4_account_stats", properties: { statuses_count: integer({ default: 0 }), last_status_at: nullable(integer()) } });
@@ -191,7 +191,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // parameter N"; save() binds them as 0/1 and works.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) throw 'cannot be bound' (mentions update_all(silent: true))", async () => {
+it("BUG mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) throw 'cannot be bound' (mentions update_all(silent: true))", async () => {
   const backend = await engine("SQLite");
   const orm = new RepositoryManager({ backend });
   const mentions = orm.define({ name: "ma_bug5_mentions", properties: { account_id: text(), status_id: text(), silent: boolean({ default: false }) } });

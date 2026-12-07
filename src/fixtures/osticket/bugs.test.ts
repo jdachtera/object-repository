@@ -98,7 +98,7 @@ it.fails("BUG: a second process's list()/get() keep serving a ticket another pro
 // patch()/patchMany()/upsert() — no this.emit(); Repository.patch() only clears its own result cache.
 // Confirmed as a plain `it`: SQLite live snapshot stayed [] (expected [2, 5]); Mongo second manager read 0.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: liveQuery does not re-run after patch/patchWhere (SQLite)", async (context) => {
+it("BUG: liveQuery does not re-run after patch/patchWhere (SQLite)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   const live = liveQuery(m.ticket.all().filter(gt("sort", 0)));
@@ -115,7 +115,7 @@ it.fails("BUG: liveQuery does not re-run after patch/patchWhere (SQLite)", async
   }
 });
 
-it.fails("BUG: a patch through one manager is invisible to another manager's cached list() (Mongo)", async (context) => {
+it("BUG: a patch through one manager is invisible to another manager's cached list() (Mongo)", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   const a = await helpdesk(backend);
   const b = await request(backend);
@@ -232,7 +232,7 @@ it.fails("BUG: upsert without the key in setOnInsert — Mongo seeds the match f
 // JSON true/false) like save() does. Cause: src/backends/sqlite/SQLiteBackend.ts patchDataExpr() binds
 // op.value unconverted. Confirmed as a plain `it`: TypeError "Provided value cannot be bound …".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: patchWhere({ annulled: true }) throws on SQLite (ThreadEvents::annul)", async (context) => {
+it("BUG: patchWhere({ annulled: true }) throws on SQLite (ThreadEvents::annul)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   expect(await m.threadEvent.patchWhere(and(eq("thread_id", 103), eq("event_id", EVENT.closed)), { annulled: true })).toBe(1);

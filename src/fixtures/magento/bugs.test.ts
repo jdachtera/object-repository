@@ -290,7 +290,7 @@ describe("BUG Mongo computed comparison (field vs field) matches rows whose oper
   it("reference: only the zero-qty item", async () => {
     expect(await scenario(engines.reference())).toEqual(["si:1"]);
   });
-  it.fails("BUG: Mongo also matches the NULL-qty item", async (ctx) => {
+  it("BUG: Mongo also matches the NULL-qty item", async (ctx) => {
     expect(await scenario(await open("Mongo", () => ctx.skip()))).toEqual(["si:1"]);
   });
 });
@@ -365,10 +365,10 @@ describe("BUG SQLite patch/patchWhere/upsert setting a boolean() field throws", 
     expect(await scenario(engines.reference(), "patchWhere")).toEqual([false]);
     expect(await scenario(engines.reference(), "upsert")).toEqual([false]);
   });
-  it.fails("BUG: SQLite patchWhere({ is_active: false }) throws", async (ctx) => {
+  it("BUG: SQLite patchWhere({ is_active: false }) throws", async (ctx) => {
     expect(await scenario(await open("SQLite", () => ctx.skip()), "patchWhere")).toEqual([false]);
   });
-  it.fails("BUG: SQLite upsert({ set: { is_active: false } }) throws", async (ctx) => {
+  it("BUG: SQLite upsert({ set: { is_active: false } }) throws", async (ctx) => {
     expect(await scenario(await open("SQLite", () => ctx.skip()), "upsert")).toEqual([false]);
   });
 });

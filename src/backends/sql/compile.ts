@@ -19,7 +19,7 @@
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment, numericOperand } from "./valueSql.ts";
+import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -113,11 +113,8 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
       return compileIsNull(node.property, node.negated, d, columns);
     case "textmatch":
       return compileTextMatch(node, d, columns);
-    case "expr": {
-      const l = compileValue(node.left, d, columns);
-      const r = compileValue(node.right, d, columns);
-      return l && r ? { sql: `(${l.sql} ${OP[node.comparator]} ${r.sql})`, params: [...l.params, ...r.params] } : null;
-    }
+    case "expr":
+      return compileComparison(node.comparator, node.left, node.right, d, columns);
     default:
       return null; // exists / size / contains / any → scan fallback
   }
@@ -306,11 +303,8 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (ps.some((p) => !p)) return null;
       return coalesceFragment(ps as SqlFrag[]);
     }
-    case "vcompare": {
-      const l = value(node.left);
-      const r = value(node.right);
-      return l && r ? { sql: `(${l.sql} ${OP[node.op]} ${r.sql})`, params: [...l.params, ...r.params] } : null;
-    }
+    case "vcompare":
+      return compileComparison(node.op, node.left, node.right, d, columns);
     case "vand":
     case "vor": {
       const ps = node.operands.map(value);
@@ -349,6 +343,16 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     default:
       return null; // datepart / datestring → scan fallback
   }
+}
+
+/**
+ * A comparison of two value expressions, two-valued as in the reference (`compareFragment`, the rule the
+ * SQLite compiler shares): a null or absent column equals null, differs from 5, and orders nowhere.
+ */
+function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const l = compileValue(left, d, columns);
+  const r = compileValue(right, d, columns);
+  return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;
 }
 
 export interface AggregateSql {

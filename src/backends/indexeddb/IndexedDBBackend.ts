@@ -175,14 +175,12 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const node = plan.where;
     const indexed = this.indexedProperties(plan.model);
     if (node.type === "compare" && indexed.has(node.property)) {
-      const range = rangeFor(node.comparator, node.value as IDBValidKey, this.keyRange);
+      const range = rangeFor(node.comparator, node.value, this.keyRange);
       return range ? { index: indexName(node.property), range } : null;
     }
     if (node.type === "between" && indexed.has(node.property)) {
-      return {
-        index: indexName(node.property),
-        range: this.keyRange.bound(node.lowerEnd as IDBValidKey, node.upperEnd as IDBValidKey, false, false)
-      };
+      const range = boundRange(node.lowerEnd, node.upperEnd, this.keyRange);
+      return range ? { index: indexName(node.property), range } : null;
     }
     return null;
   }
@@ -554,16 +552,14 @@ class IndexHintVisitor implements ExpressionVisitor<IndexHint | null> {
 
   compare(property: string, comparator: Comparator, value: JsonValue): IndexHint | null {
     if (!this.indexed.has(property)) return null;
-    const range = rangeFor(comparator, value as IDBValidKey, this.keyRange);
+    const range = rangeFor(comparator, value, this.keyRange);
     return range ? { index: indexName(property), range } : null;
   }
 
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): IndexHint | null {
     if (!this.indexed.has(property)) return null;
-    return {
-      index: indexName(property),
-      range: this.keyRange.bound(lowerEnd as IDBValidKey, upperEnd as IDBValidKey, false, false)
-    };
+    const range = boundRange(lowerEnd, upperEnd, this.keyRange);
+    return range ? { index: indexName(property), range } : null;
   }
 
   // `in`/`contains`/`or`/`not`/`expr` aren't a single contiguous range — fall back to a scan.
@@ -615,11 +611,32 @@ function indexName(property: string): string | null {
   return property === "uuid" ? null : property;
 }
 
+/**
+ * Whether IndexedDB can use `value` as a key: a string, a number other than NaN, a Date, or an array of
+ * keys. Anything else — a boolean, null, an object — is not one: an index leaves out every record whose
+ * value at its key path isn't a key, and `IDBKeyRange` refuses one with a DataError.
+ */
+function isValidKey(value: unknown): value is IDBValidKey {
+  return (
+    typeof value === "string" ||
+    (typeof value === "number" && !Number.isNaN(value)) ||
+    value instanceof Date ||
+    (Array.isArray(value) && value.every(isValidKey))
+  );
+}
+
+/**
+ * The index range a comparison against `value` reads, or `null` (no push-down: the query scans the store
+ * and `count()` counts in memory). A comparand that isn't a key declines, `eq("seen", false)` on an
+ * indexed boolean say: the index holds no record with a boolean there, so it can't serve the query, and
+ * building the range would throw.
+ */
 function rangeFor(
   comparator: Comparator,
-  value: IDBValidKey,
+  value: JsonValue,
   keyRange: typeof IDBKeyRange
 ): IDBKeyRange | null {
+  if (!isValidKey(value)) return null;
   switch (comparator) {
     case "=":
       return keyRange.only(value);
@@ -633,6 +650,20 @@ function rangeFor(
       return keyRange.upperBound(value, false);
     case "!=":
       return null; // not a contiguous range
+  }
+}
+
+/**
+ * The inclusive range `between` reads, or `null` (no push-down) when an end isn't a key (see `rangeFor`)
+ * or the range is empty: `bound` refuses a lower end above the upper one with a DataError, where the
+ * reference just matches nothing — and a scan then finds nothing.
+ */
+function boundRange(lowerEnd: JsonValue, upperEnd: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  if (!isValidKey(lowerEnd) || !isValidKey(upperEnd)) return null;
+  try {
+    return keyRange.bound(lowerEnd, upperEnd, false, false);
+  } catch {
+    return null; // both ends are keys, so the only refusal left is lower > upper: an empty range
   }
 }
 
@@ -673,9 +704,7 @@ function indexSignature(keyPath: string | string[], unique: boolean): string {
  */
 function indexKeyOf(record: JsonObject, keyPath: string | string[]): string | undefined {
   const at = (path: string): unknown => path.split(".").reduce<unknown>((value, part) => (value as Record<string, unknown> | undefined)?.[part], record);
-  const valid = (value: unknown): boolean =>
-    typeof value === "string" || (typeof value === "number" && !Number.isNaN(value)) || value instanceof Date || (Array.isArray(value) && value.every(valid));
   const values = Array.isArray(keyPath) ? keyPath.map(at) : [at(keyPath)];
-  if (!values.every(valid)) return undefined;
+  if (!values.every(isValidKey)) return undefined;
   return JSON.stringify(values);
 }

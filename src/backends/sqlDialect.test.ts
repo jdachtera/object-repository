@@ -97,14 +97,15 @@ describe("SQL dialect compilation (columnar)", () => {
         { type: "vnot" as const, operand: { type: "vor" as const, operands: [] } }
       ]
     };
-    expect(compileValue(vand, PG)).toEqual({ sql: `(("a" > 1) AND (NOT FALSE))`, params: [] });
+    // `"a" > 1` is NULL for a null "a", which NOT would keep NULL: the comparison is coalesced to false.
+    expect(compileValue(vand, PG)).toEqual({ sql: `(COALESCE(("a" > 1), FALSE) AND (NOT FALSE))`, params: [] });
 
     const sw = {
       type: "switch" as const,
       branches: [{ when: { type: "vcompare" as const, op: "=" as const, left: { type: "field" as const, path: "t" }, right: { type: "lit" as const, value: "a" } }, then: { type: "lit" as const, value: 1 } }],
       otherwise: { type: "lit" as const, value: 0 }
     };
-    expect(compileValue(sw, PG)).toEqual({ sql: `CASE WHEN ("t" = ?) THEN 1 ELSE 0 END`, params: ["a"] });
+    expect(compileValue(sw, PG)).toEqual({ sql: `CASE WHEN COALESCE(("t" = ?), FALSE) THEN 1 ELSE 0 END`, params: ["a"] });
   });
 
   it("mod binds an operand's params once per place the dialect's truncation names it", () => {

@@ -212,7 +212,7 @@ it("BUG zammad-6: MySQL rejects an article body over 64 KB ('Data too long for c
 // "Provided value cannot be bound to SQLite parameter 1." on SQLite; `save()` of the same value works.
 // Ran as plain `it`: TypeError as quoted. (Same root cause as osticket-6; still present.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-7: SQLite patchWhere({ seen: true }) throws (OnlineNotification.mark_as_seen!)", async () => {
+it("BUG zammad-7: SQLite patchWhere({ seen: true }) throws (OnlineNotification.mark_as_seen!)", async () => {
   const backend = await engine("SQLite");
   const orm = new RepositoryManager({ backend });
   const notifications = orm.define({ name: "zm_bug_notifications", properties: { user_id: integer(), seen: boolean() } });
@@ -233,7 +233,7 @@ it.fails("BUG zammad-7: SQLite patchWhere({ seen: true }) throws (OnlineNotifica
 // in IndexedDB also never contains a record, so it can't serve the query at all.) The fix is to keep
 // boolean equality off the index path. Ran as plain `it`: DataError as quoted.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) throws DataError", async () => {
+it("BUG zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) throws DataError", async () => {
   const backend = await engine("IndexedDB");
   const orm = new RepositoryManager({ backend });
   const notifications = orm.define({ name: "zm_bug_seen_index", properties: { user_id: integer(), seen: boolean({ index: true }) } });

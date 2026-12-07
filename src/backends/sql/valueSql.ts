@@ -10,7 +10,7 @@
  * to `{ sql, params }` fragments and combine them, so that rule lives in one place.
  */
 import type { JsonValue } from "../../core/types.ts";
-import type { ArithOp, ValueNode } from "../../core/QueryPlan.ts";
+import type { ArithOp, Comparator, ValueNode } from "../../core/QueryPlan.ts";
 
 /** Stored-type tags whose values are always numbers (a `date` is stored as epoch milliseconds). */
 const NUMERIC_TYPES: ReadonlySet<string> = new Set(["integer", "float", "date"]);
@@ -123,4 +123,73 @@ export function concatFragment(parts: SqlFragment[], join: (sqls: string[]) => s
 /** `COALESCE(a, b, …)` — first non-null operand; no per-operand coercion (that IS the operator). */
 export function coalesceFragment(parts: SqlFragment[]): SqlFragment {
   return { sql: `COALESCE(${parts.map((part) => part.sql).join(", ")})`, params: parts.flatMap((part) => part.params) };
+}
+
+/**
+ * Whether a value expression can be null: `always` for the null literal; `never` for any other literal
+ * and for the operators that never yield null on any engine — arithmetic and negation (a null operand
+ * counts as 0), concatenation (as `""`) and a comparison (two-valued, `compareFragment`); `maybe` for
+ * anything else (a field, absent or null on some row; `coalesce`, `cond`, … over one). The comparison
+ * compilers leave out a null test that can't hold.
+ */
+export type Nullability = "never" | "always" | "maybe";
+
+export function nullability(node: ValueNode): Nullability {
+  switch (node.type) {
+    case "lit":
+      return node.value === null ? "always" : "never";
+    case "arith":
+    case "neg":
+    case "concat":
+    case "vcompare":
+      return "never";
+    default:
+      return "maybe";
+  }
+}
+
+const COMPARE_OP: Record<Comparator, string> = { "=": "=", "!=": "<>", ">": ">", "<": "<", ">=": ">=", "<=": "<=" };
+const TRUE: SqlFragment = { sql: "TRUE", params: [] };
+const FALSE: SqlFragment = { sql: "FALSE", params: [] };
+
+/** `part IS NULL`, folded to a constant where the nullability decides it. */
+function isNullFragment(part: SqlFragment, can: Nullability): SqlFragment {
+  if (can === "never") return FALSE;
+  if (can === "always") return TRUE;
+  return { sql: `(${part.sql} IS NULL)`, params: part.params };
+}
+
+function andFragment(a: SqlFragment, b: SqlFragment): SqlFragment {
+  if (a === FALSE || b === FALSE) return FALSE;
+  if (a === TRUE) return b;
+  if (b === TRUE) return a;
+  return { sql: `(${a.sql} AND ${b.sql})`, params: [...a.params, ...b.params] };
+}
+
+function notFragment(a: SqlFragment): SqlFragment {
+  if (a === TRUE) return FALSE;
+  if (a === FALSE) return TRUE;
+  return { sql: `(NOT ${a.sql})`, params: a.params };
+}
+
+/**
+ * A comparison of two compiled value expressions, two-valued as the reference's `compareJson` is — a
+ * missing field reads as null there, and is SQL NULL here:
+ *  - `=` holds when the sides are equal or both null, and `!=` is its negation (so `5 != null` holds);
+ *  - `<` and `>` hold only between two present values;
+ *  - `<=` and `>=` hold when the sides are equal — both null included — or ordered.
+ * Bare SQL is three-valued: `x = NULL` is NULL, which a WHERE or a CASE takes as false and `NOT` keeps
+ * NULL, so `cmp(x, "=", null)` never held and `x != 5` missed a null `x`. Here the comparison is the bare
+ * one when both sides are present, and `COALESCE`s to what it is with a null side. Each side's
+ * `Nullability` keeps out a test that can't hold — and a `? IS NULL` over a bound string, a parameter
+ * Postgres can't type. (Operands of different types still compare as the engine compares them.)
+ */
+export function compareFragment(op: Comparator, left: SqlFragment, leftCan: Nullability, right: SqlFragment, rightCan: Nullability): SqlFragment {
+  const bothNull = andFragment(isNullFragment(left, leftCan), isNullFragment(right, rightCan));
+  const whenNull = op === "<" || op === ">" ? FALSE : op === "!=" ? notFragment(bothNull) : bothNull;
+  // A comparison with the null literal is NULL whatever the other side holds: only the null case is left.
+  if (leftCan === "always" || rightCan === "always") return whenNull;
+  const bare: SqlFragment = { sql: `(${left.sql} ${COMPARE_OP[op]} ${right.sql})`, params: [...left.params, ...right.params] };
+  if (leftCan === "never" && rightCan === "never") return bare;
+  return { sql: `COALESCE(${bare.sql}, ${whenNull.sql})`, params: [...bare.params, ...whenNull.params] };
 }

@@ -25,7 +25,7 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment, numericOperand } from "../sql/valueSql.ts";
+import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "../sql/valueSql.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
@@ -86,6 +86,9 @@ export interface SqliteBackendOptions {
   ensureSchema?: boolean;
 }
 type SqliteParam = string | number | bigint | null | Uint8Array;
+
+/** The clause a native write ends with, so it hands back the rows it wrote, as stored (`emitWritten`). */
+const RETURNING = "RETURNING uuid, data";
 
 const CAPABILITIES: Capabilities = {
   indexes: true,
@@ -290,19 +293,27 @@ export class SQLiteBackend
     });
   }
 
+  /**
+   * The native writes — `patch`, `patchMany` and `upsert` — announce what they wrote on the change feed,
+   * as `persist()` does: a `saved` event per row, carrying the row as stored after the write (read back
+   * with `RETURNING`, SQLite 3.35+), so live queries re-run and every other repository on this backend
+   * drops its cached results and refreshes its write baseline.
+   */
   async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
     await this.ensureTable(model);
     const update = patchDataExpr(ops);
-    await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid)
+    const rows = await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ? ${RETURNING}`).all(...update.params, uuid)
     );
+    this.emitWritten(model, rows);
   }
 
-  upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
-    return this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx));
+  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
+    // Announced only once the write has committed: a rolled-back upsert wrote nothing.
+    this.emitWritten(model, await this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx)));
   }
 
-  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<unknown[]> {
     await this.ensureTable(model);
     const w = compile(where);
     const readThenWrite = async () => {
@@ -311,24 +322,23 @@ export class SQLiteBackend
         .all(...coerce(w.params)))[0] as { uuid: string } | undefined;
       if (found) {
         const { expr, params } = setFieldsExpr(set);
-        await this.db.prepare(`UPDATE ${ident(model)} SET data = ${expr} WHERE uuid = ?`).run(...params, found.uuid);
-      } else {
-        const doc = { ...setOnInsert, ...set };
-        await this.db.prepare(`INSERT INTO ${ident(model)} (uuid, data) VALUES (?, ?)`).run(String(doc.uuid), JSON.stringify(doc));
+        return this.db.prepare(`UPDATE ${ident(model)} SET data = ${expr} WHERE uuid = ? ${RETURNING}`).all(...params, found.uuid);
       }
+      const doc = { ...setOnInsert, ...set };
+      return this.db.prepare(`INSERT INTO ${ident(model)} (uuid, data) VALUES (?, ?) ${RETURNING}`).all(String(doc.uuid), JSON.stringify(doc));
     };
     if (this.db.batchWrite) {
       // A batch-only driver (D1) has no interactive transaction — read then write, not atomic against
       // a concurrent writer. Make the key `unique` so the store rejects a racing duplicate insert.
-      await readThenWrite();
-      return;
+      return readThenWrite();
     }
     // `BEGIN IMMEDIATE` takes the write lock up front, so the read-then-write is atomic against other
     // writers (SQLite serializes writers) — no insert/update race.
     await this.db.exec("BEGIN IMMEDIATE");
     try {
-      await readThenWrite();
+      const rows = await readThenWrite();
       await this.db.exec("COMMIT");
+      return rows;
     } catch (error) {
       await this.db.exec("ROLLBACK");
       throw error;
@@ -339,11 +349,21 @@ export class SQLiteBackend
     await this.ensureTable(model);
     const update = patchDataExpr(ops);
     const w = compile(where);
-    // SET params bind before WHERE params (they appear first in the statement).
-    const result = await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`).run(...update.params, ...coerce(w.params))
+    // SET params bind before WHERE params (they appear first in the statement). `RETURNING` yields one
+    // row per row the UPDATE wrote — the count SQLite reports as changes, a matched row rewritten to an
+    // identical value included, so a conditional patch whose guard held still counts.
+    const rows = await this.mapUnique(() =>
+      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql} ${RETURNING}`).all(...update.params, ...coerce(w.params))
     );
-    return changedRows(result);
+    this.emitWritten(model, rows);
+    return rows.length;
+  }
+
+  /** A `saved` event for each row a native write returned (`RETURNING uuid, data`). */
+  private emitWritten(model: string, rows: unknown[]): void {
+    for (const row of rows as { uuid: unknown; data: unknown }[]) {
+      this.emit({ model, uuid: String(row.uuid), kind: "saved", record: JSON.parse(String(row.data)) as JsonObject });
+    }
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
@@ -524,9 +544,7 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     return { sql: `${col} ${SQL_OP[comparator]} ?`, params: [value] };
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): Sql {
-    const l = left.compile(SQL_VALUES);
-    const r = right.compile(SQL_VALUES);
-    return { sql: `(${l.sql} ${SQL_OP[comparator]} ${r.sql})`, params: [...l.params, ...r.params] };
+    return compareValues(comparator, left, right);
   }
   any(property: string, predicate: Expression): Sql {
     const sub = predicate.compile(new SqlVisitor(elementColumn, elementType));
@@ -691,14 +709,27 @@ function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string
   );
 }
 
-/** Build `json_set(data, '$.f', ?, …)` applying a flat field→value map (objects as `json(?)`). */
+/**
+ * A stored value as a `json_set` argument. An object, an array or a boolean binds as its JSON text read
+ * through `json(?)`, so `json_set` keeps its JSON type: the record then holds what `persist()`'s
+ * `JSON.stringify` writes, `true` and not `1`. (A boolean can't be bound at all — node:sqlite and
+ * better-sqlite3 refuse it — and the 1/0 a filter binds would be stored as the number `1.0`.) A string,
+ * a number or null binds as itself.
+ */
+function jsonSetArg(value: JsonValue): { sql: string; param: SqliteParam } {
+  return typeof value === "boolean" || (value !== null && typeof value === "object")
+    ? { sql: "json(?)", param: JSON.stringify(value) }
+    : { sql: "?", param: value };
+}
+
+/** Build `json_set(data, '$.f', ?, …)` applying a flat field→value map (see `jsonSetArg`). */
 function setFieldsExpr(fields: JsonObject): { expr: string; params: SqliteParam[] } {
   const params: SqliteParam[] = [];
   let expr = "data";
   for (const [field, value] of Object.entries(fields)) {
-    const isObject = value !== null && typeof value === "object";
-    expr = `json_set(${expr}, '$.${path(field)}', ${isObject ? "json(?)" : "?"})`;
-    params.push(isObject ? JSON.stringify(value) : (value as SqliteParam));
+    const arg = jsonSetArg(value);
+    expr = `json_set(${expr}, '$.${path(field)}', ${arg.sql})`;
+    params.push(arg.param);
   }
   return { expr, params };
 }
@@ -714,8 +745,9 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
     }
     let valueSql: string;
     if (op.kind === "set") {
-      valueSql = op.value !== null && typeof op.value === "object" ? "json(?)" : "?";
-      params.push(op.value !== null && typeof op.value === "object" ? JSON.stringify(op.value) : (op.value as SqliteParam));
+      const arg = jsonSetArg(op.value);
+      valueSql = arg.sql;
+      params.push(arg.param);
     } else if (op.kind === "setExpr") {
       // The compiled value expression reads `json_extract(data, …)` of the original `data` column,
       // so every computed field sees the pre-update row (snapshot semantics).
@@ -760,11 +792,7 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     // The format is a bound param appearing before the operand's params in the SQL text.
     return { sql: `strftime(?, (${inner.sql}) / 1000, 'unixepoch')`, params: [format, ...inner.params] };
   },
-  vcompare: (op, left, right) => {
-    const l = left.compile(SQL_VALUES);
-    const r = right.compile(SQL_VALUES);
-    return { sql: `(${l.sql} ${SQL_OP[op]} ${r.sql})`, params: [...l.params, ...r.params] };
-  },
+  vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => boolCombine(operands, "AND", "1"),
   vor: (operands) => boolCombine(operands, "OR", "0"),
   vnot: (operand) => {
@@ -793,6 +821,15 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     return { sql: `CASE ${whens} ELSE ${dflt.sql} END`, params };
   }
 };
+
+/**
+ * Compare two value expressions as the reference does (`compareJson`): two-valued, with a missing field
+ * read as null — `json_extract` gives SQL NULL for an absent path and a JSON null alike. The rule is the
+ * shared one (`compareFragment`), so the columnar Postgres/MySQL compiler makes the same comparison.
+ */
+function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Sql {
+  return compareFragment(op, left.compile(SQL_VALUES), nullability(left.serialize()), right.compile(SQL_VALUES), nullability(right.serialize()));
+}
 
 /** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
 function boolCombine(operands: readonly ValueExpr[], joiner: "AND" | "OR", empty: string): Sql {

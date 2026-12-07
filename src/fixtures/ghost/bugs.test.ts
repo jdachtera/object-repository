@@ -185,7 +185,7 @@ describe("ghost bugs", () => {
   // Suspected cause: src/backends/sqlite/SQLiteBackend.ts setFieldsExpr / patchDataExpr bind JS booleans.
   // Confirmed as a plain `it`: "Provided value cannot be bound to SQLite parameter 1."
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-5 BUG: patching a boolean (email_disabled on suppression) throws [SQLite]", async (ctx) => {
+  it("ghost-5 BUG: patching a boolean (email_disabled on suppression) throws [SQLite]", async (ctx) => {
     await agrees("SQLite", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       await g.members.patch(ID.zoe, { email_disabled: true });

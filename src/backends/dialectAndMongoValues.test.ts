@@ -94,10 +94,22 @@ describe("Mongo value-expression compilation", () => {
   });
 
   it("compiles boolean combinators, cond and switch", () => {
-    expect(compile(cmp(field("a"), ">", 1))).toEqual({ $gt: ["$a", { $literal: 1 }] });
+    // An ordering holds only between present values: a field that may be null or missing is guarded.
+    const gtA = { $and: [{ $gt: ["$a", null] }, { $gt: ["$a", { $literal: 1 }] }] };
+    expect(compile(cmp(field("a"), ">", 1))).toEqual(gtA);
     expect(compile(allOf(cmp(field("a"), ">", 1), cmp(field("b"), "<", 2)))).toEqual({
-      $and: [{ $gt: ["$a", { $literal: 1 }] }, { $lt: ["$b", { $literal: 2 }] }]
+      $and: [gtA, { $and: [{ $gt: ["$b", null] }, { $lt: ["$b", { $literal: 2 }] }] }]
     });
+    // Equality against a value needs no guard; two sides that may both be null read missing as null.
+    expect(compile(cmp(field("a"), "=", 1))).toEqual({ $eq: ["$a", { $literal: 1 }] });
+    expect(compile(cmp(field("a"), "!=", field("b")))).toEqual({ $ne: [{ $ifNull: ["$a", null] }, { $ifNull: ["$b", null] }] });
+    expect(compile(cmp(field("a"), "<=", field("b")))).toEqual({
+      $or: [
+        { $eq: [{ $ifNull: ["$a", null] }, { $ifNull: ["$b", null] }] },
+        { $and: [{ $gt: ["$a", null] }, { $gt: ["$b", null] }, { $lte: ["$a", "$b"] }] }
+      ]
+    });
+    expect(compile(cmp(field("a"), ">=", 1))).toEqual({ $and: [{ $gt: ["$a", null] }, { $gte: ["$a", { $literal: 1 }] }] });
     expect(compile(anyOf(1, 2))).toEqual({ $or: [{ $literal: 1 }, { $literal: 2 }] });
     expect(compile(negate(1))).toEqual({ $not: [{ $literal: 1 }] });
     expect(compile(cond(1, 2, 3))).toEqual({ $cond: [{ $literal: 1 }, { $literal: 2 }, { $literal: 3 }] });
