@@ -96,6 +96,16 @@ function groupByModel(changes: PersistedChange[]): Map<string, PersistedChange[]
   return groups;
 }
 
+/**
+ * A MySQL index read back from the catalog. A part is a column (`name`, maybe keyed on a prefix of `sub`
+ * characters) or an expression: a functional key part, such as the hash a unique index keys a TEXT
+ * column on.
+ */
+interface MySqlIndex {
+  unique: boolean;
+  parts: { name: string | null; expr: string | null; sub: number | null; desc: boolean }[];
+}
+
 function chunked<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -219,6 +229,9 @@ export class SqlBackend
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined);
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
+      if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
+        statements = await this.withoutFunctionalDependents(op, statements);
+      }
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
         // `coerce()`'s text form (safe to repeat, so no journalling needed here).
@@ -253,36 +266,17 @@ export class SqlBackend
     const type = this.dialect.columnType(op.to);
     const alter = this.dialect.finalize(this.dialect.alterColumnType(op.model, op.field, type));
     if (!statements.some((statement) => statement.sql === alter)) return statements;
-    const rows = await this.exec.run(
-      "SELECT index_name AS name, column_name AS col, expression AS expr, non_unique AS nonUnique, sub_part AS sub, collation AS coll FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index",
-      [op.model]
-    );
-    // A part is a column (`name`, maybe keyed on a prefix of `sub` characters) or an expression: a
-    // functional key part, such as the hash a unique index keys a TEXT column on.
-    type Part = { name: string | null; expr: string | null; sub: number | null; desc: boolean };
-    const indexes = new Map<string, { unique: boolean; parts: Part[] }>();
-    for (const row of rows) {
-      const name = String(row.name);
-      const index = indexes.get(name) ?? { unique: Number(row.nonUnique) === 0, parts: [] };
-      index.parts.push({
-        name: row.col === null || row.col === undefined ? null : String(row.col),
-        // The catalog escapes a quote inside an expression (`_utf8mb4\'$.term\'`); DDL takes it plain.
-        expr: row.expr === null || row.expr === undefined ? null : String(row.expr).replace(/\\'/g, "'"),
-        sub: row.sub === null || row.sub === undefined ? null : Number(row.sub),
-        desc: row.coll === "D"
-      });
-      indexes.set(name, index);
-    }
+    const indexes = await this.mysqlIndexes(op.model);
     const covering = [...indexes].filter(([, index]) => index.parts.some((part) => part.name === op.field));
     if (!covering.length) return statements;
     const types = this.columnTypes(op.model);
     types.set(op.field, op.to);
     const field = this.dialect.column(op.field);
-    const columns = (index: { unique: boolean; parts: Part[] }) => {
+    const columns = (index: MySqlIndex) => {
       const text = MYSQL_PREFIXED_TYPES.has(op.to);
       const hash = text && index.unique && !index.parts.some((part) => part.expr?.includes(`sha2(${field},256)`));
       // The bytes the other parts take decide how long a prefix the retyped column gets.
-      const bytes = (part: Part) =>
+      const bytes = (part: MySqlIndex["parts"][number]) =>
         part.expr !== null ? MYSQL_HASH_BYTES : part.sub !== null ? part.sub * 4 : mysqlWholeBytes(part.name === "uuid" ? "uuid" : types.get(part.name!));
       const others = index.parts.filter((part) => part.name !== op.field);
       const fixed = others.reduce((sum, part) => sum + bytes(part), 0) + (hash ? MYSQL_HASH_BYTES : 0);
@@ -305,6 +299,72 @@ export class SqlBackend
         ...covering.map(([name, index]) => `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${columns(index)})`)
       ].join(", ");
     return statements.map((statement) => (statement.sql === alter ? { sql: this.dialect.finalize(sql), params: [] } : statement));
+  }
+
+  /**
+   * MySQL won't drop or rename a column a functional key part reads ("has a functional index
+   * dependency"), and a unique index keys each TEXT-backed column on one: the hash of its whole value
+   * (`mysqlIndexColumns`). So the DROP COLUMN or RENAME COLUMN becomes one ALTER that also drops each
+   * index such a part of which reads the column — as Postgres drops an index over a dropped column — and,
+   * for a rename, adds it back over the new name. One statement, so a crash can't leave it half done.
+   * (An index over the column with no functional part is MySQL's to adjust, as before.)
+   */
+  private async withoutFunctionalDependents(
+    op: Extract<MigrationOp, { kind: "dropField" | "renameField" }>,
+    statements: Statement[]
+  ): Promise<Statement[]> {
+    const column = op.kind === "dropField" ? op.field : op.from;
+    const ddl = this.dialect.finalize(
+      op.kind === "dropField" ? this.dialect.dropColumn(op.model, op.field) : this.dialect.renameColumn(op.model, op.from, op.to)
+    );
+    if (!statements.some((statement) => statement.sql === ddl)) return statements;
+    const quoted = this.dialect.column(column);
+    const dependents = [...(await this.mysqlIndexes(op.model))].filter(([, index]) => index.parts.some((part) => part.expr?.includes(quoted)));
+    if (!dependents.length) return statements;
+    const change =
+      op.kind === "dropField"
+        ? `DROP COLUMN ${quoted}`
+        : `RENAME COLUMN ${quoted} TO ${this.dialect.column(op.to)}`;
+    const rebuilt =
+      op.kind === "dropField"
+        ? []
+        : dependents.map(([name, index]) => {
+            const renamed = this.dialect.column(op.to);
+            const parts = index.parts.map((part) => {
+              const sql =
+                part.expr !== null
+                  ? `(${part.expr.split(quoted).join(renamed)})`
+                  : `${this.dialect.column(part.name === column ? op.to : part.name!)}${part.sub !== null ? `(${part.sub})` : ""}`;
+              return `${sql}${part.desc ? " DESC" : ""}`;
+            });
+            return `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${parts.join(", ")})`;
+          });
+    const sql =
+      `ALTER TABLE ${this.dialect.ref(op.model)} ` +
+      [...dependents.map(([name]) => `DROP INDEX ${this.dialect.column(name)}`), change, ...rebuilt].join(", ");
+    return statements.map((statement) => (statement.sql === ddl ? { sql: this.dialect.finalize(sql), params: [] } : statement));
+  }
+
+  /** A MySQL table's secondary indexes and their key parts, in order, from the catalog. */
+  private async mysqlIndexes(model: string): Promise<Map<string, MySqlIndex>> {
+    const rows = await this.exec.run(
+      "SELECT index_name AS name, column_name AS col, expression AS expr, non_unique AS nonUnique, sub_part AS sub, collation AS coll FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index",
+      [model]
+    );
+    const indexes = new Map<string, MySqlIndex>();
+    for (const row of rows) {
+      const name = String(row.name);
+      const index = indexes.get(name) ?? { unique: Number(row.nonUnique) === 0, parts: [] };
+      index.parts.push({
+        name: row.col === null || row.col === undefined ? null : String(row.col),
+        // The catalog escapes a quote inside an expression (`_utf8mb4\'$.term\'`); DDL takes it plain.
+        expr: row.expr === null || row.expr === undefined ? null : String(row.expr).replace(/\\'/g, "'"),
+        sub: row.sub === null || row.sub === undefined ? null : Number(row.sub),
+        desc: row.coll === "D"
+      });
+      indexes.set(name, index);
+    }
+    return indexes;
   }
 
   private async runStatements(op: MigrationOp, statements: Statement[], exec: SqlExecutor): Promise<number> {

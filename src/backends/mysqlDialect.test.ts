@@ -215,6 +215,42 @@ onEveryEngine(engines, "a column a migration retypes to text keeps its unique in
   };
 });
 
+// MySQL refuses to drop or rename a column a functional key part reads ("has a functional index
+// dependency"), and a unique index keys a text column on such a part, the hash of its whole value.
+onEveryEngine(engines, "a migration renames and drops text columns a unique index covers", async (backend) => {
+  const before = new RepositoryManager({ backend });
+  const old = before.define({
+    name: "myd_slugs",
+    properties: { slug: text({ unique: true }), shop: integer(), legacy: text({ unique: true }), note: text() },
+    indexes: [{ name: "shop_note", fields: ["shop", "note"], unique: true }]
+  });
+  await before.ready();
+  old.save(old.createInstance({ uuid: "s1", slug: `${sharedPrefix}a`, shop: 1, legacy: "x", note: "n" }));
+  await old.persist();
+  const orm = new RepositoryManager({ backend });
+  const slugs = orm.define({ name: "myd_slugs", properties: { path: text({ unique: true }), shop: integer() } });
+  await orm.migrate([
+    {
+      name: "myd_slugs_path",
+      up: (m) => {
+        m.renameField("myd_slugs", "slug", "path", "text");
+        m.dropField("myd_slugs", "legacy");
+        m.dropField("myd_slugs", "note");
+      }
+    }
+  ]);
+  const write = (uuid: string, path: string) =>
+    outcome(async () => {
+      slugs.save(slugs.createInstance({ uuid, path, shop: 1 }));
+      await slugs.persist();
+    });
+  return {
+    other: await write("s2", `${sharedPrefix}b`),
+    duplicate: await write("s3", `${sharedPrefix}a`),
+    paths: (await slugs.all().sort("uuid").list()).map((row) => [row.path.slice(-1), row.shop])
+  };
+});
+
 // Not on pg-mem: an expression index there stops enforcing anything once a column it covers is retyped.
 const retypeWithRelation = async (backend: Backend) => {
   type Shop = { uuid: string; name: string };
