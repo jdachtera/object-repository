@@ -116,7 +116,12 @@ export interface IndexDecl {
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
-  /** Partial-index predicate (Mongo `partialFilterExpression`). */
+  /**
+   * Partial-index predicate. With `unique`, the key is held only by the records it matches: `{ fields:
+   * ["slug"], unique: true, where: eq("status", "published") }` keeps published slugs unique and lets
+   * drafts share one. Every backend enforces it so, or refuses the index (`ready()` rejects) where its
+   * engine can't express the predicate — see `IndexSpec.where`.
+   */
   where?: Expression;
 }
 

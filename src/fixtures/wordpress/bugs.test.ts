@@ -302,11 +302,11 @@ it("partial unique index: Mongo honours the predicate (the documented semantics)
   const backend = await open("Mongo", () => ctx.skip());
   expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
 });
-it.fails("BUG: a partial unique index is enforced as a full unique index [reference]", async () => {
+it("BUG: a partial unique index is enforced as a full unique index [reference]", async () => {
   expect(await partialUnique(engines.reference())).toEqual(partialUniqueSemantics);
 });
 for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it.fails(`BUG: a partial unique index is enforced as a full unique index [${name}]`, async (ctx) => {
+  it(`BUG: a partial unique index is enforced as a full unique index [${name}]`, async (ctx) => {
     const backend = await open(name, () => ctx.skip());
     expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
   });

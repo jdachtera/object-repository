@@ -476,7 +476,7 @@ describe("Postgres (real engine)", () => {
     users.save(users.createInstance({ email: "a@x.io" })); // duplicate
     const err = await users.persist().catch((e) => e);
     expect(err).toBeInstanceOf(UniqueConstraintError); // friendly error, not a raw pg error
-    expect(seen.some((s) => /SELECT uuid FROM "prechk_pg" WHERE uuid NOT IN/.test(s))).toBe(true); // pre-check ran
+    expect(seen.some((s) => /SELECT uuid FROM "prechk_pg" WHERE NOT \(uuid IN/.test(s))).toBe(true); // pre-check ran
     expect(await users.all().count()).toBe(1); // nothing extra landed
 
     // compound unique key on a real engine (pg-mem can't run the compound pre-check SELECT)

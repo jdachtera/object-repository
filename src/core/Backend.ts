@@ -116,8 +116,13 @@ export interface IndexField {
 /**
  * A secondary index a backend should build for a model — derived from property `index`/`unique`
  * hints (single-field) or declared at the model level (`define({ indexes })`). A backend builds what
- * it can and ignores the rest: SQLite/IndexedDB do compound + unique (+ direction); `ttlSeconds`,
- * `text`, and `where` (partial) are Mongo features the others skip without loss of correctness.
+ * it can and ignores the rest: SQLite/IndexedDB do compound + unique (+ direction); `ttlSeconds` and
+ * `text` are Mongo features the others skip without loss of correctness.
+ *
+ * `where` (partial) may be skipped on a non-unique index — a full index serves the same lookups — but
+ * never on a unique one: there it says which records hold the key, and enforced on every record the
+ * constraint would refuse the records the predicate leaves out. Every backend honours it or refuses the
+ * index when the model is registered (see `IndexSpec.where`).
  */
 export interface IndexSpec {
   name: string;
@@ -129,7 +134,15 @@ export interface IndexSpec {
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
-  /** Partial index predicate (Mongo `partialFilterExpression`). */
+  /**
+   * Partial index predicate. On a `unique` index, only a record it matches — as the reference evaluates
+   * a filter — holds the key; any number of the others may share the values. Mongo builds a
+   * `partialFilterExpression`, SQLite and Postgres a native partial index, MySQL (which has none) keys
+   * each part on `CASE WHEN <where> THEN <part> END`, IndexedDB checks the key inside the write
+   * transaction, and the reference and the SQL/Mongo pre-checks test the predicate (`uniqueKey`). A
+   * predicate an engine can't express is refused when the model is registered: Postgres/MySQL take one
+   * that compiles to SQL, Mongo one its partial indexes support.
+   */
   where?: ExpressionNode;
 }
 

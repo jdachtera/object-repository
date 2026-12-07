@@ -11,8 +11,10 @@
  * instead of N round-trips.
  */
 import { encodeValue, physicalIndexName, type SqlDialect } from "./dialect.ts";
+import { partialIndexWhere } from "./indexPredicate.ts";
 import { coerce } from "../../migrations/coerce.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
+import type { IndexSpec } from "../../core/Backend.ts";
 
 export interface Statement {
   sql: string;
@@ -31,9 +33,17 @@ export function lowerToSql(
   op: MigrationOp,
   dialect: SqlDialect,
   present: ReadonlySet<string>,
-  columnTypes?: ReadonlyMap<string, string>
+  columnTypes?: ReadonlyMap<string, string>,
+  keyedPartial = false
 ): Statement[] | null {
   const ddl = (sql: string): Statement => ({ sql: dialect.finalize(sql), params: [] });
+  // CREATE INDEX binds nothing, and a partial index's predicate carries its values as literals, where a
+  // `?` is text: not finalized, which would number it as a placeholder. `keyedPartial`: the server's
+  // partial indexes can't be trusted (`SqlDialect.createIndex`'s `keyed`).
+  const createIndex = (model: string, name: string, index: IndexSpec, paths: string[], types?: ReadonlyMap<string, string>): Statement => ({
+    sql: dialect.createIndex(model, name, paths, !!index.unique, types, partialIndexWhere(model, index, dialect, types), keyedPartial),
+    params: []
+  });
 
   switch (op.kind) {
     case "createModel": {
@@ -46,7 +56,7 @@ export function lowerToSql(
         if (index.text || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
         const paths = index.fields.map((f) => f.path);
         if (!paths.every((path) => path === "uuid" || types.has(path))) continue; // no column to index
-        statements.push(ddl(dialect.createIndex(op.model, physicalIndexName(op.model, index.name), paths, !!index.unique, types)));
+        statements.push(createIndex(op.model, physicalIndexName(op.model, index.name), index, paths, types));
       }
       return statements;
     }
@@ -104,7 +114,7 @@ export function lowerToSql(
       if (!paths.every((path) => path === "uuid" || present.has(path))) return null;
       const types = op.columnTypes ? new Map(Object.entries(op.columnTypes)) : columnTypes;
       const name = op.exactName ? op.index.name : physicalIndexName(op.model, op.index.name);
-      return [ddl(dialect.createIndex(op.model, name, paths, !!op.index.unique, types))];
+      return [createIndex(op.model, name, op.index, paths, types)];
     }
 
     case "dropIndex":

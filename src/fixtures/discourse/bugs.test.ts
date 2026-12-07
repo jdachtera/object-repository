@@ -59,7 +59,7 @@ describe("discourse bugs", () => {
     return fields;
   };
   for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it.fails(`discourse-1: a post with a 'notice' custom field can't get a second, unrelated custom field [${name}]`, async (context) => {
+    it(`discourse-1: a post with a 'notice' custom field can't get a second, unrelated custom field [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       const fields = await customFieldsOn(backend);
@@ -84,7 +84,7 @@ describe("discourse bugs", () => {
   });
   // The soft-delete flavour: PostActionCreator re-flagging after a rejected flag. Confirmed as a plain `it`:
   // "Unique constraint violated on "dc_post_actions" (user_id, post_id, targets_topic)."
-  it.fails("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is refused [reference]", async () => {
+  it("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is refused [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const actions = orm.define({
       name: "dc_post_actions",

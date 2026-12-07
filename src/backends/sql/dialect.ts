@@ -59,9 +59,25 @@ export interface SqlDialect {
   ref(model: string): string;
   /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
   createTable(model: string, fields: FieldSpec[]): string;
-  /** `CREATE [UNIQUE] INDEX … ON <table> (<cols>)`. `columnTypes` (name → stored-type tag) lets a
-   *  dialect add a key-length prefix to TEXT-backed columns (MySQL); Postgres ignores it. */
-  createIndex(model: string, name: string, columns: string[], unique: boolean, columnTypes?: ReadonlyMap<string, string>): string;
+  /**
+   * `CREATE [UNIQUE] INDEX … ON <table> (<cols>)`. `columnTypes` (name → stored-type tag) lets a
+   * dialect add a key-length prefix to TEXT-backed columns (MySQL); Postgres ignores it.
+   *
+   * `where` makes it a partial index: SQL with its values inlined (`partialIndexWhere`), holding a key
+   * only on the rows it matches. Postgres builds `… WHERE <where>`, or with `keyed` keys each part on
+   * `CASE WHEN <where> THEN <col> END` instead — NULL on the rows `where` leaves out, so those hold no key
+   * (a NULL part is never a duplicate), which emulates a partial *unique* index. MySQL has no partial
+   * index and always keys its parts so.
+   */
+  createIndex(
+    model: string,
+    name: string,
+    columns: string[],
+    unique: boolean,
+    columnTypes?: ReadonlyMap<string, string>,
+    where?: string,
+    keyed?: boolean
+  ): string;
   /** `DROP INDEX` — engine-specific (Postgres by name, MySQL scoped to the table). */
   dropIndex(model: string, name: string): string;
   /** Query the existing column names of a table (for additive migration). Rows expose `column_name`. */
@@ -155,11 +171,27 @@ function columnDefs(fields: FieldSpec[], types: Record<string, string>, quote: (
  * type tag; `uuid` and numeric columns index whole. When the map is absent (no schema info) the
  * columns index whole — the caller supplies it in real provisioning.
  */
-function mysqlIndexColumns(columns: string[], columnTypes?: ReadonlyMap<string, string>): string {
+function mysqlIndexColumns(columns: string[], columnTypes?: ReadonlyMap<string, string>, where?: string): string {
+  if (where !== undefined) return mysqlPartialKeyParts(columns, columnTypes, where);
   return columns
     .map((c) => {
       const prefix = columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(c) ?? "") ? `(${MYSQL_INDEX_PREFIX})` : "";
       return `\`${ident(c)}\`${prefix}`;
+    })
+    .join(", ");
+}
+
+/**
+ * The key parts of a MySQL index emulating a partial one: each column only where `where` holds, NULL on
+ * every other row. A functional key part can't be a TEXT/BLOB value, so a TEXT-backed column is keyed on
+ * the SHA-256 of its whole value (exact, where a prefix would collide on a shared start); the others on
+ * the value itself. Needs MySQL 8.0.13 or later.
+ */
+function mysqlPartialKeyParts(columns: string[], columnTypes: ReadonlyMap<string, string> | undefined, where: string): string {
+  return columns
+    .map((c) => {
+      const scoped = `CASE WHEN ${where} THEN \`${ident(c)}\` END`;
+      return columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(c) ?? "") ? `(CAST(UNHEX(SHA2(${scoped}, 256)) AS BINARY(32)))` : `(${scoped})`;
     })
     .join(", ");
 }
@@ -178,8 +210,11 @@ export const postgresDialect: SqlDialect = {
   },
   ref: (m) => `"${ident(m)}"`,
   createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, PG_TYPES, (n) => `"${n}"`)})`,
-  createIndex: (m, name, cols, unique) =>
-    `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${cols.map((c) => `"${ident(c)}"`).join(", ")})`,
+  createIndex: (m, name, cols, unique, _columnTypes, where, keyed) => {
+    const parts = cols.map((c) => (where !== undefined && keyed ? `(CASE WHEN ${where} THEN "${ident(c)}" END)` : `"${ident(c)}"`));
+    const partial = where !== undefined && !keyed ? ` WHERE ${where}` : "";
+    return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${parts.join(", ")})${partial}`;
+  },
   dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
   columnsQuery: (m) => ({ sql: `SELECT column_name FROM information_schema.columns WHERE table_name = $1`, params: [ident(m)] }),
   indexesQuery: (m) => ({ sql: `SELECT indexname AS name FROM pg_indexes WHERE tablename = $1`, params: [ident(m)] }),
@@ -226,8 +261,8 @@ export const mysqlDialect: SqlDialect = {
   // BY, matching the in-memory reference (JS `===`); MySQL's default `utf8mb4_0900_ai_ci` folds case.
   createTable: (m, fields) =>
     `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=utf8mb4_bin`,
-  createIndex: (m, name, cols, unique, columnTypes) =>
-    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(cols, columnTypes)})`,
+  createIndex: (m, name, cols, unique, columnTypes, where) =>
+    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(cols, columnTypes, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
   columnsQuery: (m) => ({
     sql: `SELECT column_name AS column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,

@@ -26,7 +26,7 @@ import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySets, sameBatchConflict } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
@@ -191,7 +191,7 @@ export class MongoBackend
   private readonly db: MongoDatabase;
   private readonly identity: MongoIdentity;
   private readonly uniquePreCheck: boolean;
-  private readonly uniqueKeys = new Map<string, string[][]>();
+  private readonly uniqueKeys = new Map<string, UniqueKeySpec[]>();
   private readonly indexSpecs = new Map<string, IndexSpec[]>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
@@ -222,7 +222,7 @@ export class MongoBackend
 
   async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
     this.indexSpecs.set(model, indexes);
-    if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySets(indexes));
+    if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySpecs(indexes));
     await this.provisionIndexes(model, indexes);
   }
 
@@ -385,6 +385,8 @@ export class MongoBackend
   /**
    * Pre-write uniqueness check (opt-in): catch same-batch duplicates in memory, then `find` a
    * pre-existing document colliding on any unique key (excluding the batch's own saved/removed ids).
+   * A partial index's key is held only by the documents its `where` matches: in the batch as the
+   * reference reads it, in the collection by the same filter the index is built with.
    * Throws `UniqueConstraintError` before the `bulkWrite`, mirroring the in-memory reference.
    */
   private async precheckUnique(saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
@@ -409,9 +411,10 @@ export class MongoBackend
       const encodeVal = (f: string, v: unknown): unknown => (f === "uuid" ? identity.encode(String(v)) : v);
 
       const collection = this.db.collection(model);
-      for (const fields of keySets) {
+      for (const spec of keySets) {
+        const fields = spec.fields;
         const tuples = changes
-          .filter((c) => uniqueKey(c.record, fields) !== null)
+          .filter((c) => uniqueKey(c.record, spec) !== null)
           .map((c) => fields.map((f) => c.record[f]));
         if (tuples.length === 0) continue;
 
@@ -420,7 +423,8 @@ export class MongoBackend
             ? { [filterField(fields[0]!)]: { $in: tuples.map((t) => encodeVal(fields[0]!, t[0])) } }
             : { $or: tuples.map((t) => Object.fromEntries(fields.map((f, i) => [filterField(f), encodeVal(f, t[i])]))) };
         const notFreed: MongoFilter = { [idField]: { $nin: [...freed].map((u) => identity.encode(u)) } };
-        const found = await collection.find({ $and: [notFreed, keyPredicate] }, { limit: 1 }).toArray();
+        const scope: MongoFilter[] = spec.where ? [this.filter(model, spec.where)] : [];
+        const found = await collection.find({ $and: [notFreed, keyPredicate, ...scope] }, { limit: 1 }).toArray();
         if (found.length > 0) throw new UniqueConstraintError(model, fields);
       }
     }

@@ -113,6 +113,32 @@ async function acceptsDuplicate(backend: Backend): Promise<string> {
 
 const UNIQUE_N: IndexSpec = { name: "uniq_n", fields: [{ path: "n" }], unique: true };
 
+/**
+ * A partial unique index over `keep`, held only where `qty > 0`: the seed rows repeat `keep` (so a full
+ * unique index couldn't be built), but not among a and b, the two with a positive `qty`.
+ */
+const PARTIAL_KEEP: IndexSpec = {
+  name: "uniq_keep_stocked",
+  fields: [{ path: "keep" }],
+  unique: true,
+  where: { type: "compare", property: "qty", comparator: ">", value: 0 }
+};
+
+/** Does the store accept `keep: true` on a stocked record (no: a holds it), and on an unstocked one (yes)? */
+async function partialKeepProbe(backend: Backend): Promise<string[]> {
+  const accepts = async (record: JsonObject) => {
+    backend.save(MODEL, record, ctx);
+    try {
+      await backend.persist(ctx);
+      return "accepted";
+    } catch {
+      backend.discardPending?.();
+      return "rejected";
+    }
+  };
+  return [await accepts({ uuid: "zz", n: 90, keep: true, qty: 5 }), await accepts({ uuid: "zy", n: 91, keep: true, qty: -1 })];
+}
+
 const CASES: Case[] = [
   // --- values: every fill and retype has to land as the same stored value everywhere ------------
   {
@@ -199,6 +225,12 @@ const CASES: Case[] = [
     migration: { name: "m", up: (m) => m.addIndex(MODEL, UNIQUE_N) },
     probe: acceptsDuplicate,
     expect: "rejected"
+  },
+  {
+    label: "addIndex (partial unique) over rows that repeat the key only outside its predicate",
+    migration: { name: "m", up: (m) => m.addIndex(MODEL, PARTIAL_KEEP) },
+    probe: partialKeepProbe,
+    expect: ["rejected", "accepted"]
   },
   {
     label: "dropIndex (unique)",

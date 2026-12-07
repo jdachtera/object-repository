@@ -19,6 +19,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
 
 const CAPABILITIES: Capabilities = {
   indexes: true,
@@ -214,6 +215,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
+        // Only a batch touching a partial unique index awaits anything before its writes are issued.
+        if (saved.some((change) => this.partialUniqueIndexes(change.model).length > 0)) await this.checkPartialUnique(tx, saved, removed);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);
         }
@@ -249,6 +252,52 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     }
 
     return { saved, removed };
+  }
+
+  /**
+   * Enforce the partial unique indexes (a `unique` index with a `where`) a batch touches. IndexedDB has
+   * no partial index: such an index is built non-unique (`nativeUnique`), and the key is checked here,
+   * inside the batch's own readwrite transaction — which IndexedDB serializes against every other writer
+   * of these stores, so nothing can claim the key between the check and the write. A key is held only by
+   * a record the predicate matches, as the reference reads it (`uniqueKey`); the batch's own records are
+   * checked against each other, and against the stored records the batch neither rewrites nor removes.
+   * On a conflict the transaction is aborted (nothing written) and `UniqueConstraintError` thrown.
+   */
+  private async checkPartialUnique(tx: IDBTransaction, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
+    for (const model of unique(saved.map((change) => change.model))) {
+      const partial = this.partialUniqueIndexes(model);
+      if (!partial.length) continue;
+      const changes = saved.filter((change) => change.model === model);
+      const freed = new Set([...changes, ...removed.filter((change) => change.model === model)].map((change) => String(change.record.uuid)));
+      const store = tx.objectStore(model);
+      let everyRecord: JsonObject[] | undefined;
+      for (const index of partial) {
+        const spec: UniqueKeySpec = { fields: index.fields.map((field) => field.path), where: uniqueScope(index) };
+        let conflict = sameBatchConflict(changes, [spec]) !== null;
+        for (const change of changes) {
+          if (conflict) break;
+          const key = uniqueKey(change.record, spec);
+          if (key === null) continue;
+          // The records holding the same values: through the (non-unique) native index where the values
+          // are valid IndexedDB keys, else — a boolean in the key, say — by reading the store.
+          const values = spec.fields.map((field) => change.record[field]);
+          const candidates =
+            values.every(validKey) && store.indexNames.contains(index.name)
+              ? await requestResult<JsonObject[]>(store.index(index.name).getAll((values.length === 1 ? values[0] : values) as IDBValidKey))
+              : (everyRecord ??= await requestResult<JsonObject[]>(store.getAll()));
+          conflict = candidates.some((record) => !freed.has(String(record.uuid)) && uniqueKey(record, spec) === key);
+        }
+        if (conflict) {
+          tx.abort();
+          throw new UniqueConstraintError(model, spec.fields);
+        }
+      }
+    }
+  }
+
+  /** A model's partial unique indexes: `unique` with a `where` (and not a Mongo-only text/TTL index). */
+  private partialUniqueIndexes(model: string): IndexSpec[] {
+    return (this.models.get(model) ?? []).filter((index) => !nativeUnique(index) && index.unique && !index.text && index.ttlSeconds === undefined && index.fields.length > 0);
   }
 
   /** Read and claim inside one readwrite transaction, which IndexedDB serializes against every other. */
@@ -351,7 +400,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
         // A definition changed under the same name (`unique` switched on) counts as missing, so the
         // index is rebuilt rather than left enforcing the old definition.
-        const signature = indexSignature(indexKeyPath(index), index.unique ?? false);
+        const signature = indexSignature(indexKeyPath(index), nativeUnique(index));
         if (this.unbuildable.has(`${model}\0${index.name}\0${signature}`)) continue;
         if (present?.get(index.name) !== signature) return false;
       }
@@ -463,7 +512,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           for (const index of indexes) {
             if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
             const keyPath = indexKeyPath(index);
-            const signature = indexSignature(keyPath, index.unique ?? false);
+            const signature = indexSignature(keyPath, nativeUnique(index));
             const key = `${model}\0${index.name}\0${signature}`;
             if (this.unbuildable.has(key)) continue; // failed before: leave whatever is there alone
             if (store.indexNames.contains(index.name)) {
@@ -471,9 +520,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
               if (indexSignature(existing.keyPath, existing.unique) === signature) continue;
               store.deleteIndex(index.name); // redefined under the same name: rebuild it
             }
-            store.createIndex(index.name, keyPath, { unique: index.unique ?? false });
+            store.createIndex(index.name, keyPath, { unique: nativeUnique(index) });
             // A new store is empty, so its unique indexes can't be what failed.
-            if (index.unique && !created) attempted.push({ key, model, name: index.name, keyPath });
+            if (nativeUnique(index) && !created) attempted.push({ key, model, name: index.name, keyPath });
           }
         }
       };
@@ -677,6 +726,22 @@ function unique(values: string[]): string[] {
 /** Compound → an array keyPath; single-field → the field path. */
 function indexKeyPath(index: IndexSpec): string | string[] {
   return index.fields.length === 1 ? index.fields[0]!.path : index.fields.map((field) => field.path);
+}
+
+/**
+ * Whether IndexedDB enforces the index's uniqueness itself. Not for a partial unique index (one with a
+ * `where` that does more than test a key field's presence, `uniqueScope`): IndexedDB has no partial
+ * index, and a native unique one would refuse the records the predicate leaves out. That one is built
+ * non-unique, and `persist` checks its key (`checkPartialUnique`). An index built unique by an earlier
+ * release is rebuilt non-unique on the next open, since its signature differs.
+ */
+function nativeUnique(index: IndexSpec): boolean {
+  return !!index.unique && uniqueScope(index) === undefined;
+}
+
+/** Whether IndexedDB can use `value` as (a part of) an index key: a string, a number, a date, an array of those. */
+function validKey(value: unknown): boolean {
+  return typeof value === "string" || (typeof value === "number" && !Number.isNaN(value)) || value instanceof Date || (Array.isArray(value) && value.every(validKey));
 }
 
 /** What makes two index definitions the same index: the key path and uniqueness. */

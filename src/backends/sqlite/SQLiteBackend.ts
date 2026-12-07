@@ -29,6 +29,8 @@ import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
+import { inlineParams, sqlLiteral } from "../util/inlineSql.ts";
+import { uniqueScope } from "../util/unique.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
 export type Awaitable<T> = T | Promise<T>;
@@ -149,13 +151,22 @@ export class SQLiteBackend
   }
 
   private async createIndex(model: string, index: IndexSpec): Promise<void> {
-    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. `where`
-    // (partial) is skipped too — a full index stays correct, and SQLite's UNIQUE already treats
-    // NULLs as distinct, which covers the "unique among present values" partial-unique case.
+    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. A unique index's
+    // `where` makes it a native partial index: the key is held only by the rows the predicate matches,
+    // compiled as a query's filter is, so a row is in scope exactly when such a query would return it.
+    // SQLite takes no bound parameter there, so the values are written in as literals; a predicate it
+    // can't index (a subquery, from `any`/`contains`) fails the CREATE, and with it `registerModel`. A
+    // non-unique index's `where` is skipped: a full index serves the same lookups and refuses nothing.
     if (index.text || index.ttlSeconds !== undefined) return;
     const cols = index.fields.map((f) => `${jsonExtract(f.path)}${f.descending ? " DESC" : ""}`).join(", ");
+    let where = "";
+    const scope = index.unique ? uniqueScope(index) : undefined; // a test of a key field's presence is implied
+    if (scope) {
+      const predicate = compile(scope);
+      where = ` WHERE ${inlineParams(predicate.sql, predicate.params, (value) => sqlLiteral("sqlite", value))}`;
+    }
     await this.db.exec(
-      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})`
+      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})${where}`
     );
   }
 

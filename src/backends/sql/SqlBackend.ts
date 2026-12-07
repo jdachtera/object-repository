@@ -39,7 +39,8 @@ import { compileAggregate, compileWhere, compileWindow } from "./compile.ts";
 import { encodeValue, fieldTypeOfColumn, MYSQL_INDEX_PREFIX, MYSQL_PREFIXED_TYPES, OVERFLOW_COLUMN, physicalIndexName, type SqlDialect } from "./dialect.ts";
 import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE } from "./migrate.ts";
 import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySets, sameBatchConflict } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueScope, sameBatchConflict } from "../util/unique.ts";
+import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -131,6 +132,8 @@ export class SqlBackend
   private readonly listeners = new Set<ChangeListener>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
   private held: ChangeEvent[] | null = null;
+  /** See `nativePartialIndexes`. */
+  private nativePartial: Promise<boolean> | undefined;
 
   constructor(dialect: SqlDialect, executor: SqlExecutor, options: SqlBackendOptions = {}) {
     this.dialect = dialect;
@@ -201,7 +204,7 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
-      let statements = lowerToSql(op, this.dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined);
+      let statements = lowerToSql(op, this.dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
       if (retypeThenRewrite(op)) {
@@ -448,7 +451,7 @@ export class SqlBackend
       const present = "model" in op ? await columnsOf(op.model) : new Set<string>();
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       const native = op.kind !== "copyField" || (await this.copiesAsStored(op, await catalogOf(op.model)));
-      const statements = native ? (lowerToSql(op, this.dialect, present, types) ?? []) : [];
+      const statements = native ? (lowerToSql(op, this.dialect, present, types, await this.keyedPartial(op)) ?? []) : [];
       previews.push(statements.map((statement) => statement.sql));
       if ("model" in op) {
         followColumns(present, op);
@@ -872,6 +875,7 @@ export class SqlBackend
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
     const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck });
+    scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
@@ -944,6 +948,29 @@ export class SqlBackend
     return pending;
   }
 
+  /**
+   * Whether the server's own partial indexes (`CREATE INDEX … WHERE`) can be trusted, asked once: on
+   * Postgres, yes. pg-mem builds one, but then answers a query on its columns from it — missing every
+   * row its predicate leaves out — so a partial unique index there keys its parts instead (`keyed`,
+   * `SqlDialect.createIndex`), which enforces the same constraint. pg-mem has no `pg_indexes` catalog,
+   * which is how it is told apart. MySQL has no partial indexes at all.
+   */
+  private nativePartialIndexes(): Promise<boolean> {
+    if (this.dialect.name !== "postgres") return Promise.resolve(false);
+    this.nativePartial ??= this.exec.run("SELECT 1 FROM pg_indexes LIMIT 1", []).then(
+      () => true,
+      () => false
+    );
+    return this.nativePartial;
+  }
+
+  /** Whether `op` builds a partial unique index whose parts are to be keyed (`lowerToSql`'s `keyedPartial`). */
+  private async keyedPartial(op: MigrationOp): Promise<boolean> {
+    const indexes = op.kind === "addIndex" ? [op.index] : op.kind === "createModel" ? (op.indexes ?? []) : [];
+    if (!indexes.some((index) => index.unique && uniqueScope(index) !== undefined)) return false;
+    return !(await this.nativePartialIndexes());
+  }
+
   private async provision(model: string): Promise<void> {
     const fields = this.fields(model);
     // Introspect first: create the table when absent, otherwise run an additive migration — add any
@@ -983,9 +1010,13 @@ export class SqlBackend
       // non-identifier characters (a developer-supplied name like "songId-userId") to `_` so the
       // dialect's identifier check accepts it.
       const name = physicalIndexName(model, index.name);
+      // A partial unique index's predicate, values inlined. One with no SQL form throws here — outside the
+      // catch below — rather than build a full unique index that refuses the rows it leaves out.
+      const where = partialIndexWhere(model, index, this.dialect, this.columnTypes(model));
+      const keyed = where !== undefined && !(await this.nativePartialIndexes());
       // CREATE INDEX may already exist on a persistent DB (MySQL has no IF NOT EXISTS) — ignore that.
       // Pass column types so MySQL can prefix-length a TEXT-backed index column.
-      await this.exec.run(this.dialect.createIndex(model, name, cols, !!index.unique, this.columnTypes(model)), []).catch(() => {});
+      await this.exec.run(this.dialect.createIndex(model, name, cols, !!index.unique, this.columnTypes(model), where, keyed), []).catch(() => {});
     }
   }
 
@@ -994,14 +1025,16 @@ export class SqlBackend
    * memory, then `SELECT` for a pre-existing row with a colliding value on any column-backed unique key
    * (excluding the batch's own saved/removed rows, so a re-save, remove-then-reuse, or two-record value
    * swap is not a conflict). Throws `UniqueConstraintError` before any INSERT, so a violation leaves the
-   * store intact. Mirrors `InMemoryBackend.checkUnique` semantics exactly (NULLs distinct, compound keys).
+   * store intact. Mirrors `InMemoryBackend.checkUnique` semantics exactly (NULLs distinct, compound keys,
+   * and a partial index's key held only by the rows its `where` matches — in the batch by the reference's
+   * reading of it, in the table by its SQL).
    */
   private async precheckUnique(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
     for (const [model, changes] of groupByModel(saved)) {
       const cols = this.columnTypes(model);
       // Only key-sets fully backed by real columns — exactly what the DB unique index covers.
-      const keySets = uniqueKeySets(this.indexes.get(model) ?? []).filter((fields) =>
-        fields.every((f) => f === "uuid" || cols.has(f))
+      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) =>
+        spec.fields.every((f) => f === "uuid" || cols.has(f))
       );
       if (keySets.length === 0) continue;
 
@@ -1013,11 +1046,15 @@ export class SqlBackend
       for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
       const freedList = [...freed];
 
-      for (const fields of keySets) {
+      for (const spec of keySets) {
+        const fields = spec.fields;
         const tuples = changes
-          .filter((c) => uniqueKey(c.record, fields) !== null)
+          .filter((c) => uniqueKey(c.record, spec) !== null)
           .map((c) => fields.map((f) => c.record[f] as JsonValue));
         if (tuples.length === 0) continue;
+        // Provisioning refused a predicate with no SQL form, so this compiles.
+        const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };
+        if (!scope) throw new Error(`The \`where\` of a unique index on "${model}" has no SQL form.`);
 
         const keyPredicate =
           fields.length === 1
@@ -1025,9 +1062,11 @@ export class SqlBackend
             : `(${tuples.map(() => `(${fields.map((f) => `${this.dialect.column(f)} = ?`).join(" AND ")})`).join(" OR ")})`;
         const keyParams = fields.length === 1 ? tuples.map((t) => t[0]!) : tuples.flat();
 
-        const notIn = `uuid NOT IN (${freedList.map(() => "?").join(", ")})`;
-        const sql = this.dialect.finalize(`SELECT uuid FROM ${this.dialect.ref(model)} WHERE ${notIn} AND ${keyPredicate} LIMIT 1`);
-        const rows = await exec.run(sql, coerce([...(freedList as JsonValue[]), ...keyParams]));
+        // `NOT (… IN …)`, the same where uuid is never NULL: pg-mem crashes on `uuid NOT IN (…)` when it
+        // plans it through the primary key and the rest matches nothing (a key no index serves).
+        const notIn = `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`;
+        const sql = this.dialect.finalize(`SELECT uuid FROM ${this.dialect.ref(model)} WHERE ${notIn} AND ${keyPredicate} AND ${scope.sql} LIMIT 1`);
+        const rows = await exec.run(sql, coerce([...(freedList as JsonValue[]), ...keyParams, ...scope.params]));
         if (rows.length > 0) throw new UniqueConstraintError(model, fields);
       }
     }
