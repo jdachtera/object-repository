@@ -71,8 +71,9 @@ export function compareText(a: string, b: string): number {
  * operands are *unordered* — either is absent (null/undefined) or they are different types — so every
  * ordering comparison against it is false. This matches what the compiled backends do (SQL three-valued
  * logic excludes NULL; Mongo `$lt`/`$gt` type-bracket) and keeps the in-memory reference in exact
- * parity with them. Equality (`=`/`!=`) is handled separately by `===`, so an absent field can still be
- * matched by `!=` (as on Mongo) — only ordering treats it as unordered.
+ * parity with them. Equality (`=`/`!=`) is handled separately by `jsonEqual`, so an absent field can
+ * still be matched by `!=` (as on Mongo) — only ordering treats it as unordered. Strings order by code
+ * point (`compareText`).
  */
 function relate(left: JsonValue | undefined, right: JsonValue): number {
   if (left === null || left === undefined || right === null || right === undefined) return NaN;
