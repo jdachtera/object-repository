@@ -139,7 +139,7 @@ describe("redmine bugs", () => {
   // (Import#run) write as soon as the app boots; members (user_id, project_id), issue_relations and
   // watchers lose their uniqueness for good. Workaround: `await orm.ready()` before the first write.
   // Confirmed as a plain `it`: "expected 'accepted' to be 'rejected'" (3 duplicate rows stored).
-  it.fails("redmine-4: Mongo accepts duplicates written before the unique index is built, then never builds it", async (context) => {
+  it("redmine-4: Mongo accepts duplicates written before the unique index is built, then never builds it", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend, onProvisionError: () => {} });

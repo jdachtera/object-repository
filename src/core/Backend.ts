@@ -104,11 +104,19 @@ export interface IndexSpec {
   fields: IndexField[];
   unique?: boolean;
   sparse?: boolean;
-  /** Mongo TTL — expire documents `ttlSeconds` after the (single, date) field's value. */
+  /**
+   * Mongo TTL — expire documents `ttlSeconds` after the value of the index's one field, a `date()`.
+   * MongoBackend builds it over a BSON date copy of the field that every write keeps, and refuses one
+   * over several fields or over a field declared with another type.
+   */
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
-  /** Partial index predicate (Mongo `partialFilterExpression`). */
+  /**
+   * Partial index predicate (Mongo `partialFilterExpression`). MongoBackend takes what a partial index
+   * can hold — eq, inList, contains, ranges, between, exists(field), isNull, isNotNull, and()/or() —
+   * and refuses the rest by name.
+   */
   where?: ExpressionNode;
 }
 

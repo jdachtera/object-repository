@@ -5,6 +5,7 @@ import type {
   ChangeEvent,
   ChangeListener,
   CountingBackend,
+  FieldSpec,
   IndexSpec,
   MultiPatchingBackend,
   RawQueryable,
@@ -30,6 +31,7 @@ import { UniqueConstraintError, uniqueKey, uniqueKeySets, sameBatchConflict } fr
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
+import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
@@ -44,6 +46,14 @@ export interface MongoBackendOptions {
    * concurrent inserter is still only caught by the unique index.
    */
   uniquePreCheck?: boolean;
+  /**
+   * Whether a persist writing more than one record runs as one multi-document transaction. Left out, the
+   * backend asks the server once (`hello`): a replica set or a sharded cluster runs one, a standalone
+   * server can't. `false` never opens one; `true` always does. Either way a persist that fails leaves
+   * nothing persisted — without a transaction, the backend puts back what it had written (see `persist`).
+   * Needs the driver's `Db` (its `client` starts the session).
+   */
+  transactions?: boolean;
 }
 
 /**
@@ -59,12 +69,21 @@ export interface MongoFindOptions {
 export interface MongoCursor {
   toArray(): Promise<Record<string, unknown>[]>;
 }
+/** The driver's `ClientSession`, as far as a persist's transaction uses it. */
+export interface MongoSession {
+  withTransaction<T>(fn: () => Promise<T>): Promise<unknown>;
+  endSession(): Promise<void>;
+}
+export interface MongoWriteOptions {
+  ordered?: boolean;
+  session?: MongoSession;
+}
 export interface MongoCollection {
   find(filter: MongoFilter, options?: MongoFindOptions): MongoCursor;
   countDocuments(filter: MongoFilter): Promise<number>;
   aggregate(pipeline: object[]): MongoCursor;
   createIndex(keys: Record<string, unknown>, options?: object): Promise<unknown>;
-  bulkWrite(operations: object[]): Promise<unknown>;
+  bulkWrite(operations: object[], options?: MongoWriteOptions): Promise<unknown>;
   updateOne(filter: MongoFilter, update: object, options?: { upsert?: boolean }): Promise<unknown>;
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
@@ -72,6 +91,10 @@ export interface MongoCollection {
 }
 export interface MongoDatabase {
   collection(name: string): MongoCollection;
+  /** The driver's `Db.command`: asked once (`hello`) whether the deployment runs transactions. */
+  command?(command: Record<string, unknown>): Promise<Record<string, unknown>>;
+  /** The driver's `Db.client`: its sessions run a persist that writes several records as one transaction. */
+  readonly client?: { startSession(): MongoSession };
 }
 
 export type MongoFilter = Record<string, unknown>;
@@ -117,6 +140,7 @@ function fromStored(doc: Record<string, unknown>, model: string, identity: Mongo
   const record: Record<string, unknown> = { ...doc, uuid: identity.decode(doc[identity.field]) };
   if (identity.field !== "uuid") delete record[identity.field];
   delete record._id; // BSON internal: the key for _id-identity (already extracted), or Mongo's auto id
+  delete record[TTL_FIELD]; // the backend's own copy of the TTL fields' dates
   for (const ref of identity.references?.[model] ?? []) {
     if (record[ref] != null) record[ref] = identity.decode(record[ref]);
   }
@@ -147,6 +171,90 @@ const NON_NULL_TYPES = ["double", "string", "object", "array", "binData", "objec
 const KEY_CHUNK = 10_000;
 
 /**
+ * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
+ * copy of its value (`__ttl.<path>`). A `date()` is stored as epoch-ms, and Mongo's TTL monitor expires a
+ * document only by a BSON date, so the TTL index is built over the copy. Reads never return it.
+ */
+const TTL_FIELD = "__ttl";
+
+/** Where the BSON date copy of the TTL field `path` is kept. */
+const ttlShadow = (path: string): string => `${TTL_FIELD}.${path}`;
+
+/** A stored `date()` (epoch ms) as the BSON date the TTL monitor reads; `null` for anything else. */
+function ttlDate(value: unknown): Date | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/**
+ * An update-pipeline stage that recomputes the TTL copies of `paths` from the fields as written — for a
+ * value the server computes (`inc`, `setExpr`). `$toLong` first: a small epoch-ms number is stored as a
+ * 32-bit int, which `$toDate` refuses. A field that holds no number leaves no copy (`$$REMOVE`).
+ */
+function ttlStage(paths: readonly string[]): object {
+  return {
+    $set: Object.fromEntries(
+      paths.map((path) => [ttlShadow(path), { $cond: [{ $in: [{ $type: `$${path}` }, BSON_NUMBERS] }, { $toDate: { $toLong: `$${path}` } }, "$$REMOVE"] }])
+    )
+  };
+}
+
+/** True when writing `field` writes `path` too, or the other way round (one is the other or holds it). */
+const overlaps = (field: string, path: string): boolean => field === path || path.startsWith(`${field}.`) || field.startsWith(`${path}.`);
+
+/** The writes one persist sends to one collection, and the id of the record each touches. */
+interface CollectionWrites {
+  ops: object[];
+  ids: string[];
+}
+
+/**
+ * How many writes of an ordered `bulkWrite` were applied before the one that failed (the driver's
+ * `MongoBulkWriteError` names it), or `undefined` when the error doesn't say (a lost connection).
+ */
+function appliedBefore(error: unknown): number | undefined {
+  const writeErrors = (error as { writeErrors?: unknown } | null)?.writeErrors;
+  const first = (Array.isArray(writeErrors) ? writeErrors[0] : writeErrors) as { index?: unknown } | undefined;
+  return typeof first?.index === "number" ? first.index : undefined;
+}
+
+/**
+ * A persist failed, and putting back what it had already written failed too, so the store may hold part
+ * of it. `cause` is the write's error, `restoreError` the restore's.
+ */
+export class MongoRestoreError extends Error {
+  readonly restoreError: unknown;
+  constructor(cause: unknown, restoreError: unknown) {
+    super(
+      `A persist failed (${errorMessage(cause)}), and putting back what it had already written failed too (${errorMessage(restoreError)}): ` +
+        "the store may hold part of that persist."
+    );
+    this.name = "MongoRestoreError";
+    (this as { cause?: unknown }).cause = cause;
+    this.restoreError = restoreError;
+  }
+}
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * The refusal of a unique index over an `array()` field. Mongo indexes an array element by element
+ * (a multikey index), so uniqueness would hold per element: two records sharing any one element would
+ * collide, and so would the same elements in another order — where the reference and every other store
+ * compare the whole array, in order. Mongo has no index over a whole array, so this backend refuses it.
+ */
+function arrayUniqueError(model: string, index: string, fields: readonly string[]): Error {
+  const named = fields.map((field) => `"${field}"`).join(", ");
+  return new Error(
+    `MongoBackend can't build the unique index "${index}" on "${model}": ${named} ${fields.length === 1 ? "is an array() field" : "are array() fields"}. ` +
+      "Mongo indexes an array element by element, so the index would refuse two records sharing any one element, where every other " +
+      "store compares the whole array. Keep the key in a text() field instead (the elements joined in a fixed order, say) and declare " +
+      "the unique index over that."
+  );
+}
+
+/**
  * The documents an `updateMany` matched — `matchedCount` first: a conditional patch that matched but
  * rewrote identical values still passed its guard.
  */
@@ -165,7 +273,9 @@ const CAPABILITIES: Capabilities = {
   ranges: true,
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch; $lookup push-down is future
-  transactions: false, // requires a replica set; persist uses an unordered bulkWrite
+  // No interactive (tx-scoped) transactions. A persist is all or nothing on its own: one transaction on a
+  // replica set or a sharded cluster, its writes put back on failure elsewhere (see `persist`).
+  transactions: false,
   changeFeed: true
 };
 
@@ -204,8 +314,17 @@ export class MongoBackend
   private readonly db: MongoDatabase;
   private readonly identity: MongoIdentity;
   private readonly uniquePreCheck: boolean;
+  private readonly transactions: boolean | undefined;
   private readonly uniqueKeys = new Map<string, string[][]>();
   private readonly indexSpecs = new Map<string, IndexSpec[]>();
+  /** Each registered model's declared field types (`FieldSpec.type`), by field name. */
+  private readonly fieldTypes = new Map<string, ReadonlyMap<string, string>>();
+  /** Each model's TTL fields: the ones whose BSON date copy every write keeps (`TTL_FIELD`). */
+  private readonly ttlFields = new Map<string, readonly string[]>();
+  /** Each model's index build, which every write to it waits for (`ensure`). */
+  private readonly provisioned = new Map<string, Promise<void>>();
+  /** Whether the deployment runs multi-document transactions, once the server has said. */
+  private canTransact: Promise<boolean> | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
@@ -223,6 +342,7 @@ export class MongoBackend
     this.db = database;
     this.identity = identity;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
+    this.transactions = options.transactions;
   }
 
   private filter(model: string, where: ExpressionNode): MongoFilter {
@@ -233,52 +353,138 @@ export class MongoBackend
     return this.indexSpecs.get(model);
   }
 
-  async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
+  /**
+   * Register a model and build its indexes. Its writes wait for the build (`ensure`), and an index this
+   * backend can't build as declared is refused by name rather than built otherwise: a unique index over
+   * an `array()` field (Mongo would enforce it per element), a TTL index over anything but one `date()`
+   * field, a partial index whose `where` a `partialFilterExpression` can't hold.
+   */
+  async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {
     this.indexSpecs.set(model, indexes);
+    // A registration without a layout (a migration changing one index of a model this process doesn't
+    // define) keeps the field types already known.
+    if (fields.length) this.fieldTypes.set(model, new Map(fields.map((field) => [field.name, field.type])));
+    this.ttlFields.set(
+      model,
+      indexes.filter((index) => index.ttlSeconds !== undefined && !index.text && index.fields.length === 1).map((index) => index.fields[0]!.path)
+    );
     if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySets(indexes));
-    await this.provisionIndexes(model, indexes);
+    this.provisioned.delete(model);
+    await this.ensure(model);
+  }
+
+  /**
+   * Build a model's indexes once: every write to it — `persist`, `patch`, `patchMany`, `upsert` — waits
+   * for this, as every operation of the SQL backends waits for their table. Without the wait a write made
+   * right after `define()` raced the build, and a unique index that found the duplicates it exists to
+   * refuse already stored failed to build, for good. A build that fails is not kept: the model's next
+   * write builds it again, so a passing failure heals on its own and a lasting one (duplicates already
+   * stored, an index refused as declared) fails every write with its cause, rather than letting one land
+   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it.
+   */
+  private ensure(model: string): Promise<void> {
+    const indexes = this.indexSpecs.get(model);
+    if (!indexes) return Promise.resolve();
+    let pending = this.provisioned.get(model);
+    if (!pending) {
+      const attempt = this.provisionIndexes(model, indexes);
+      pending = attempt;
+      this.provisioned.set(model, attempt);
+      attempt.catch(() => {
+        if (this.provisioned.get(model) === attempt) this.provisioned.delete(model);
+      });
+    }
+    return pending;
+  }
+
+  private async ensureAll(models: Iterable<string>): Promise<void> {
+    await Promise.all([...new Set(models)].map((model) => this.ensure(model)));
   }
 
   /**
    * Build the indexes for a model. Awaited rather than fire-and-forget: a `createIndex` that fails —
    * a unique index over already-duplicate data, most often — used to surface as an unhandled rejection
-   * with nothing tying it back to the model that caused it.
+   * with nothing tying it back to the model that caused it. Every index is checked before any is built,
+   * so one this backend refuses fails the model's registration whole.
    */
-  private async provisionIndexes(model: string, indexes: IndexSpec[]): Promise<void> {
+  private async provisionIndexes(model: string, indexes: IndexSpec[], types: ReadonlyMap<string, string> = this.fieldTypes.get(model) ?? new Map()): Promise<void> {
+    const planned = indexes.map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
-      indexes.map((index) => {
-        const keys = Object.fromEntries(
-          index.fields.map((f) => [
-            f.path === "uuid" ? this.identityFor(model).field : f.path,
-            index.text ? "text" : f.descending ? -1 : 1
-          ])
-        );
-        const options: Record<string, unknown> = { name: index.name };
-        if (index.unique) options.unique = true;
-        if (index.sparse) options.sparse = true;
-        if (index.ttlSeconds !== undefined) options.expireAfterSeconds = index.ttlSeconds;
-        if (index.where) options.partialFilterExpression = this.filter(model, index.where);
-        else if (index.unique && !index.sparse && !index.text) {
-          // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record
-          // leaving an optional unique field out would be refused. Every other store (and the
-          // migration runner's check) follows SQL, where a key with a null part isn't enforced.
-          // Index only documents holding a value in every key field.
-          options.partialFilterExpression = Object.fromEntries(
-            Object.keys(keys).filter((field) => field !== this.identityFor(model).field).map((field) => [field, { $type: NON_NULL_TYPES }])
-          );
-        }
-        return collection.createIndex(keys, options).catch((error: unknown) => {
-          // A database provisioned before that filter has the index under the same name without it.
+      planned.map(({ index, keys, options, keyFilter }) =>
+        collection.createIndex(keys, options).catch((error: unknown) => {
+          const code = (error as { code?: number }).code;
+          // A database provisioned before the key filter has the index under the same name without it.
           // Re-creating it with other options fails (IndexOptionsConflict); keep the one there: it
           // still enforces uniqueness, only stricter about missing values until it is rebuilt.
-          if ((error as { code?: number }).code === 85 && options.partialFilterExpression && !index.where) return undefined;
+          if (code === 85 && keyFilter) return undefined;
+          // An earlier release built the TTL index over the epoch-ms field itself, which the monitor never
+          // expires by. It has to go before the one over the date copy can take its name.
+          if (code === 86 && index.ttlSeconds !== undefined) {
+            const path = index.fields[0]!.path;
+            const conflict = new Error(
+              `The TTL index "${index.name}" on "${model}" can't be built: an index of that name is already there over other fields — ` +
+                `the one an earlier release built over "${path}", whose epoch-ms numbers Mongo's TTL monitor never expires, most likely. ` +
+                `Drop it (db.${model}.dropIndex("${index.name}")); the next registration builds it over "${ttlShadow(path)}", the BSON date this backend keeps.`
+            );
+            (conflict as { cause?: unknown }).cause = error;
+            throw conflict;
+          }
           throw error;
-        });
-      })
+        })
+      )
     );
+  }
+
+  /**
+   * One index as `createIndex` takes it, or the reason this backend refuses it. `keyFilter` is set when
+   * the partial filter includes the non-null key filter a unique index gets (see below).
+   */
+  private planIndex(
+    model: string,
+    index: IndexSpec,
+    types: ReadonlyMap<string, string>
+  ): { keys: Record<string, unknown>; options: Record<string, unknown>; keyFilter: boolean } {
+    const identity = this.identityFor(model);
+    if (index.ttlSeconds !== undefined) {
+      const type = index.fields.length === 1 ? types.get(index.fields[0]!.path) : undefined;
+      if (index.fields.length !== 1 || index.text || (type !== undefined && type !== "date")) {
+        throw new Error(
+          `MongoBackend can't build the TTL index "${index.name}" on "${model}": a TTL index expires a document by the date in one date() field` +
+            (type !== undefined && type !== "date" ? `, and "${index.fields[0]!.path}" is declared ${type}().` : ".")
+        );
+      }
+    }
+    if (index.unique && !index.text) {
+      const arrays = index.fields.filter((field) => types.get(field.path) === "array").map((field) => field.path);
+      if (arrays.length) throw arrayUniqueError(model, index.name, arrays);
+    }
+    const keys = Object.fromEntries(
+      index.fields.map((f) => [
+        index.ttlSeconds !== undefined ? ttlShadow(f.path) : f.path === "uuid" ? identity.field : f.path,
+        index.text ? "text" : f.descending ? -1 : 1
+      ])
+    );
+    const options: Record<string, unknown> = { name: index.name };
+    if (index.unique) options.unique = true;
+    if (index.sparse) options.sparse = true;
+    if (index.ttlSeconds !== undefined) options.expireAfterSeconds = index.ttlSeconds;
+    const where = index.where ? compilePartialFilter(index.where, identity, model, index.name) : undefined;
+    // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record leaving an
+    // optional unique field out would be refused. Every other store (and the migration runner's check)
+    // follows SQL, where a key with a null part isn't enforced. Index only documents holding a value in
+    // every key field — under a `where` too: `exists(x)` keeps an explicit null.
+    const present =
+      index.unique && !index.sparse && !index.text
+        ? Object.fromEntries(Object.keys(keys).filter((field) => field !== identity.field).map((field) => [field, { $type: NON_NULL_TYPES }]))
+        : undefined;
+    const keyed = present !== undefined && Object.keys(present).length > 0;
+    if (where && keyed) options.partialFilterExpression = { $and: [where, present] };
+    else if (where) options.partialFilterExpression = where;
+    else if (present) options.partialFilterExpression = present;
+    return { keys, options, keyFilter: present !== undefined && (!where || keyed) };
   }
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
@@ -337,11 +543,16 @@ export class MongoBackend
    * The native writes — `patch`, `patchMany` and `upsert` — announce what they wrote on the change feed,
    * as `persist()` does: a `saved` event per document, carrying the document as stored after the write
    * (read back by its key, `emitWritten`), so live queries re-run and every other repository on this
-   * backend drops its cached results and refreshes its write baseline.
+   * backend drops its cached results and refreshes its write baseline. Like `persist`, each waits for the
+   * model's indexes first (`ensure`), and keeps the TTL fields' date copies in step (`compileMongoUpdate`).
    */
   async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
+    await this.ensure(model);
+    const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    await this.db.collection(model).updateOne(key, compileMongoUpdate(ops));
+    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model));
+    await collection.updateOne(key, update);
+    if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
   }
 
@@ -352,17 +563,31 @@ export class MongoBackend
    * `dropField` is the one that matters. It is the operation that used to silently do nothing here —
    * and as a single `updateMany` with `$unset` it costs one round-trip instead of paging the whole
    * collection through the client.
+   *
+   * `addIndex` is refused as registration refuses it (`planIndex`). Here the model's field types may not be
+   * known (a migration-only process), so a unique index over a field that holds an array in any stored
+   * document is refused too. A TTL index also fills in the date copy of every stored document — the one
+   * place existing documents get one: registration never rewrites data.
    */
   async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
     if (op.kind === "dropField") {
       // Store maintenance, not an application write: one `updateMany`, with no document read back or
       // announced (`patchMany` would read every document of the collection back for the change feed).
-      const result = await this.db.collection(op.model).updateMany(this.filter(op.model, ALL_RECORDS), compileMongoUpdate({ [op.field]: { kind: "unset" } }));
+      // A TTL field's date copy goes with it.
+      const unset: Record<string, PatchOp> = { [op.field]: { kind: "unset" } };
+      for (const path of this.ttlFields.get(op.model) ?? []) if (overlaps(op.field, path)) unset[ttlShadow(path)] = { kind: "unset" };
+      const result = await this.db.collection(op.model).updateMany(this.filter(op.model, ALL_RECORDS), compileMongoUpdate(unset).update);
       return { rows: matchedCount(result) };
     }
     if (op.kind === "addIndex") {
-      await this.provisionIndexes(op.model, [op.index]);
-      return { rows: 0 };
+      const types = this.fieldTypes.get(op.model) ?? new Map<string, string>();
+      if (op.index.unique && !op.index.text) await this.refuseStoredArrays(op.model, op.index, types);
+      await this.provisionIndexes(op.model, [op.index], types);
+      if (op.index.ttlSeconds === undefined) return { rows: 0 };
+      const path = op.index.fields[0]!.path;
+      this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), path])]);
+      const result = await this.db.collection(op.model).updateMany({ [path]: { $type: BSON_NUMBERS } }, [ttlStage([path])]);
+      return { rows: matchedCount(result) };
     }
     if (op.kind === "dropIndex") {
       // Registration only ever creates indexes, so the reference executor can't drop one here: without
@@ -390,26 +615,39 @@ export class MongoBackend
    * command stays well inside Mongo's 16 MB.
    */
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+    await this.ensure(model);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
     const filter = this.filter(model, where);
-    const update = compileMongoUpdate(ops);
+    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model));
     const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
       const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
       matched += matchedCount(await collection.updateMany({ $and: [filter, byKey] }, update));
+      if (after) await collection.updateMany(byKey, after);
       await this.emitWritten(model, byKey);
     }
     return matched;
   }
 
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+    await this.ensure(model);
     const update: Record<string, object> = {};
     const mappedSet = toStoredFields(set, model, this.identityFor(model));
     const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model));
+    // The TTL fields' date copies: from `set` on every write, from `setOnInsert` on an insert.
+    const unsetCopies: Record<string, string> = {};
+    for (const path of this.ttlFields.get(model) ?? []) {
+      const from = Object.keys(set).some((name) => overlaps(name, path)) ? set : Object.keys(setOnInsert).some((name) => overlaps(name, path)) ? setOnInsert : null;
+      if (!from) continue;
+      const at = ttlDate(path in from ? from[path] : getPath(from, path));
+      if (at) (from === set ? mappedSet : mappedInsert)[ttlShadow(path)] = at;
+      else if (from === set) unsetCopies[ttlShadow(path)] = "";
+    }
     if (Object.keys(mappedSet).length) update.$set = mappedSet;
     if (Object.keys(mappedInsert).length) update.$setOnInsert = mappedInsert;
+    if (Object.keys(unsetCopies).length) update.$unset = unsetCopies;
     const collection = this.db.collection(model);
     const filter = this.filter(model, where);
     // The key of the document an update would land on, read first: `set` may change the very fields
@@ -513,6 +751,12 @@ export class MongoBackend
     await this.db.collection(model).bulkWrite([{ deleteOne: { filter: { ...keyFilter(key, this.identityFor(model)), owner } } }]);
   }
 
+  /**
+   * Flush the queued writes: one ordered `bulkWrite` per collection, after the models' indexes are built
+   * (`ensure`). A persist is all or nothing (README "atomic writes"), so `orm.transaction`'s write-batching
+   * holds on Mongo too: when one write fails — a duplicate key, most often — none of the persist's writes
+   * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise.
+   */
   async persist(_ctx: Context): Promise<PersistResult> {
     const saved = this.saveQueue;
     const removed = this.removeQueue;
@@ -525,13 +769,15 @@ export class MongoBackend
       }
     }
 
+    await this.ensureAll([...saved, ...removed].map((change) => change.model));
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
 
-    const byModel = new Map<string, object[]>();
-    const push = (model: string, op: object) => {
-      const ops = byModel.get(model) ?? [];
-      ops.push(op);
-      byModel.set(model, ops);
+    const writes = new Map<string, CollectionWrites>();
+    const push = (model: string, id: string, op: object) => {
+      const collection = writes.get(model) ?? { ops: [], ids: [] };
+      collection.ops.push(op);
+      collection.ids.push(id);
+      writes.set(model, collection);
     };
     for (const change of saved) {
       const id = String(change.record.uuid);
@@ -547,20 +793,27 @@ export class MongoBackend
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
       const stored = toStoredFields(fields, change.model, this.identityFor(change.model));
+      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
+      // The BSON date copy of each TTL field this write sets (or clears).
+      for (const path of this.ttlFields.get(change.model) ?? []) {
+        if (change.dirty && !change.dirty.some((f) => overlaps(f, path))) continue;
+        const at = ttlDate(getPath(change.record, path));
+        if (at) stored[ttlShadow(path)] = at;
+        else unset[ttlShadow(path)] = "";
+      }
       const update: Record<string, object> = {};
       if (Object.keys(stored).length) update.$set = stored;
-      if (removed.length) update.$unset = Object.fromEntries(removed.map((f) => [f, ""]));
+      if (Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
-      push(change.model, {
+      push(change.model, id, {
         updateOne: { filter: keyFilter(id, this.identityFor(change.model)), update, upsert: true }
       });
     }
     for (const change of removed) {
-      push(change.model, { deleteOne: { filter: keyFilter(String(change.record.uuid), this.identityFor(change.model)) } });
+      const id = String(change.record.uuid);
+      push(change.model, id, { deleteOne: { filter: keyFilter(id, this.identityFor(change.model)) } });
     }
-    for (const [model, ops] of byModel) {
-      if (ops.length) await this.db.collection(model).bulkWrite(ops);
-    }
+    await this.flush(writes);
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -569,6 +822,140 @@ export class MongoBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /**
+   * Send a persist's writes, all or nothing. A single write is atomic by itself. Several run as one
+   * multi-document transaction where the deployment has them (a replica set or a sharded cluster, asked
+   * once with `hello`; see `MongoBackendOptions.transactions`): atomic and isolated — a failure aborts it
+   * and nothing is written, and no reader sees part of it.
+   *
+   * Elsewhere (a standalone server) they are undone instead. The current documents of every record the
+   * persist touches are read first; when a write fails, every record it had already written gets its
+   * document back (a record it created is deleted), and the write's error is thrown. That leaves nothing
+   * persisted, but it is weaker than a transaction:
+   * - not isolated: until the undo, other readers can see the writes that landed, and act on them;
+   * - not a lock: a write another client makes to one of the same records between the read and the undo
+   *   is overwritten by the undo (a lost update), and a record another client creates under an id the
+   *   persist created is deleted with it;
+   * - not durable against a crash: a process that dies between a failed write and its undo leaves the
+   *   writes that landed in place;
+   * - when the undo itself fails (the connection lost, say), `MongoRestoreError` carries both errors, and
+   *   the store may hold part of the persist.
+   * The documents are read and the undo sent only for a persist of more than one write.
+   */
+  private async flush(writes: Map<string, CollectionWrites>): Promise<void> {
+    const batches = [...writes].filter(([, collection]) => collection.ops.length > 0);
+    const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
+    if (count === 0) return;
+    if (count === 1) {
+      await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops);
+      return;
+    }
+    const session = await this.transactionSession();
+    if (session) {
+      try {
+        await session.withTransaction(async () => {
+          for (const [model, collection] of batches) await this.db.collection(model).bulkWrite(collection.ops, { session });
+        });
+      } finally {
+        await session.endSession().catch(() => {});
+      }
+      return;
+    }
+    const before = new Map<string, Map<string, Record<string, unknown>>>();
+    for (const [model, collection] of batches) before.set(model, await this.readByKey(model, collection.ids));
+    const written: Array<[string, string[]]> = [];
+    try {
+      for (const [model, collection] of batches) {
+        written.push([model, collection.ids]);
+        try {
+          await this.db.collection(model).bulkWrite(collection.ops);
+        } catch (error) {
+          // Ordered: the writes before the failed one were applied, the rest weren't.
+          const applied = appliedBefore(error);
+          if (applied !== undefined) written[written.length - 1] = [model, collection.ids.slice(0, applied)];
+          throw error;
+        }
+      }
+    } catch (error) {
+      try {
+        await this.restore(written, before);
+      } catch (restoreError) {
+        throw new MongoRestoreError(error, restoreError);
+      }
+      throw error;
+    }
+  }
+
+  /** A session to flush in, when this deployment runs multi-document transactions; otherwise `null`. */
+  private async transactionSession(): Promise<MongoSession | null> {
+    const client = this.db.client;
+    if (this.transactions === false || typeof client?.startSession !== "function") return null;
+    if (this.transactions === undefined) {
+      if (typeof this.db.command !== "function") return null;
+      // A replica set names itself (`setName`), a mongos says `isdbgrid`; a standalone server is neither.
+      // An unanswered question is asked again by the next persist.
+      this.canTransact ??= this.db.command({ hello: 1 }).then(
+        (hello) => hello.logicalSessionTimeoutMinutes != null && (hello.setName != null || hello.msg === "isdbgrid"),
+        () => {
+          this.canTransact = undefined;
+          return false;
+        }
+      );
+      if (!(await this.canTransact)) return null;
+    }
+    return client.startSession();
+  }
+
+  /** The stored documents of `ids` in `model`, by id. */
+  private async readByKey(model: string, ids: Iterable<string>): Promise<Map<string, Record<string, unknown>>> {
+    const identity = this.identityFor(model);
+    const keys = [...ids].map((id) => identity.encode(id));
+    const found = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
+      const docs = await this.db.collection(model).find({ [identity.field]: { $in: keys.slice(i, i + KEY_CHUNK) } }).toArray();
+      for (const doc of docs) found.set(identity.decode(doc[identity.field]), doc);
+    }
+    return found;
+  }
+
+  /**
+   * Put back the documents of the records a failed flush wrote (`written`, by collection): each as it was
+   * read before the flush, and a record that didn't exist then deleted. Every collection is tried; the
+   * first failure is thrown.
+   */
+  private async restore(written: ReadonlyArray<[string, readonly string[]]>, before: Map<string, Map<string, Record<string, unknown>>>): Promise<void> {
+    let failure: { error: unknown } | null = null;
+    for (const [model, ids] of written) {
+      if (!ids.length) continue;
+      const identity = this.identityFor(model);
+      const documents = before.get(model)!;
+      const ops = [...new Set(ids)].map((id) => {
+        const filter = keyFilter(id, identity);
+        const document = documents.get(id);
+        return document ? { replaceOne: { filter, replacement: document, upsert: true } } : { deleteOne: { filter } };
+      });
+      try {
+        await this.db.collection(model).bulkWrite(ops, { ordered: false });
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure) throw failure.error;
+  }
+
+  /**
+   * Refuse a unique index over a field some stored document holds an array in: Mongo would enforce it
+   * per element (`arrayUniqueError`). For a migration's `addIndex`, where the field may not be declared.
+   */
+  private async refuseStoredArrays(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+    const collection = this.db.collection(model);
+    for (const { path } of index.fields) {
+      if (path === "uuid" || types.has(path)) continue; // a declared field: `planIndex` decides
+      const [holder] = await collection.find({ [path]: { $type: "array" } }, { limit: 1, projection: { _id: 1 } }).toArray();
+      if (holder) throw arrayUniqueError(model, index.name, [path]);
+    }
   }
 
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {
@@ -624,7 +1011,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   ) {}
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
-  private prop(property: string): string {
+  protected prop(property: string): string {
     // A field name is data from a query plan — over a transport, from the client. A `$`-prefixed
     // segment would be read as an operator (`$where` runs server-side JavaScript), so refuse it.
     if (property.split(".").some((segment) => segment.startsWith("$")) || property.includes("\0")) {
@@ -720,6 +1107,69 @@ export function compileMongoFilter(
   return parse(where).compile(new MongoVisitor(identity, refs));
 }
 
+/**
+ * Compiles an index's `where` to a `partialFilterExpression`, whose grammar is narrower than a query's:
+ * equality, `$exists: true`, `$gt`/`$gte`/`$lt`/`$lte`, `$type`, and `$in`, `$and` and `$or` (MongoDB 6.0+
+ * for those three nested). `isNotNull(x)` becomes `$type` of every non-null type (the query's `$ne: null`
+ * is refused there; `$exists: true` would keep an explicit null). Anything with no such form — `neq`,
+ * `not`, `notInList`, `exists(x, false)`, `size`, a text match, `any`, a value-expression comparison — is
+ * refused by name rather than left to a server error.
+ */
+class PartialFilterVisitor extends MongoVisitor {
+  constructor(
+    identity: MongoIdentity,
+    refs: ReadonlySet<string>,
+    private readonly refuse: (what: string) => never
+  ) {
+    super(identity, refs);
+  }
+  override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
+    return comparator === "!=" ? this.refuse(`neq("${property}", …)`) : super.compare(property, comparator, value);
+  }
+  override expr(): MongoFilter {
+    return this.refuse("a value-expression comparison");
+  }
+  override any(property: string): MongoFilter {
+    return this.refuse(`any("${property}", …)`);
+  }
+  override nin(property: string): MongoFilter {
+    return this.refuse(`notInList("${property}", …)`);
+  }
+  override exists(property: string, shouldExist: boolean): MongoFilter {
+    return shouldExist ? super.exists(property, true) : this.refuse(`exists("${property}", false)`);
+  }
+  override isNull(property: string, negated: boolean): MongoFilter {
+    return negated ? { [this.prop(property)]: { $type: NON_NULL_TYPES } } : super.isNull(property, false);
+  }
+  override size(property: string): MongoFilter {
+    return this.refuse(`size("${property}", …)`);
+  }
+  override textmatch(property: string): MongoFilter {
+    return this.refuse(`a text match on "${property}"`);
+  }
+  override not(): MongoFilter {
+    return this.refuse("not(…)");
+  }
+}
+
+/**
+ * Compile the `where` of the index `index` on `model` to a `partialFilterExpression` (`PartialFilterVisitor`),
+ * or `undefined` for a predicate that matches every document. Throws, naming the index, for a predicate
+ * a partial index can't hold.
+ */
+export function compilePartialFilter(where: ExpressionNode, identity: MongoIdentity, model: string, index: string): MongoFilter | undefined {
+  const refs = new Set(identity.references?.[model] ?? []);
+  const refuse = (what: string): never => {
+    throw new Error(
+      `MongoBackend can't build the partial index "${index}" on "${model}": its where predicate uses ${what}, which a Mongo partial index ` +
+        "can't hold. A partial index takes eq (null included), inList, contains, gt, gte, lt, lte, between, exists(field), isNull and " +
+        "isNotNull, combined with and() and or()."
+    );
+  };
+  const filter = parse(where).compile(new PartialFilterVisitor(identity, refs, refuse));
+  return Object.keys(filter).length ? filter : undefined;
+}
+
 const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/;
 
 /** A regex source matching `value` literally, with ASCII letters as `[aA]` classes when case-insensitive. */
@@ -733,46 +1183,79 @@ function textRegexSource(value: string, mode: TextMode, caseInsensitive: boolean
   return mode === "prefix" ? `^${body}` : mode === "suffix" ? `${body}$` : body;
 }
 
+/** The patch ops a pipeline update can't express. */
+const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pull"]);
+
 /**
  * Compile patch ops to a Mongo update (shared by `patch`/`patchMany`). With no computed `setExpr`
  * this is a classic update document; when a `setExpr` is present the whole update becomes an
  * aggregation pipeline whose single `$set` stage evaluates every field against the input document —
  * so derived fields see the pre-update record (snapshot semantics), matching SQL and the reference.
+ *
+ * `ttl` (the model's TTL fields) keeps their BSON date copies in step with the write. A `set` or `unset`
+ * of one writes its copy in the same update. A value the server computes (`inc`, `mul`, `setExpr`, or a
+ * `set` of the object holding the field) has the copy computed from it by a last pipeline stage: in the
+ * same update where it is (or can be) a pipeline, else — with an array op beside it, which a pipeline
+ * can't express — by `after`, a second update of the same documents.
  */
-function compileMongoUpdate(ops: Record<string, PatchOp>): object {
-  if (!Object.values(ops).some((op) => op.kind === "setExpr")) {
-    const update: Record<string, Record<string, unknown>> = {};
-    const at = (operator: string): Record<string, unknown> => (update[operator] ??= {});
-    for (const [field, op] of Object.entries(ops)) {
-      switch (op.kind) {
-        case "set":
-          at("$set")[field] = op.value;
-          break;
-        case "unset":
-          at("$unset")[field] = ""; // value ignored by convention
-          break;
-        case "inc":
-          at("$inc")[field] = op.by;
-          break;
-        case "mul":
-          at("$mul")[field] = op.by;
-          break;
-        case "push":
-          at("$push")[field] = { $each: op.values };
-          break;
-        case "addToSet":
-          at("$addToSet")[field] = { $each: op.values };
-          break;
-        case "pull":
-          at("$pullAll")[field] = op.values;
-          break;
-        case "setExpr":
-          break; // unreachable here (no computed op in this branch)
-      }
+function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object[] } {
+  const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
+  const computed = Object.values(ops).some((op) => op.kind === "setExpr");
+  if (computed) return { update: touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops) };
+  if (!touched.length) return { update: classicUpdate(ops) };
+  const direct = touched.every((path) =>
+    Object.entries(ops).every(([field, op]) => !overlaps(field, path) || (field === path && (op.kind === "set" || op.kind === "unset")))
+  );
+  if (direct) {
+    const update = classicUpdate(ops);
+    for (const path of touched) {
+      const op = ops[path]!;
+      const at = op.kind === "set" ? ttlDate(op.value) : null;
+      if (at) (update.$set ??= {})[ttlShadow(path)] = at;
+      else (update.$unset ??= {})[ttlShadow(path)] = "";
     }
-    return update;
+    return { update };
   }
+  if (!Object.values(ops).some((op) => ARRAY_OPS.has(op.kind))) return { update: [...pipelineUpdate(ops), ttlStage(touched)] };
+  return { update: classicUpdate(ops), after: [ttlStage(touched)] };
+}
 
+/** Patch ops as a classic update document (`$set`, `$inc`, `$push`, …). */
+function classicUpdate(ops: Record<string, PatchOp>): Record<string, Record<string, unknown>> {
+  const update: Record<string, Record<string, unknown>> = {};
+  const at = (operator: string): Record<string, unknown> => (update[operator] ??= {});
+  for (const [field, op] of Object.entries(ops)) {
+    switch (op.kind) {
+      case "set":
+        at("$set")[field] = op.value;
+        break;
+      case "unset":
+        at("$unset")[field] = ""; // value ignored by convention
+        break;
+      case "inc":
+        at("$inc")[field] = op.by;
+        break;
+      case "mul":
+        at("$mul")[field] = op.by;
+        break;
+      case "push":
+        at("$push")[field] = { $each: op.values };
+        break;
+      case "addToSet":
+        at("$addToSet")[field] = { $each: op.values };
+        break;
+      case "pull":
+        at("$pullAll")[field] = op.values;
+        break;
+      case "setExpr":
+        break; // unreachable here (no computed op in this branch)
+    }
+  }
+  return update;
+}
+
+/** Patch ops as the stages of a pipeline update, every value evaluated against the document as it was. */
+function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
   const setStage: Record<string, unknown> = {};
   const unsetFields: string[] = [];
   for (const [field, op] of Object.entries(ops)) {

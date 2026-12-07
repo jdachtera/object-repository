@@ -204,7 +204,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // rolls back. (pg-mem does not roll back either — a harness limitation, osticket README.)
 // Plain-`it` run: children received "files/dst/a.txt", "files/dst/b.txt", expected "files/src/…".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("nextcloud-7: a failed moveFromCache transaction leaves the subtree half-moved [Mongo]", async (ctx) => {
+it("nextcloud-7: a failed moveFromCache transaction leaves the subtree half-moved [Mongo]", async (ctx) => {
   await agrees("Mongo", () => ctx.skip(), async (backend) => {
     const { orm, nc } = await emptyNextcloud(backend);
     const put = (id: number, path: string, parent: number, folder: boolean) =>

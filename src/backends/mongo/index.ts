@@ -1,5 +1,5 @@
 /** `object-repository/mongo` — the MongoDB document store (expression AST → native Mongo filter push-down). */
-export { MongoBackend, compileMongoFilter, objectIdIdentity } from "./MongoBackend.ts";
+export { MongoBackend, MongoRestoreError, compileMongoFilter, objectIdIdentity } from "./MongoBackend.ts";
 export type {
   MongoDatabase,
   MongoCollection,
@@ -8,5 +8,7 @@ export type {
   MongoFilter,
   MongoIdentity,
   MongoRawQuery,
-  MongoBackendOptions
+  MongoBackendOptions,
+  MongoSession,
+  MongoWriteOptions
 } from "./MongoBackend.ts";

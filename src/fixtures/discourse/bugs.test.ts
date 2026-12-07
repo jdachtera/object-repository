@@ -291,7 +291,7 @@ describe("discourse bugs", () => {
   // the README promises "commits together … or rolls back … nothing is persisted".
   // Confirmed as a plain `it`: "expected 9 to be 8" (highest_post_number was bumped although the transaction threw).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-8: a PostCreator transaction whose post insert hits UNIQUE (topic_id, post_number) still bumps the topic [Mongo]", async (context) => {
+  it("discourse-8: a PostCreator transaction whose post insert hits UNIQUE (topic_id, post_number) still bumps the topic [Mongo]", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

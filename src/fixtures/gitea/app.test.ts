@@ -76,8 +76,8 @@ const engines = useEngines("gt_");
 async function site(backend: Backend): Promise<{ orm: RepositoryManager; m: GiteaModels }> {
   const orm = new RepositoryManager({ backend });
   const m = defineGiteaModels(orm);
-  // Indexes must exist before the first write: Mongo builds them asynchronously and does not wait for them
-  // on persist (redmine-4), so a duplicate written right after define() would be accepted.
+  // Settle provisioning before seeding, so a failed index build shows up here (every engine's writes wait
+  // for their model's indexes anyway; Mongo's didn't before redmine-4 was fixed).
   await orm.ready();
   await seedGitea(m);
   return { orm, m };

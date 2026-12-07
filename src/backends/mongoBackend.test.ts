@@ -383,6 +383,8 @@ describe("MongoBackend (round-trip against an in-memory Mongo evaluator)", () =>
     const nonNull = { $type: ["double", "string", "object", "array", "binData", "objectId", "bool", "date", "int", "long", "decimal"] };
     expect((byName("ab").options as { partialFilterExpression?: unknown }).partialFilterExpression).toEqual({ a: nonNull, b: nonNull });
     expect((byName("ttl").options as { expireAfterSeconds?: number }).expireAfterSeconds).toBe(3600);
+    // Over the BSON date copy every write keeps: the TTL monitor never expires by an epoch-ms number.
+    expect(byName("ttl").keys).toEqual({ "__ttl.createdAt": 1 });
     expect(byName("search").keys).toEqual({ title: "text" });
     expect((byName("partial").options as { partialFilterExpression?: unknown }).partialFilterExpression).toEqual({
       a: { $exists: true }

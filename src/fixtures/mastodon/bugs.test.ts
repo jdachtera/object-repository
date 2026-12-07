@@ -64,7 +64,7 @@ async function threw(fn: () => Promise<unknown>): Promise<string | false> {
 // (a plain unique index is already NULL-distinct on every engine).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique index (statuses.uri) — ready() rejects, duplicates stored", async () => {
+it("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique index (statuses.uri) — ready() rejects, duplicates stored", async () => {
   const backend = await engine("Mongo");
   const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
   const statuses = orm.define({
@@ -97,6 +97,10 @@ it.fails("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique
 // alice's second group in the same conversation ([bob, frank] after [bob, carol]) collides on "bob" and is
 // refused. Every other engine (and the reference) compares the whole array. Workaround in models.ts: a
 // `participant_key` text column carries the unique key.
+// Mongo has no index over a whole array, so MongoBackend now refuses this index at define() (ready()
+// rejects, naming the field and the workaround, and the model's writes fail with it) instead of enforcing
+// it per element. Still pinned: the parity asserted here needs a whole-array key on Mongo (a hidden
+// canonical copy of the array, kept by every write, with the unique index over it).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it.fails("BUG mastodon-2: Mongo refuses a second participant set that shares one id (unique index over an array is per element)", async () => {
@@ -116,7 +120,7 @@ it.fails("BUG mastodon-2: Mongo refuses a second participant set that shares one
     });
     return { secondRejected: second !== false, rows: await inbox.all().count() };
   });
-  // reference: { secondRejected: false, rows: 2 }; Mongo: { secondRejected: true (E11000), rows: 1 }
+  // reference: { secondRejected: false, rows: 2 }; Mongo: ready() rejects (the index is refused)
   expect(mongo).toEqual(reference);
 });
 
@@ -345,7 +349,7 @@ it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDe
 // zammad-14 / osticket-3, still present.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-10: Mongo keeps the conversation of a Create whose status hit the unique URI (transaction not atomic)", async () => {
+it("BUG mastodon-10: Mongo keeps the conversation of a Create whose status hit the unique URI (transaction not atomic)", async () => {
   const { reference, engine: mongo } = await both("Mongo", async (backend) => {
     const seed = await seedMastodon(new RepositoryManager({ backend }));
     const w = seed.world;

@@ -45,8 +45,8 @@ const engines = useEngines("rm_");
 async function site(backend: Backend): Promise<{ orm: RepositoryManager; m: RedmineModels }> {
   const orm = new RepositoryManager({ backend });
   const m = defineRedmineModels(orm);
-  // Wait for the stores to finish building their indexes before the first write. Without it, Mongo
-  // accepts writes while its unique indexes are still being built (BUG redmine-4).
+  // Wait for the stores to finish building their indexes before the first write, so a failed build shows
+  // up here. (Writes wait for it anyway; on Mongo they didn't before redmine-4 was fixed.)
   await orm.ready();
   await seedRedmine(m);
   return { orm, m };

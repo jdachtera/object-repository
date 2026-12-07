@@ -139,7 +139,7 @@ it("BUG: a patch through one manager is invisible to another manager's cached li
 // reached through RepositoryManager.transaction()'s write-batching fallback.
 // Confirmed as a plain `it`: the ticket count was 1 (expected 0).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: orm.transaction on Mongo keeps the ticket when a later write in the unit hits a unique key", async (context) => {
+it("BUG: orm.transaction on Mongo keeps the ticket when a later write in the unit hits a unique key", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   const { orm, m } = await helpdesk(backend);
   const outcome = await orm

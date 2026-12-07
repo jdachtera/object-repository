@@ -48,7 +48,7 @@ const engines = useEngines("dc_");
 async function forum(backend: Backend): Promise<{ orm: RepositoryManager; m: DiscourseModels }> {
   const orm = new RepositoryManager({ backend });
   const m = defineDiscourseModels(orm);
-  // Indexes must exist before the first write: Mongo builds them asynchronously (redmine-4).
+  // Settle provisioning before seeding, so a failed index build shows up here (writes wait for it anyway).
   await orm.ready();
   await seedDiscourse(m);
   return { orm, m };

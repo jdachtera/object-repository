@@ -395,7 +395,7 @@ it.fails("BUG zammad-13: pg-mem returns nothing for isNotNull(owner_id) AND notI
 // README promises ("commits together … or rolls back … nothing is persisted"). Ran as plain `it`:
 // tickets 1 vs 0. (Same as osticket-3; still present.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-14: Mongo keeps the ticket of a create transaction that failed on a duplicate tag", async () => {
+it("BUG zammad-14: Mongo keeps the ticket of a create transaction that failed on a duplicate tag", async () => {
   const backend = await engine("Mongo");
   const orm = new RepositoryManager({ backend });
   const m = defineZammadModels(orm);

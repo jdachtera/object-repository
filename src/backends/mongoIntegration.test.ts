@@ -31,6 +31,8 @@ beforeAll(async () => {
     client = new MongoClient(url);
     await client.connect();
     db = client.db("orm_integration");
+    // Each run starts empty: the counts below would otherwise grow with every run.
+    await db.dropDatabase();
   } catch (error) {
       requireLiveDb(error);
     db = undefined; // no server reachable → skip the suite
@@ -134,7 +136,8 @@ describe("MongoBackend against a real mongod", () => {
 
   it("creates declared indexes (unique enforced, TTL/text/partial accepted)", async (ctx) => {
     if (!db) return ctx.skip();
-    orm().define({
+    const manager = orm();
+    manager.define({
       name: "doc_a",
       properties: { a: text(), b: text(), title: text(), createdAt: date() },
       indexes: [
@@ -145,25 +148,17 @@ describe("MongoBackend against a real mongod", () => {
       ]
     });
 
-    // poll until the fire-and-forget createIndex calls land. Until the first index is created the
-    // collection has no namespace, and mongod 8.x throws "ns does not exist" from listIndexes
-    // (older releases returned []); treat that as "not ready yet" and keep polling.
+    // define() starts building them; ready() settles once they are built.
+    await manager.ready();
     const collection = db.collection("doc_a");
-    const wanted = ["ab", "ttl", "search", "partial"];
-    let names: string[] = [];
-    for (let i = 0; i < 40 && !wanted.every((n) => names.includes(n)); i++) {
-      names = await collection
-        .listIndexes()
-        .toArray()
-        .then((ix) => ix.map((x) => x.name as string))
-        .catch(() => []);
-      if (!wanted.every((n) => names.includes(n))) await new Promise((r) => setTimeout(r, 50));
-    }
+    const names = (await collection.listIndexes().toArray()).map((ix) => ix.name as string);
     expect(names).toEqual(expect.arrayContaining(["ab", "ttl", "search", "partial"]));
 
     const indexes = await collection.listIndexes().toArray();
     expect(indexes.find((ix) => ix.name === "ab")!.unique).toBe(true);
     expect(indexes.find((ix) => ix.name === "ttl")!.expireAfterSeconds).toBe(3600);
+    // Over the BSON date copy of createdAt: Mongo's TTL monitor never expires by an epoch-ms number.
+    expect(indexes.find((ix) => ix.name === "ttl")!.key).toEqual({ "__ttl.createdAt": 1 });
     expect(indexes.find((ix) => ix.name === "search")!.key).toMatchObject({ _fts: "text" });
     expect(indexes.find((ix) => ix.name === "partial")!.partialFilterExpression).toEqual({ a: { $exists: true } });
 

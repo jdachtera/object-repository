@@ -46,8 +46,9 @@ export interface RepositoryManagerOptions {
    * Called when a schema-aware backend fails to provision a model (table/index DDL). `define()` is
    * synchronous, so the failure cannot be thrown there; it is reported here (default: `console.error`)
    * and also rejects `ready()`. Whether the backend tries again is its own: the SQL backends provision
-   * the model again on its next operation (which fails until provisioning succeeds), SQLite only creates
-   * a missing table again, and indexes (and unique-constraint mapping) are otherwise NOT retried.
+   * the model again on its next operation, and MongoBackend builds its indexes again on its next write
+   * (each fails until provisioning succeeds); SQLite only creates a missing table again, and indexes (and
+   * unique-constraint mapping) are otherwise NOT retried.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
@@ -96,7 +97,7 @@ export interface IndexDecl {
   fields: Array<string | IndexField>;
   unique?: boolean;
   sparse?: boolean;
-  /** Mongo TTL — expire documents `ttlSeconds` after the field's date value. */
+  /** Mongo TTL — expire documents `ttlSeconds` after the date in the index's one `date()` field. */
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
@@ -260,9 +261,10 @@ export class RepositoryManager {
    * Writes made through the *outer* repositories inside `fn` are folded into the same transaction, so
    * mixing the two still commits atomically. If `fn` throws, nothing is persisted, the DB transaction
    * rolls back, and queued writes are discarded — but instances you mutated in memory are not reverted
-   * (re-fetch after a failure). On a backend without transactions (in-memory, IndexedDB) this degrades
-   * to write-batching: `fn` runs, then its queued writes flush once; the `tx` scope still works but
-   * offers no uncommitted-read isolation.
+   * (re-fetch after a failure). On a backend without transactions (in-memory, IndexedDB, Mongo) this
+   * degrades to write-batching: `fn` runs, then its queued writes flush once, all or nothing; the `tx`
+   * scope still works but offers no uncommitted-read isolation. (Mongo's flush is a multi-document
+   * transaction on a replica set, and writes undone on failure elsewhere — see `MongoBackend.persist`.)
    */
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);

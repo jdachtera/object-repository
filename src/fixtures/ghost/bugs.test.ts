@@ -311,7 +311,7 @@ describe("ghost bugs", () => {
   // Same root cause as discourse-8 / osticket-3. Suspected cause: src/backends/mongo/MongoBackend.ts persist.
   // Confirmed as a plain `it`: received { members: 8, pivots: 2 } vs { members: 8, pivots: 0 }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-10 BUG: a failed member signup leaves its label/newsletter rows behind [Mongo]", async (ctx) => {
+  it("ghost-10 BUG: a failed member signup leaves its label/newsletter rows behind [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       const { orm, g } = await ghost(backend);
       const id = objectId(NOW, 0xd0b);
