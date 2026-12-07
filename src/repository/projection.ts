@@ -65,8 +65,18 @@ export function allScalarsSelection(properties: PropertyMap): Selection {
   return selection;
 }
 
-/** The top-level field paths a value expression reads (for projection push-down). */
+/**
+ * The field paths a value expression reads, in reading order (for projection push-down, and to refuse
+ * a computed field in an aggregate). Every value-node type is walked: a field a sub-expression reads
+ * but this misses is never fetched, and the expression then silently evaluates against its absence.
+ * The `never` check makes the compiler flag a node type added to `ValueNode` without a case here.
+ */
 export function valueFieldPaths(expr: ValueExpr): string[] {
+  return valueNodePaths(expr.serialize());
+}
+
+/** `valueFieldPaths` over a serialized value node. */
+export function valueNodePaths(root: ValueNode): string[] {
   const paths: string[] = [];
   const walk = (node: ValueNode): void => {
     switch (node.type) {
@@ -78,14 +88,39 @@ export function valueFieldPaths(expr: ValueExpr): string[] {
       case "arith":
       case "concat":
       case "coalesce":
+      case "vand":
+      case "vor":
         node.operands.forEach(walk);
         break;
       case "neg":
+      case "vnot":
+      case "datepart":
+      case "datestring":
         walk(node.operand);
         break;
+      case "vcompare":
+        walk(node.left);
+        walk(node.right);
+        break;
+      case "cond":
+        walk(node.test);
+        walk(node.then);
+        walk(node.otherwise);
+        break;
+      case "switch":
+        for (const branch of node.branches) {
+          walk(branch.when);
+          walk(branch.then);
+        }
+        walk(node.otherwise);
+        break;
+      default: {
+        const unknown: never = node;
+        throw new Error(`valueFieldPaths: unhandled value node type "${(unknown as { type: string }).type}"`);
+      }
     }
   };
-  walk(expr.serialize());
+  walk(root);
   return paths;
 }
 

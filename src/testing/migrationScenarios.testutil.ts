@@ -19,6 +19,7 @@ export const MODEL = "Prop";
 export const TYPES: StoredType[] = ["text", "integer", "float", "boolean", "array", "scalar", "json"];
 
 const awkwardText = fc.constantFrom("", "42", "-7", "1e15", "0.1", "abc", 'say "hi"', "null", "true", "[1]", "ünïcødé", " padded ");
+// text() refuses U+0000 on every engine (Postgres can't store it: properties/schema.ts NUL_MESSAGE).
 const plainText = (max: number) => fc.string({ maxLength: max }).filter((s) => !s.includes("\u0000"));
 // Engines store doubles exactly, but -0 is not worth chasing (JSON can't carry it).
 const finiteDouble = fc.double({ noNaN: true, noDefaultInfinity: true, min: -1e18, max: 1e18 }).filter((n) => !Object.is(n, -0));

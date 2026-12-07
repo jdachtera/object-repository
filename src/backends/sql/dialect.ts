@@ -103,12 +103,27 @@ export interface SqlDialect {
   /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
   createTable(model: string, fields: FieldSpec[]): string;
   /**
+  /**
    * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
    * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
    * `mysqlIndexColumns`); Postgres ignores it. A JSON key part (`IndexKey`) is an expression over its
    * column — meant for a unique index, whose constraint it enforces; it serves no lookup.
+   *
+   * `where` makes it a partial index: SQL with its values inlined (`partialIndexWhere`), holding a key
+   * only on the rows it matches. Postgres builds `… WHERE <where>`, or with `keyed` keys each part on
+   * `CASE WHEN <where> THEN <part> END` instead — NULL on the rows `where` leaves out, so those hold no key
+   * (a NULL part is never a duplicate), which emulates a partial *unique* index. MySQL has no partial
+   * index and always keys its parts so.
    */
-  createIndex(model: string, name: string, keys: IndexKey[], unique: boolean, columnTypes?: ReadonlyMap<string, string>): string;
+  createIndex(
+    model: string,
+    name: string,
+    keys: IndexKey[],
+    unique: boolean,
+    columnTypes?: ReadonlyMap<string, string>,
+    where?: string,
+    keyed?: boolean
+  ): string;
   /** `DROP INDEX` — engine-specific (Postgres by name, MySQL scoped to the table). */
   dropIndex(model: string, name: string): string;
   /**
@@ -295,7 +310,8 @@ function mysqlJsonText(key: { column: string; path: readonly string[] }): string
  * otherwise. `columnTypes` maps a column to its stored-type tag; `uuid` and the numeric columns index
  * whole. Without it (no schema info) every column indexes whole.
  */
-function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, unique: boolean): string {
+function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, unique: boolean, where?: string): string {
+  if (where !== undefined) return mysqlPartialKeyParts(keys, columnTypes, where);
   const prefixed = (column: string) => columnTypes !== undefined && MYSQL_PREFIXED_TYPES.has(columnTypes.get(column) ?? "");
   const hashes: string[] = [];
   let fixedBytes = 0;
@@ -313,6 +329,22 @@ function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, st
     .filter((key): key is string => typeof key === "string")
     .map((column) => `\`${ident(column)}\`${prefixed(column) ? `(${prefix})` : ""}`);
   return [...columns, ...hashes].join(", ");
+}
+
+/**
+ * The key parts of a MySQL index emulating a partial one: each part only where `where` holds, NULL on
+ * every other row. A functional key part can't be a TEXT/BLOB value, so a TEXT-backed column is keyed on
+ * the SHA-256 of its whole value (exact, where a prefix would collide on a shared start), as is a JSON key
+ * part's JSON text; the others on the value itself. Needs MySQL 8.0.13 or later.
+ */
+function mysqlPartialKeyParts(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, where: string): string {
+  return keys
+    .map((key) => {
+      if (typeof key !== "string") return mysqlHash(`CASE WHEN ${where} THEN ${mysqlJsonText(key)} END`);
+      const scoped = `CASE WHEN ${where} THEN \`${ident(key)}\` END`;
+      return columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(key) ?? "") ? mysqlHash(scoped) : `(${scoped})`;
+    })
+    .join(", ");
 }
 
 /** The Postgres JSON key part: the value as `jsonb` (type-exact), NULL where it is a JSON `null` or missing. */
@@ -367,10 +399,14 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     },
     ref: (m) => `"${ident(m)}"`,
     createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
-    createIndex: (m, name, keys, unique) =>
-      `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${keys
-        .map((key) => (typeof key === "string" ? `"${ident(key)}"` : pgJsonKey(key)))
-        .join(", ")})`,
+    createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
+      const parts = keys.map((key) => {
+        const part = typeof key === "string" ? `"${ident(key)}"` : pgJsonKey(key);
+        return where !== undefined && keyed ? `(CASE WHEN ${where} THEN ${part} END)` : part;
+      });
+      const partial = where !== undefined && !keyed ? ` WHERE ${where}` : "";
+      return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${parts.join(", ")})${partial}`;
+    },
     dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
     columnsQuery: (m) => ({
       sql: `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
@@ -441,8 +477,8 @@ export const mysqlDialect: SqlDialect = {
   // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
     `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
-  createIndex: (m, name, keys, unique, columnTypes) =>
-    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique)})`,
+  createIndex: (m, name, keys, unique, columnTypes, where) =>
+    `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
   columnsQuery: (m) => ({
     sql: `SELECT column_name AS column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,

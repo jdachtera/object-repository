@@ -74,7 +74,6 @@ async function site(backend: Backend) {
 const ids = (rows: Array<{ ID: number }>) => rows.map((row) => row.ID);
 const sortedIds = (rows: Array<{ ID: number }>) => ids(rows).sort((a, b) => a - b);
 const numeric = (a: number, b: number) => a - b;
-const ms = (date: Date) => date.getTime();
 
 /** `$wpdb->get_col( "SELECT post_id FROM postmeta WHERE …" )` — the meta side of a semi-join. */
 async function metaPostIds(wp: WordPressModels, where: Expression): Promise<number[]> {
@@ -348,12 +347,11 @@ wpCase(
     const daily = byKey(
       await published.groupByMany([year(field("post_date")), month(field("post_date")), dayOfMonth(field("post_date"))], (a) => ({ posts: a.count() }))
     );
-    // `ms()`: the builders fold a Date comparand to epoch ms at runtime, but their types refuse a Date
-    // (BUG, bugs.test.ts) — so the port passes the stored form itself.
-    const february = await published.filter(between("post_date", ms(local("2024-02-01 00:00:00")), ms(local("2024-02-29 23:59:59")))).sort("ID").list();
-    const beforeFeb = await published.filter(lt("post_date", ms(local("2024-02-01 00:00:00")))).sort("ID").list();
+    // Date comparands: the builders fold a Date to the stored epoch ms (bugs.test.ts wordpress-14, fixed).
+    const february = await published.filter(between("post_date", local("2024-02-01 00:00:00"), local("2024-02-29 23:59:59"))).sort("ID").list();
+    const beforeFeb = await published.filter(lt("post_date", local("2024-02-01 00:00:00"))).sort("ID").list();
     const gmtWindow = await published
-      .filter(and(gte("post_date_gmt", ms(gmt("2024-02-29 23:00:00"))), lte("post_date_gmt", ms(gmt("2024-03-01 01:00:00")))))
+      .filter(and(gte("post_date_gmt", gmt("2024-02-29 23:00:00")), lte("post_date_gmt", gmt("2024-03-01 01:00:00"))))
       .sort("ID")
       .list();
     const neverPublished = await wp.posts.all().filter(isNull("post_date_gmt")).sort("ID").list();

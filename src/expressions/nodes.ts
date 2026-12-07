@@ -5,22 +5,65 @@ import type { ExpressionVisitor } from "./visitor.ts";
 import type { ValueExpr } from "./values.ts";
 import { getPath } from "./path.ts";
 
-/** Compare two evaluated JSON scalars with a comparator (shared by Compare and Expr). */
+/** Compare two evaluated JSON values with a comparator (shared by Compare and Expr). */
 export function compareJson(left: JsonValue | undefined, comparator: Comparator, right: JsonValue): boolean {
   switch (comparator) {
     case "=":
-      return left === right;
+      return jsonEqual(left, right);
     case "!=":
-      return left !== right;
+      return !jsonEqual(left, right);
     case ">":
       return relate(left, right) > 0;
     case "<":
       return relate(left, right) < 0;
     case ">=":
-      return left === right || relate(left, right) > 0;
+      return jsonEqual(left, right) || relate(left, right) > 0;
     case "<=":
-      return left === right || relate(left, right) < 0;
+      return jsonEqual(left, right) || relate(left, right) < 0;
   }
+}
+
+/**
+ * Equality of two JSON values, as every engine defines it for a stored value: a scalar is equal only to
+ * the same scalar of the same type (`===`); an array only to an array of the same length whose elements
+ * are equal in order; an object only to one with the same keys, in the same order, holding equal values.
+ * That is SQLite's comparison of the JSON text, Mongo's `$eq` on an array or subdocument, and what the
+ * columnar SQL engines get from this function on their scan path. `===` alone compared arrays by
+ * identity, so `eq(arrayField, [3])` never matched on the reference while SQLite and Mongo found the row.
+ */
+export function jsonEqual(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, i) => jsonEqual(item, right[i]));
+  }
+  const keys = Object.keys(left);
+  const others = Object.keys(right);
+  return keys.length === others.length && keys.every((key, i) => key === others[i] && jsonEqual(left[key], right[key]));
+}
+
+/**
+ * Order two strings by Unicode code point — the order of SQLite's BINARY collation (UTF-8 bytes), MySQL
+ * `utf8mb4_bin`, Mongo's simple collation and Postgres `COLLATE "C"`. JavaScript's `<` compares UTF-16
+ * code units instead, which puts an astral character (an emoji: surrogates 0xD800–0xDFFF) before
+ * U+E000–U+FFFF (halfwidth katakana, fullwidth punctuation, U+FFFD). The two orders differ only where
+ * both strings have a code unit ≥ 0xD800 at the first difference; there the surrogates move above.
+ */
+export function compareText(a: string, b: string): number {
+  if (a === b) return 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i);
+    let y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x >= 0xd800 && y >= 0xd800) {
+      x = x >= 0xe000 ? x - 0x800 : x + 0x2000;
+      y = y >= 0xe000 ? y - 0x800 : y + 0x2000;
+    }
+    return x < y ? -1 : 1;
+  }
+  return a.length < b.length ? -1 : 1;
 }
 
 /**
@@ -28,13 +71,15 @@ export function compareJson(left: JsonValue | undefined, comparator: Comparator,
  * operands are *unordered* — either is absent (null/undefined) or they are different types — so every
  * ordering comparison against it is false. This matches what the compiled backends do (SQL three-valued
  * logic excludes NULL; Mongo `$lt`/`$gt` type-bracket) and keeps the in-memory reference in exact
- * parity with them. Equality (`=`/`!=`) is handled separately by `===`, so an absent field can still be
- * matched by `!=` (as on Mongo) — only ordering treats it as unordered.
+ * parity with them. Equality (`=`/`!=`) is handled separately by `jsonEqual`, so an absent field can
+ * still be matched by `!=` (as on Mongo) — only ordering treats it as unordered. Strings order by code
+ * point (`compareText`).
  */
 function relate(left: JsonValue | undefined, right: JsonValue): number {
   if (left === null || left === undefined || right === null || right === undefined) return NaN;
   if (typeof left !== typeof right) return NaN; // no cross-type coercion — different types are unordered
   if (left === right) return 0;
+  if (typeof left === "string") return compareText(left, right as string); // by code point, as the stores order
   return left < right ? -1 : 1;
 }
 
@@ -63,20 +108,7 @@ export class Compare implements Expression {
   match(record: JsonObject): boolean {
     const left = getPath(record, this.property);
     const right = this.value;
-    switch (this.comparator) {
-      case "=":
-        return left === right;
-      case "!=":
-        return left !== right;
-      case ">":
-        return relate(left, right) > 0;
-      case "<":
-        return relate(left, right) < 0;
-      case ">=":
-        return left === right || relate(left, right) > 0;
-      case "<=":
-        return left === right || relate(left, right) < 0;
-    }
+    return compareJson(left, this.comparator, right);
   }
 
   serialize(): ExpressionNode {
@@ -147,7 +179,8 @@ export class In implements Expression {
   ) {}
 
   match(record: JsonObject): boolean {
-    return this.values.includes(getPath(record, this.property) as JsonValue);
+    const value = getPath(record, this.property);
+    return this.values.some((member) => jsonEqual(value, member));
   }
   serialize(): ExpressionNode {
     return { type: "in", property: this.property, values: this.values };
@@ -167,7 +200,8 @@ export class Nin implements Expression {
   ) {}
 
   match(record: JsonObject): boolean {
-    return !this.values.includes(getPath(record, this.property) as JsonValue);
+    const value = getPath(record, this.property);
+    return !this.values.some((member) => jsonEqual(value, member));
   }
   serialize(): ExpressionNode {
     return { type: "nin", property: this.property, values: this.values };
@@ -188,7 +222,7 @@ export class Contains implements Expression {
 
   match(record: JsonObject): boolean {
     const list = getPath(record, this.property);
-    return Array.isArray(list) && list.includes(this.value);
+    return Array.isArray(list) && list.some((item) => jsonEqual(item, this.value));
   }
   serialize(): ExpressionNode {
     return { type: "contains", property: this.property, value: this.value };
@@ -210,10 +244,7 @@ export class Between implements Expression {
 
   match(record: JsonObject): boolean {
     const value = getPath(record, this.property);
-    return (
-      (value === this.lowerEnd || relate(value, this.lowerEnd) > 0) &&
-      (value === this.upperEnd || relate(value, this.upperEnd) < 0)
-    );
+    return compareJson(value, ">=", this.lowerEnd) && compareJson(value, "<=", this.upperEnd);
   }
   serialize(): ExpressionNode {
     return { type: "between", property: this.property, lowerEnd: this.lowerEnd, upperEnd: this.upperEnd };

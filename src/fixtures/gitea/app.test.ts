@@ -720,9 +720,9 @@ describe("gitea", () => {
   // ChangeMilestoneStatusByRepoIDAndID (guarded on `is_closed = !isClosed`, then updateRepoMilestoneNum, one tx).
   // Gitea computes completeness in SQL: `CASE WHEN is_closed AND num_issues = 0 THEN 100 ELSE
   // 100*num_closed_issues/(CASE WHEN num_issues > 0 THEN num_issues ELSE 1 END) END` with INTEGER division
-  // (2 of 3 → 66). The value-expression port of that statement is gitea-2 (66.67 stored in an integer column,
-  // 67 on MySQL, an error on Postgres); here the counts are two count() queries and the percentage is computed
-  // in JS (Math.trunc) and written as a literal.
+  // (2 of 3 → 66). The value-expression port of that statement is gitea-2 (`div` is float division, so 66.67 is
+  // refused for the integer column on every engine); here the counts are two count() queries and the
+  // percentage is computed in JS (Math.trunc) and written as a literal.
   onEveryEngine(engines, "UpdateMilestoneCounters (integer completeness) + ChangeMilestoneStatus (tx, guarded)", async (backend) => {
     const { orm, m } = await site(backend);
     // an issue of milestone 1 is closed by some other code path (e.g. a commit message "fixes #2")

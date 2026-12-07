@@ -161,8 +161,8 @@ Prefer the vCore service, renamed Azure DocumentDB [unverified].
 | `save(model, record, ctx, dirty?, insert?)` | Synchronous; it only queues. Whole-record replace. | Ignoring `dirty` is always correct. A partial write must also remove dirty fields that are absent from the record (Mongo uses `$unset`, MongoBackend.ts:480-496). |
 | `remove` | Queues a delete. Removing a missing record is a no-op. | The record may be just `{uuid}`. |
 | `persist` | Mint missing ids; resolve insert modes; check unique constraints before mutating anything; apply saves in order, then removes; emit events after commit. | Reference behaviour: InMemoryBackend.ts:101-163, :197-259. |
-| `changes(listener)` | Emit one `saved` event with the full record per save, and one `removed` event per removal. | Typed as optional, required in practice. The Repository's query cache and write baselines are maintained only from these events (Repository.ts:141-170). |
-| `discardPending()` | Drop queued writes. | Typed as optional, required in practice. Without it, a failed migration page or a rolled-back transaction is committed by the next persist (execute.ts:289-321; RepositoryManager.ts:289-291). |
+| `changes(listener)` | Emit one `saved` event with the full record per save, and one `removed` event per removal, once the write commits (never for one rolled back). | Required for the backend's own writes; only other processes' writes may be missing (`capabilities.changeFeed`). The Repository's query cache, identity map and write baselines are maintained only from these events (the Repository constructor's handler), so a backend that doesn't report its own writes leaves every cached query stale. |
+| `discardPending()` | Drop queued writes. | Optional in the type, required by every backend without an interactive `transaction()`: without it, a failed migration page or a rolled-back transaction would be committed by the next persist, so `transaction()`, `migrate()` and `rollback()` refuse such a backend. A decorator must forward it. |
 | `SchemaAwareBackend.registerModel` | Receive index specs, including unique constraints. Must be idempotent and cheap. | It is the only route by which unique constraints reach a store, and it is called on every journal write (journal.ts:167-171). |
 | `LeasingBackend` | An atomic compare-and-set for the migration lease. | Without it, the read-back fallback does not survive a true race (journal.ts:321-325). |
 
@@ -170,7 +170,7 @@ Prefer the vCore service, renamed Azure DocumentDB [unverified].
 - `count` falls back to `query().length`.
 - `aggregate`, `groupBy`, `window` and `distinct` reduce in memory, with a warning above 50,000 rows (QueryCollection.ts:13-14).
 - `patch`, `patchWhere` and `upsert` fall back to read-modify-write, which is not atomic.
-- `transaction()` becomes write-batching (RepositoryManager.ts:284-297).
+- `transaction()` becomes write-batching: each transaction gets a unit of work of its own, committed as one `persist` (needs `discardPending`).
 - Migrations use the reference executor on `query`/`save`/`persist`.
 - `raw` throws.
 

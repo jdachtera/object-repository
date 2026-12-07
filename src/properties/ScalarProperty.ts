@@ -1,7 +1,22 @@
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Codec } from "./types.ts";
-import { validateSync, validateAsync } from "./schema.ts";
+import { validateSync, validateAsync, ValidationError, jsonNulIssue, NUL_MESSAGE, UNSAFE_INTEGER_MESSAGE } from "./schema.ts";
+
+/**
+ * What every store can hold alike, by stored type, checked on the stored form whatever the schema
+ * (see `ScalarProperty.validate`). A string the stored form isn't (a codec's own choice) passes.
+ *
+ * `json()` is left out: its stored form is JSON text, where `JSON.stringify` has already escaped NUL,
+ * and every engine keeps that text as it is. A custom `scalar()` is left out too: its stored form is
+ * the codec's own, and running a user codec a second time on every write is not free.
+ */
+const STORED_CHECKS: ReadonlyMap<string, (stored: unknown) => string | null> = new Map([
+  ["text", (stored: unknown) => (typeof stored === "string" && stored.includes("\u0000") ? NUL_MESSAGE : null)],
+  ["integer", (stored: unknown) => (typeof stored === "number" && Number.isInteger(stored) && !Number.isSafeInteger(stored) ? UNSAFE_INTEGER_MESSAGE : null)],
+  ["array", jsonNulIssue],
+  ["embedded", jsonNulIssue]
+]);
 
 export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   schema: StandardSchemaV1<unknown, Runtime>;
@@ -65,14 +80,28 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
     return this.validate(value);
   }
 
-  /** Validate a candidate value, returning the typed runtime value (throws on failure). */
+  /**
+   * Validate a candidate value, returning the typed runtime value (throws on failure).
+   *
+   * After the property's own schema, the value's *stored* form is held to what every store can keep
+   * alike (`storedIssue`), so a custom schema (`text({ schema: z.string() })`) or codec can't let
+   * through what the built-in validators refuse: a `text` with U+0000, an `integer` past 2^53, an
+   * `array`/`embedded` value with U+0000 in a string or key.
+   */
   validate(value: unknown): Runtime {
-    return validateSync(this.schema, value);
+    return this.checkStored(validateSync(this.schema, value));
   }
 
   /** Async counterpart of `validate`, for validators that resolve asynchronously. */
-  validateAsync(value: unknown): Promise<Runtime> {
-    return validateAsync(this.schema, value);
+  async validateAsync(value: unknown): Promise<Runtime> {
+    return this.checkStored(await validateAsync(this.schema, value));
+  }
+
+  private checkStored(value: Runtime): Runtime {
+    if (value === null || value === undefined || !STORED_CHECKS.has(this.type)) return value;
+    const issue = STORED_CHECKS.get(this.type)!(this.codec.encode(value));
+    if (issue) throw new ValidationError([{ message: issue }]);
+    return value;
   }
 
   /** Encode a runtime value to its stored JSON form (for writing to a backend). */

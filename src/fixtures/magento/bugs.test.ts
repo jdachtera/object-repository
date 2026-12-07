@@ -117,13 +117,15 @@ describe("BUG sum/avg of float() money differ between the reference and SQLite/M
     return m.order.all().filter(eq("status", "complete")).aggregate((a) => ({ sum: a.sum("base_grand_total"), avg: a.avg("base_grand_total") }));
   };
 
-  it("reference (naive left-to-right sum)", async () => {
-    expect((await scenario(engines.reference())).sum).toBe(10.1 + 20.2 + 30.3); // 60.599999999999994
+  // Fixed by summing with compensation on the reference (aggregateReduce.ts compensatedSum), as SQLite and
+  // Mongo do; Postgres and MySQL now sum each group's values the same way.
+  it("reference (compensated sum; it was a naive left-to-right sum)", async () => {
+    expect((await scenario(engines.reference())).sum).toBe(60.6); // was 10.1 + 20.2 + 30.3 = 60.599999999999994
   });
-  it.fails("BUG: SQLite sum/avg disagree with the reference", async (ctx) => {
+  it("BUG: SQLite sum/avg disagree with the reference", async (ctx) => {
     expect(await scenario(await open("SQLite", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
   });
-  it.fails("BUG: Mongo sum/avg disagree with the reference", async (ctx) => {
+  it("BUG: Mongo sum/avg disagree with the reference", async (ctx) => {
     expect(await scenario(await open("Mongo", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
   });
 });
@@ -166,7 +168,7 @@ describe("BUG get(uuid) returns an instance whose insert failed", () => {
   // (Repository.evictPendingCreates), `save()` does not. Plain-`it` failure on the reference:
   //   expected { uuid: 'ur:99', … } to be null
   // Suspected cause: src/repository/Repository.ts persist() only evicts `pendingCreates`; createInstance() caches.
-  it.fails("BUG: after a unique violation, get(uuid) returns the record the store refused", async () => {
+  it("BUG: after a unique violation, get(uuid) returns the record the store refused", async () => {
     const backend = engines.reference();
     const { m } = await boot(backend, defineUrlRewrite);
     m.urlRewrite.save(m.urlRewrite.createInstance({ uuid: "ur:1", url_rewrite_id: 1, entity_type: "product", entity_id: 10, request_path: "a.html", target_path: "x", store_id: 1 }));
@@ -215,11 +217,11 @@ describe("BUG a persist() inside orm.transaction() is not rolled back on in-memo
       if (backend) expect([name, await scenario(backend)]).toEqual([name, 0]);
     }
   });
-  it.fails("BUG: the reference keeps the order after the transaction threw", async () => {
+  it("BUG: the reference keeps the order after the transaction threw", async () => {
     expect(await scenario(engines.reference())).toBe(0);
   });
   for (const name of ["SQLite", "IndexedDB", "Mongo"]) {
-    it.fails(`BUG: ${name} keeps the order after the transaction threw`, async (ctx) => {
+    it(`BUG: ${name} keeps the order after the transaction threw`, async (ctx) => {
       expect(await scenario(await open(name, () => ctx.skip()))).toBe(0);
     });
   }
@@ -261,10 +263,10 @@ describe("BUG SQL groupBy keys are not decoded: Postgres integer keys come back 
   it("reference keys keep their types", async () => {
     expect(await counts(engines.reference())).toEqual({ perCategory: [[3, 1], [4, 2]], perActive: [[false, 1], [true, 2]] });
   });
-  it.fails("BUG: Postgres integer group keys are strings", async (ctx) => {
+  it("BUG: Postgres integer group keys are strings", async (ctx) => {
     expect((await counts(await open("Postgres", () => ctx.skip()))).perCategory).toEqual([[3, 1], [4, 2]]);
   });
-  it.fails("BUG: MySQL boolean group keys are 0/1", async (ctx) => {
+  it("BUG: MySQL boolean group keys are 0/1", async (ctx) => {
     expect((await counts(await open("MySQL", () => ctx.skip()))).perActive).toEqual([[false, 1], [true, 2]]);
   });
 });

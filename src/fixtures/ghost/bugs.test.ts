@@ -142,15 +142,22 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference — define() did not throw (the save/get round-trip "worked");
   // Postgres — "column "uuid" specified more than once" from ready() vs the reference's value.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-3 BUG: define() accepts a property named `uuid` (it should refuse the reserved identity name) [reference]", () => {
+  it("ghost-3 BUG: define() accepts a property named `uuid` (it should refuse the reserved identity name) [reference]", () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     expect(() => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } })).toThrow(/uuid/);
   });
+  // (The scenario reports define()'s refusal rather than throwing it, so the engines are compared on it.)
   for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it.fails(`ghost-3 BUG: a \`uuid\` property breaks table provisioning here but aliases the identity on the reference [${name}]`, async (ctx) => {
+    it(`ghost-3 BUG: a \`uuid\` property breaks table provisioning here but aliases the identity on the reference [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const orm = new RepositoryManager({ backend });
-        const members = orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } });
+        const define = () => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } });
+        let members: ReturnType<typeof define>;
+        try {
+          members = define();
+        } catch (error) {
+          return `define() refused: ${/"uuid" is reserved/.test((error as Error).message)}`;
+        }
         await orm.ready();
         members.save(members.createInstance({ uuid: "6750a1b20000000000000001", email: "zoe@example.org" }));
         await members.persist();
@@ -210,7 +217,7 @@ describe("ghost bugs", () => {
   // ["free", "vip"] } vs expected { afterCommit: "paid", stored: ["paid", "vip"] }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "SQLite", "Postgres", "Mongo"]) {
-    it.fails(`ghost-6 BUG: outer get() returns the pre-transaction member and saving it reverts the committed status [${name}]`, async (ctx) => {
+    it(`ghost-6 BUG: outer get() returns the pre-transaction member and saving it reverts the committed status [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       try {
         const { orm, g } = await ghost(backend);
@@ -246,7 +253,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference/IndexedDB received [["a",2,0],["b",1,0]] vs [["a",2,1],["b",1,1]].
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "IndexedDB"]) {
-    it.fails(`ghost-7 BUG: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts 0 [${name}]`, async (ctx) => {
+    it(`ghost-7 BUG: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts 0 [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       const orm = new RepositoryManager({ backend });
       const recipients = orm.define({ name: "gh_email_recipients", properties: { member_id: text(), opened_at: date() } });
@@ -271,7 +278,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received { byId: null, … } vs { byId: "comments_enabled", … }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["SQLite", "Mongo"]) {
-    it.fails(`ghost-8 BUG: a setting upserted with an application-minted ObjectId gets a different id [${name}]`, async (ctx) => {
+    it(`ghost-8 BUG: a setting upserted with an application-minted ObjectId gets a different id [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const { g } = await ghost(backend);
         const id = objectId(NOW, 0x5e7);

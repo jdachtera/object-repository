@@ -218,7 +218,7 @@ async function cdataUpserts(backend: Backend) {
   await m.ticketCdata.upsert(eq("ticket_id", 9), { set: { subject: "nine again" } });
   return (await m.ticketCdata.all().list()).map((row) => [row.ticket_id ?? null, row.subject]).sort();
 }
-it.fails("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields, the reference does not", async (context) => {
+it("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields, the reference does not", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   expect(await cdataUpserts(backend)).toEqual(await cdataUpserts(engines.reference()));
 });
@@ -270,13 +270,15 @@ it("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEXT = 64
 // (`key: plan.groupBy.map((_, i) => row[`g${i}`])`, no decodeValue).
 // Confirmed as plain `it`s: Postgres keys were ["1", …]; SQLite keys were [0, 1].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: groupBy over an integer column returns string keys on Postgres", async (context) => {
+it("BUG: groupBy over an integer column returns string keys on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   const { m } = await helpdesk(backend);
   const stats = await m.threadEvent.all().filter(eq("thread_type", OBJ.TICKET)).groupBy("event_id", (a) => ({ n: a.count() }));
-  expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(6);
+  // The seed holds 7 ticket "created" events on every engine, the reference included (the 6 first pinned
+  // here was a miscount the string key hid: the lookup missed before it could compare).
+  expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(7);
 });
-it.fails("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (context) => {
+it("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   const byAnswered = await m.ticket.all().groupBy("isanswered", (a) => ({ n: a.count() }));
@@ -310,12 +312,12 @@ it("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async (cont
 // src/repository/RepositoryManager.ts define() overloads (`SoftDeleteProperties` hard-codes deletedAt).
 // Confirmed as a plain `it`: `deletedAt` was undefined.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: softDelete { field: 'deleted_at' } is typed as deletedAt (undefined at runtime)", async () => {
+it("BUG: softDelete { field: 'deleted_at' } is typed as deletedAt (undefined at runtime)", async () => {
   const { m } = await helpdesk(engines.reference());
   const [form] = await m.form.all().filter(eq("id", 3)).list();
   m.form.remove(form!);
   await m.form.persist();
   const [deleted] = await m.form.all().includeDeleted().filter(eq("id", 3)).list();
   expect((deleted as unknown as { deleted_at: unknown }).deleted_at).toBeInstanceOf(Date); // the real marker
-  expect(deleted!.deletedAt).toBeInstanceOf(Date); // what the type promises
+  expect(deleted!.deleted_at).toBeInstanceOf(Date); // what the type promises (fixed: it names `deleted_at`)
 });

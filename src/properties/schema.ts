@@ -60,14 +60,83 @@ function builtin<Output>(
   };
 }
 
-export const stringSchema = (): StandardSchemaV1<unknown, string> =>
-  builtin((v): v is string => typeof v === "string", "Expected a string");
+/** A built-in validator whose `issue` names what is wrong with a value, or returns null when it's fine. */
+function builtinChecked<Output>(issue: (value: unknown) => string | null): StandardSchemaV1<unknown, Output> {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "orm-builtin",
+      validate: (value) => {
+        const message = issue(value);
+        return message === null ? { value: value as Output } : { issues: [{ message }] };
+      }
+    }
+  };
+}
+
+/** Whether `schema` is one of the built-ins below (the default of `text()`, `integer()`, …). */
+export const isBuiltinSchema = (schema: StandardSchemaV1): boolean => schema["~standard"].vendor === "orm-builtin";
+
+/**
+ * The message for a string no store can hold the same everywhere: one containing U+0000 (NUL).
+ * Postgres `text` (and `jsonb`) refuse it, while every other engine stores it, so the library refuses it
+ * on every engine, when the value is validated — the app sees the error on SQLite in development, not
+ * as a failed write on Postgres in production.
+ */
+export const NUL_MESSAGE = "Text cannot contain U+0000 (NUL): Postgres can't store it";
+
+/** The message for an integer a JS number can't hold exactly (beyond ±(2^53 − 1)). */
+export const UNSAFE_INTEGER_MESSAGE =
+  "Expected a safe integer (|n| ≤ 2^53 − 1): a larger one is already rounded in JavaScript, and the SQL stores refuse it past 2^63";
+
+/** Why `value` can't be stored in a `text()` column, or null. */
+export function textIssue(value: unknown): string | null {
+  if (typeof value !== "string") return "Expected a string";
+  return value.includes("\u0000") ? NUL_MESSAGE : null;
+}
+
+/** Why `value` can't be stored in an `integer()` column, or null. */
+export function integerIssue(value: unknown): string | null {
+  if (!Number.isInteger(value)) return "Expected an integer";
+  return Number.isSafeInteger(value) ? null : UNSAFE_INTEGER_MESSAGE;
+}
+
+/**
+ * Why a native JSON value (an `array()` or `embedded()` field, stored as a real array/subdocument) can't
+ * be stored the same everywhere, or null: a string or an object key containing U+0000. Postgres keeps
+ * such a field as JSON text that its `jsonb` extraction refuses (so a nested filter fails on every row
+ * of the table), and Mongo refuses NUL in a field name.
+ */
+export function jsonNulIssue(value: unknown): string | null {
+  if (typeof value === "string") return value.includes("\u0000") ? NUL_MESSAGE : null;
+  if (value === null || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const issue = jsonNulIssue(item);
+      if (issue) return issue;
+    }
+    return null;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (key.includes("\u0000")) return NUL_MESSAGE;
+    const issue = jsonNulIssue(item);
+    if (issue) return issue;
+  }
+  return null;
+}
+
+/** The default validator of `text()`: any string without U+0000 (see `NUL_MESSAGE`). */
+export const stringSchema = (): StandardSchemaV1<unknown, string> => builtinChecked<string>(textIssue);
 
 export const numberSchema = (): StandardSchemaV1<unknown, number> =>
   builtin((v): v is number => typeof v === "number" && Number.isFinite(v), "Expected a finite number");
 
-export const integerSchema = (): StandardSchemaV1<unknown, number> =>
-  builtin((v): v is number => Number.isInteger(v), "Expected an integer");
+/**
+ * The default validator of `integer()`: a safe integer, |n| ≤ 2^53 − 1 (`Number.isSafeInteger`). A JS
+ * number past that is already rounded, and the columnar SQL stores (a `bigint` column) refuse one past
+ * 2^63 while the others stored it, so it is refused on every engine. A true 64-bit id needs a text key.
+ */
+export const integerSchema = (): StandardSchemaV1<unknown, number> => builtinChecked<number>(integerIssue);
 
 export const booleanSchema = (): StandardSchemaV1<unknown, boolean> =>
   builtin((v): v is boolean => typeof v === "boolean", "Expected a boolean");

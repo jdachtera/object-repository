@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { PatchOp } from "../core/Backend.ts";
+import type { ValueNode } from "../core/QueryPlan.ts";
 import { isValueExpr, parseValue, type ValueExpr, type ValueInput } from "../expressions/values.ts";
 
 /** Field mutations for `Repository.patch` — a value (or value expression) is shorthand for `set`. */
@@ -101,6 +102,84 @@ export function applyPatch(record: JsonObject, ops: Record<string, PatchOp>): vo
         record[field] = asArray(before[field]).filter((e) => !op.values.some((value) => sameValue(e, value)));
         break;
     }
+  }
+}
+
+/** What a computed patch value can be at run time, as far as the expression alone tells. */
+export type ValueKind = "integer" | "number" | "string" | "boolean" | "null";
+
+/**
+ * The kinds of value a computed patch op (`setExpr`, `inc`, `mul`) can write into `target`, judged from
+ * the expression and the kinds of the fields it reads (`fieldKinds`, `undefined` for a field it can't
+ * vouch for). `undefined` when it can't be told: an unknown field, or an operand of a kind the stores
+ * don't compute alike — Mongo refuses `$add` of a boolean or `$concat` of a number, SQLite compares to
+ * 1/0 where the reference yields `true`/`false`. `"integer"` is a whole number, `"number"` any finite one.
+ *
+ * Used to keep a patch on the store's atomic native update only when its result is sure to pass the
+ * field's validation (see `Repository.nativePatchable`); anything else is computed and checked in JS.
+ */
+export function patchValueKinds(
+  target: string,
+  op: PatchOp,
+  fieldKinds: (path: string) => ReadonlySet<ValueKind> | undefined
+): ReadonlySet<ValueKind> | undefined {
+  if (op.kind === "inc" || op.kind === "mul") {
+    const node: ValueNode = { type: "arith", op: op.kind === "inc" ? "+" : "*", operands: [{ type: "field", path: target }, { type: "lit", value: op.by }] };
+    return valueKinds(node, fieldKinds);
+  }
+  return op.kind === "setExpr" ? valueKinds(op.value, fieldKinds) : undefined;
+}
+
+function valueKinds(node: ValueNode, fieldKinds: (path: string) => ReadonlySet<ValueKind> | undefined): Set<ValueKind> | undefined {
+  const all = (nodes: readonly ValueNode[]): Set<ValueKind> | undefined => {
+    const union = new Set<ValueKind>();
+    for (const child of nodes) {
+      const kinds = valueKinds(child, fieldKinds);
+      if (!kinds) return undefined;
+      for (const kind of kinds) union.add(kind);
+    }
+    return union;
+  };
+  const within = (kinds: Set<ValueKind> | undefined, allowed: readonly ValueKind[]): boolean =>
+    kinds !== undefined && [...kinds].every((kind) => allowed.includes(kind));
+  switch (node.type) {
+    case "field": {
+      const kinds = fieldKinds(node.path);
+      return kinds ? new Set([...kinds, "null"]) : undefined; // any field may be absent
+    }
+    case "lit": {
+      const value = node.value;
+      if (value === null) return new Set(["null"]);
+      // An unsafe integer literal is no `integer()` value (it fails the field's validation): a "number".
+      if (typeof value === "number") return new Set([Number.isSafeInteger(value) ? "integer" : "number"]);
+      if (typeof value === "string") return new Set(["string"]);
+      if (typeof value === "boolean") return new Set(["boolean"]);
+      return undefined;
+    }
+    case "arith":
+    case "neg": {
+      // A null operand counts as 0 on every engine; a division (or a fraction anywhere) may leave one.
+      const operands = all(node.type === "arith" ? node.operands : [node.operand]);
+      if (within(operands, ["integer", "null"]) && (node.type === "neg" || node.op !== "/")) return new Set(["integer"]);
+      return within(operands, ["integer", "number", "null"]) ? new Set(["number"]) : undefined;
+    }
+    case "concat":
+      return within(all(node.operands), ["string", "null"]) ? new Set(["string"]) : undefined;
+    case "coalesce":
+      return all(node.operands);
+    case "cond":
+      return all([node.then, node.otherwise]);
+    case "switch":
+      return all([...node.branches.map((branch) => branch.then), node.otherwise]);
+    case "datepart":
+      return new Set(["integer", "null"]);
+    case "datestring":
+      return new Set(["string", "null"]);
+    case "vcompare":
+    case "vand":
+    case "vor":
+    case "vnot":
+      return new Set(["boolean"]);
   }
 }
 

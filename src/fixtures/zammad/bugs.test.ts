@@ -86,9 +86,10 @@ async function sortedTags(backend: Backend) {
   return (await items.all().sort("name").list()).map((i) => i.name);
 }
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  it.fails(`BUG zammad-2: ${name} orders emoji after U+FF01 (code point), the reference before (UTF-16)`, async () => {
+  // Fixed: the reference orders by code point too (expressions/nodes.ts compareText), so "！bang" first.
+  it(`BUG zammad-2: ${name} orders emoji after U+FF01 (code point), the reference before (UTF-16)`, async () => {
     const { reference, engine } = await both(name, sortedTags);
-    expect(reference).toEqual(["Störung", "vpn", "🔥hot", "！bang"]);
+    expect(reference).toEqual(["Störung", "vpn", "！bang", "🔥hot"]);
     expect(engine).toEqual(reference);
   });
 }
@@ -120,7 +121,7 @@ async function codecAggregates(backend: Backend) {
   await ta.persist();
   return ta.all().aggregate((a) => ({ sum: a.sum("time_unit"), max: a.max(field("created_at")) }));
 }
-it.fails("BUG zammad-3: sum/max over a codec'd field (decimal time_unit, date) — reference reduces decoded values, SQLite stored", async () => {
+it("BUG zammad-3: sum/max over a codec'd field (decimal time_unit, date) — reference reduces decoded values, SQLite stored", async () => {
   const { reference, engine } = await both("SQLite", codecAggregates);
   expect(engine).toEqual(reference);
 });
@@ -143,7 +144,7 @@ async function floatSum(backend: Backend) {
   return ta.all().aggregate((a) => ({ s: a.sum("time_unit") }));
 }
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to 0.6, the reference to 0.6000000000000001`, async () => {
+  it(`BUG zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to 0.6, the reference to 0.6000000000000001`, async () => {
     const { reference, engine } = await both(name, floatSum);
     expect(engine).toEqual(reference);
   });
@@ -157,7 +158,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // everywhere else — a `Map` keyed by item id silently misses on Postgres. Ran as plain `it`: received
 // "string" vs "number". (Same root cause as osticket-8; still present.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-5: Postgres groupBy key of an integer column is a string (Tag::Item.recommended)", async () => {
+it("BUG zammad-5: Postgres groupBy key of an integer column is a string (Tag::Item.recommended)", async () => {
   const backend = await engine("Postgres");
   const orm = new RepositoryManager({ backend });
   const tags = orm.define({ name: "zm_bug_tags", properties: { tag_item_id: integer(), o_id: integer() } });
@@ -172,7 +173,7 @@ it.fails("BUG zammad-5: Postgres groupBy key of an integer column is a string (T
 // (public vs internal replies per agent) gives `key: 0` there and `false` on the reference. Ran as plain
 // `it` on SQLite: [0, 1] vs [false, true].
 for (const name of ["SQLite", "MySQL"]) {
-  it.fails(`BUG zammad-5b: ${name} groupBy key of a boolean column is 0/1 (articles by internal)`, async () => {
+  it(`BUG zammad-5b: ${name} groupBy key of a boolean column is 0/1 (articles by internal)`, async () => {
     const backend = await engine(name);
     const orm = new RepositoryManager({ backend });
     const articles = orm.define({ name: "zm_bug_articles", properties: { internal: boolean(), ticket_id: integer() } });
@@ -319,7 +320,7 @@ async function findOrCreateCounter(backend: Backend) {
   await counters.upsert(eq("generator", "Increment"), { setOnInsert: { content: "0" } });
   return { rows: await counters.all().count(), withGenerator: await counters.all().filter(eq("generator", "Increment")).count() };
 }
-it.fails("BUG zammad-11: Mongo upsert copies the match's equality fields into the new row, other engines don't", async () => {
+it("BUG zammad-11: Mongo upsert copies the match's equality fields into the new row, other engines don't", async () => {
   const { reference, engine } = await both("Mongo", findOrCreateCounter);
   expect(engine).toEqual(reference);
 });

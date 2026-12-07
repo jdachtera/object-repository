@@ -34,7 +34,7 @@
 import { z } from "zod";
 import type { RepositoryManager } from "../../repository/RepositoryManager.ts";
 import type { Repository } from "../../repository/Repository.ts";
-import type { InferModel, PropertyMap } from "../../properties/infer.ts";
+import type { InferModel } from "../../properties/infer.ts";
 import { text, integer, float, boolean, date, json, relationToMany, relationToOne } from "../../properties/factories.ts";
 import type { ScalarProperty } from "../../properties/ScalarProperty.ts";
 
@@ -235,9 +235,12 @@ export type ProductValueModels = Pick<ReturnType<typeof defineCatalog>, "product
 
 /** The value repository for a backend type — how Magento picks `catalog_product_entity_<type>`. */
 export function valueTable(models: ProductValueModels, type: BackendType) {
-  return { varchar: models.productVarchar, int: models.productInt, decimal: models.productDecimal, text: models.productText }[type] as Repository<
-    PropertyMap & { entity_id: ScalarProperty<number, number>; attribute_id: ScalarProperty<number, number>; store_id: ScalarProperty<number, number>; value: ScalarProperty<any, any> }
-  >;
+  return { varchar: models.productVarchar, int: models.productInt, decimal: models.productDecimal, text: models.productText }[type] as Repository<{
+    entity_id: ScalarProperty<number, number>;
+    attribute_id: ScalarProperty<number, number>;
+    store_id: ScalarProperty<number, number>;
+    value: ScalarProperty<any, any>;
+  }>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────

@@ -13,6 +13,9 @@
  * `$max` ranks a string above every number, so the backends hold to this rule themselves: the SQL ones
  * push a reduction down only over an operand they prove numeric (`numericOperand`), Mongo sees only
  * BSON numbers.
+ *
+ * `sum` and `avg` add with compensation (`compensatedSum`), not left to right: a plain double sum gives
+ * 0.6000000000000001 for 0.1 + 0.2 + 0.3, and a different answer for the same rows in another order.
  */
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
@@ -26,6 +29,24 @@ function numericValues(rows: readonly JsonObject[], value: ValueExpr): number[] 
     if (typeof v === "number" && Number.isFinite(v)) out.push(v);
   }
   return out;
+}
+
+/**
+ * The Kahan–Babuška–Neumaier compensated sum — the algorithm of SQLite's `SUM`/`AVG` (3.43 and later),
+ * step for step, which also agrees with Mongo's double-double `$sum` except at near ties. The running
+ * error of each addition is carried and added back once at the end, so the result is the correctly
+ * rounded sum in all but contrived cases and, unlike a plain sum, doesn't depend on the row order an
+ * engine happens to scan in. Engines whose native sum is plain (Postgres, MySQL) reduce with this.
+ */
+export function compensatedSum(nums: readonly number[]): number {
+  let sum = 0;
+  let error = 0;
+  for (const x of nums) {
+    const t = sum + x;
+    error += Math.abs(sum) > Math.abs(x) ? sum - t + x : x - t + sum;
+    sum = t;
+  }
+  return Number.isFinite(error) ? sum + error : sum; // an overflowed error term is dropped, as SQLite does
 }
 
 /** Apply one reduction over a row set. `value` is undefined for `count`. */
@@ -45,9 +66,9 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
   if (nums.length === 0) return 0; // empty / all-null group, matching COALESCE(...,0) / $ifNull
   switch (op) {
     case "sum":
-      return nums.reduce((a, b) => a + b, 0);
+      return compensatedSum(nums);
     case "avg":
-      return nums.reduce((a, b) => a + b, 0) / nums.length;
+      return compensatedSum(nums) / nums.length;
     case "min":
       return Math.min(...nums);
     case "max":

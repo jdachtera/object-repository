@@ -658,7 +658,7 @@ export async function deleteLabel(orm: RepositoryManager, m: GiteaModels, owner:
  * `num_closed_issues = (SELECT count(*) … AND is_closed)`, then `completeness = CASE WHEN is_closed AND
  * num_issues = 0 THEN 100 ELSE 100*num_closed_issues/(CASE WHEN num_issues > 0 THEN num_issues ELSE 1 END) END`
  * — INTEGER division. The counts are two count() queries; completeness is computed in JS and written as a
- * literal (the value-expression form stores 66.67 / rounds to 67 / throws, depending on the engine: gitea-2).
+ * literal (the value-expression form computes 66.67, which the integer() column refuses: gitea-2).
  */
 export async function updateMilestoneCounters(m: GiteaModels, milestoneId: number): Promise<MilestoneRow> {
   const numIssues = await m.issues.all().filter(eq("milestone_id", milestoneId)).count();

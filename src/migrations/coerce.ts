@@ -54,6 +54,9 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
     case "integer": {
       const number = toNumber(value, to);
       if (!Number.isInteger(number)) throw new CoercionError(value, to); // SQL rounds, JS truncates: neither is safe
+      // Past 2^53 the number is already rounded (and past 2^63 the SQL stores refuse it): the same
+      // limit `integer()` validates writes against.
+      if (!Number.isSafeInteger(number)) throw new CoercionError(value, to);
       return number;
     }
     case "boolean":

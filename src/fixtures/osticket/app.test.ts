@@ -186,9 +186,13 @@ ostCase(
 // (SQLite, Mongo); on Postgres/MySQL/in-memory/IndexedDB a conditional patch is read-then-write (documented),
 // so truly concurrent writers can still both pass it. (A failed guard also leaves a second process's query
 // cache stale — bugs.test.ts osticket-1/osticket-2.)
+// The two managers share one backend object, and so its change feed: when A commits, B's loaded (and not yet
+// edited) sequence takes A's `next` before B increments it, so the counter ends at 1002 rather than losing A's
+// increment. Both requests were still issued 1000. Between two real processes, which share no feed, B writes
+// 1001 over A's 1001 and A's increment is lost as well.
 ostCase(
   "GAP Sequence::__next without SELECT … FOR UPDATE: naive port duplicates, compare-and-set recovers",
-  { naive: { a: 1000, b: 1000, stored: 1001 }, cas: { a: 1001, b: 1002, bAttempts: 2, stored: 1003 } },
+  { naive: { a: 1000, b: 1000, stored: 1002 }, cas: { a: 1002, b: 1003, bAttempts: 2, stored: 1004 } },
   async (backend) => {
     const a = await helpdesk(backend);
     const b = await open(backend); // a second PHP request on the same database
@@ -228,13 +232,14 @@ ostCase(
 );
 
 // GAP · bigint(20) unsigned `sequence.next` (and `file.size`): the ORM's `integer()` is a JS number, so a
-// counter past 2^53 stops advancing — two Sequence::next() calls return the same number. (Unlikely for a
+// counter stops at 2^53 − 1 — `integer()` holds safe integers only, so Sequence::next() past it is refused
+// (a ValidationError on every engine; it used to return the same rounded number twice). (Unlikely for a
 // helpdesk's ticket counter; listed because the schema declares bigint.) Workaround pinned: a decimal string
 // in a `text()` column, incremented with BigInt in the application, left-padded to a fixed width so that
 // text order is numeric order.
 ostCase(
   "GAP bigint sequence past 2^53: integer() stops advancing; decimal-string + BigInt workaround",
-  { asNumber: [9007199254740992, 9007199254740992], asText: ["9007199254740993", "9007199254740994"], ordered: ["9", "9007199254740994"] },
+  { asNumber: ["ValidationError", "ValidationError"], stuckAt: 9007199254740991, asText: ["9007199254740993", "9007199254740994"], ordered: ["9", "9007199254740994"] },
   async (backend) => {
     const orm = new RepositoryManager({ backend });
     const m = defineOsticketModels(orm);
@@ -242,11 +247,16 @@ ostCase(
     await orm.ready();
     m.sequence.save(m.sequence.createInstance({ uuid: "seq:9", id: 9, name: "huge", next: 2 ** 53 - 1, increment: 1, padding: "0" }));
     await m.sequence.persist();
-    const asNumber: number[] = [];
+    const asNumber: string[] = [];
     for (let i = 0; i < 2; i++) {
-      await m.sequence.patch("seq:9", { next: inc(1) });
-      asNumber.push((await m.sequence.all().filter(eq("id", 9)).list())[0]!.next);
+      try {
+        await m.sequence.patch("seq:9", { next: inc(1) });
+        asNumber.push(String((await m.sequence.all().filter(eq("id", 9)).list())[0]!.next));
+      } catch (error) {
+        asNumber.push((error as Error).name);
+      }
     }
+    const stuckAt = (await m.sequence.all().filter(eq("id", 9)).list())[0]!.next;
     const pad = (n: bigint) => n.toString().padStart(20, "0"); // bigint(20): 20 digits, so text order = numeric order
     wide.save(wide.createInstance({ uuid: "w", name: "huge", next: pad(2n ** 53n) }));
     wide.save(wide.createInstance({ uuid: "w2", name: "small", next: pad(9n) }));
@@ -259,7 +269,7 @@ ostCase(
       asText.push(next.toString());
     }
     const ordered = (await wide.all().sort("next").list()).map((r) => BigInt(r.next).toString());
-    return { asNumber, asText, ordered };
+    return { asNumber, stuckAt, asText, ordered };
   }
 );
 

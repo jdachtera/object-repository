@@ -69,6 +69,9 @@ describe("coerce", () => {
     ["abc", "float"],
     ["", "float"],
     [3.7, "integer"], // SQL would round, JS would truncate: neither is exact
+    [2 ** 53, "integer"], // past 2^53 a JS number is already rounded: integer() refuses it too
+    ["9007199254740993", "integer"],
+    [-(2 ** 63), "integer"],
     ["maybe", "boolean"],
     ["", "boolean"],
     [{}, "date"]

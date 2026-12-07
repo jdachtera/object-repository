@@ -19,6 +19,7 @@ import { set, unset, inc, mul, push, addToSet, pull, type PatchSpec, type PatchS
 // `parseMongoFilter` lives in the expression layer (core-reachable, no Mongo-driver dependency); this
 // facade re-exports it so `object-repository/compat/mongo` stays a one-stop surface for a Mongo-syntax migration.
 import { parseMongoFilter, isOperatorObject, type MongoFilter } from "../expressions/mongoFilter.ts";
+import { compareText } from "../expressions/nodes.ts";
 
 export { parseMongoFilter };
 export type { MongoFilter };
@@ -408,6 +409,7 @@ function compareUnknown(a: unknown, b: unknown): number {
   if (a === b) return 0;
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
+  if (typeof a === "string" && typeof b === "string") return compareText(a, b); // by code point, as Mongo sorts
   return (a as number | string) < (b as number | string) ? -1 : 1;
 }
 

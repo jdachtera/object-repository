@@ -97,31 +97,47 @@ it("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique index
 // alice's second group in the same conversation ([bob, frank] after [bob, carol]) collides on "bob" and is
 // refused. Every other engine (and the reference) compares the whole array. Workaround in models.ts: a
 // `participant_key` text column carries the unique key.
-// Mongo has no index over a whole array, so MongoBackend now refuses this index at define() (ready()
-// rejects, naming the field and the workaround, and the model's writes fail with it) instead of enforcing
-// it per element. Still pinned: the parity asserted here needs a whole-array key on Mongo (a hidden
-// canonical copy of the array, kept by every write, with the unique index over it).
+// FIXED (C36), as decided for this cluster: Mongo has no index over a whole array, so MongoBackend
+// refuses a unique index over an `array()` field at define() — ready() rejects naming the field and the
+// workaround, and the model's writes fail with it — instead of enforcing it per element. Every other
+// engine compares the whole array. The contract is now: whole-array uniqueness, or a loud refusal; the
+// second participant set is never refused for sharing one id.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-2: Mongo refuses a second participant set that shares one id (unique index over an array is per element)", async () => {
-  const { reference, engine: mongo } = await both("Mongo", async (backend) => {
-    const orm = new RepositoryManager({ backend });
+it("BUG mastodon-2: Mongo refuses a second participant set that shares one id (unique index over an array is per element)", async () => {
+  const scenario = async (backend: Backend) => {
+    const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
     const inbox = orm.define({
       name: "ma_bug2_account_conversations",
       properties: { account_id: text(), conversation_id: text(), participant_account_ids: array<string>() },
       indexes: [{ name: "index_unique_conversations", fields: ["account_id", "conversation_id", "participant_account_ids"], unique: true }]
     });
-    await orm.ready();
+    const message = (fn: () => Promise<unknown>) => fn().then(() => false, (error: Error) => error.message);
+    const ready = await message(() => orm.ready());
+    if (ready) return { refused: ready, write: await message(async () => {
+      inbox.save(inbox.createInstance({ uuid: "1", account_id: sid(1), conversation_id: sid(7), participant_account_ids: [sid(2), sid(3)] }));
+      await inbox.persist();
+    }) };
     inbox.save(inbox.createInstance({ uuid: "1", account_id: sid(1), conversation_id: sid(7), participant_account_ids: [sid(2), sid(3)] }));
     await inbox.persist();
     const second = await threw(async () => {
       inbox.save(inbox.createInstance({ uuid: "2", account_id: sid(1), conversation_id: sid(7), participant_account_ids: [sid(2), sid(4)] }));
       await inbox.persist();
     });
-    return { secondRejected: second !== false, rows: await inbox.all().count() };
+    const same = await threw(async () => {
+      inbox.save(inbox.createInstance({ uuid: "3", account_id: sid(1), conversation_id: sid(7), participant_account_ids: [sid(2), sid(3)] }));
+      await inbox.persist();
+    });
+    return { secondRejected: second !== false, sameRejected: same !== false, rows: await inbox.all().count() };
+  };
+  const { reference, engine: mongo } = await both("Mongo", scenario);
+  // Whole-array uniqueness on the reference (and every engine but Mongo): a shared id is no duplicate.
+  expect(reference).toEqual({ secondRejected: false, sameRejected: true, rows: 2 });
+  // Mongo refuses the declaration by name, and doesn't write without the index it can't build.
+  expect(mongo).toEqual({
+    refused: expect.stringMatching(/"participant_account_ids" is an array\(\) field.*Keep the key in a text\(\) field/),
+    write: expect.stringMatching(/"participant_account_ids" is an array\(\) field/)
   });
-  // reference: { secondRejected: false, rows: 2 }; Mongo: ready() rejects (the index is refused)
-  expect(mongo).toEqual(reference);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -137,7 +153,7 @@ it.fails("BUG mastodon-2: Mongo refuses a second participant set that shares one
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG mastodon-3: ${name} matches eq(array, [...]) (find_or_initialize_by participant_account_ids), the reference never does`, async () => {
+  it(`BUG mastodon-3: ${name} matches eq(array, [...]) (find_or_initialize_by participant_account_ids), the reference never does`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const inbox = orm.define({ name: "ma_bug3_account_conversations", properties: { participant_account_ids: array<string>() } });
@@ -163,6 +179,10 @@ for (const name of ["SQLite", "Mongo"]) {
 // account's first post leaves last_status_at NULL on SQLite (and on Mongo for rows that never had the
 // field). Postgres/MySQL/IndexedDB/pg-mem agree with the reference. Workaround in services.ts:
 // `cmp(coalesce(field, 0), "<", t)`.
+// FIXED (C29): SQLite, Mongo and the columnar SQL compilers now compare a null or missing operand as the
+// reference does (`=`/`<=`/`>=` hold for two nulls, `!=` is the negation, `<`/`>` are false), in
+// patches, `expr` filters and aggregates alike. (This case also runs in JS now: `nullable()` carries a
+// schema of its own, so a computed patch into it is read, computed and checked on every engine — C43.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
@@ -321,8 +341,8 @@ it("BUG mastodon-8: MySQL rejects a federated status whose text is over 64 KB ('
 it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDelete repository is never; a renamed marker is typed deletedAt", async () => {
   const orm = new RepositoryManager();
   const statuses = orm.define({ name: "ma_bug9_statuses", softDelete: { field: "deleted_at" }, properties: { text: text() } });
-  // @ts-expect-error — mastodon-9: Model<typeof statuses> is `never`, so even a complete row doesn't fit
-  const typed: Model<typeof statuses> = { uuid: "1", text: "hello", deletedAt: null };
+  // mastodon-9 (fixed): Model<typeof statuses> is the row type, its marker under the configured name
+  const typed: Model<typeof statuses> = { uuid: "1", text: "hello", deleted_at: null };
   void typed;
   const row = statuses.createInstance({ uuid: "1", text: "hello" });
   statuses.save(row);
@@ -330,10 +350,10 @@ it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDe
   statuses.remove(row);
   await statuses.persist();
   const [discarded] = await statuses.all().includeDeleted().list();
-  // @ts-expect-error — mastodon-9b: the marker is stored as `deleted_at`, but the type only knows `deletedAt`
-  const marker: unknown = discarded!.deleted_at;
+  // mastodon-9b (fixed): the marker is stored, read and typed as `deleted_at`
+  const marker: Date | null = discarded!.deleted_at;
   expect(marker).toBeInstanceOf(Date);
-  expect(discarded!.deletedAt).toBeUndefined(); // typed `Date | null`
+  expect("deletedAt" in discarded!).toBe(false);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -392,7 +412,7 @@ it("BUG mastodon-10: Mongo keeps the conversation of a Create whose status hit t
 // (`evictPendingCreates`); `save()` does not. Shown on the reference — every engine behaves the same.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-11: after a refused insert (duplicate favourite), get(uuid) still returns the phantom instance", async () => {
+it("BUG mastodon-11: after a refused insert (duplicate favourite), get(uuid) still returns the phantom instance", async () => {
   const orm = new RepositoryManager({ backend: engines.reference() });
   const favourites = orm.define({
     name: "ma_bug11_favourites",

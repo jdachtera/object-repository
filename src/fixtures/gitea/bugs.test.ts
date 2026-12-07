@@ -37,7 +37,7 @@ describe("gitea bugs", () => {
   // a port would project instead of sorting in the database. Confirmed as a plain `it`: "expected [ null, null ]
   // to deeply equal [ 253370764800, 1767225600 ]".
   for (const engine of ["reference", "SQLite", "Postgres"]) {
-    it.fails(`gitea-1: select({ key: cond(…) }) evaluates without the fields it reads [${engine}]`, async (context) => {
+    it(`gitea-1: select({ key: cond(…) }) evaluates without the fields it reads [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });
@@ -53,7 +53,7 @@ describe("gitea bugs", () => {
 
   // Confirmed as a plain `it`: "expected [ 1970, 1970 ] to deeply equal [ 1970, 2026 ]" (datePart) and, with the
   // first assertion removed, "expected [ 2, 2 ] to deeply equal [ 1, 2 ]" (switchExpr over allOf).
-  it.fails("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) read missing fields [reference]", async () => {
+  it("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) read missing fields [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const milestones = orm.define({ name: "gt_milestone", properties: { id: integer(), is_closed: boolean(), num_issues: integer(), deadline_unix: integer() } });
     milestones.save(milestones.createInstance({ uuid: "1", id: 1, is_closed: true, num_issues: 0, deadline_unix: 0 }));
@@ -75,50 +75,66 @@ describe("gitea bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // gitea-2 · A computed write (`patch`/`patchWhere` with a value expression) into an `integer()` column is
-  // neither validated nor coerced, so a non-integer result has three different fates: the reference, SQLite,
-  // IndexedDB and Mongo store 66.66666666666667 in the integer column; MySQL rounds it to 67 (BIGINT
-  // assignment); Postgres and pg-mem refuse the whole UPDATE ("invalid input syntax for type bigint"). A
-  // literal `set` is validated (`integer()`'s schema rejects 66.6); `setExpr` skips `encodePatchOps`'
-  // validation and the SQL backends bind the computed result into a BIGINT column. Gitea:
+  // gitea-2 · A computed write (`patch`/`patchWhere` with a value expression) into an `integer()` column was
+  // neither validated nor coerced, so a non-integer result had three different fates: the reference, SQLite,
+  // IndexedDB and Mongo stored 66.66666666666667 in the integer column; MySQL rounded it to 67 (BIGINT
+  // assignment); Postgres and pg-mem refused the whole UPDATE ("invalid input syntax for type bigint"). A
+  // literal `set` is validated (`integer()`'s schema rejects 66.6); `setExpr` skipped `encodePatchOps`'
+  // validation and the SQL backends bound the computed result into a BIGINT column. Gitea:
   // UpdateMilestoneCounters' `completeness = 100*num_closed_issues/(CASE WHEN num_issues > 0 THEN num_issues
   // ELSE 1 END)` — integer division in every Gitea database (2 of 3 closed → 66); `div` is float division by
-  // design, so the literal port writes 66.67/67/error. Expected: one outcome on every engine (reject a
-  // non-integer for an integer() column, or truncate it consistently). Confirmed as plain `it`s: "expected
-  // false to be true" (reference: Number.isInteger(66.666…)), "expected 67 to be 66.66666666666667" (MySQL),
-  // and 'invalid input syntax for type bigint: "66.66666666666667"' (Postgres).
-  async function completenessAfterPatch(backend: Backend): Promise<number> {
+  // design, so the literal port writes 66.67/67/error. Expected, and now the case: one outcome on every engine —
+  // the computed value is held to the field's schema like a literal, so 66.67 is refused with "Expected an
+  // integer" and nothing is written (the reference was wrong to store it). Confirmed as plain `it`s before the
+  // fix: "expected false to be true" (reference: Number.isInteger(66.666…)), "expected 67 to be
+  // 66.66666666666667" (MySQL), and 'invalid input syntax for type bigint: "66.66666666666667"' (Postgres).
+  async function completenessAfterPatch(backend: Backend): Promise<{ outcome: string; stored: number }> {
     const orm = new RepositoryManager({ backend });
     const milestones = orm.define({ name: "gt_milestone", properties: { id: integer(), is_closed: boolean(), num_issues: integer(), num_closed_issues: integer(), completeness: integer() } });
     await orm.ready();
     milestones.save(milestones.createInstance({ uuid: "1", id: 1, is_closed: false, num_issues: 3, num_closed_issues: 2, completeness: 33 }));
     await milestones.persist();
-    await milestones.patchWhere(eq("id", 1), {
-      completeness: cond(
-        allOf(cmp(field("is_closed"), "=", true), cmp(field("num_issues"), "=", 0)),
-        100,
-        div(mul(100, field("num_closed_issues")), cond(cmp(field("num_issues"), ">", 0), field("num_issues"), 1))
-      )
-    });
+    let outcome = "written";
+    try {
+      await milestones.patchWhere(eq("id", 1), {
+        completeness: cond(
+          allOf(cmp(field("is_closed"), "=", true), cmp(field("num_issues"), "=", 0)),
+          100,
+          div(mul(100, field("num_closed_issues")), cond(cmp(field("num_issues"), ">", 0), field("num_issues"), 1))
+        )
+      });
+    } catch (error) {
+      outcome = `refused: ${(error as Error).name}: ${(error as Error).message}`;
+    }
     const fresh = new RepositoryManager({ backend }).define({ name: "gt_milestone", properties: { completeness: integer() } });
-    return (await fresh.get("1"))!.completeness;
+    return { outcome, stored: (await fresh.get("1"))!.completeness };
   }
 
-  it.fails("gitea-2: a computed patch stores 66.666… in an integer() column [reference]", async () => {
-    expect(Number.isInteger(await completenessAfterPatch(engines.reference()))).toBe(true);
+  const refused = { outcome: "refused: ValidationError: Expected an integer", stored: 33 };
+
+  it("gitea-2: a computed patch of 66.666… into an integer() column is refused [reference]", async () => {
+    expect(await completenessAfterPatch(engines.reference())).toEqual(refused);
   });
 
-  it.fails("gitea-2: the same computed patch is rounded to 67 on MySQL (reference stores 66.666…) [MySQL]", async (context) => {
+  it("gitea-2: the same computed patch is refused, not rounded to 67 [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
-    expect(await completenessAfterPatch(backend)).toBe(200 / 3);
+    expect(await completenessAfterPatch(backend)).toEqual(refused);
   });
 
-  it.fails("gitea-2: the same computed patch is refused by Postgres [Postgres]", async (context) => {
+  it("gitea-2: the same computed patch is refused by the schema, not by the database [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
-    await expect(completenessAfterPatch(backend)).resolves.toBeTypeOf("number");
+    expect(await completenessAfterPatch(backend)).toEqual(refused);
   });
+
+  for (const engine of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Mongo"]) {
+    it(`gitea-2: the same computed patch is refused [${engine}]`, async (context) => {
+      const backend = await open(engine);
+      if (!backend) return context.skip();
+      expect(await completenessAfterPatch(backend)).toEqual(refused);
+    });
+  }
 
   // The workaround the port uses (and the integer division Gitea means): truncate via `x - x % n`, which every
   // engine but pg-mem (no trunc(): osticket-9) computes to a whole number — shown on the reference and MySQL.
@@ -147,26 +163,34 @@ describe("gitea bugs", () => {
   // Expected: one behaviour everywhere — reject NUL in `text()` validation on every engine (so the app learns
   // on SQLite in development), or store it portably. Confirmed as a plain `it`: 'invalid byte sequence for
   // encoding "UTF8": 0x00'.
-  it.fails("gitea-3: an issue title containing NUL cannot be stored [Postgres]", async (context) => {
-    const backend = await open("Postgres");
-    if (!backend) return context.skip();
+  // Fixed by refusing it everywhere: text() validation refuses NUL on every engine (a ValidationError at
+  // createInstance, before any store sees the write, so the rest of the batch is kept), and a search for a
+  // NUL string answers (nothing) instead of failing on Postgres.
+  const nulTitle = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
     const issues = orm.define({ name: "gt_issue", properties: { name: text() } });
     await orm.ready();
-    issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
+    issues.save(issues.createInstance({ uuid: "0", name: "clean" }));
+    let refused = "accepted";
+    try {
+      issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
+    } catch (error) {
+      refused = (error as Error).name;
+    }
     await issues.persist();
     const fresh = new RepositoryManager({ backend }).define({ name: "gt_issue", properties: { name: text() } });
-    expect((await fresh.get("1"))!.name).toBe("pasted from a log\u0000 file");
+    const stored = (await fresh.all().list()).map((issue) => issue.name);
+    return { refused, stored, search: await fresh.all().filter(eq("name", "pasted from a log\u0000 file")).count() };
+  };
+  it("gitea-3: an issue title containing NUL cannot be stored [Postgres]", async (context) => {
+    const backend = await open("Postgres");
+    if (!backend) return context.skip();
+    expect(await nulTitle(backend)).toEqual({ refused: "ValidationError", stored: ["clean"], search: 0 });
   });
 
-  it("gitea-3 (control): the same NUL title round-trips on SQLite", async () => {
-    const backend = (await open("SQLite"))!;
-    const orm = new RepositoryManager({ backend });
-    const issues = orm.define({ name: "gt_issue", properties: { name: text() } });
-    issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
-    await issues.persist();
-    const fresh = new RepositoryManager({ backend }).define({ name: "gt_issue", properties: { name: text() } });
-    expect((await fresh.get("1"))!.name).toBe("pasted from a log\u0000 file");
+  it("gitea-3 (control): the same NUL title is refused alike on SQLite and the reference", async () => {
+    expect(await nulTitle((await open("SQLite"))!)).toEqual(await nulTitle(engines.reference()));
+    expect(await nulTitle(engines.reference())).toEqual({ refused: "ValidationError", stored: ["clean"], search: 0 });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -196,7 +220,7 @@ describe("gitea bugs", () => {
   // timestamp the client plots; a string "1767225600" makes `timestamp - offset` arithmetic in the caller go wrong
   // (`"1767225600" + 900` concatenates). Confirmed as plain `it`s: "expected '1767225600' to be type of 'number'".
   for (const engine of ["Postgres", "MySQL"]) {
-    it.fails(`gitea-5: heatmap bucket keys (x - x % 900) come back as strings [${engine}]`, async (context) => {
+    it(`gitea-5: heatmap bucket keys (x - x % 900) come back as strings [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });
@@ -279,7 +303,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite", "IndexedDB", "Mongo"]) {
-    it.fails(`gitea-7: a failing transaction discards a concurrent committed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a failing transaction discards a concurrent committed transaction's writes [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, false)).toEqual({ a: "committed", b: "rolled back", stored: ["A"] });
@@ -287,7 +311,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite"]) {
-    it.fails(`gitea-7: a committing transaction persists a concurrent failed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a committing transaction persists a concurrent failed transaction's writes [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, true)).toEqual({ a: "rolled back", b: "committed", stored: ["B"] });

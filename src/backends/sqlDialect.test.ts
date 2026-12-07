@@ -9,7 +9,7 @@ import { describe, it, expect } from "vitest";
 import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";
 import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName, legacyIndexName } from "./sql/dialect.js";
 import { lowerToSql } from "./sql/lower.js";
-import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul } from "../expressions/index.js";
+import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul, cond, cmp } from "../expressions/index.js";
 import type { AggregatePlan } from "../core/QueryPlan.js";
 
 const w = (expr: { serialize: () => import("../core/QueryPlan.js").ExpressionNode }, d: typeof PG | typeof MY) =>
@@ -56,6 +56,42 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(w(exists("x"), MY)).toBeNull();
   });
 
+  it("sum/avg stay exact: a non-integer number's values come back, an integer AVG is SUM over COUNT", () => {
+    const columns = new Map([["region", "text"], ["price", "float"], ["qty", "integer"], ["day", "date"]]);
+    const plan: AggregatePlan = {
+      model: "Sale",
+      where: { type: "all" },
+      groupBy: [],
+      aggregates: [
+        { name: "total", op: "sum", value: { type: "field", path: "price" } },
+        { name: "mean", op: "avg", value: { type: "field", path: "price" } },
+        { name: "units", op: "sum", value: { type: "field", path: "qty" } },
+        { name: "perLine", op: "avg", value: { type: "field", path: "qty" } },
+        { name: "lineTotal", op: "sum", value: mul(field("price"), field("qty")).serialize() },
+        { name: "padded", op: "sum", value: { type: "coalesce", operands: [{ type: "field", path: "price" }, { type: "lit", value: null }, { type: "lit", value: 0 }] } },
+        { name: "late", op: "avg", value: { type: "field", path: "day" } },
+        { name: "top", op: "max", value: { type: "field", path: "price" } },
+        { name: "hits", op: "sum", value: cond(cmp(field("qty"), ">", 0), 1, 0).serialize() },
+        { name: "share", op: "avg", value: cond(cmp(field("qty"), ">", 0), field("price"), 0).serialize() }
+      ]
+    };
+    const pg = compileAggregate(plan, PG, columns)!;
+    expect(pg.columns).toBe(
+      `array_agg("price") AS a0, array_agg("price") AS a1, COALESCE(SUM("qty"), 0) AS a2, SUM("qty") AS a3, COUNT("qty") AS c3, ` +
+        `array_agg((COALESCE("price", 0) * COALESCE("qty", 0))) AS a4, array_agg(COALESCE("price", NULL, 0)) AS a5, SUM("day") AS a6, COUNT("day") AS c6, ` +
+        `COALESCE(MAX("price"), 0) AS a7, COALESCE(SUM(CASE WHEN COALESCE(("qty" > 0), FALSE) THEN 1 ELSE 0 END), 0) AS a8, ` +
+        `array_agg(CASE WHEN COALESCE(("qty" > 0), FALSE) THEN "price" ELSE 0 END) AS a9`
+    );
+    // A cond over integer literals sums exactly in SQL; one with a float branch comes back as values.
+    expect(pg.finish).toEqual(["values", "values", undefined, "ratio", "values", "values", "ratio", undefined, undefined, "values"]);
+    expect(compileAggregate(plan, MY, columns)!.columns).toContain("JSON_ARRAYAGG(`price`) AS a0");
+    // A reduction over a value that isn't a number declines the push-down (the reference ignores it, SQL doesn't).
+    expect(compileAggregate({ ...plan, aggregates: [{ name: "label", op: "sum", value: { type: "field", path: "region" } }] }, PG, columns)).toBeNull();
+    // Without the column types no field is known to be a number: sum/avg/min/max don't push down.
+    expect(compileAggregate(plan, PG)).toBeNull();
+    expect(compileAggregate({ ...plan, aggregates: [{ name: "n", op: "count" }] }, PG)!.finish).toBeUndefined();
+  });
+
   it("aggregate compiles to GROUP BY with COALESCE'd reductions over columns", () => {
     const plan: AggregatePlan = {
       model: "Sale",
@@ -66,7 +102,8 @@ describe("SQL dialect compilation (columnar)", () => {
         { name: "total", op: "sum", value: { type: "field", path: "amount" } }
       ]
     };
-    expect(compileAggregate(plan, PG, new Map([["region", "text"], ["amount", "float"]]))).toEqual({
+    // An integer SUM is exact, so it stays a native reduction (a float one comes back as values, above).
+    expect(compileAggregate(plan, PG, new Map([["region", "text"], ["amount", "integer"]]))).toEqual({
       columns: `"region" AS g0, COUNT(*) AS a0, COALESCE(SUM("amount"), 0) AS a1`,
       groupBy: ` GROUP BY "region"`,
       params: [],

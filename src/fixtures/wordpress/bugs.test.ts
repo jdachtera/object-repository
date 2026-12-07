@@ -90,7 +90,7 @@ it("BUG: live Postgres sorts and range-compares text by the database collation, 
 // UTF-8) compare code points, so "😀" (U+1F600) sorts AFTER it. IndexedDB and Postgres match the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  it.fails(`BUG: emoji vs U+E000–U+FFFF characters sort by UTF-16 code unit on the reference, by code point here [${name}]`, async (ctx) => {
+  it(`BUG: emoji vs U+E000–U+FFFF characters sort by UTF-16 code unit on the reference, by code point here [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       ["Zebra", "😀 Smileys", "ｱﾆﾒ halfwidth", "日本"].forEach((n, i) =>
@@ -152,7 +152,7 @@ it("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, not LON
 // and a later `get(n)` finds nothing.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG: upsert() ignores the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
+  it(`BUG: upsert() ignores the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       await wp.options.upsert(eq("option_name", "siteurl"), {
@@ -171,7 +171,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // `map.get(postId)` silently misses on Postgres (app.test.ts coerces with Number() for this reason).
 // Cause: SqlBackend.aggregate() returns `row["g<i>"]` as-is, while query rows go through decodeValue().
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: groupBy over an integer() column returns string keys [Postgres]", async (ctx) => {
+it("BUG: groupBy over an integer() column returns string keys [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     for (const [id, post, approved] of [[1, 10, "0"], [2, 10, "0"], [3, 11, "0"], [4, 11, "1"]] as const) {
@@ -183,7 +183,7 @@ it.fails("BUG: groupBy over an integer() column returns string keys [Postgres]",
   });
 });
 
-it.fails("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async (ctx) => {
+it("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const orm = new RepositoryManager({ backend });
     const links = orm.define({ name: "wp_links", properties: { link_name: text(), link_visible: boolean() } });
@@ -202,6 +202,10 @@ it.fails("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async 
 // Post OBJECT; SQLite and Mongo push down and key by the stored uuid STRING; Postgres, pg-mem and MySQL
 // push down a GROUP BY on a column that does not exist (the relation lives in the `_extra` JSON) and
 // throw. The typed result says `key: T["post"]` (an object).
+// Decided: the key is the related record's uuid on every engine (QueryCollection.groupBy, typed
+// `GroupKey`), so each engine is held to that, the reference included.
+// FIXED: the reference and IndexedDB reduce the stored rows (C9) and the Repository decodes a relation
+// key to its uuid (C10); the SQL engines group on the relation's JSON value in `_extra` (`jsonKey`).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const groupByRelation: Scenario = async (backend) => {
   const orm = new RepositoryManager({ backend });
@@ -219,10 +223,18 @@ const groupByRelation: Scenario = async (backend) => {
   const groups = await comments.all().groupBy("post", (a) => ({ n: a.count() }));
   return groups.map((g) => [typeof g.key === "object" && g.key ? `object ${(g.key as { uuid: string }).uuid}` : `${typeof g.key} ${String(g.key)}`, g.n]).sort();
 };
-for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
-  it.fails(`BUG: groupBy over a relationToOne field — object key on the reference, uuid or a crash here [${name}]`, async (ctx) => {
-    await agrees(name, () => ctx.skip(), groupByRelation);
-  });
+for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
+  it(
+    `BUG: groupBy over a relationToOne field — object key on the reference, uuid or a crash here [${name}]`,
+    async (ctx) => {
+      const backend = name === "reference" ? engines.reference() : await open(name, () => ctx.skip());
+      try {
+        expect(await groupByRelation(backend)).toEqual([["string 10", 2], ["string 11", 1]]);
+      } finally {
+        (backend as Partial<{ close(): void }>).close?.();
+      }
+    }
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -291,11 +303,11 @@ it("partial unique index: Mongo honours the predicate (the documented semantics)
   const backend = await open("Mongo", () => ctx.skip());
   expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
 });
-it.fails("BUG: a partial unique index is enforced as a full unique index [reference]", async () => {
+it("BUG: a partial unique index is enforced as a full unique index [reference]", async () => {
   expect(await partialUnique(engines.reference())).toEqual(partialUniqueSemantics);
 });
 for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it.fails(`BUG: a partial unique index is enforced as a full unique index [${name}]`, async (ctx) => {
+  it(`BUG: a partial unique index is enforced as a full unique index [${name}]`, async (ctx) => {
     const backend = await open(name, () => ctx.skip());
     expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
   });
@@ -331,7 +343,7 @@ it("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsupported) 
 // (app.test.ts pins integer cents as the workaround).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it.fails(`BUG: SUM over float() differs from the reference in the last bits [${name}]`, async (ctx) => {
+  it(`BUG: SUM over float() differs from the reference in the last bits [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       [0.1, 0.2, 0.3].forEach((price, i) =>
@@ -349,13 +361,16 @@ for (const name of ["SQLite", "Mongo"]) {
 // 2^53, silently rounded by JS before it reaches the ORM) gets it stored by the reference, SQLite,
 // IndexedDB and Mongo but rejected by Postgres/MySQL `bigint` ("out of range"). The validator
 // (integerSchema in properties/schema.ts) should refuse non-safe integers on every engine alike.
+// (The write is built inside `outcome`: the refusal comes from validation, at createInstance.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["Postgres", "MySQL"]) {
-  it.fails(`BUG: an integer() id of 2^64 is stored by the reference but refused here [${name}]`, async (ctx) => {
+  it(`BUG: an integer() id of 2^64 is stored by the reference but refused here [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
-      wp.posts.save(wp.posts.createInstance({ uuid: "big", ID: 2 ** 64, post_title: "imported" }));
-      const write = await outcome(() => wp.posts.persist());
+      const write = await outcome(async () => {
+        wp.posts.save(wp.posts.createInstance({ uuid: "big", ID: 2 ** 64, post_title: "imported" }));
+        await wp.posts.persist();
+      });
       return { write, stored: (await wp.posts.all().listUuids()).length };
     });
   });
@@ -374,13 +389,14 @@ describe("BUG (type-level)", () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", softDelete: { field: "trashed_at" }, properties: { post_title: text() } });
     const post = posts.createInstance({ uuid: "1", post_title: "Hello" });
-    // @ts-expect-error BUG wordpress-13: a real instance is not assignable to Model<typeof posts> (= never)
+    // BUG wordpress-13 (fixed): a real instance is assignable to Model<typeof posts>, no longer `never`
     const typed: Model<typeof posts> = post;
     posts.remove(post);
     await posts.persist();
     const trashed = (await posts.all().includeDeleted().list())[0]!;
-    expect((trashed as unknown as { trashed_at: unknown }).trashed_at).toBeInstanceOf(Date);
-    expect(trashed.deletedAt).toBeUndefined(); // typed Date | null
+    const marker: Date | null = trashed.trashed_at; // typed under its configured name
+    expect(marker).toBeInstanceOf(Date);
+    expect("deletedAt" in trashed).toBe(false);
     expect(typed).toBe(post);
   });
 
@@ -393,7 +409,7 @@ describe("BUG (type-level)", () => {
     const posts = orm.define({ name: "wp_posts", properties: { post_title: text(), post_date: integer() } });
     posts.save(posts.createInstance({ uuid: "1", post_title: "old", post_date: Date.UTC(2020, 0, 1) }));
     await posts.persist();
-    // @ts-expect-error BUG wordpress-14: Date is not a JsonValue to the type checker
+    // BUG wordpress-14 (fixed): the builders' types take a Date, which they fold to epoch ms
     const before2021 = lt("post_date", new Date(Date.UTC(2021, 0, 1)));
     expect((await posts.all().filter(before2021).list()).map((p) => p.post_title)).toEqual(["old"]);
   });

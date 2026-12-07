@@ -31,6 +31,8 @@ import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
 import { asciiLower, Contains } from "../../expressions/nodes.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
+import { inlineParams, sqlLiteral } from "../util/inlineSql.ts";
+import { uniqueScope } from "../util/unique.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
 export type Awaitable<T> = T | Promise<T>;
@@ -95,6 +97,12 @@ const CAPABILITIES: Capabilities = {
   ranges: true,
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
+  // One persist is atomic (BEGIN … COMMIT, or one D1 batch). There is deliberately no interactive
+  // `transaction()`: the driver is one connection, so a transaction held open across `await`s would
+  // share its uncommitted state and its COMMIT/ROLLBACK with everything else running on it — or would
+  // have to make all of that wait, deadlocking the callback the moment it awaits work outside the
+  // transaction. `orm.transaction` batches here instead: each transaction gets a unit of work of its
+  // own and commits it as one flush.
   transactions: true,
   changeFeed: true,
   insertOnly: true
@@ -151,13 +159,22 @@ export class SQLiteBackend
   }
 
   private async createIndex(model: string, index: IndexSpec): Promise<void> {
-    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. `where`
-    // (partial) is skipped too — a full index stays correct, and SQLite's UNIQUE already treats
-    // NULLs as distinct, which covers the "unique among present values" partial-unique case.
+    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. A unique index's
+    // `where` makes it a native partial index: the key is held only by the rows the predicate matches,
+    // compiled as a query's filter is, so a row is in scope exactly when such a query would return it.
+    // SQLite takes no bound parameter there, so the values are written in as literals; a predicate it
+    // can't index (a subquery, from `any`/`contains`) fails the CREATE, and with it `registerModel`. A
+    // non-unique index's `where` is skipped: a full index serves the same lookups and refuses nothing.
     if (index.text || index.ttlSeconds !== undefined) return;
     const cols = index.fields.map((f) => `${jsonExtract(f.path)}${f.descending ? " DESC" : ""}`).join(", ");
+    let where = "";
+    const scope = index.unique ? uniqueScope(index) : undefined; // a test of a key field's presence is implied
+    if (scope) {
+      const predicate = parse(scope).compile(new SqlVisitor(dataColumn, dataType, true));
+      where = ` WHERE ${inlineParams(predicate.sql, predicate.params, (value) => sqlLiteral("sqlite", value))}`;
+    }
     await this.db.exec(
-      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})`
+      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})${where}`
     );
   }
 
@@ -529,7 +546,10 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     private readonly column: (property: string) => string = dataColumn,
     // Parallel to `column`, but yields a `json_type(...)` expression — used by `exists` to tell an
     // absent path (NULL type) apart from a present null value (`'null'` type).
-    private readonly typeColumn: (property: string) => string = dataType
+    private readonly typeColumn: (property: string) => string = dataType,
+    // A partial index's predicate: SQLite refuses a subquery there, so an IN list is written out, a
+    // placeholder per value (inlined as literals by `createIndex`), not bound as one `json_each` list.
+    private readonly inlineLists = false
   ) {}
 
   all(): Sql {
@@ -555,6 +575,7 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   in(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "0=1", params: [] };
+    if (this.inlineLists) return { sql: `${this.column(property)} IN ${placeholderList(values)}`, params: [...new Set(values)] };
     return { sql: `${this.column(property)} IN ${valueList()}`, params: [jsonList(values)] };
   }
   nin(property: string, values: JsonValue[]): Sql {
@@ -562,6 +583,7 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     // `NOT IN` is NULL (excluded) when the column is NULL; OR-ing `IS NULL` makes a missing field
     // match, as the in-memory reference does (`undefined` is not in the list).
     const col = this.column(property);
+    if (this.inlineLists) return { sql: `(${col} IS NULL OR ${col} NOT IN ${placeholderList(values)})`, params: [...new Set(values)] };
     return { sql: `(${col} IS NULL OR ${col} NOT IN ${valueList()})`, params: [jsonList(values)] };
   }
   contains(property: string, value: JsonValue): Sql {
@@ -647,6 +669,11 @@ function combine(expressions: readonly Expression[], joiner: "AND" | "OR", visit
  */
 function valueList(): string {
   return "(SELECT value FROM json_each(?))";
+}
+
+/** An IN list with a placeholder per distinct value, for where no subquery may stand (a partial index). */
+function placeholderList(values: readonly JsonValue[]): string {
+  return `(${[...new Set(values)].map(() => "?").join(", ")})`;
 }
 
 /** An IN list as the JSON array `valueList` binds, each value once (membership is a set: `1` and `"1"` stay two). */

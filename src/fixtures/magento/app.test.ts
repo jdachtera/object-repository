@@ -501,7 +501,9 @@ async function seedTree(m: CatalogModels) {
 }
 
 const treeSnapshot = async (m: CatalogModels) =>
-  (await m.category.all().sort("entity_id").list()).map((c) => [c.entity_id, c.path, c.level, c.position, c.children_count, c.parent_id]);
+  (await m.category.all().sort("entity_id").list()).map(
+    (c): [number, string, number, number, number, number] => [c.entity_id, c.path, c.level, c.position, c.children_count, c.parent_id]
+  );
 
 describe("Category tree (materialized path)", () => {
   // SUPPORTED — Category::_beforeSave/_getMaxPosition/_afterSave (see createCategory): MAX() aggregate under a
@@ -671,7 +673,7 @@ describe("Category tree (materialized path)", () => {
     const saveCategoryProducts = async (categoryId: number, posted: Record<number, number>) => {
       const old = new Map((await m.categoryProduct.all().filter(eq("category_id", categoryId)).list()).map((r) => [r.product_id, r]));
       for (const [productId, row] of old) if (!(productId in posted)) m.categoryProduct.remove(row);
-      for (const [productId, position] of Object.entries(posted).map(([p, pos]) => [Number(p), pos])) {
+      for (const [productId, position] of Object.entries(posted).map(([p, pos]): [number, number] => [Number(p), pos])) {
         if (!old.has(productId)) {
           m.categoryProduct.save(m.categoryProduct.createInstance({ uuid: `${categoryId}:${productId}`, category_id: categoryId, product_id: productId, position }));
         }

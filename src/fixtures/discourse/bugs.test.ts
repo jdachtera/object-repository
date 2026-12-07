@@ -59,7 +59,7 @@ describe("discourse bugs", () => {
     return fields;
   };
   for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it.fails(`discourse-1: a post with a 'notice' custom field can't get a second, unrelated custom field [${name}]`, async (context) => {
+    it(`discourse-1: a post with a 'notice' custom field can't get a second, unrelated custom field [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       const fields = await customFieldsOn(backend);
@@ -84,7 +84,7 @@ describe("discourse bugs", () => {
   });
   // The soft-delete flavour: PostActionCreator re-flagging after a rejected flag. Confirmed as a plain `it`:
   // "Unique constraint violated on "dc_post_actions" (user_id, post_id, targets_topic)."
-  it.fails("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is refused [reference]", async () => {
+  it("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is refused [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const actions = orm.define({
       name: "dc_post_actions",
@@ -169,7 +169,7 @@ describe("discourse bugs", () => {
     return (await options.all().filter(eq("theme_ids", [3])).list()).map((o) => o.user_id);
   };
   for (const name of ["reference", "IndexedDB", "Postgres", "MySQL"]) {
-    it.fails(`discourse-3: UserOption.where(theme_ids: [3]) matches nothing [${name}]`, async (context) => {
+    it(`discourse-3: UserOption.where(theme_ids: [3]) matches nothing [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await themeOptionsOn(backend)).toEqual([2]);
@@ -228,7 +228,7 @@ describe("discourse bugs", () => {
     return rows.map((g) => g.key).sort((a, b) => Number(a[0]) - Number(b[0]));
   };
   for (const name of ["SQLite", "MySQL", "Postgres"]) {
-    it.fails(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as raw driver values [${name}]`, async (context) => {
+    it(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as raw driver values [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await feedKeys(backend)).toEqual([
@@ -354,7 +354,7 @@ describe("discourse bugs", () => {
   // reads the newest post with ORDER BY created_at DESC LIMIT 1 instead.
   // Confirmed as a plain `it`: "expected +0 to be 1767607200000".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("discourse-10: Topic.reset_highest's MAX(created_at) is 0 on the reference [reference]", async () => {
+  it("discourse-10: Topic.reset_highest's MAX(created_at) is 0 on the reference [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const posts = orm.define({ name: "dc_posts", properties: { topic_id: integer(), created_at: date() } });
     posts.save(posts.createInstance({ uuid: "107", topic_id: 11, created_at: utc(2026, 1, 4) }));

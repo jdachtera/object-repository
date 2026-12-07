@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { all, eq, neq, gt, lt, gte, lte, and, or, not, inList, notInList, contains, between, exists, size, startsWith, endsWith, includesText } from "./builders.js";
 import { parse } from "./parse.js";
+import { field } from "./values.js";
 import type { Expression, ExpressionVisitor } from "./index.js";
 
 describe("expression match (in-memory evaluation)", () => {
@@ -131,5 +132,22 @@ describe("compile (visitor seam)", () => {
     expect(exists("deletedAt", false).compile(sqlish)).toBe("deletedAt MISSING");
     expect(startsWith("name", "Jo").compile(sqlish)).toBe('name prefix "Jo"');
     expect(includesText("bio", "x", { caseInsensitive: true }).compile(sqlish)).toBe('bio substring/i "x"');
+  });
+});
+
+describe("Date comparands", () => {
+  // A `date()` field is typed `Date`, and the builders fold a Date to the stored epoch ms at runtime —
+  // but their types took only JSON values, so `lt("when", new Date())` didn't compile. These calls are
+  // the type test (tsc checks this file); the assertions pin the fold.
+  it("type-check, and fold to epoch ms in every builder that takes a literal", () => {
+    const d = new Date(Date.UTC(2021, 0, 1));
+    const ms = d.getTime();
+    expect(lt("when", d).serialize()).toEqual({ type: "compare", property: "when", comparator: "<", value: ms });
+    expect([eq, neq, gt, gte, lte].map((op) => (op("when", d).serialize() as { value: unknown }).value)).toEqual([ms, ms, ms, ms, ms]);
+    expect(between("when", d, d).serialize()).toEqual({ type: "between", property: "when", lowerEnd: ms, upperEnd: ms });
+    expect(inList("when", [d, 1]).serialize()).toEqual({ type: "in", property: "when", values: [ms, 1] });
+    expect(notInList("when", [d]).serialize()).toEqual({ type: "nin", property: "when", values: [ms] });
+    expect(contains("days", d).serialize()).toEqual({ type: "contains", property: "days", value: ms });
+    expect(lt(field("when"), d).match({ when: ms - 1 })).toBe(true); // a value expression folds it too
   });
 });

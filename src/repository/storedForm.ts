@@ -1,0 +1,216 @@
+/**
+ * What a declared field holds in the store, as a JSON type — and the two places the repository holds
+ * a value from outside to it: a filter's comparand (`foldMistypedComparand`) and a group key a backend
+ * hands back (`decodeGroupKey`). Both make every engine give the in-memory reference's answer
+ * (ARCHITECTURE.md §11: a backend can change a query's performance, never its result).
+ */
+import type { ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
+import type { JsonValue } from "../core/types.ts";
+import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
+
+/** The JSON type of a stored value, where it is fixed. */
+export type StoredJsonType = "number" | "string" | "boolean";
+
+/** The stored JSON type of each built-in scalar type (a `date()` is epoch ms, a `json()` its JSON text). */
+const STORED_JSON_TYPE: ReadonlyMap<string, StoredJsonType> = new Map([
+  ["integer", "number"],
+  ["float", "number"],
+  ["date", "number"],
+  ["text", "string"],
+  ["json", "string"],
+  ["boolean", "boolean"]
+]);
+
+/**
+ * The JSON type every stored value of the top-level field `path` has: the uuid, or a declared scalar of
+ * a built-in type. `undefined` where it isn't fixed — an `array()`/`embedded()`/custom `scalar()`
+ * field, a relation, a dotted path, an undeclared field.
+ */
+export function storedJsonType(properties: PropertyMap, path: string): StoredJsonType | undefined {
+  if (path === "uuid") return "string";
+  const property = properties[path] as AnyProperty | undefined;
+  return property?.kind === "scalar" ? STORED_JSON_TYPE.get(property.type) : undefined;
+}
+
+type ComparandNode = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>;
+
+/**
+ * Fold a comparison whose comparand has the wrong JSON type for its field (`eq("count", "5")`,
+ * `gt("title", 9)`) to the answer the reference gives it, or `null` when every comparand fits.
+ *
+ * The reference compares type-exactly: a value never equals one of another type, and values of
+ * different types are unordered, so `=`, `<`, `<=`, `>`, `>=` and `between` match nothing, `!=`
+ * matches every row (an absent field included), and a mistyped member of an `in`/`nin` list matches
+ * nothing. The SQL engines coerce instead — Postgres casts the parameter to the column's type, MySQL
+ * compares numerically, SQLite orders every TEXT after every INTEGER — so the comparison is folded here,
+ * before any engine sees it. A null comparand fits any field.
+ */
+export function foldMistypedComparand(node: ComparandNode, type: StoredJsonType): ExpressionNode | null {
+  const fits = (value: JsonValue): boolean => value === null || typeof value === type;
+  // "Matches nothing" as an empty `in`, which every engine compiles (`0=1`, `$in: []`); Mongo refuses
+  // an empty `$or`.
+  const none: ExpressionNode = { type: "in", property: node.property, values: [] };
+  switch (node.type) {
+    case "compare":
+      if (fits(node.value)) return null;
+      return node.comparator === "!=" ? { type: "all" } : none;
+    case "between":
+      return fits(node.lowerEnd) && fits(node.upperEnd) ? null : none;
+    case "in":
+    case "nin":
+      return node.values.every(fits) ? null : { type: node.type, property: node.property, values: node.values.filter(fits) };
+  }
+}
+
+/** The stored types whose strings `ScalarProperty.validate` holds free of U+0000 (NUL), at any depth. */
+const NUL_FREE_TYPES = new Set(["text", "json", "array", "embedded"]);
+
+const hasNul = (value: JsonValue): value is string => typeof value === "string" && value.includes("\u0000");
+
+type NulFoldable = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" | "contains" | "textmatch" }>;
+
+/**
+ * Fold a comparison against a string containing U+0000 (NUL) to the answer the reference gives it, or
+ * `null` when there is none to fold. Postgres can't even bind such a string (`invalid byte sequence`),
+ * so a search for one failed there while every other engine answered.
+ *
+ * Exact because no stored value holds NUL where the field is a `text()`, a `json()` (its JSON text
+ * escapes it) or a string inside an `array()`/`embedded()` — validation refuses it on every engine. So
+ * `=`, `in` members, `contains` and a text match can't hold; `!=` and `nin` members always do. An order
+ * comparison keeps its meaning by its bound's NUL-free prefix `p`: NUL is the lowest code point, so for
+ * a NUL-free `s`, `s < p + "\0…"` exactly when `s <= p`, and `s > p + "\0…"` exactly when `s > p`.
+ */
+export function foldNulComparand(node: NulFoldable, properties: PropertyMap): ExpressionNode | null {
+  const [top, ...rest] = node.property.split(".");
+  const property = properties[top!] as AnyProperty | undefined;
+  if (property?.kind !== "scalar" || !NUL_FREE_TYPES.has(property.type)) return null;
+  if (rest.length > 0 && property.type !== "array" && property.type !== "embedded") return null;
+  const none: ExpressionNode = { type: "in", property: node.property, values: [] };
+  const prefix = (value: string): string => value.slice(0, value.indexOf("\u0000"));
+  const below = (bound: string, inclusive: boolean): ExpressionNode =>
+    hasNul(bound) ? { type: "compare", property: node.property, comparator: "<=", value: prefix(bound) } : { type: "compare", property: node.property, comparator: inclusive ? "<=" : "<", value: bound };
+  const above = (bound: string, inclusive: boolean): ExpressionNode =>
+    hasNul(bound) ? { type: "compare", property: node.property, comparator: ">", value: prefix(bound) } : { type: "compare", property: node.property, comparator: inclusive ? ">=" : ">", value: bound };
+  switch (node.type) {
+    case "compare":
+      if (!hasNul(node.value)) return null;
+      switch (node.comparator) {
+        case "=":
+          return none;
+        case "!=":
+          return { type: "all" };
+        case "<":
+        case "<=":
+          return below(node.value, true);
+        case ">":
+        case ">=":
+          return above(node.value, true);
+      }
+      return null;
+    case "between": {
+      if (!hasNul(node.lowerEnd) && !hasNul(node.upperEnd)) return null;
+      const lower = typeof node.lowerEnd === "string" ? above(node.lowerEnd, true) : { type: "compare" as const, property: node.property, comparator: ">=" as const, value: node.lowerEnd };
+      const upper = typeof node.upperEnd === "string" ? below(node.upperEnd, true) : { type: "compare" as const, property: node.property, comparator: "<=" as const, value: node.upperEnd };
+      return { type: "and", expressions: [lower, upper] };
+    }
+    case "in":
+    case "nin":
+      return node.values.some(hasNul) ? { type: node.type, property: node.property, values: node.values.filter((value) => !hasNul(value)) } : null;
+    case "contains":
+    case "textmatch":
+      return hasNul(node.value) ? none : null;
+  }
+}
+
+/** The JS type a value expression yields on the reference, where it is fixed. */
+function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
+  const common = (nodes: readonly ValueNode[]): StoredJsonType | undefined => {
+    const types = new Set(nodes.filter((n) => !(n.type === "lit" && n.value === null)).map((n) => keyType(n, properties)));
+    return types.size === 1 ? [...types][0] : undefined;
+  };
+  switch (node.type) {
+    case "field": {
+      const property = properties[node.path] as AnyProperty | undefined;
+      // a reference relation stores the related record's uuid
+      if (property?.kind === "relationToOne" && property.storage !== "embed") return "string";
+      return storedJsonType(properties, node.path);
+    }
+    case "lit":
+      return typeof node.value === "number" || typeof node.value === "string" || typeof node.value === "boolean" ? (typeof node.value as StoredJsonType) : undefined;
+    case "arith":
+    case "neg":
+    case "datepart":
+      return "number";
+    case "concat":
+    case "datestring":
+      return "string";
+    case "vcompare":
+    case "vand":
+    case "vor":
+    case "vnot":
+      return "boolean";
+    case "coalesce":
+      return common(node.operands);
+    case "cond":
+      return common([node.then, node.otherwise]);
+    case "switch":
+      return common([...node.branches.map((branch) => branch.then), node.otherwise]);
+  }
+}
+
+/**
+ * Undo what a driver did to a value of a known JSON type: Postgres returns a bigint or numeric as a
+ * string, SQLite and MySQL return a boolean or a comparison as 1/0, MySQL a DECIMAL as a string.
+ */
+function asStored(type: StoredJsonType | undefined, raw: JsonValue): JsonValue {
+  if (type === "number" && typeof raw === "string" && raw.trim() !== "" && Number.isFinite(Number(raw))) return Number(raw);
+  if (type === "boolean" && typeof raw !== "boolean") {
+    if (raw === 1 || raw === "1" || raw === "t" || raw === "true") return true;
+    if (raw === 0 || raw === "0" || raw === "f" || raw === "false") return false;
+  }
+  return raw;
+}
+
+/** A relation's stored reference as the related record's uuid (an embedded record carries its own). */
+function relatedUuid(stored: JsonValue): JsonValue {
+  if (stored !== null && typeof stored === "object" && !Array.isArray(stored) && typeof stored.uuid === "string") return stored.uuid;
+  return typeof stored === "string" ? stored : String(stored);
+}
+
+/**
+ * A group key as a backend returned it, in the form the reference gives it — the same on every engine:
+ *
+ * - a plain field of the model is its value as an instance holds it — the driver's form undone, then
+ *   the property's codec applied, so a `date()` key is a `Date`, an `integer()` a number, a
+ *   `boolean()` a boolean, a codec'd field its runtime value;
+ * - a relation is the related record's uuid (a to-many, the array of them) — not a loaded instance;
+ * - a computed key is the JSON value of its expression, of the expression's result type: a comparison
+ *   a boolean, arithmetic or a date part a number (over stored values, so a date reads as epoch ms);
+ * - an absent value is `null`.
+ */
+export function decodeGroupKey(node: ValueNode, raw: JsonValue | undefined, properties: PropertyMap): unknown {
+  if (raw === null || raw === undefined) return null;
+  if (node.type === "field") {
+    const property = properties[node.path] as AnyProperty | undefined;
+    if (property?.kind === "scalar") return property.decode(asStored(storedJsonType(properties, node.path), raw));
+    if (property?.kind === "relationToOne") return relatedUuid(raw);
+    if (property?.kind === "relationToMany") return Array.isArray(raw) ? raw.map(relatedUuid) : raw;
+  }
+  return asStored(keyType(node, properties), raw);
+}
+
+/**
+ * Whether a backend's native group-by can return this key in a form `decodeGroupKey` can tell apart:
+ * not a field whose stored value has no fixed type — a custom `scalar()`, an `array()` or `embedded()`
+ * (SQLite unwraps a JSON string, the columnar SQL engines return JSON text, so the stored string `"12"`
+ * and the number `12` can come back alike), an embedded or to-many relation. Such a key is grouped over
+ * the stored rows instead.
+ */
+export function pushableGroupKey(node: ValueNode, properties: PropertyMap): boolean {
+  if (node.type !== "field") return true;
+  const property = properties[node.path] as AnyProperty | undefined;
+  if (!property || property.kind === "computed") return true;
+  if (property.kind === "scalar") return STORED_JSON_TYPE.has(property.type);
+  if (property.kind === "relationToOne") return property.storage !== "embed";
+  return false;
+}
