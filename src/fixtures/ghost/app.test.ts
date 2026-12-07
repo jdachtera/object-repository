@@ -1423,8 +1423,8 @@ ghCase(
 
 // GAP · column naming. (1) Ghost has its own `uuid` columns (members.uuid UNIQUE — the key of every
 // unsubscribe/preferences link and `email_recipients.member_uuid`; posts.uuid; newsletters.uuid) and the
-// library's identity field is `uuid`. Declaring a `uuid` property is not refused by `define()` but breaks
-// table creation on Postgres/MySQL and silently aliases the identity elsewhere (BUG ghost-3); the port renames
+// library's identity field is `uuid`. `define()` refuses a `uuid` property on every engine (BUG ghost-3: it
+// used to break table creation on Postgres/MySQL and silently alias the identity elsewhere); the port renames
 // the column `ghost_uuid`. (2) Ghost's audit columns are snake_case (`created_at`/`updated_at`), but
 // `timestamps: true` only manages camelCase `createdAt`/`updatedAt` (not configurable), so the port declares
 // them as plain `date()`s and the application stamps them on every save and patch.

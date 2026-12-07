@@ -62,6 +62,66 @@ export function foldMistypedComparand(node: ComparandNode, type: StoredJsonType)
   }
 }
 
+/** The stored types whose strings `ScalarProperty.validate` holds free of U+0000 (NUL), at any depth. */
+const NUL_FREE_TYPES = new Set(["text", "json", "array", "embedded"]);
+
+const hasNul = (value: JsonValue): value is string => typeof value === "string" && value.includes("\u0000");
+
+type NulFoldable = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" | "contains" | "textmatch" }>;
+
+/**
+ * Fold a comparison against a string containing U+0000 (NUL) to the answer the reference gives it, or
+ * `null` when there is none to fold. Postgres can't even bind such a string (`invalid byte sequence`),
+ * so a search for one failed there while every other engine answered.
+ *
+ * Exact because no stored value holds NUL where the field is a `text()`, a `json()` (its JSON text
+ * escapes it) or a string inside an `array()`/`embedded()` — validation refuses it on every engine. So
+ * `=`, `in` members, `contains` and a text match can't hold; `!=` and `nin` members always do. An order
+ * comparison keeps its meaning by its bound's NUL-free prefix `p`: NUL is the lowest code point, so for
+ * a NUL-free `s`, `s < p + "\0…"` exactly when `s <= p`, and `s > p + "\0…"` exactly when `s > p`.
+ */
+export function foldNulComparand(node: NulFoldable, properties: PropertyMap): ExpressionNode | null {
+  const [top, ...rest] = node.property.split(".");
+  const property = properties[top!] as AnyProperty | undefined;
+  if (property?.kind !== "scalar" || !NUL_FREE_TYPES.has(property.type)) return null;
+  if (rest.length > 0 && property.type !== "array" && property.type !== "embedded") return null;
+  const none: ExpressionNode = { type: "in", property: node.property, values: [] };
+  const prefix = (value: string): string => value.slice(0, value.indexOf("\u0000"));
+  const below = (bound: string, inclusive: boolean): ExpressionNode =>
+    hasNul(bound) ? { type: "compare", property: node.property, comparator: "<=", value: prefix(bound) } : { type: "compare", property: node.property, comparator: inclusive ? "<=" : "<", value: bound };
+  const above = (bound: string, inclusive: boolean): ExpressionNode =>
+    hasNul(bound) ? { type: "compare", property: node.property, comparator: ">", value: prefix(bound) } : { type: "compare", property: node.property, comparator: inclusive ? ">=" : ">", value: bound };
+  switch (node.type) {
+    case "compare":
+      if (!hasNul(node.value)) return null;
+      switch (node.comparator) {
+        case "=":
+          return none;
+        case "!=":
+          return { type: "all" };
+        case "<":
+        case "<=":
+          return below(node.value, true);
+        case ">":
+        case ">=":
+          return above(node.value, true);
+      }
+      return null;
+    case "between": {
+      if (!hasNul(node.lowerEnd) && !hasNul(node.upperEnd)) return null;
+      const lower = typeof node.lowerEnd === "string" ? above(node.lowerEnd, true) : { type: "compare" as const, property: node.property, comparator: ">=" as const, value: node.lowerEnd };
+      const upper = typeof node.upperEnd === "string" ? below(node.upperEnd, true) : { type: "compare" as const, property: node.property, comparator: "<=" as const, value: node.upperEnd };
+      return { type: "and", expressions: [lower, upper] };
+    }
+    case "in":
+    case "nin":
+      return node.values.some(hasNul) ? { type: node.type, property: node.property, values: node.values.filter((value) => !hasNul(value)) } : null;
+    case "contains":
+    case "textmatch":
+      return hasNul(node.value) ? none : null;
+  }
+}
+
 /** The JS type a value expression yields on the reference, where it is fixed. */
 function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
   const common = (nodes: readonly ValueNode[]): StoredJsonType | undefined => {

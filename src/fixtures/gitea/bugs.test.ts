@@ -163,26 +163,34 @@ describe("gitea bugs", () => {
   // Expected: one behaviour everywhere — reject NUL in `text()` validation on every engine (so the app learns
   // on SQLite in development), or store it portably. Confirmed as a plain `it`: 'invalid byte sequence for
   // encoding "UTF8": 0x00'.
-  it.fails("gitea-3: an issue title containing NUL cannot be stored [Postgres]", async (context) => {
-    const backend = await open("Postgres");
-    if (!backend) return context.skip();
+  // Fixed by refusing it everywhere: text() validation refuses NUL on every engine (a ValidationError at
+  // createInstance, before any store sees the write, so the rest of the batch is kept), and a search for a
+  // NUL string answers (nothing) instead of failing on Postgres.
+  const nulTitle = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
     const issues = orm.define({ name: "gt_issue", properties: { name: text() } });
     await orm.ready();
-    issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
+    issues.save(issues.createInstance({ uuid: "0", name: "clean" }));
+    let refused = "accepted";
+    try {
+      issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
+    } catch (error) {
+      refused = (error as Error).name;
+    }
     await issues.persist();
     const fresh = new RepositoryManager({ backend }).define({ name: "gt_issue", properties: { name: text() } });
-    expect((await fresh.get("1"))!.name).toBe("pasted from a log\u0000 file");
+    const stored = (await fresh.all().list()).map((issue) => issue.name);
+    return { refused, stored, search: await fresh.all().filter(eq("name", "pasted from a log\u0000 file")).count() };
+  };
+  it("gitea-3: an issue title containing NUL cannot be stored [Postgres]", async (context) => {
+    const backend = await open("Postgres");
+    if (!backend) return context.skip();
+    expect(await nulTitle(backend)).toEqual({ refused: "ValidationError", stored: ["clean"], search: 0 });
   });
 
-  it("gitea-3 (control): the same NUL title round-trips on SQLite", async () => {
-    const backend = (await open("SQLite"))!;
-    const orm = new RepositoryManager({ backend });
-    const issues = orm.define({ name: "gt_issue", properties: { name: text() } });
-    issues.save(issues.createInstance({ uuid: "1", name: "pasted from a log\u0000 file" }));
-    await issues.persist();
-    const fresh = new RepositoryManager({ backend }).define({ name: "gt_issue", properties: { name: text() } });
-    expect((await fresh.get("1"))!.name).toBe("pasted from a log\u0000 file");
+  it("gitea-3 (control): the same NUL title is refused alike on SQLite and the reference", async () => {
+    expect(await nulTitle((await open("SQLite"))!)).toEqual(await nulTitle(engines.reference()));
+    expect(await nulTitle(engines.reference())).toEqual({ refused: "ValidationError", stored: ["clean"], search: 0 });
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────

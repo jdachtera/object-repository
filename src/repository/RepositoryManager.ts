@@ -10,7 +10,7 @@ import { commandClient, isChangeDeliverable, type CommandClient, type CommandMap
 import type { Transport } from "../core/Transport.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
-import { SYSTEM_CONTEXT } from "../core/types.ts";
+import { RESERVED_RECORD_FIELDS, SYSTEM_CONTEXT } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
@@ -20,19 +20,35 @@ import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFiel
 import { PendingWrites } from "./pendingWrites.ts";
 import { UnitOfWork } from "./unitOfWork.ts";
 
-/** The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`). */
-export interface TimestampProperties {
+/**
+ * The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`).
+ *
+ * A type alias, not an interface: an interface has no implicit index signature, so `P &` an interface
+ * is no `PropertyMap`, and `Model<typeof repo>` (which infers through `Repository<P extends
+ * PropertyMap>`) came out `never` for every repository defined with `timestamps` or `softDelete`.
+ */
+export type TimestampProperties = {
   createdAt: ScalarProperty<Date, number>;
   updatedAt: ScalarProperty<Date, number>;
-}
+};
 
 /** The default column name the soft-delete marker is stored under. */
 export const SOFT_DELETE_FIELD = "deletedAt";
 
-/** The nullable `deletedAt` marker property added by `softDelete: true` (typed as `Date | null`). */
-export interface SoftDeleteProperties {
-  deletedAt: ScalarProperty<Date | null, number | null>;
-}
+/**
+ * The nullable marker property added by `softDelete` (typed as `Date | null`), under its configured
+ * name: `deletedAt` for `softDelete: true`, `deleted_at` for `softDelete: { field: "deleted_at" }`. A
+ * name only known as `string` adds no key (the type can't say which one the runtime uses).
+ */
+export type SoftDeleteProperties<F extends string = typeof SOFT_DELETE_FIELD> = string extends F
+  ? {}
+  : { [K in F]: ScalarProperty<Date | null, number | null> };
+
+/**
+ * `P` plus the properties `define()` injects, as the runtime adds them: a property the model declares
+ * itself under an injected name is kept, not replaced (`withTimestamps`, `withSoftDelete`).
+ */
+type WithInjected<P extends PropertyMap, I> = P & Omit<I, keyof P>;
 
 export interface RepositoryManagerOptions {
   /** Backend shared by every repository this manager defines (defaults to in-memory). */
@@ -70,8 +86,8 @@ export interface DefineConfig<P extends PropertyMap> {
    * Soft-delete: `remove()` stamps a nullable `deletedAt` marker instead of deleting the row, and every
    * read excludes soft-deleted rows by default (use `.includeDeleted()` to include them, `restore()` to
    * bring one back, or `remove(instance, { hard: true })` to truly delete). Pass `{ field }` to rename
-   * the marker column. A soft-deleted row keeps occupying any `unique` value (restore or hard-delete to
-   * reuse it).
+   * the marker column (the model type names it the same: `{ field: "deleted_at" }` types `deleted_at`).
+   * A soft-deleted row keeps occupying any `unique` value (restore or hard-delete to reuse it).
    */
   softDelete?: boolean | { field?: string };
   /** Model-level indexes (compound, unique, TTL, text, partial) beyond the per-scalar `index`/`unique` hints. */
@@ -195,9 +211,13 @@ export class RepositoryManager {
   }
 
   /** Define a model and get back a repository typed by its property map. */
-  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true; softDelete: true | { field?: string } }): Repository<P & TimestampProperties & SoftDeleteProperties>;
-  define<P extends PropertyMap>(config: DefineConfig<P> & { softDelete: true | { field?: string } }): Repository<P & SoftDeleteProperties>;
-  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true }): Repository<P & TimestampProperties>;
+  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD>(
+    config: DefineConfig<P> & { timestamps: true; softDelete: true | { field?: F } }
+  ): Repository<WithInjected<P, TimestampProperties & SoftDeleteProperties<F>>>;
+  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD>(
+    config: DefineConfig<P> & { softDelete: true | { field?: F } }
+  ): Repository<WithInjected<P, SoftDeleteProperties<F>>>;
+  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true }): Repository<WithInjected<P, TimestampProperties>>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P> {
     const softDelete = config.softDelete
@@ -206,6 +226,7 @@ export class RepositoryManager {
     let properties = config.timestamps ? withTimestamps(config.properties) : config.properties;
     if (softDelete) properties = withSoftDelete(properties, softDelete.field);
     const typed = properties as P;
+    assertNoReservedNames(config.name, typed);
     assertMirrorsAreSound(config.name, typed);
     const repository = new Repository<P>(
       config.name,
@@ -726,6 +747,38 @@ function declaresWindow(properties: PropertyMap): boolean {
  * Each of these is a case where mirroring would appear to work and then quietly produce wrong data,
  * so they're refused at definition time rather than discovered in production.
  */
+/**
+ * Property names a store keeps for itself, compared without case (MySQL column names ignore it), with
+ * what holds them. A property by one of these names collided with the store's own: the columnar SQL
+ * stores listed the column twice and provisioning failed, while the reference, SQLite, IndexedDB and
+ * Mongo silently made a `uuid` property the record identity (and Mongo dropped `_id` on read).
+ */
+const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
+  ["uuid", "the record identity, which every store keys records by (set it with createInstance({ uuid }))"],
+  ["_extra", "the SQL stores' overflow column for fields without a column of their own (OVERFLOW_COLUMN)"],
+  ["_id", "Mongo's document key"],
+  ...[...RESERVED_RECORD_FIELDS].map((name): [string, string] => [name.toLowerCase(), "the sync layer's bookkeeping on every stored record"])
+]);
+
+/**
+ * Refuse a property a store can't hold under its name, the same way on every engine, when the model is
+ * defined: a reserved name (`RESERVED_PROPERTY_NAMES`), a name with a `.` (every filter, sort and index
+ * reads it as a path into a subdocument), or one starting with `$` (Mongo reads it as an operator).
+ */
+function assertNoReservedNames(model: string, properties: PropertyMap): void {
+  for (const name of Object.keys(properties)) {
+    const reserved = RESERVED_PROPERTY_NAMES.get(name.toLowerCase());
+    const why = reserved
+      ? `"${name}" is reserved for ${reserved}`
+      : name.includes(".")
+        ? `a "." in a property name reads as a path into a subdocument`
+        : name.startsWith("$")
+          ? `a property name can't start with "$" (Mongo reads it as an operator)`
+          : null;
+    if (why) throw new Error(`"${model}.${name}": ${why}. Declare the field under another name.`);
+  }
+}
+
 function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
   const scalars = new Set(
     Object.keys(properties).filter((name) => (properties[name] as AnyProperty).kind === "scalar")

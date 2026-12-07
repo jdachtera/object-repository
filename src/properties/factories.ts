@@ -49,6 +49,10 @@ export interface TextOptions extends ScalarOptions<string> {
   length?: number;
 }
 
+/**
+ * A string column. Any string but one containing U+0000 (NUL), which Postgres can't store — refused on
+ * every engine, by the default validator and after a custom `schema` alike (`ScalarProperty.validate`).
+ */
 export function text<S extends StandardSchemaV1<unknown, string>>(
   options: TextOptions & { schema: S }
 ): ScalarProperty<StandardSchemaV1.InferOutput<S>, string>;
@@ -72,6 +76,11 @@ export interface NumberOptions extends ScalarOptions<number> {
   schema?: StandardSchemaV1<unknown, number>;
 }
 
+/**
+ * A whole-number column (`bigint` on the SQL stores). Holds a safe integer, |n| ≤ 2^53 − 1: a larger
+ * one is refused on every engine, by the default validator and after a custom `schema` alike — a JS
+ * number past 2^53 is already rounded. A 64-bit id belongs in a zero-padded `text()` key.
+ */
 export function integer<S extends StandardSchemaV1<unknown, number>>(
   options: NumberOptions & { schema: S }
 ): ScalarProperty<StandardSchemaV1.InferOutput<S>, number>;

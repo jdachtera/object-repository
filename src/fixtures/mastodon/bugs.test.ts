@@ -320,8 +320,8 @@ it.fails("BUG mastodon-8: MySQL rejects a federated status whose text is over 64
 it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDelete repository is never; a renamed marker is typed deletedAt", async () => {
   const orm = new RepositoryManager();
   const statuses = orm.define({ name: "ma_bug9_statuses", softDelete: { field: "deleted_at" }, properties: { text: text() } });
-  // @ts-expect-error — mastodon-9: Model<typeof statuses> is `never`, so even a complete row doesn't fit
-  const typed: Model<typeof statuses> = { uuid: "1", text: "hello", deletedAt: null };
+  // mastodon-9 (fixed): Model<typeof statuses> is the row type, its marker under the configured name
+  const typed: Model<typeof statuses> = { uuid: "1", text: "hello", deleted_at: null };
   void typed;
   const row = statuses.createInstance({ uuid: "1", text: "hello" });
   statuses.save(row);
@@ -329,10 +329,10 @@ it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDe
   statuses.remove(row);
   await statuses.persist();
   const [discarded] = await statuses.all().includeDeleted().list();
-  // @ts-expect-error — mastodon-9b: the marker is stored as `deleted_at`, but the type only knows `deletedAt`
-  const marker: unknown = discarded!.deleted_at;
+  // mastodon-9b (fixed): the marker is stored, read and typed as `deleted_at`
+  const marker: Date | null = discarded!.deleted_at;
   expect(marker).toBeInstanceOf(Date);
-  expect(discarded!.deletedAt).toBeUndefined(); // typed `Date | null`
+  expect("deletedAt" in discarded!).toBe(false);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

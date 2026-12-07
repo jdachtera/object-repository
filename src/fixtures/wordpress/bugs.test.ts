@@ -360,13 +360,16 @@ for (const name of ["SQLite", "Mongo"]) {
 // 2^53, silently rounded by JS before it reaches the ORM) gets it stored by the reference, SQLite,
 // IndexedDB and Mongo but rejected by Postgres/MySQL `bigint` ("out of range"). The validator
 // (integerSchema in properties/schema.ts) should refuse non-safe integers on every engine alike.
+// (The write is built inside `outcome`: the refusal comes from validation, at createInstance.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["Postgres", "MySQL"]) {
-  it.fails(`BUG: an integer() id of 2^64 is stored by the reference but refused here [${name}]`, async (ctx) => {
+  it(`BUG: an integer() id of 2^64 is stored by the reference but refused here [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
-      wp.posts.save(wp.posts.createInstance({ uuid: "big", ID: 2 ** 64, post_title: "imported" }));
-      const write = await outcome(() => wp.posts.persist());
+      const write = await outcome(async () => {
+        wp.posts.save(wp.posts.createInstance({ uuid: "big", ID: 2 ** 64, post_title: "imported" }));
+        await wp.posts.persist();
+      });
       return { write, stored: (await wp.posts.all().listUuids()).length };
     });
   });
@@ -385,13 +388,14 @@ describe("BUG (type-level)", () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", softDelete: { field: "trashed_at" }, properties: { post_title: text() } });
     const post = posts.createInstance({ uuid: "1", post_title: "Hello" });
-    // @ts-expect-error BUG wordpress-13: a real instance is not assignable to Model<typeof posts> (= never)
+    // BUG wordpress-13 (fixed): a real instance is assignable to Model<typeof posts>, no longer `never`
     const typed: Model<typeof posts> = post;
     posts.remove(post);
     await posts.persist();
     const trashed = (await posts.all().includeDeleted().list())[0]!;
-    expect((trashed as unknown as { trashed_at: unknown }).trashed_at).toBeInstanceOf(Date);
-    expect(trashed.deletedAt).toBeUndefined(); // typed Date | null
+    const marker: Date | null = trashed.trashed_at; // typed under its configured name
+    expect(marker).toBeInstanceOf(Date);
+    expect("deletedAt" in trashed).toBe(false);
     expect(typed).toBe(post);
   });
 
@@ -404,7 +408,7 @@ describe("BUG (type-level)", () => {
     const posts = orm.define({ name: "wp_posts", properties: { post_title: text(), post_date: integer() } });
     posts.save(posts.createInstance({ uuid: "1", post_title: "old", post_date: Date.UTC(2020, 0, 1) }));
     await posts.persist();
-    // @ts-expect-error BUG wordpress-14: Date is not a JsonValue to the type checker
+    // BUG wordpress-14 (fixed): the builders' types take a Date, which they fold to epoch ms
     const before2021 = lt("post_date", new Date(Date.UTC(2021, 0, 1)));
     expect((await posts.all().filter(before2021).list()).map((p) => p.post_title)).toEqual(["old"]);
   });

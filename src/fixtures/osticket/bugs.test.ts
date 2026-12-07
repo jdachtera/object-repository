@@ -312,12 +312,12 @@ it.fails("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async
 // src/repository/RepositoryManager.ts define() overloads (`SoftDeleteProperties` hard-codes deletedAt).
 // Confirmed as a plain `it`: `deletedAt` was undefined.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: softDelete { field: 'deleted_at' } is typed as deletedAt (undefined at runtime)", async () => {
+it("BUG: softDelete { field: 'deleted_at' } is typed as deletedAt (undefined at runtime)", async () => {
   const { m } = await helpdesk(engines.reference());
   const [form] = await m.form.all().filter(eq("id", 3)).list();
   m.form.remove(form!);
   await m.form.persist();
   const [deleted] = await m.form.all().includeDeleted().filter(eq("id", 3)).list();
   expect((deleted as unknown as { deleted_at: unknown }).deleted_at).toBeInstanceOf(Date); // the real marker
-  expect(deleted!.deletedAt).toBeInstanceOf(Date); // what the type promises
+  expect(deleted!.deleted_at).toBeInstanceOf(Date); // what the type promises (fixed: it names `deleted_at`)
 });

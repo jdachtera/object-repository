@@ -150,7 +150,8 @@ function valueKinds(node: ValueNode, fieldKinds: (path: string) => ReadonlySet<V
     case "lit": {
       const value = node.value;
       if (value === null) return new Set(["null"]);
-      if (typeof value === "number") return new Set([Number.isInteger(value) ? "integer" : "number"]);
+      // An unsafe integer literal is no `integer()` value (it fails the field's validation): a "number".
+      if (typeof value === "number") return new Set([Number.isSafeInteger(value) ? "integer" : "number"]);
       if (typeof value === "string") return new Set(["string"]);
       if (typeof value === "boolean") return new Set(["boolean"]);
       return undefined;

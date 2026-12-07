@@ -7,13 +7,19 @@ import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./valu
 /** Fluent constructors for the expression AST (mirrors the legacy `Expression.*` statics). */
 
 /**
+ * A literal filter comparand: any JSON value, or a `Date` — a `date()` field is typed `Date`, so its
+ * filters take one (`lt("publishedAt", new Date())`). `comparand` folds the `Date` to epoch ms.
+ */
+export type Comparand = JsonValue | Date;
+
+/**
  * Normalise a literal comparand into a JSON scalar. A `Date` isn't a `JsonValue`; the ORM stores dates
  * as epoch milliseconds (the `date()` codec), so a `Date` passed to a filter is folded to `.getTime()`
  * here — otherwise it would compare a `Date` object against a stored number and, under the type-exact
  * comparison rules, never match. Applied at construction so every backend (and the reference) sees the
  * same numeric form.
  */
-const comparand = (value: JsonValue): JsonValue => (value instanceof Date ? value.getTime() : value);
+const comparand = (value: Comparand): JsonValue => (value instanceof Date ? value.getTime() : value);
 
 export const all = (): Expression => new All();
 
@@ -25,39 +31,39 @@ export const all = (): Expression => new All();
 function comparison(
   left: string | ValueExpr,
   comparator: Comparator,
-  right: ValueInput
+  right: ValueInput | Date
 ): Expression {
   if (typeof left === "string" && !isValueExpr(right)) {
-    return new Compare(left, comparator, comparand(right));
+    return new Compare(left, comparator, comparand(right as Comparand));
   }
   const leftExpr = isValueExpr(left) ? left : field(left);
-  const rightExpr = isValueExpr(right) ? right : lit(comparand(right));
+  const rightExpr = isValueExpr(right) ? right : lit(comparand(right as Comparand));
   return new Expr(leftExpr, comparator, rightExpr);
 }
 
-export const compare = (left: string | ValueExpr, comparator: Comparator, right: ValueInput): Expression =>
+export const compare = (left: string | ValueExpr, comparator: Comparator, right: ValueInput | Date): Expression =>
   comparison(left, comparator, right);
 
-export const eq = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, "=", right);
-export const neq = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, "!=", right);
-export const gt = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, ">", right);
-export const lt = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, "<", right);
-export const gte = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, ">=", right);
-export const lte = (left: string | ValueExpr, right: ValueInput): Expression => comparison(left, "<=", right);
+export const eq = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "=", right);
+export const neq = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "!=", right);
+export const gt = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, ">", right);
+export const lt = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "<", right);
+export const gte = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, ">=", right);
+export const lte = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "<=", right);
 
 export const and = (...expressions: Expression[]): Expression => new And(expressions);
 export const or = (...expressions: Expression[]): Expression => new Or(expressions);
 export const not = (expression: Expression): Expression => new Not(expression);
 
 /** Named `inList` because `in` is a reserved word; exposed as `expr.in` on the default export. */
-export const inList = (property: string, values: JsonValue[]): Expression =>
+export const inList = (property: string, values: Comparand[]): Expression =>
   new In(property, values.map(comparand));
 
 /** Negated `inList`: the value at `property` is none of `values` (a missing field matches). */
-export const notInList = (property: string, values: JsonValue[]): Expression =>
+export const notInList = (property: string, values: Comparand[]): Expression =>
   new Nin(property, values.map(comparand));
 
-export const contains = (property: string, value: JsonValue): Expression =>
+export const contains = (property: string, value: Comparand): Expression =>
   new Contains(property, comparand(value));
 
 /**
@@ -68,7 +74,7 @@ export const contains = (property: string, value: JsonValue): Expression =>
 export const any = (property: string, predicate: Expression): Expression =>
   new Any(property, predicate);
 
-export const between = (property: string, lowerEnd: JsonValue, upperEnd: JsonValue): Expression =>
+export const between = (property: string, lowerEnd: Comparand, upperEnd: Comparand): Expression =>
   new Between(property, comparand(lowerEnd), comparand(upperEnd));
 
 /** Match when `property` is present (`shouldExist` true, the default) or absent (false). */

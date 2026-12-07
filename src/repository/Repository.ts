@@ -3,13 +3,13 @@ import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, is
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { decodeGroupKey, foldMistypedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { decodeGroupKey, foldMistypedComparand, foldNulComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { isValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
-import type { QueryPlan, AggregatePlan, AggregateResultRow, WindowPlan } from "../core/QueryPlan.ts";
+import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
 import { generateUuid } from "../core/uuid.ts";
 import type { AnyProperty, InferModel, PropertyMap } from "../properties/infer.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
@@ -623,14 +623,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (options?.where) {
       if (!(await this.patchGuarded(uuid, ops, options.where))) return null;
     } else if (isPatching(this.backend) && this.nativePatchable(ops)) {
-      await this.backend.patch(this.modelName, uuid, ops, this.ctx);
-    } else {
-      const [row] = await this.backend.query(this.planFor(eq("uuid", uuid)), this.ctx);
-      if (!row) return null;
-      applyPatch(row, ops);
-      this.checkComputed(row, ops);
-      this.backend.save(this.modelName, row, this.ctx);
-      await this.flush();
+      const range = this.safeIntegerGuard(ops);
+      if (!range) await this.backend.patch(this.modelName, uuid, ops, this.ctx);
+      else if (!(isMultiPatching(this.backend) && (await this.backend.patchMany(this.modelName, and(eq("uuid", uuid), parse(range)).serialize(), ops, this.ctx)) > 0)) {
+        // Missing, or its result would leave the safe-integer range: the checked path tells which.
+        if (!(await this.patchChecked(eq("uuid", uuid).serialize(), ops))) return null;
+      }
+    } else if (!(await this.patchChecked(eq("uuid", uuid).serialize(), ops))) {
+      return null;
     }
     // The patch bypassed the change feed (native path) or replaced the record — refresh caches.
     this.cache.invalidateResults();
@@ -644,9 +644,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
     pre.node = substituteNode(pre.node, this.mirrors); // a guard naming a renamed field reads the live one
     if (isMultiPatching(this.backend) && this.nativePatchable(ops)) {
-      return (await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx)) > 0;
+      const range = this.safeIntegerGuard(ops);
+      const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
+      if ((await this.backend.patchMany(this.modelName, where, ops, this.ctx)) > 0) return true;
+      // No row passed the guard — or one did, but its result would leave the safe-integer range.
+      if (!range) return false;
     }
-    const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
+    return this.patchChecked(pre.node, ops);
+  }
+
+  /**
+   * Patch the record matching `where` by reading it, computing `ops` with `applyPatch`, holding the
+   * computed values to their fields' schemas (`checkComputed`, which throws `ValidationError`) and
+   * writing it back. Resolves whether a record matched.
+   */
+  private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
+    const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
     const [row] = await this.backend.query(plan, this.ctx);
     if (!row) return false;
     applyPatch(row, ops);
@@ -654,6 +667,38 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.backend.save(this.modelName, row, this.ctx);
     await this.flush();
     return true;
+  }
+
+  /** Count the stored rows a (preprocessed) plan matches. */
+  private async countStored(plan: QueryPlan): Promise<number> {
+    return isCounting(this.backend) ? this.backend.count(plan, this.ctx) : (await this.backend.query(plan, this.ctx)).length;
+  }
+
+  /**
+   * What keeps a patch the store computes natively (`inc`, `mul`, `setExpr` into an `integer()`) inside
+   * the safe-integer range `integer()` validates (|n| ≤ 2^53 − 1), as `checkComputed` holds the checked
+   * path to it — `null` when no op computes into an `integer()`. The store can't refuse a computed
+   * value, so the guard joins the update's `WHERE`: a row whose result would leave the range is left
+   * out, and the caller finishes it on the checked path, which refuses it.
+   */
+  private safeIntegerGuard(ops: Record<string, PatchOp>): ExpressionNode | null {
+    const bounds: ExpressionNode[] = [];
+    for (const [name, op] of Object.entries(ops)) {
+      const property = this.properties[name] as AnyProperty | undefined;
+      if (property?.kind !== "scalar" || property.type !== "integer") continue;
+      const value: ValueNode | null =
+        op.kind === "inc" || op.kind === "mul"
+          ? { type: "arith", op: op.kind === "inc" ? "+" : "*", operands: [{ type: "field", path: name }, { type: "lit", value: op.by }] }
+          : op.kind === "setExpr"
+            ? op.value
+            : null;
+      if (!value) continue;
+      bounds.push(
+        { type: "expr", left: value, comparator: "<=", right: { type: "lit", value: Number.MAX_SAFE_INTEGER } },
+        { type: "expr", left: value, comparator: ">=", right: { type: "lit", value: Number.MIN_SAFE_INTEGER } }
+      );
+    }
+    return bounds.length ? { type: "and", expressions: bounds } : null;
   }
 
   /**
@@ -675,14 +720,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
     let uuids: Uuid[];
     let changed = 0;
-    if (isMultiPatching(this.backend) && this.nativePatchable(ops)) {
+    // A native update whose computed `integer()` value would leave the safe range for some matched row
+    // can't refuse it in the store: such a patch takes the checked path, which refuses the whole patch.
+    const range = this.safeIntegerGuard(ops);
+    const native =
+      isMultiPatching(this.backend) &&
+      this.nativePatchable(ops) &&
+      !(range && (await this.countStored({ ...plan, where: { type: "and", expressions: [pre.node, { type: "not", expression: range }] } })) > 0);
+    if (native) {
       // Ids only (cheap) — for precise cache invalidation; the heavy field rewrite stays server-side
       // in `patchMany`. The returned count is the store's own: a concurrent write can change the
-      // matching set between the pre-query and the update, so `uuids.length` may be stale.
+      // matching set between the pre-query and the update, so `uuids.length` may be stale (and a row a
+      // concurrent write moves out of the safe range is left unpatched by the guard, not overflowed).
       uuids = await this.backend.queryUuids(plan, this.ctx);
       // Out of the identity map before the write, as in `patch`: instances handed out earlier stay as they were.
       for (const uuid of uuids) this.cache.deleteInstance(uuid);
-      if (uuids.length) changed = await this.backend.patchMany(this.modelName, pre.node, ops, this.ctx);
+      const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
+      if (uuids.length) changed = await this.backend.patchMany(this.modelName, where, ops, this.ctx);
     } else {
       const rows = await this.backend.query(plan, this.ctx);
       // Every row is computed and checked before any is queued: one refused value writes nothing.
@@ -1189,10 +1243,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
               `Filter by a stored field, or filter in memory after the query.`
           );
         }
-        if (node.type !== "contains") {
-          const folded = this.foldComparand(node);
-          if (folded) return { node: folded, rewritten: true };
-        }
+        const folded = node.type === "contains" ? foldNulComparand(node, this.properties) : this.foldComparand(node);
+        if (folded) return { node: folded, rewritten: true };
         // Array-element equality: on a declared `array()` field, `eq(field, scalar)` means "the array
         // *contains* scalar" (Mongo's `{ field: scalar }` semantics) — whole-array-vs-scalar equality
         // never matches. Rewrite to `contains` (and `!=` to its negation) so it's correct on every
@@ -1228,6 +1280,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             : or(...uuids.map((uuid) => contains(local, uuid))).serialize();
         return { node: rewritten, rewritten: true };
       }
+      case "textmatch": {
+        const folded = foldNulComparand(node, this.properties);
+        return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
+      }
       case "and":
       case "or": {
         const children = await Promise.all(node.expressions.map((child) => this.preprocessWhere(child)));
@@ -1253,7 +1309,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private foldComparand(node: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
     const type = storedJsonType(this.properties, node.property);
-    return type ? foldMistypedComparand(node, type) : null;
+    const mistyped = type ? foldMistypedComparand(node, type) : null;
+    // Then a comparand holding U+0000, which Postgres can't bind (`foldNulComparand`).
+    const rest = mistyped ?? node;
+    const nul = rest.type === "compare" || rest.type === "in" || rest.type === "nin" || rest.type === "between" ? foldNulComparand(rest, this.properties) : null;
+    return nul ?? mistyped;
   }
 
   // --- relation loading (cross-repository entry points) --------------------------------------

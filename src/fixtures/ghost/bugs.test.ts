@@ -142,15 +142,22 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference — define() did not throw (the save/get round-trip "worked");
   // Postgres — "column "uuid" specified more than once" from ready() vs the reference's value.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it.fails("ghost-3 BUG: define() accepts a property named `uuid` (it should refuse the reserved identity name) [reference]", () => {
+  it("ghost-3 BUG: define() accepts a property named `uuid` (it should refuse the reserved identity name) [reference]", () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     expect(() => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } })).toThrow(/uuid/);
   });
+  // (The scenario reports define()'s refusal rather than throwing it, so the engines are compared on it.)
   for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it.fails(`ghost-3 BUG: a \`uuid\` property breaks table provisioning here but aliases the identity on the reference [${name}]`, async (ctx) => {
+    it(`ghost-3 BUG: a \`uuid\` property breaks table provisioning here but aliases the identity on the reference [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const orm = new RepositoryManager({ backend });
-        const members = orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } });
+        const define = () => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } });
+        let members: ReturnType<typeof define>;
+        try {
+          members = define();
+        } catch (error) {
+          return `define() refused: ${/"uuid" is reserved/.test((error as Error).message)}`;
+        }
         await orm.ready();
         members.save(members.createInstance({ uuid: "6750a1b20000000000000001", email: "zoe@example.org" }));
         await members.persist();

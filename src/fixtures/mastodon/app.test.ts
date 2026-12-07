@@ -174,8 +174,8 @@ onEveryEngine(engines, "SUPPORTED PostStatusService + callbacks: conversations, 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // GAP — 64-bit snowflake ids. lib/mastodon/snowflake.rb `id_at`: (ms << 16) + sequence. Every id minted
 // since 1970-01-04 is above 2^53 (today's are ~1.2e17), and the library has no 64-bit integer type:
-// `integer()` is a JS number, its validator accepts unsafe integers, and two statuses minted in the same
-// millisecond collapse to one value. The workaround the port uses everywhere: a 19-digit zero-padded
+// `integer()` is a JS number (two statuses minted in the same millisecond would collapse to one value),
+// so its validator refuses an unsafe integer on every engine and a snowflake can't go in at all. The workaround the port uses everywhere: a 19-digit zero-padded
 // decimal string (`sid`), whose string order is numeric order on every engine — so `sort("id", true)`,
 // `lt("id", max_id)` and keyset `page()` push down unchanged. Cost: 19-byte keys, the app pads every
 // comparand, and id arithmetic (`id_at`, `id + rand(100)` on a collision) happens in BigInt in the app.
@@ -192,14 +192,12 @@ onEveryEngine(engines, "GAP 64-bit snowflake ids: integer() loses them; padded t
   const at = Date.UTC(2026, 10, 1, 12, 0, 0, 123);
   const a = (BigInt(at) << 16n) + 1n; // two statuses in the same millisecond
   const b = a + 1n;
-  // integer(): Number(a) === Number(b) — the second insert collides with the first on the unique index.
-  asNumber.save(asNumber.createInstance({ uuid: a.toString(), id: Number(a), text: "first" }));
-  await asNumber.persist();
-  const collided = await threw(async () => {
-    asNumber.save(asNumber.createInstance({ uuid: b.toString(), id: Number(b), text: "second" }));
+  // integer(): Number(a) === Number(b), so integer() refuses either (not a safe integer) — nothing stored.
+  const refused = await threw(async () => {
+    asNumber.save(asNumber.createInstance({ uuid: a.toString(), id: Number(a), text: "first" }));
     await asNumber.persist();
   });
-  const stored = (await asNumber.all().list()).map((row) => BigInt(row.id) === a);
+  const stored = await asNumber.all().count();
 
   // padded text: a page of a timeline across a power-of-ten boundary and mixed widths
   const ids = [a, b, 999_999_999_999_999n, 1_000_000_000_000_000n, 9_223_372_036_854_775_807n, 42n];
@@ -215,8 +213,8 @@ onEveryEngine(engines, "GAP 64-bit snowflake ids: integer() loses them; padded t
     pages.push(page.items.map((row) => apiId(row.id)));
   }
   const result = {
-    collided,
-    exact: stored,
+    refused,
+    stored,
     numberCollapses: Number(a) === Number(b),
     desc,
     below,
@@ -226,7 +224,8 @@ onEveryEngine(engines, "GAP 64-bit snowflake ids: integer() loses them; padded t
     time: snowflakeTime(snowflakeAt(at, 7)) === at
   };
   expect(result.numberCollapses).toBe(true);
-  expect(result.collided).toBe(true);
+  expect(result.refused).toBe(true);
+  expect(result.stored).toBe(0);
   expect(result.desc).toEqual([String(9_223_372_036_854_775_807n), String(b), String(a), "1000000000000000", "999999999999999", "42"]);
   return result;
 });

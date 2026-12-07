@@ -20,6 +20,7 @@ describe("patchValueKinds", () => {
     expect(kinds(inc(1))).toEqual(["integer"]);
     expect(kinds(mulBy(3))).toEqual(["integer"]);
     expect(kinds(inc(0.5))).toEqual(["number"]);
+    expect(kinds(inc(2 ** 60))).toEqual(["number"]); // not a safe integer: integer() refuses it
     expect(kinds(inc(1), "f")).toEqual(["number"]);
     expect(kinds(inc(1), "s")).toBeUndefined(); // a string operand: Mongo refuses, SQLite coerces
     expect(kinds(inc(1), "unknown")).toBeUndefined();

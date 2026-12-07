@@ -65,4 +65,5 @@ export {
   includesText
 } from "./builders.ts";
 
+export type { Comparand } from "./builders.ts";
 export { default } from "./builders.ts";
