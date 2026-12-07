@@ -335,7 +335,7 @@ describe("BUG filters on a scalar() property match nothing on Postgres / MySQL /
     }
   });
   for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
-    it.fails(`BUG: ${name} eq/gte on the scalar() column miss`, async (ctx) => {
+    it(`BUG: ${name} eq/gte on the scalar() column miss`, async (ctx) => {
       expect(await scenario(await open(name, () => ctx.skip()))).toEqual(await scenario(engines.reference()));
     });
   }

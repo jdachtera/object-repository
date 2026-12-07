@@ -88,9 +88,19 @@ function evalExpr(doc: Record<string, unknown>, expr: unknown): unknown {
   if (expr === null) return null;
   if (typeof expr === "number" || typeof expr === "boolean") return expr;
   if (typeof expr === "string") return expr.startsWith("$") ? getPath(doc, expr.slice(1)) : expr;
+  if (Array.isArray(expr)) return expr.map((x) => evalExpr(doc, x));
   if (typeof expr === "object") {
     const e = expr as Record<string, unknown>;
     if ("$literal" in e) return e.$literal;
+    if ("$cond" in e) {
+      const [test, then, otherwise] = e.$cond as unknown[];
+      return evalExpr(doc, test) ? evalExpr(doc, then) : evalExpr(doc, otherwise);
+    }
+    if ("$in" in e) {
+      const [needle, list] = e.$in as unknown[];
+      return (evalExpr(doc, list) as unknown[]).includes(evalExpr(doc, needle));
+    }
+    if ("$type" in e) return bsonType(evalExpr(doc, e.$type));
     const nums = (key: string) => (e[key] as unknown[]).map((x) => Number(evalExpr(doc, x)) || 0);
     if ("$add" in e) return nums("$add").reduce((a, b) => a + b, 0);
     if ("$subtract" in e) { const n = nums("$subtract"); return (n[0] ?? 0) - (n[1] ?? 0); }
@@ -113,6 +123,17 @@ function evalExpr(doc: Record<string, unknown>, expr: unknown): unknown {
 
 function getPath(doc: Record<string, unknown>, path: string): unknown {
   return path.split(".").reduce<unknown>((cur, key) => (cur as Record<string, unknown> | undefined)?.[key], doc);
+}
+
+/** The `$type` name of a value as the Node driver stores it (an integer that fits as `int`). */
+function bsonType(value: unknown): string {
+  if (value === undefined) return "missing";
+  if (value === null) return "null";
+  if (typeof value === "number") return Number.isInteger(value) ? "int" : "double";
+  if (typeof value === "boolean") return "bool";
+  if (typeof value === "string") return "string";
+  if (value instanceof Date) return "date";
+  return Array.isArray(value) ? "array" : "object";
 }
 
 function asDate(value: unknown): Date {

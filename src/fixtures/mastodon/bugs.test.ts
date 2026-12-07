@@ -231,7 +231,7 @@ const bigintId = () =>
   );
 
 for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
-  it.fails(`BUG mastodon-6: ${name} can't filter a scalar() BigInt snowflake id (Status.find, paginate_by_max_id)`, async () => {
+  it(`BUG mastodon-6: ${name} can't filter a scalar() BigInt snowflake id (Status.find, paginate_by_max_id)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const statuses = orm.define({ name: "ma_bug6_statuses", properties: { id: bigintId(), text: text() } });
@@ -260,7 +260,7 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
 // library could deduplicate IN lists before binding (also fewer parameters). Workaround: dedupe in the app.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it.fails("BUG mastodon-7: pg-mem repeats rows for repeated IN values (Account.where(id: statuses.map(&:account_id)))", async () => {
+it("BUG mastodon-7: pg-mem repeats rows for repeated IN values (Account.where(id: statuses.map(&:account_id)))", async () => {
   const { reference, engine: result } = await both("Postgres (pg-mem)", async (backend) => {
     const orm = new RepositoryManager({ backend });
     const accounts = orm.define({ name: "ma_bug7_accounts", properties: { id: text({ unique: true }), domain: nullable(text()) } });

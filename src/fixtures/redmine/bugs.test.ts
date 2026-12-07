@@ -168,7 +168,7 @@ describe("redmine bugs", () => {
   // produce them too: Version#spent_hours (time entries of the version's issues), `watched_by`, custom
   // field filters ("issues whose cf_N matches"), a 40k-issue CSV export's relation preload. Redmine
   // instances with 10^5–10^6 issues are common. Confirmed as a plain `it`: "too many SQL variables".
-  it.fails("redmine-7: inList with 40,000 issue ids throws on SQLite", async () => {
+  it("redmine-7: inList with 40,000 issue ids throws on SQLite", async () => {
     const entries = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_time_entries", properties: { issue_id: integer(), hours: float() } });
     entries.save(entries.createInstance({ uuid: "1", issue_id: 7, hours: 2 }));
     await entries.persist();
@@ -177,7 +177,7 @@ describe("redmine bugs", () => {
     expect(h).toBe(2);
   });
 
-  it.fails("redmine-7: getMany of 40,000 uuids throws on SQLite", async () => {
+  it("redmine-7: getMany of 40,000 uuids throws on SQLite", async () => {
     const issues = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_issues", properties: { id: integer() } });
     issues.save(issues.createInstance({ uuid: "7", id: 7 }));
     await issues.persist();
@@ -186,7 +186,7 @@ describe("redmine bugs", () => {
   });
 
   // Confirmed as a plain `it`: "bind message has 4464 parameter formats but 0 parameters".
-  it.fails("redmine-7: inList with 70,000 ids throws on Postgres (parameter count wraps at 65,536)", async (context) => {
+  it("redmine-7: inList with 70,000 ids throws on Postgres (parameter count wraps at 65,536)", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const entries = new RepositoryManager({ backend }).define({ name: "rm_time_entries", properties: { issue_id: integer(), hours: float() } });

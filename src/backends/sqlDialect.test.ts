@@ -66,7 +66,7 @@ describe("SQL dialect compilation (columnar)", () => {
         { name: "total", op: "sum", value: { type: "field", path: "amount" } }
       ]
     };
-    expect(compileAggregate(plan, PG)).toEqual({
+    expect(compileAggregate(plan, PG, new Map([["region", "text"], ["amount", "float"]]))).toEqual({
       columns: `"region" AS g0, COUNT(*) AS a0, COALESCE(SUM("amount"), 0) AS a1`,
       groupBy: ` GROUP BY "region"`,
       params: [],

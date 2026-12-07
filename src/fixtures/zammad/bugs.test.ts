@@ -274,7 +274,7 @@ async function externalSyncLookup(backend: Backend) {
   return (await syncs.all().filter(and(eq("source", "Twitter"), eq("source_id", "1789012345678901234"))).list()).map((s) => s.uuid);
 }
 for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
-  it.fails(`BUG zammad-9: ${name} eq() on a scalar() string column (BigInt-as-text external id) matches nothing`, async () => {
+  it(`BUG zammad-9: ${name} eq() on a scalar() string column (BigInt-as-text external id) matches nothing`, async () => {
     const { reference, engine } = await both(name, externalSyncLookup);
     expect(reference).toEqual(["1"]);
     expect(engine).toEqual(reference);

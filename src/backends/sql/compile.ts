@@ -9,11 +9,17 @@
  * `between`, `and`/`or`/`not`, computed `expr`, case-sensitive `textmatch` over a text column (to
  * `LIKE`), and the arithmetic/`coalesce`/`cond`/`switch` value ops. Not yet: `exists`/`size`/
  * `contains`/`any`, case-insensitive or metacharacter text search, and date parts (they scan-fallback).
+ *
+ * A column holding a JSON encoding of its value (`scalar()`, arrays, embedded subdocuments) is compared
+ * by `=`/IN on that encoding and never ordered, read by a value expression or ranged over (see
+ * `JSON_ENCODED`). An IN list is bound once per distinct value, and past `INLINE_LIST_MAX` values as one
+ * array parameter where the dialect can (`compileIn`). A `sum`/`avg`/`min`/`max` pushes down only over
+ * an operand the column types prove numeric (`compileAggregate`).
  */
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment } from "./valueSql.ts";
+import { arithFragment, negFragment, concatFragment, coalesceFragment, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -23,6 +29,53 @@ export interface SqlFrag {
 const OP: Record<Comparator, string> = { "=": "=", "!=": "<>", ">": ">", "<": "<", ">=": ">=", "<=": "<=" };
 const AGG = { sum: "SUM", avg: "AVG", min: "MIN", max: "MAX" } as const;
 const TOP = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Column types that hold a JSON *encoding* of the stored value (`encodeValue`): a `scalar()` value, an
+ * array, an embedded subdocument. The column's text is not the value the reference reads, so a value
+ * expression over one, an ORDER BY on one or a range on one can't push down; `=`/IN on a `scalar` column
+ * compare the comparand's encoding instead. (A `json()` column is different: the codec's own JSON string
+ * is the stored value.)
+ */
+const JSON_ENCODED: ReadonlySet<string> = new Set(["scalar", "array", "embedded"]);
+
+/**
+ * Whether ORDER BY (or a range) over `property` orders as the reference does: the uuid, or a real column
+ * holding the value itself — not a JSON encoding of it (`"10"` sorts before `"9"`, and a quoted string by
+ * its quote), and not a field with no column (a to-one relation in `_extra`). Without `columns` (schema
+ * unknown) any top-level property is taken as a column.
+ */
+export function sortableColumn(property: string, columns?: ReadonlyMap<string, string>): boolean {
+  if (property === "uuid") return true;
+  if (!TOP.test(property)) return false;
+  if (!columns) return true;
+  const type = columns.get(property);
+  return type !== undefined && !JSON_ENCODED.has(type);
+}
+
+/**
+ * The longest IN list bound as a placeholder per value. A longer one binds as a single array parameter
+ * where the dialect can (`SqlDialect.anyOf`, Postgres): a statement holds at most 65,535 parameters
+ * there (node-postgres writes the count in 16 bits, so 65,536 wraps to 0), and the library's own
+ * relation filters and `getMany` build lists as long as the rows they match.
+ */
+export const INLINE_LIST_MAX = 1000;
+
+/** The longest `in`/`nin` value list in a filter, so a backend can tell whether it needs `anyOf`. */
+export function longestList(node: ExpressionNode): number {
+  switch (node.type) {
+    case "in":
+    case "nin":
+      return node.values.length;
+    case "and":
+    case "or":
+      return node.expressions.reduce((longest, child) => Math.max(longest, longestList(child)), 0);
+    case "not":
+      return longestList(node.expression);
+    default:
+      return 0;
+  }
+}
 
 /**
  * Compile a filter AST to a WHERE fragment, or `null` if any part can't be pushed down.
@@ -54,15 +107,15 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "nin":
       return compileIn(node.type, node.property, node.values, d, columns);
     case "between":
-      if (typeof node.lowerEnd !== "number" || typeof node.upperEnd !== "number" || !TOP.test(node.property)) return null;
+      if (typeof node.lowerEnd !== "number" || typeof node.upperEnd !== "number" || !sortableColumn(node.property, columns)) return null;
       return { sql: `${d.column(node.property)} BETWEEN ? AND ?`, params: [node.lowerEnd, node.upperEnd] };
     case "isNull":
       return compileIsNull(node.property, node.negated, d, columns);
     case "textmatch":
       return compileTextMatch(node, d, columns);
     case "expr": {
-      const l = compileValue(node.left, d);
-      const r = compileValue(node.right, d);
+      const l = compileValue(node.left, d, columns);
+      const r = compileValue(node.right, d, columns);
       return l && r ? { sql: `(${l.sql} ${OP[node.comparator]} ${r.sql})`, params: [...l.params, ...r.params] } : null;
     }
     default:
@@ -138,6 +191,16 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     return { sql: `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`, params: [JSON.stringify(value)] };
   }
   if (!TOP.test(property)) return null;
+  if (columns?.get(property) === "scalar") {
+    // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
+    // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
+    // `"5"` stay apart, as in the reference. A range would order the JSON text (by the quote, `10`
+    // before `9`), so it scans.
+    if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
+    const col = d.column(property);
+    const encoded = JSON.stringify(value);
+    return op === "=" ? { sql: `${col} = ?`, params: [encoded] } : { sql: `(${col} <> ? OR ${col} IS NULL)`, params: [encoded] };
+  }
   if (typeof value === "number" || typeof value === "string") {
     const col = d.column(property);
     // `!=` also matches a missing field (stored NULL), like the in-memory reference and Mongo `$ne`;
@@ -148,35 +211,70 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
   return null; // boolean / null → scan fallback (rare; per-dialect boolean binding differs)
 }
 
-function compileIn(kind: "in" | "nin", property: string, values: JsonValue[], d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+/**
+ * Compile `in`/`nin`. The list is deduplicated first: membership has set semantics, and a repeated
+ * value only lengthens the statement (pg-mem even returns a row once per repeat of its value in an IN
+ * list over an indexed column). A `Set` keeps `1` and `"1"` apart, as the reference's `includes` does.
+ * A list longer than `INLINE_LIST_MAX` binds as one array parameter where the dialect can (`anyOf`).
+ */
+function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  let values = [...new Set(list)];
   const json = jsonSource(property, columns);
   if (json) {
     // A nested `$in` pushes down type-exactly; `nin` (which also matches a missing field) stays a scan.
     if (kind !== "in") return null;
     if (values.length === 0) return { sql: "0=1", params: [] };
     if (!values.every(isJsonScalar)) return null;
-    const holes = values.map(() => d.jsonValue()).join(", ");
-    return { sql: `${d.jsonExtract(json.column, json.path)} IN (${holes})`, params: values.map((v) => JSON.stringify(v)) };
+    const extract = d.jsonExtract(json.column, json.path);
+    const encoded = values.map((v) => JSON.stringify(v));
+    if (d.anyOf && encoded.length > INLINE_LIST_MAX) return d.anyOf(extract, encoded, "jsonb");
+    return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
   if (!TOP.test(property)) return null;
   if (values.length === 0) return { sql: kind === "in" ? "0=1" : "1=1", params: [] };
+  if (columns?.get(property) === "scalar") {
+    // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
+    // strings then, whatever the values' types.
+    if (!values.every(isJsonScalar)) return null;
+    values = [...new Set(values.map((v) => JSON.stringify(v)))];
+  }
   // A typed column can't mix number and string members — push down only a uniform list.
   const allNum = values.every((v) => typeof v === "number");
   const allStr = values.every((v) => typeof v === "string");
   if (!allNum && !allStr) return null;
   const col = d.column(property);
+  // `nin` also matches a missing field (NULL), like the in-memory reference and Mongo `$nin`. The list
+  // holds no NULL (it is all numbers or all strings), so `NOT (col = ANY(…))` is NOT IN.
+  if (d.anyOf && values.length > INLINE_LIST_MAX) {
+    const any = d.anyOf(col, values as (string | number)[]);
+    return kind === "in" ? any : { sql: `(${col} IS NULL OR NOT (${any.sql}))`, params: any.params };
+  }
   const holes = values.map(() => "?").join(", ");
-  // `nin` also matches a missing field (NULL), like the in-memory reference and Mongo `$nin`.
   return kind === "in"
-    ? { sql: `${col} IN (${holes})`, params: [...values] }
-    : { sql: `(${col} IS NULL OR ${col} NOT IN (${holes}))`, params: [...values] };
+    ? { sql: `${col} IN (${holes})`, params: values }
+    : { sql: `(${col} IS NULL OR ${col} NOT IN (${holes}))`, params: values };
 }
 
-/** Compile a value expression to a column-based SQL fragment, or `null` if it can't push down. */
-export function compileValue(node: ValueNode, d: SqlDialect): SqlFrag | null {
+/**
+ * Compile a value expression to a column-based SQL fragment, or `null` if it can't push down.
+ *
+ * With `columns` (the model's real columns and their stored types), a field must be one whose column
+ * holds the value itself: one with no column (a to-one relation or undeclared field, kept in `_extra`)
+ * or a JSON-encoded one (`JSON_ENCODED`) returns `null`, so the backend evaluates in memory instead of
+ * naming a missing column or computing over JSON text. Without it (schema unknown) any top-level field
+ * is taken as a column.
+ */
+export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const value = (operand: ValueNode) => compileValue(operand, d, columns);
   switch (node.type) {
-    case "field":
-      return TOP.test(node.path) ? { sql: d.column(node.path), params: [] } : null;
+    case "field": {
+      if (!TOP.test(node.path)) return null;
+      if (columns && node.path !== "uuid") {
+        const type = columns.get(node.path);
+        if (type === undefined || JSON_ENCODED.has(type)) return null;
+      }
+      return { sql: d.column(node.path), params: [] };
+    }
     case "lit":
       // Inline numeric / boolean / null literals: as bound params they'd be untyped, and Postgres
       // infers untyped params as text in ambiguous spots (e.g. `CASE … THEN ?`), which broke
@@ -186,7 +284,7 @@ export function compileValue(node: ValueNode, d: SqlDialect): SqlFrag | null {
       if (node.value === null) return { sql: "NULL", params: [] };
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map((o) => compileValue(o, d));
+      const ps = node.operands.map(value);
       if (ps.some((p) => !p)) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
@@ -195,38 +293,38 @@ export function compileValue(node: ValueNode, d: SqlDialect): SqlFrag | null {
       return arithFragment(node.op, ps as SqlFrag[], d.truncate);
     }
     case "neg": {
-      const i = compileValue(node.operand, d);
+      const i = value(node.operand);
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map((o) => compileValue(o, d));
+      const ps = node.operands.map(value);
       if (ps.some((p) => !p)) return null;
       return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
     }
     case "coalesce": {
-      const ps = node.operands.map((o) => compileValue(o, d));
+      const ps = node.operands.map(value);
       if (ps.some((p) => !p)) return null;
       return coalesceFragment(ps as SqlFrag[]);
     }
     case "vcompare": {
-      const l = compileValue(node.left, d);
-      const r = compileValue(node.right, d);
+      const l = value(node.left);
+      const r = value(node.right);
       return l && r ? { sql: `(${l.sql} ${OP[node.op]} ${r.sql})`, params: [...l.params, ...r.params] } : null;
     }
     case "vand":
     case "vor": {
-      const ps = node.operands.map((o) => compileValue(o, d));
+      const ps = node.operands.map(value);
       if (ps.some((p) => !p)) return null;
       if (ps.length === 0) return { sql: node.type === "vand" ? "TRUE" : "FALSE", params: [] };
       const join = node.type === "vand" ? " AND " : " OR ";
       return { sql: `(${ps.map((p) => p!.sql).join(join)})`, params: ps.flatMap((p) => p!.params) };
     }
     case "vnot": {
-      const i = compileValue(node.operand, d);
+      const i = value(node.operand);
       return i && { sql: `(NOT ${i.sql})`, params: i.params };
     }
     case "cond": {
-      const parts = [compileValue(node.test, d), compileValue(node.then, d), compileValue(node.otherwise, d)];
+      const parts = [value(node.test), value(node.then), value(node.otherwise)];
       if (parts.some((p) => !p)) return null;
       return {
         sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
@@ -237,13 +335,13 @@ export function compileValue(node: ValueNode, d: SqlDialect): SqlFrag | null {
       const params: JsonValue[] = [];
       const whens: string[] = [];
       for (const branch of node.branches) {
-        const w = compileValue(branch.when, d);
-        const t = compileValue(branch.then, d);
+        const w = value(branch.when);
+        const t = value(branch.then);
         if (!w || !t) return null;
         params.push(...w.params, ...t.params);
         whens.push(`WHEN ${w.sql} THEN ${t.sql}`);
       }
-      const e = compileValue(node.otherwise, d);
+      const e = value(node.otherwise);
       if (!e) return null;
       params.push(...e.params);
       return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
@@ -261,13 +359,34 @@ export interface AggregateSql {
   groupParams: JsonValue[];
 }
 
-/** Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down. */
-export function compileAggregate(plan: AggregatePlan, d: SqlDialect): AggregateSql | null {
+/**
+ * A group key: a value expression, or a field kept as JSON — one with no column (a to-one relation's
+ * uuid, an undeclared field, in `_extra`) or a field of an embedded subdocument — as its JSON value
+ * (`SqlDialect.jsonKey`), which the drivers return parsed: the relation's uuid string, as on SQLite and
+ * Mongo, not a column that doesn't exist.
+ */
+function compileGroupKey(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const json = node.type === "field" ? jsonSource(node.path, columns) : null;
+  if (json && json.path.length > 0) return { sql: d.jsonKey(json.column, json.path), params: [] };
+  return compileValue(node, d, columns);
+}
+
+/**
+ * Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down (the
+ * backend then reduces in memory with the reference, `reduceAggregatePlan`).
+ *
+ * `columns` maps the model's real columns to their stored types. A `sum`/`avg`/`min`/`max` pushes down
+ * only over an operand they prove numeric (`numericOperand`): the reference ignores every value that
+ * isn't a number, and SQL doesn't (MAX of text is text; Postgres refuses SUM(text)). Without `columns`
+ * no field is known to be numeric, so those reductions don't push down.
+ */
+export function compileAggregate(plan: AggregatePlan, d: SqlDialect, columns?: ReadonlyMap<string, string>): AggregateSql | null {
+  const fieldType = (path: string) => columns?.get(path);
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
   const groupCols: string[] = [];
   for (let i = 0; i < plan.groupBy.length; i++) {
-    const g = compileValue(plan.groupBy[i]!, d);
+    const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
     groupParams.push(...g.params);
     groupExprs.push(g.sql);
@@ -281,7 +400,8 @@ export function compileAggregate(plan: AggregatePlan, d: SqlDialect): AggregateS
       aggCols.push(`COUNT(*) AS a${i}`);
       continue;
     }
-    const v = compileValue(agg.value!, d);
+    if (agg.op !== "countDistinct" && !numericOperand(agg.value!, fieldType)) return null;
+    const v = compileValue(agg.value!, d, columns);
     if (!v) return null;
     aggParams.push(...v.params);
     if (agg.op === "countDistinct") {
@@ -310,16 +430,16 @@ export function compileWindow(
   const params: JsonValue[] = [];
   const partitionParts: string[] = [];
   for (const node of plan.partitionBy) {
-    const c = compileValue(node, d);
+    const c = compileValue(node, d, columns);
     if (!c) return null;
     params.push(...c.params);
     partitionParts.push(c.sql);
   }
   const orderParts: string[] = [];
   for (const key of plan.order) {
-    // Order must be over a real column (a nested/undeclared path can't drive `OVER (… ORDER BY …)`).
-    if (!TOP.test(key.property)) return null;
-    if (columns && key.property !== "uuid" && !columns.has(key.property)) return null;
+    // Order must be over a real column holding the value (a nested/undeclared path can't drive
+    // `OVER (… ORDER BY …)`, and a JSON-encoded one orders its text).
+    if (!sortableColumn(key.property, columns)) return null;
     orderParts.push(`${d.column(key.property)} ${key.descending ? "DESC" : "ASC"}${d.nullsOrder(key.descending)}`);
   }
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${

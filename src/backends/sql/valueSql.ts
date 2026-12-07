@@ -10,7 +10,46 @@
  * to `{ sql, params }` fragments and combine them, so that rule lives in one place.
  */
 import type { JsonValue } from "../../core/types.ts";
-import type { ArithOp } from "../../core/QueryPlan.ts";
+import type { ArithOp, ValueNode } from "../../core/QueryPlan.ts";
+
+/** Stored-type tags whose values are always numbers (a `date` is stored as epoch milliseconds). */
+const NUMERIC_TYPES: ReadonlySet<string> = new Set(["integer", "float", "date"]);
+
+/**
+ * Whether a value expression is a number or null on every row, as far as the stored types of the fields
+ * it reads show. `fieldType` gives a property's stored-type tag (`undefined` where it isn't a declared
+ * top-level field).
+ *
+ * `sum`/`avg`/`min`/`max` reduce finite numbers only and ignore every other value (the reference,
+ * `aggregateReduce.ts`). SQL's aggregates don't: MAX over text returns the text, MySQL's SUM reads '42'
+ * as 42 and a boolean as 0/1, and Postgres refuses SUM(text) and COALESCE(MAX(text), 0). So the SQL
+ * backends push one of these down only over an operand this proves numeric, and reduce any other in
+ * memory with the reference. A field of any other type, a string or boolean literal, a comparison or a
+ * concatenation is not; arithmetic is when its operands are (the SQL arithmetic coalesces a NULL operand
+ * to 0 the way the reference does, but over text it differs or fails); `cond`/`switch` when each branch
+ * value is (their tests may be anything); `coalesce` when each operand is.
+ */
+export function numericOperand(node: ValueNode, fieldType: (path: string) => string | undefined): boolean {
+  const numeric = (n: ValueNode): boolean => numericOperand(n, fieldType);
+  switch (node.type) {
+    case "field":
+      return NUMERIC_TYPES.has(fieldType(node.path) ?? "");
+    case "lit":
+      return node.value === null || typeof node.value === "number";
+    case "arith":
+    case "coalesce":
+      return node.operands.every(numeric);
+    case "neg":
+    case "datepart":
+      return numeric(node.operand);
+    case "cond":
+      return numeric(node.then) && numeric(node.otherwise);
+    case "switch":
+      return node.branches.every((branch) => numeric(branch.then)) && numeric(node.otherwise);
+    default:
+      return false; // concat / datestring (text), vcompare / vand / vor / vnot (boolean)
+  }
+}
 
 export interface SqlFragment {
   sql: string;

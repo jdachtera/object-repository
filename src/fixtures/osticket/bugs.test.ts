@@ -183,7 +183,7 @@ async function textMax(backend: Backend) {
     .filter(inList("entry_id", [1, 2]))
     .groupBy("entry_id", (a) => ({ subject: a.max(cond(cmp(field("field_id"), "=", 20), field("value"), null)) }));
 }
-it.fails("BUG: max() over a text-valued expression is NaN on SQLite where the reference says 0", async (context) => {
+it("BUG: max() over a text-valued expression is NaN on SQLite where the reference says 0", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const expected = (await textMax(engines.reference())).map((g) => [Number(g.key), g.subject]).sort();
   expect(expected).toEqual([
@@ -192,7 +192,7 @@ it.fails("BUG: max() over a text-valued expression is NaN on SQLite where the re
   ]);
   expect((await textMax(backend)).map((g) => [Number(g.key), g.subject]).sort()).toEqual(expected);
 });
-it.fails("BUG: max() over a text-valued expression throws on Postgres", async (context) => {
+it("BUG: max() over a text-valued expression throws on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   await expect(textMax(backend)).resolves.toBeDefined();
 });

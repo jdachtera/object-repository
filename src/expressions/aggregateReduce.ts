@@ -7,9 +7,12 @@
  * evaluation — so both the repository's in-memory fallback and the transport adapter's server-side
  * reduction share it, with no layering cycle.
  *
- * Null handling matches SQL/Mongo: non-numeric / missing values are ignored by sum/avg/min/max (avg
+ * Null handling: non-numeric / missing values (text, booleans, null) are ignored by sum/avg/min/max (avg
  * divides by the count of numeric values), and an empty — or all-null — group reduces to 0. `count`
- * counts rows regardless of value (`COUNT(*)` / `$sum: 1`).
+ * counts rows regardless of value (`COUNT(*)` / `$sum: 1`). SQL's MAX of text is the text, and Mongo's
+ * `$max` ranks a string above every number, so the backends hold to this rule themselves: the SQL ones
+ * push a reduction down only over an operand they prove numeric (`numericOperand`), Mongo sees only
+ * BSON numbers.
  */
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";

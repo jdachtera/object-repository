@@ -4,6 +4,7 @@ import type {
   ChangeEvent,
   ChangeListener,
   CountingBackend,
+  FieldSpec,
   IndexSpec,
   InsertMode,
   LeasingBackend,
@@ -24,10 +25,11 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment } from "../sql/valueSql.ts";
+import { arithFragment, negFragment, concatFragment, coalesceFragment, numericOperand } from "../sql/valueSql.ts";
+import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
-import { asciiLower } from "../../expressions/nodes.ts";
+import { asciiLower, Contains } from "../../expressions/nodes.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
@@ -118,6 +120,8 @@ export class SQLiteBackend
   private readonly db: SqliteDatabase;
   private readonly tables = new Set<string>();
   private readonly uniqueIndexes = new Map<string, UniqueIndexInfo>();
+  /** Each registered model's declared fields and their stored-type tags (see `aggregate`). */
+  private readonly fieldTypes = new Map<string, Map<string, string>>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
@@ -129,7 +133,8 @@ export class SQLiteBackend
     this.ensureSchema = options.ensureSchema ?? true;
   }
 
-  async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
+  async registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): Promise<void> {
+    if (fields) this.fieldTypes.set(model, new Map(fields.map((field) => [field.name, field.type])));
     await this.ensureTable(model);
     for (const index of indexes) {
       this.recordUnique(model, index);
@@ -215,8 +220,23 @@ export class SQLiteBackend
     return row ? Number(row.n) : 0;
   }
 
-  async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
+  /**
+   * `GROUP BY` push-down. A `sum`/`avg`/`min`/`max` pushes down only over an operand the model's declared
+   * field types prove numeric (`numericOperand`): the reference ignores every value that isn't a number,
+   * and SQLite's MAX of text is the text (`Number()` of it NaN) and its SUM reads '42' as 42 and a boolean
+   * as 1. Any other operand — or a model registered without its fields — reduces in memory over the
+   * stored rows with the reference, `reduceAggregatePlan`.
+   */
+  async aggregate(plan: AggregatePlan, ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensureTable(plan.model);
+    const types = this.fieldTypes.get(plan.model);
+    const numeric = plan.aggregates.every(
+      (agg) => agg.op === "count" || agg.op === "countDistinct" || numericOperand(agg.value!, (path) => types?.get(path))
+    );
+    if (!numeric) {
+      const rows = await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx);
+      return reduceAggregatePlan(plan, rows);
+    }
     const where = compile(plan.where);
     // SELECT lists group columns first, then aggregate columns; params bind in that order, then the
     // WHERE params. `GROUP BY` uses ordinal positions so a computed key's params aren't bound twice.
@@ -517,14 +537,14 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   in(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "0=1", params: [] };
-    return { sql: `${this.column(property)} IN (${values.map(() => "?").join(", ")})`, params: [...values] };
+    return { sql: `${this.column(property)} IN ${valueList()}`, params: [jsonList(values)] };
   }
   nin(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "1=1", params: [] }; // nothing excluded → matches all
     // `NOT IN` is NULL (excluded) when the column is NULL; OR-ing `IS NULL` makes a missing field
     // match, as the in-memory reference does (`undefined` is not in the list).
     const col = this.column(property);
-    return { sql: `(${col} IS NULL OR ${col} NOT IN (${values.map(() => "?").join(", ")}))`, params: [...values] };
+    return { sql: `(${col} IS NULL OR ${col} NOT IN ${valueList()})`, params: [jsonList(values)] };
   }
   contains(property: string, value: JsonValue): Sql {
     return {
@@ -574,6 +594,15 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     return combine(expressions, "AND", this);
   }
   or(expressions: readonly Expression[]): Sql {
+    // A disjunction of `contains` over one array — what a filter across a to-many relation becomes, one
+    // per matching target (Repository.preprocessWhere) — is one membership test against a bound list:
+    // a term and a parameter each would pass the bound-parameter limit and SQLite's expression depth
+    // (1,000) with as many targets.
+    const first = expressions[0];
+    if (expressions.length > 1 && first instanceof Contains && expressions.every((e) => e instanceof Contains && e.property === first.property)) {
+      const values = expressions.map((e) => (e as Contains).value);
+      return { sql: `EXISTS (SELECT 1 FROM json_each(${this.column(first.property)}) WHERE value IN ${valueList()})`, params: [jsonList(values)] };
+    }
     return combine(expressions, "OR", this);
   }
   not(expression: Expression): Sql {
@@ -589,6 +618,22 @@ function combine(expressions: readonly Expression[], joiner: "AND" | "OR", visit
     sql: `(${parts.map((part) => part.sql).join(` ${joiner} `)})`,
     params: parts.flatMap((part) => part.params)
   };
+}
+
+/**
+ * The right side of an IN list bound as one parameter: the list as JSON, read back by `json_each`, which
+ * yields each element as `json_extract` yields a stored value (an integer, a real or text; a boolean as
+ * 1/0, an object or array as its JSON text), so membership is as type-exact as a placeholder per value.
+ * One parameter however long the list: SQLite refuses a statement with more than 32,766, and D1 one with
+ * more than 100. (A list holding NULL still matches nothing, and makes `NOT IN` match nothing, as before.)
+ */
+function valueList(): string {
+  return "(SELECT value FROM json_each(?))";
+}
+
+/** An IN list as the JSON array `valueList` binds, each value once (membership is a set: `1` and `"1"` stay two). */
+function jsonList(values: readonly JsonValue[]): string {
+  return JSON.stringify([...new Set(values)]);
 }
 
 function compile(where: QueryPlan["where"]): Sql {

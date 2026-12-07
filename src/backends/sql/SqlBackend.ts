@@ -31,11 +31,11 @@ import type {
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
-import type { AggregatePlan, AggregateResultRow, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
+import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
-import { compileAggregate, compileWhere, compileWindow, jsonSource } from "./compile.ts";
+import { compileAggregate, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -72,8 +72,6 @@ export interface SqlRawQuery {
   sql: string;
   params?: unknown[];
 }
-
-const TOP = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
 const MAX_BATCH_ROWS = 500;
@@ -637,10 +635,12 @@ export class SqlBackend
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
-    const orderOk = plan.order.every((k) => k.property === "uuid" || TOP.test(k.property));
+    const dialect = await this.readDialect(plan.where);
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    const where = cols ? compileWhere(plan.where, dialect, cols) : null;
+    const orderOk = plan.order.every((k) => sortableColumn(k.property, cols));
     if (where && orderOk) {
-      const sql = this.dialect.finalize(
+      const sql = dialect.finalize(
         `SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + this.orderClause(plan) + this.pagingClause(plan)
       );
       const rows = await this.exec.run(sql, coerce(where.params));
@@ -657,9 +657,10 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
+    const dialect = await this.readDialect(plan.where);
+    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
-      const sql = this.dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
+      const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
       const row = (await this.exec.run(sql, coerce(where.params)))[0] as { n: unknown } | undefined;
       return row ? Number(row.n) : 0;
     }
@@ -669,10 +670,12 @@ export class SqlBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
-    const agg = this.schemas.has(plan.model) ? compileAggregate(plan, this.dialect) : null;
+    const dialect = await this.readDialect(plan.where);
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    const where = cols ? compileWhere(plan.where, dialect, cols) : null;
+    const agg = cols ? compileAggregate(plan, dialect, cols) : null;
     if (where && agg) {
-      const sql = this.dialect.finalize(
+      const sql = dialect.finalize(
         `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`
       );
       const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
@@ -694,12 +697,13 @@ export class SqlBackend
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
+    const dialect = await this.readDialect(plan.where);
     const cols = this.columnTypes(plan.model);
-    const where = compileWhere(plan.where, this.dialect, cols);
-    const win = compileWindow(plan, this.dialect, cols);
+    const where = compileWhere(plan.where, dialect, cols);
+    const win = compileWindow(plan, dialect, cols);
     if (!where || !win) return null;
     // Window columns are in the SELECT list, so their params bind before the WHERE params.
-    const sql = this.dialect.finalize(`SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
+    const sql = dialect.finalize(`SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
     const rows = await this.exec.run(sql, coerce([...win.params, ...where.params]));
     return rows.map((r) => {
       const decoded = this.decodeRow(plan.model, r);
@@ -1055,6 +1059,17 @@ export class SqlBackend
       });
     }
     return memo.dialect;
+  }
+
+  /**
+   * The dialect to compile a read with. A filter holding an IN list longer than `INLINE_LIST_MAX` binds
+   * it as one array parameter (`SqlDialect.anyOf`), except on pg-mem, whose `= ANY` over an indexed
+   * column finds nothing: the server is asked once, with `alterDialect`'s probe (pg-mem is the engine
+   * without collations), and pg-mem's dialect binds a placeholder per value. Shorter lists never ask.
+   */
+  private async readDialect(where: ExpressionNode): Promise<SqlDialect> {
+    if (!this.dialect.anyOf || longestList(where) <= INLINE_LIST_MAX) return this.dialect;
+    return this.alterDialect();
   }
 
   /**

@@ -58,6 +58,23 @@ export interface SqlDialect {
   /** Placeholder that parses a bound JSON-text param into a comparable JSON value (`?::jsonb` / `CAST(? AS JSON)`). */
   jsonValue(): string;
   /**
+   * The JSON value in `column` at `path` (identifier segments, at least one) as the engine's JSON type,
+   * or SQL NULL where it is a JSON `null` or the key is missing: a group key over a field kept as JSON
+   * (a to-one relation's uuid in `_extra`), so a null and a missing value fall in one group, as in the
+   * reference, and `"5"` and `5` in two. The drivers return it parsed (node-postgres and pg-mem parse
+   * jsonb, mysql2 parses JSON).
+   */
+  jsonKey(column: string, path: string[]): string;
+  /**
+   * Where the engine can bind a whole list as one array parameter (Postgres): `expr` equals one of
+   * `values`, as `expr = ANY(?)` with the list as an array literal, cast to `elementType[]` where given
+   * (`jsonb` for a JSON extraction; a column's own type is inferred). `compileIn` uses it for a list too
+   * long to bind a placeholder per value. Absent on MySQL, whose driver writes the values into the
+   * statement on the client (no placeholder limit), and on pg-mem, whose `= ANY` over an indexed column
+   * finds nothing.
+   */
+  anyOf?(expr: string, values: readonly (string | number)[], elementType?: string): { sql: string; params: string[] };
+  /**
    * The SQL column type for a stored-field-type tag (`text`/`integer`/`boolean`/…), collation included:
    * on Postgres every text-backed tag is `text COLLATE "C"` (see `PG_TEXT`).
    */
@@ -309,10 +326,22 @@ function pgJsonKey(key: { column: string; path: readonly string[] }): string {
 }
 
 /**
- * The Postgres dialect over a column-type table: `PG_TYPES` (text columns `COLLATE "C"`), or
- * `PG_PLAIN_TYPES` for an engine without collations, which `collation` hands out.
+ * A Postgres array literal of `values` (`{1,2}`, `{"a","b \"c\""}`): every string element quoted, so
+ * `NULL` or an empty string stays a string. Built here rather than left to the driver, so that any
+ * `query(text, params)` client binds it the same way (node-postgres writes a JS array the same way).
  */
-function postgres(types: Record<string, string>, collation?: SqlDialect["collation"]): SqlDialect {
+function pgArrayLiteral(values: readonly (string | number)[]): string {
+  const element = (value: string | number) =>
+    typeof value === "number" ? String(value) : `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return `{${values.map(element).join(",")}}`;
+}
+
+/**
+ * The Postgres dialect over a column-type table: `PG_TYPES` (text columns `COLLATE "C"`), or
+ * `PG_PLAIN_TYPES` for an engine without collations, which `collation` hands out. `arrays` gives it
+ * `anyOf`, which the engine without collations (pg-mem) can't run.
+ */
+function postgres(types: Record<string, string>, collation?: SqlDialect["collation"], arrays = false): SqlDialect {
   const dialect: SqlDialect = {
     name: "postgres",
     maxIdentifierLength: 63,
@@ -321,6 +350,13 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     // and pg-mem can't parse `#>`.
     jsonExtract: (column, path) => `("${ident(column)}"::jsonb${path.map((s) => ` -> '${ident(s)}'`).join("")})`,
     jsonValue: () => "?::jsonb",
+    jsonKey: (column, path) => pgJsonKey({ column, path }),
+    anyOf: arrays
+      ? (expr, values, elementType) => ({
+          sql: `${expr} = ANY(?${elementType ? `::${elementType}[]` : ""})`,
+          params: [pgArrayLiteral(values)]
+        })
+      : undefined,
     columnType: (t) => types[t] ?? types.scalar!,
     collation,
     concat: (parts) => `(${parts.join(" || ")})`,
@@ -377,10 +413,14 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
 
 let postgresWithoutCollation: SqlDialect | undefined;
 
-export const postgresDialect: SqlDialect = postgres(PG_TYPES, {
-  probe: PG_COLLATION_PROBE,
-  withoutCollation: () => (postgresWithoutCollation ??= postgres(PG_PLAIN_TYPES))
-});
+export const postgresDialect: SqlDialect = postgres(
+  PG_TYPES,
+  {
+    probe: PG_COLLATION_PROBE,
+    withoutCollation: () => (postgresWithoutCollation ??= postgres(PG_PLAIN_TYPES))
+  },
+  true
+);
 
 export const mysqlDialect: SqlDialect = {
   name: "mysql",
@@ -388,6 +428,10 @@ export const mysqlDialect: SqlDialect = {
   column: (n) => `\`${ident(n)}\``,
   jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '$.${path.map((s) => ident(s)).join(".")}')`,
   jsonValue: () => "CAST(? AS JSON)",
+  jsonKey: (column, path) => {
+    const value = mysqlDialect.jsonExtract(column, path);
+    return `(CASE WHEN JSON_TYPE(${value}) <> 'NULL' THEN ${value} END)`;
+  },
   columnType: (t) => MYSQL_TYPES[t] ?? MYSQL_TYPES.scalar!,
   concat: (parts) => `CONCAT(${parts.join(", ")})`,
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
@@ -483,7 +527,8 @@ export function encodeValue(type: string, value: JsonValue | undefined, dialect:
       return typeof value === "string" ? value : JSON.stringify(value);
     case "array": // native array → JSON string
     case "embedded": // native subdocument → JSON string (queryable via a JSON extraction)
-    case "scalar": // custom stored type → JSON-encode so any JsonValue round-trips
+    case "scalar": // custom stored type → JSON-encode so any JsonValue round-trips (and 5 ≠ "5");
+      // a filter compares a comparand's encoding (`compileCompare`/`compileIn`), never the raw value
       return JSON.stringify(value);
     default: // text / integer / float / date pass straight through
       return value;

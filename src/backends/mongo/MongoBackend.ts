@@ -767,12 +767,22 @@ function keyOf(id: unknown, groupBy: ValueNode[]): JsonValue[] {
   return groupBy.map((_, i) => obj[`g${i}`] as JsonValue);
 }
 
-/** One `$group` accumulator: `count` → `{ $sum: 1 }`; the rest reduce a value (aggregation) expression. */
+/** The BSON types of a number (`$type` names; `$isNumber` needs MongoDB 4.4, `$type` 3.4). */
+const BSON_NUMBERS = ["double", "int", "long", "decimal"];
+
+/**
+ * One `$group` accumulator: `count` → `{ $sum: 1 }`; the rest reduce a value (aggregation) expression.
+ * `sum`/`avg`/`min`/`max` see the value only where it is a number, null otherwise: the reference ignores
+ * every other value (aggregateReduce.ts), and `$min`/`$max` compare across BSON types instead (a string
+ * outranks every number, so `$max` returned it, and `Number()` of it NaN). `$sum`/`$avg` already skip
+ * non-numbers, a boolean included; the guard costs them nothing.
+ */
 function aggregateAccumulator(agg: AggregateStage): Record<string, unknown> {
   if (agg.op === "count") return { $sum: 1 };
+  const value = parseValue(agg.value!).compile(MONGO_VALUES);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
-  if (agg.op === "countDistinct") return { $addToSet: parseValue(agg.value!).compile(MONGO_VALUES) };
-  return { [AGG_ACCUMULATOR[agg.op]]: parseValue(agg.value!).compile(MONGO_VALUES) };
+  if (agg.op === "countDistinct") return { $addToSet: value };
+  return { [AGG_ACCUMULATOR[agg.op]]: { $cond: [{ $in: [{ $type: value }, BSON_NUMBERS] }, value, null] } };
 }
 
 /** Aggregation comparison operators, used inside `$expr`. */
