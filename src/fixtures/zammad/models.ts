@@ -342,8 +342,9 @@ export function defineTicketing(orm: RepositoryManager) {
       in_reply_to: text(),
       content_type: text({ default: "text/plain" }),
       body: text({ required: true }), // text limit 20.megabytes; Zammad accepts 1,500,000 chars
-      // add_index :ticket_articles, [:internal] — not declared: an index on a boolean makes every
-      // equality filter on it throw DataError on IndexedDB (bugs.test.ts zammad-8)
+      // add_index :ticket_articles, [:internal] — not declared: an index on a boolean made every
+      // equality filter on it throw DataError on IndexedDB (zammad-8, now fixed: IndexedDB scans for a
+      // comparand that isn't a key, so it could be declared again; it can't speed up a query there)
       internal: boolean({ default: false }),
       preferences: json<Record<string, unknown>>(), // NULL-able serialized hash
       created_by_id: integer({ index: true }),
@@ -484,7 +485,7 @@ export function defineObjectManager(orm: RepositoryManager) {
       object_lookup_id: integer(),
       type_lookup_id: integer(),
       user_id: integer({ index: true }),
-      seen: boolean({ default: false }), // add_index [:seen] left out: see `internal` above (zammad-8)
+      seen: boolean({ default: false }), // add_index [:seen] left out: see `internal` above (zammad-8, fixed)
       meta: embedded<Record<string, unknown>>({ default: () => ({}) }), // jsonb
       created_by_id: integer(),
       updated_by_id: integer(),

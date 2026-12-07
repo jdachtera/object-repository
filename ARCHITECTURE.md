@@ -121,7 +121,11 @@ Therefore:
 - **Codecs/morphs handle serialization** (Date ↔ epoch int, JSON parse/stringify) as a single,
   uniform mechanism rather than ad hoc per-property hooks.
 - **The static model type is inferred from the property map** (relations included), so
-  `eq("age", value)` types `value` to the field's type and results are typed — end to end.
+  `where({ … })` checks field names and value types and results are typed — end to end. The `eq`/`gt`/…
+  builders take any JSON value or a `Date` (`Comparand`); a comparand of the wrong JSON type for a
+  built-in scalar or the uuid is folded to the reference's type-exact answer in `preprocessWhere`
+  (`=`/ordering/`between` match nothing, `!=` matches all, mistyped list members are dropped) before
+  the query reaches a store.
 
 Relations (`relationToOne` / `relationToMany`) remain pure ORM metadata; no validator is
 involved.
@@ -304,7 +308,16 @@ Honest limits, designed for up front:
   rule), and a backend may **refuse** unbounded scans rather than melt.
 - Stages **stream** (async iterables) so in-memory fallbacks don't materialize the whole set.
 - The reference implementation pins down **ordering / null-ordering / collation** precisely, so
-  every backend's results match exactly — not just "close enough".
+  every backend's results match exactly — not just "close enough". Strings order by code point
+  (`compareText`, the UTF-8 byte order): SQLite's BINARY, MySQL's `utf8mb4_0900_bin` (NO PAD), Mongo,
+  and Postgres through column-level `COLLATE "C"`; IndexedDB, which orders keys by UTF-16 code unit,
+  takes no index range for a bound at or above U+D800. Equality of arrays and subdocuments is exact,
+  ordered and type-exact (`jsonEqual`). `sum`/`avg` are compensated (`compensatedSum`, SQLite's
+  algorithm); Postgres/MySQL return a group's float values for the backend to sum the same way.
+- An aggregate that doesn't push down reduces the **stored** rows with `reduceAggregatePlan`, the same
+  reducer the transport's `BackendAdapter` uses — dates as epoch ms, codec'd fields in stored form — and
+  the Repository decodes every group key to the field's runtime type (a relation key to its uuid).
+  `AggregateExpr` has no reduce face of its own.
 - **Typed pipeline**: each stage transforms the result type (`project` narrows fields, `aggregate`
   reshapes, `include` adds relations), so advanced queries stay fully type-checked end to end.
 
@@ -312,7 +325,10 @@ Honest limits, designed for up front:
 
 ## 12. Current limitations
 
-Implemented and tested: indexes (unique/compound/partial/TTL/text), Standard-Schema validation +
+Implemented and tested: indexes (unique/compound/partial/TTL/text — a partial *unique* index holds its
+key only on the rows its `where` matches, on every engine: a native `WHERE` on SQLite and Postgres, `CASE
+WHEN` key parts on MySQL and pg-mem, a check inside the write transaction on IndexedDB, a
+`partialFilterExpression` on Mongo), Standard-Schema validation +
 typed codecs, portable version-gated schema migrations (§13), transactions (both the atomic `transaction(fn)` and interactive
 `tx.repository(...)` forms), dirty/field-level change tracking, soft deletes, computed/virtual fields,
 seeding factories, an opt-in pre-write unique check, and opt-in field-level sync (per-field LWW).

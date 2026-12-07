@@ -36,7 +36,8 @@
  *   `op_type` + `repo_id`/`comment_id`.
  * - **Booleans are not indexed on their own.** Gitea indexes `user.is_active`, `repository.is_private`,
  *   `pull_request.has_merged`, `org_user.is_public`; a single-column boolean index makes every equality on it
- *   throw on IndexedDB (zammad-8, still present), so those are left out. The compound
+ *   threw on IndexedDB (zammad-8, now fixed: such a filter scans there), so those are left out; they could be
+ *   declared again, though IndexedDB can't serve a boolean from an index. The compound
  *   `issue (repo_id, is_closed, is_pull)` index is kept and works everywhere.
  * - **JSON columns**: `repository.topics` / `pull_request.conflicted_files` (`[]string TEXT JSON`) are `array()`;
  *   `comment.comment_meta_data` (`*CommentMetaData JSON TEXT`, nullable) is an opaque `json()`.

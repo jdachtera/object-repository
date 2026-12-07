@@ -25,9 +25,10 @@
  * - Partial unique indexes (`post_custom_fields (post_id) UNIQUE WHERE name = 'notice'`,
  *   `post_actions (user_id, post_action_type_id, post_id, targets_topic) UNIQUE WHERE deleted_at IS NULL
  *   AND disagreed_at IS NULL AND deferred_at IS NULL`) are NOT declared: the library enforces a partial
- *   unique index as a full one on every engine but Mongo (BUG discourse-1 in bugs.test.ts), which would
- *   refuse a second custom field on any post and a re-flag after a rejected flag. The application checks
- *   them before inserting instead. `topics.external_id UNIQUE WHERE external_id IS NOT NULL` is declared as
+ *   unique index as a full one on every engine but Mongo (BUG discourse-1 in bugs.test.ts, now fixed: the key
+ *   is held only where `where` matches, on every engine), which would refuse a second custom field on any
+ *   post and a re-flag after a rejected flag. The application checks them before inserting instead; they
+ *   could now be declared. `topics.external_id UNIQUE WHERE external_id IS NOT NULL` is declared as
  *   a plain unique index: NULLs are distinct on every engine, which is exactly that predicate.
  * - `notifications.data` is a JSON string in Discourse that it queries with `data::jsonb ->> 'key'`
  *   (and indexes by expression); it is `embedded()` here so the dotted path is queryable.

@@ -110,7 +110,10 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **Provisioning failures are reported.** A `registerModel` that rejects (failed `CREATE TABLE`/`INDEX`)
   is passed to `RepositoryManager({ onProvisionError })` (default: `console.error`) and rejects
   `orm.ready()`, instead of being swallowed. `ready()` also waits for models that declare a
-  compatibility window, which are registered only once the journal has been read.
+  compatibility window, which are registered only once the journal has been read. On Postgres, MySQL and
+  Mongo a failed provisioning is not remembered: every read and write on that model (every write, on
+  Mongo) provisions it again first, and fails with the same error until it succeeds. See
+  [SQL provisioning](#sql-provisioning-postgres-mysql) and [Mongo](#mongo).
 - **`ensureSchema: false` still lets `migrate()` build the schema.** The option stops provisioning *on
   use* only. The runner's own tables (`_object_repository_*`) are created on demand, and a migration's
   `createModel`, `addIndex` and `dropIndex` run their DDL.
@@ -121,6 +124,598 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **`DurableObjectSocketHost` judges `subscribe` frames like the `ws` host.** Against a versioned
   `BackendAdapter`, a socket gets change events, including `publish()`ed ones, only while its last
   advertisement is admitted. The verdict is kept on the socket's attachment, so it survives hibernation.
+
+### Transactions and the identity map
+
+- **`orm.transaction()` gives each transaction its own unit of work on in-memory, IndexedDB, SQLite/D1
+  and Mongo.** Writes made through `tx.repository(…)` are held until the callback returns, then committed
+  in one flush. A throw drops them, and concurrent transactions no longer flush or discard each other's
+  writes. `persist()` on a `tx` repository inside the callback now writes nothing, so a query inside the
+  transaction no longer sees those writes. Before, `persist()` committed at once and survived a rollback.
+- **SQLite and D1 batch; they don't run interactive transactions.** The docs said SQLite had real
+  transactions, but `SQLiteBackend` never implemented `transaction()`. `patch`, `patchWhere`, `upsert` and
+  `create` inside `orm.transaction` stay refused there, as before. Use Postgres or MySQL if you need
+  read-your-writes inside a transaction.
+- **A layer that checks writes as they are queued sees batched transaction writes at commit.** For a
+  `PolicyBackend` write rule or a `HooksBackend` `beforeSave`, a refused `tx` write now fails the whole
+  transaction (nothing is stored) instead of throwing at the `save()` call.
+- **Outer-repository writes inside the callback still go on the backend's shared queue.** They commit
+  with the transaction or are discarded with it. An outer `persist()` inside the callback still commits
+  immediately. Write through `tx.repository()` where requests run concurrently.
+- **Postgres and MySQL interactive transactions hold their change events until commit.** Outer
+  repositories, `liveQuery` listeners and `BackendAdapter` subscribers hear about writes made inside the
+  transaction only once it commits, and never if it rolls back. Before, they heard at the mid-callback
+  `persist()`.
+- **A failed `persist()` drops every instance that flush carried from the identity map.** This covers
+  inserts and updates, from every model in the batch. `get(uuid)` then returns `null` for a refused insert
+  and re-reads the stored row for a refused update. A reference you hold keeps its values but is no longer
+  the identity-map instance until you `save()` it again. The same applies to outer instances queued
+  inside a transaction that throws.
+- **Cached instances follow writes committed through another Repository object.** That covers
+  `tx.repository()`, a second manager on the same backend, sync, and the native `patch`/`patchWhere`/
+  `upsert` of SQLite and Mongo, which now emit change events (see [SQLite / D1](#sqlite--d1) and
+  [Mongo](#mongo)). The fields you haven't edited locally take the committed values, in place. Code that
+  kept a loaded instance as an unchanging "before" snapshot across such a write should copy it. `patch()`
+  and `patchWhere()` still return a fresh instance and leave ones returned earlier untouched.
+
+### Upsert and patch
+
+- **`upsert()` seeds a new record with the match's equality fields, on every engine.**
+  `upsert(eq("k", v), { set })` inserts `k = v`. Before, only Mongo did; the other engines inserted a row
+  without `k`, which the same upsert never matched again. Seeded: `eq` on `uuid` or on a declared
+  top-level scalar field, an `and()` of those, and a one-value `inList`. `setOnInsert` and then `set` take
+  precedence. `eq` on an `array()` field seeds a one-element array. Rows earlier upserts orphaned this way
+  still lack the key. Find them before relying on upserts again, where `k` is meant to be non-null, and
+  delete or merge them as the application needs:
+
+  ```sql
+  -- Postgres / MySQL
+  SELECT uuid FROM <table> WHERE <k> IS NULL;
+  -- SQLite / D1
+  SELECT uuid FROM <table> WHERE json_type(data, '$.<k>') IS NULL;
+  ```
+
+  On IndexedDB or the in-memory backend, list them with `filter(isNull("<k>"))` in app code.
+- **Mongo: an upsert keyed on a relation, a dotted path or an undeclared field.** A declared relation
+  (`upsert(eq("owner", id), …)`) is no longer seeded on Mongo: the new record now names every declared
+  field explicitly, so it holds `owner: null` as on the other engines. Put the relation in `setOnInsert`
+  (as an instance) to keep such an upsert idempotent. Dotted paths and undeclared fields are still seeded
+  by Mongo's server alone.
+- **Native upsert (SQLite, D1, Mongo) builds the inserted record like `createInstance`.** It keeps a
+  `uuid` and `createdAt` given in `setOnInsert`, fills property defaults, and starts relations empty. Rows
+  these engines inserted earlier have a generated uuid and lack defaulted fields. An upsert by the same
+  match still finds and updates them, but `get(<intended id>)` does not. To backfill a default:
+
+  ```sql
+  -- SQLite / D1
+  UPDATE <table> SET data = json_set(data, '$.<field>', <default>) WHERE json_type(data, '$.<field>') IS NULL;
+  ```
+
+  ```js
+  // Mongo
+  db.<collection>.updateMany({ <field>: { $exists: false } }, { $set: { <field>: <default> } })
+  ```
+
+  To re-key a row to its intended uuid, rewrite its key (SQLite: the `uuid` column and `$.uuid` in
+  `data`; Mongo with uuid identity: the `uuid` field), and every row that references it.
+- **A field in both `set` and `setOnInsert` inserts `set`'s value, on every engine.** Mongo used to
+  refuse such an upsert on both its insert and its update path ("Updating the path 'x' would create a
+  conflict at 'x'"), which `timestamps: true` with `createdAt` in `set` also triggered. Both the Repository
+  and `MongoBackend` now leave `set`'s paths out of `$setOnInsert`.
+- **Native upsert: a missing `required` field or an invalid `setOnInsert` value throws `ValidationError`
+  when the upsert inserts**, as on the other engines. Such a call runs read-then-write, which is not
+  atomic against a concurrent writer.
+- **Computed patches are validated.** `patch`/`patchWhere` with a value expression, `inc` or `mul` throw
+  `ValidationError` when the computed value fails the field's schema, on every engine, and write nothing
+  (`patchWhere`: no row). Examples: a fraction into `integer()`, a number into `text()`, a value an app's
+  own schema refuses, a result past the safe-integer range. Before, the reference, SQLite, IndexedDB and
+  Mongo stored the value, MySQL rounded it, and Postgres failed with a database error. For integer
+  division write `div(sub(x, mod(x, n)), n)`. Existing fractional values in `integer()` fields (Postgres
+  and MySQL could not hold them):
+
+  ```sql
+  -- SQLite / D1
+  SELECT uuid FROM <table> WHERE json_type(data, '$.<f>') = 'real';
+  ```
+
+  ```js
+  // Mongo
+  db.<collection>.find({ $expr: { $and: [{ $isNumber: "$<f>" }, { $ne: ["$<f>", { $trunc: "$<f>" }] }] } })
+  ```
+
+- **SQLite and Mongo compute some patches in JS, which is not atomic.** These read, compute in JS,
+  validate, then write, as Postgres and MySQL always did: a division or fraction into `integer()`, any
+  computed write into a field with its own schema, a `boolean()` or `json()` field, and a string
+  concatenated with a number. Such a patch is not atomic against a concurrent writer, and with `{ where }`
+  its guard is read-then-write too. `inc`/`mul` by an integer into `integer()`, arithmetic into `float()`
+  and text into `text()` stay a single native update; one whose result could leave the safe-integer range
+  carries a range guard in its `WHERE`, and rows the guard leaves out are refused. A computed comparison
+  stored into a `boolean()` field is now `true`/`false` on SQLite (was 1/0). A computed write into a
+  `json()` field now stores the JSON-encoded string.
+
+### Queries and aggregates
+
+- **groupBy keys have the field's runtime type on every engine.** A push-down engine used to return the
+  driver's raw value: on Postgres an `integer()` key was a numeric string; on SQLite and MySQL a
+  `boolean()` key or a computed comparison was `1`/`0`; on SQLite, MySQL, Mongo and Postgres a `date()`
+  key was the stored epoch (a string on Postgres), and arithmetic keys were numeric strings on Postgres and
+  MySQL. Keys now match the in-memory reference: numbers, booleans, a `Date` for a `date()` field (also
+  inside `groupByMany`/`groupByExpr` as a bare `field()`), and codec'd fields decoded. Code that worked
+  around this with `Number(key)` or `Boolean(key)` keeps working. Code that did arithmetic on a date key
+  (`key + 900`) must use `key.getTime()`.
+- **groupBy over a relation returns the related record's uuid, not an instance, on every engine.** The
+  in-memory reference and IndexedDB used to return the loaded object, and Postgres, MySQL and pg-mem threw
+  "column does not exist". Use `getMany(keys)` to load the records. `groupBy`'s key type is now
+  `GroupKey<T[K]>`, which is `string | null` for a to-one relation. A `windowed({ partitionBy })` or
+  `countDistinct` over a relation computes in memory on Postgres, MySQL and pg-mem.
+- **Aggregates on backends without push-down reduce the stored values.** That means the in-memory
+  backend, IndexedDB, and the Policy/Hooks/Sync decorators. `min`/`max`/`sum` over a `date()` now return
+  epoch ms instead of 0, `cmp(field("due"), "<", ms)` holds inside `cond`, and a codec'd field (a cents
+  codec, say) reduces its stored value, as SQL and Mongo always did.
+- **Grouping or aggregating by a `computed()` field throws.** No store holds it; it used to give a silent
+  null key or 0 on push-down engines and a value only on the reference.
+- **`sum`/`avg`/`min`/`max` ignore non-numeric values on every engine**, as the reference always did, and
+  return 0 over a group with none. That covers text, `boolean()`, `scalar()`/`json()` fields,
+  comparisons, `concat`, and `cond`/`switch`/`coalesce` with a non-numeric branch. Before,
+  SQLite/MySQL/pg-mem/Mongo returned NaN, MySQL's `sum` read numeric-looking text such as `'42'` as 42,
+  and Postgres threw. On the SQL engines these reductions run in memory over the filtered rows rather than
+  in `GROUP BY`; reductions over `integer()`/`float()`/`date()` fields and arithmetic over them still push
+  down.
+- **Float `sum`/`avg` are compensated** (Kahan–Babuška–Neumaier) on every engine but Mongo, as SQLite
+  3.43+ already summed. On Postgres and MySQL a `sum`/`avg` over a `float()` column, an arithmetic
+  expression or a `cond`/`switch` with a fractional branch returns each group's values (`array_agg` /
+  `JSON_ARRAYAGG`) and is summed in JS, so results can change in the last bits. Transfer grows with group
+  size: on MySQL each group's JSON array must fit `max_allowed_packet` (about 20 bytes per value; the
+  64 MB default is about 3M values per group). An `integer()` average on MySQL is now exact (it kept four
+  decimals). Mongo's `$sum`/`$avg` are unchanged and can still differ in the last bit on near-tie inputs.
+  A SQLite older than 3.43 (an old driver; check D1's version) sums plainly and can differ.
+- **A filter comparand of the wrong JSON type gets the reference's answer on every engine.** Examples are
+  `eq("count", "5")` or `gt("title", 9)` on a built-in scalar or the uuid. `=`, ordering comparisons and
+  `between` match nothing, `!=` matches every row, and mistyped `inList`/`notInList` members are ignored.
+  Postgres, pg-mem and MySQL used to coerce such comparands (`'1' = 1`, `'012' = 12`), and SQLite matched
+  every string for `gt(text, 9)`. Convert the value first (`eq("count", Number(id))`). This applies to
+  reads and to the guards of `patch`, `patchWhere` and `upsert`.
+- **`scalar()` filters on Postgres, MySQL and pg-mem match.** `eq`/`neq`/`inList`/`notInList` on a
+  `scalar()` property compare the JSON encoding the column holds, so lookups that silently returned
+  nothing (or everything, for `neq`/`notInList`) now return the right rows, and `patchWhere` over such a
+  filter touches the right rows. `lt`/`gt`/`between`, sorts and value expressions over a `scalar()`,
+  `array()` or `embedded()` column give the reference's answer by scanning the table in memory instead
+  of pushing down: correct, but O(table). A sort or `between` on a field with no column (a to-one
+  relation) also scans, where it used to fail with "column does not exist".
+- **Comparisons with a null or missing operand follow the reference on every engine.** This covers
+  value-expression comparisons: `eq(field("x"), …)`, `lte(field("a"), field("b"))`, and `cmp(...)` inside
+  `cond`/`switch`, patches and aggregates. `=`, `<=` and `>=` hold when both sides are null; `!=` is their
+  negation; `<` and `>` are false. Results change where code relied on the old engine-specific behaviour:
+  Mongo no longer matches a null or missing `qty` in `lte(field("qty"), field("min_qty"))`;
+  `eq(field("x"), null)` now matches null and missing everywhere (SQL engines matched nothing, Mongo
+  skipped missing fields); `neq(field("x"), 5)` now matches a null `x`. The compiled SQL wraps such a
+  comparison in `COALESCE(...)`, so an index cannot serve `eq(field("x"), v)`; the plain `eq("x", v)` form
+  is unchanged and indexable.
+- **Strings order by code point everywhere.** The reference, IndexedDB and every in-memory fallback
+  compared with JavaScript's `<` (UTF-16 code units); they now order as SQLite, MySQL, Mongo and Postgres
+  (see [Postgres](#postgres)) do. Only an astral character (emoji) against U+E000–U+FFFF changes place.
+- **`eq`/`neq` on an array or subdocument value compare by value** (exact, ordered, type-exact) on every
+  engine. Before, the reference, IndexedDB, pg-mem, Postgres and MySQL never matched (`neq` matched
+  all), while SQLite and Mongo did. `inList`/`notInList` on an `array()` field: a scalar member now means
+  membership on every engine (it was whole-value outside Mongo), and an array member means the whole
+  array.
+- **`select()` computed fields fetch every field they read**, including those under
+  `cond`/`switchExpr`/`cmp`/`allOf`/`anyOf`/`negate` and date parts. Results that were silently null,
+  1970 or the `otherwise` branch are now correct.
+- **An empty `and()` matches every record and an empty `or()` none, on Mongo too.** Both used to throw
+  "$and/$or argument must be a non-empty array" there, as did a `relationToMany` path filter such as
+  `eq("tags.slug", x)` when no target matches; that now returns no rows. `any(field, all())` and
+  `any(field, and())` match any non-empty array.
+- **A repeated sort key orders by its first occurrence, on Mongo too.** `.sort(x).sort(x, true)` used to
+  sort descending on Mongo. Keyset `page()` over a sort that already contains `uuid`
+  (`.sort("created_at", true).sort("uuid", true)`) no longer repeats or skips rows there. Cursor strings
+  keep their format; one issued under the old, wrong order may resume at a different point once.
+- **Long IN lists no longer fail.** `inList`/`notInList`, `getMany`, relation loads and filters across a
+  relation work at any length on SQLite (was 32,766 values), D1 (was about 100) and Postgres (was 65,535).
+  Repeated values are bound once everywhere, which also stops pg-mem returning a row per repeat.
+- **`AggregateExpr` no longer has `reduce(rows)`**, which reduced hydrated instances. `Queryable.runAggregate`
+  always returns rows (never `null`), and each row's `key` is `unknown[]`. This only matters for custom
+  `Queryable` implementations.
+
+### Properties, types and `define()`
+
+- **`integer()` holds safe integers only** (|n| ≤ 2^53 − 1), on every engine. Larger values throw
+  `ValidationError` ("Expected a safe integer …") at `createInstance`/`patch`/`upsert`, also with a custom
+  `schema` or codec on an integer-typed property. Before, they were stored by the reference, SQLite,
+  IndexedDB and Mongo, and by Postgres/MySQL up to 2^63. A computed patch that would cross the limit is
+  refused too, and a migration that retypes or copies to integer throws `CoercionError` for such a value.
+  Rows already stored still read, but must be brought into range before they are saved again. To find
+  them:
+
+  ```sql
+  -- Postgres / MySQL
+  SELECT uuid FROM <table> WHERE ABS(<col>) > 9007199254740991;
+  -- SQLite / D1
+  SELECT uuid FROM <table> WHERE ABS(json_extract(data, '$.<field>')) > 9007199254740991;
+  ```
+
+  ```js
+  // Mongo
+  db.<collection>.find({ $and: [{ <field>: { $type: "number" } }, { <field>: { $not: { $gte: -9007199254740991, $lte: 9007199254740991 } } }] })
+  ```
+
+  A 64-bit id belongs in a zero-padded `text()` key.
+- **`text()` refuses U+0000 (NUL)** on every engine (`ValidationError`, "Text cannot contain U+0000"), with
+  a custom `schema` too. So do strings and object keys inside `array()` and `embedded()` values; `json()`
+  and custom `scalar()` are unchanged. Postgres can never have held such a value. Existing rows on the
+  other engines still read but can't be saved again until cleaned:
+
+  ```sql
+  -- SQLite / D1
+  SELECT uuid FROM <table> WHERE instr(json_extract(data, '$.<field>'), char(0)) > 0;
+  -- MySQL
+  SELECT uuid FROM <table> WHERE LOCATE(CHAR(0), <col>) > 0;
+  ```
+
+  ```js
+  // Mongo
+  db.<collection>.find({ <field>: { $regex: "\u0000" } })
+  ```
+
+  A filter whose comparand contains NUL now answers on Postgres instead of failing ("invalid byte
+  sequence"): since no stored value can contain NUL, `eq`/`in` with one match nothing.
+- **`define()` refuses reserved property names**, case-insensitively: `uuid`, `_extra`, `_id`, `__ttl`,
+  `_version`, `_deleted`, `_fieldVersions`, plus any name containing `.` or starting with `$`. Rename the
+  field (e.g. `member_uuid`). On SQLite, IndexedDB and Mongo a `uuid` property was the record identity, so
+  there is no separate data to migrate; on Postgres/MySQL such a model never provisioned. `__ttl` is where
+  the Mongo backend keeps its TTL date copies (see [Mongo](#mongo)), which it strips from every read.
+- **Types.** `Model<typeof repo>` is the row type for `timestamps`/`softDelete` repositories (it was
+  `never`). `softDelete: { field: "deleted_at" }` types the marker as `deleted_at`, no longer as
+  `deletedAt`, so code that read `.deletedAt` on a renamed marker (always `undefined` at runtime) now fails
+  to compile; use the configured name. Filter builders accept a `Date` (`lt("publishedAt", new Date())`;
+  new exported type `Comparand`).
+
+### Unique indexes
+
+- **Partial unique indexes hold their key only on matching rows, on every engine.** An index declared as
+  `indexes: [{ fields, unique: true, where }]` now refuses a duplicate only among the records its `where`
+  matches. Before, the reference, SQLite, IndexedDB, Postgres and MySQL enforced it over every record, so
+  they refused rows they should have accepted (two drafts sharing a slug). Only Mongo honoured `where`.
+  SQLite and Postgres build a native `CREATE UNIQUE INDEX … WHERE`; MySQL (8.0.13 or later) keys each part
+  on `CASE WHEN <predicate> THEN <part> END`; IndexedDB checks the key inside the write transaction.
+- **Partial indexes an earlier release built stay full unique on SQL.** Provisioning never rebuilds an
+  existing index, so a table that already exists keeps its over-strict index until you replace it.
+  Dropping it only relaxes the constraint, so the rebuilt partial index can't fail on data the full one
+  accepted. The portable way is one migration, which runs the right DDL on each engine and checks the rows
+  inside the predicate first:
+
+  ```ts
+  { name: "0042-partial-published-slug", up: (m) => {
+      m.dropIndex("wp_posts", "published_slug");
+      m.addIndex("wp_posts", { name: "published_slug", fields: [{ path: "post_type" }, { path: "post_name" }], unique: true, where: eq("post_status", "publish").serialize() });
+  } }
+  ```
+
+  By hand:
+
+  ```sql
+  -- SQLite / D1: drop it; the next startup builds CREATE UNIQUE INDEX … WHERE json_extract(data, '$.<field>') = '<value>'
+  DROP INDEX "<model>_<index>_idx";
+
+  -- Postgres: drop it and restart, or, without a window, build the new one first
+  CREATE UNIQUE INDEX CONCURRENTLY "<model>_<index>_p" ON "<model>" ("<cols>") WHERE <predicate>;
+  DROP INDEX CONCURRENTLY "<model>_<index>";
+  ALTER INDEX "<model>_<index>_p" RENAME TO "<model>_<index>";
+
+  -- MySQL (8.0.13+): drop it and restart, or in one statement
+  ALTER TABLE `<model>` DROP INDEX `<model>_<index>`,
+    ADD UNIQUE INDEX `<model>_<index>` ((CASE WHEN <predicate> THEN `<col>` END));
+  -- a text() column's key part: (CAST(UNHEX(SHA2(CASE WHEN <predicate> THEN `<col>` END, 256)) AS BINARY(32)))
+  ```
+
+  IndexedDB and Mongo need nothing: the next open rebuilds the IndexedDB index as non-unique, and Mongo
+  always honoured `where`.
+- **A predicate an engine can't express is refused at startup.** `registerModel` rejects,
+  `onProvisionError` fires and `ready()` rejects with `Can't build the partial unique index …`. Before,
+  such an index was quietly built as a full unique index. On Postgres and MySQL a predicate is refused if
+  it uses `exists`, `size`, `contains`/`any`, a case-insensitive text match, or a comparison with no SQL
+  form over the model's columns; rewrite it with `=`, `!=`, `<`, `>`, `in`, `between`, `isNull` and
+  `and`/`or`/`not`. Mongo refuses what a `partialFilterExpression` can't hold (see [Mongo](#mongo)). A
+  test of a key field's own presence (`exists(k)` or `isNotNull(k)` on a unique index over `k`) is implied
+  by holding a key, and builds as a plain unique index everywhere.
+- **A unique index over a field with no column is built on Postgres and MySQL.** Such an index was
+  skipped, so duplicates were accepted. That covers a unique index naming a `relationToOne` field (kept in
+  the `_extra` JSON column), an undeclared field, or a field of an `embedded()` subdocument
+  (`"address.city"`). It is now an expression index over the field's JSON value: on Postgres the `jsonb`
+  value, NULL for a JSON null or a missing key; on MySQL a SHA-256 of the value's JSON text. Provisioning
+  builds it on an existing table at the next start; the build locks the table while it runs, and fails
+  where the rows already hold duplicates (find them with, e.g.,
+  `SELECT _extra::jsonb -> 'term', taxonomy, COUNT(*) FROM wp_term_taxonomy GROUP BY 1, 2 HAVING COUNT(*) > 1`
+  on Postgres). A unique index over a path into a `json()`, array or custom-scalar column can't be built
+  and is refused. A non-unique index over such a field is still left out, since it would serve no lookup.
+  `uniquePreCheck: true` also checks unique keys over top-level `_extra` fields (relations).
+- **A unique index over an `array()` field is refused on Mongo.** Mongo enforces one per element (two
+  records sharing any element collided), where every other store compares the whole array. `ready()`
+  rejects naming the field, and the model's writes fail with it. Keep the key in a `text()` field (the
+  elements joined in a fixed order, say). The multikey index an earlier release built stays in the
+  database and keeps refusing per element until you drop it: `db.<model>.dropIndex("<name>")`, or a
+  migration `dropIndex`.
+
+### SQL provisioning (Postgres, MySQL)
+
+- **Provisioning failures are reported, and nothing runs without them.** A failed `CREATE INDEX` or
+  `ADD COLUMN` used to be swallowed (`.catch(() => {})`). Now only "already there" is ignored: an index or
+  column of that name exists after the error, because another process or an earlier run made it (a catalog
+  read, not the driver's errno). Anything else rejects `registerModel` with `index "<name>" could not be
+  created on "<model>": <driver message>` (or `column "<name>" could not be added …`), so
+  `onProvisionError` fires and `orm.ready()` rejects. A failed provisioning is not remembered: every read
+  and write on that model provisions it again first, and fails with the same error until it succeeds. A
+  database where a declared index silently failed before now fails at this point. The most common causes
+  are a unique index over rows that already hold duplicates
+  (`SELECT email, COUNT(*) FROM users GROUP BY email HAVING COUNT(*) > 1`) and a MySQL index name over 64
+  characters (now shortened, below).
+- **Long index names are shortened.** A physical index name `<model>_<index name>` longer than the engine
+  keeps (63 characters on Postgres, 64 on MySQL) is cut to its first 54 characters on Postgres (55 on
+  MySQL), followed by `_` and an 8-hex-digit hash of the whole name. Names within the limit don't change.
+  On MySQL such an index was never created (the name was refused and the error swallowed); provisioning now
+  builds it. On Postgres it was built under its first 63 characters; provisioning finds that name and keeps
+  using it, and a migration's `dropIndex` finds it too. The exception is two declared indexes of one model
+  sharing their first 63 characters: only the first existed, both are now built under their new names, and
+  the old one can be dropped once they exist: `DROP INDEX "<first 63 characters>";`.
+
+### Postgres
+
+- **Text sorts and compares by code point.** New tables declare every text-backed column
+  `text COLLATE "C"`: the `uuid` key, `text()`, the JSON-string types (`json()`, `array()`, `embedded()`,
+  custom scalar codecs) and `_extra`. So does any column that provisioning or a migration adds
+  (`ADD COLUMN`) or retypes (`ALTER COLUMN … TYPE`). `sort()`, `gt`/`lt`/`gte`/`lte`, `slice()` offsets,
+  `page()` cursors, a `windowed()` ORDER BY and MIN/MAX over text now follow the reference's order whatever
+  the database collation: uppercase before lowercase, accented letters after `z`, and punctuation counts.
+  On a stock `en_US.utf8` database these queries now return different rows than before. Equality, `IN`
+  and unique indexes are unchanged.
+- **Tables created before this release keep their collation.** `CREATE TABLE IF NOT EXISTS` leaves an
+  existing table alone, and provisioning never alters a column, so an existing table keeps the database's
+  order until you move it. New columns added to it get `COLLATE "C"`; a comparison between an old and a
+  new column uses `"C"`. Provisioning doesn't detect or report old columns. To list them (add your model
+  table names, plus the `_object_repository_*` tables):
+
+  ```sql
+  SELECT table_name, column_name, collation_name
+  FROM information_schema.columns
+  WHERE table_schema = current_schema() AND data_type = 'text'
+    AND collation_name IS DISTINCT FROM 'C'
+    AND table_name IN ('users', 'orders');
+  ```
+
+  A NULL `collation_name` means the database default, which is already code-point order only when
+  `SELECT datcollate FROM pg_database WHERE datname = current_database()` is `C` or `POSIX`. Move a
+  table's columns in one statement, so its indexes are rebuilt once. It holds an ACCESS EXCLUSIVE lock
+  while it runs:
+
+  ```sql
+  ALTER TABLE "users"
+    ALTER COLUMN "uuid" TYPE text COLLATE "C",
+    ALTER COLUMN "name" TYPE text COLLATE "C",
+    ALTER COLUMN "_extra" TYPE text COLLATE "C";
+  ```
+
+  Or generate the statements:
+
+  ```sql
+  SELECT format('ALTER TABLE %I %s;', table_name,
+           string_agg(format('ALTER COLUMN %I TYPE text COLLATE "C"', column_name), ', ' ORDER BY ordinal_position))
+  FROM information_schema.columns
+  WHERE table_schema = current_schema() AND data_type = 'text'
+    AND collation_name IS DISTINCT FROM 'C' AND table_name IN ('users', 'orders')
+  GROUP BY table_name;
+  ```
+
+- **The library finds a model's table only in `current_schema()`.** Provisioning, migrations and
+  `hasModel` look for the table, its columns and its indexes only in `current_schema()`, which is where an
+  unqualified `CREATE TABLE` puts it. A table of the same name in another schema (Supabase's `auth.users`)
+  no longer stops the model's table from being created. Check your `search_path`: if `current_schema()` is
+  not the schema that holds your tables, the library now creates new, empty tables in `current_schema()`,
+  and they shadow yours. That happens when a schema named after the role exists ahead of `public` in
+  `"$user", public`. `SELECT current_schema();` must name the schema that holds the tables; if it doesn't,
+  put that schema first (`ALTER ROLE app SET search_path = public`, or `options=-c search_path=public` in
+  the connection string).
+- **JSON-path filters compile to `->` chains.** `eq`/`inList` on a dotted path into `embedded()` or the
+  `_extra` overflow, and to-one relation filters, compile to `("col"::jsonb -> 'a' -> 'b')` instead of
+  `("col"::jsonb #> '{a,b}')`. Results are the same. An expression index you built on the `#>` form no
+  longer serves these filters; recreate it on the new form:
+
+  ```sql
+  CREATE INDEX comments_post ON "comments" ((("_extra"::jsonb -> 'post')));
+  ```
+
+- **`mod()` no longer calls `trunc()`.** The `%` value expression truncates with a CAST to bigint,
+  corrected toward zero. Results are unchanged while |a / b| < 2^63; past that the query fails with
+  "bigint out of range" (before, it returned a remainder that was already wrong).
+- **Long IN lists bind as one array.** A list over 1,000 values compiles to `= ANY($n)` with one
+  array-literal parameter. The first such query on a backend runs one catalog probe (the one ALTERs use)
+  to rule out pg-mem, which keeps a placeholder per value.
+
+### MySQL
+
+- **MySQL 8.0.17 or later is required** (8.0.13 for functional key parts, 8.0.17 for
+  `utf8mb4_0900_bin`). MariaDB is not supported: it has neither the collation (its equivalent is
+  `utf8mb4_nopad_bin`) nor functional key parts.
+- **`text()` columns are `LONGTEXT`.** They were `TEXT`, which holds 65,535 bytes (as few as 21,846 CJK
+  characters): strict mode refused a longer value with "Data too long for column", and a non-strict session
+  cut it silently. New tables and added columns are `longtext`; existing columns stay `TEXT` until altered
+  (below). A `retypeField` from `text` to `json`/`scalar` no longer alters the column, because both are
+  `longtext` now, so on an older table it leaves the column `TEXT`: alter it as below.
+- **Tables are `COLLATE=utf8mb4_0900_bin`** (binary, NO PAD) instead of `utf8mb4_bin` (PAD SPACE). A
+  trailing space is now significant in `=`, `IN`, `NOT IN`, `!=`, unique keys, `GROUP BY`, `ORDER BY` and
+  the uuid key, as on every other engine: `eq("label", "blue")` no longer matches `"blue "`, and two records
+  whose uuids differ only by a trailing space are two rows (before, the second write overwrote the first).
+  Existing tables keep `utf8mb4_bin`, and so the old behaviour, until converted; a column `ADD COLUMN`
+  adds to such a table takes the table's collation.
+- **The uuid column is `varchar(255)`** (was `varchar(64)`), and so is the `name` key of
+  `_object_repository_migrations`. A caller-chosen uuid of 65 to 255 characters is now stored; one over 255
+  is still refused, on MySQL only. Existing tables keep `varchar(64)` until altered.
+- **A unique index over a text-backed column enforces the whole value.** It was a `(255)` prefix index,
+  which refused two different values sharing their first 255 characters. It is now keyed on the prefix,
+  which lookups still use, and on `CAST(UNHEX(SHA2(col, 256)) AS BINARY(32))`, a functional key part.
+  Columns sharing one index split InnoDB's 3072-byte key evenly: a unique key over three text columns gets
+  248-character prefixes, a plain index over four gets 192. A retype migration that rebuilds an index
+  keeps its parts and adds the hash for the retyped column. Provisioning finds an existing unique index by
+  name and keeps it, so an older table keeps its prefix-only index until it is rebuilt (below).
+- **The upgrade, per table the library created.** One statement converts the collation, widens the uuid
+  key and every `text()` column, and rebuilds each prefix-only unique index. Rows that differ only by
+  trailing spaces could not have been written before, so the conversion finds no duplicates:
+
+  ```sql
+  ALTER TABLE `wp_posts`
+    CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin,
+    MODIFY COLUMN `uuid` varchar(255) COLLATE utf8mb4_0900_bin NOT NULL,
+    MODIFY COLUMN `post_content` longtext COLLATE utf8mb4_0900_bin,          -- each text() column
+    DROP INDEX `wp_posts_post_name`,                                          -- each unique index over text
+    ADD UNIQUE INDEX `wp_posts_post_name` (`post_name`(255), (CAST(UNHEX(SHA2(`post_name`, 256)) AS BINARY(32))));
+  ```
+
+  A compound unique index keeps its columns in order, each text column with its prefix, followed by one
+  hash part per text column: `(a(255), n, (CAST(UNHEX(SHA2(a, 256)) AS BINARY(32))))`. To list the tables
+  and indexes that need this:
+
+  ```sql
+  SELECT table_name, column_name, column_type, collation_name FROM information_schema.columns
+   WHERE table_schema = DATABASE()
+     AND (data_type = 'text' OR collation_name = 'utf8mb4_bin' OR (column_name = 'uuid' AND character_maximum_length = 64));
+  SELECT table_name, index_name, column_name, sub_part FROM information_schema.statistics
+   WHERE table_schema = DATABASE() AND non_unique = 0 AND sub_part IS NOT NULL;
+  ```
+
+  `MODIFY` and `CONVERT` copy the table. Run them in a maintenance window, or with an online
+  schema-change tool.
+- **Migrations: `dropField`/`renameField` of a `text()` column covered by a unique index works.** MySQL
+  refuses to drop or rename a column a functional key part reads, so on MySQL it is one `ALTER TABLE` that
+  drops the indexes whose hash key part reads the column and, for a rename, re-adds them over the new
+  name. A dropped column's unique index is dropped whole, as on Postgres, not narrowed to its other
+  columns.
+
+### SQLite / D1
+
+- **A boolean in a set-based write works.** `patch`, a conditional `patch`, `patchWhere` and `upsert`
+  setting a `boolean()` field threw "Provided value cannot be bound to SQLite parameter N". They now store a
+  JSON boolean, the same as `save()`. No data changes.
+- **Native writes use `RETURNING` (SQLite 3.35+) and emit change events.** `patch`, `patchWhere` and
+  `upsert` end with `RETURNING uuid, data` and emit a `saved` event per record written, with the record as
+  stored, just as `persist()` does. Live queries re-run and other managers' caches refresh after these
+  writes; listeners on `backend.changes(...)`, including transport fan-out, see the extra events.
+  node:sqlite, current better-sqlite3 and D1 support `RETURNING`; a custom `SqliteDatabase` driver must run
+  `all()` on an `UPDATE … RETURNING` or `INSERT … RETURNING` statement.
+- **IN lists bind as one parameter.** An IN list compiles to `IN (SELECT value FROM json_each(?))` with
+  one JSON parameter, and a filter across a to-many relation to one `EXISTS` over `json_each`. D1 caps one
+  string value at 2 MB, which is about 50,000 uuids.
+- **`SQLiteBackend.registerModel(model, indexes, fields)` records the field types.** Called without
+  `fields` (direct backend use outside a `RepositoryManager`), `sum`/`avg`/`min`/`max` reduce in memory
+  instead of in SQL, with the same result.
+
+### Mongo
+
+- **Writes wait for the model's index build, and fail while it fails.** `persist`, `patch`, `patchWhere`
+  and `upsert` on a model wait for the indexes `define()` started building, as the SQL backends wait for
+  their table. A build that fails fails every write to that model with its cause, and the next write tries
+  the build again. Causes include duplicates already stored under a declared unique index, or an index
+  refused as described here. Before, such writes went through without the index. Run `await orm.ready()`
+  against a copy of production before deploying. To find duplicates for a unique index over `(a, b)`:
+
+  ```js
+  db.<model>.aggregate([{ $group: { _id: { a: "$a", b: "$b" }, n: { $sum: 1 } } }, { $match: { n: { $gt: 1 } } }])
+  ```
+
+- **A persist of several records is all or nothing.** On a replica set or a sharded cluster (Atlas
+  included) it runs as one multi-document transaction; this needs the driver's `Db`, whose `client` starts
+  the session, and transaction limits apply (the 60 s `transactionLifetimeLimitSeconds`).
+  `new MongoBackend(db, identity, { transactions: false })` turns it off. On a standalone server the
+  backend reads the touched documents first and, when a write fails, puts back what the persist wrote
+  before rethrowing: one extra read per collection for each persist of more than one record, not
+  isolated, and a concurrent write to the same records can be overwritten by the undo. A failed undo
+  throws the new `MongoRestoreError` (exported from `object-repository/mongo`), with `cause` and
+  `restoreError`.
+- **TTL indexes expire documents.** A `date()` is stored as epoch ms, which Mongo's TTL monitor never
+  expires by, so the backend keeps a BSON date copy of each TTL field under the reserved top-level field
+  `__ttl` and builds the TTL index over `__ttl.<field>`. Reads never return it.
+  - Before deploying, drop each TTL index an earlier release built (`db.<model>.dropIndex("<name>")`):
+    otherwise provisioning reports a name conflict, and writes to that model fail until you drop it.
+  - Existing documents get the copy only when they are next written. To expire them on schedule, fill it
+    in once (a migration `addIndex` with `ttlSeconds` does the same). **Documents older than `ttlSeconds`
+    are deleted within about a minute of the fill-in, so check `ttlSeconds` first.**
+
+    ```js
+    db.<model>.updateMany({ <field>: { $type: ["double", "int", "long", "decimal"] } },
+      [{ $set: { "__ttl.<field>": { $toDate: { $toLong: "$<field>" } } } }])
+    ```
+
+  - Every process that writes the model must run this release with the TTL index declared, or its writes
+    leave the copy stale. Deletions by the TTL monitor are not announced on the change feed. A TTL index
+    over several fields, or over a field not declared `date()`, is refused (it never expired anything).
+- **Partial indexes (`where`).** `where: isNotNull(x)` now builds; it never did. A predicate a partial
+  index can't hold is refused by name: `neq`, `not`, `notInList`, `exists(x, false)`, `size`, text matches,
+  `any`, value-expression comparisons. (The server refused these before too, but writes went on without
+  the index.) A unique index with `where` now skips null and absent keys, as a plain one does; one an
+  earlier release built with the bare filter is kept as it is, so explicit nulls still collide there until
+  you drop it and it is rebuilt. `$in`, `$or` and nested `$and` in a partial filter need MongoDB 6.0 or
+  later.
+- **Native writes emit change events and make more round trips.** `patch`, `patchWhere`, a conditional
+  patch and `upsert` emit a `saved` event per record written, with the record as stored. `patch` reads the
+  document back after writing. `patchWhere` reads the matching keys first, then updates only those keys,
+  10,000 at a time, and reads them back; a document that starts matching the filter between the read and
+  the update is not changed, as if the patch had run first, and a `patchWhere` that matches nothing sends
+  no update. `upsert` reads the key it would update before writing, and reads the result back. A
+  migration's `dropField` is still one `updateMany`, with no events.
+- **Date bucketing works near the epoch.** `year`/`month`/`dayOfMonth`/`dayOfWeek`/`hour`/…/
+  `dateToString` compile to `{ $toDate: { $toLong: x } }`. Before, any aggregate, filter or computed patch
+  failed if one record held a date between 1969-12-07T03:28:36.352Z and 1970-01-25T20:31:23.647Z ("Unsupported
+  conversion from int to date"). A MongoDB-compatible service must support `$toLong`.
+- **`sum`/`avg`/`min`/`max` see only numbers.** Each accumulator is wrapped in a `$type` guard (MongoDB
+  3.4+); `$min`/`$max` no longer return a string.
+
+### IndexedDB
+
+- **Filters that used to throw `DataError` scan instead.** That covers `eq`, ranges, `between` and
+  `count()` on an indexed field when the comparand isn't an IndexedDB key (a boolean, null or object), and
+  `between` with its ends reversed. IndexedDB never puts a record with a boolean value into an index, so
+  `boolean({ index: true })` can't speed up a query there; declaring it is now harmless.
+- **A string bound with a code unit at or above U+D800 scans.** IndexedDB orders index keys by UTF-16 code
+  unit; the reference now orders by code point, and the two disagree only above U+D800, so such a bound
+  takes no index range.
+- **A partial unique index is rebuilt non-unique on the next open** and checked inside each write
+  transaction (see [Unique indexes](#unique-indexes)). Nothing to run.
+
+### pg-mem (tests)
+
+- Relation filters, dotted-path filters and `mod()` run on pg-mem instead of failing to parse, or failing
+  with `trunc(float) does not exist`. A partial unique index there is an expression index (`CASE WHEN …
+  END` key parts), because pg-mem answers queries from a real partial index wrongly. Defects that remain,
+  in pg-mem only: its jsonb equality treats `0`, `false`, `""` and `null` as equal, so a JSON-path
+  `eq`/`inList` on one of those values also matches the others; it computes `bigint - double precision`
+  with the operands swapped (a `sub()`, or a `mod()` mixing `integer()` and `float()` operands); it orders
+  strings by UTF-16 code unit; and `col IS NOT NULL AND (col IS NULL OR col NOT IN (…))` on an indexed
+  column returns nothing (zammad-13).
+
+### Custom backends and dialects
+
+- **`transaction()`, `migrate()` and `rollback()` (and `runMigrations` / `rollbackMigrations`) throw on a
+  backend with no interactive `transaction()` that lacks `discardPending()`.** Implement it to drop the
+  queued writes, and forward it through any decorator. `changes()` must report every write the backend
+  itself commits: a no-op feed leaves the Repository's caches stale after its own writes. `SyncBackend`
+  now has `discardPending()`; `RemoteBackend` over a transport without `subscribe` reports its own
+  persisted writes to local listeners.
+- **`UpsertingBackend`: `setOnInsert` carries the whole inserted record** (uuid, seeded fields, defaults,
+  null/[] relations) and never repeats a field of `set`. Insert `{ ...setOnInsert, ...set }`.
+- **A native write emits a `saved` event per record it wrote** (`PatchingBackend.patch`, `patchMany`,
+  `UpsertingBackend.upsert`), carrying the record as stored.
+- **Unique-key toolkit (root export).** New `uniqueKeySpecs()`, which returns each key with its
+  predicate, plus `uniqueScope()`, `inUniqueScope()` and the type `UniqueKeySpec`. `uniqueKey()` and
+  `sameBatchConflict()` accept a spec as well as a bare field list. `uniqueKeySets()` is deprecated: a
+  backend built on it still enforces a partial index on every record, so switch to `uniqueKeySpecs`.
+- **`SqlDialect`.** `createIndex(model, name, keys, unique, columnTypes?, where?, keyed?)`: `keys` is
+  `IndexKey[]` (a column name, or `{ column, path }` for a JSON key part), and `where` (the predicate with
+  literals inlined) and `keyed` make it a partial index. New members: `maxIdentifierLength`, `jsonKey`,
+  optional `anyOf` and `collation`. A custom dialect built as `{ ...postgresDialect, … }` inherits
+  `collation`; on pg-mem only, its `withoutCollation()` hands back the stock collation-free Postgres
+  dialect for ALTERs. `truncate(sql)` keeps its signature. `lowerToSql` takes an optional fifth
+  parameter, `keyedPartial`; `compileAggregate` takes the column types.
+- **Mongo.** `MongoDatabase` gains optional `client` and `command`, and `MongoCollection.bulkWrite` an
+  optional `options` argument; a custom wrapper should pass `options.session` through.
+  `MongoBackend.registerModel` takes the model's `FieldSpec[]` as a third argument.
 
 ## New, opt-in
 
@@ -136,6 +731,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   page with its progress marker.
 - On the wire, the `migrationState` method (applied migrations, stripped down to their renames and
   drops) for clients behind `RemoteBackend`.
+- `MongoBackendOptions.transactions` and `MongoRestoreError` (see [Mongo](#mongo)); the types
+  `Comparand`, `GroupKey` and `GroupedRow`; the unique-key toolkit `uniqueKeySpecs`, `uniqueScope`,
+  `inUniqueScope` and `UniqueKeySpec`; `SyncBackend.discardPending()`.
 - Optional backend capabilities, for custom backends only:
   - `MigrationLoweringBackend` (`lowerMigrationOp`, `lowerMigrationOpRecorded`, `previewMigrationOps`)
   - `LeasingBackend`

@@ -49,23 +49,28 @@ const peter = users.createInstance({ name: "Peter", age: 35 }); // peter.age: nu
 users.save(peter);
 await users.persist();
 
-// insert-or-update by a key (setOnInsert applies only on insert):
-await users.upsert(eq("name", "Peter"), { set: { age: 36 }, setOnInsert: { name: "Peter" } });
+// insert-or-update by a key. A new record is the match's equality fields + setOnInsert + set
+// (set wins), built like createInstance (defaults filled; setOnInsert may carry a uuid / createdAt):
+await users.upsert(eq("name", "Peter"), { set: { age: 36 } });
 
-// atomic writes: everything the callback queues commits together (a real DB transaction on
-// SQLite / Postgres / MySQL), or rolls back and re-throws — nothing is persisted:
+// atomic writes: everything the callback queues commits together, or rolls back and re-throws —
+// nothing is persisted. A real DB transaction on Postgres / MySQL (and a multi-document transaction on
+// a Mongo replica set); elsewhere one atomic flush of the transaction's own unit of work, kept apart
+// from concurrent transactions:
 await orm.transaction(async () => {
   users.save(users.createInstance({ name: "Ada", age: 36 }));
   users.save(users.createInstance({ name: "Grace", age: 45 }));
 });
 
-// interactive: the `tx` scope's repositories read/write on the transaction's own connection, so a
-// write you persist mid-callback is visible to the next read — before commit:
+// interactive (Postgres / MySQL): the `tx` scope's repositories read/write on the transaction's own
+// connection, so a write you persist mid-callback is visible to the next read — before commit. On the
+// batching backends a `tx` persist() is held until the callback returns. Write through `tx.repository()`
+// where requests run concurrently: outer repositories share the backend's queue.
 await orm.transaction(async (tx) => {
   const accounts = tx.repository<typeof users>("User");
   const ada = (await accounts.all().filter(eq("name", "Ada")).list())[0]!;
   accounts.save({ ...ada, age: ada.age + 1 });
-  await accounts.persist(); // now visible to the next read in this tx; atomic on commit
+  await accounts.persist(); // Postgres/MySQL: visible to the next read in this tx; atomic on commit
 });
 
 const adults = await users.all().filter(gt("age", 18)).sort("age").list();
@@ -112,7 +117,7 @@ orm.define({
   properties: {
     handle:  text({ unique: true, schema: z.string().min(3) }),
     tier:    text({ schema: z.enum(["free", "pro"]) }), // model type is "free" | "pro", validated on write
-    age:     integer({ index: true }),
+    age:     integer({ index: true }), // a safe integer (|n| ≤ 2^53 − 1): larger values are refused
     balance: float({ default: 0 }),      // fills an absent field (a `() => …` factory works too)
     role:    text({ required: true, default: "member" }), // required at save; the default satisfies it
     active:  boolean(),
@@ -131,13 +136,27 @@ orm.define({
       ])
     )
   },
-  // model-level indexes: compound, unique, TTL, text, partial (built per backend's capabilities)
+  // model-level indexes: compound, unique (also over a relation or an embedded field's dotted path),
+  // partial unique, TTL and text (Mongo)
   indexes: [
     { fields: ["handle", { path: "createdAt", descending: true }], unique: true },
-    { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 } // Mongo TTL
+    // partial unique: only the records `where` matches hold the key (two "free" accounts may share a
+    // billing id); refused at ready() where the engine can't express the predicate
+    { name: "paid_billing", fields: ["billing.customerId"], unique: true, where: eq("tier", "pro") },
+    // Mongo TTL over one date() field (kept as a BSON date copy in the reserved `__ttl` field); the
+    // other engines build no index and expire nothing
+    { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 }
   ]
 });
 ```
+
+Every engine holds a value to the same rules: `integer()` is a safe integer, `text()` (and a string or
+key inside `array()`/`embedded()`) can't contain U+0000, and a computed write (`inc`, `mul`, a value
+expression) is checked against the field's schema like a literal. `define()` refuses property names a
+store keeps for itself — `uuid`, `_extra`, `_id`, `__ttl`, `_version`, `_deleted`, `_fieldVersions` (in any case)
+— and names containing `.` or starting with `$`. `Model<typeof repo>` names the row type of every
+`define` overload, `timestamps`/`softDelete` included, and `softDelete: { field: "deleted_at" }` types
+the marker under that name.
 
 ## Querying
 
@@ -154,7 +173,7 @@ let p = await users.all().sort("age").page({ limit: 20 });
 while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.nextCursor });
 
 // advanced pipeline (typed; runs in memory, pushed down where the backend supports it)
-await users.patch(id, { total: mul(field("price"), field("qty")) }); // computed write, server-side (a bare value expression is a `setExpr`; `op.set(…)` is the explicit form)
+await users.patch(id, { total: mul(field("price"), field("qty")) }); // computed write, server-side (a bare value expression is a `setExpr`; `op.set(…)` is the explicit form), checked against the field's schema like a literal — `div` into an integer() is refused; integer division is `div(sub(x, mod(x, n)), n)`
 await users.all().count();
 await users.all().filter(gt("age", 30)).select({ name: true, age: true });   // typed projection → { name: string; age: number }[]
 await users.all().aggregate((a) => ({ adults: a.sum(cond(cmp(field("age"), ">=", 18), 1, 0)) })); // cond/switch
@@ -164,6 +183,9 @@ await users.all().groupBy("city", (a) => ({ headcount: a.count(), distinctNames:
 await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() })); // time buckets
 await users.all().groupByExpr(dateToString(field("createdAt"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ n: a.count() })); // tz-aware
 await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ paymentNo: w.rowNumber(), rank: w.rank() })); // OVER(...)
+// group keys are the field's runtime value on every engine (a Date for date(), codecs decoded); a
+// relation key is the related record's uuid (GroupKey types it string | null — load with getMany)
+await comments.all().groupBy("post", (a) => ({ n: a.count() }));
 
 // escape hatch for what the compiler can't express — runs through the ORM's own connection/pool,
 // not the bare driver. SQL backends take { sql, params }; Mongo takes { collection, pipeline }.
@@ -386,8 +408,10 @@ const updated = await wallets.patch(id, { used: inc(n) }, { where: lte("used", c
   and SQLite/D1**. Mongo, Postgres/MySQL, IndexedDB, `SyncBackend` and `MultiWriteBackend` would overwrite
   on conflict, so `create` **throws** there; use `save` or `upsert` instead.
 - **Conditional `patch(uuid, spec, { where })`** is atomic (guard and write are one `UPDATE ... WHERE`)
-  only on backends with `patchMany`. Elsewhere it is read-then-write: correct, but not atomic against
-  another writer.
+  only on backends with `patchMany`, and only as long as each computed op's result is provably valid for
+  its field's built-in type (integer arithmetic into `integer()`, arithmetic into `float()`, text into
+  `text()`). Other computed writes, and every patch elsewhere, are read-then-write: correct, but not atomic
+  against another writer.
 - **`patchWhere` returns the number of records the store actually changed**, not the number matched.
 - **Unique violations on SQLite/D1** are mapped to `UniqueConstraintError` (exported from the core entry).
 - **`new SQLiteBackend(db, { ensureSchema: false })`** for when migrations own the schema: no
@@ -407,6 +431,28 @@ are pinned by live-engine tests (`src/backends/sqlIntegration.test.ts`) so any c
   unique field collides with a *different* row is rejected on both. (MySQL's `INSERT … ON DUPLICATE
   KEY UPDATE` fires on every unique key, so `persist()` doesn't use it there: new uuids are plainly
   inserted and existing ones updated by uuid.)
+- **MySQL 8.0.17 or later** (functional key parts, `utf8mb4_0900_bin`); MariaDB is not supported. A
+  uuid longer than 255 characters is refused on MySQL only.
+- **Postgres text columns are `COLLATE "C"`**, so text sorts and compares by code point as on every other
+  engine. Tables created by an earlier release keep the database collation until altered (see
+  `docs/UPGRADING.md`).
+- **A unique index over an `array()` field is refused on Mongo**, which would enforce it per element;
+  every other engine compares the whole array. A partial index's `where` takes only what a Mongo
+  `partialFilterExpression` can hold there, and only what compiles to SQL over the model's columns on
+  Postgres/MySQL; anything else is refused at `ready()`.
+- **Computed patches on SQLite and Mongo** run as one native update only when the result is sure to pass
+  the field's schema; otherwise they are read, computed and checked in JS (not atomic against another
+  writer, as on Postgres/MySQL). The results are the same either way.
+- **Ranges, sorts and value expressions over a `scalar()`, `array()` or `embedded()` column** are
+  evaluated in memory on Postgres/MySQL (their stored form is JSON text), as are `sum`/`avg`/`min`/`max`
+  over an operand not provably numeric.
+- **Float `sum`/`avg`** are compensated on every engine. On Postgres/MySQL each group's values are summed
+  in JS (on MySQL a group's values must fit `max_allowed_packet`); Mongo's own `$sum`/`$avg` can differ in
+  the last bit on near-tie inputs.
+- **IN lists have no length limit**: SQLite/D1 bind one as a single `json_each` parameter (D1 caps one
+  string at 2 MB, about 50,000 uuids), Postgres binds one over 1,000 values as an array.
+- **On Mongo, `eq(arrayField, [x])`** also matches a stored array that holds `[x]` as an element (nested
+  arrays only). pg-mem (a test engine) orders strings by UTF-16 code unit, not code point.
 
 ## Commands (task-based RPC)
 
@@ -521,9 +567,9 @@ decorators, in-process / HTTP+SSE / WebSocket transports, and an advanced query 
 a remote `groupBy` reduces on the server and only the summary rows cross the wire.
 
 Filters on **dotted paths into embedded objects** (in the `_extra` overflow) also push down, to
-type-exact JSON extraction (`jsonb #>` / `JSON_EXTRACT`) — verified against real Postgres 16 and
-MySQL 8 (`sqlIntegration.test.ts`, gated on `PG_URL`/`MYSQL_URL`) so it never diverges from the
-in-memory reference. So do to-one relation-reference filters and the `isNull`/`isNotNull` predicate
+type-exact JSON extraction (a `->` chain on Postgres, which pg-mem also runs; `JSON_EXTRACT` on MySQL) —
+verified against real Postgres 16 and MySQL 8 (`sqlIntegration.test.ts`, gated on `PG_URL`/`MYSQL_URL`)
+so it never diverges from the in-memory reference. So do to-one relation-reference filters and the `isNull`/`isNotNull` predicate
 (→ `IS [NOT] NULL`).
 
 Also implemented, mostly as opt-ins that keep the default behaviour unchanged: **dirty / field-level
@@ -532,7 +578,8 @@ change tracking** (`save()` writes only the changed columns/fields), **soft dele
 `IS NULL`, with `includeDeleted()` / `restore()` / a hard-delete hatch), **computed / virtual
 fields** (`computed()`), **seeding factories** (`defineFactory` + `sequence`), an opt-in **pre-write
 unique check** (`{ uniquePreCheck: true }` → a friendly `UniqueConstraintError` on SQL/Mongo), MySQL
-`TEXT` columns with index-prefix lengths (no more `varchar(255)` truncation), and opt-in
+`LONGTEXT` columns in `utf8mb4_0900_bin` tables (NO PAD: trailing spaces count) whose unique indexes key
+a `(255)` prefix plus a SHA-256 of the whole value, and a `varchar(255)` uuid key, and opt-in
 **field-level sync** (`SyncBackend({ fieldLevel: true })` — concurrent edits to different fields of a
 record merge instead of clobbering).
 

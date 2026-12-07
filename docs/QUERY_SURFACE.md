@@ -22,6 +22,11 @@ ORM and replayed as tests.
    Fixed by normalising a `Date` comparand to `.getTime()` at AST construction, so every backend and
    the reference compare the same numeric form. (`Date` was never a valid `JsonValue` in the AST
    anyway.)
+3. **A comparand of the wrong JSON type** (`eq("count", "5")` on an `integer()`) was coerced by the SQL
+   engines and matched type-exactly by the reference. `preprocessWhere` now folds it to the reference's
+   answer before the query reaches a store: `=`, ordering and `between` match nothing, `!=` matches every
+   row, and mistyped `inList`/`notInList` members are dropped. The builders' types accept a `Date`
+   (`Comparand`).
 
 ## Supported — the app's bread-and-butter runs unchanged
 
@@ -66,12 +71,15 @@ document-reshaping and relational stages: `$lookup` (incl. `let`+`pipeline`+`$ex
 **Native path:** the ORM has `groupBy`/`groupByMany`/`select`/relations, but no join/facet/pipeline-
 expression surface. This is the largest area a Mongo-heavy analytics app can't port as-is.
 
-### 2. Implicit array-element semantics — CLOSED for equality ✅
+### 2. Implicit array-element semantics — CLOSED ✅
 Mongo's `{ tags: 'vip' }` matches a document whose `tags` **array contains** `'vip'`. Now handled: a
 scalar `eq`/`!=` against a declared `array()` field is schema-rewritten to a membership (`contains`)
 check in `preprocessWhere` (benefits native queries and the Mongo facade; scalar fields untouched, so
-their equality still pushes down). Still open: `$in`/`$nin` against an array field (match if any element
-is in the list) and array-value exact match.
+their equality still pushes down). `$in`/`$nin` on an `array()` field mean the `or` of the member
+`eq`s: a scalar member is membership, an array member the whole array. Array-value exact match is closed
+too: `eq(field, [...])` compares arrays (and subdocuments) exactly, in order and type-exactly, on every
+engine (`jsonEqual`). Residual: on Mongo `$eq` with an array also matches a stored array holding that
+array as an element (nested arrays only).
 
 ### 3. Nested *filters* into a subdocument — CLOSED via `embedded()` ✅
 A field declared `json()` is stored as an opaque string, so a dotted path can't traverse into it. The
@@ -101,13 +109,15 @@ blob. **Needs:** array patch ops over JSON arrays, or an object-array property t
 (char-class disjunction search), `$where`. These throw loudly (by design — the facade refuses to guess).
 
 ### 8. Runtime concerns outside the query language
-- **TTL indexes** are declared (`ttlSeconds`) but nothing sweeps expired rows on the non-Mongo
+- **TTL indexes** expire documents on Mongo (the backend keeps a BSON date copy of the `date()` field
+  under `__ttl` and builds the TTL index over it), but nothing sweeps expired rows on the other
   backends — sessions and any expiring token collection rely on TTL deletion for correctness.
 - **Heterogeneous `_id` types** per collection — the ORM keys everything by a single string `uuid`;
   fine, but `_id`→`uuid` isn't mapped by the facade, so `{ _id: x }` filters don't hit the identity
   field (use `uuid`).
-- **Transactions** need a transactional backend; the Mongo target isn't one, so interactive
-  transactions aren't available there.
+- **Transactions** on Mongo batch: a write-batched unit commits as one flush, which is a
+  multi-document transaction on a replica set (all or nothing, undone on failure on a standalone
+  server), but it isn't interactive — no read-your-writes inside the callback.
 - Not chased (rare in this class of app): `distinct` at scale, change streams/`watch`, runtime `$text`,
   geo, collation, `hint()`, `$graphLookup`, `arrayFilters`.
 

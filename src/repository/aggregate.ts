@@ -15,9 +15,10 @@ import type { AggregateOp } from "../core/QueryPlan.ts";
  * both evaluate — so they produce identical numbers. (It has no `reduce` of its own: reducing hydrated
  * instances read a `Date` as a non-number and a codec'd field in its runtime form.)
  *
- * Null handling matches SQL/Mongo: non-numeric / missing values are ignored by sum/avg/min/max
- * (avg divides by the count of numeric values), and an empty — or all-null — input reduces to 0.
- * `count` counts rows regardless of value (like `COUNT(*)` / `$sum: 1`).
+ * Null handling is the reference's (`aggregateReduce.ts`), which every push-down holds to: non-numeric
+ * / missing values (text, booleans, null) are ignored by sum/avg/min/max (avg divides by the count of
+ * numeric values), and an empty — or all-null — input reduces to 0. `count` counts rows regardless of
+ * value (like `COUNT(*)` / `$sum: 1`).
  */
 // `T` is the model the `Aggregators<T>` factory checked the field names against.
 export interface AggregateExpr<T> {

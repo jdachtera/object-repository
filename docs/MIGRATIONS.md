@@ -330,8 +330,11 @@ is never silently applied to a record twice. A page that failed part way is disc
 whatever persists next.
 
 Where a single persist is atomic (in-memory, IndexedDB, MySQL), each page is persisted together with its
-marker, and a resume is exact. Where it isn't (Mongo writes each collection separately, and a journal
-kept in another store can't share the page's flush), the marker is written after the page lands. For
+marker, and a resume is exact. Where it isn't promised (Mongo, and a journal kept in another store, which
+can't share the page's flush), the marker is written after the page lands. Mongo's persist is now all or
+nothing on its own (a multi-document transaction on a replica set, undone on failure on a standalone
+server), so a page lands whole there, but its capabilities still don't promise a shared flush, so its
+marker follows it. For
 most operations re-applying that one page is harmless. Two are not safe to apply twice: a `transform`,
 and a `retypeField` to `json` (the JSON text would be quoted again). Before each page of those, the page
 is marked in flight. A run that resumes onto an in-flight page stops with `MigrationInterruptedError`,
@@ -395,8 +398,9 @@ Stated plainly, because a safety mechanism you misunderstand is worse than none.
 10. **A record loaded before a rename is rolled back.** After `rollback()` of a rename, an instance
     the process loaded before it still holds the renamed field, and its next save writes it back next
     to the restored one. Reload records after a rollback.
-11. **MariaDB.** The supported MySQL target is MySQL 8. MariaDB's text protocol renders a `DOUBLE`
-    with 15 significant digits, so a float needing more is rounded on every read — migration or not.
+11. **MariaDB.** The supported MySQL target is MySQL 8.0.17 or later (functional key parts,
+    `utf8mb4_0900_bin`). MariaDB has neither, and its text protocol renders a `DOUBLE` with 15
+    significant digits, so a float needing more is rounded on every read — migration or not.
 
 12. **Older builds writing a retyped field during a window.** A widening `retypeField` in a versioned
     migration runs at the expand, while older builds still write the old type. SQL converts what they

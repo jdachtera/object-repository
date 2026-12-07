@@ -111,12 +111,14 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       not a conflict). Covers column/index-backed unique keys; not a lock (the DB index stays the
       backstop for a racing insert). Closes the MySQL secondary-unique divergence when enabled (verified
       on live Postgres 16 / MySQL 8). (`uniquePreCheck.test.ts`.)
-- [x] **MySQL column-type tuning.** `text` columns are now real MySQL `TEXT` (no silent `varchar(255)`
-      truncation of long strings); an index over a TEXT-backed column gets a `(255)` key-length prefix
-      (auto-provisioner supplies column types; the migration builder's `createIndex` gains an opt-in
-      `columnTypes` arg). The uuid / `_object_repository_migrations` primary keys use a bounded identifier type so they
-      stay directly indexable. Verified on live MySQL 8 (a 5000-char value round-trips; an indexed TEXT
-      column builds with `Sub_part` 255).
+- [x] **MySQL column-type tuning.** `text` columns are `LONGTEXT` (no silent `varchar(255)`
+      truncation, and no 64 KB `TEXT` cap); tables are `COLLATE=utf8mb4_0900_bin` (binary, NO PAD, so a
+      trailing space counts). An index over a TEXT-backed column gets a key-length prefix (255, split
+      evenly within InnoDB's 3072-byte key when several share one), and a unique one also keys
+      `CAST(UNHEX(SHA2(col, 256)) AS BINARY(32))`, so it enforces the whole value (auto-provisioner
+      supplies column types; the migration builder's `createIndex` gains an opt-in `columnTypes` arg).
+      The uuid / `_object_repository_migrations` primary keys are `varchar(255)`. Needs MySQL 8.0.17+.
+      Verified on live MySQL 8.
 - [x] **Field-level sync deltas (opt-in).** `new SyncBackend({ fieldLevel: true })` makes concurrent
       edits to *different* fields of the same record both survive (per-field last-write-wins), instead of
       the whole higher-versioned record clobbering the other. `SyncChange` carries an optional
@@ -150,7 +152,7 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       `array()`, not stringified like `json()`), so its fields are reachable by a dotted path in
       filters and sorts — `eq("subscription.customerId", id)`, `eq("subscription.details.status",
       "active")`. Traverses in memory (`getPath`), pushes down to a JSON extraction on the columnar
-      Postgres/MySQL backends (`("col"::jsonb #> '{a,b}') = ?::jsonb` / `JSON_EXTRACT`, verified on
+      Postgres/MySQL backends (`("col"::jsonb -> 'a' -> 'b') = ?::jsonb` / `JSON_EXTRACT`, verified on
       live Postgres 16 and MySQL 8, `sqlIntegration.test.ts`), `json_extract` into the SQLite blob,
       and a real subdocument on Mongo. Closes a pervasive filter shape (webhook/settings code that
       filters deep dotted paths into a subdocument); `json()`
@@ -216,12 +218,13 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       scope to one key).
 - [x] **Nested-path push-down (SQL) + real-DB test harness.** A dotted filter into an embedded object
       in the `_extra` overflow (`eq`/`$in` of a scalar) now compiles to a **type-exact** JSON extraction
-      — Postgres `("_extra"::jsonb #> '{a,b}') = ?::jsonb`, MySQL `JSON_EXTRACT(_extra, '$.a.b') =
+      — Postgres `("_extra"::jsonb -> 'a' -> 'b') = ?::jsonb`, MySQL `JSON_EXTRACT(_extra, '$.a.b') =
       CAST(? AS JSON)` — instead of scanning. Scoped to the parity-safe cases (undeclared/embedded head,
       scalar `=`/`$in`); declared/opaque columns, comparators, `nin`, and null values still scan, so it
       never diverges from the in-memory reference. Verified against **real Postgres 16 and MySQL 8**
-      (`sqlIntegration.test.ts`, gated on `PG_URL`/`MYSQL_URL`) matching the reference row-for-row — the
-      type-exact `jsonb #>` operators pg-mem can't run. Closes the tooling blocker that had deferred it.
+      (`sqlIntegration.test.ts`, gated on `PG_URL`/`MYSQL_URL`) matching the reference row-for-row. pg-mem
+      now parses the `->` chain too, but its jsonb equality isn't type-exact for falsy values (`0`,
+      `false`, `""` and `null` compare equal there). Closes the tooling blocker that had deferred it.
 - [x] **Mongo query-language facade (migration on-ramp).** `object-repository/compat/mongo` — `parseMongoFilter`
       (the inverse of the Mongo compiler) maps MongoDB filter syntax onto the portable AST, and
       `mongoCollection(repo)` exposes a Mongo-driver-shaped `find/findOne/countDocuments/aggregate`. So
@@ -298,10 +301,12 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       automatically at `define` time; migrations are the explicit path for the non-additive changes.)
 - [x] **Interactive transactions.** `orm.transaction(async (tx) => …)` hands the callback a `tx`
       scope whose repositories read and write on the transaction's own connection — a write persisted
-      mid-callback is visible to a later read *before* commit (Postgres/MySQL/SQLite). Writes made
+      mid-callback is visible to a later read *before* commit (Postgres/MySQL). Writes made
       through the outer repositories are folded into the same transaction, so a mixed unit still
-      commits atomically; a throw rolls back and re-throws. Non-transactional backends (in-memory,
-      IndexedDB) degrade to write-batching with a functional but non-isolated scope.
+      commits atomically; a throw rolls back and re-throws. The other backends (in-memory, IndexedDB,
+      SQLite/D1, Mongo) batch through a per-transaction unit of work: atomic, isolated from concurrent
+      transactions, no read-your-writes. Mongo's flush is a multi-document transaction on a replica set,
+      and undone on failure on a standalone server.
 - [x] **Integrated raw-query escape hatch.** `orm.raw(query)` runs a backend-native query the compiler
       can't express — `{ sql, params }` on Postgres/MySQL, `{ collection, pipeline }` on Mongo — through
       the backend's own connection/pool and decorator stack (not the bare driver), returning driver rows
@@ -350,25 +355,48 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       the live path: multi-hop relation tracking and precise (non-coarse) related-model relevance.
 - [ ] **Docs + guides.** Long-form usage guides beyond the README/JSDoc; broader edge-case and
       driver-quirk coverage.
-- [ ] **Issues found by the cloud-database study** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md)). These were
-      read from the code but not yet reproduced. Each needs a failing test, then a fix:
-  - [ ] Postgres provisioning reads `information_schema.columns` and `pg_indexes` by table name only
-        (`dialect.ts` `columnsQuery` / `indexesQuery` / `columnTypesQuery`). A same-named table in
-        another schema (Supabase's `auth.users`) is taken for the model's table, so `CREATE TABLE` is
-        skipped and the first write fails. Filter by `current_schema()`.
-  - [ ] SQL provisioning swallows `ADD COLUMN` and `CREATE INDEX` failures (`.catch(() => {})` in
-        `SqlBackend`), so a declared unique index can be missing with no error. Report them through
-        `onProvisionError`, as a failed `registerModel` already is.
-  - [ ] Relation loads build one unbounded `in("uuid", ids)` list (`Repository.ts`, the to-many loader
-        and the missing-baseline reload; the stale reload is already chunked). D1 binds at most about
-        100 parameters per query, so loading more related records than that throws there.
-  - [ ] Mongo `ttlSeconds` indexes are created but never expire anything: TTL only acts on BSON
-        dates, and the library stores dates as epoch-ms numbers. Store a BSON date alongside, refuse
-        `ttlSeconds` on Mongo, or document it.
-  - [ ] `Backend.changes` is documented as allowed to be a no-op and `discardPending` is optional, but
-        the Repository's caches are kept fresh only from change events, and without `discardPending`
-        a failed migration page or a rolled-back transaction is committed by the next `persist`. Make
-        the contract say so, or make them required.
+- [x] **Issues found by the cloud-database study** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md)). Each was
+      reproduced with a failing test first, then fixed:
+  - [x] Postgres provisioning read `information_schema.columns` and `pg_indexes` by table name only, so a
+        same-named table in another schema (Supabase's `auth.users`) was taken for the model's table.
+        The three catalog probes now filter by `current_schema()`, where an unqualified `CREATE TABLE`
+        puts the table (`postgresDialect.test.ts`). MySQL's already filtered by `DATABASE()`.
+  - [x] SQL provisioning swallowed `ADD COLUMN` and `CREATE INDEX` failures. Now only "already there"
+        (a catalog read of the name) is ignored; anything else rejects `registerModel` and `ready()` and
+        reaches `onProvisionError`, and the model's next operation provisions it again. Unique indexes
+        over relation/undeclared/embedded fields are built as JSON expression indexes, and long index
+        names are shortened with a hash (`sqlProvisioning.test.ts`).
+  - [x] Relation loads built one unbounded `in("uuid", ids)` list, which D1 (about 100 bound
+        parameters) refused. Fixed at the engine rather than by chunking: SQLite/D1 bind an IN list as
+        one `json_each` parameter, and Postgres binds a list over 1,000 values as one array, so every
+        `in`/`getMany`/relation load and relation filter works at any length (`inLists.test.ts`).
+        Remaining limit: D1 caps one string value at 2 MB, about 50,000 uuids in one list.
+  - [x] Mongo `ttlSeconds` indexes never expired anything (dates are stored as epoch-ms numbers). The
+        backend now keeps a BSON date copy of each TTL field under `__ttl.<field>` on every write path and
+        builds the TTL index over it; a migration `addIndex` fills the copy in (`mongoProvisioning.test.ts`,
+        expiry observed on a replica set). A TTL index over anything but one `date()` field is refused.
+  - [x] `Backend.changes` and `discardPending`: the contract now says a backend must report every write
+        it commits itself, and `discardPending` is required without an interactive `transaction()`.
+        Checked at runtime, not in the type: `transaction()` on a batching backend and
+        `migrate()`/`rollback()` refuse a backend without it. `SyncBackend` gained `discardPending`, and
+        `RemoteBackend` reports its own writes when its transport has no push (`backendContract.test.ts`).
+- [ ] **Bugs found while fixing the fixture findings, not yet fixed.** Each was seen while fixing a
+      neighbouring bug and is outside the clusters fixed in this release:
+  - [ ] Postgres: `groupByExpr`/`groupByMany` over an expression with a bound text parameter
+        (`concat(field("label"), "!")`) throws "must appear in the GROUP BY clause": `compileAggregate`
+        repeats the key in GROUP BY with fresh placeholders. GROUP BY ordinal positions, as SQLite does.
+  - [ ] SQLite/D1: date parts of a pre-1970 instant with a non-zero millisecond part land one second
+        late (`(x) / 1000` is integer division); `/ 1000.0` fixes it.
+  - [ ] SQL: `not(eq(field, x))` drops rows where the field is absent (NOT over NULL), where the
+        reference keeps them; `neq` is right. Also `negate(field(flag))` over a null flag.
+  - [ ] SQLite: `select()` returns boolean fields as 1/0, and `select()` computed fields evaluate over
+        decoded instances, so `cmp(field("due"), "<", ms)` over a `date()` there is never true.
+  - [ ] Mongo: a pipeline-form update (a patch with a `setExpr`) drops `push`/`addToSet`/`pull` ops in
+        the same patch; `$eq` with an array also matches a stored array holding it as an element.
+  - [ ] IndexedDB: a unique index over an `array()` holding a non-key element (a boolean, null or
+        object) isn't enforced at all.
+  - [ ] Cross-process cache staleness (a second process's `list()`/`get()` keep serving rows another
+        process changed): an open design decision, pinned as `it.fails` by osticket-1 and zammad-12.
 - [ ] **Cloud database compatibility** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4). A MongoBackend
       option to drop the `$type` partial filter on unique indexes (DocumentDB and Firestore's MongoDB
       compatibility reject it), a Turso/libSQL preset, and a way to override `transactionalDdl`

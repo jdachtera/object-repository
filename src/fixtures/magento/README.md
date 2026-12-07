@@ -16,13 +16,13 @@ through `src/testing/engines.testutil.ts`.
   `Sales/Block/Order/History.php`, `Sales/Model/ResourceModel/Report/Order/Createdat.php`,
   `Reports/Model/ResourceModel/Report/AbstractReport.php`.
 - **Files:** [`models.ts`](./models.ts) (per-module `define*` functions + `defineMagentoModels`),
-  [`app.test.ts`](./app.test.ts) (SUPPORTED / GAP operations), [`bugs.test.ts`](./bugs.test.ts) (`it.fails` repros).
+  [`app.test.ts`](./app.test.ts) (SUPPORTED / GAP operations), [`bugs.test.ts`](./bugs.test.ts) (repros written as `it.fails`; all fixed now, so plain `it`).
 - **Run:**
   ```sh
   PG_URL=postgres://test:test@127.0.0.1:5432/test MYSQL_URL=mysql://test:test@127.0.0.1:3306/test \
   MONGO_URL=mongodb://127.0.0.1:27017 REQUIRE_LIVE_DBS=1 pnpm exec vitest run src/fixtures/magento
   ```
-  Last run: `Test Files 2 passed (2) · Tests 212 passed | 18 expected fail (230)`; `pnpm exec tsc --noEmit -p .` clean.
+  Last run: `Test Files 2 passed (2) · Tests 230 passed (230)`; `pnpm exec tsc --noEmit -p .` clean.
 
 ## The slice
 
@@ -63,14 +63,14 @@ row; the payment row lives on the order; the three sequence tables are one count
 | Configurable children/parents, link diff (`Configurable::saveProducts/getChildrenIds`) | `super_link` queries both ways, save/remove diff | SUPPORTED |
 | Configurable option select (7-way join, `OptionSelectBuilder`) | six dependent queries stitched in memory | **GAP** (no joins) |
 | Tree insert: path/level, `MAX(position)+1`, ancestors `children_count + 1` | `startsWith` + `aggregate(max)`, `patchWhere(inList, inc(1))` | SUPPORTED |
-| Subtree / direct children / ancestors / breadcrumbs (`getChildren`, `getParentIds`, `loadBreadcrumbsArray`) | `startsWith("path", p + "/")`, `level`, `inList(path ids)`, `endsWith OR includesText` | SUPPORTED (ORDER BY path → **BUG** on Postgres) |
+| Subtree / direct children / ancestors / breadcrumbs (`getChildren`, `getParentIds`, `loadBreadcrumbsArray`) | `startsWith("path", p + "/")`, `level`, `inList(path ids)`, `endsWith OR includesText` | SUPPORTED (ORDER BY path → **BUG** (fixed) on Postgres) |
 | Tree move (`changeParent`: `REPLACE(path)`, level ± Δ, positions) | read + save every affected row in `orm.transaction` | **GAP** (no string REPLACE/SUBSTRING; patch refused in batching tx) |
 | Subtree delete + FK cascade (`deleteChildren`) | list + `remove` each, links removed by hand | **GAP** (no delete-by-filter / cascade) |
 | Many-to-many with positions, `position + Δ` (`_saveCategoryProducts`) | diff + `patchWhere(..., { position: add(field("position"), Δ) })` | SUPPORTED |
 | Pagination with ties (`ORDER BY position ASC, entity_id DESC`) | `sort().sort(…, true)` + `slice` and keyset `page()` | SUPPORTED |
-| Counts per group (`getProductCount`) / distinct | `groupBy`, `countDistinct` | SUPPORTED (Postgres int keys as strings → **BUG**) |
+| Counts per group (`getProductCount`) / distinct | `groupBy`, `countDistinct` | SUPPORTED (Postgres int keys as strings → **BUG** (fixed)) |
 | `qty = CASE product_id WHEN … THEN qty - n ELSE qty END` (`correctItemsQty`) | `patchWhere` + `switchExpr`/`cmp`/`sub` | SUPPORTED |
-| Guarded decrement, `qty <= min_qty` field-vs-field | `patch(…, { where: gte })`, `lte(field, field)` | SUPPORTED (missing operand on Mongo → **BUG**) |
+| Guarded decrement, `qty <= min_qty` field-vs-field | `patch(…, { where: gte })`, `lte(field, field)` | SUPPORTED (missing operand on Mongo → **BUG** (fixed)) |
 | Concurrent stock decrement / sequences (`lockProductsStock` FOR UPDATE) | `inc()` | **GAP** (lost updates: no atomic patch on Postgres/MySQL/in-memory/IndexedDB, no row lock) |
 | Polymorphic reference (`url_rewrite.entity_type/entity_id`) | two plain columns, filtered together | SUPPORTED |
 | URL lookup with variants + priority (`doFindOneByData`) | `inList` + app-side priority | SUPPORTED (Unicode paths included) |
@@ -78,19 +78,19 @@ row; the payment row lives on the order; the three sequence tables are one count
 | Case-insensitive unique / lookup (utf8_general_ci: email, request_path) | normalized shadow column with the unique key | **GAP** |
 | Duplicate-key detection (catch 1062 → AlreadyExists) | `try/catch` around `persist` | **GAP** (error class differs per engine) |
 | Unicode case-insensitive search (customer grid) | `includesText(…, { caseInsensitive })` is ASCII-only; normalized search key | **GAP** |
-| `bigint unsigned` ids beyond 2^53 | zero-padded 20-digit string in `text()` | **GAP** (no bigint; `scalar()` codec route → **BUG** on SQL) |
+| `bigint unsigned` ids beyond 2^53 | zero-padded 20-digit string in `text()` | **GAP** (no bigint; `scalar()` codec route → **BUG** (fixed) on SQL) |
 | increment_id sequence per store with prefix/suffix (`Sequence::getNextValue`) | counter row + `patch(inc(1))`, sprintf in the app | SUPPORTED sequentially (concurrency → GAP above; no auto-increment) |
-| Quote → order conversion (`submitQuote`) | `orm.transaction` with tx-scoped reads + `save` | SUPPORTED (a `persist()` inside it → **BUG** on batching engines) |
+| Quote → order conversion (`submitQuote`) | `orm.transaction` with tx-scoped reads + `save` | SUPPORTED (a `persist()` inside it → **BUG** (fixed) on batching engines) |
 | Customer order history (status IN, created_at DESC + tie-break, paging) | `filter` + `sort` + `page()` | SUPPORTED |
 | NULL handling (guest orders, nullable qty/note, `!=` keeps NULLs, IFNULL) | `isNull`/`isNotNull`/`neq`/`coalesce` | SUPPORTED |
 | Admin grid: date range, status IN, store, keyword (FULLTEXT MATCH … AGAINST) | `between`/`gte`/`lt`, `inList`, OR of `includesText` | SUPPORTED (no relevance ranking: full-text is a GAP) |
-| Sales report `GROUP BY (day, store_id, status)` with `SUM((IFNULL(a)-IFNULL(b))*IFNULL(rate))` | `groupByMany([dateToString, field, field])` with `sum(mul(sub(coalesce…)))` | SUPPORTED (UTC day; float sums → **BUG** on SQLite/Mongo) |
+| Sales report `GROUP BY (day, store_id, status)` with `SUM((IFNULL(a)-IFNULL(b))*IFNULL(rate))` | `groupByMany([dateToString, field, field])` with `sum(mul(sub(coalesce…)))` | SUPPORTED (UTC day; float sums → **BUG** (fixed) on SQLite/Mongo) |
 | Same report in the store's timezone (`getStoreTZOffsetQuery`) | `dateToString(…, "%Y-%m-%d", "Europe/Berlin")` | **GAP** on SQLite (documented) |
 | Multi-currency `base_*` vs order amounts, `base_to_global_rate` | float columns + arithmetic in the aggregate | SUPPORTED |
 | decimal(20,4) money / decimal(12,4) qty | `float()`; workaround integer ten-thousandths | **GAP** |
 | Relations order ⇄ items (eager load, inverse) | `relationToMany`/`relationToOne` | SUPPORTED |
-| Cross-relation filter (items of complete orders) | `eq("order.status", …)` | SUPPORTED except pg-mem (**BUG**) |
-| Long text (MEDIUMTEXT descriptions, LONGTEXT JSON) + Unicode | `text()`, `json()` | SUPPORTED to ~40 KB; > 64 KB on MySQL → **BUG** |
+| Cross-relation filter (items of complete orders) | `eq("order.status", …)` | SUPPORTED except pg-mem (**BUG** (fixed)) |
+| Long text (MEDIUMTEXT descriptions, LONGTEXT JSON) + Unicode | `text()`, `json()` | SUPPORTED to ~40 KB; > 64 KB on MySQL → **BUG** (fixed) |
 | Multi-step updates on instances (naive `changeParent` counters) | identity-mapped instances | **GAP** (a re-query refreshes unsaved edits) |
 | Soft delete | — | not used by Magento (quotes use an `is_active` flag, modeled as a column) |
 
@@ -98,50 +98,62 @@ row; the payment row lives on the order; the three sequence tables are one count
 
 ### Bugs (reproduced in `bugs.test.ts` with `it.fails`; each confirmed failing as a plain `it`)
 
-1. **Postgres orders/compares text by the database collation, not code point** (high). `ORDER BY path` in
+**Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour.
+
+1. **FIXED** — **Postgres orders/compares text by the database collation, not code point** (high). `ORDER BY path` in
    `Category::getCategoryWithChildren` returns `1/2/3/41` before `1/2/3/4/11` on live Postgres (en_US.utf8, the
    official image's default) while the reference, SQLite, MySQL (forced `utf8mb4_bin`), Mongo, IndexedDB and pg-mem
    return code-point order; the SKU grid sorts `mh01` before `MJ01`; `sku < 'MH01'` includes `mh01`. Range predicates
    (and so keyset cursors) follow the same collation. Expected: code-point order everywhere (e.g. `COLLATE "C"` on
    text columns or in ORDER BY/compare). Cause: `src/backends/sql/SqlBackend.ts` `orderClause()`,
    `src/backends/sql/compile.ts` `compileCompare()`, `postgresDialect.createTable` (plain `text`).
-2. **`sum`/`avg` of `float()` differ between the reference and SQLite/Mongo** (medium). Order totals 10.10 + 20.20 +
+   **Fixed (C1):** Postgres declares every text-backed column `text COLLATE "C"` (created, added or retyped), so sorts, ranges, keyset pages and MIN/MAX follow code-point order; tables from an earlier release need the ALTER in docs/UPGRADING.md.
+2. **FIXED** — **`sum`/`avg` of `float()` differ between the reference and SQLite/Mongo** (medium). Order totals 10.10 + 20.20 +
    30.30: reference/Postgres/MySQL/IndexedDB `60.599999999999994`, SQLite (Kahan–Babuška–Neumaier `sum()`) and Mongo
    (double-double `$sum`) `60.6`. Sales reports, dashboard totals. Expected: identical results (README §"push-down …
    identical"). Cause: pushed-down SUM vs the naive reduce in `src/expressions/aggregateReduce.ts`.
-3. **MySQL `text()` is `TEXT` and rejects values over 65,535 bytes** (high). An 80 KB product description
+   **Fixed (C16):** The reference and IndexedDB sum with compensation (SQLite's algorithm); Postgres/MySQL return each group's float values and the backend sums them the same way.
+3. **FIXED** — **MySQL `text()` is `TEXT` and rejects values over 65,535 bytes** (high). An 80 KB product description
    (`catalog_product_entity_text.value` is MEDIUMTEXT; Page Builder content) fails with `Data too long for column
    'value'`; every other engine stores it. The dialect comment says "no length cap". Cause:
    `src/backends/sql/dialect.ts` `MYSQL_TYPES.text = "text"`.
-4. **`get(uuid)` returns an instance whose insert failed** (medium, all engines). After `save(new)` + `persist()`
+   **Fixed (C2):** MySQL `text()` is `LONGTEXT`.
+4. **FIXED** — **`get(uuid)` returns an instance whose insert failed** (medium, all engines). After `save(new)` + `persist()`
    rejects on a unique key (`url_rewrite` duplicate → Magento retries/looks up the conflict), the repository's identity
    cache still serves the never-stored record; a fresh manager returns `null`. `create()` evicts on failure, `save()`
    does not. Cause: `Repository.createInstance` caches, `Repository.persist` evicts only `pendingCreates`.
-5. **`persist()` inside `orm.transaction()` escapes the rollback on write-batching engines** (high). On the reference,
+   **Fixed (C23):** A failed flush drops every instance it carried from the identity map (`PendingWrites`): `get()` returns null for a refused insert and re-reads a refused update.
+5. **FIXED** — **`persist()` inside `orm.transaction()` escapes the rollback on write-batching engines** (high). On the reference,
    SQLite, IndexedDB and Mongo, a tx-scoped `persist()` (the README's interactive pattern; `orderManagement->place`
    inside `submitQuote`) commits immediately and survives the callback's throw; Postgres/MySQL roll it back. SQLite is
    documented as a real-transaction engine (capability `transactions: true`) but `SQLiteBackend` has no
    `transaction()`, so it runs as write-batching (and refuses `patch` inside). Expected: "If fn throws, nothing is
    persisted". Cause: `Repository.persist()` does not check `txState.mode === "batching"`; missing
    `SQLiteBackend.transaction`.
-6. **SQL `groupBy` keys are raw driver values** (medium). Postgres returns an `integer()` key as the string `"4"`
+   **Fixed (C24):** Each batching transaction writes through its own unit of work, held until the callback returns and dropped on a throw; SQLite is documented as batching.
+6. **FIXED** — **SQL `groupBy` keys are raw driver values** (medium). Postgres returns an `integer()` key as the string `"4"`
    (typed `number`), MySQL a `boolean()` key as `0/1`. Product counts per category, report `GROUP BY store_id`.
    Cause: `src/backends/sql/SqlBackend.ts` `aggregate()` (`key: plan.groupBy.map((_, i) => row[`g${i}`])`, no
    `decodeValue`).
-7. **Mongo field-vs-field comparison matches a missing operand** (medium). `lte(field("qty"), field("min_qty"))`
+   **Fixed (C4):** The Repository decodes every group key to the field's runtime type (number, boolean, `Date`, codecs decoded) on every engine; computed keys take their expression's result type.
+7. **FIXED** — **Mongo field-vs-field comparison matches a missing operand** (medium). `lte(field("qty"), field("min_qty"))`
    (`Stock::updateSetOutOfStock`, nullable `qty`) flags the NULL-qty item on Mongo (`$expr` + BSON order puts null
    below numbers); the reference/SQL treat it as unordered. Cause: `MongoBackend.expr()` / `MONGO_VALUES.vcompare`
    without a null guard.
-8. **Filters on a `scalar()` property match nothing on Postgres, MySQL and pg-mem** (high). The value is stored
+   **Fixed (C29):** Value-expression comparisons with a null or missing operand follow the reference on every engine (`=`/`<=`/`>=` hold for two nulls, `!=` is the negation, `<`/`>` are false).
+8. **FIXED** — **Filters on a `scalar()` property match nothing on Postgres, MySQL and pg-mem** (high). The value is stored
    JSON-encoded (`'"00000000000000000001"'`) but filters bind the plain operand, so `eq`/`gte` on a BigInt-as-text
    visitor id (the factories' own suggested use of `scalar()`) silently return `[]`. Cause:
    `src/backends/sql/dialect.ts` `encodeValue` case `"scalar"` vs `src/backends/sql/compile.ts` `compileCompare`.
-9. **SQLite `patch`/`patchWhere`/`upsert` setting a `boolean()` throws** (medium). `quote.is_active = 0`,
+   **Fixed (C22):** `=`/`!=`/`IN`/`NOT IN` on a `scalar()` column compare its JSON encoding; ranges, sorts and value expressions over it scan.
+9. **FIXED** — **SQLite `patch`/`patchWhere`/`upsert` setting a `boolean()` throws** (medium). `quote.is_active = 0`,
    `is_in_stock = 0`: `TypeError: Provided value cannot be bound to SQLite parameter 1`. Cause:
    `SQLiteBackend` `patchDataExpr()` / `setFieldsExpr()` bind `op.value` unconverted.
-10. **pg-mem: a to-one relation filter crashes** (low). `eq("order.status", …)` pushes down
+   **Fixed (C3):** SQLite/D1 send a boolean in a set-based write through `json(?)`, so `json_set` stores a JSON boolean, as `save()` does.
+10. **FIXED** — **pg-mem: a to-one relation filter crashes** (low). `eq("order.status", …)` pushes down
     `("_extra"::jsonb #> '{order}') IN (…)`, which pg-mem cannot parse; live Postgres is fine. Cause:
     `postgresDialect.jsonExtract`.
+    **Fixed (C14):** Postgres JSON paths compile to `->` chains, which pg-mem parses.
 
 ### Gaps (pinned in `app.test.ts`; the test keeps the working workaround green)
 
