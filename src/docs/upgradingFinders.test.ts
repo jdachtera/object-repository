@@ -67,16 +67,19 @@ it("UPGRADING MySQL NUL finders find text, array and embedded columns", async ()
   }
 });
 
-it("UPGRADING Mongo NUL finder ($regex \\x00) finds text and array strings", async () => {
+it("UPGRADING Mongo NUL finder ($regex \\x00) finds text, array and embedded (dotted path) strings", async () => {
   const client = new MongoClient(MONGO_URL);
   await client.connect();
   const db = client.db("zzdv3_nul");
   try {
     await db.dropDatabase();
-    await db.collection("posts").insertMany([{ uuid: "1", title: "a\u0000b", tags: ["x\u0000y"] }, { uuid: "2", title: "plain", tags: ["z"] }]);
+    await db.collection("posts").insertMany([
+      { uuid: "1", title: "a\u0000b", tags: ["x\u0000y"], addr: { city: "p\u0000q" } },
+      { uuid: "2", title: "plain", tags: ["z"], addr: { city: "c" } }
+    ]);
     const run = async (field: string) =>
       (await db.collection("posts").find({ [field]: { $regex: "\\x00" } }).project({ _id: 0, uuid: 1 }).toArray()).map((d) => d.uuid);
-    expect({ title: await run("title"), tags: await run("tags") }).toEqual({ title: ["1"], tags: ["1"] });
+    expect({ title: await run("title"), tags: await run("tags"), city: await run("addr.city") }).toEqual({ title: ["1"], tags: ["1"], city: ["1"] });
   } finally {
     await db.dropDatabase();
     await client.close();

@@ -410,8 +410,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   ```
 
   ```js
-  // Mongo: any string field, including strings inside arrays (the pattern is the four characters \x00,
-  // since MongoDB refuses a real NUL in a regular expression)
+  // Mongo: any string field, including strings inside arrays; for an embedded() field name each string's
+  // dotted path (e.g. addr.city). The pattern is the four characters \x00, since MongoDB refuses a real NUL
+  // in a regular expression.
   db.<collection>.find({ <field>: { $regex: "\\x00" } })
   ```
 

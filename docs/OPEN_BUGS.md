@@ -48,6 +48,7 @@ These were found by an independent review of the fix release in this branch (the
 | [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
 | [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
 | [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
+| [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
 ## High
 
@@ -598,6 +599,19 @@ The test defines the post-migration model (path: text({unique:true})) before orm
 This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
 
 **Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
+
+### DOCS-5
+
+**Fixture bug files in seven apps still title passing regression tests with the bug they used to show**
+
+- Area: Docs and tests
+- Engines: all
+- New in the fix release: yes
+- Where: `src/fixtures/{discourse,ghost,gitea,magento,nextcloud,osticket,zammad}/bugs.test.ts` (test titles)
+
+The headers of all ten bugs.test.ts files now say the cases are regression tests, and the mastodon, redmine and wordpress cases are retitled to the behaviour they assert. The other seven files still title plain `it` cases with the bug as current behaviour, many prefixed `BUG`. Examples: `it("discourse-4: Notification.read — update_all(read: true) as patchWhere throws on SQLite [SQLite]")`, `it("ghost-5 BUG: patching a boolean (email_disabled on suppression) throws [SQLite]")`, `it("BUG: MySQL throws 'Data too long' for an 80 KB product description")` (magento), `it("BUG zammad-7: SQLite patchWhere({ seen: true }) throws …")`. Each passes because the behaviour named does not happen. A reader of the test report sees claims that are the opposite of what is asserted. The remaining `it.fails` (osticket's Postgres cache case, zammad-12, zammad-13) are correctly titled as bugs.
+
+**Fix:** Retitle each passing case in those seven files to the behaviour it asserts (e.g. 'zammad-7: SQLite patchWhere({ seen: true }) writes the boolean'), and drop the `BUG` prefix from them.
 
 ## Known before the review
 

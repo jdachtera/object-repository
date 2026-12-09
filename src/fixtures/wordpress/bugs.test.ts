@@ -3,9 +3,9 @@
  * it asserts the CORRECT behaviour as a plain `it` (the bugs are fixed). Engine-specific bugs open that engine
  * directly and hold it to the reference (or, where the reference itself is wrong, to the documented semantics).
  *
- * The two type-level cases at the bottom assign to the fixed types, so the fixtures' typecheck (a tsconfig that
- * includes src/fixtures; README.md shows the command) fails if the types regress; the repo's own tsconfig does
- * not include src/fixtures.
+ * The two type-level cases at the bottom assign to the fixed types, so `pnpm run typecheck:fixtures`
+ * (tsconfig.fixtures.json, run in CI) fails if the types regress; the repo's own tsconfig does not include
+ * src/fixtures.
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -375,7 +375,7 @@ for (const name of ["Postgres", "MySQL"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// Type-level bugs (fixed): the cases assign to the fixed types, which the fixtures' typecheck verifies.
+// Type-level bugs (fixed): the cases assign to the fixed types, which `pnpm run typecheck:fixtures` verifies.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 describe("type-level", () => {
   // wordpress-13 · `Model<typeof repo>` is `never` for a repository defined with `softDelete` or

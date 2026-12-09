@@ -90,6 +90,7 @@
     "prepare": "git config core.hooksPath .githooks || true",
     "build": "tsup",
     "typecheck": "tsc --noEmit",
+    "typecheck:fixtures": "tsc --noEmit -p tsconfig.fixtures.json",
     "docs:api": "typedoc",
     "test": "vitest run",
     "test:watch": "vitest",

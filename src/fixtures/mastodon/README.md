@@ -33,8 +33,8 @@ through `src/testing/engines.testutil.ts`.
   Last run: `Test Files 2 passed (2) · Tests 160 passed (160)`.
   `pnpm exec tsc --noEmit -p .` is clean, but the repository's `tsconfig.json` does not include `src/fixtures/**`;
   the fixture was also typechecked (clean) with a tsconfig extending the repo's that includes
-  `src/fixtures/mastodon/*.ts` and `src/testing/*.ts` — that is the config under which the mastodon-9
-  `@ts-expect-error` pins bite.
+  `src/fixtures/mastodon/*.ts` and `src/testing/*.ts`. `pnpm run typecheck:fixtures` (tsconfig.fixtures.json,
+  run in CI) is that config for every fixture; it is what checks mastodon-9's type-level regression test.
 
 ## The slice
 

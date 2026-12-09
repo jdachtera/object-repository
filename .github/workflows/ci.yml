@@ -53,6 +53,8 @@ jobs:
       # weekly by the scheduled job below).
       - run: pnpm audit --prod --audit-level high
       - run: pnpm run typecheck
+      # The fixtures hold type-level regression tests (mastodon-9, wordpress-13/14) that only a typecheck catches.
+      - run: pnpm run typecheck:fixtures
       # The full suite, live engines included — the pre-commit hook excludes them, so this is the only
       # place they gate anything.
       # The github-actions reporter turns each failing test into a check annotation, readable through the

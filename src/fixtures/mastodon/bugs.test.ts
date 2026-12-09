@@ -2,7 +2,7 @@
  * Bugs found while porting Mastodon (see README.md). Each case is a minimal reproduction, now a regression test:
  * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). Every reproduction was run once as a
  * plain `it` before the fix and failed for the reason stated in its comment. mastodon-9 is a type-level case:
- * its type assertions are checked by the fixture typecheck, not at runtime.
+ * its type assertions are checked by `pnpm run typecheck:fixtures` (tsconfig.fixtures.json, run in CI), not at runtime.
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
  * in-memory reference. Model names carry the `ma_` prefix the harness drops between cases.
@@ -334,7 +334,7 @@ it("mastodon-8: MySQL stores a federated status whose text is over 64 KB", async
 // "deleted_at" }` stores and reads the marker as `deleted_at` while `SoftDeleteProperties` types it as
 // `deletedAt` (which is always undefined at runtime). Mastodon's Discard column is `deleted_at`, like
 // every Rails column. models.ts works around both (`RowOf<>` from `get()`, a `deletedAt(row)` accessor).
-// Fixed: the case assigns to the fixed types, so the fixture's typecheck fails if they regress.
+// Fixed: the case assigns to the fixed types, so `pnpm run typecheck:fixtures` fails if they regress.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-9 (type-level): Model<> of a softDelete repository is its row type, and a renamed marker is typed under its configured name", async () => {
