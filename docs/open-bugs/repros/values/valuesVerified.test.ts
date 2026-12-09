@@ -240,11 +240,6 @@ describe("V11 notInList across a reference relation is not rewritten", () => {
   );
 });
 
-describe("V12 groupByExpr over a dotted embedded boolean (C4 residual)", () => {
-  // Fails on SQLite only (keys 0/1).
-  onEveryEngine(engines, "V12 groupByExpr(field('doc.flag'))", (b) => groupKeys(b, field("doc.flag")));
-});
-
 describe("V13 groupByExpr's declared key type must admit the Date it returns for a date() field", () => {
   // A type bug: `tsc --noEmit` fails on the `admits` line today (Date is not assignable to JsonValue).
   it("V13 key is a Date at runtime and the declared type admits it", async () => {

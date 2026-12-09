@@ -7,8 +7,8 @@
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text, scalar } from "../properties/factories.js";
-import { inList, notInList } from "../expressions/builders.js";
+import { text, scalar, embedded } from "../properties/factories.js";
+import { any, inList, notInList } from "../expressions/builders.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
@@ -74,6 +74,22 @@ async function untyped(backend: Backend) {
   return { inNull: await ids(inList("v", [null])), ninNullOne: await ids(notInList("v", [null, 1])) };
 }
 
+// Inside any(): the element's own type, for a list holding null (a string element is no JSON text to json_type).
+async function elements(backend: Backend) {
+  const orm = new RepositoryManager({ backend });
+  const repo = orm.define({ name: "zlv3_elems", properties: { tags: embedded<JsonValue[]>() } });
+  await orm.ready();
+  for (const [uuid, tags] of [["an", ["a", null]], ["b", ["b"]], ["num", [1, true]], ["none", []]] as Array<[string, JsonValue[]]>)
+    repo.save(repo.createInstance({ uuid, tags }));
+  await repo.persist();
+  const ids = async (e: ReturnType<typeof inList>) => (await repo.all().filter(e).list()).map((r) => r.uuid).sort();
+  return {
+    inNullB: await ids(any("tags", inList("value", [null, "b"]))),
+    ninNullA: await ids(any("tags", notInList("value", [null, "a"]))),
+    inNull: await ids(any("tags", inList("value", [null])))
+  };
+}
+
 describe("L3: in/notIn lists holding null", () => {
   for (const [name, open] of engines) {
     it(`declared text(): notInList([null]) / notInList([null, 'closed']) [${name}]`, async () => {
@@ -85,6 +101,11 @@ describe("L3: in/notIn lists holding null", () => {
       const expected = await untyped(new InMemoryBackend());
       expect(expected).toEqual({ inNull: ["nul"], ninNullOne: ["absent", "s"] });
       expect(await untyped(open())).toEqual(expected);
+    });
+    it(`any(tags, inList/notInList with null) [${name}]`, async () => {
+      const expected = await elements(new InMemoryBackend());
+      expect(expected).toEqual({ inNullB: ["an", "b"], ninNullA: ["b", "num"], inNull: ["an"] });
+      expect(await elements(open())).toEqual(expected);
     });
   }
 });

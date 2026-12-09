@@ -304,13 +304,15 @@ export class SQLiteBackend
     const groupParams: JsonValue[] = [];
     // A key over a dotted path into an embedded value has no declared type to decode by, and `json_extract`
     // gives a boolean as 1/0 and an object or array as JSON text. Its `json_type` is selected and grouped
-    // on beside it, so the key comes back as the stored JSON value (and `true` stays apart from `1`).
+    // on beside it, as a class (boolean, object/array, anything else), so the key comes back as the stored
+    // JSON value, `true` stays apart from `1` and an object apart from a string of its JSON text. A stored
+    // null and an absent path stay one group (both NULL in the 'other' class), as in the reference.
     const typed = plan.groupBy.map((node) => node.type === "field" && node.path.includes("."));
     const typeCols: string[] = [];
     const groupCols = plan.groupBy.map((node, i) => {
       const sql = parseValue(node).compile(SQL_VALUES);
       groupParams.push(...sql.params);
-      if (typed[i]) typeCols.push(`${dataType((node as { path: string }).path)} AS t${i}`);
+      if (typed[i]) typeCols.push(`${jsonTypeClass(dataType((node as { path: string }).path))} AS t${i}`);
       return `${sql.sql} AS g${i}`;
     });
     const aggParams: JsonValue[] = [];
@@ -331,8 +333,8 @@ export class SQLiteBackend
         const raw = row[`g${i}`] as JsonValue;
         if (!typed[i]) return raw;
         const type = row[`t${i}`];
-        if (type === "true" || type === "false") return type === "true";
-        return type === "object" || type === "array" ? (JSON.parse(String(raw)) as JsonValue) : raw;
+        if (type === "boolean") return Number(raw) === 1;
+        return type === "json" ? (JSON.parse(String(raw)) as JsonValue) : raw;
       }),
       values: Object.fromEntries(plan.aggregates.map((agg, i) => [agg.name, Number(row[`a${i}`] ?? 0)]))
     }));
@@ -854,7 +856,8 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
   const params: SqliteParam[] = [];
   let expr = "data";
   for (const [fieldName, op] of Object.entries(ops)) {
-    const jsonPath = `'$.${path(fieldName)}'`;
+    const jsonPath = `'${memberPath(fieldName)}'`;
+    const current = `json_extract(data, ${jsonPath})`;
     if (op.kind === "unset") {
       expr = `json_remove(${expr}, ${jsonPath})`;
       continue;
@@ -873,10 +876,10 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
     } else if (op.kind === "push" || op.kind === "addToSet" || op.kind === "pull") {
       // Rebuild the array with a subquery over `json_each` of the *original* column (snapshot), so
       // ordering is preserved; scalar elements (the common case — tokens/ids/roles).
-      valueSql = arrayOpSql(op.kind, jsonExtract(fieldName));
+      valueSql = arrayOpSql(op.kind, current);
       params.push(JSON.stringify(op.values));
     } else {
-      valueSql = `COALESCE(${jsonExtract(fieldName)}, 0) ${op.kind === "inc" ? "+" : "*"} ?`;
+      valueSql = `COALESCE(${current}, 0) ${op.kind === "inc" ? "+" : "*"} ?`;
       params.push(op.by);
     }
     expr = `json_set(${expr}, ${jsonPath}, ${valueSql})`;
@@ -977,6 +980,11 @@ function dataColumn(property: string): string {
   return property === "uuid" ? "uuid" : jsonExtract(property);
 }
 
+/** A `json_type` expression folded to a group-key class: 'boolean', 'json' (object or array) or 'other'. */
+function jsonTypeClass(type: string): string {
+  return `CASE ${type} WHEN 'true' THEN 'boolean' WHEN 'false' THEN 'boolean' WHEN 'object' THEN 'json' WHEN 'array' THEN 'json' ELSE 'other' END`;
+}
+
 /** Top-level `json_type` of a property — NULL when the path is absent (presence test for `exists`). */
 function dataType(property: string): string {
   return property === "uuid" ? "typeof(uuid)" : `json_type(data, '$.${path(property)}')`;
@@ -987,9 +995,13 @@ function elementColumn(property: string): string {
   return property === "value" ? "value" : `json_extract(value, '$.${path(property)}')`;
 }
 
-/** `json_type` of a json_each element (or a field of an object element) — the element-context peer of `dataType`. */
+/**
+ * `json_type` of a json_each element (or a field of an object element) — the element-context peer of
+ * `dataType`. The element's own type is json_each's `type` column: `value` holds a string element as
+ * bare SQL text, which `json_type(value)` refuses as malformed JSON.
+ */
 function elementType(property: string): string {
-  return property === "value" ? "json_type(value)" : `json_type(value, '$.${path(property)}')`;
+  return property === "value" ? "type" : `json_type(value, '$.${path(property)}')`;
 }
 
 function jsonExtract(property: string): string {
@@ -1042,6 +1054,15 @@ function ident(name: string): string {
     throw new Error(`Invalid SQL identifier: ${JSON.stringify(name)}`);
   }
   return `"${name}"`;
+}
+
+/**
+ * The JSON path of a patch target. A patch key names a top-level property, literally: the reference
+ * (`applyPatch`) writes `record["meta.on"]`, so a dotted key is one quoted member, not a nested path.
+ */
+function memberPath(property: string): string {
+  const checked = path(property);
+  return checked.includes(".") ? `$."${checked}"` : `$.${checked}`;
 }
 
 function path(property: string): string {

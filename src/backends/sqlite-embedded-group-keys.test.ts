@@ -14,6 +14,7 @@ import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "../backends/sqlite/D1Backend.js";
 import type { Backend } from "../core/Backend.js";
+import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -47,12 +48,15 @@ const engines: Array<[string, () => Backend]> = [
   ["IndexedDB", () => new IndexedDBBackend({ name: `zlv8_${idbN++}` })]
 ];
 
-async function scenario(backend: Backend) {
+async function scenario(backend: Backend, name = "zlv8_emb") {
   const orm = new RepositoryManager({ backend });
-  const repo = orm.define({ name: "zlv8_emb", properties: { addr: embedded<{ active: boolean; geo: { x: number } }>(), amount: float() } });
+  const repo = orm.define({ name, properties: { addr: embedded<{ active: boolean; geo: { x: number } }>(), amount: float() } });
   await orm.ready();
   repo.save(repo.createInstance({ uuid: "1", addr: { active: true, geo: { x: 1 } }, amount: 1 }));
   repo.save(repo.createInstance({ uuid: "2", addr: { active: false, geo: { x: 2 } }, amount: 2 }));
+  // A stored null and an absent path are one group (key null), as in the reference.
+  repo.save(repo.createInstance({ uuid: "3", addr: { active: null, geo: { x: 1 } } as never, amount: 3 }));
+  repo.save(repo.createInstance({ uuid: "4", addr: { geo: { x: 2 } } as never, amount: 4 }));
   await repo.persist();
   const keys = (rows: Array<{ key: unknown }>) => rows.map((r) => JSON.stringify(r.key)).sort();
   return {
@@ -65,8 +69,11 @@ describe("L8: group keys over embedded dotted paths", () => {
   for (const [name, open] of engines) {
     it(`groupByExpr(field('addr.active')) and field('addr.geo') [${name}]`, async () => {
       const expected = await scenario(new InMemoryBackend());
-      expect(expected).toEqual({ active: ["false", "true"], geo: ['{"x":1}', '{"x":2}'] });
+      expect(expected).toEqual({ active: ["false", "null", "true"], geo: ['{"x":1}', '{"x":2}'] });
       expect(await scenario(open())).toEqual(expected);
     });
   }
 });
+
+// V12: the same keys on every engine, the live ones included.
+onEveryEngine(useEngines("zlv8x_"), "V12 groupByExpr over embedded dotted paths", (backend) => scenario(backend, "zlv8x_emb"));

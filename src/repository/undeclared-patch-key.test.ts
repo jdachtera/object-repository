@@ -11,7 +11,7 @@ import "fake-indexeddb/auto";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { integer, embedded } from "../properties/factories.js";
 import { field, cmp } from "../expressions/values.js";
-import { set } from "../repository/patch.js";
+import { set, inc } from "../repository/patch.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
@@ -31,7 +31,11 @@ async function scenario(backend: Backend) {
   const undeclared = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
   await repo.patch("1", { "meta.on": set(cmp(field("a"), ">", field("b"))) });
   const dotted = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
-  return { undeclaredExtra: (undeclared as { extra?: unknown }).extra, dottedRow: dotted };
+  // A plain set and an inc on a dotted key write the same literal key (SQLite's native patch included).
+  await repo.patch("1", { "meta.on": set(false) });
+  await repo.patch("1", { "meta.n": inc(2) });
+  const plain = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
+  return { undeclaredExtra: (undeclared as { extra?: unknown }).extra, dottedRow: dotted, plainRow: plain };
 }
 
 describe("L11: computed patch on a key that is not a declared property", () => {
@@ -43,6 +47,7 @@ describe("L11: computed patch on a key that is not a declared property", () => {
     it(`stores what the reference stores [${name}]`, async () => {
       const expected = await scenario(new InMemoryBackend());
       expect(expected.undeclaredExtra).toBe(true);
+      expect(expected.plainRow).toMatchObject({ meta: { on: false }, "meta.on": false, "meta.n": 2 });
       expect(await scenario(open())).toEqual(expected);
     });
   }
