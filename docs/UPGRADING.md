@@ -113,7 +113,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   compatibility window, which are registered only once the journal has been read. On Postgres, MySQL and
   Mongo a failed provisioning is not remembered: every read and write on that model (every write, on
   Mongo) provisions it again first, and fails with the same error until it succeeds. See
-  [SQL provisioning](#sql-provisioning-postgres-mysql) and [Mongo](#mongo).
+  [SQL provisioning](#sql-provisioning-postgres-mysql) and [Mongo](#mongo). `onProvisionError` also
+  receives a `ProvisionWarning` (exported from `object-repository`): the model is provisioned and its
+  writes go on, but the store holds something to act on (on Mongo, an index an earlier deploy or release
+  left, with the `dropIndex` to run). A warning does not reject `ready()`. A custom `onProvisionError`
+  that exits the process on any error should let `isProvisionWarning(error)` through.
 - **`ensureSchema: false` still lets `migrate()` build the schema.** The option stops provisioning *on
   use* only. The runner's own tables (`_object_repository_*`) are created on demand, and a migration's
   `createModel`, `addIndex` and `dropIndex` run their DDL.
@@ -417,8 +421,10 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   -- a text() column's key part: (CAST(UNHEX(SHA2(CASE WHEN <predicate> THEN `<col>` END, 256)) AS BINARY(32)))
   ```
 
-  IndexedDB and Mongo need nothing: the next open rebuilds the IndexedDB index as non-unique, and Mongo
-  always honoured `where`.
+  IndexedDB needs nothing: the next open rebuilds the IndexedDB index as non-unique. Mongo always
+  honoured `where` and needs nothing to keep writing: the index the previous release built (the bare
+  `where` filter, without the key filter) is kept, so `ready()` resolves and writes go on, and it is
+  reported through `onProvisionError` as a `ProvisionWarning` (see [Mongo](#mongo)).
 - **A predicate an engine can't express is refused at startup.** `registerModel` rejects,
   `onProvisionError` fires and `ready()` rejects with `Can't build the partial unique index …`. Before,
   such an index was quietly built as a full unique index. On Postgres and MySQL a predicate is refused if
@@ -676,13 +682,30 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   - Every process that writes the model must run this release with the TTL index declared, or its writes
     leave the copy stale. Deletions by the TTL monitor are not announced on the change feed. A TTL index
     over several fields, or over a field not declared `date()`, is refused (it never expired anything).
+  - **Removing or renaming a TTL index needs an explicit drop.** Registration never drops an index, so one
+    taken out of `define()` (or left behind when its field is renamed) stays in the database and Mongo
+    keeps deleting by it. Registration lists the collection's indexes: for a TTL index over `__ttl.<field>`
+    the model no longer declares, every write keeps that copy in step, so it expires by the field's current
+    value as it did while declared, and it is reported through `onProvisionError` as a `ProvisionWarning`
+    naming the `db.<model>.dropIndex("<name>")` to run. `ready()` still resolves and writes go on. To stop
+    expiring, drop it, or run a migration `dropIndex`, which also removes the `__ttl.<field>` copies. A
+    migration `renameField` clears the old field's copy as it moves each value. This needs the driver's
+    `Collection.listIndexes` (the real driver has it).
 - **Partial indexes (`where`).** `where: isNotNull(x)` now builds; it never did. A predicate a partial
   index can't hold is refused by name: `neq`, `not`, `notInList`, `exists(x, false)`, `size`, text matches,
   `any`, value-expression comparisons. (The server refused these before too, but writes went on without
-  the index.) A unique index with `where` now skips null and absent keys, as a plain one does; one an
-  earlier release built with the bare filter is kept as it is, so explicit nulls still collide there until
-  you drop it and it is rebuilt. `$in`, `$or` and nested `$and` in a partial filter need MongoDB 6.0 or
-  later.
+  the index.) A unique index with `where` now skips null and absent keys, as a plain one does.
+  - A unique index an earlier release built under the same name is kept as it is: one with `where` that
+    has the bare filter (the previous release), or a plain one with no filter (releases before it). Mongo
+    refuses to rebuild it with the new filter (IndexKeySpecsConflict or IndexOptionsConflict), and the
+    backend no longer fails over that: `ready()` resolves and writes go on, and the index still enforces
+    uniqueness. It is stricter than declared, though: a second record with a missing or null key (within
+    the `where`) still collides there. Each start reports it through `onProvisionError` as a
+    `ProvisionWarning`. To rebuild it as declared, run `db.<model>.dropIndex("<name>")` and restart (the
+    model has no unique index between the drop and the restart), or a migration that drops and adds the
+    index. A unique index of that name over other fields, or with any other filter, still makes `ready()`
+    reject and fails the model's writes until you drop it.
+  - `$in`, `$or` and nested `$and` in a partial filter need MongoDB 6.0 or later.
 - **Native writes emit change events and make more round trips.** `patch`, `patchWhere`, a conditional
   patch and `upsert` emit a `saved` event per record written, with the record as stored. `patch` reads the
   document back after writing. `patchWhere` reads the matching keys first, then updates only those keys,

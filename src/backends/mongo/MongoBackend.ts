@@ -17,7 +17,7 @@ import type {
   Unsubscribe,
   UpsertingBackend
 } from "../../core/Backend.ts";
-import { isReservedModel } from "../../core/Backend.ts";
+import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, ValueNode, TextMode } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
@@ -88,6 +88,12 @@ export interface MongoCollection {
   updateMany(filter: MongoFilter, update: object): Promise<unknown>;
   /** Needed only by a migration's `dropIndex`; the real driver's `Collection` has it. */
   dropIndex?(name: string): Promise<unknown>;
+  /**
+   * The indexes the collection has (the driver's `listIndexes`). Registration reads them to find what an
+   * earlier deploy or release left — a TTL index the model no longer declares, a unique index built with
+   * an older filter. Without it those go unnoticed, as before.
+   */
+  listIndexes?(): MongoCursor;
 }
 export interface MongoDatabase {
   collection(name: string): MongoCollection;
@@ -198,6 +204,35 @@ function ttlStage(paths: readonly string[]): object {
       paths.map((path) => [ttlShadow(path), { $cond: [{ $in: [{ $type: `$${path}` }, BSON_NUMBERS] }, { $toDate: { $toLong: `$${path}` } }, "$$REMOVE"] }])
     )
   };
+}
+
+/** One index as the driver's `listIndexes` describes it. */
+interface ListedIndex {
+  name?: string;
+  key?: Record<string, unknown>;
+  unique?: boolean;
+  sparse?: boolean;
+  expireAfterSeconds?: number;
+  partialFilterExpression?: Record<string, unknown>;
+}
+
+/** The field `path` whose TTL copy an index is keyed on, when it is keyed on one copy alone. */
+function ttlCopyPath(index: ListedIndex): string | undefined {
+  const keys = Object.keys(index.key ?? {});
+  return keys.length === 1 && keys[0]!.startsWith(`${TTL_FIELD}.`) ? keys[0]!.slice(TTL_FIELD.length + 1) : undefined;
+}
+
+/** Structural equality of two BSON values as the driver reads them back (key order aside). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => sameValue(item, b[i]));
+  const plain = (value: object) => Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null;
+  if (!plain(a) || !plain(b)) return a.constructor === b.constructor && String(a) === String(b); // ObjectId, Long, Decimal128, …
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  return ak.length === bk.length && ak.every((key) => key in b && sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
 }
 
 /** True when writing `field` writes `path` too, or the other way round (one is the other or holds it). */
@@ -323,6 +358,8 @@ export class MongoBackend
   private readonly ttlFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
+  private readonly provisionNotices = new Map<string, string[]>();
   /** Whether the deployment runs multi-document transactions, once the server has said. */
   private canTransact: Promise<boolean> | undefined;
   private saveQueue: PersistedChange[] = [];
@@ -370,7 +407,11 @@ export class MongoBackend
     );
     if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySpecs(indexes));
     this.provisioned.delete(model);
+    this.provisionNotices.delete(model);
     await this.ensure(model);
+    // Provisioned, and its writes go on; what an earlier deploy or release left is the operator's to drop.
+    const notices = this.provisionNotices.get(model);
+    if (notices?.length) throw new ProvisionWarning(model, notices.join("\n"));
   }
 
   /**
@@ -387,7 +428,7 @@ export class MongoBackend
     if (!indexes) return Promise.resolve();
     let pending = this.provisioned.get(model);
     if (!pending) {
-      const attempt = this.provisionIndexes(model, indexes);
+      const attempt = this.provisionModel(model, indexes);
       pending = attempt;
       this.provisioned.set(model, attempt);
       attempt.catch(() => {
@@ -402,24 +443,115 @@ export class MongoBackend
   }
 
   /**
+   * A model's whole index build (`ensure`): first what the collection already has, then the declared
+   * indexes (`provisionIndexes`).
+   *
+   * A TTL index over `__ttl.<path>` that the model no longer declares — taken out of define(), or left by
+   * a rename — is still in the database, and Mongo's TTL monitor still deletes by it. No write would keep
+   * that copy in step any more, so a document whose field moved far into the future would still be deleted
+   * by the copy's old date. Its path stays in the model's TTL fields instead, so every write keeps the copy
+   * in step and the index expires by the field's current value, as when it was declared; and the index is
+   * reported (`ProvisionWarning`) with the `dropIndex` that stops it. Writes go on: nothing here fails closed.
+   */
+  private async provisionModel(model: string, indexes: IndexSpec[]): Promise<void> {
+    const notices: string[] = [];
+    // The builds are issued at once, as before; the listing runs beside them.
+    const listing = this.listIndexes(model);
+    const [existing] = await Promise.all([listing, this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing)]);
+    const declared = new Set(this.declaredTtlPaths(indexes));
+    const stale = existing.flatMap((index) => {
+      const path = ttlCopyPath(index);
+      return path !== undefined && !declared.has(path) ? [{ name: String(index.name), path }] : [];
+    });
+    if (stale.length) this.ttlFields.set(model, [...new Set([...declared, ...stale.map(({ path }) => path)])]);
+    for (const { name, path } of stale) {
+      notices.push(
+        `The TTL index "${name}" on "${model}" over "${ttlShadow(path)}" is no longer declared by the model, but it is still in the database ` +
+          `and Mongo still deletes documents by it. Writes keep that copy of "${path}" in step, so it expires documents by the field's current value. ` +
+          `To stop expiring by it, drop it: db.${model}.dropIndex("${name}") (a migration's dropIndex also removes the copy).`
+      );
+    }
+    this.provisionNotices.set(model, notices);
+  }
+
+  /** The fields `indexes` declare a TTL index over. */
+  private declaredTtlPaths(indexes: readonly IndexSpec[]): string[] {
+    return indexes.filter((index) => index.ttlSeconds !== undefined && !index.text && index.fields.length === 1).map((index) => index.fields[0]!.path);
+  }
+
+  /** The collection's indexes; none for one that doesn't exist yet, or a driver view without `listIndexes`. */
+  private async listIndexes(model: string): Promise<ListedIndex[]> {
+    const collection = this.db.collection(model);
+    if (typeof collection.listIndexes !== "function") return [];
+    try {
+      return (await collection.listIndexes().toArray()) as ListedIndex[];
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === 26) return []; // NamespaceNotFound
+      throw error;
+    }
+  }
+
+  /**
+   * Whether `found`, the index of `index`'s name already there, is the unique index an earlier release
+   * built for it: the same key, unique, with the filter that release gave it — the bare `where` (before
+   * the key filter joined it), or for a plain unique index none at all. It enforces the same uniqueness,
+   * only stricter about a missing or null key, so it is kept rather than fail every write.
+   */
+  private earlierUnique(model: string, index: IndexSpec, keys: Record<string, unknown>, found: ListedIndex | undefined): boolean {
+    if (!found || !index.unique || index.text || index.ttlSeconds !== undefined) return false;
+    if (found.unique !== true || Boolean(found.sparse) !== Boolean(index.sparse) || !sameValue(found.key, keys)) return false;
+    const filter = found.partialFilterExpression;
+    if (!index.where) return filter === undefined;
+    if (filter === undefined) return false;
+    const identity = this.identityFor(model);
+    return sameValue(filter, this.filter(model, index.where)) || sameValue(filter, compilePartialFilter(index.where, identity, model, index.name));
+  }
+
+  /**
    * Build the indexes for a model. Awaited rather than fire-and-forget: a `createIndex` that fails —
    * a unique index over already-duplicate data, most often — used to surface as an unhandled rejection
    * with nothing tying it back to the model that caused it. Every index is checked before any is built,
    * so one this backend refuses fails the model's registration whole.
    */
-  private async provisionIndexes(model: string, indexes: IndexSpec[], types: ReadonlyMap<string, string> = this.fieldTypes.get(model) ?? new Map()): Promise<void> {
+  private async provisionIndexes(
+    model: string,
+    indexes: IndexSpec[],
+    types: ReadonlyMap<string, string> = this.fieldTypes.get(model) ?? new Map(),
+    notices: string[] = [],
+    listed?: Promise<ListedIndex[]>
+  ): Promise<void> {
     const planned = indexes.map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
+    let existing = listed;
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
       planned.map(({ index, keys, options, keyFilter }) =>
-        collection.createIndex(keys, options).catch((error: unknown) => {
+        collection.createIndex(keys, options).catch(async (error: unknown) => {
           const code = (error as { code?: number }).code;
-          // A database provisioned before the key filter has the index under the same name without it.
-          // Re-creating it with other options fails (IndexOptionsConflict); keep the one there: it
-          // still enforces uniqueness, only stricter about missing values until it is rebuilt.
-          if (code === 85 && keyFilter) return undefined;
+          // A unique index an earlier release built under the same name with another filter: the bare
+          // `where` (that release had no key filter), or none at all (before the key filter). Mongo refuses
+          // to build it again with other options — IndexOptionsConflict (85) or, for another partial
+          // filter, IndexKeySpecsConflict (86). Keep the one there: it still enforces the uniqueness, only
+          // stricter about a missing or null key until it is rebuilt, which the operator is told how to do.
+          if ((code === 85 || code === 86) && index.unique) {
+            if (typeof collection.listIndexes !== "function") {
+              if (code === 85 && keyFilter) return undefined; // can't look: the shape this always kept
+            } else {
+              existing ??= this.listIndexes(model);
+              const found = (await existing).find((candidate) => candidate.name === index.name);
+              if (this.earlierUnique(model, index, keys, found)) {
+                notices.push(
+                  `The unique index "${index.name}" on "${model}" was built by an earlier release with ` +
+                    (found!.partialFilterExpression ? `the partial filter ${JSON.stringify(found!.partialFilterExpression)}` : "no partial filter") +
+                    `. It is kept and still enforces uniqueness, but it also refuses a second record whose key is missing or null` +
+                    `${index.where ? " within its where" : ""}, which the declared index allows. To rebuild it as declared, drop it ` +
+                    `(db.${model}.dropIndex("${index.name}")) and register the model again, or run a migration that drops and adds the index.`
+                );
+                return undefined;
+              }
+            }
+          }
           // An earlier release built the TTL index over the epoch-ms field itself, which the monitor never
           // expires by. It has to go before the one over the date copy can take its name.
           if (code === 86 && index.ttlSeconds !== undefined) {
@@ -594,12 +726,37 @@ export class MongoBackend
       // the driver's `dropIndex` this refuses rather than journal a drop that left the index in place.
       const collection = this.db.collection(op.model);
       if (typeof collection.dropIndex !== "function") throw new MigrationNotSupportedError(op, "MongoBackend (the injected collection has no dropIndex)");
+      // A TTL index's date copy goes with it, unless another index still expires by that copy: left in
+      // place, it would be read again by a TTL index built over it later, at whatever date it froze at.
+      const listed = await this.listIndexes(op.model);
+      const declared = (this.indexSpecs.get(op.model) ?? []).find((index) => index.name === op.index);
+      const found = listed.find((index) => index.name === op.index);
+      const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
       try {
         await collection.dropIndex(op.index);
       } catch (error) {
         if ((error as { codeName?: unknown } | null)?.codeName !== "IndexNotFound") throw error; // already gone
       }
+      if (path === undefined) return { rows: 0 };
+      const stillRead =
+        listed.some((index) => index.name !== op.index && ttlCopyPath(index) === path) ||
+        this.declaredTtlPaths((this.indexSpecs.get(op.model) ?? []).filter((index) => index.name !== op.index)).includes(path);
+      if (stillRead) return { rows: 0 };
+      this.ttlFields.set(op.model, (this.ttlFields.get(op.model) ?? []).filter((field) => field !== path));
+      await collection.updateMany({ [ttlShadow(path)]: { $exists: true } }, { $unset: { [ttlShadow(path)]: "" } });
       return { rows: 0 };
+    }
+    if (op.kind === "renameField") {
+      // The portable executor moves the values, and each write keeps the TTL copies of the model's TTL
+      // fields in step. A TTL index still keyed on the old field's copy (one an earlier deploy left, in a
+      // process that never registered the model) would otherwise keep reading a copy nothing clears: make
+      // that field one whose copy the writes keep, so moving the value away clears it.
+      const paths = (await this.listIndexes(op.model)).flatMap((index) => {
+        const path = ttlCopyPath(index);
+        return path !== undefined && overlaps(op.from, path) ? [path] : [];
+      });
+      if (paths.length) this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), ...paths])]);
+      return null;
     }
     // Everything else — including `dropModel`, which would need `drop` on the injected driver
     // interface that callers are not required to provide — falls to the reference.

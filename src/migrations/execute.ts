@@ -19,7 +19,7 @@
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.ts";
-import { isModelProbing, isSchemaAware } from "../core/Backend.ts";
+import { isModelProbing, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueScope, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
@@ -412,7 +412,12 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
 
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {
   if (!isSchemaAware(backend)) return;
-  await backend.registerModel(model, indexes, fields);
+  try {
+    await backend.registerModel(model, indexes, fields);
+  } catch (error) {
+    // Provisioned, with something for the operator: the application's own registration reports it.
+    if (!isProvisionWarning(error)) throw error;
+  }
 }
 
 function report(options: ExecuteOptions, op: MigrationOp, rows: number): void {
