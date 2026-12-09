@@ -383,7 +383,7 @@ export interface AggregateSql {
   params: JsonValue[];
   /**
    * The group-key params a trailing GROUP BY binds a second time. Empty unless `repeatKeys` was asked for:
-   * a key that binds a parameter is otherwise grouped by its select-list alias.
+   * a key that binds a parameter is otherwise grouped by its select-list position.
    */
   groupParams: JsonValue[];
   /**
@@ -444,7 +444,8 @@ function numericKind(node: ValueNode, columns?: ReadonlyMap<string, string>): "i
  * Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down (the
  * backend then reduces in memory with the reference, `reduceAggregatePlan`).
  *
- * `repeatKeys` writes each group key out again in GROUP BY (binding its params a second time) instead of by alias.
+ * `repeatKeys` writes each group key out again in GROUP BY (binding its params a second time) instead of by
+ * its select-list position.
  *
  * `columns` maps the model's real columns to their stored types. A `sum`/`avg`/`min`/`max` pushes down
  * only over an operand they prove numeric (`numericOperand`): the reference ignores every value that
@@ -472,10 +473,12 @@ export function compileAggregate(
     const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
     keyParams.push(...g.params);
-    // A key that binds a parameter is grouped by its alias: repeating it would bind fresh placeholders,
-    // which Postgres takes for a different expression ("must appear in the GROUP BY clause"). pg-mem
-    // resolves such an alias wrongly, so it is asked for `repeatKeys` and gets the expression again.
-    if (g.params.length > 0 && !repeatKeys) groupExprs.push(`g${i}`);
+    // A key that binds a parameter is grouped by its position in the select list: repeating it would bind
+    // fresh placeholders, which Postgres takes for a different expression ("must appear in the GROUP BY
+    // clause"), and its alias `g<i>` would name a model column of that name instead (Postgres and MySQL
+    // read an ambiguous GROUP BY name as the input column). pg-mem crashes on a position, so it is asked
+    // for `repeatKeys` and gets the expression again.
+    if (g.params.length > 0 && !repeatKeys) groupExprs.push(String(i + 1));
     else {
       groupExprs.push(g.sql);
       groupParams.push(...g.params);

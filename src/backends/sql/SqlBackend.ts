@@ -698,8 +698,9 @@ export class SqlBackend
     const dialect = await this.readDialect(plan.where);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
-    // pg-mem (the Postgres engine without collations) can't GROUP BY the alias of a key with a bound parameter.
-    const repeatKeys = !!dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== dialect;
+    // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
+    // parameter. Asked of the backend's own dialect: `dialect` is already pg-mem's for a long IN list.
+    const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
     const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
       const sql = dialect.finalize(
@@ -1083,7 +1084,7 @@ export class SqlBackend
    * collation the server has none of (`SqlDialect.collation` — pg-mem, which refuses one in ADD COLUMN
    * and ALTER COLUMN … TYPE). Asked once, and only once an ALTER is due: CREATE TABLE never needs it, so
    * a backend that only creates tables never asks. Without collations the dialect in use is kept, with
-   * its column types minus `COLLATE "C"` and no `anyOf`, so a custom dialect's overrides still apply. A
+   * its column types minus their `COLLATE "…"` and no `anyOf`, so a custom dialect's overrides still apply. A
    * failed probe (a dropped connection) is asked again next time rather than remembered as "no collations".
    */
   private alterDialect(): Promise<SqlDialect> {
@@ -1530,7 +1531,7 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
   return errno === 1062 && /for key '(?:[^']*\.)?PRIMARY'$/.test(String(message));
 }
 
-/** `dialect` for a server without collations (pg-mem): its column types lose `COLLATE "C"`, and it has no `= ANY`. */
+/** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
 function withoutCollation(dialect: SqlDialect): SqlDialect {
-  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(' COLLATE "C"', ""), anyOf: undefined, collation: undefined };
+  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
 }

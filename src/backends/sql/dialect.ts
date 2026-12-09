@@ -82,9 +82,11 @@ export interface SqlDialect {
   /**
    * Set where `columnType` names a collation an engine may not support (Postgres's `COLLATE "C"`).
    * `probe` is a catalog query that returns a row where the server has collations; where it returns
-   * none, the backend builds its ALTER TABLE statements with `withoutCollation()` instead. That is
-   * pg-mem: it refuses `COLLATE` in `ADD COLUMN` and `ALTER COLUMN … TYPE` (it accepts and ignores it in
-   * `CREATE TABLE`), and its text order is already the reference's.
+   * none, the backend builds its ALTER TABLE statements, migrations and long-IN-list reads from this
+   * dialect with every `COLLATE "…"` removed from `columnType` and no `anyOf`, so a custom dialect's
+   * overrides still apply (`withoutCollation()` is kept for compatibility; the backend no longer calls it).
+   * That is pg-mem: it refuses `COLLATE` in `ADD COLUMN` and `ALTER COLUMN … TYPE` (it accepts and ignores
+   * it in `CREATE TABLE`), and its text order is already the reference's.
    */
   readonly collation?: { readonly probe: string; withoutCollation(): SqlDialect };
   /** Concatenate SQL string expressions. */

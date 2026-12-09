@@ -2,8 +2,8 @@
 // pg-mem) fail to parse it as bigint, inline and through the = ANY path for long lists. Compared with InMemory.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text, integer, float, relationToOne, scalar } from "../properties/factories.js";
-import { eq, gt, inList, notInList, lt } from "../expressions/builders.js";
+import { text, integer, float, relationToOne, scalar, date } from "../properties/factories.js";
+import { eq, gt, inList, notInList, lt, neq, between } from "../expressions/builders.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 import type { Model } from "../repository/Repository.js";
@@ -75,8 +75,29 @@ describe("IN lists", () => {
       lt: ids(await items.all().filter(lt("n", 1.5)).list())
     };
   });
-  onEveryEngine(engines, "gt with 1e21 on an integer column", async (b) => {
+  onEveryEngine(engines, "lt with 1e21 on an integer column", async (b) => {
     const { items } = await seed(b);
     return ids(await items.all().filter(lt("n", 1e21)).list());
+  });
+  onEveryEngine(engines, "neq and between with fractional or huge ends on an integer column", async (b) => {
+    const { items } = await seed(b);
+    return {
+      neq: ids(await items.all().filter(neq("n", 1.5)).list()),
+      between: ids(await items.all().filter(between("n", 0.5, 3.5)).list()),
+      huge: ids(await items.all().filter(between("n", -1e21, 1e21)).list())
+    };
+  });
+  onEveryEngine(engines, "a fractional comparand on a date() column", async (b) => {
+    const orm = new RepositoryManager({ backend: b });
+    const events = orm.define({ name: "zzsqnum_events", properties: { at: date() } });
+    await orm.ready();
+    [1000, 2000, 3000].forEach((ms, i) => events.save(events.createInstance({ uuid: `e${i}`, at: new Date(ms) })));
+    events.save(events.createInstance({ uuid: "none" }));
+    await events.persist();
+    return {
+      gt: ids(await events.all().filter(gt("at", 1500.5)).list()),
+      between: ids(await events.all().filter(between("at", 999.5, 2000.5)).list()),
+      notIn: ids(await events.all().filter(notInList("at", [1000.5, 2000])).list())
+    };
   });
 });

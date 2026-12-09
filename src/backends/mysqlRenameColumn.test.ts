@@ -69,6 +69,9 @@ it("[MySQL] renaming a column under a unique and a partial unique index runs REN
     slugColumnLeft: false,
     pathColumn: true
   });
+  // The partial unique index is rebuilt over the new column, not dropped.
+  const partial = ddl.split("\n").filter((line) => line.includes("live_slug"));
+  expect({ partial: partial.length, overPath: partial.every((line) => line.includes("`path`") && /UNIQUE/i.test(line)) }).toEqual({ partial: 1, overPath: true });
   const row = ((await my.query("SELECT path FROM zzmyrn_slugs WHERE uuid = 's1'")) as any)[0][0];
   expect(row.path).toBe("a");
   // Both indexes still refuse a duplicate over the new name.
