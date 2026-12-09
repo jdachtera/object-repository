@@ -1,7 +1,7 @@
 /**
- * Bugs found while porting Discourse — minimal reproductions, each written as `it.fails` so this file stays
- * green while the bug exists (fix the bug and the test turns red: flip it to `it`). Each one was run once as a
- * plain `it` and fails for the reason stated in its comment ("Confirmed as a plain `it`: …"). Engine-specific
+ * Bugs found while porting Discourse — minimal reproductions, now regression tests: each asserts the CORRECT
+ * behaviour as a plain `it` (the bugs are fixed). The comment above each case says how it failed before the fix
+ * ("Confirmed as a plain `it`: …"). Engine-specific
  * bugs open that engine directly; the live engines skip (rather than pass) when unreachable.
  *
  * discourse-2, -3, -6 and -9 are new. discourse-1, -4, -5, -7, -8, -10 and -11 share a root cause with bugs the

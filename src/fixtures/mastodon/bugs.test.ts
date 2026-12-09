@@ -1,9 +1,8 @@
 /**
- * Bugs found while porting Mastodon (see README.md). Each case is a minimal reproduction written as
- * `it.fails`: it asserts the *correct* behaviour, so the file stays green while the bug exists and turns
- * red (flip it to `it`) once it is fixed. Every reproduction was also run once as a plain `it` and failed
- * for the reason stated in its comment. mastodon-9 is a type-level bug: it is pinned with
- * `@ts-expect-error` (the fixture's typecheck fails once it is fixed), not with `it.fails`.
+ * Bugs found while porting Mastodon (see README.md). Each case is a minimal reproduction, now a regression test:
+ * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). Every reproduction was run once as a
+ * plain `it` before the fix and failed for the reason stated in its comment. mastodon-9 is a type-level case:
+ * its type assertions are checked by the fixture typecheck, not at runtime.
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
  * in-memory reference. Model names carry the `ma_` prefix the harness drops between cases.
@@ -64,7 +63,7 @@ async function threw(fn: () => Promise<unknown>): Promise<string | false> {
 // (a plain unique index is already NULL-distinct on every engine).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique index (statuses.uri) — ready() rejects, duplicates stored", async () => {
+it("mastodon-1: Mongo builds a `where: isNotNull(uri)` partial unique index (statuses.uri), and refuses a duplicate uri", async () => {
   const backend = await engine("Mongo");
   const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
   const statuses = orm.define({
@@ -104,7 +103,7 @@ it("BUG mastodon-1: Mongo rejects a `where: isNotNull(uri)` partial unique index
 // second participant set is never refused for sharing one id.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-2: Mongo refuses a second participant set that shares one id (unique index over an array is per element)", async () => {
+it("mastodon-2: Mongo refuses a unique index over an array at define(), never a second participant set that shares one id", async () => {
   const scenario = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
     const inbox = orm.define({
@@ -153,7 +152,7 @@ it("BUG mastodon-2: Mongo refuses a second participant set that shares one id (u
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it(`BUG mastodon-3: ${name} matches eq(array, [...]) (find_or_initialize_by participant_account_ids), the reference never does`, async () => {
+  it(`mastodon-3: ${name} agrees with the reference on eq(array, [...]) (find_or_initialize_by participant_account_ids)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const inbox = orm.define({ name: "ma_bug3_account_conversations", properties: { participant_account_ids: array<string>() } });
@@ -186,7 +185,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
-  it(`BUG mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch differently from the reference (GREATEST over NULL last_status_at)`, async () => {
+  it(`mastodon-4: ${name} evaluates cmp(field, "=", null) in a patch as the reference does (GREATEST over NULL last_status_at)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const stats = orm.define({ name: "ma_bug4_account_stats", properties: { statuses_count: integer({ default: 0 }), last_status_at: nullable(integer()) } });
@@ -215,7 +214,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // parameter N"; save() binds them as 0/1 and works.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) throw 'cannot be bound' (mentions update_all(silent: true))", async () => {
+it("mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) write booleans (mentions update_all(silent: true))", async () => {
   const backend = await engine("SQLite");
   const orm = new RepositoryManager({ backend });
   const mentions = orm.define({ name: "ma_bug5_mentions", properties: { account_id: text(), status_id: text(), silent: boolean({ default: false }) } });
@@ -255,7 +254,7 @@ const bigintId = () =>
   );
 
 for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
-  it(`BUG mastodon-6: ${name} can't filter a scalar() BigInt snowflake id (Status.find, paginate_by_max_id)`, async () => {
+  it(`mastodon-6: ${name} filters a scalar() BigInt snowflake id (Status.find, paginate_by_max_id)`, async () => {
     const { reference, engine: result } = await both(name, async (backend) => {
       const orm = new RepositoryManager({ backend });
       const statuses = orm.define({ name: "ma_bug6_statuses", properties: { id: bigintId(), text: text() } });
@@ -284,7 +283,7 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
 // library could deduplicate IN lists before binding (also fewer parameters). Workaround: dedupe in the app.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-7: pg-mem repeats rows for repeated IN values (Account.where(id: statuses.map(&:account_id)))", async () => {
+it("mastodon-7: pg-mem returns each row once for repeated IN values (Account.where(id: statuses.map(&:account_id)))", async () => {
   const { reference, engine: result } = await both("Postgres (pg-mem)", async (backend) => {
     const orm = new RepositoryManager({ backend });
     const accounts = orm.define({ name: "ma_bug7_accounts", properties: { id: text({ unique: true }), domain: nullable(text()) } });
@@ -309,7 +308,7 @@ it("BUG mastodon-7: pg-mem repeats rows for repeated IN values (Account.where(id
 // column 'text'" and the status is dropped. Same defect as zammad-6 / osticket-7, still present.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-8: MySQL rejects a federated status whose text is over 64 KB ('Data too long for column text')", async () => {
+it("mastodon-8: MySQL stores a federated status whose text is over 64 KB", async () => {
   const backend = await engine("MySQL");
   const orm = new RepositoryManager({ backend });
   const statuses = orm.define({ name: "ma_bug8_statuses", properties: { text: text() } });
@@ -335,10 +334,10 @@ it("BUG mastodon-8: MySQL rejects a federated status whose text is over 64 KB ('
 // "deleted_at" }` stores and reads the marker as `deleted_at` while `SoftDeleteProperties` types it as
 // `deletedAt` (which is always undefined at runtime). Mastodon's Discard column is `deleted_at`, like
 // every Rails column. models.ts works around both (`RowOf<>` from `get()`, a `deletedAt(row)` accessor).
-// Pinned with `@ts-expect-error`: when fixed, those lines stop erroring and the fixture's typecheck fails.
+// Fixed: the case assigns to the fixed types, so the fixture's typecheck fails if they regress.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDelete repository is never; a renamed marker is typed deletedAt", async () => {
+it("mastodon-9 (type-level): Model<> of a softDelete repository is its row type, and a renamed marker is typed under its configured name", async () => {
   const orm = new RepositoryManager();
   const statuses = orm.define({ name: "ma_bug9_statuses", softDelete: { field: "deleted_at" }, properties: { text: text() } });
   // mastodon-9 (fixed): Model<typeof statuses> is the row type, its marker under the configured name
@@ -369,7 +368,7 @@ it("BUG mastodon-9 (type-level, pinned by @ts-expect-error): Model<> of a softDe
 // zammad-14 / osticket-3, still present.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-10: Mongo keeps the conversation of a Create whose status hit the unique URI (transaction not atomic)", async () => {
+it("mastodon-10: Mongo rolls back the conversation of a Create whose status hit the unique URI (transaction is atomic)", async () => {
   const { reference, engine: mongo } = await both("Mongo", async (backend) => {
     const seed = await seedMastodon(new RepositoryManager({ backend }));
     const w = seed.world;
@@ -412,7 +411,7 @@ it("BUG mastodon-10: Mongo keeps the conversation of a Create whose status hit t
 // (`evictPendingCreates`); `save()` does not. Shown on the reference — every engine behaves the same.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-it("BUG mastodon-11: after a refused insert (duplicate favourite), get(uuid) still returns the phantom instance", async () => {
+it("mastodon-11: after a refused insert (duplicate favourite), get(uuid) no longer returns the phantom instance", async () => {
   const orm = new RepositoryManager({ backend: engines.reference() });
   const favourites = orm.define({
     name: "ma_bug11_favourites",

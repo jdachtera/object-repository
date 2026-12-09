@@ -1,9 +1,8 @@
 /**
- * Bugs found while porting Nextcloud (see README.md). Each is a minimal reproduction written as
- * `it.fails`, asserting the CORRECT behaviour — the file stays green while the bug exists and turns red
- * once it is fixed (then flip it to `it`). Engine-specific bugs open that engine directly and hold it to
- * the in-memory reference. Every reproduction was run once as a plain `it`; the comment above it quotes
- * how it failed.
+ * Bugs found while porting Nextcloud (see README.md). Each is a minimal reproduction, now a regression test:
+ * it asserts the CORRECT behaviour as a plain `it` (the bugs are fixed). Engine-specific bugs open that engine directly and hold it to the
+ * in-memory reference. Every reproduction was run once as a plain `it` before the fix; the comment above it
+ * quotes how it failed.
  *
  * nextcloud-1 … nextcloud-4 are new. nextcloud-5 … nextcloud-9 were reported by earlier fixtures and are
  * re-confirmed here in the Nextcloud code path that hits them.

@@ -1,7 +1,8 @@
 /**
- * Bugs found while porting osTicket (see README.md § Findings). Each is a minimal reproduction written as
- * `it.fails("BUG: …")`, so this file stays green while the bug exists and turns red once it is fixed. Each
- * was run once as a plain `it` and failed for the reason stated in its comment.
+ * Bugs found while porting osTicket (see README.md § Findings). Each is a minimal reproduction, now a regression
+ * test written as a plain `it` (the bugs are fixed); the one still open is written as `it.fails("BUG: …")`, so
+ * it stays green while the bug exists and turns red once it is fixed. Each was run once as a plain `it` and
+ * failed for the reason stated in its comment.
  *
  * Engine-specific bugs target the engine directly (`engines.list.find(e => e.name === …)!.open()`) and
  * compare with the in-memory reference where that is the point.

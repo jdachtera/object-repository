@@ -1,8 +1,9 @@
 /**
- * Bugs found while porting Zammad (see README.md). Each case is a minimal reproduction written as
- * `it.fails`: it asserts the *correct* behaviour, so the file stays green while the bug exists and turns
- * red (flip it to `it`) once it is fixed. Every reproduction was also run once as a plain `it` and failed
- * for the reason stated in its comment.
+ * Bugs found while porting Zammad (see README.md). Each case is a minimal reproduction, now a regression test:
+ * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). The cases still open are written as
+ * `it.fails` (zammad-12, zammad-13): they stay green while the bug exists and turn red once it is fixed
+ * (flip them to `it`). Every reproduction was run once as a plain `it` and failed for the reason stated in
+ * its comment.
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
  * in-memory reference. Model names carry the `zm_` prefix the harness drops between cases.

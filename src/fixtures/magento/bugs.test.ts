@@ -1,7 +1,7 @@
 /**
- * Bugs found porting Magento 2's data layer (see README.md "Findings"). Each is a minimal reproduction written
- * with `it.fails`, so this file stays green while the bug exists and turns red once it is fixed. Every case was
- * run once as a plain `it` to confirm it fails for the stated reason (the failure is quoted in its comment).
+ * Bugs found porting Magento 2's data layer (see README.md "Findings"). Each is a minimal reproduction, now a
+ * regression test: it asserts the correct behaviour as a plain `it` (the bugs are fixed). Every case failed for
+ * the stated reason before the fix (the failure is quoted in its comment).
  *
  * Engine-specific cases open that engine directly (`engines.list.find(e => e.name === …)`); the in-memory
  * reference is `engines.reference()`.

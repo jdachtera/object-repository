@@ -1,13 +1,11 @@
 /**
- * Bugs found while porting WordPress (see README.md). Each is a minimal reproduction written as
- * `it.fails`, asserting the CORRECT behaviour — so the file stays green while the bug exists and turns
- * red once it is fixed (then flip it to `it`). Engine-specific bugs open that engine directly and hold it
- * to the reference (or, where the reference itself is wrong, to the documented semantics).
+ * Bugs found while porting WordPress (see README.md). Each is a minimal reproduction, now a regression test:
+ * it asserts the CORRECT behaviour as a plain `it` (the bugs are fixed). Engine-specific bugs open that engine
+ * directly and hold it to the reference (or, where the reference itself is wrong, to the documented semantics).
  *
- * Two type-level bugs can't fail at runtime; they are pinned at the bottom with `@ts-expect-error`
- * (green while the bug exists, a compile error once fixed) next to a runtime check of the same API.
- * Note the repo's tsconfig does not include src/fixtures, so those pins are only checked by a tsconfig
- * that does (README.md shows the command).
+ * The two type-level cases at the bottom assign to the fixed types, so the fixtures' typecheck (a tsconfig that
+ * includes src/fixtures; README.md shows the command) fails if the types regress; the repo's own tsconfig does
+ * not include src/fixtures.
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -68,7 +66,7 @@ const outcome = async (write: () => Promise<unknown>) => {
 // linguistic ("about us" after "aboutface", "apple" before "Banana") and `gt("name", "B")` drops "apple".
 // pg-mem, SQLite, MySQL (utf8mb4_bin), IndexedDB and Mongo all agree with the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: live Postgres sorts and range-compares text by the database collation, not the reference order [Postgres]", async (ctx) => {
+it("live Postgres sorts and range-compares text in the reference (code point) order [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     ["apple", "Banana", "cherry", "about us", "aboutface"].forEach((name, i) =>
@@ -90,7 +88,7 @@ it("BUG: live Postgres sorts and range-compares text by the database collation, 
 // UTF-8) compare code points, so "😀" (U+1F600) sorts AFTER it. IndexedDB and Postgres match the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  it(`BUG: emoji vs U+E000–U+FFFF characters sort by UTF-16 code unit on the reference, by code point here [${name}]`, async (ctx) => {
+  it(`emoji vs U+E000–U+FFFF characters sort by code point, as on the reference [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       ["Zebra", "😀 Smileys", "ｱﾆﾒ halfwidth", "日本"].forEach((n, i) =>
@@ -109,7 +107,7 @@ for (const name of ["SQLite", "MySQL", "Mongo"]) {
 // `COLLATE=utf8mb4_bin` precisely so comparisons match the reference's `===` (dialect.ts createTable);
 // a NO PAD binary collation (utf8mb4_0900_bin) would.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: MySQL treats 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique indexes [MySQL]", async (ctx) => {
+it("MySQL does not treat 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique indexes [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     wp.postmeta.save(wp.postmeta.createInstance({ uuid: "1", meta_id: 1, post_id: 10, meta_key: "color", meta_value: "blue" }));
@@ -132,7 +130,7 @@ it("BUG: MySQL treats 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique in
 // cap → never truncates long strings", and the README says MySQL TEXT columns fix "varchar(255)
 // truncation"; `text({ length })` is advisory and ignored. MySQL strict mode rejects the row.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
+it("a post_content over 64 KB is stored by MySQL [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     const content = `<!-- wp:html -->${"<svg><path d='M0 0L10 10'/></svg>".repeat(2_500)}<!-- /wp:html -->`; // ~80 KB
@@ -152,7 +150,7 @@ it("BUG: a post_content over 64 KB is refused by MySQL (text() → TEXT, not LON
 // and a later `get(n)` finds nothing.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it(`BUG: upsert() ignores the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
+  it(`upsert() honours the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       await wp.options.upsert(eq("option_name", "siteurl"), {
@@ -171,7 +169,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // `map.get(postId)` silently misses on Postgres (app.test.ts coerces with Number() for this reason).
 // Cause: SqlBackend.aggregate() returns `row["g<i>"]` as-is, while query rows go through decodeValue().
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: groupBy over an integer() column returns string keys [Postgres]", async (ctx) => {
+it("groupBy over an integer() column returns number keys [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
     const wp = await wordpress(backend);
     for (const [id, post, approved] of [[1, 10, "0"], [2, 10, "0"], [3, 11, "0"], [4, 11, "1"]] as const) {
@@ -183,7 +181,7 @@ it("BUG: groupBy over an integer() column returns string keys [Postgres]", async
   });
 });
 
-it("BUG: groupBy over a boolean() column returns 1/0 keys [MySQL]", async (ctx) => {
+it("groupBy over a boolean() column returns boolean keys [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
     const orm = new RepositoryManager({ backend });
     const links = orm.define({ name: "wp_links", properties: { link_name: text(), link_visible: boolean() } });
@@ -225,7 +223,7 @@ const groupByRelation: Scenario = async (backend) => {
 };
 for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
   it(
-    `BUG: groupBy over a relationToOne field — object key on the reference, uuid or a crash here [${name}]`,
+    `groupBy over a relationToOne field gives the same uuid key on the reference and ${name}`,
     async (ctx) => {
       const backend = name === "reference" ? engines.reference() : await open(name, () => ctx.skip());
       try {
@@ -265,7 +263,7 @@ const uniqueOverRelation: Scenario = async (backend) => {
   return { duplicate: duplicate.startsWith("rejected"), rows: (await tt.all().listUuids()).sort() };
 };
 for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it(`BUG: a unique index over a relationToOne field is silently not created [${name}]`, async (ctx) => {
+  it(`a unique index over a relationToOne field is created and enforced [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), uniqueOverRelation);
   });
 }
@@ -303,11 +301,11 @@ it("partial unique index: Mongo honours the predicate (the documented semantics)
   const backend = await open("Mongo", () => ctx.skip());
   expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
 });
-it("BUG: a partial unique index is enforced as a full unique index [reference]", async () => {
+it("a partial unique index is enforced only over the rows its predicate matches [reference]", async () => {
   expect(await partialUnique(engines.reference())).toEqual(partialUniqueSemantics);
 });
 for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-  it(`BUG: a partial unique index is enforced as a full unique index [${name}]`, async (ctx) => {
+  it(`a partial unique index is enforced only over the rows its predicate matches [${name}]`, async (ctx) => {
     const backend = await open(name, () => ctx.skip());
     expect(await partialUnique(backend)).toEqual(partialUniqueSemantics);
   });
@@ -320,7 +318,7 @@ for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MyS
 // `("_extra"::jsonb #> '{post}') IN (…)`. pg-mem cannot parse `#>` ("Unexpected op_compare token");
 // real Postgres can. (The fixture's own models keep integer FKs and semi-join, partly for this reason.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsupported) [Postgres (pg-mem)]", async (ctx) => {
+it("a filter through a relationToOne runs on pg-mem [Postgres (pg-mem)]", async (ctx) => {
   await agrees("Postgres (pg-mem)", () => ctx.skip(), async (backend) => {
     const orm = new RepositoryManager({ backend });
     const posts = orm.define({ name: "wp_posts", properties: { ID: integer(), post_type: text() } });
@@ -343,7 +341,7 @@ it("BUG: a filter through a relationToOne crashes pg-mem (jsonb #> unsupported) 
 // (app.test.ts pins integer cents as the workaround).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
-  it(`BUG: SUM over float() differs from the reference in the last bits [${name}]`, async (ctx) => {
+  it(`SUM over float() matches the reference to the last bit [${name}]`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       [0.1, 0.2, 0.3].forEach((price, i) =>
@@ -364,7 +362,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // (The write is built inside `outcome`: the refusal comes from validation, at createInstance.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["Postgres", "MySQL"]) {
-  it(`BUG: an integer() id of 2^64 is stored by the reference but refused here [${name}]`, async (ctx) => {
+  it(`an integer() id of 2^64 is refused alike on the reference and ${name}`, async (ctx) => {
     await agrees(name, () => ctx.skip(), async (backend) => {
       const wp = await wordpress(backend);
       const write = await outcome(async () => {
@@ -377,19 +375,19 @@ for (const name of ["Postgres", "MySQL"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// Type-level bugs (pinned with @ts-expect-error; the runtime behaviour is fine).
+// Type-level bugs (fixed): the cases assign to the fixed types, which the fixtures' typecheck verifies.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-describe("BUG (type-level)", () => {
+describe("type-level", () => {
   // wordpress-13 · `Model<typeof repo>` is `never` for a repository defined with `softDelete` or
   // `timestamps`. The README's way to name an instance type (`type User = Model<typeof users>`) fails
   // for wp_posts (trash = soft delete), so every helper typed `(post: Post)` stops compiling; models.ts
   // reads the type off `get()` instead. Also: with `softDelete: { field: "trashed_at" }` the model type
   // still declares `deletedAt`, a field that is always undefined at runtime.
-  it("Model<> of a softDelete / timestamps repository is never", async () => {
+  it("Model<> of a softDelete / timestamps repository is its row type", async () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", softDelete: { field: "trashed_at" }, properties: { post_title: text() } });
     const post = posts.createInstance({ uuid: "1", post_title: "Hello" });
-    // BUG wordpress-13 (fixed): a real instance is assignable to Model<typeof posts>, no longer `never`
+    // wordpress-13 (fixed): a real instance is assignable to Model<typeof posts>, no longer `never`
     const typed: Model<typeof posts> = post;
     posts.remove(post);
     await posts.persist();
@@ -404,12 +402,12 @@ describe("BUG (type-level)", () => {
   // the fix for a past bug (docs/QUERY_SURFACE.md) — but the builders' signatures take JsonValue, so
   // `lt("post_date", new Date())` / `between(…, from, to)` does not compile. date_query and the trash purge
   // are natural Date filters; app.test.ts passes `.getTime()` instead.
-  it("Date comparands work at runtime but are rejected by the builder types", async () => {
+  it("Date comparands work at runtime and are accepted by the builder types", async () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", properties: { post_title: text(), post_date: integer() } });
     posts.save(posts.createInstance({ uuid: "1", post_title: "old", post_date: Date.UTC(2020, 0, 1) }));
     await posts.persist();
-    // BUG wordpress-14 (fixed): the builders' types take a Date, which they fold to epoch ms
+    // wordpress-14 (fixed): the builders' types take a Date, which they fold to epoch ms
     const before2021 = lt("post_date", new Date(Date.UTC(2021, 0, 1)));
     expect((await posts.all().filter(before2021).list()).map((p) => p.post_title)).toEqual(["old"]);
   });

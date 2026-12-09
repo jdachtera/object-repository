@@ -1,7 +1,7 @@
 /**
- * Bugs found while porting Ghost (see README.md) — minimal reproductions, each written as `it.fails` and
- * asserting the CORRECT behaviour, so this file stays green while the bug exists and turns red once it is
- * fixed (then flip it to `it`). Each was run once as a plain `it`; the comment says what it failed with.
+ * Bugs found while porting Ghost (see README.md) — minimal reproductions, now regression tests: each asserts
+ * the CORRECT behaviour as a plain `it` (the bugs are fixed). Each was run once as a plain `it` before the fix;
+ * the comment says what it failed with.
  * Engine-specific bugs open that engine directly; the live engines skip (rather than pass) when unreachable.
  *
  * New here: ghost-1 (Mongo keyset paging over a repeated sort key), ghost-2 (Mongo empty `$or`/`$and`),

@@ -399,15 +399,20 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   other engines still read but can't be saved again until cleaned:
 
   ```sql
-  -- SQLite / D1
+  -- SQLite / D1: a text() field
   SELECT uuid FROM <table> WHERE instr(json_extract(data, '$.<field>'), char(0)) > 0;
-  -- MySQL
+  -- SQLite / D1: an array() or embedded() field, stored as JSON text with the \u0000 escape
+  SELECT uuid FROM <table> WHERE instr(json_extract(data, '$.<field>'), '\u0000') > 0;
+  -- MySQL: a text() column
   SELECT uuid FROM <table> WHERE LOCATE(CHAR(0), <col>) > 0;
+  -- MySQL: an array() or embedded() column
+  SELECT uuid FROM <table> WHERE LOCATE('\\u0000', <col>) > 0;
   ```
 
   ```js
-  // Mongo
-  db.<collection>.find({ <field>: { $regex: "\u0000" } })
+  // Mongo: any string field, including strings inside arrays (the pattern is the four characters \x00,
+  // since MongoDB refuses a real NUL in a regular expression)
+  db.<collection>.find({ <field>: { $regex: "\\x00" } })
   ```
 
   A filter whose comparand contains NUL now answers on Postgres instead of failing ("invalid byte
@@ -480,8 +485,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   value, NULL for a JSON null or a missing key; on MySQL a SHA-256 of the value's JSON text. Provisioning
   builds it on an existing table at the next start; the build locks the table while it runs, and fails
   where the rows already hold duplicates (find them with, e.g.,
-  `SELECT _extra::jsonb -> 'term', taxonomy, COUNT(*) FROM wp_term_taxonomy GROUP BY 1, 2 HAVING COUNT(*) > 1`
-  on Postgres). A unique index over a path into a `json()`, array or custom-scalar column can't be built
+  `SELECT _extra::jsonb -> 'term', taxonomy, COUNT(*) FROM wp_term_taxonomy WHERE _extra::jsonb ->> 'term' IS NOT NULL AND taxonomy IS NOT NULL GROUP BY 1, 2 HAVING COUNT(*) > 1`
+  on Postgres, or on MySQL `SELECT JSON_EXTRACT(_extra, '$.term'), taxonomy, COUNT(*) FROM wp_term_taxonomy WHERE JSON_EXTRACT(_extra, '$.term') IS NOT NULL AND JSON_TYPE(JSON_EXTRACT(_extra, '$.term')) <> 'NULL' AND taxonomy IS NOT NULL GROUP BY 1, 2 HAVING COUNT(*) > 1`;
+  a row whose key is missing or JSON null never counts as a duplicate). A unique index over a path into a `json()`, array or custom-scalar column can't be built
   and is refused. A non-unique index over such a field is still left out, since it would serve no lookup.
   `uniquePreCheck: true` also checks unique keys over top-level `_extra` fields (relations) and over a
   dotted path into an `embedded()` column or `_extra`, so those refuse a duplicate with

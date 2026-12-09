@@ -48,10 +48,6 @@ These were found by an independent review of the fix release in this branch (the
 | [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
 | [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
 | [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
-| [DOCS-3](#docs-3) | low | yes | Mongo, SQLite, MySQL | UPGRADING's Mongo command for finding NUL text fails, and none of the NUL finders reach array()/embedded() values |
-| [DOCS-4](#docs-4) | low | yes | Postgres | UPGRADING's Postgres duplicate finder for a relation unique index lists missing and JSON-null keys as duplicates |
-| [DOCS-5](#docs-5) | low | yes |  | Fixture bug files still describe their cases as it.fails / @ts-expect-error pins, and passing tests carry bug-describing titles |
-| [DOCS-6](#docs-6) | low | yes | Mongo | The redmine-4 pin is a timing-dependent guard for Mongo's index-build gate, and it catches any error as success |
 
 ## High
 
@@ -602,61 +598,6 @@ The test defines the post-migration model (path: text({unique:true})) before orm
 This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
 
 **Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
-
-### DOCS-3
-
-**UPGRADING's Mongo command for finding NUL text fails, and none of the NUL finders reach array()/embedded() values**
-
-- Area: Docs and tests
-- Engines: Mongo, SQLite, MySQL
-- New in the fix release: yes
-- Where: `docs/UPGRADING.md:343-358`
-- Repro: [`open-bugs/repros/docs/docs-verify-nulFinders.test.ts`](open-bugs/repros/docs/docs-verify-nulFinders.test.ts)
-
-`db.<collection>.find({ <field>: { $regex: "\u0000" } })` puts a real NUL in the pattern, which MongoDB refuses outright (BadValue, "Regular expression cannot contain an embedded null byte"). The same happens in mongosh, where "\u0000" is a NUL character. The section also says strings inside `array()` and `embedded()` values are refused now. Those are stored as JSON text with the `\u0000` escape on SQLite and MySQL, so `instr(json_extract(...), char(0))` and `LOCATE(CHAR(0), col)` never match them.
-
-**Fix:** Edit docs/UPGRADING.md (text() refuses U+0000). For Mongo use { <field>: { $regex: "\\x00" } } (or /\x00/). For array()/embedded() fields, add a finder for the JSON escape: SQLite instr(json_extract(data,'$.<field>'), '\u0000') > 0, MySQL LOCATE('\\u0000', <col>) > 0. Or state that the finders cover text() fields only.
-
-### DOCS-4
-
-**UPGRADING's Postgres duplicate finder for a relation unique index lists missing and JSON-null keys as duplicates**
-
-- Area: Docs and tests
-- Engines: Postgres
-- New in the fix release: yes
-- Where: `docs/UPGRADING.md:426-429`
-- Repro: [`open-bugs/repros/docs/docs-verify-pgDupFinder.test.ts`](open-bugs/repros/docs/docs-verify-pgDupFinder.test.ts)
-
-The suggested `SELECT _extra::jsonb -> 'term', taxonomy, COUNT(*) … GROUP BY 1, 2 HAVING COUNT(*) > 1` groups every row whose term is missing (SQL NULL) and every row whose term is JSON null. Both groups show up as "duplicates". The index the library builds, `CASE WHEN (… ->> 'term') IS NOT NULL THEN … END`, accepts all of those rows. A reader cleaning up before the index build could delete or merge legitimate records.
-
-**Fix:** In docs/UPGRADING.md (Unique indexes, 'A unique index over a field with no column…'), add WHERE _extra::jsonb ->> 'term' IS NOT NULL (and the other key columns IS NOT NULL) to the example. Give the MySQL form with JSON_TYPE(JSON_EXTRACT(_extra,'$.term')) <> 'NULL' as well.
-
-### DOCS-5
-
-**Fixture bug files still describe their cases as it.fails / @ts-expect-error pins, and passing tests carry bug-describing titles**
-
-- Area: Docs and tests
-- Engines: all
-- New in the fix release: yes
-- Where: `src/fixtures/*/bugs.test.ts:1-8 (all ten headers)`; `src/fixtures/mastodon/bugs.test.ts:5-6`; `src/fixtures/mastodon/bugs.test.ts:338-341`; `src/fixtures/wordpress/bugs.test.ts:7-8`; `src/fixtures/wordpress/bugs.test.ts:380`; `src/fixtures/redmine/bugs.test.ts:168`; `src/fixtures/mastodon/bugs.test.ts:107`
-
-All ten bugs.test.ts headers still say each case "is written as `it.fails` so this file stays green while the bug exists … flip it to `it`". Every case except osticket-1, zammad-12 and zammad-13 is now a plain `it` asserting the fixed behaviour. The mastodon header and line 338 say mastodon-9 is "pinned with @ts-expect-error (the fixture's typecheck fails once it is fixed)", and the wordpress header and line 380 say the same about two type-level pins. No `@ts-expect-error` remains in either file, so nothing would catch a type regression the way the comments describe. Passing tests keep titles that state the bug as current behaviour. Examples: `it("redmine-7: inList with 40,000 issue ids throws on SQLite")` passes because it does not throw. `it("BUG mastodon-2: Mongo refuses a second participant set that shares one id")` now asserts that the declaration is refused. A reader of the test report sees claims that are the opposite of what is asserted.
-
-**Fix:** Rewrite the header comment in each src/fixtures/<app>/bugs.test.ts to say the cases are regression tests for fixed bugs, and list the remaining it.fails. Retitle the fixed cases to the asserted behaviour (e.g. 'redmine-7: inList with 40,000 ids answers on SQLite'). Drop the '@ts-expect-error' wording in mastodon:6/338/341 and wordpress:7/380. Optionally add the fixtures to a typecheck (a tsconfig.fixtures.json in CI) so the type assertions guard something.
-
-### DOCS-6
-
-**The redmine-4 pin is a timing-dependent guard for Mongo's index-build gate, and it catches any error as success**
-
-- Area: Docs and tests
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `src/fixtures/redmine/bugs.test.ts:142-160`
-- Repro: [`open-bugs/repros/docs/docs-verify-redmine4.test.ts`](open-bugs/repros/docs/docs-verify-redmine4.test.ts)
-
-The pin writes two duplicates right after define() and passes if persist() throws anything (`catch { outcome = "rejected" }`). It never checks that the error is a unique violation or that the index exists (the title says "then never builds it"). With persist's gate removed, which is the pre-fix behaviour, the outcome is a race: the build sometimes wins and the pin still passes. Deterministic coverage of the gate does exist in mongoProvisioning.test.ts:224 ("fails the writes of a model whose unique index can't be built"), so this is only a weak pin, not a gap.
-
-**Fix:** In src/fixtures/redmine/bugs.test.ts redmine-4, assert the rejection is a UniqueConstraintError (or E11000), and after the write assert that db.collection('rm_members').indexes() contains members_user_project. Or point the pin at the deterministic mongoProvisioning.test.ts:224 case and keep it only as a smoke test.
 
 ## Known before the review
 

@@ -1,7 +1,7 @@
 /**
- * Bugs found while porting Redmine — minimal reproductions, each written as `it.fails` so this file stays
- * green while the bug exists (fix the bug and the test turns red: flip it to `it`). Each one was run once
- * as a plain `it` and fails for the reason stated in its comment. Engine-specific bugs open that engine
+ * Bugs found while porting Redmine — minimal reproductions, now regression tests: each asserts the correct
+ * behaviour as a plain `it` (the bugs are fixed). Each one was run once as a plain `it` before the fix and
+ * failed for the reason stated in its comment. Engine-specific bugs open that engine
  * directly; the live engines skip (rather than pass) when unreachable.
  *
  * redmine-1 … redmine-4 and redmine-7 are new. redmine-5, -6 and -8 were reported by the wordpress/magento
@@ -47,7 +47,7 @@ describe("redmine bugs", () => {
   // for derived parent dates), Version#start_date (`fixed_issues.minimum(:start_date)`), Version#due_date
   // fallbacks, and "overdue issues" counts. The parent's start date becomes 1970-01-01 on the reference.
   // Confirmed as a plain `it`: "expected +0 to be 1767657600000".
-  it("redmine-1: minimum(:start_date) over children is 0 on the reference (hydrated Dates are not numbers)", async () => {
+  it("redmine-1: minimum(:start_date) over children is the earliest date on the reference", async () => {
     const issues = await seedChildren(engines.reference());
     const { first } = await issues.all().filter(eq("parent_id", 1)).aggregate((a) => ({ first: a.min(field("start_date")) }));
     expect(first).toBe(utc(2026, 1, 6).getTime());
@@ -61,7 +61,7 @@ describe("redmine bugs", () => {
 
   // Confirmed as a plain `it`: "expected +0 to be 1" (IndexedDB has no aggregate push-down and inherits
   // the reference's fallback).
-  it("redmine-1: an overdue count (sum of cond(due_date < today)) is 0 on IndexedDB", async () => {
+  it("redmine-1: an overdue count (sum of cond(due_date < today)) counts the overdue issues on IndexedDB", async () => {
     const issues = await seedChildren((await open("IndexedDB"))!);
     const today = utc(2026, 1, 12).getTime();
     const { overdue } = await issues.all().filter(eq("fixed_version_id", 2)).aggregate((a) => ({ overdue: a.sum(cond(cmp(field("due_date"), "<", today), 1, 0)) }));
@@ -77,7 +77,7 @@ describe("redmine bugs", () => {
   // Version#load_counts group by `issue_statuses.is_closed`. Confirmed as a plain `it`: "expected
   // 1767657600000 to be an instance of Date" (SQLite) and "expected 1 to be true" (SQLite boolean).
   for (const name of ["SQLite", "Mongo"]) {
-    it(`redmine-2: groupBy("spent_on") returns a number, not a Date, on ${name}`, async (context) => {
+    it(`redmine-2: groupBy("spent_on") returns a Date key on ${name}`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       const entries = new RepositoryManager({ backend }).define({ name: "rm_time_entries", properties: { hours: float(), spent_on: date() } });
@@ -89,7 +89,7 @@ describe("redmine bugs", () => {
     });
   }
 
-  it("redmine-2: groupBy over a boolean (issue_statuses.is_closed) returns 1, not true, on SQLite", async () => {
+  it("redmine-2: groupBy over a boolean (issue_statuses.is_closed) returns true, not 1, on SQLite", async () => {
     const statuses = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_issue_statuses", properties: { name: text(), is_closed: boolean() } });
     statuses.save(statuses.createInstance({ uuid: "5", name: "Closed", is_closed: true }));
     await statuses.persist();
@@ -107,7 +107,7 @@ describe("redmine bugs", () => {
   // relies on the index to prevent ("so that uniqueness index in DB is triggered on concurrent access").
   // Postgres truncates to 63 characters and builds it. Confirmed as a plain `it`: the second insert
   // resolves, "expected 'accepted' to be 'rejected'".
-  it("redmine-3: MySQL silently drops a unique index whose physical name exceeds 64 characters", async (context) => {
+  it("redmine-3: MySQL builds a unique index whose physical name exceeds 64 characters", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const errors: unknown[] = [];
@@ -131,32 +131,46 @@ describe("redmine bugs", () => {
   });
 
   // redmine-4 · Mongo: `define()` starts building a model's indexes asynchronously, and MongoBackend's
-  // `persist()` does not wait for them (the SQL backends gate every write on `ensure(model)`). Writes made
-  // right after `define()` — the README quick start's own pattern — race the unique-index build:
-  // duplicates are accepted, the index build then fails on them ("Index build failed …", reported only
-  // through onProvisionError / a rejected `ready()`), and the collection is left with NO unique index, so
-  // every later duplicate is accepted too. Redmine: `rake redmine:load_default_data` and the importers
-  // (Import#run) write as soon as the app boots; members (user_id, project_id), issue_relations and
-  // watchers lose their uniqueness for good. Workaround: `await orm.ready()` before the first write.
-  // Confirmed as a plain `it`: "expected 'accepted' to be 'rejected'" (3 duplicate rows stored).
-  it("redmine-4: Mongo accepts duplicates written before the unique index is built, then never builds it", async (context) => {
+  // `persist()` used not to wait for them (the SQL backends gate every write on `ensure(model)`). Writes made
+  // right after `define()` — the README quick start's own pattern — raced the unique-index build:
+  // duplicates were accepted, the index build then failed on them, and the collection was left with NO
+  // unique index. Redmine's importers (members, issue_relations, watchers) write as soon as the app boots.
+  // Fixed: persist awaits the model's index build. To make the race deterministic the index build is
+  // delayed here, so a persist that does not wait stores both duplicates every time.
+  it("redmine-4: Mongo refuses duplicates written right after define() with E11000 and builds the index", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
-    const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
-    const members = orm.define({
-      name: "rm_members",
-      properties: { user_id: integer(), project_id: integer() },
-      indexes: [{ name: "members_user_project", fields: ["user_id", "project_id"], unique: true }]
-    });
-    members.save(members.createInstance({ uuid: "1", user_id: 2, project_id: 1 }));
-    members.save(members.createInstance({ uuid: "2", user_id: 2, project_id: 1 }));
-    let outcome = "accepted";
+    type Coll = { createIndex: (...args: unknown[]) => Promise<unknown> };
+    const db = (backend as unknown as { db: { collection: (name: string) => Coll } }).db;
+    const collection = db.collection.bind(db);
+    db.collection = (name: string) => {
+      const coll = collection(name);
+      const createIndex = coll.createIndex.bind(coll);
+      coll.createIndex = async (...args: unknown[]) => {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return createIndex(...args);
+      };
+      return coll;
+    };
     try {
-      await members.persist();
-    } catch {
-      outcome = "rejected";
+      const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+      const members = orm.define({
+        name: "rm_members",
+        properties: { user_id: integer(), project_id: integer() },
+        indexes: [{ name: "members_user_project", fields: ["user_id", "project_id"], unique: true }]
+      });
+      members.save(members.createInstance({ uuid: "1", user_id: 2, project_id: 1 }));
+      members.save(members.createInstance({ uuid: "2", user_id: 2, project_id: 1 }));
+      const error = await members.persist().then(
+        () => null,
+        (e: unknown) => e
+      );
+      expect((error as { message?: string } | null)?.message).toMatch(/E11000/);
+      const indexes = (await (db as unknown as { collection: (n: string) => { indexes: () => Promise<Array<{ name: string }>> } }).collection("rm_members").indexes()).map((i) => i.name);
+      expect(indexes).toContain("members_user_project");
+    } finally {
+      db.collection = collection;
     }
-    expect(outcome).toBe("rejected");
   });
 
   // redmine-7 · Reads build one bound parameter per IN-list value and never chunk (writes are chunked at
@@ -168,7 +182,7 @@ describe("redmine bugs", () => {
   // produce them too: Version#spent_hours (time entries of the version's issues), `watched_by`, custom
   // field filters ("issues whose cf_N matches"), a 40k-issue CSV export's relation preload. Redmine
   // instances with 10^5–10^6 issues are common. Confirmed as a plain `it`: "too many SQL variables".
-  it("redmine-7: inList with 40,000 issue ids throws on SQLite", async () => {
+  it("redmine-7: inList with 40,000 issue ids answers on SQLite", async () => {
     const entries = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_time_entries", properties: { issue_id: integer(), hours: float() } });
     entries.save(entries.createInstance({ uuid: "1", issue_id: 7, hours: 2 }));
     await entries.persist();
@@ -177,7 +191,7 @@ describe("redmine bugs", () => {
     expect(h).toBe(2);
   });
 
-  it("redmine-7: getMany of 40,000 uuids throws on SQLite", async () => {
+  it("redmine-7: getMany of 40,000 uuids answers on SQLite", async () => {
     const issues = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_issues", properties: { id: integer() } });
     issues.save(issues.createInstance({ uuid: "7", id: 7 }));
     await issues.persist();
@@ -186,7 +200,7 @@ describe("redmine bugs", () => {
   });
 
   // Confirmed as a plain `it`: "bind message has 4464 parameter formats but 0 parameters".
-  it("redmine-7: inList with 70,000 ids throws on Postgres (parameter count wraps at 65,536)", async (context) => {
+  it("redmine-7: inList with 70,000 ids answers on Postgres (past the 65,536 parameter count)", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const entries = new RepositoryManager({ backend }).define({ name: "rm_time_entries", properties: { issue_id: integer(), hours: float() } });
@@ -200,7 +214,7 @@ describe("redmine bugs", () => {
   // Redmine makes issues.description and journals.notes 16 MB on MySQL (20161010081301 /
   // 20161010081600) because pasted logs and stack traces exceed 64 KB routinely. Confirmed as a plain
   // `it`: "Data too long for column 'notes' at row 1".
-  it("redmine-5: a 70 KB journal note is refused on MySQL", async (context) => {
+  it("redmine-5: a 70 KB journal note is stored on MySQL", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const journals = new RepositoryManager({ backend }).define({ name: "rm_journals", properties: { journalized_id: integer(), notes: text() } });
@@ -216,7 +230,7 @@ describe("redmine bugs", () => {
   // own fixture names, "eCookbook" < "OnlineStore" on Postgres but not elsewhere, so the same tree gets
   // different lft/rgt (and a keyset cursor over a name skips rows). Confirmed as a plain `it`:
   // "expected [ 'eCookbook' ] to deeply equal []".
-  it("redmine-6: siblings with name < 'OnlineStore' include 'eCookbook' on live Postgres", async (context) => {
+  it("redmine-6: siblings with name < 'OnlineStore' exclude 'eCookbook' on live Postgres (code point order)", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const projects = new RepositoryManager({ backend }).define({ name: "rm_projects", properties: { name: text(), parent_id: integer(), rgt: integer() } });
@@ -231,7 +245,7 @@ describe("redmine bugs", () => {
   // the raw JS boolean ("Provided value cannot be bound to SQLite parameter 1"). Redmine:
   // Enumeration#check_default (`Enumeration.where(type:).update_all(is_default: false)`), Project#close's
   // siblings, Journal private_notes toggles. Confirmed as a plain `it`: that TypeError.
-  it("redmine-8: Enumeration#check_default update_all(is_default: false) throws on SQLite", async () => {
+  it("redmine-8: Enumeration#check_default update_all(is_default: false) writes on SQLite", async () => {
     const enums = new RepositoryManager({ backend: (await open("SQLite"))! }).define({ name: "rm_enumerations", properties: { type: text(), name: text(), is_default: boolean() } });
     enums.save(enums.createInstance({ uuid: "5", type: "IssuePriority", name: "Normal", is_default: true }));
     await enums.persist();

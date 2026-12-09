@@ -1,7 +1,7 @@
 /**
- * Bugs found while porting Gitea — minimal reproductions, each written as `it.fails` so this file stays green
- * while the bug exists (fix the bug and the test turns red: flip it to `it`). Each one was run once as a plain
- * `it` and fails for the reason stated in its comment ("Confirmed: …" quotes the assertion error). Engine-specific
+ * Bugs found while porting Gitea — minimal reproductions, now regression tests: each asserts the correct
+ * behaviour as a plain `it` (the bugs are fixed). The comment above each case says how it failed before the
+ * fix ("Confirmed: …" quotes the assertion error). Engine-specific
  * bugs open that engine directly; the live engines skip (rather than pass) when unreachable. Controls are plain
  * `it`s that show the same code is right elsewhere.
  *
