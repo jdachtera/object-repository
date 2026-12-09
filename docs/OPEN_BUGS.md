@@ -6,13 +6,12 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-64 bugs: 11 high, 42 medium, 11 low. 24 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
+62 bugs: 10 high, 41 medium, 11 low. 22 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
 | [M1](#m1) | high | yes | Mongo | A TTL index left in the database after it is taken out of define() keeps deleting documents by a stale __ttl copy |
 | [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
-| [SQL-1](#sql-1) | high | yes | MySQL | MySQL: a transaction that touches a model whose provisioning failed runs that model's DDL inside the transaction, and the implicit commit keeps writes the failed transaction should have rolled back |
 | [L1](#l1) | high | yes | SQLite | SQLite: writes on one connection interleave. An overlapping persist, transaction commit or upsert fails and loses its rows; a patch is silently rolled back after reporting success and emitting an event; reads see uncommitted rows |
 | [L2](#l2) | high | yes | reference, IndexedDB | A unique index over a dotted path is never enforced by the reference or by IndexedDB's new partial check (uniqueKey reads record[field]), including the README's paid_billing example |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
@@ -36,7 +35,6 @@ These were found by an independent review of the fix release in this branch (the
 | [SQL-4](#sql-4) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates aren't folded for mistyped comparands: Postgres/MySQL coerce them, MySQL's `text = 0` puts every non-numeric string in scope, and Postgres refuses at ready() |
 | [SQL-5](#sql-5) | medium | no | SQLite, Postgres, Postgres (pg-mem), MySQL | NOT over a nullable comparison drops absent rows on the SQL engines, in filters and now also in partial-unique-index scopes; vnot/vand/vor over a null field stay three-valued |
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
-| [SQL-7](#sql-7) | medium | yes | MySQL, Postgres, Postgres (pg-mem) | orm.transaction() fails with an unrelated model's provisioning error whenever that model's retry is in flight |
 | [SQL-8](#sql-8) | medium | no | Postgres, Postgres (pg-mem), MySQL | C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres |
 | [SQL-9](#sql-9) | medium | no | Postgres | uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check) |
 | [L10](#l10) | medium | no | SQLite | SQLite integer() sum whose total passes 2^53 throws ERR_OUT_OF_RANGE (node:sqlite) where the reference returns a number |
@@ -104,20 +102,6 @@ The TTL index is now built over __ttl.<field>, and only writes made while the mo
 When any op is setExpr, compileMongoUpdate emits an aggregation-pipeline update. pipelineUpdate's switch ignores push, addToSet and pull, so those ops are dropped. No error is raised and patch()/patchWhere() report success. The reference, and the read-modify-write path, apply them. The fix release added an 'after' follow-up update for the TTL-only case (array ops beside inc/mul on a TTL field) but left the computed branch unchanged.
 
 **Fix:** In compileMongoUpdate (MongoBackend.ts), when the computed branch is taken, compile the array ops into the same $set stage, evaluated against the pre-update document. push becomes $concatArrays:[{$ifNull:['$f',[]]}, {$literal:values}]. addToSet becomes an ordered append of values not already in the array, via $reduce/$filter (not $setUnion, which reorders). pull becomes $filter with $not:$in. Or return them as an 'after' classic update, as the TTL path already does. A last resort is for Repository.nativePatchable to return false when setExpr is mixed with array ops.
-
-### SQL-1
-
-**MySQL: a transaction that touches a model whose provisioning failed runs that model's DDL inside the transaction, and the implicit commit keeps writes the failed transaction should have rolled back**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:911`; `src/backends/sql/SqlBackend.ts:993`; `src/backends/sql/SqlBackend.ts:1094-1104`
-- Repro: [`open-bugs/repros/sql/v-provision-retry-transaction.test.ts`](open-bugs/repros/sql/v-provision-retry-transaction.test.ts) (cases '[MySQL] SQL-1: ...' and '[MySQL] SQL-1 after a passing failure ...'; fail on MySQL, pass on Postgres)
-
-the fix release's retry, ensure() at line 1094, deletes a failed provisioning from `provisioned`. transaction() at line 911 only awaits the memos that are still present, and forTransaction() at line 993 copies only those memos to the scope. So a model whose provisioning failed has no memo in the scope. The scope's first read or write of that model calls `scoped.ensure()`, which calls `provision()` on the transaction's connection and runs CREATE INDEX or ALTER TABLE inside the open transaction. On MySQL any DDL commits implicitly, so the transaction's earlier writes are committed. The transaction then fails with the provisioning error, and its ROLLBACK has nothing left to undo. The comments at lines 770-771 and 909-910 say DDL must never run inside the transaction for exactly this reason. Before this change a provisioning failure was swallowed and memoized as resolved, so this path never ran.
-
-**Fix:** SqlBackend.ts: a transaction scope must never provision. (1) In transaction(), before BEGIN, re-run this.ensure(model) for every registered model (this.schemas.keys()) with Promise.allSettled, so a passing failure is retried on the pool and outside the transaction. (2) In forTransaction(), give the scope an ensure() that does not call provision() when a model has no memo. Have it reject with that model's last provisioning error, kept in a lastProvisionError map filled by ensure()'s catch. Do not fall back to provisioning on txExec.
 
 ### L1
 
@@ -455,20 +439,6 @@ This is the lead the fix release left open. compileWhere emits `NOT (<inner>)`. 
 keepingIndexes rebuilds only indexes with a part where `part.name === op.field`. A MySQL partial unique index (the fix release) has only functional parts (`name` null), so it is not rebuilt. After `MODIFY code longtext` its hidden key column is still bigint. The fix release's keepingIndexes and its CASE parts were merged without covering this combination.
 
 **Fix:** SqlBackend.keepingIndexes(): also treat an index as covering when any part.expr reads the column (`part.expr?.includes(this.dialect.column(op.field))`). Rebuild such an index from its IndexSpec (partialIndexWhere plus the MySQL partial key parts for the new type, hashing a TEXT part), not from the catalog text.
-
-### SQL-7
-
-**orm.transaction() fails with an unrelated model's provisioning error whenever that model's retry is in flight**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL, Postgres, Postgres (pg-mem)
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:911`; `src/backends/sql/SqlBackend.ts:1094-1104`
-- Repro: [`open-bugs/repros/sql/v-provision-retry-transaction.test.ts`](open-bugs/repros/sql/v-provision-retry-transaction.test.ts) (cases '[MySQL] SQL-7 ...' and '[Postgres] SQL-7 ...'; both fail)
-
-transaction() starts with `await Promise.all([...this.provisioned.values()])`. Since the fix release, a model with a lasting provisioning failure re-attempts on every operation, and its attempt sits in `provisioned` while it runs. A transaction that starts meanwhile rejects with that other model's error, even if it never touches that model. Whether it fails depends on timing. Before, provisioning never rejected (failures were swallowed).
-
-**Fix:** SqlBackend.transaction(): wait with Promise.allSettled instead of Promise.all, and fail the transaction only when its scope touches a model with no successful memo (the scoped ensure() from SQL-1).
 
 ### SQL-8
 

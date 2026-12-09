@@ -146,6 +146,14 @@ export class SqlBackend
   private readonly schemas = new Map<string, FieldSpec[]>();
   private readonly indexes = new Map<string, IndexSpec[]>();
   private readonly provisioned = new Map<string, Promise<unknown>>();
+  /** Each model's latest provisioning failure, until a later attempt succeeds (see `ensure`). */
+  private readonly provisionErrors = new Map<string, unknown>();
+  /**
+   * On a transaction's scoped backend: provisioning failures it must not retry. It never provisions
+   * a model the outer backend failed to: that DDL would run inside the transaction, and on MySQL commit
+   * the writes before it. It refuses with the failure instead.
+   */
+  private refused: Map<string, unknown> | null = null;
   /** Models whose layout this backend changed (registration or DDL) — what a transaction scope hands back. */
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
@@ -187,6 +195,8 @@ export class SqlBackend
     const previousIndexes = this.indexes.get(model);
     if (!previous || !sameFields(previous, fields) || JSON.stringify(previousIndexes ?? []) !== JSON.stringify(indexes)) {
       this.provisioned.delete(model);
+      this.provisionErrors.delete(model); // a new layout is a new attempt, not the old failure
+      this.refused?.delete(model);
     }
     this.schemas.set(model, fields);
     this.indexes.set(model, indexes);
@@ -907,8 +917,12 @@ export class SqlBackend
    */
   async transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
-    // CREATE/ALTER inside the tx would silently break its atomicity.
-    await Promise.all([...this.provisioned.values()]);
+    // CREATE/ALTER inside the tx would silently break its atomicity. A model whose provisioning failed
+    // has no memo, so it is attempted again here, on the pool: a passing failure heals before BEGIN.
+    // One that still fails doesn't fail the transaction: only touching that model inside it does (the
+    // scope refuses it with this failure, rather than provisioning it on the transaction's connection).
+    const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
+    await Promise.allSettled([...models].map((model) => this.ensure(model)));
     if (!this.exec.transaction) {
       // Engine can't isolate (bare executor): no uncommitted-read isolation, just batch-flush our queue.
       const result = await fn(this);
@@ -991,6 +1005,7 @@ export class SqlBackend
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
+    scoped.refused = new Map(this.provisionErrors); // failed just now, before BEGIN: never retried inside
     scoped.held = [];
     return scoped;
   }
@@ -1089,17 +1104,26 @@ export class SqlBackend
    * kept — the model's next operation provisions it again. So a passing failure (a dropped connection, a
    * lock wait timeout) heals on its own, and a lasting one (a unique index the rows there violate) fails
    * every operation on the model with its cause, rather than letting one run against a table missing a
-   * declared column or unique index. One attempt runs at a time; calls meanwhile share it.
+   * declared column or unique index. One attempt runs at a time; calls meanwhile share it. A
+   * transaction's scope never attempts one the outer backend failed: it rejects with that failure.
    */
   private ensure(model: string): Promise<unknown> {
     let pending = this.provisioned.get(model);
     if (!pending) {
+      if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
       const attempt = this.provision(model);
       pending = attempt;
       this.provisioned.set(model, attempt);
-      attempt.catch(() => {
-        if (this.provisioned.get(model) === attempt) this.provisioned.delete(model);
-      });
+      attempt.then(
+        () => {
+          if (this.provisioned.get(model) === attempt) this.provisionErrors.delete(model);
+        },
+        (error: unknown) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisioned.delete(model);
+          this.provisionErrors.set(model, error);
+        }
+      );
     }
     return pending;
   }

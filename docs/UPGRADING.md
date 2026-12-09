@@ -449,6 +449,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   are a unique index over rows that already hold duplicates
   (`SELECT email, COUNT(*) FROM users GROUP BY email HAVING COUNT(*) > 1`) and a MySQL index name over 64
   characters (now shortened, below).
+- **A transaction never provisions.** `orm.transaction()` first retries, on the pool and before `BEGIN`,
+  every model whose provisioning failed, so a passing failure (a lock wait timeout, a dropped connection)
+  heals before the transaction starts. A model that still fails doesn't fail the transaction: only reading
+  or writing that model inside it does, and that operation rejects with the provisioning error instead of
+  running the model's DDL on the transaction's connection, so the transaction rolls back whole. Before, on
+  MySQL, that DDL committed the transaction's earlier writes implicitly, and they survived its rollback;
+  and a transaction could fail with the error of an unrelated model whose retry happened to be in flight.
+  The cost: each transaction re-attempts every failing model's DDL first, so fix a lasting failure (or
+  take its index out of `define()`) rather than leave it.
 - **Long index names are shortened.** A physical index name `<model>_<index name>` longer than the engine
   keeps (63 characters on Postgres, 64 on MySQL) is cut to its first 54 characters on Postgres (55 on
   MySQL), followed by `_` and an 8-hex-digit hash of the whole name. Names within the limit don't change.
