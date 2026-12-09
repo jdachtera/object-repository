@@ -20,16 +20,12 @@ These were found by an independent review of the fix release in this branch (the
 | [M7](#m7) | medium | no | Mongo | C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo |
 | [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
-| [SQL-11](#sql-11) | medium | no | Postgres, Postgres (pg-mem) | Postgres: a fractional or huge numeric comparand on an integer()/date() column throws 'invalid input syntax for type bigint' (inline and the new = ANY path) |
 | [SQL-12](#sql-12) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite | cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything' |
-| [SQL-13](#sql-13) | medium | no | MySQL | MySQL: div() over integers is DECIMAL with div_precision_increment digits, so group keys and value sums lose precision |
-| [SQL-2](#sql-2) | medium | yes | Postgres | Postgres: a unique index whose first 63 characters equal another declared index's whole name is never built, and dropIndex of it drops the other index |
 | [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
 | [SQL-4](#sql-4) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates aren't folded for mistyped comparands: Postgres/MySQL coerce them, MySQL's `text = 0` puts every non-numeric string in scope, and Postgres refuses at ready() |
 | [SQL-5](#sql-5) | medium | no | SQLite, Postgres, Postgres (pg-mem), MySQL | NOT over a nullable comparison drops absent rows on the SQL engines, in filters and now also in partial-unique-index scopes; vnot/vand/vor over a null field stay three-valued |
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
 | [SQL-8](#sql-8) | medium | no | Postgres, Postgres (pg-mem), MySQL | C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres |
-| [SQL-9](#sql-9) | medium | no | Postgres | uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check) |
 | [L10](#l10) | medium | no | SQLite | SQLite integer() sum whose total passes 2^53 throws ERR_OUT_OF_RANGE (node:sqlite) where the reference returns a number |
 | [L3](#l3) | medium | no | SQLite, D1 | SQLite inList/notInList with a null member disagrees with the reference, even on declared fields; SQLite is the only engine that diverges |
 | [L4](#l4) | medium | no | SQLite, D1 | SQLite date parts and dateToString of a pre-1970 instant with milliseconds land a second late (year(-1 ms) is 1970), and the new near-epoch test deliberately steps around it |
@@ -44,7 +40,6 @@ These were found by an independent review of the fix release in this branch (the
 | [R6](#r6) | medium | no | MySQL with a bare { query } executor, any SqlBackend whose executor has no transaction hook | orm.transaction over a SQL executor with no transaction hook commits a rolled-back transaction's writes |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V1](#v1) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | jsonEqual treats any two Date objects as equal, so select() comparisons between date() fields give wrong answers on every engine |
-| [V10](#v10) | medium | no | MySQL | MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference |
 | [V12](#v12) | medium | no | SQLite | groupByExpr(field("doc.flag")) over a dotted embedded boolean returns 0/1 on SQLite (C4 residual, undocumented) |
 | [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
 | [V3](#v3) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't |
@@ -53,8 +48,6 @@ These were found by an independent review of the fix release in this branch (the
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
 | [V7](#v7) | medium | no | SQLite, Mongo | Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
-| [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
-| [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
 | [L11](#l11) | low | no | SQLite, D1 | A computed patch on an embedded dotted path stores 1/0 on SQLite, while the reference writes a literal top-level key |
 | [R10](#r10) | low | yes | Postgres (pg-mem) (test only) | foreignWrite.test.ts skips pg-mem without a stated reason |
 | [V13](#v13) | low | yes | all (type-level) | groupByExpr/groupByMany type key as JsonValue but return a Date for a bare date() field |
@@ -208,20 +201,6 @@ The filter compiler maps uuid to _id and encodes ids for reference fields. The v
 
 **Fix:** Make MONGO_VALUES a factory over (identity, refs) in MongoBackend.ts and thread it through compileMongoFilter.expr, groupId, aggregateAccumulator, pipelineUpdate and the sort compile. field('uuid') maps to '$'+identity.field. For objectId identity, wrap the uuid and reference fields in {$toString:...} so they compare with the hex-string literals. Then keep keyOf from decoding the group keys a second time.
 
-### SQL-11
-
-**Postgres: a fractional or huge numeric comparand on an integer()/date() column throws 'invalid input syntax for type bigint' (inline and the new = ANY path)**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem)
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts:196-206`; `src/backends/sql/compile.ts:238-251`; `src/backends/sql/dialect.ts:365-369`
-- Repro: [`open-bugs/repros/sql/v-in-lists-fractional.test.ts`](open-bugs/repros/sql/v-in-lists-fractional.test.ts) (fails on Postgres and pg-mem)
-
-A number comparand is bound as text ('1.5', '1e+21'). Postgres infers the parameter's type from the bigint column and fails to parse it. The same happens to the array literal that anyOf binds for lists over 1,000 values. foldMistypedComparand does not fold these because the JSON type (number) fits.
-
-**Fix:** compile.ts compare/in/between on a column whose type is integer or date, with a comparand that is not a safe integer: fold at compile time (eq/in members cannot match and are dropped; for ranges use Math.ceil/floor with the comparator adjusted; values past 2^53 become constant true/false), or cast the parameter explicitly (`col > ?::float8`, `= ANY(?::float8[])` in dialect.anyOf).
-
 ### SQL-12
 
 **cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything'**
@@ -235,34 +214,6 @@ A number comparand is bound as text ('1.5', '1e+21'). Postgres infers the parame
 compileValue emits `CASE WHEN <test> THEN ...` for any test. The reference's truthy() treats any non-empty string and any non-zero number as true. Postgres requires a boolean, and MySQL/SQLite convert text to a number ('x' becomes 0, false). The integration change makes more cond/switch sums push down, and numericOperand's doc says branch tests may be anything, but a non-boolean test doesn't match the reference.
 
 **Fix:** valueSql.ts / compile.ts compileValue 'cond'/'switch': push down only when each test is provably boolean (vcompare/vand/vor/vnot or a boolean() field); otherwise return null so the reference evaluates it. Or wrap the test in a type-aware truthiness expression: `(col IS NOT NULL AND col <> 0)` for numbers, `(col IS NOT NULL AND col <> '')` for text. Fix the numericOperand doc.
-
-### SQL-13
-
-**MySQL: div() over integers is DECIMAL with div_precision_increment digits, so group keys and value sums lose precision**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/valueSql.ts:89-100`
-- Repro: [`open-bugs/repros/sql/v-mysql-division-precision.test.ts`](open-bugs/repros/sql/v-mysql-division-precision.test.ts) (fails on MySQL)
-
-arithFragment writes `A * 1.0 / B`. On MySQL, bigint * 1.0 is DECIMAL, and dividing a DECIMAL adds only 4 digits of scale, so 1/3 becomes 0.33333. The compensated 'values' path for sums cannot recover precision that is already gone.
-
-**Fix:** valueSql.ts arithFragment for '/' (and mod's truncate path): on MySQL force double arithmetic with `${A} * 1e0 / ${B}` or `CAST(${A} AS DOUBLE) / ${B}` (8.0.17+ is already required). Thread the dialect name in, or add a dialect hook for the float-division form.
-
-### SQL-2
-
-**Postgres: a unique index whose first 63 characters equal another declared index's whole name is never built, and dropIndex of it drops the other index**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:1200-1208`; `src/backends/sql/SqlBackend.ts:462`; `src/backends/sql/dialect.ts:541`
-- Repro: [`open-bugs/repros/sql/v-pg-legacy-index-name.test.ts`](open-bugs/repros/sql/v-pg-legacy-index-name.test.ts) (both cases fail on live Postgres)
-
-The provisioning step that reuses an index an earlier release built under its first 63 characters skips index A when `names.has(legacy) && !names.has(name)`. Its guard only counts other declared indexes whose *legacy* (truncated) name collides. It does not check whether `legacy` is another declared index's *physical* name. Take index B, whose physical name is exactly 63 characters, and index A, whose name begins with B's name and is longer. B is built first, and then A is taken to be B and skipped, on a fresh database. A unique constraint is silently missing while the reference enforces it. dropIndexNamed tries [physical, legacy, declared] in that order, so `m.dropIndex(model, A)` drops B.
-
-**Fix:** SqlBackend.provision(): reuse `legacy` for index A only when no declared index of the model has physicalIndexName(model, other.name, limit) === legacy (in addition to today's legacy-collision check). Apply the same condition in dropIndexNamed() before trying the legacy name. Stronger option: before reusing the legacy index, compare its pg_indexes.indexdef columns and uniqueness with A's keys.
 
 ### SQL-3
 
@@ -333,20 +284,6 @@ keepingIndexes rebuilds only indexes with a part where `part.name === op.field`.
 foldMistypedComparand only rewrites compare/in/nin/between nodes. A comparison built with field() (an `expr` filter, or vcompare inside cond/groupByExpr/aggregates) reaches compareFragment, whose doc says 'Operands of different types still compare as the engine compares them'. UPGRADING.md:272 says 'A filter comparand of the wrong JSON type gets the reference's answer on every engine', and that is not true for these.
 
 **Fix:** Option 1: extend Repository.foldComparand to Expr/vcompare nodes where one side is field(p) of a known stored JSON type and the other is a literal of another JSON type, folding to the constant false (true for !=). Option 2: in valueSql.compareFragment / compile.ts compileComparison, use the column types to emit that constant, including for two columns of different storage types. Either way, narrow UPGRADING.md:272 to string-property comparisons.
-
-### SQL-9
-
-**uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check)**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres
-- New in the fix release: no
-- Where: `src/backends/sql/SqlBackend.ts:1262-1273`
-- Repro: [`open-bugs/repros/sql/v-precheck-40k-postgres.test.ts`](open-bugs/repros/sql/v-precheck-40k-postgres.test.ts) (fails on Postgres)
-
-precheckUnique builds `NOT (uuid IN (?, ...))` with one placeholder per saved uuid, plus `col IN (?, ...)` with one per key. That is 2N parameters for N records, and node-postgres writes the count in 16 bits. The fix release made read-side IN lists unbounded but left this path alone.
-
-**Fix:** SqlBackend precheckUnique: on Postgres, bind the freed uuids as one array (`NOT (uuid = ANY(?))` through dialect.anyOf) and the single-column key list the same way. Chunk compound-key tuples so that each SELECT stays under about 30k parameters while keeping the full exclusion array as a single parameter.
 
 ### L10
 
@@ -551,20 +488,6 @@ jsonEqual replaced === in compareJson. Both arguments of a Date-vs-Date comparis
 
 **Fix:** src/repository/projection.ts projectValue: evaluate value expressions over the stored row (as reduceStored does for aggregates) and decode only the plain selected fields. At minimum, in src/expressions/nodes.ts compareJson, map a Date operand to getTime() before jsonEqual and relate, so equal Dates are equal and ordered by time. Also make jsonEqual return left === right for any non-plain object (prototype not Object.prototype).
 
-### V10
-
-**MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference**
-
-- Area: Values, expressions and aggregates
-- Engines: MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/valueSql.ts:94-97 (A * 1.0 / B: in MySQL 1.0 is DECIMAL, scale limited by div_precision_increment=4)`; `src/repository/storedForm.ts:164-171 (asStored parses the DECIMAL string, but the precision is already lost)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V10 (fails on MySQL only)
-
-The reference's div is a float division. On MySQL, x * 1.0 / y is DECIMAL arithmetic with 4 extra digits of scale. The decoded key is 2.33333 instead of 2.3333333333333335, and the C16 'values summed in JS' path sums the truncated decimals.
-
-**Fix:** src/backends/sql/valueSql.ts arithFragment: for '/' (and the '%' truncation path), let the dialect supply the float coercion. On MySQL use A * 1e0 / B (1e0 is a DOUBLE literal) or CAST(A AS DOUBLE) (8.0.17+). Keep * 1.0 for Postgres/SQLite, or use * 1e0 / ::float8 there too.
-
 ### V12
 
 **groupByExpr(field("doc.flag")) over a dotted embedded boolean returns 0/1 on SQLite (C4 residual, undocumented)**
@@ -688,34 +611,6 @@ The reference, IndexedDB, Postgres and MySQL refuse inc(8.64e15) on a date() wit
 
 ## Low
 
-### SQL-14
-
-**The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: yes
-- Where: `src/backends/mysqlDialect.test.ts:218-252`; `src/backends/sql/SqlBackend.ts:315-345`
-- Repro: [`open-bugs/repros/sql/v-mysql-rename-test-coverage.test.ts`](open-bugs/repros/sql/v-mysql-rename-test-coverage.test.ts) (fails: renamed false, slug column left)
-
-The test defines the post-migration model (path: text({unique:true})) before orm.migrate. Provisioning therefore adds the `path` column and a new `<model>_path` unique index first. The rename then goes through the copy path, and no RENAME COLUMN is issued. The test's 'unique key still enforced after the rename' holds only because provisioning built a new index. The fix release's report claims this test covers the rename rebuild, and the rebuild is broken for literals (SQL-3).
-
-**Fix:** src/backends/mysqlDialect.test.ts: add a case where the native rename actually runs. Have the migrating manager declare the pre-rename layout (or call backend.lowerMigrationOp), with a unique text index and a partial unique index whose predicate literals contain a quote, a backslash and non-ASCII text. Assert that RENAME COLUMN ran (SHOW CREATE TABLE has no old column) and that duplicates in scope are refused.
-
-### SQL-15
-
-**A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs')**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres (pg-mem)
-- New in the fix release: yes
-- Where: `src/backends/sql/dialect.ts:456`; `src/backends/sql/SqlBackend.ts:1061-1085`; `docs/UPGRADING.md:712-714`
-- Repro: [`open-bugs/repros/sql/v-custom-dialect-pgmem.test.ts`](open-bugs/repros/sql/v-custom-dialect-pgmem.test.ts) (both cases fail on pg-mem)
-
-This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
-
-**Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
-
 ### L11
 
 **A computed patch on an embedded dotted path stores 1/0 on SQLite, while the reference writes a literal top-level key**
@@ -815,20 +710,6 @@ The pin writes two duplicates right after define() and passes if persist() throw
 ## Known before the review
 
 The review reproduced these again but didn't count them, because they were already recorded.
-
-### SQL-10
-
-**Postgres: `groupByExpr`/`groupByMany` over an expression with a bound parameter throws "must appear in the GROUP BY clause"**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem)
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts` (compileAggregate)
-- Repro: [`open-bugs/repros/sql/v-not-null-groupby-cond.test.ts`](open-bugs/repros/sql/v-not-null-groupby-cond.test.ts) (the `concat` case)
-
-`compileAggregate` repeats the key expression in GROUP BY with fresh placeholders (`$1` in the select list, `$3` in GROUP BY), which Postgres treats as different expressions. It hits `concat(field("label"), "!")`, `cmp(field("n"), "=", "7")` and `cond(field("flag"), "yes", "no")` as keys. The other engines match the reference.
-
-**Fix:** GROUP BY ordinal positions, as `SQLiteBackend.aggregate` already does, or bind each key's parameters once and reference the select-list alias.
 
 ### M5
 

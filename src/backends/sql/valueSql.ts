@@ -79,25 +79,31 @@ function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragme
  * reference coerces a null/missing operand to 0 (`num()`) — a bare `a + b` would NULL-propagate. The
  * reference is JS arithmetic, so:
  *  - `/` is **float** division (`b === 0 ? 0 : a / b`); a bare `a / b` truncates on Postgres and SQLite
- *    for integer operands, so force float with `* 1.0`.
+ *    for integer operands, so force float with `* 1.0`
+ *    (`* 1e0` on MySQL, where `1.0` is a DECIMAL that keeps only four more digits than its operands: 1/3 is 0.3333).
  *  - `%` is the JS remainder (`b === 0 ? 0 : a % b`), truncated toward zero — `a - b * trunc(a / b)`.
  *    A bare `%` errors on Postgres for floats and truncates to integer on SQLite; this formula matches
  *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`), and may
  *    name its argument more than once (see `truncated`).
  * Both are wrapped in a `CASE` that returns 0 for a zero divisor. Division/modulo are binary here.
  */
-export function arithFragment(op: ArithOp, parts: SqlFragment[], truncate: (sql: string) => string = defaultTruncate): SqlFragment {
+export function arithFragment(
+  op: ArithOp,
+  parts: SqlFragment[],
+  truncate: (sql: string) => string = defaultTruncate,
+  one = "1.0"
+): SqlFragment {
   if ((op === "/" || op === "%") && parts.length === 2) {
     const [a, b] = parts as [SqlFragment, SqlFragment];
     const A = zero(a);
     const B = zero(b);
     if (op === "/") {
       return {
-        sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} * 1.0 / ${B}) END)`,
+        sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} * ${one} / ${B}) END)`,
         params: [...b.params, ...a.params, ...b.params] // WHEN(b), then a, b in the ELSE
       };
     }
-    const t = truncated({ sql: `${A} * 1.0 / ${B}`, params: [...a.params, ...b.params] }, truncate);
+    const t = truncated({ sql: `${A} * ${one} / ${B}`, params: [...a.params, ...b.params] }, truncate);
     return {
       sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${t.sql}) END)`,
       params: [...b.params, ...a.params, ...b.params, ...t.params] // WHEN(b), a, b, then the truncation's

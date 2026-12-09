@@ -9,22 +9,22 @@ import type { Backend } from "../core/Backend.js";
 import type { Model } from "../repository/Repository.js";
 import type { StandardSchemaV1 } from "../core/standardSchema.js";
 
-const engines = useEngines("zzsqvg_");
-const anyValue: StandardSchemaV1<unknown, unknown> = { "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) } };
+const engines = useEngines("zzsqnum_");
+const anyValue: StandardSchemaV1<unknown, string | number> = { "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v as string | number }) } };
 
 const AWKWARD = ["x", "it's", 'q"uote', "back\\slash", "{brace}", "a,b", "NULL", "", " ", "é😀", "\\\"", "[1]"];
 
 async function seed(backend: Backend) {
   const orm = new RepositoryManager({ backend });
-  const owners = orm.define({ name: "zzsqvg_owners", properties: { name: text() } });
+  const owners = orm.define({ name: "zzsqnum_owners", properties: { name: text() } });
   const items = orm.define({
-    name: "zzsqvg_items",
+    name: "zzsqnum_items",
     properties: {
       n: integer(),
       f: float(),
       label: text(),
-      code: scalar<unknown, unknown>(anyValue, { encode: (v) => v as never, decode: (s) => s }),
-      owner: relationToOne<Model<typeof owners>>({ model: "zzsqvg_owners" })
+      code: scalar<string | number, string | number>(anyValue, { encode: (v) => v as never, decode: (s) => s }),
+      owner: relationToOne<Model<typeof owners>>({ model: "zzsqnum_owners" })
     }
   });
   await orm.ready();

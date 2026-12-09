@@ -108,7 +108,10 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
       return compileIn(node.type, node.property, node.values, d, columns);
     case "between":
       if (typeof node.lowerEnd !== "number" || typeof node.upperEnd !== "number" || !sortableColumn(node.property, columns)) return null;
-      return { sql: `${d.column(node.property)} BETWEEN ? AND ?`, params: [node.lowerEnd, node.upperEnd] };
+      return {
+        sql: `${d.column(node.property)} BETWEEN ${numberHole(d, columns, node.property, node.lowerEnd)} AND ${numberHole(d, columns, node.property, node.upperEnd)}`,
+        params: [node.lowerEnd, node.upperEnd]
+      };
     case "isNull":
       return compileIsNull(node.property, node.negated, d, columns);
     case "textmatch":
@@ -202,10 +205,22 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     const col = d.column(property);
     // `!=` also matches a missing field (stored NULL), like the in-memory reference and Mongo `$ne`;
     // a bare `col <> ?` would drop those rows (SQL 3-valued logic), diverging from the reference.
-    if (op === "!=") return { sql: `(${col} ${OP[op]} ? OR ${col} IS NULL)`, params: [value] };
-    return { sql: `${col} ${OP[op]} ?`, params: [value] };
+    const hole = numberHole(d, columns, property, value);
+    if (op === "!=") return { sql: `(${col} ${OP[op]} ${hole} OR ${col} IS NULL)`, params: [value] };
+    return { sql: `${col} ${OP[op]} ${hole}`, params: [value] };
   }
   return null; // boolean / null → scan fallback (rare; per-dialect boolean binding differs)
+}
+
+/**
+ * The placeholder for a number compared with a real column. Postgres infers an untyped parameter's type
+ * from the column, so a fractional or huge number (bound as text, `'1.5'`, `'1e+21'`) compared with an
+ * `integer()`/`date()` (bigint) column fails to parse; `?::double precision` compares it as the double it is, as the
+ * reference does. Every other case binds as is.
+ */
+function numberHole(d: SqlDialect, columns: ReadonlyMap<string, string> | undefined, property: string, value: JsonValue): string {
+  const type = columns?.get(property);
+  return d.name === "postgres" && typeof value === "number" && !Number.isSafeInteger(value) && (type === "integer" || type === "date") ? "?::double precision" : "?";
 }
 
 /**
@@ -239,6 +254,13 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
   const allNum = values.every((v) => typeof v === "number");
   const allStr = values.every((v) => typeof v === "string");
   if (!allNum && !allStr) return null;
+  // An integer()/date() column holds only safe integers, so a fractional or huge member matches no row
+  // (and, bound as text, Postgres can't parse it as bigint): drop it.
+  const type = columns?.get(property);
+  if (allNum && (type === "integer" || type === "date")) {
+    values = values.filter((v) => Number.isSafeInteger(v));
+    if (values.length === 0) return { sql: kind === "in" ? "0=1" : "1=1", params: [] };
+  }
   const col = d.column(property);
   // `nin` also matches a missing field (NULL), like the in-memory reference and Mongo `$nin`. The list
   // holds no NULL (it is all numbers or all strings), so `NOT (col = ANY(…))` is NOT IN.
@@ -287,7 +309,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
       // in exact parity with the SQLite compiler and the in-memory reference.
       if ((node.op === "/" || node.op === "%") && ps.length !== 2) return null;
-      return arithFragment(node.op, ps as SqlFrag[], d.truncate);
+      return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
       const i = value(node.operand);
@@ -359,7 +381,10 @@ export interface AggregateSql {
   columns: string;
   groupBy: string;
   params: JsonValue[];
-  /** Just the group-key params — bound a second time for the trailing GROUP BY expressions. */
+  /**
+   * The group-key params a trailing GROUP BY binds a second time. Empty unless `repeatKeys` was asked for:
+   * a key that binds a parameter is otherwise grouped by its select-list alias.
+   */
   groupParams: JsonValue[];
   /**
    * How each aggregate's `a<i>` column becomes its value, parallel to `plan.aggregates` (`finishAggregate`):
@@ -419,6 +444,8 @@ function numericKind(node: ValueNode, columns?: ReadonlyMap<string, string>): "i
  * Compile the SELECT list + GROUP BY for an aggregate, or `null` if any key/value can't push down (the
  * backend then reduces in memory with the reference, `reduceAggregatePlan`).
  *
+ * `repeatKeys` writes each group key out again in GROUP BY (binding its params a second time) instead of by alias.
+ *
  * `columns` maps the model's real columns to their stored types. A `sum`/`avg`/`min`/`max` pushes down
  * only over an operand they prove numeric (`numericOperand`): the reference ignores every value that
  * isn't a number, and SQL doesn't (MAX of text is text; Postgres refuses SUM(text)). Without `columns`
@@ -430,16 +457,29 @@ function numericKind(node: ValueNode, columns?: ReadonlyMap<string, string>): "i
  * `SUM` stays (exact), and an integer `AVG` becomes that exact `SUM` over a `COUNT`, divided by the
  * backend (MySQL's own `AVG` keeps four decimals).
  */
-export function compileAggregate(plan: AggregatePlan, d: SqlDialect, columns?: ReadonlyMap<string, string>): AggregateSql | null {
+export function compileAggregate(
+  plan: AggregatePlan,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  repeatKeys = false
+): AggregateSql | null {
   const fieldType = (path: string) => columns?.get(path);
+  const keyParams: JsonValue[] = [];
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
   const groupCols: string[] = [];
   for (let i = 0; i < plan.groupBy.length; i++) {
     const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
-    groupParams.push(...g.params);
-    groupExprs.push(g.sql);
+    keyParams.push(...g.params);
+    // A key that binds a parameter is grouped by its alias: repeating it would bind fresh placeholders,
+    // which Postgres takes for a different expression ("must appear in the GROUP BY clause"). pg-mem
+    // resolves such an alias wrongly, so it is asked for `repeatKeys` and gets the expression again.
+    if (g.params.length > 0 && !repeatKeys) groupExprs.push(`g${i}`);
+    else {
+      groupExprs.push(g.sql);
+      groupParams.push(...g.params);
+    }
     groupCols.push(`${g.sql} AS g${i}`);
   }
   const aggParams: JsonValue[] = [];
@@ -475,7 +515,7 @@ export function compileAggregate(plan: AggregatePlan, d: SqlDialect, columns?: R
     aggCols.push(`COALESCE(${AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
   }
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : "";
-  const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...groupParams, ...aggParams], groupParams };
+  const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...keyParams, ...aggParams], groupParams };
   return finish.length ? { ...sql, finish } : sql;
 }
 

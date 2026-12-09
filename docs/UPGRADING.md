@@ -496,6 +496,17 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Postgres
 
+- **A fractional or huge number compared with an `integer()`/`date()` column no longer throws.**
+  `gt("n", 9.5)`, `eq("n", 1.5)`, `lt("n", 1e21)` and `between` with such ends failed with `invalid input
+  syntax for type bigint`; they now compare as doubles, as the reference does. A fractional or unsafe
+  member of an `inList`/`notInList` on such a column is dropped (it matches no row).
+- **`groupByExpr`/`groupByMany` over a key that binds a parameter works** (`concat(field("label"), "!")`,
+  `cond(...)`): it failed with "must appear in the GROUP BY clause".
+- **A `uniquePreCheck` persist of more than 32,767 records works.** The pre-check binds its uuid and key
+  lists as arrays, and chunks a compound key's tuples, instead of one placeholder per record.
+- **A unique index whose name starts with another index's whole 63-character name is built, and
+  `dropIndex` of it no longer drops the other index.**
+
 - **Text sorts and compares by code point.** New tables declare every text-backed column
   `text COLLATE "C"`: the `uuid` key, `text()`, the JSON-string types (`json()`, `array()`, `embedded()`,
   custom scalar codecs) and `_extra`. So does any column that provisioning or a migration adds
@@ -567,6 +578,10 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   to rule out pg-mem, which keeps a placeholder per value.
 
 ### MySQL
+
+- **`div()` over integers is a double.** It was a DECIMAL with four more digits of scale, so a group key
+  of `div(field("n"), 3)` was `0.3333` and a sum over it lost precision. It now equals the reference
+  (`0.3333333333333333`), and so do `mod()`'s intermediate quotients.
 
 - **MySQL 8.0.17 or later is required** (8.0.13 for functional key parts, 8.0.17 for
   `utf8mb4_0900_bin`). MariaDB is not supported: it has neither the collation (its equivalent is
@@ -777,8 +792,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `IndexKey[]` (a column name, or `{ column, path }` for a JSON key part), and `where` (the predicate with
   literals inlined) and `keyed` make it a partial index. New members: `maxIdentifierLength`, `jsonKey`,
   optional `anyOf` and `collation`. A custom dialect built as `{ ...postgresDialect, … }` inherits
-  `collation`; on pg-mem only, its `withoutCollation()` hands back the stock collation-free Postgres
-  dialect for ALTERs. `truncate(sql)` keeps its signature. `lowerToSql` takes an optional fifth
+  `collation`; on pg-mem only, the backend builds ALTERs, migrations and long-IN-list reads from that
+  custom dialect with `COLLATE "C"` removed from its column types and no `anyOf` (it used to swap in the
+  stock collation-free dialect, which lost the overrides). `truncate(sql)` keeps its signature. `lowerToSql` takes an optional fifth
   parameter, `keyedPartial`; `compileAggregate` takes the column types.
 - **Mongo.** `MongoDatabase` gains optional `client` and `command`, and `MongoCollection.bulkWrite` an
   optional `options` argument; a custom wrapper should pass `options.session` through.
