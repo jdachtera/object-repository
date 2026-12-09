@@ -6,11 +6,10 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-64 bugs: 11 high, 42 medium, 11 low. 24 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
+62 bugs: 9 high, 42 medium, 11 low. 22 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [M1](#m1) | high | yes | Mongo | A TTL index left in the database after it is taken out of define() keeps deleting documents by a stale __ttl copy |
 | [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
 | [SQL-1](#sql-1) | high | yes | MySQL | MySQL: a transaction that touches a model whose provisioning failed runs that model's DDL inside the transaction, and the implicit commit keeps writes the failed transaction should have rolled back |
 | [L1](#l1) | high | yes | SQLite | SQLite: writes on one connection interleave. An overlapping persist, transaction commit or upsert fails and loses its rows; a patch is silently rolled back after reporting success and emitting an event; reads see uncommitted rows |
@@ -19,7 +18,6 @@ These were found by an independent review of the fix release in this branch (the
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
 | [V11](#v11) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | notInList across a reference relation ("owner.name") is never rewritten, so it excludes nothing |
 | [V9](#v9) | high | no | reference, IndexedDB, decorators (Policy/Hooks/Sync), BackendAdapter, SQL in-memory reductions | min/max reduce with Math.min(...nums), which throws RangeError past about 200k values on every in-memory aggregate path |
-| [DOCS-1](#docs-1) | high | yes | Mongo | Mongo: a partial unique index that 19579fc built makes ready() reject and blocks every write to that model after upgrade. UPGRADING says it is kept and that Mongo needs nothing. |
 | [DOCS-2](#docs-2) | high | yes | InMemory, IndexedDB | README's flagship partial unique index over `billing.customerId` isn't enforced on the reference or IndexedDB, and IndexedDB regressed from refusing to accepting |
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
@@ -76,20 +74,6 @@ These were found by an independent review of the fix release in this branch (the
 | [DOCS-6](#docs-6) | low | yes | Mongo | The redmine-4 pin is a timing-dependent guard for Mongo's index-build gate, and it catches any error as success |
 
 ## High
-
-### M1
-
-**A TTL index left in the database after it is taken out of define() keeps deleting documents by a stale __ttl copy**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `src/backends/mongo/MongoBackend.ts:362-374 (registerModel recomputes ttlFields only from the declared indexes)`; `src/backends/mongo/MongoBackend.ts:814-820 (persist keeps copies only for ttlFields)`; `src/backends/mongo/MongoBackend.ts:1234-1254 (compileMongoUpdate, same)`; `docs/UPGRADING.md:632-648`
-- Repro: [`open-bugs/repros/mongo/V_M1_ttlStaleCopy.test.ts`](open-bugs/repros/mongo/V_M1_ttlStaleCopy.test.ts)
-
-The TTL index is now built over __ttl.<field>, and only writes made while the model declares that TTL index update the copy. Registration never drops an index. If a later deploy removes the TTL index from define() (to stop expiring), or a migration renames the TTL field without dropping the old index, the old index stays in the database. The copy is then frozen at its last value, and the TTL monitor deletes documents by that date, even after the application has moved the real field far into the future. With the old raw-field index, MongoDB's TTL followed the field. Before this change it deleted nothing. UPGRADING says only that every writing process must run this release 'with the TTL index declared'. It never says that removing the declaration also requires a dropIndex, and that without one live records are deleted.
-
-**Fix:** In MongoBackend.registerModel/provisionIndexes, list the collection's indexes. For any index keyed on __ttl.<path> that the model no longer declares, either keep that path in ttlFields so writes keep the copy in step, or report it through onProvisionError and name the db.<model>.dropIndex to run. Have the dropIndex lowering in lowerMigrationOp also $unset the matching __ttl.<path>. In UPGRADING (TTL bullet), add that removing or renaming a TTL index needs an explicit dropIndex, or live records are deleted by the stale copy.
 
 ### M2
 
@@ -215,20 +199,6 @@ inList("owner.name", ["Ann"]) is rewritten through the owners repository and ret
 reduceWithExpr spreads the whole value list into Math.min/Math.max, and V8 throws 'Maximum call stack size exceeded' at about 200k arguments. After C9 every non-push-down aggregate goes through reduceStored → reduceAggregatePlan → reduceWithExpr: the reference, IndexedDB, the decorators, and BackendAdapter's server-side reduction. So a.max("n") over 250k rows throws, while the push-down engines answer.
 
 **Fix:** src/expressions/aggregateReduce.ts reduceWithExpr: replace the spreads with a loop (let m = nums[0]; for (const x of nums) if (x < m) m = x). Check windowReduce.ts and any other Math.min(...)/Math.max(...) over row-sized arrays too.
-
-### DOCS-1
-
-**Mongo: a partial unique index that 19579fc built makes ready() reject and blocks every write to that model after upgrade. UPGRADING says it is kept and that Mongo needs nothing.**
-
-- Area: Docs and tests
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `src/backends/mongo/MongoBackend.ts:417-436`; `src/backends/mongo/MongoBackend.ts:479-487`; `docs/UPGRADING.md:411-412`; `docs/UPGRADING.md:649-655`; `src/backends/mongoBackend.test.ts:437`
-- Repro: [`open-bugs/repros/docs/docs-verify-mongoUpgrade.test.ts`](open-bugs/repros/docs/docs-verify-mongoUpgrade.test.ts)
-
-For `{ unique: true, where }`, 19579fc built `partialFilterExpression: <bare where>`. HEAD asks for `{ $and: [where, keyFilter] }` under the same name. The code keeps the old index only when createIndex fails with code 85 (`code === 85 && keyFilter`). Live MongoDB answers 86 (IndexKeySpecsConflict) instead, because a different partial filter counts as a different index. So the keep-it branch never runs. The error rejects provisionIndexes, and because of the new write gate (ensure/ensureAll), every persist, patch, patchWhere and upsert on that model then fails with "An existing index has the same name as the requested index". Mongo was the one engine that already honoured `where`, so any Mongo app with a partial unique index stops writing after the upgrade. Yet UPGRADING says "IndexedDB and Mongo need nothing … Mongo always honoured `where`" and "one an earlier release built with the bare filter is kept as it is". The only test of this branch (mongoBackend.test.ts:437) uses a fake collection that rejects with code 85, so it can't catch this. The same dead code-85 branch also covers a plain unique index built before the key filter existed; with the gate, that case now blocks writes too.
-
-**Fix:** Two changes in src/backends/mongo/MongoBackend.ts provisionIndexes. (1) In the createIndex catch, treat code 86 like 85: read collection.indexes(), find the index with that name, and keep it if it has the same key, is unique, and its partialFilterExpression deep-equals the bare `where` (or, for a plain unique, has no filter or the old key filter). Otherwise rethrow, or dropIndex and rebuild. (2) Add a live test in mongoProvisioning.test.ts that seeds the 19579fc shape. If the keep behaviour is dropped instead, change UPGRADING (Unique indexes and Mongo > Partial indexes): tell Mongo users to db.<model>.dropIndex("<name>") before deploying, or run the dropIndex/addIndex migration, and remove 'Mongo needs nothing'. Run the repro from src/<dir>/ of the worktree.
 
 ### DOCS-2
 

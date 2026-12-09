@@ -1,5 +1,5 @@
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
-import { isJournalSource, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
+import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { downOps } from "../migrations/ops.ts";
@@ -67,6 +67,11 @@ export interface RepositoryManagerOptions {
    * the model again on its next operation, and MongoBackend builds its indexes again on its next write
    * (each fails until provisioning succeeds); SQLite only creates a missing table again, and indexes (and
    * unique-constraint mapping) are otherwise NOT retried.
+   *
+   * It also receives a `ProvisionWarning`: the model is provisioned and its writes go on, but the store
+   * holds something the operator should act on — on Mongo, an index an earlier deploy or release left
+   * (a TTL index the model no longer declares, a unique index built with an older filter), with the
+   * `dropIndex` to run. A warning does not reject `ready()`.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
@@ -598,6 +603,11 @@ export class RepositoryManager {
     } catch (error) {
       provisioned = Promise.reject(error);
     }
+    // A warning means the model is provisioned and its writes go on: report it, don't fail ready() with it.
+    provisioned = provisioned.catch((error: unknown) => {
+      if (!isProvisionWarning(error)) throw error;
+      this.onProvisionError(model, error);
+    });
     this.provisioning.push(provisioned);
     provisioned.catch((error) => this.onProvisionError(model, error));
   }

@@ -186,6 +186,27 @@ export interface SchemaAwareBackend {
   registeredIndexes?(model: string): IndexSpec[] | undefined;
 }
 
+/**
+ * What a schema-aware backend's `registerModel` rejects with when the model is provisioned and its writes
+ * go on, but something in the store needs the operator: an index an earlier deploy or release left that
+ * this one keeps rather than fail every write over (MongoBackend names the `dropIndex` to run). The
+ * RepositoryManager reports it through `onProvisionError` and does not reject `ready()` with it; the
+ * migration runner's own registrations pass over it.
+ */
+export class ProvisionWarning extends Error {
+  readonly model: string;
+  constructor(model: string, message: string) {
+    super(message);
+    this.name = "ProvisionWarning";
+    this.model = model;
+  }
+}
+
+/** True for a `ProvisionWarning`: provisioning succeeded, with something to report. */
+export function isProvisionWarning(error: unknown): error is ProvisionWarning {
+  return error instanceof ProvisionWarning || (error as { name?: unknown } | null)?.name === "ProvisionWarning";
+}
+
 /** Narrow a backend to the schema-aware interface. */
 export function isSchemaAware(backend: object): backend is SchemaAwareBackend {
   return typeof (backend as Partial<SchemaAwareBackend>).registerModel === "function";

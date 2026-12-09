@@ -63,6 +63,8 @@ export type {
   Unsubscribe
 } from "./Backend.ts";
 export {
+  ProvisionWarning,
+  isProvisionWarning,
   isSchemaAware,
   isCounting,
   isAggregating,
