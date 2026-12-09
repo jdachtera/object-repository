@@ -645,6 +645,12 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Mongo
 
+- **Small Mongo parity fixes.** A patch that mixes a computed `set(expr)` with `push`, `addToSet` or
+  `pull` applies the array ops (they were silently dropped; they now run as a second update of the same
+  documents, so the two are not one atomic write). `inList(x, [null])` matches an explicit null only and
+  `notInList(x, [null])` keeps absent fields, as `eq`/`neq(null)` do. A value-expression field path
+  with a `$`-prefixed segment (`field("$ROOT")`) is refused with "Invalid field name", as a filter property
+  is, instead of reading an aggregation variable.
 - **Writes wait for the model's index build, and fail while it fails.** `persist`, `patch`, `patchWhere`
   and `upsert` on a model wait for the indexes `define()` started building, as the SQL backends wait for
   their table. A build that fails fails every write to that model with its cause, and the next write tries
@@ -662,12 +668,14 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `new MongoBackend(db, identity, { transactions: false })` turns it off. On a standalone server the
   backend reads the touched documents first and, when a write fails, puts back what the persist wrote
   before rethrowing: one extra read per collection for each persist of more than one record, not
-  isolated, and a concurrent write to the same records can be overwritten by the undo. A failed undo
+  isolated, not crash-safe (a process that dies between a failed write and its undo leaves the writes that
+  landed in place), and a concurrent write to the same records can be overwritten by the undo. A failed undo
   throws the new `MongoRestoreError` (exported from `object-repository/mongo`), with `cause` and
   `restoreError`.
 - **TTL indexes expire documents.** A `date()` is stored as epoch ms, which Mongo's TTL monitor never
   expires by, so the backend keeps a BSON date copy of each TTL field under the reserved top-level field
-  `__ttl` and builds the TTL index over `__ttl.<field>`. Reads never return it.
+  `__ttl` and builds the TTL index over `__ttl.<field>`. query/get/select/aggregate and change events never
+  return it; `raw()` returns stored documents as they are, `__ttl` included.
   - Before deploying, drop each TTL index an earlier release built (`db.<model>.dropIndex("<name>")`):
     otherwise provisioning reports a name conflict, and writes to that model fail until you drop it.
   - Existing documents get the copy only when they are next written. To expire them on schedule, fill it

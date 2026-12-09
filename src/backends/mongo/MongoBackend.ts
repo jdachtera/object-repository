@@ -179,7 +179,8 @@ const KEY_CHUNK = 10_000;
 /**
  * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
  * copy of its value (`__ttl.<path>`). A `date()` is stored as epoch-ms, and Mongo's TTL monitor expires a
- * document only by a BSON date, so the TTL index is built over the copy. Reads never return it.
+ * document only by a BSON date, so the TTL index is built over the copy. query/get/select/aggregate and change events never return it;
+ * `raw()` returns stored documents as they are, `__ttl` included.
  */
 const TTL_FIELD = "__ttl";
 
@@ -1239,11 +1240,19 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
       "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
     return { [this.prop(property)]: { $elemMatch: elementMatch } };
   }
+  // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
+  // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
-    return { [this.prop(property)]: { $in: values.map((value) => this.val(property, value)) } };
+    const prop = this.prop(property);
+    const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
+    if (rest.length === values.length) return { [prop]: { $in: rest } };
+    return rest.length ? { $or: [{ [prop]: { $in: rest } }, { [prop]: { $type: "null" } }] } : { [prop]: { $type: "null" } };
   }
   nin(property: string, values: JsonValue[]): MongoFilter {
-    return { [this.prop(property)]: { $nin: values.map((value) => this.val(property, value)) } };
+    const prop = this.prop(property);
+    const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
+    if (rest.length === values.length) return { [prop]: { $nin: rest } };
+    return rest.length ? { $and: [{ [prop]: { $nin: rest } }, { [prop]: { $not: { $type: "null" } } }] } : { [prop]: { $not: { $type: "null" } } };
   }
   contains(property: string, value: JsonValue): MongoFilter {
     // Equality against an array field matches documents whose array contains the value. `$eq`, for
@@ -1388,10 +1397,16 @@ const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pu
  * same update where it is (or can be) a pipeline, else — with an array op beside it, which a pipeline
  * can't express — by `after`, a second update of the same documents.
  */
-function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object[] } {
+function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object | object[] } {
   const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
   const computed = Object.values(ops).some((op) => op.kind === "setExpr");
-  if (computed) return { update: touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops) };
+  if (computed) {
+    // A pipeline can't express push/addToSet/pull: they follow as a classic update of the same documents.
+    // They touch only their own field, and the pipeline has already read the pre-update document.
+    const arrayOps = Object.fromEntries(Object.entries(ops).filter(([, op]) => ARRAY_OPS.has(op.kind)));
+    const update = touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops);
+    return Object.keys(arrayOps).length ? { update, after: classicUpdate(arrayOps) } : { update };
+  }
   if (!touched.length) return { update: classicUpdate(ops) };
   const direct = touched.every((path) =>
     Object.entries(ops).every(([field, op]) => !overlaps(field, path) || (field === path && (op.kind === "set" || op.kind === "unset")))
@@ -1572,7 +1587,13 @@ function toMongoDate(operand: ValueExpr): MongoExpr {
 
 /** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */
 const MONGO_VALUES: ValueVisitor<MongoExpr> = {
-  field: (path) => `$${path}`,
+  field: (path) => {
+    // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
+    if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+      throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+    }
+    return `$${path}`;
+  },
   lit: (value) => ({ $literal: value }),
   arith: (op, operands) => {
     // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`

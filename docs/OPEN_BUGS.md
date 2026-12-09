@@ -10,7 +10,6 @@ These were found by an independent review of the fix release in this branch (the
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
 | [V11](#v11) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | notInList across a reference relation ("owner.name") is never rewritten, so it excludes nothing |
@@ -18,7 +17,6 @@ These were found by an independent review of the fix release in this branch (the
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
-| [M6](#m6) | medium | no | Mongo | inList/notInList with a null member treat an absent field as null on Mongo; eq/neq(null) were fixed but the list forms were not |
 | [M7](#m7) | medium | no | Mongo | C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo |
 | [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
@@ -55,8 +53,6 @@ These were found by an independent review of the fix release in this branch (the
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
 | [V7](#v7) | medium | no | SQLite, Mongo | Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
-| [M10](#m10) | low | no | Mongo | Value-expression field paths are not checked for a leading $, so field('$ROOT') reaches Mongo's $$ROOT and returns whole documents |
-| [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
 | [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
 | [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
 | [L11](#l11) | low | no | SQLite, D1 | A computed patch on an embedded dotted path stores 1/0 on SQLite, while the reference writes a literal top-level key |
@@ -68,20 +64,6 @@ These were found by an independent review of the fix release in this branch (the
 | [DOCS-6](#docs-6) | low | yes | Mongo | The redmine-4 pin is a timing-dependent guard for Mongo's index-build gate, and it catches any error as success |
 
 ## High
-
-### M2
-
-**A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1236-1237 (computed branch returns pipelineUpdate only)`; `src/backends/mongo/MongoBackend.ts:1291-1317 (pipelineUpdate has no case for push/addToSet/pull)`; `src/repository/Repository.ts:924-934 (nativePatchable returns true for array ops)`
-- Repro: [`open-bugs/repros/mongo/V_M2_setExprArrayOps.test.ts`](open-bugs/repros/mongo/V_M2_setExprArrayOps.test.ts)
-
-When any op is setExpr, compileMongoUpdate emits an aggregation-pipeline update. pipelineUpdate's switch ignores push, addToSet and pull, so those ops are dropped. No error is raised and patch()/patchWhere() report success. The reference, and the read-modify-write path, apply them. The fix release added an 'after' follow-up update for the TTL-only case (array ops beside inc/mul on a TTL field) but left the computed branch unchanged.
-
-**Fix:** In compileMongoUpdate (MongoBackend.ts), when the computed branch is taken, compile the array ops into the same $set stage, evaluated against the pre-update document. push becomes $concatArrays:[{$ifNull:['$f',[]]}, {$literal:values}]. addToSet becomes an ordered append of values not already in the array, via $reduce/$filter (not $setUnion, which reorders). pull becomes $filter with $not:$in. Or return them as an 'after' classic update, as the TTL path already does. A last resort is for Repository.nativePatchable to return false when setExpr is mixed with array ops.
 
 ### R1
 
@@ -183,20 +165,6 @@ Every Mongo write now waits for ensure(model), and a failed createIndex fails th
 The C7 decision is that an upsert's insert seeds only uuid and declared top-level scalars, the same on every engine. The Repository builds that seed and sends the whole record as $setOnInsert. Mongo's server still seeds any equality in the filter that $setOnInsert does not override. Two shapes on declared top-level fields fall outside UPGRADING's documented exceptions (dotted paths and undeclared fields): (1) contains('tags','x') compiles to {tags:{$eq:'x'}}, and with tags absent from the insert half the server inserts tags:'x', a string in an array<string>() field, which reads back as a string; (2) isNull('nick') compiles to {nick:null}, so the server inserts an explicit nick:null and exists('nick') then matches.
 
 **Fix:** In MongoBackend.upsert, collect the top-level paths the compiled filter's equality leaves would seed (compare '=', isNull, contains, single $in) that are not in mappedInsert or mappedSet. When result.upsertedId is set, $unset them in a follow-up updateOne({_id:upsertedId}) before emitWritten. Or compile those leaves under $expr only for the upsert filter, so the server does not seed from them. Fix the UPGRADING wording.
-
-### M6
-
-**inList/notInList with a null member treat an absent field as null on Mongo; eq/neq(null) were fixed but the list forms were not**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1085-1090 (in/nin pass null through to $in/$nin)`; `src/backends/mongo/MongoBackend.ts:1059-1060 (compare uses $type:'null' for the same reason)`
-- Repro: [`open-bugs/repros/mongo/V_M6_inListNull.test.ts`](open-bugs/repros/mongo/V_M6_inListNull.test.ts)
-
-compare() maps eq/neq(null) to {$type:'null'} because Mongo's null equality also matches a missing field, which the reference does not. in() and nin() pass null straight into $in/$nin, where the same Mongo rule applies. inList(x,[null]) therefore matches absent fields, and notInList(x,[null]) drops them. The same compiled $in reaches partial index filters through PartialFilterVisitor.
-
-**Fix:** In MongoVisitor.in (MongoBackend.ts), when the values include null, compile to {$or:[{f:{$in:nonNull}}, {f:{$type:'null'}}]}. In nin, compile to {$and:[{f:{$nin:nonNull}}, {f:{$not:{$type:'null'}}}]}, dropping the empty $in/$nin when nonNull is empty. Check that compilePartialFilter accepts the $or form, or refuse it there.
 
 ### M7
 
@@ -719,33 +687,6 @@ The reference, IndexedDB, Postgres and MySQL refuse inc(8.64e15) on a date() wit
 **Fix:** Generalize Repository.safeIntegerGuard to date() fields: for inc/mul/setExpr into a date(), add expr bounds value <= 8.64e15 and >= -8.64e15 to the native update's WHERE. Excluded rows then finish on the checked path, which refuses them. This applies to SQLite and Mongo native patches and to upsert's native path if it computes.
 
 ## Low
-
-### M10
-
-**Value-expression field paths are not checked for a leading $, so field('$ROOT') reaches Mongo's $$ROOT and returns whole documents**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1418 (field: (path) => `$${path}`)`; `src/backends/mongo/MongoBackend.ts:1038-1044 (filter properties are checked, value paths are not)`
-- Repro: [`open-bugs/repros/mongo/V_M10_valuePathDollar.test.ts`](open-bugs/repros/mongo/V_M10_valuePathDollar.test.ts)
-
-MongoVisitor.prop refuses '$'-prefixed filter properties because a plan can come from a client over a transport. Value-expression paths go straight into '$'+path. A path starting with '$' turns into an aggregation system variable ($$ROOT, $$CURRENT, $$USER_ROLES, …). groupByExpr(field('$ROOT')) returns every stored field of every matched document as group keys: _id, __ttl, and fields a projection or select would not return. The reference reads it as a field named '$ROOT' and gives null. Row-level policy still applies, so this exposes whole documents rather than other rows.
-
-**Fix:** In MONGO_VALUES.field (and the sort and projection path compile in findOptions), apply the same check as MongoVisitor.prop: no segment starting with '$', and no NUL. Better, validate value-expression paths once in parseValue (src/expressions/values.ts) for every engine.
-
-### M11
-
-**Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `docs/UPGRADING.md:632-634`; src/backends/mongo/MongoBackend.ts:176-178, 506-511; `README.md:56-59`; `docs/UPGRADING.md:622-630`
-
-(1) UPGRADING and the TTL_FIELD comment say reads never return __ttl, but raw() passes documents through untouched, so any $match/$project pipeline returns the copy, and a $$ROOT key (M10) returns it too. (2) README says that outside a Mongo replica set the transaction is 'one atomic flush'. On a standalone server it is a best-effort undo: not isolated, it can overwrite concurrent writes, and it is not crash-safe. UPGRADING states the first two caveats but leaves out the crash window that flush()'s doc comment states.
-
-**Fix:** In UPGRADING's TTL bullet and the TTL_FIELD comment: 'query/get/select/aggregate and change events never return it; raw() returns stored documents as they are, __ttl included.' In the README transaction comment, say that a standalone Mongo undoes a failed flush rather than committing atomically. Add the crash window to UPGRADING's 'A persist of several records is all or nothing' bullet.
 
 ### SQL-14
 
