@@ -179,7 +179,8 @@ const KEY_CHUNK = 10_000;
 /**
  * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
  * copy of its value (`__ttl.<path>`). A `date()` is stored as epoch-ms, and Mongo's TTL monitor expires a
- * document only by a BSON date, so the TTL index is built over the copy. Reads never return it.
+ * document only by a BSON date, so the TTL index is built over the copy. query/get/select/aggregate and
+ * change events never return it; `raw()` returns stored documents as they are, `__ttl` included.
  */
 const TTL_FIELD = "__ttl";
 
@@ -1239,11 +1240,19 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
       "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
     return { [this.prop(property)]: { $elemMatch: elementMatch } };
   }
+  // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
+  // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
-    return { [this.prop(property)]: { $in: values.map((value) => this.val(property, value)) } };
+    const prop = this.prop(property);
+    const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
+    if (rest.length === values.length) return { [prop]: { $in: rest } };
+    return rest.length ? { $or: [{ [prop]: { $in: rest } }, { [prop]: { $type: "null" } }] } : { [prop]: { $type: "null" } };
   }
   nin(property: string, values: JsonValue[]): MongoFilter {
-    return { [this.prop(property)]: { $nin: values.map((value) => this.val(property, value)) } };
+    const prop = this.prop(property);
+    const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
+    if (rest.length === values.length) return { [prop]: { $nin: rest } };
+    return rest.length ? { $and: [{ [prop]: { $nin: rest } }, { [prop]: { $not: { $type: "null" } } }] } : { [prop]: { $not: { $type: "null" } } };
   }
   contains(property: string, value: JsonValue): MongoFilter {
     // Equality against an array field matches documents whose array contains the value. `$eq`, for
@@ -1373,7 +1382,7 @@ function textRegexSource(value: string, mode: TextMode, caseInsensitive: boolean
   return mode === "prefix" ? `^${body}` : mode === "suffix" ? `${body}$` : body;
 }
 
-/** The patch ops a pipeline update can't express. */
+/** The array ops. Without a computed op they stay in a classic update (`$push`, `$addToSet`, `$pullAll`). */
 const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pull"]);
 
 /**
@@ -1385,8 +1394,9 @@ const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pu
  * `ttl` (the model's TTL fields) keeps their BSON date copies in step with the write. A `set` or `unset`
  * of one writes its copy in the same update. A value the server computes (`inc`, `mul`, `setExpr`, or a
  * `set` of the object holding the field) has the copy computed from it by a last pipeline stage: in the
- * same update where it is (or can be) a pipeline, else — with an array op beside it, which a pipeline
- * can't express — by `after`, a second update of the same documents.
+ * same update where it is (or can be) a pipeline, else — with an array op beside it, kept in a classic
+ * update — by `after`, a second update of the same documents. A computed patch compiles its array ops
+ * into the pipeline's `$set` too, so it stays one atomic write.
  */
 function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object[] } {
   const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
@@ -1444,6 +1454,11 @@ function classicUpdate(ops: Record<string, PatchOp>): Record<string, Record<stri
   return update;
 }
 
+/** The field's pre-update value where it is an array, else [] (the reference's `asArray`). */
+function asArrayExpr(field: string): object {
+  return { $cond: [{ $isArray: `$${field}` }, `$${field}`, []] };
+}
+
 /** Patch ops as the stages of a pipeline update, every value evaluated against the document as it was. */
 function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
   const setStage: Record<string, unknown> = {};
@@ -1464,6 +1479,24 @@ function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
         break;
       case "unset":
         unsetFields.push(field);
+        break;
+      // The array ops, as the reference applies them (`applyPatch`): over the pre-update array, a
+      // missing or non-array value read as [], so they join a computed patch's single atomic `$set`.
+      case "push":
+        setStage[field] = { $concatArrays: [asArrayExpr(field), { $literal: op.values }] };
+        break;
+      case "addToSet":
+        // In order, each value not already there (`$setUnion` would reorder).
+        setStage[field] = {
+          $reduce: {
+            input: { $literal: op.values },
+            initialValue: asArrayExpr(field),
+            in: { $cond: [{ $in: ["$$this", "$$value"] }, "$$value", { $concatArrays: ["$$value", ["$$this"]] }] }
+          }
+        };
+        break;
+      case "pull":
+        setStage[field] = { $filter: { input: asArrayExpr(field), cond: { $not: [{ $in: ["$$this", { $literal: op.values }] }] } } };
         break;
     }
   }
@@ -1572,7 +1605,13 @@ function toMongoDate(operand: ValueExpr): MongoExpr {
 
 /** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */
 const MONGO_VALUES: ValueVisitor<MongoExpr> = {
-  field: (path) => `$${path}`,
+  field: (path) => {
+    // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
+    if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+      throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+    }
+    return `$${path}`;
+  },
   lit: (value) => ({ $literal: value }),
   arith: (op, operands) => {
     // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`

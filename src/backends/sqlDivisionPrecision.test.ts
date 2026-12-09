@@ -8,11 +8,11 @@ import { field, div } from "../expressions/values.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 
-const engines = useEngines("zzsqvk_");
+const engines = useEngines("zzsqdiv_");
 
 async function seed(backend: Backend) {
   const orm = new RepositoryManager({ backend });
-  const rows = orm.define({ name: "zzsqvk_rows", properties: { n: integer() } });
+  const rows = orm.define({ name: "zzsqdiv_rows", properties: { n: integer() } });
   await orm.ready();
   [1, 2, 3].forEach((n) => rows.save(rows.createInstance({ uuid: `r${n}`, n })));
   await rows.persist();

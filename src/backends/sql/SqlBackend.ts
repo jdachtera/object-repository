@@ -459,6 +459,13 @@ export class SqlBackend
       .filter((field) => field.name !== "uuid" && field.name !== OVERFLOW_COLUMN);
   }
 
+  /** Whether `name` is the physical name of a declared index of the model other than `declared`. */
+  private isOtherIndexName(model: string, declared: string, name: string): boolean {
+    return (this.indexes.get(model) ?? []).some(
+      (other) => other.name !== declared && physicalIndexName(model, other.name, this.dialect.maxIdentifierLength) === name
+    );
+  }
+
   /**
    * Drop a model's index by its declared name. Provisioning names it `<model>_<name>` (shortened with a
    * hash where that is too long; Postgres kept it under its first 63 characters before); an index made
@@ -468,8 +475,11 @@ export class SqlBackend
   private async dropIndexNamed(model: string, declared: string): Promise<{ rows: number }> {
     const physical = physicalIndexName(model, declared, this.dialect.maxIdentifierLength);
     const names = await this.indexNames(model);
+    // An old name that is another declared index's whole physical name is that index's, not this one's.
+    const legacy = legacyIndexName(model, declared, this.dialect);
+    const legacyName = legacy !== null && this.isOtherIndexName(model, declared, legacy) ? null : legacy;
     // No index catalog to ask (an in-process stand-in): drop the provisioned name if it exists.
-    const target = names ? ([physical, legacyIndexName(model, declared, this.dialect), declared].find((name) => name !== null && names.has(name)) ?? null) : physical;
+    const target = names ? ([physical, legacyName, declared].find((name) => name !== null && names.has(name)) ?? null) : physical;
     if (target !== null) {
       try {
         await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, target)), []);
@@ -688,7 +698,10 @@ export class SqlBackend
     const dialect = await this.readDialect(plan.where);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
-    const agg = cols ? compileAggregate(plan, dialect, cols) : null;
+    // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
+    // parameter. Asked of the backend's own dialect: `dialect` is already pg-mem's for a long IN list.
+    const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
+    const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
       const sql = dialect.finalize(
         `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`
@@ -1077,8 +1090,9 @@ export class SqlBackend
    * The dialect to build ALTER TABLE statements with: this backend's, unless its column types name a
    * collation the server has none of (`SqlDialect.collation` — pg-mem, which refuses one in ADD COLUMN
    * and ALTER COLUMN … TYPE). Asked once, and only once an ALTER is due: CREATE TABLE never needs it, so
-   * a backend that only creates tables never asks. A failed probe (a dropped connection) is asked again
-   * next time rather than remembered as "no collations".
+   * a backend that only creates tables never asks. Without collations the dialect in use is kept, with
+   * its column types minus their `COLLATE "…"` and no `anyOf`, so a custom dialect's overrides still apply. A
+   * failed probe (a dropped connection) is asked again next time rather than remembered as "no collations".
    */
   private alterDialect(): Promise<SqlDialect> {
     const { dialect } = this;
@@ -1086,7 +1100,7 @@ export class SqlBackend
     if (!collation) return Promise.resolve(dialect);
     const memo = this.collationAnswer;
     if (!memo.dialect) {
-      const answer = this.exec.run(collation.probe, []).then((rows) => (rows.length > 0 ? dialect : collation.withoutCollation()));
+      const answer = this.exec.run(collation.probe, []).then((rows) => (rows.length > 0 ? dialect : withoutCollation(dialect)));
       memo.dialect = answer;
       answer.catch(() => {
         if (memo.dialect === answer) delete memo.dialect;
@@ -1229,7 +1243,8 @@ export class SqlBackend
       // catch below — rather than build a full unique index that refuses the rows it leaves out.
       const where = partialIndexWhere(model, index, this.dialect, types);
       const legacy = legacyIndexName(model, index.name, this.dialect);
-      if (legacy !== null && indexes.filter((other) => legacyIndexName(model, other.name, this.dialect) === legacy).length === 1) {
+      // (Nor where `legacy` is another declared index's whole physical name: that index is built under it.)
+      if (legacy !== null && !this.isOtherIndexName(model, index.name, legacy) && indexes.filter((other) => legacyIndexName(model, other.name, this.dialect) === legacy).length === 1) {
         // Postgres kept an index whose name was too long under its first 63 characters. One there is
         // this index, built by an earlier release: building it again under the new name would lock the
         // table for a second copy. (Not where another index was cut to the same name: whose it is is
@@ -1292,18 +1307,40 @@ export class SqlBackend
         const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };
         if (!scope) throw new Error(`The \`where\` of a unique index on "${model}" has no SQL form.`);
 
-        const keyPredicate =
-          fields.length === 1
-            ? `${keyColumn(fields[0]!)} IN (${tuples.map(() => keyHole(fields[0]!)).join(", ")})`
-            : `(${tuples.map(() => `(${fields.map((f) => `${keyColumn(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
-        const keyParams = tuples.flatMap((tuple) => tuple.map((value, i) => keyParam(fields[i]!, value)));
-
+        // Past `INLINE_LIST_MAX` values a placeholder per value would overflow Postgres' 16-bit parameter
+        // count (32,767 records), so the freed uuids and a single column's keys bind as one array each
+        // (`SqlDialect.anyOf`), and a compound key's tuples go in chunks of under 30,000 parameters.
+        const big = freedList.length > INLINE_LIST_MAX || tuples.length > INLINE_LIST_MAX;
+        const d = big && this.dialect.anyOf ? await this.alterDialect() : this.dialect;
+        const freedAny = d.anyOf && freedList.length > INLINE_LIST_MAX ? d.anyOf("uuid", freedList) : null;
         // `NOT (… IN …)`, the same where uuid is never NULL: pg-mem crashes on `uuid NOT IN (…)` when it
         // plans it through the primary key and the rest matches nothing (a key no index serves).
-        const notIn = `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`;
-        const sql = this.dialect.finalize(`SELECT uuid FROM ${this.dialect.ref(model)} WHERE ${notIn} AND ${keyPredicate} AND ${scope.sql} LIMIT 1`);
-        const rows = await exec.run(sql, coerce([...(freedList as JsonValue[]), ...keyParams, ...scope.params]));
-        if (rows.length > 0) throw new UniqueConstraintError(model, fields);
+        const notIn = freedAny
+          ? { sql: `NOT (${freedAny.sql})`, params: freedAny.params as JsonValue[] }
+          : { sql: `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`, params: freedList as JsonValue[] };
+
+        const keyParams = (batch: JsonValue[][]) => batch.flatMap((tuple) => tuple.map((value, i) => keyParam(fields[i]!, value)));
+        const keyPredicate = (batch: JsonValue[][]): { sql: string; params: JsonValue[] } => {
+          const params = keyParams(batch);
+          if (fields.length === 1) {
+            const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
+            if (d.anyOf && batch.length > INLINE_LIST_MAX && params.every((v) => typeof v === "string" || typeof v === "number")) {
+              const any = d.anyOf(keyColumn(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
+              return { sql: any.sql, params: any.params };
+            }
+            return { sql: `${keyColumn(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
+          }
+          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumn(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
+          return { sql, params };
+        };
+
+        const batchSize = d.anyOf && fields.length > 1 ? Math.max(1, Math.floor(30_000 / fields.length)) : tuples.length;
+        for (let start = 0; start < tuples.length; start += batchSize) {
+          const keys = keyPredicate(tuples.slice(start, start + batchSize));
+          const sql = d.finalize(`SELECT uuid FROM ${d.ref(model)} WHERE ${notIn.sql} AND ${keys.sql} AND ${scope.sql} LIMIT 1`);
+          const rows = await exec.run(sql, coerce([...notIn.params, ...keys.params, ...scope.params]));
+          if (rows.length > 0) throw new UniqueConstraintError(model, fields);
+        }
       }
     }
   }
@@ -1499,4 +1536,9 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
   // Anchored to the end: the message also quotes the duplicate *value*, which could itself contain
   // "for key 'PRIMARY'" and pass a secondary-key clash off as a uuid race.
   return errno === 1062 && /for key '(?:[^']*\.)?PRIMARY'$/.test(String(message));
+}
+
+/** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
+function withoutCollation(dialect: SqlDialect): SqlDialect {
+  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
 }

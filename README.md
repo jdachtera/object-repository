@@ -55,8 +55,8 @@ await users.upsert(eq("name", "Peter"), { set: { age: 36 } });
 
 // atomic writes: everything the callback queues commits together, or rolls back and re-throws —
 // nothing is persisted. A real DB transaction on Postgres / MySQL (and a multi-document transaction on
-// a Mongo replica set); elsewhere one atomic flush of the transaction's own unit of work, kept apart
-// from concurrent transactions:
+// a Mongo replica set); elsewhere one flush of the transaction's own unit of work, kept apart from
+// concurrent transactions (a standalone Mongo undoes a failed flush rather than committing atomically):
 await orm.transaction(async () => {
   users.save(users.createInstance({ name: "Ada", age: 36 }));
   users.save(users.createInstance({ name: "Grace", age: 45 }));

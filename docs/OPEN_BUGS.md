@@ -6,37 +6,30 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-56 bugs: 5 high, 40 medium, 11 low. 17 are new in the fix release, 39 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
+28 bugs: 2 high, 25 medium, 1 low. 6 are new in the fix release, 22 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
-| [M6](#m6) | medium | no | Mongo | inList/notInList with a null member treat an absent field as null on Mongo; eq/neq(null) were fixed but the list forms were not |
 | [M7](#m7) | medium | no | Mongo | C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo |
 | [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
-| [SQL-11](#sql-11) | medium | no | Postgres, Postgres (pg-mem) | Postgres: a fractional or huge numeric comparand on an integer()/date() column throws 'invalid input syntax for type bigint' (inline and the new = ANY path) |
 | [SQL-12](#sql-12) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite | cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything' |
-| [SQL-13](#sql-13) | medium | no | MySQL | MySQL: div() over integers is DECIMAL with div_precision_increment digits, so group keys and value sums lose precision |
-| [SQL-2](#sql-2) | medium | yes | Postgres | Postgres: a unique index whose first 63 characters equal another declared index's whole name is never built, and dropIndex of it drops the other index |
 | [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
 | [SQL-4](#sql-4) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates aren't folded for mistyped comparands: Postgres/MySQL coerce them, MySQL's `text = 0` puts every non-numeric string in scope, and Postgres refuses at ready() |
 | [SQL-5](#sql-5) | medium | no | SQLite, Postgres, Postgres (pg-mem), MySQL | NOT over a nullable comparison drops absent rows on the SQL engines, in filters and now also in partial-unique-index scopes; vnot/vand/vor over a null field stay three-valued |
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
 | [SQL-8](#sql-8) | medium | no | Postgres, Postgres (pg-mem), MySQL | C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres |
-| [SQL-9](#sql-9) | medium | no | Postgres | uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check) |
 | [L5](#l5) | medium | no | SQLite, D1 | SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1 |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [L9](#l9) | medium | no | reference, SQLite, IndexedDB | The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree |
 | [R2](#r2) | medium | no | InMemory, Postgres (pg-mem), every engine by code path | While any transaction is open, every outer patch()/patchWhere()/upsert()/create() on the manager is refused, including from unrelated requests |
 | [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
-| [V10](#v10) | medium | no | MySQL | MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference |
 | [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
 | [V3](#v3) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
@@ -44,27 +37,9 @@ These were found by an independent review of the fix release in this branch (the
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
 | [V7](#v7) | medium | no | SQLite, Mongo | Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
-| [M10](#m10) | low | no | Mongo | Value-expression field paths are not checked for a leading $, so field('$ROOT') reaches Mongo's $$ROOT and returns whole documents |
-| [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
-| [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
-| [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
 ## High
-
-### M2
-
-**A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1236-1237 (computed branch returns pipelineUpdate only)`; `src/backends/mongo/MongoBackend.ts:1291-1317 (pipelineUpdate has no case for push/addToSet/pull)`; `src/repository/Repository.ts:924-934 (nativePatchable returns true for array ops)`
-- Repro: [`open-bugs/repros/mongo/V_M2_setExprArrayOps.test.ts`](open-bugs/repros/mongo/V_M2_setExprArrayOps.test.ts)
-
-When any op is setExpr, compileMongoUpdate emits an aggregation-pipeline update. pipelineUpdate's switch ignores push, addToSet and pull, so those ops are dropped. No error is raised and patch()/patchWhere() report success. The reference, and the read-modify-write path, apply them. The fix release added an 'after' follow-up update for the TTL-only case (array ops beside inc/mul on a TTL field) but left the computed branch unchanged.
-
-**Fix:** In compileMongoUpdate (MongoBackend.ts), when the computed branch is taken, compile the array ops into the same $set stage, evaluated against the pre-update document. push becomes $concatArrays:[{$ifNull:['$f',[]]}, {$literal:values}]. addToSet becomes an ordered append of values not already in the array, via $reduce/$filter (not $setUnion, which reorders). pull becomes $filter with $not:$in. Or return them as an 'after' classic update, as the TTL path already does. A last resort is for Repository.nativePatchable to return false when setExpr is mixed with array ops.
 
 ### R1
 
@@ -138,20 +113,6 @@ The C7 decision is that an upsert's insert seeds only uuid and declared top-leve
 
 **Fix:** In MongoBackend.upsert, collect the top-level paths the compiled filter's equality leaves would seed (compare '=', isNull, contains, single $in) that are not in mappedInsert or mappedSet. When result.upsertedId is set, $unset them in a follow-up updateOne({_id:upsertedId}) before emitWritten. Or compile those leaves under $expr only for the upsert filter, so the server does not seed from them. Fix the UPGRADING wording.
 
-### M6
-
-**inList/notInList with a null member treat an absent field as null on Mongo; eq/neq(null) were fixed but the list forms were not**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1085-1090 (in/nin pass null through to $in/$nin)`; `src/backends/mongo/MongoBackend.ts:1059-1060 (compare uses $type:'null' for the same reason)`
-- Repro: [`open-bugs/repros/mongo/V_M6_inListNull.test.ts`](open-bugs/repros/mongo/V_M6_inListNull.test.ts)
-
-compare() maps eq/neq(null) to {$type:'null'} because Mongo's null equality also matches a missing field, which the reference does not. in() and nin() pass null straight into $in/$nin, where the same Mongo rule applies. inList(x,[null]) therefore matches absent fields, and notInList(x,[null]) drops them. The same compiled $in reaches partial index filters through PartialFilterVisitor.
-
-**Fix:** In MongoVisitor.in (MongoBackend.ts), when the values include null, compile to {$or:[{f:{$in:nonNull}}, {f:{$type:'null'}}]}. In nin, compile to {$and:[{f:{$nin:nonNull}}, {f:{$not:{$type:'null'}}}]}, dropping the empty $in/$nin when nonNull is empty. Check that compilePartialFilter accepts the $or form, or refuse it there.
-
 ### M7
 
 **C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo**
@@ -194,20 +155,6 @@ The filter compiler maps uuid to _id and encodes ids for reference fields. The v
 
 **Fix:** Make MONGO_VALUES a factory over (identity, refs) in MongoBackend.ts and thread it through compileMongoFilter.expr, groupId, aggregateAccumulator, pipelineUpdate and the sort compile. field('uuid') maps to '$'+identity.field. For objectId identity, wrap the uuid and reference fields in {$toString:...} so they compare with the hex-string literals. Then keep keyOf from decoding the group keys a second time.
 
-### SQL-11
-
-**Postgres: a fractional or huge numeric comparand on an integer()/date() column throws 'invalid input syntax for type bigint' (inline and the new = ANY path)**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem)
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts:196-206`; `src/backends/sql/compile.ts:238-251`; `src/backends/sql/dialect.ts:365-369`
-- Repro: [`open-bugs/repros/sql/v-in-lists-fractional.test.ts`](open-bugs/repros/sql/v-in-lists-fractional.test.ts) (fails on Postgres and pg-mem)
-
-A number comparand is bound as text ('1.5', '1e+21'). Postgres infers the parameter's type from the bigint column and fails to parse it. The same happens to the array literal that anyOf binds for lists over 1,000 values. foldMistypedComparand does not fold these because the JSON type (number) fits.
-
-**Fix:** compile.ts compare/in/between on a column whose type is integer or date, with a comparand that is not a safe integer: fold at compile time (eq/in members cannot match and are dropped; for ranges use Math.ceil/floor with the comparator adjusted; values past 2^53 become constant true/false), or cast the parameter explicitly (`col > ?::float8`, `= ANY(?::float8[])` in dialect.anyOf).
-
 ### SQL-12
 
 **cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything'**
@@ -221,34 +168,6 @@ A number comparand is bound as text ('1.5', '1e+21'). Postgres infers the parame
 compileValue emits `CASE WHEN <test> THEN ...` for any test. The reference's truthy() treats any non-empty string and any non-zero number as true. Postgres requires a boolean, and MySQL/SQLite convert text to a number ('x' becomes 0, false). The integration change makes more cond/switch sums push down, and numericOperand's doc says branch tests may be anything, but a non-boolean test doesn't match the reference.
 
 **Fix:** valueSql.ts / compile.ts compileValue 'cond'/'switch': push down only when each test is provably boolean (vcompare/vand/vor/vnot or a boolean() field); otherwise return null so the reference evaluates it. Or wrap the test in a type-aware truthiness expression: `(col IS NOT NULL AND col <> 0)` for numbers, `(col IS NOT NULL AND col <> '')` for text. Fix the numericOperand doc.
-
-### SQL-13
-
-**MySQL: div() over integers is DECIMAL with div_precision_increment digits, so group keys and value sums lose precision**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/valueSql.ts:89-100`
-- Repro: [`open-bugs/repros/sql/v-mysql-division-precision.test.ts`](open-bugs/repros/sql/v-mysql-division-precision.test.ts) (fails on MySQL)
-
-arithFragment writes `A * 1.0 / B`. On MySQL, bigint * 1.0 is DECIMAL, and dividing a DECIMAL adds only 4 digits of scale, so 1/3 becomes 0.33333. The compensated 'values' path for sums cannot recover precision that is already gone.
-
-**Fix:** valueSql.ts arithFragment for '/' (and mod's truncate path): on MySQL force double arithmetic with `${A} * 1e0 / ${B}` or `CAST(${A} AS DOUBLE) / ${B}` (8.0.17+ is already required). Thread the dialect name in, or add a dialect hook for the float-division form.
-
-### SQL-2
-
-**Postgres: a unique index whose first 63 characters equal another declared index's whole name is never built, and dropIndex of it drops the other index**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:1200-1208`; `src/backends/sql/SqlBackend.ts:462`; `src/backends/sql/dialect.ts:541`
-- Repro: [`open-bugs/repros/sql/v-pg-legacy-index-name.test.ts`](open-bugs/repros/sql/v-pg-legacy-index-name.test.ts) (both cases fail on live Postgres)
-
-The provisioning step that reuses an index an earlier release built under its first 63 characters skips index A when `names.has(legacy) && !names.has(name)`. Its guard only counts other declared indexes whose *legacy* (truncated) name collides. It does not check whether `legacy` is another declared index's *physical* name. Take index B, whose physical name is exactly 63 characters, and index A, whose name begins with B's name and is longer. B is built first, and then A is taken to be B and skipped, on a fresh database. A unique constraint is silently missing while the reference enforces it. dropIndexNamed tries [physical, legacy, declared] in that order, so `m.dropIndex(model, A)` drops B.
-
-**Fix:** SqlBackend.provision(): reuse `legacy` for index A only when no declared index of the model has physicalIndexName(model, other.name, limit) === legacy (in addition to today's legacy-collision check). Apply the same condition in dropIndexNamed() before trying the legacy name. Stronger option: before reusing the legacy index, compare its pg_indexes.indexdef columns and uniqueness with A's keys.
 
 ### SQL-3
 
@@ -319,20 +238,6 @@ keepingIndexes rebuilds only indexes with a part where `part.name === op.field`.
 foldMistypedComparand only rewrites compare/in/nin/between nodes. A comparison built with field() (an `expr` filter, or vcompare inside cond/groupByExpr/aggregates) reaches compareFragment, whose doc says 'Operands of different types still compare as the engine compares them'. UPGRADING.md:272 says 'A filter comparand of the wrong JSON type gets the reference's answer on every engine', and that is not true for these.
 
 **Fix:** Option 1: extend Repository.foldComparand to Expr/vcompare nodes where one side is field(p) of a known stored JSON type and the other is a literal of another JSON type, folding to the constant false (true for !=). Option 2: in valueSql.compareFragment / compile.ts compileComparison, use the column types to emit that constant, including for two columns of different storage types. Either way, narrow UPGRADING.md:272 to string-property comparisons.
-
-### SQL-9
-
-**uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check)**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres
-- New in the fix release: no
-- Where: `src/backends/sql/SqlBackend.ts:1262-1273`
-- Repro: [`open-bugs/repros/sql/v-precheck-40k-postgres.test.ts`](open-bugs/repros/sql/v-precheck-40k-postgres.test.ts) (fails on Postgres)
-
-precheckUnique builds `NOT (uuid IN (?, ...))` with one placeholder per saved uuid, plus `col IN (?, ...)` with one per key. That is 2N parameters for N records, and node-postgres writes the count in 16 bits. The fix release made read-side IN lists unbounded but left this path alone.
-
-**Fix:** SqlBackend precheckUnique: on Postgres, bind the freed uuids as one array (`NOT (uuid = ANY(?))` through dialect.anyOf) and the single-column key list the same way. Chunk compound-key tuples so that each SELECT stays under about 30k parameters while keeping the full exclusion array as a single parameter.
 
 ### L5
 
@@ -422,19 +327,6 @@ The fix reports the persist reply as change events only when no subscription is 
 
 **Fix:** src/transport/RemoteBackend.ts persist(): always fan out result.saved/removed from the reply, and suppress the server's echo of the same write (remember model/uuid/serialized record per delivered event and skip an identical incoming one). Or make HttpTransport.subscribe report a refused or ended feed (an onClose/onError callback) so RemoteBackend clears `subscription` and falls back to reporting from the reply.
 
-### V10
-
-**MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference**
-
-- Area: Values, expressions and aggregates
-- Engines: MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/valueSql.ts:94-97 (A * 1.0 / B: in MySQL 1.0 is DECIMAL, scale limited by div_precision_increment=4)`; `src/repository/storedForm.ts:164-171 (asStored parses the DECIMAL string, but the precision is already lost)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V10 (fails on MySQL only)
-
-The reference's div is a float division. On MySQL, x * 1.0 / y is DECIMAL arithmetic with 4 extra digits of scale. The decoded key is 2.33333 instead of 2.3333333333333335, and the C16 'values summed in JS' path sums the truncated decimals.
-
-**Fix:** src/backends/sql/valueSql.ts arithFragment: for '/' (and the '%' truncation path), let the dialect supply the float coercion. On MySQL use A * 1e0 / B (1e0 is a DOUBLE literal) or CAST(A AS DOUBLE) (8.0.17+). Keep * 1.0 for Postgres/SQLite, or use * 1e0 / ::float8 there too.
 
 ### V2
 
@@ -545,61 +437,6 @@ The reference, IndexedDB, Postgres and MySQL refuse inc(8.64e15) on a date() wit
 
 ## Low
 
-### M10
-
-**Value-expression field paths are not checked for a leading $, so field('$ROOT') reaches Mongo's $$ROOT and returns whole documents**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1418 (field: (path) => `$${path}`)`; `src/backends/mongo/MongoBackend.ts:1038-1044 (filter properties are checked, value paths are not)`
-- Repro: [`open-bugs/repros/mongo/V_M10_valuePathDollar.test.ts`](open-bugs/repros/mongo/V_M10_valuePathDollar.test.ts)
-
-MongoVisitor.prop refuses '$'-prefixed filter properties because a plan can come from a client over a transport. Value-expression paths go straight into '$'+path. A path starting with '$' turns into an aggregation system variable ($$ROOT, $$CURRENT, $$USER_ROLES, …). groupByExpr(field('$ROOT')) returns every stored field of every matched document as group keys: _id, __ttl, and fields a projection or select would not return. The reference reads it as a field named '$ROOT' and gives null. Row-level policy still applies, so this exposes whole documents rather than other rows.
-
-**Fix:** In MONGO_VALUES.field (and the sort and projection path compile in findOptions), apply the same check as MongoVisitor.prop: no segment starting with '$', and no NUL. Better, validate value-expression paths once in parseValue (src/expressions/values.ts) for every engine.
-
-### M11
-
-**Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `docs/UPGRADING.md:632-634`; src/backends/mongo/MongoBackend.ts:176-178, 506-511; `README.md:56-59`; `docs/UPGRADING.md:622-630`
-
-(1) UPGRADING and the TTL_FIELD comment say reads never return __ttl, but raw() passes documents through untouched, so any $match/$project pipeline returns the copy, and a $$ROOT key (M10) returns it too. (2) README says that outside a Mongo replica set the transaction is 'one atomic flush'. On a standalone server it is a best-effort undo: not isolated, it can overwrite concurrent writes, and it is not crash-safe. UPGRADING states the first two caveats but leaves out the crash window that flush()'s doc comment states.
-
-**Fix:** In UPGRADING's TTL bullet and the TTL_FIELD comment: 'query/get/select/aggregate and change events never return it; raw() returns stored documents as they are, __ttl included.' In the README transaction comment, say that a standalone Mongo undoes a failed flush rather than committing atomically. Add the crash window to UPGRADING's 'A persist of several records is all or nothing' bullet.
-
-### SQL-14
-
-**The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: yes
-- Where: `src/backends/mysqlDialect.test.ts:218-252`; `src/backends/sql/SqlBackend.ts:315-345`
-- Repro: [`open-bugs/repros/sql/v-mysql-rename-test-coverage.test.ts`](open-bugs/repros/sql/v-mysql-rename-test-coverage.test.ts) (fails: renamed false, slug column left)
-
-The test defines the post-migration model (path: text({unique:true})) before orm.migrate. Provisioning therefore adds the `path` column and a new `<model>_path` unique index first. The rename then goes through the copy path, and no RENAME COLUMN is issued. The test's 'unique key still enforced after the rename' holds only because provisioning built a new index. The fix release's report claims this test covers the rename rebuild, and the rebuild is broken for literals (SQL-3).
-
-**Fix:** src/backends/mysqlDialect.test.ts: add a case where the native rename actually runs. Have the migrating manager declare the pre-rename layout (or call backend.lowerMigrationOp), with a unique text index and a partial unique index whose predicate literals contain a quote, a backslash and non-ASCII text. Assert that RENAME COLUMN ran (SHOW CREATE TABLE has no old column) and that duplicates in scope are refused.
-
-### SQL-15
-
-**A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs')**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres (pg-mem)
-- New in the fix release: yes
-- Where: `src/backends/sql/dialect.ts:456`; `src/backends/sql/SqlBackend.ts:1061-1085`; `docs/UPGRADING.md:712-714`
-- Repro: [`open-bugs/repros/sql/v-custom-dialect-pgmem.test.ts`](open-bugs/repros/sql/v-custom-dialect-pgmem.test.ts) (both cases fail on pg-mem)
-
-This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
-
-**Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
-
 ### DOCS-5
 
 **Fixture bug files in seven apps still title passing regression tests with the bug they used to show**
@@ -616,20 +453,6 @@ The headers of all ten bugs.test.ts files now say the cases are regression tests
 ## Known before the review
 
 The review reproduced these again but didn't count them, because they were already recorded.
-
-### SQL-10
-
-**Postgres: `groupByExpr`/`groupByMany` over an expression with a bound parameter throws "must appear in the GROUP BY clause"**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem)
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts` (compileAggregate)
-- Repro: [`open-bugs/repros/sql/v-not-null-groupby-cond.test.ts`](open-bugs/repros/sql/v-not-null-groupby-cond.test.ts) (the `concat` case)
-
-`compileAggregate` repeats the key expression in GROUP BY with fresh placeholders (`$1` in the select list, `$3` in GROUP BY), which Postgres treats as different expressions. It hits `concat(field("label"), "!")`, `cmp(field("n"), "=", "7")` and `cond(field("flag"), "yes", "no")` as keys. The other engines match the reference.
-
-**Fix:** GROUP BY ordinal positions, as `SQLiteBackend.aggregate` already does, or bind each key's parameters once and reference the select-list alias.
 
 ### M5
 
