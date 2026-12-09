@@ -646,11 +646,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 ### Mongo
 
 - **Small Mongo parity fixes.** A patch that mixes a computed `set(expr)` with `push`, `addToSet` or
-  `pull` applies the array ops (they were silently dropped; they now run as a second update of the same
-  documents, so the two are not one atomic write). `inList(x, [null])` matches an explicit null only and
-  `notInList(x, [null])` keeps absent fields, as `eq`/`neq(null)` do. A value-expression field path
-  with a `$`-prefixed segment (`field("$ROOT")`) is refused with "Invalid field name", as a filter property
-  is, instead of reading an aggregation variable.
+  `pull` applies the array ops (they were silently dropped). They join the same single pipeline update,
+  over the pre-update array as the reference reads it: a missing or non-array value counts as `[]`.
+  `inList(x, [null])` matches an explicit null only and `notInList(x, [null])` keeps absent fields, as
+  `eq`/`neq(null)` do. A value-expression field path with a `$`-prefixed segment (`field("$ROOT")`) is
+  refused with "Invalid field name", as a filter property is, instead of reading an aggregation variable.
+  - A partial index whose `where` has `inList(x, [null, …])` now compiles to another
+    `partialFilterExpression` (`$type: "null"` in place of `null`). Before deploying, drop such an index an
+    earlier release built (`db.<model>.dropIndex("<name>")`): otherwise provisioning reports a conflict,
+    and writes to that model fail until you drop it.
 - **Writes wait for the model's index build, and fail while it fails.** `persist`, `patch`, `patchWhere`
   and `upsert` on a model wait for the indexes `define()` started building, as the SQL backends wait for
   their table. A build that fails fails every write to that model with its cause, and the next write tries

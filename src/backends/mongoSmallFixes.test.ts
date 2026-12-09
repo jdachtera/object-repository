@@ -70,6 +70,42 @@ describe("a computed set beside array ops keeps the array ops", () => {
   });
 });
 
+describe("a computed patch's array ops read the array as the reference does", () => {
+  const open2 = async (backend: Backend, tags?: unknown[]) => {
+    const orm = new RepositoryManager({ backend });
+    const items = orm.define({ name: "small_arrays2", properties: { name: text(), total: float(), tags: array() } });
+    await orm.ready();
+    items.save(items.createInstance({ uuid: "a", name: "x", total: 1, ...(tags ? { tags } : {}) } as never));
+    await items.persist();
+    return items;
+  };
+  const after = async (items: Awaited<ReturnType<typeof open2>>) => {
+    const row = await items.get("a");
+    return { total: row!.total, tags: row!.tags };
+  };
+  const bump = { total: set(add(field("total"), 1)) };
+  parity("push onto a missing array", async (backend) => {
+    const items = await open2(backend);
+    await items.patch("a", { ...bump, tags: push("q", "q") });
+    return after(items);
+  });
+  parity("pull from a missing array", async (backend) => {
+    const items = await open2(backend);
+    await items.patch("a", { ...bump, tags: pull("q") });
+    return after(items);
+  });
+  parity("addToSet keeps order and skips repeats, objects included", async (backend) => {
+    const items = await open2(backend, ["a", { k: 1 }]);
+    await items.patch("a", { ...bump, tags: addToSet("b", "a", { k: 1 }, "b", { k: 2 }, "$total") });
+    return after(items);
+  });
+  parity("pull removes equal objects, numbers and $-strings", async (backend) => {
+    const items = await open2(backend, [{ k: 1 }, 2, "$total", { k: 3 }, 2]);
+    await items.patch("a", { ...bump, tags: pull({ k: 1 }, 2, "$total") });
+    return after(items);
+  });
+});
+
 describe("null inside IN lists matches an explicit null only", () => {
   const q = (where: Expression) => async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });

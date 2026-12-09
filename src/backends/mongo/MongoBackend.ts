@@ -179,8 +179,8 @@ const KEY_CHUNK = 10_000;
 /**
  * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
  * copy of its value (`__ttl.<path>`). A `date()` is stored as epoch-ms, and Mongo's TTL monitor expires a
- * document only by a BSON date, so the TTL index is built over the copy. query/get/select/aggregate and change events never return it;
- * `raw()` returns stored documents as they are, `__ttl` included.
+ * document only by a BSON date, so the TTL index is built over the copy. query/get/select/aggregate and
+ * change events never return it; `raw()` returns stored documents as they are, `__ttl` included.
  */
 const TTL_FIELD = "__ttl";
 
@@ -1382,7 +1382,7 @@ function textRegexSource(value: string, mode: TextMode, caseInsensitive: boolean
   return mode === "prefix" ? `^${body}` : mode === "suffix" ? `${body}$` : body;
 }
 
-/** The patch ops a pipeline update can't express. */
+/** The array ops. Without a computed op they stay in a classic update (`$push`, `$addToSet`, `$pullAll`). */
 const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pull"]);
 
 /**
@@ -1394,19 +1394,14 @@ const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pu
  * `ttl` (the model's TTL fields) keeps their BSON date copies in step with the write. A `set` or `unset`
  * of one writes its copy in the same update. A value the server computes (`inc`, `mul`, `setExpr`, or a
  * `set` of the object holding the field) has the copy computed from it by a last pipeline stage: in the
- * same update where it is (or can be) a pipeline, else — with an array op beside it, which a pipeline
- * can't express — by `after`, a second update of the same documents.
+ * same update where it is (or can be) a pipeline, else — with an array op beside it, kept in a classic
+ * update — by `after`, a second update of the same documents. A computed patch compiles its array ops
+ * into the pipeline's `$set` too, so it stays one atomic write.
  */
-function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object | object[] } {
+function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object[] } {
   const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
   const computed = Object.values(ops).some((op) => op.kind === "setExpr");
-  if (computed) {
-    // A pipeline can't express push/addToSet/pull: they follow as a classic update of the same documents.
-    // They touch only their own field, and the pipeline has already read the pre-update document.
-    const arrayOps = Object.fromEntries(Object.entries(ops).filter(([, op]) => ARRAY_OPS.has(op.kind)));
-    const update = touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops);
-    return Object.keys(arrayOps).length ? { update, after: classicUpdate(arrayOps) } : { update };
-  }
+  if (computed) return { update: touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops) };
   if (!touched.length) return { update: classicUpdate(ops) };
   const direct = touched.every((path) =>
     Object.entries(ops).every(([field, op]) => !overlaps(field, path) || (field === path && (op.kind === "set" || op.kind === "unset")))
@@ -1459,6 +1454,11 @@ function classicUpdate(ops: Record<string, PatchOp>): Record<string, Record<stri
   return update;
 }
 
+/** The field's pre-update value where it is an array, else [] (the reference's `asArray`). */
+function asArrayExpr(field: string): object {
+  return { $cond: [{ $isArray: `$${field}` }, `$${field}`, []] };
+}
+
 /** Patch ops as the stages of a pipeline update, every value evaluated against the document as it was. */
 function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
   const setStage: Record<string, unknown> = {};
@@ -1479,6 +1479,24 @@ function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
         break;
       case "unset":
         unsetFields.push(field);
+        break;
+      // The array ops, as the reference applies them (`applyPatch`): over the pre-update array, a
+      // missing or non-array value read as [], so they join a computed patch's single atomic `$set`.
+      case "push":
+        setStage[field] = { $concatArrays: [asArrayExpr(field), { $literal: op.values }] };
+        break;
+      case "addToSet":
+        // In order, each value not already there (`$setUnion` would reorder).
+        setStage[field] = {
+          $reduce: {
+            input: { $literal: op.values },
+            initialValue: asArrayExpr(field),
+            in: { $cond: [{ $in: ["$$this", "$$value"] }, "$$value", { $concatArrays: ["$$value", ["$$this"]] }] }
+          }
+        };
+        break;
+      case "pull":
+        setStage[field] = { $filter: { input: asArrayExpr(field), cond: { $not: [{ $in: ["$$this", { $literal: op.values }] }] } } };
         break;
     }
   }
