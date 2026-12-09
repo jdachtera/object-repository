@@ -27,7 +27,7 @@ import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
@@ -723,7 +723,7 @@ export class MongoBackend
         const fields = spec.fields;
         const tuples = changes
           .filter((c) => uniqueKey(c.record, spec) !== null)
-          .map((c) => fields.map((f) => c.record[f]));
+          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f)));
         if (tuples.length === 0) continue;
 
         const keyPredicate: MongoFilter =

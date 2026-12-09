@@ -17,7 +17,7 @@ import { newDb } from "pg-mem";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";
 import { MongoClient, type Db } from "mongodb";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { boolean, integer, relationToOne, text } from "../properties/factories.js";
+import { boolean, embedded, integer, relationToOne, text } from "../properties/factories.js";
 import { and, eq, exists, inList, isNull, neq } from "../expressions/builders.js";
 import { useEngines, type Engine } from "../testing/engines.testutil.js";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
@@ -296,6 +296,44 @@ describe("a partial unique index holds its key only where its predicate matches"
         // no state: `!=` matches a missing field, so the row holds the key
         expect([await put("1"), await put("2", "deleted"), await put("3", "open"), await put("4")]).toEqual(["accepted", "accepted", "rejected", "rejected"]);
       });
+
+      // The README's model example: a unique key over an embedded field's dotted path, full and partial.
+      // The reference and IndexedDB's partial check once read the key as `record["billing.customerId"]`
+      // (always absent), so they enforced nothing.
+      for (const partial of [false, true]) {
+        it(`README's paid_billing: a unique key over a dotted path into embedded() (${partial ? "partial" : "full"})`, async (context) => {
+          const backend = await open(() => context.skip());
+          const accounts = await boot(backend, (orm) =>
+            orm.define({
+              name: partial ? "pu_accounts_p" : "pu_accounts_f",
+              properties: { handle: text(), tier: text(), billing: embedded<{ customerId?: string }>() },
+              indexes: [{ name: "paid_billing", fields: ["billing.customerId"], unique: true, ...(partial ? { where: eq("tier", "pro") } : {}) }]
+            })
+          );
+          const errors: unknown[] = [];
+          const put = (...rows: Array<[string, string, string | undefined]>) =>
+            attempt(async () => {
+              for (const [uuid, tier, customerId] of rows)
+                accounts.save(accounts.createInstance({ uuid, handle: uuid, tier, billing: customerId === undefined ? {} : { customerId } }));
+              await accounts.persist();
+            }, errors);
+          const outcomes = [
+            await put(["a", "pro", "cus_1"]),
+            // a "free" account is outside the partial key; inside the full one it repeats the key
+            await put(["f", "free", "cus_1"]),
+            await put(["b", "pro", "cus_1"]),
+            // two in one batch
+            await put(["c", "pro", "cus_2"], ["d", "pro", "cus_2"]),
+            // no customer id holds no key
+            await put(["e", "pro", undefined], ["g", "pro", undefined])
+          ];
+          expect(outcomes).toEqual(["accepted", partial ? "accepted" : "rejected", "rejected", "rejected", "accepted"]);
+          expect((await accounts.all().list()).map((a) => a.uuid).sort()).toEqual(partial ? ["a", "e", "f", "g"] : ["a", "e", "g"]);
+          // IndexedDB enforces a full unique key natively: its refusal is the store's ConstraintError.
+          const typed = TYPED_REFUSAL.has(each.name) && !(each.name === "IndexedDB" && !partial);
+          if (typed) for (const error of errors) expect(error).toBeInstanceOf(UniqueConstraintError);
+        });
+      }
     });
   }
 });
@@ -393,6 +431,16 @@ describe("the reference's unique-key toolkit", () => {
     expect(sameBatchConflict([change("1", "live"), change("2", "live")], specs)).toEqual(["k"]);
   });
 
+  it("uniqueKey and sameBatchConflict walk a dotted path into an embedded value", () => {
+    const spec = { fields: ["billing.customerId"], where: live };
+    expect(uniqueKey({ status: "live", billing: { customerId: "c1" } }, spec)).toBe('["c1"]');
+    expect(uniqueKey({ status: "draft", billing: { customerId: "c1" } }, spec)).toBeNull();
+    expect(uniqueKey({ status: "live", billing: {} }, spec)).toBeNull();
+    expect(uniqueKey({ status: "live", billing: { customerId: null } }, spec)).toBeNull();
+    const change = (uuid: string) => ({ model: "m", record: { uuid, status: "live", billing: { customerId: "c1" } } });
+    expect(sameBatchConflict([change("1"), change("2")], [spec])).toEqual(["billing.customerId"]);
+  });
+
   it("the reference builds its key index from the rows already stored, outside the predicate left out", async () => {
     const backend = new InMemoryBackend();
     backend.save("m", { uuid: "1", k: "x", status: "draft" }, SYSTEM_CONTEXT);
@@ -425,6 +473,19 @@ describe("a migration's addIndex of a partial unique index", () => {
       await expect(orm.migrate([{ name: "0001", up: (m) => m.addIndex("pu_items", draftKey) }])).rejects.toBeInstanceOf(UniqueConstraintError);
       // Among the live rows nothing repeats: that key holds, though "x" is on a draft too.
       await expect(orm.migrate([{ name: "0002", up: (m) => m.addIndex("pu_items", liveKey) }])).resolves.toBeDefined();
+    });
+
+    it(`is refused, by the library's pre-check, over rows that repeat a dotted-path key [${each.name}]`, async (context) => {
+      const backend = await each.open();
+      if (!backend) return context.skip();
+      const orm = new RepositoryManager({ backend });
+      const accounts = orm.define({ name: "pu_accounts_m", properties: { tier: text(), billing: embedded<{ customerId: string }>() } });
+      await orm.ready();
+      accounts.save(accounts.createInstance({ uuid: "1", tier: "pro", billing: { customerId: "c1" } }));
+      accounts.save(accounts.createInstance({ uuid: "2", tier: "pro", billing: { customerId: "c1" } }));
+      await accounts.persist();
+      const key: IndexSpec = { name: "paid_billing", fields: [{ path: "billing.customerId" }], unique: true };
+      await expect(orm.migrate([{ name: "0001", up: (m) => m.addIndex("pu_accounts_m", key) }])).rejects.toBeInstanceOf(UniqueConstraintError);
     });
   }
 });

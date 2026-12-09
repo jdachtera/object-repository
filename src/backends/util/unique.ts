@@ -3,6 +3,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../../core/types.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { parse } from "../../expressions/parse.ts";
+import { getPath } from "../../expressions/path.ts";
 
 /**
  * Thrown when a write would duplicate a `unique` field's value. Raised by the in-memory reference and
@@ -127,15 +128,24 @@ export function inUniqueScope(record: JsonObject, key: string[] | UniqueKeySpec)
 }
 
 /**
+ * A record's value on one key field. A field is a path: a dotted one (`billing.customerId`) reaches into
+ * an embedded value, as a filter on that path reads it (`getPath`), and as every store's index does.
+ */
+export function uniqueKeyValue(record: JsonObject, field: string): JsonValue | undefined {
+  return getPath(record, field);
+}
+
+/**
  * A stable key for a record's values on a unique key's fields, or `null` when the record holds no key:
  * any component is null/absent (NULLs distinct, like a plain SQL unique index), or the record is outside
- * the key's partial-index predicate. `key` is the spec, or a bare field list (no predicate).
+ * the key's partial-index predicate. `key` is the spec, or a bare field list (no predicate). A dotted
+ * field is read through the embedded value it names (`uniqueKeyValue`).
  */
 export function uniqueKey(record: JsonObject, key: string[] | UniqueKeySpec): string | null {
   const fields = Array.isArray(key) ? key : key.fields;
   const values: JsonValue[] = [];
   for (const field of fields) {
-    const value = record[field];
+    const value = uniqueKeyValue(record, field);
     if (value === null || value === undefined) return null;
     values.push(value);
   }

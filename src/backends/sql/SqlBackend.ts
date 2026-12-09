@@ -52,7 +52,7 @@ import {
 } from "./dialect.ts";
 import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE } from "./migrate.ts";
 import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueScope, sameBatchConflict } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 
 /**
@@ -1252,12 +1252,13 @@ export class SqlBackend
   private async precheckUnique(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
     for (const [model, changes] of groupByModel(saved)) {
       const cols = this.columnTypes(model);
-      // A key field is a column, or a top-level field held in `_extra` (a to-one relation), compared as
-      // JSON there, type-exactly — the record holds both by that name. (A dotted path has no value under
-      // its name in the record; the DB index alone covers one.)
+      // A key field is a column, or a path into JSON — a top-level field held in `_extra` (a to-one
+      // relation) or a dotted path into an embedded column or `_extra` — compared as JSON there,
+      // type-exactly, as a filter on that path is. The record's value is read along the same path
+      // (`uniqueKeyValue`). A dotted path through any other column (opaque to SQL) is left to the DB index.
       const keyColumn = (field: string): string | null => {
         if (field === "uuid" || cols.has(field)) return this.dialect.column(field);
-        const source = field.includes(".") ? null : jsonSource(field, cols);
+        const source = jsonSource(field, cols);
         return source && this.dialect.jsonExtract(source.column, source.path);
       };
       const keyParam = (field: string, value: JsonValue): JsonValue =>
@@ -1278,7 +1279,7 @@ export class SqlBackend
         const fields = spec.fields;
         const tuples = changes
           .filter((c) => uniqueKey(c.record, spec) !== null)
-          .map((c) => fields.map((f) => c.record[f] as JsonValue));
+          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f) as JsonValue));
         if (tuples.length === 0) continue;
         // Provisioning refused a predicate with no SQL form, so this compiles.
         const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };

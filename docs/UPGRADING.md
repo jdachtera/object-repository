@@ -437,7 +437,19 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `SELECT _extra::jsonb -> 'term', taxonomy, COUNT(*) FROM wp_term_taxonomy GROUP BY 1, 2 HAVING COUNT(*) > 1`
   on Postgres). A unique index over a path into a `json()`, array or custom-scalar column can't be built
   and is refused. A non-unique index over such a field is still left out, since it would serve no lookup.
-  `uniquePreCheck: true` also checks unique keys over top-level `_extra` fields (relations).
+  `uniquePreCheck: true` also checks unique keys over top-level `_extra` fields (relations) and over a
+  dotted path into an `embedded()` column or `_extra`, so those refuse a duplicate with
+  `UniqueConstraintError` instead of the driver's error.
+- **A unique index over a dotted path into `embedded()` is enforced by the reference and by IndexedDB's
+  partial check.** A key such as `"billing.customerId"` (the README's `paid_billing`) was read as a
+  top-level property, which a record never has, so the in-memory reference accepted every duplicate, full
+  or partial, and IndexedDB accepted duplicates under a partial one (`where`). Both now read the field
+  along its path, as a filter on it does, and refuse the duplicate with `UniqueConstraintError`, as every
+  other engine already refused it. A migration's `addIndex` over such a path now checks the rows first,
+  so it is refused with `UniqueConstraintError` rather than the store's own error. An IndexedDB database
+  written while the check was blind may already hold duplicates inside the predicate; a later save of
+  either record is refused until one of them changes its key. Find them with a scan, e.g.
+  `(await repo.all().filter(eq("tier", "pro")).list())` grouped by `billing.customerId`.
 - **A unique index over an `array()` field is refused on Mongo.** Mongo enforces one per element (two
   records sharing any element collided), where every other store compares the whole array. `ready()`
   rejects naming the field, and the model's writes fail with it. Keep the key in a `text()` field (the
@@ -695,7 +707,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   unit; the reference now orders by code point, and the two disagree only above U+D800, so such a bound
   takes no index range.
 - **A partial unique index is rebuilt non-unique on the next open** and checked inside each write
-  transaction (see [Unique indexes](#unique-indexes)). Nothing to run.
+  transaction (see [Unique indexes](#unique-indexes)). Nothing to run. That check reads a dotted key
+  (`"billing.customerId"`) along its path; a database written by a release whose check skipped such keys
+  may hold duplicates, which you find and fix by hand (see [Unique indexes](#unique-indexes)).
 
 ### pg-mem (tests)
 

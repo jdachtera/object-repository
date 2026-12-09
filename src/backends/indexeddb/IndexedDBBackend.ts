@@ -19,7 +19,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
-import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeyValue, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
 
 const CAPABILITIES: Capabilities = {
   indexes: true,
@@ -280,7 +280,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           if (key === null) continue;
           // The records holding the same values: through the (non-unique) native index where the values
           // are valid IndexedDB keys, else — a boolean in the key, say — by reading the store.
-          const values = spec.fields.map((field) => change.record[field]);
+          const values = spec.fields.map((field) => uniqueKeyValue(change.record, field));
           const candidates =
             values.every(isValidKey) && store.indexNames.contains(index.name)
               ? await requestResult<JsonObject[]>(store.index(index.name).getAll((values.length === 1 ? values[0] : values) as IDBValidKey))

@@ -6,19 +6,17 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-61 bugs: 9 high, 41 medium, 11 low. 21 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
+58 bugs: 7 high, 40 medium, 11 low. 19 are new in the fix release, 39 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
 | [M1](#m1) | high | yes | Mongo | A TTL index left in the database after it is taken out of define() keeps deleting documents by a stale __ttl copy |
 | [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
-| [L2](#l2) | high | yes | reference, IndexedDB | A unique index over a dotted path is never enforced by the reference or by IndexedDB's new partial check (uniqueKey reads record[field]), including the README's paid_billing example |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
 | [V11](#v11) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | notInList across a reference relation ("owner.name") is never rewritten, so it excludes nothing |
 | [V9](#v9) | high | no | reference, IndexedDB, decorators (Policy/Hooks/Sync), BackendAdapter, SQL in-memory reductions | min/max reduce with Math.min(...nums), which throws RangeError past about 200k values on every in-memory aggregate path |
 | [DOCS-1](#docs-1) | high | yes | Mongo | Mongo: a partial unique index that 19579fc built makes ready() reject and blocks every write to that model after upgrade. UPGRADING says it is kept and that Mongo needs nothing. |
-| [DOCS-2](#docs-2) | high | yes | InMemory, IndexedDB | README's flagship partial unique index over `billing.customerId` isn't enforced on the reference or IndexedDB, and IndexedDB regressed from refusing to accepting |
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
@@ -49,7 +47,6 @@ These were found by an independent review of the fix release in this branch (the
 | [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
 | [R6](#r6) | medium | no | MySQL with a bare { query } executor, any SqlBackend whose executor has no transaction hook | orm.transaction over a SQL executor with no transaction hook commits a rolled-back transaction's writes |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
-| [R8](#r8) | medium | no | reference (InMemory) | The in-memory reference never enforces a unique index over a dotted path into embedded(); the other 6 engines do |
 | [V1](#v1) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | jsonEqual treats any two Date objects as equal, so select() comparisons between date() fields give wrong answers on every engine |
 | [V10](#v10) | medium | no | MySQL | MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference |
 | [V12](#v12) | medium | no | SQLite | groupByExpr(field("doc.flag")) over a dotted embedded boolean returns 0/1 on SQLite (C4 residual, undocumented) |
@@ -101,24 +98,6 @@ The TTL index is now built over __ttl.<field>, and only writes made while the mo
 When any op is setExpr, compileMongoUpdate emits an aggregation-pipeline update. pipelineUpdate's switch ignores push, addToSet and pull, so those ops are dropped. No error is raised and patch()/patchWhere() report success. The reference, and the read-modify-write path, apply them. The fix release added an 'after' follow-up update for the TTL-only case (array ops beside inc/mul on a TTL field) but left the computed branch unchanged.
 
 **Fix:** In compileMongoUpdate (MongoBackend.ts), when the computed branch is taken, compile the array ops into the same $set stage, evaluated against the pre-update document. push becomes $concatArrays:[{$ifNull:['$f',[]]}, {$literal:values}]. addToSet becomes an ordered append of values not already in the array, via $reduce/$filter (not $setUnion, which reorders). pull becomes $filter with $not:$in. Or return them as an 'after' classic update, as the TTL path already does. A last resort is for Repository.nativePatchable to return false when setExpr is mixed with array ops.
-
-### L2
-
-**A unique index over a dotted path is never enforced by the reference or by IndexedDB's new partial check (uniqueKey reads record[field]), including the README's paid_billing example**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: reference, IndexedDB
-- New in the fix release: yes
-- Where: src/backends/util/unique.ts uniqueKey: `const value = record[field]`; `src/backends/memory/InMemoryBackend.ts:200-240 (checkUnique)`; `src/backends/indexeddb/IndexedDBBackend.ts:266-296 (checkPartialUnique; also `change.record[field]` for the index lookup)`; `src/migrations/execute.ts:401-410 (assertUniqueBuildable)`; `README.md:139-145`
-- Repro: [`open-bugs/repros/local/L2-dotted-unique.test.ts`](open-bugs/repros/local/L2-dotted-unique.test.ts)
-
-uniqueKey looks each key field up as a top-level property. A field such as 'billing.customerId' is therefore always undefined, so the record never holds a key. The README now advertises unique indexes 'also over ... an embedded field's dotted path', with the example `{ name: 'paid_billing', fields: ['billing.customerId'], unique: true, where: eq('tier','pro') }`. What happens with that example depends on the engine:
-- The reference accepts duplicates, with or without `where`.
-- IndexedDB's new checkPartialUnique (C12) uses the same uniqueKey and so accepts partial duplicates. A full index there is enforced natively.
-- SQLite refuses both, through a native index on json_extract('$.billing.customerId').
-The reference is the engine that's wrong here. assertUniqueBuildable has the same blind spot, so a migration adding such an index skips the friendly pre-check, and SQL then fails with its own error. No test in the diff covers a dotted unique key (partialUnique.test.ts and uniqueConstraint.test.ts use top-level fields only).
-
-**Fix:** In src/backends/util/unique.ts uniqueKey, read each field with the dotted-path getter the expression layer uses (getPath) instead of record[field]. Do the same for `values` in IndexedDBBackend.checkPartialUnique and in assertUniqueBuildable (src/migrations/execute.ts). Add full and partial dotted-path cases to partialUnique.test.ts / uniqueConstraint.test.ts on every engine.
 
 ### R1
 
@@ -189,20 +168,6 @@ reduceWithExpr spreads the whole value list into Math.min/Math.max, and V8 throw
 For `{ unique: true, where }`, 19579fc built `partialFilterExpression: <bare where>`. HEAD asks for `{ $and: [where, keyFilter] }` under the same name. The code keeps the old index only when createIndex fails with code 85 (`code === 85 && keyFilter`). Live MongoDB answers 86 (IndexKeySpecsConflict) instead, because a different partial filter counts as a different index. So the keep-it branch never runs. The error rejects provisionIndexes, and because of the new write gate (ensure/ensureAll), every persist, patch, patchWhere and upsert on that model then fails with "An existing index has the same name as the requested index". Mongo was the one engine that already honoured `where`, so any Mongo app with a partial unique index stops writing after the upgrade. Yet UPGRADING says "IndexedDB and Mongo need nothing … Mongo always honoured `where`" and "one an earlier release built with the bare filter is kept as it is". The only test of this branch (mongoBackend.test.ts:437) uses a fake collection that rejects with code 85, so it can't catch this. The same dead code-85 branch also covers a plain unique index built before the key filter existed; with the gate, that case now blocks writes too.
 
 **Fix:** Two changes in src/backends/mongo/MongoBackend.ts provisionIndexes. (1) In the createIndex catch, treat code 86 like 85: read collection.indexes(), find the index with that name, and keep it if it has the same key, is unique, and its partialFilterExpression deep-equals the bare `where` (or, for a plain unique, has no filter or the old key filter). Otherwise rethrow, or dropIndex and rebuild. (2) Add a live test in mongoProvisioning.test.ts that seeds the 19579fc shape. If the keep behaviour is dropped instead, change UPGRADING (Unique indexes and Mongo > Partial indexes): tell Mongo users to db.<model>.dropIndex("<name>") before deploying, or run the dropIndex/addIndex migration, and remove 'Mongo needs nothing'. Run the repro from src/<dir>/ of the worktree.
-
-### DOCS-2
-
-**README's flagship partial unique index over `billing.customerId` isn't enforced on the reference or IndexedDB, and IndexedDB regressed from refusing to accepting**
-
-- Area: Docs and tests
-- Engines: InMemory, IndexedDB
-- New in the fix release: yes
-- Where: `README.md:140-145`; `src/backends/util/unique.ts:134-144`; `src/backends/indexeddb/IndexedDBBackend.ts:503-526`; `docs/UPGRADING.md:375-380`; `docs/UPGRADING.md:679-680`; `src/backends/sqlProvisioning.test.ts:241-257`
-- Repro: [`open-bugs/repros/docs/docs-verify-dottedUnique.test.ts`](open-bugs/repros/docs/docs-verify-dottedUnique.test.ts)
-
-README's model example declares `{ name: "paid_billing", fields: ["billing.customerId"], unique: true, where: eq("tier", "pro") }` and says unique indexes work "also over … an embedded field's dotted path". `uniqueKey()` reads `record[field]`, and `record["billing.customerId"]` is undefined, so the key is null and nothing is enforced. That breaks the reference (full and partial) and IndexedDB's partial path, which the fix release changed to rebuild the index non-unique and check it in JS. SQLite, pg-mem, Postgres, MySQL and Mongo refuse the duplicate. So the reference disagrees with every engine. On IndexedDB this is a regression: at 19579fc a native unique index over the keyPath refused the second 'pro' account, and HEAD accepts it. Because "the next open rebuilds the IndexedDB index as non-unique", an existing browser database also loses the constraint when it upgrades. The new sqlProvisioning test for an embedded-path unique runs only on Postgres/MySQL, with hard-coded expectations, and is never compared with the reference. Integration noted that the README example is not run by any test. The repository reviewer may report the reference half as well; the IndexedDB regression and the README claim are specific to this area.
-
-**Fix:** In src/backends/util/unique.ts uniqueKey(), read each field with the reference's dotted-path getter (the getPath the InMemory filter evaluator uses) instead of record[field]. inUniqueScope already goes through parse().match. That one change fixes InMemoryBackend (lines 74/225/251/263), IndexedDBBackend's partial check (279/288) and the SQL/Mongo pre-checks. Add the README Account index to a cross-engine test that includes the reference and IndexedDB (e.g. partialUnique.test.ts).
 
 ## Medium
 
@@ -632,20 +597,6 @@ SqlBackend always defines transaction(), so isTransactional() is true even when 
 The fix reports the persist reply as change events only when no subscription is open. HttpTransport.subscribe always returns an unsubscribe handle, even when the server refuses or doesn't serve /changes (a stale client refused by a versioned server, or an rpc-only deployment). In that case RemoteBackend counts as subscribed, no events ever arrive, and the Repository's result cache keeps serving results from before the write indefinitely. That is the bug the change set out to fix, still reproducing on the most common transport. With a working SSE feed, events travel on a separate channel from the persist reply, so a list() straight after `await persist()` still returns the stale cached result. That breaks the Backend.changes contract this diff added: events must be reported before persist resolves.
 
 **Fix:** src/transport/RemoteBackend.ts persist(): always fan out result.saved/removed from the reply, and suppress the server's echo of the same write (remember model/uuid/serialized record per delivered event and skip an identical incoming one). Or make HttpTransport.subscribe report a refused or ended feed (an onClose/onError callback) so RemoteBackend clears `subscription` and falls back to reporting from the reply.
-
-### R8
-
-**The in-memory reference never enforces a unique index over a dotted path into embedded(); the other 6 engines do**
-
-- Area: Repository and transactions
-- Engines: reference (InMemory)
-- New in the fix release: no
-- Where: src/backends/util/unique.ts:134-144 uniqueKey() (`record[field]` with field "address.city"); src/backends/util/unique.ts sameBatchConflict() (same blind spot; also used by the SQL/Mongo pre-checks)
-- Repro: [`open-bugs/repros/repository/dottedUnique.test.ts`](open-bugs/repros/repository/dottedUnique.test.ts) (fails on reference only)
-
-uniqueKey reads the key as a top-level property. For a key like "address.city" that is always undefined, so the record holds no key and the reference accepts every duplicate, both across batches and within one batch. SQLite, IndexedDB, pg-mem, Postgres, MySQL and Mongo all refuse the duplicate. So the reference, which every engine is held to, gives a different answer. The uniquePreCheck/sameBatchConflict paths have the same blind spot, so SQL with uniquePreCheck throws the driver's error instead of UniqueConstraintError.
-
-**Fix:** unique.ts uniqueKey (and therefore sameBatchConflict and the SQL/Mongo uniquePreCheck callers): read each component with the dotted-path getter used by the scan/filter code (getPath(record, field)) instead of record[field]. Optionally map the expression-index violation name back to the index in the PG/MySQL error translation so it raises UniqueConstraintError.
 
 ### V1
 
