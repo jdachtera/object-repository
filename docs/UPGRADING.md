@@ -136,6 +136,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   transactions, but `SQLiteBackend` never implemented `transaction()`. `patch`, `patchWhere`, `upsert` and
   `create` inside `orm.transaction` stay refused there, as before. Use Postgres or MySQL if you need
   read-your-writes inside a transaction.
+- **SQLite runs one operation at a time on its connection.** `persist()` (and so each
+  `orm.transaction` commit), `upsert`, `patch`, `patchWhere`, leases, migration DDL and every read now
+  queue on the backend and run one after another. Before, a persist or upsert kept its `BEGIN … COMMIT`
+  open across `await`s, and anything else issued in that window joined it: a second persist, transaction
+  commit or upsert failed with "cannot start a transaction within a transaction" and lost its rows, a
+  patch that had resolved (and emitted its `saved` event) was undone by the other call's `ROLLBACK`, and
+  a read saw uncommitted rows. Concurrent work on one `SQLiteBackend` no longer overlaps, so one slow
+  operation delays the ones behind it. D1 is unchanged: its persist is one `batch()` and it keeps no
+  transaction open, so it does not queue.
 - **A layer that checks writes as they are queued sees batched transaction writes at commit.** For a
   `PolicyBackend` write rule or a `HooksBackend` `beforeSave`, a refused `tx` write now fails the whole
   transaction (nothing is stored) instead of throwing at the `save()` call.

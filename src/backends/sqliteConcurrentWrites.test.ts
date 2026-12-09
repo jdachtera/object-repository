@@ -1,8 +1,10 @@
 /**
- * L1 (verified): SQLite runs every write on one connection, and `runAtomic` / `upsertRaw` keep a
- * BEGIN…COMMIT open across `await`s. Anything else issued on the same backend in that window shares the
- * open transaction. Each case below asserts the reference's answer; SQLite fails all five. D1 (whose
- * persist is one `batch`, here a synchronous fake as the real one is atomic server-side) passes.
+ * SQLite runs every write on one connection. `persist` and `upsert` bracket their statements with
+ * BEGIN…COMMIT and await between them, so without serialization anything else issued on the same backend
+ * in that window shares the open transaction: a second persist or upsert fails and loses its rows, a
+ * patch is undone by the other call's ROLLBACK after reporting success, and a read sees uncommitted rows.
+ * Each case asserts the reference's answer. D1 (whose persist is one `batch`, here a synchronous fake as
+ * the real one is atomic server-side) runs the same cases.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
@@ -57,7 +59,7 @@ const all = { type: "all" } as const;
 const byUuid = (uuid: string) => ({ type: "compare", property: "uuid", comparator: "=", value: uuid }) as const;
 const q = (model: string, where: object) => ({ model, where, order: [], paging: { start: 0 } }) as never;
 
-describe("L1: concurrent writes on one SQLite backend", () => {
+describe("concurrent writes on one SQLite backend queue instead of interleaving", () => {
   for (const [name, open] of engines) {
     it(`two orm.transaction commits at once both store their rows [${name}]`, async () => {
       const orm = new RepositoryManager({ backend: open() });
@@ -132,4 +134,54 @@ describe("L1: concurrent writes on one SQLite backend", () => {
       expect(seen).toBe(1);
     });
   }
+});
+
+describe("the SQLite connection queue has no re-entrant deadlock", () => {
+  const open = () => new SQLiteBackend(new DatabaseSync(":memory:"));
+
+  it("a transaction that reads inside its callback commits while another transaction commits", async () => {
+    const orm = new RepositoryManager({ backend: open() });
+    const notes = orm.define({ name: "zlv1_reent", properties: { body: text(), n: integer() } });
+    await orm.ready();
+    await notes.create({ uuid: "seed", body: "s", n: 0 });
+    const tx = (prefix: string) =>
+      orm.transaction(async (scope) => {
+        const r = scope.repository("zlv1_reent") as typeof notes;
+        expect(await notes.all().count()).toBeGreaterThanOrEqual(1); // a read on the outer repository
+        for (let i = 0; i < 10; i++) r.save(r.createInstance({ uuid: `${prefix}${i}`, body: prefix, n: 0 }));
+        expect(await r.all().count()).toBeGreaterThanOrEqual(1);
+      });
+    await Promise.all([tx("a"), tx("b")]);
+    expect(await notes.all().count()).toBe(21);
+  });
+
+  it("a change listener that queries the backend as a persist is announced does not wait on itself", async () => {
+    const backend = open();
+    await backend.registerModel("zlv1_listen", []);
+    const seen: Promise<number>[] = [];
+    backend.changes(() => seen.push(backend.count(q("zlv1_listen", all), ctx)), ctx);
+    backend.save("zlv1_listen", { uuid: "a" }, ctx);
+    backend.save("zlv1_listen", { uuid: "b" }, ctx);
+    await backend.persist(ctx);
+    expect(await Promise.all(seen)).toEqual([2, 2]);
+  });
+
+  it("migrate() runs its DDL and data steps while other work queues on the same backend", async () => {
+    const backend = open();
+    const orm = new RepositoryManager({ backend });
+    const migrating = orm.migrate([
+      {
+        name: "0001_zlv1",
+        up: (m) => {
+          m.createModel("zlv1_mig", [{ name: "email", type: "text" }], [{ name: "email", fields: [{ path: "email" }], unique: true }]);
+          m.addField("zlv1_mig", "n", "integer", { fill: 7 });
+          m.addIndex("zlv1_mig", { name: "n", fields: [{ path: "n" }] });
+        }
+      }
+    ]);
+    backend.save("zlv1_mig", { uuid: "w", email: "w@x" }, ctx);
+    const [report] = await Promise.all([migrating, backend.persist(ctx)]);
+    expect(report.applied).toEqual(["0001_zlv1"]);
+    expect((await backend.query(q("zlv1_mig", all), ctx)).length).toBe(1);
+  });
 });

@@ -97,12 +97,12 @@ const CAPABILITIES: Capabilities = {
   ranges: true,
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
-  // One persist is atomic (BEGIN … COMMIT, or one D1 batch). There is deliberately no interactive
-  // `transaction()`: the driver is one connection, so a transaction held open across `await`s would
-  // share its uncommitted state and its COMMIT/ROLLBACK with everything else running on it — or would
-  // have to make all of that wait, deadlocking the callback the moment it awaits work outside the
-  // transaction. `orm.transaction` batches here instead: each transaction gets a unit of work of its
-  // own and commits it as one flush.
+  // One persist is atomic (BEGIN … COMMIT, or one D1 batch), and runs alone on the connection: every
+  // operation on an interactive driver queues on the backend's lock (`exclusive`), so nothing else
+  // shares its open transaction. There is deliberately no interactive `transaction()`: a user callback
+  // holding that lock across its own `await`s would make all other work wait, deadlocking the callback
+  // the moment it awaits work outside the transaction. `orm.transaction` batches here instead: each
+  // transaction gets a unit of work of its own and commits it as one flush.
   transactions: true,
   changeFeed: true,
   insertOnly: true
@@ -138,19 +138,40 @@ export class SQLiteBackend
   private readonly listeners = new Set<ChangeListener>();
 
   private readonly ensureSchema: boolean;
+  /** The tail of the queue of operations on the connection (`exclusive`). */
+  private lock: Promise<unknown> = Promise.resolve();
 
   constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {
     this.db = database;
     this.ensureSchema = options.ensureSchema ?? true;
   }
 
-  async registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): Promise<void> {
+  /**
+   * Run `fn` alone on the connection. An interactive driver (`node:sqlite`, better-sqlite3) is one
+   * connection, and `persist`/`upsert` keep a BEGIN…COMMIT open across `await`s: anything that ran in
+   * that window would join the open transaction — its writes undone by the other call's ROLLBACK, its
+   * reads seeing uncommitted rows, its own BEGIN refused. So every operation that touches the database
+   * queues here, a promise chain, and runs once the one before it has settled. Nothing run under the
+   * lock calls another public method (they would wait on themselves): each takes the lock once, at the
+   * top, and works through the private helpers. A batch-only driver (D1) keeps no transaction open
+   * across an `await`, so it skips the queue.
+   */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.db.batchWrite) return fn();
+    const run = this.lock.then(fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): Promise<void> {
     if (fields) this.fieldTypes.set(model, new Map(fields.map((field) => [field.name, field.type])));
-    await this.ensureTable(model);
-    for (const index of indexes) {
-      this.recordUnique(model, index);
-      if (this.ensureSchema) await this.createIndex(model, index);
-    }
+    return this.exclusive(async () => {
+      await this.ensureTable(model);
+      for (const index of indexes) {
+        this.recordUnique(model, index);
+        if (this.ensureSchema) await this.createIndex(model, index);
+      }
+    });
   }
 
   /** Remember a unique index's physical name, so a constraint failure maps to `UniqueConstraintError`. */
@@ -188,7 +209,11 @@ export class SQLiteBackend
    * registration then issues no DDL, so the reference executor's register-only `createModel` would
    * leave the table missing.
    */
-  async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+  lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+    return this.exclusive(() => this.lowerMigrationOpNow(op));
+  }
+
+  private async lowerMigrationOpNow(op: MigrationOp): Promise<{ rows: number } | null> {
     if (op.kind === "createModel" && !this.ensureSchema) {
       await this.ensureTable(op.model, true);
       for (const index of op.indexes ?? []) {
@@ -211,7 +236,11 @@ export class SQLiteBackend
     return null;
   }
 
-  async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
+  query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
+    return this.exclusive(() => this.queryNow(plan));
+  }
+
+  private async queryNow(plan: QueryPlan): Promise<JsonObject[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const sql =
@@ -222,7 +251,11 @@ export class SQLiteBackend
     return rows.map((row) => JSON.parse(String((row as { data: unknown }).data)) as JsonObject);
   }
 
-  async queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+  queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+    return this.exclusive(() => this.queryUuidsNow(plan));
+  }
+
+  private async queryUuidsNow(plan: QueryPlan): Promise<Uuid[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const sql =
@@ -232,7 +265,11 @@ export class SQLiteBackend
     return (await this.db.prepare(sql).all(...coerce(where.params))).map((row) => String((row as { uuid: unknown }).uuid));
   }
 
-  async count(plan: QueryPlan, _ctx: Context): Promise<number> {
+  count(plan: QueryPlan, _ctx: Context): Promise<number> {
+    return this.exclusive(() => this.countNow(plan));
+  }
+
+  private async countNow(plan: QueryPlan): Promise<number> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const sql = `SELECT COUNT(*) AS n FROM ${ident(plan.model)} WHERE ${where.sql}`;
@@ -248,7 +285,6 @@ export class SQLiteBackend
    * stored rows with the reference, `reduceAggregatePlan`.
    */
   async aggregate(plan: AggregatePlan, ctx: Context): Promise<AggregateResultRow[]> {
-    await this.ensureTable(plan.model);
     const types = this.fieldTypes.get(plan.model);
     const numeric = plan.aggregates.every(
       (agg) => agg.op === "count" || agg.op === "countDistinct" || numericOperand(agg.value!, (path) => types?.get(path))
@@ -257,6 +293,11 @@ export class SQLiteBackend
       const rows = await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx);
       return reduceAggregatePlan(plan, rows);
     }
+    return this.exclusive(() => this.aggregateNow(plan));
+  }
+
+  private async aggregateNow(plan: AggregatePlan): Promise<AggregateResultRow[]> {
+    await this.ensureTable(plan.model);
     const where = compile(plan.where);
     // SELECT lists group columns first, then aggregate columns; params bind in that order, then the
     // WHERE params. `GROUP BY` uses ordinal positions so a computed key's params aren't bound twice.
@@ -287,7 +328,11 @@ export class SQLiteBackend
   }
 
   /** Ranking window functions via SQLite `OVER (…)` (3.25+); partition/order over `json_extract` values. */
-  async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
+  window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
+    return this.exclusive(() => this.windowNow(plan));
+  }
+
+  private async windowNow(plan: WindowPlan): Promise<JsonObject[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const params: JsonValue[] = [];
@@ -314,20 +359,25 @@ export class SQLiteBackend
    * The native writes — `patch`, `patchMany` and `upsert` — announce what they wrote on the change feed,
    * as `persist()` does: a `saved` event per row, carrying the row as stored after the write (read back
    * with `RETURNING`, SQLite 3.35+), so live queries re-run and every other repository on this backend
-   * drops its cached results and refreshes its write baseline.
+   * drops its cached results and refreshes its write baseline. Each runs under the lock (`exclusive`),
+   * so its statement never lands inside another call's open transaction, and is announced once the lock
+   * is released: the write has committed by then, and nothing can roll it back.
    */
   async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
-    await this.ensureTable(model);
     const update = patchDataExpr(ops);
-    const rows = await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ? ${RETURNING}`).all(...update.params, uuid)
-    );
+    const rows = await this.exclusive(async () => {
+      await this.ensureTable(model);
+      return this.mapUnique(() =>
+        this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ? ${RETURNING}`).all(...update.params, uuid)
+      );
+    });
     this.emitWritten(model, rows);
   }
 
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
     // Announced only once the write has committed: a rolled-back upsert wrote nothing.
-    this.emitWritten(model, await this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx)));
+    const rows = await this.exclusive(() => this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx)));
+    this.emitWritten(model, rows);
   }
 
   private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<unknown[]> {
@@ -363,15 +413,17 @@ export class SQLiteBackend
   }
 
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
-    await this.ensureTable(model);
     const update = patchDataExpr(ops);
     const w = compile(where);
     // SET params bind before WHERE params (they appear first in the statement). `RETURNING` yields one
     // row per row the UPDATE wrote — the count SQLite reports as changes, a matched row rewritten to an
     // identical value included, so a conditional patch whose guard held still counts.
-    const rows = await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql} ${RETURNING}`).all(...update.params, ...coerce(w.params))
-    );
+    const rows = await this.exclusive(async () => {
+      await this.ensureTable(model);
+      return this.mapUnique(() =>
+        this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql} ${RETURNING}`).all(...update.params, ...coerce(w.params))
+      );
+    });
     this.emitWritten(model, rows);
     return rows.length;
   }
@@ -405,8 +457,6 @@ export class SQLiteBackend
         change.record.uuid = generateUuid();
       }
     }
-    for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
-
     const writes: SqliteWrite[] = [];
     for (const change of queued) {
       // "fail" is a bare INSERT (a duplicate uuid raises and aborts the whole batch); "ignore" is a
@@ -421,7 +471,12 @@ export class SQLiteBackend
     for (const change of removed) {
       writes.push({ sql: `DELETE FROM ${ident(change.model)} WHERE uuid = ?`, params: [String(change.record.uuid)] });
     }
-    const counts = await this.mapUnique(() => this.runAtomic(writes));
+    // The queue was taken above, synchronously, so a save made after this call goes to the next persist.
+    // The writes themselves wait their turn on the connection (`exclusive`) and are announced after it.
+    const counts = await this.exclusive(async () => {
+      for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
+      return this.mapUnique(() => this.runAtomic(writes));
+    });
     // Writes are ordered saves-then-removes, so counts[i] lines up with queued[i]. A driver that
     // reports no counts (a fake batch) is treated as "everything written".
     const saved = queued.filter((change, i) => change.insert !== "ignore" || counts[i] === undefined || counts[i]! > 0);
@@ -476,7 +531,11 @@ export class SQLiteBackend
    * One conditional upsert: the claim lands only if the row is absent, expired, or already ours. A
    * single statement is atomic on its own, so this holds on a batch-only driver (D1) as well.
    */
-  async acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
+  acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
+    return this.exclusive(() => this.acquireLeaseNow(model, key, owner, now, ttlMs));
+  }
+
+  private async acquireLeaseNow(model: string, key: string, owner: string, now: number, ttlMs: number): Promise<boolean> {
     await this.ensureTable(model);
     const table = ident(model);
     const data = JSON.stringify({ uuid: key, owner, expiresAt: now + ttlMs });
@@ -492,10 +551,12 @@ export class SQLiteBackend
     return rows[0]?.owner === owner;
   }
 
-  async releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
-    await this.ensureTable(model);
-    const table = ident(model);
-    await this.db.prepare(`DELETE FROM ${table} WHERE uuid = ? AND json_extract(data, '$.owner') = ?`).run(key, owner);
+  releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
+    return this.exclusive(async () => {
+      await this.ensureTable(model);
+      const table = ident(model);
+      await this.db.prepare(`DELETE FROM ${table} WHERE uuid = ? AND json_extract(data, '$.owner') = ?`).run(key, owner);
+    });
   }
 
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {

@@ -6,13 +6,12 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-62 bugs: 10 high, 41 medium, 11 low. 22 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
+61 bugs: 9 high, 41 medium, 11 low. 21 are new in the fix release, 40 were already there. Three more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
 | [M1](#m1) | high | yes | Mongo | A TTL index left in the database after it is taken out of define() keeps deleting documents by a stale __ttl copy |
 | [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
-| [L1](#l1) | high | yes | SQLite | SQLite: writes on one connection interleave. An overlapping persist, transaction commit or upsert fails and loses its rows; a patch is silently rolled back after reporting success and emitting an event; reads see uncommitted rows |
 | [L2](#l2) | high | yes | reference, IndexedDB | A unique index over a dotted path is never enforced by the reference or by IndexedDB's new partial check (uniqueKey reads record[field]), including the README's paid_billing example |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
@@ -102,29 +101,6 @@ The TTL index is now built over __ttl.<field>, and only writes made while the mo
 When any op is setExpr, compileMongoUpdate emits an aggregation-pipeline update. pipelineUpdate's switch ignores push, addToSet and pull, so those ops are dropped. No error is raised and patch()/patchWhere() report success. The reference, and the read-modify-write path, apply them. The fix release added an 'after' follow-up update for the TTL-only case (array ops beside inc/mul on a TTL field) but left the computed branch unchanged.
 
 **Fix:** In compileMongoUpdate (MongoBackend.ts), when the computed branch is taken, compile the array ops into the same $set stage, evaluated against the pre-update document. push becomes $concatArrays:[{$ifNull:['$f',[]]}, {$literal:values}]. addToSet becomes an ordered append of values not already in the array, via $reduce/$filter (not $setUnion, which reorders). pull becomes $filter with $not:$in. Or return them as an 'after' classic update, as the TTL path already does. A last resort is for Repository.nativePatchable to return false when setExpr is mixed with array ops.
-
-### L1
-
-**SQLite: writes on one connection interleave. An overlapping persist, transaction commit or upsert fails and loses its rows; a patch is silently rolled back after reporting success and emitting an event; reads see uncommitted rows**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite
-- New in the fix release: yes
-- Where: `src/backends/sqlite/SQLiteBackend.ts:443-459 (runAtomic: BEGIN, then an await per statement, then COMMIT)`; `src/backends/sqlite/SQLiteBackend.ts:352-362 (upsertRaw BEGIN IMMEDIATE)`; `src/backends/sqlite/SQLiteBackend.ts:319-326,365-377 (patch/patchMany emit right after the UPDATE)`; `src/backends/sqlite/SQLiteBackend.ts:100-106 (new comment that claims each persist is atomic)`; `src/repository/RepositoryManager.ts:366-377 (batching commit = replay + backend.persist)`
-- Repro: [`open-bugs/repros/local/L1-sqlite-interleaved-writes.test.ts`](open-bugs/repros/local/L1-sqlite-interleaved-writes.test.ts)
-
-runAtomic keeps a BEGIN…COMMIT open across awaits on the backend's single connection. With node:sqlite, a sync driver, each await still yields. Anything else on the same backend that runs in that window shares the open transaction. Four effects follow:
-(1) A second persist() fails with 'cannot start a transaction within a transaction'. That includes another orm.transaction's commit and any upsert, whose BEGIN IMMEDIATE collides the same way. The queue was already taken, so its rows are lost.
-(2) A native patch/patchWhere whose UPDATE lands inside another call's open persist is undone by that persist's ROLLBACK. The patch has already resolved, and since C27 it has also emitted a `saved` event carrying the new value.
-(3) A query in the window sees uncommitted rows.
-the fix release/C24 says concurrent transactions on batching engines no longer flush or discard each other's writes. On SQLite, two concurrent transaction commits still collide. The new CAPABILITIES comment rules out an interactive transaction because one connection would 'share its uncommitted state and its COMMIT/ROLLBACK with everything else running on it', but persist() already does exactly that. D1 is unaffected: its persist is one batch() call, and its upsert has no BEGIN.
-
-**Fix:** In src/backends/sqlite/SQLiteBackend.ts, add a per-backend promise-chain mutex (for example a private `exclusive<T>(fn)`).
-- Run runAtomic's BEGIN…COMMIT, upsertRaw's BEGIN IMMEDIATE block and migration DDL under it.
-- Have patch, patchMany, acquireLease and query/count/aggregate wait on the same chain, or at least wait while a write transaction is open.
-- Call emitWritten only after the statement is outside any open transaction (or committed).
-- Skip the mutex when db.batchWrite is set (D1).
-- Add regression tests for two concurrent orm.transaction commits and for a patch during a failing persist.
 
 ### L2
 
