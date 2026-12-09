@@ -116,6 +116,7 @@ describe("a write committed elsewhere reaches the cached instance", () => {
         expect((await members.get("m1"))!.author?.uuid).toBe("carl");
       });
 
+      // pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation), so a rollback can't be checked on it.
       it.skipIf(engine.name === "Postgres (pg-mem)")("a transaction that rolls back leaves the cached instance as it was", async (context) => {
         const backend = await open(() => context.skip());
         const { orm, members } = await boot(backend);

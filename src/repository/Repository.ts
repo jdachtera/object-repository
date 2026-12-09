@@ -619,24 +619,37 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // `patch` hands back a fresh instance and leaves any it handed out before as they were (a caller may
     // hold one as the "before" image): out of the identity map first, so its change event doesn't
     // bring that one up to the patched values (see `adoptCommitted`).
+    const evicted = this.cache.getInstance(uuid);
     this.cache.deleteInstance(uuid);
-    if (options?.where) {
-      if (!(await this.patchGuarded(uuid, ops, options.where))) return null;
-    } else if (isPatching(this.backend) && this.nativePatchable(ops)) {
-      const range = this.safeIntegerGuard(ops);
-      if (!range) await this.backend.patch(this.modelName, uuid, ops, this.ctx);
-      else if (!(isMultiPatching(this.backend) && (await this.backend.patchMany(this.modelName, and(eq("uuid", uuid), parse(range)).serialize(), ops, this.ctx)) > 0)) {
-        // Missing, or its result would leave the safe-integer range: the checked path tells which.
-        if (!(await this.patchChecked(eq("uuid", uuid).serialize(), ops))) return null;
-      }
-    } else if (!(await this.patchChecked(eq("uuid", uuid).serialize(), ops))) {
-      return null;
+    // A patch that writes nothing — a failed guard, a missing record, a refused computed value, a store
+    // error — puts the instance back, so get() and cached lists keep returning the one object.
+    let wrote = false;
+    try {
+      wrote = await this.writePatch(uuid, ops, options?.where);
+    } finally {
+      if (!wrote && evicted && !this.cache.getInstance(uuid)) this.cache.setInstance(uuid, evicted);
     }
+    if (!wrote) return null;
     // Refresh caches: an instance handed out earlier keeps its values (it was evicted before the write),
     // and the result cache can't tell which cached queries the new values move the record into or out of.
     this.cache.invalidateResults();
     this.cache.deleteInstance(uuid);
     return this.get(uuid);
+  }
+
+  /** Write one record's patch (see `patch`); resolves whether a record changed. */
+  private async writePatch(uuid: Uuid, ops: Record<string, PatchOp>, where: Expression | undefined): Promise<boolean> {
+    if (where) return this.patchGuarded(uuid, ops, where);
+    if (isPatching(this.backend) && this.nativePatchable(ops)) {
+      const range = this.safeIntegerGuard(ops);
+      if (!range) {
+        await this.backend.patch(this.modelName, uuid, ops, this.ctx);
+        return true;
+      }
+      if (isMultiPatching(this.backend) && (await this.backend.patchMany(this.modelName, and(eq("uuid", uuid), parse(range)).serialize(), ops, this.ctx)) > 0) return true;
+      // Missing, or its result would leave the safe-integer range: the checked path tells which.
+    }
+    return this.patchChecked(eq("uuid", uuid).serialize(), ops);
   }
 
   /** Apply `ops` to `uuid` only if `guard` also holds; resolves whether a record changed. */
@@ -1235,7 +1248,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const membership = this.arrayMembership(node);
         if (membership) return { node: (await this.preprocessWhere(membership)).node, rewritten: true };
         const folded = this.foldComparand(node);
-        return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
+        if (folded) return { node: folded, rewritten: true };
+        // notInList across a reference relation ("owner.name"): the rows whose related record is in the
+        // list are excluded; rows with no related record still match, as nin does.
+        const dot = node.property.indexOf(".");
+        const relation = dot < 0 ? undefined : this.referenceRelation(node.property.slice(0, dot));
+        if (!relation) return { node, rewritten: false };
+        const related = inList(node.property.slice(dot + 1), node.values);
+        return { node: await this.excludeRelated(node.property.slice(0, dot), relation, related), rewritten: true };
       }
       case "compare":
       case "in":
@@ -1275,9 +1295,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (dot < 0) return { node, rewritten: false };
         const local = node.property.slice(0, dot);
         const rest = node.property.slice(dot + 1);
-        const relation = this.properties[local] as AnyProperty | undefined;
-        if (!relation || relation.kind === "scalar" || relation.kind === "computed" || relation.storage === "embed") {
-          return { node, rewritten: false };
+        const relation = this.referenceRelation(local);
+        if (!relation) return { node, rewritten: false };
+        // neq across a relation is the complement of eq, as notInList is of inList: a row with no related
+        // record (or, to-many, none equal) matches, as neq on an absent field does.
+        if (node.type === "compare" && node.comparator === "!=") {
+          const related = parse({ ...node, comparator: "=", property: rest } as ExpressionNode);
+          return { node: await this.excludeRelated(local, relation, related), rewritten: true };
         }
         const target = this.targetFor(relation.targetModel, local);
         const subFilter = parse({ ...node, property: rest } as ExpressionNode);
@@ -1307,6 +1331,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       default:
         return { node, rewritten: false };
     }
+  }
+
+  /** The reference (not embedded) relation `local` names, if it names one. */
+  private referenceRelation(local: string): Extract<AnyProperty, { targetModel: string }> | undefined {
+    const relation = this.properties[local] as AnyProperty | undefined;
+    if (!relation || relation.kind === "scalar" || relation.kind === "computed" || relation.storage === "embed") return undefined;
+    return relation;
+  }
+
+  /**
+   * The rows none of whose related records (through `local`) match `related`: `nin` over the matching
+   * uuids for a to-one, so a row with no related record matches; no `contains` of any of them for a to-many.
+   */
+  private async excludeRelated(local: string, relation: Extract<AnyProperty, { targetModel: string }>, related: Expression): Promise<ExpressionNode> {
+    const uuids = await this.targetFor(relation.targetModel, local).all().filter(related).listUuids();
+    if (relation.kind === "relationToOne") return { type: "nin", property: local, values: uuids };
+    return uuids.length === 0 ? { type: "all" } : and(...uuids.map((uuid) => not(contains(local, uuid)))).serialize();
   }
 
   /**

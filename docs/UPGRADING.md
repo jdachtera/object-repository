@@ -7,6 +7,30 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Repositories
 
+- **`notInList` across a reference relation now excludes.** `notInList("owner.name", ["Ann"])` used to
+  match every row, because the dotted path was never rewritten. It now excludes the rows whose related
+  record is in the list; rows with no related record still match.
+- **`neq` across a reference relation is the complement of `eq`.** `neq("owner.name", "Ann")` now also
+  matches rows with no owner (as `neq` on an absent field and `not(eq(...))` do), and on a to-many
+  relation it matches the rows none of whose related records equal the value, where it used to match
+  any row with at least one related record that differed.
+- **`select()` compares `date()` fields by time.** `cmp(field("day"), "=", field("day2"))` was true for
+  any two dates. Two `Date`s are now equal when their times are, and are ordered by time. Any other
+  class instance (a `Map`, a `scalar()` runtime class) is equal only to itself. A `date()` field also
+  compares with an epoch-milliseconds number, as it does in a filter or an aggregate:
+  `cmp(field("due"), "<", Date.now())` was never true in `select()`.
+- **`groupByExpr` / `groupByMany` key types admit `Date`.** A bare `date()` field's key was already a
+  `Date` at runtime; the declared type (`JsonValue`) now says `JsonValue | Date`, so code that narrowed
+  the key as a `JsonValue` needs a `Date` branch.
+- **A patch that writes nothing keeps the identity map.** A guarded `patch()` whose guard fails, or one
+  whose computed value is refused, no longer evicts the held instance: `get()` and cached lists keep
+  returning the one object.
+- **`orm.transaction` over a SQL executor with no transaction hook batches.** A `SqlBackend` whose
+  executor has no `transaction` (a bare `{ query }` MySQL shim) declares `transactions: false`; the
+  manager now holds the transaction's writes and drops them if the callback throws, instead of
+  committing them immediately. Calling such a backend's `transaction()` directly also drops what the
+  callback queued when it throws.
+- **`min`/`max` over very large row sets** no longer throw a `RangeError` on the in-memory paths.
 - **A save keeps fields the model doesn't declare.** A record loaded with a field the model doesn't
   declare is saved with that field. That field may have been written by a newer build, or by an older
   one during a rolling deploy. Before, the next save dropped it. So deleting a property from a model no

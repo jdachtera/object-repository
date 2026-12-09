@@ -69,10 +69,17 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
       return compensatedSum(nums);
     case "avg":
       return compensatedSum(nums) / nums.length;
-    case "min":
-      return Math.min(...nums);
-    case "max":
-      return Math.max(...nums);
+    // A loop, not Math.min(...nums): spreading a row-sized list overflows the stack past ~200k values.
+    case "min": {
+      let m = nums[0]!;
+      for (const x of nums) if (x < m) m = x;
+      return m;
+    }
+    case "max": {
+      let m = nums[0]!;
+      for (const x of nums) if (x > m) m = x;
+      return m;
+    }
   }
 }
 

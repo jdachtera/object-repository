@@ -925,7 +925,14 @@ export class SqlBackend
     await Promise.allSettled([...models].map((model) => this.ensure(model)));
     if (!this.exec.transaction) {
       // Engine can't isolate (bare executor): no uncommitted-read isolation, just batch-flush our queue.
-      const result = await fn(this);
+      // A throw drops what `fn` queued, so the next persist() doesn't commit a rolled-back unit.
+      let result: T;
+      try {
+        result = await fn(this);
+      } catch (error) {
+        this.discardPending();
+        throw error;
+      }
       await this.persist(ctx);
       return result;
     }

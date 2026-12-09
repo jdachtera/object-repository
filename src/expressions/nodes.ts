@@ -7,6 +7,10 @@ import { getPath } from "./path.ts";
 
 /** Compare two evaluated JSON values with a comparator (shared by Compare and Expr). */
 export function compareJson(left: JsonValue | undefined, comparator: Comparator, right: JsonValue): boolean {
+  // select() evaluates over decoded instances, where a date() field is a Date: compare it as its stored
+  // form (epoch ms), so it equates and orders by time, against another Date or a number, as filters do.
+  if ((left as unknown) instanceof Date) left = (left as unknown as Date).getTime();
+  if ((right as unknown) instanceof Date) right = (right as unknown as Date).getTime();
   switch (comparator) {
     case "=":
       return jsonEqual(left, right);
@@ -34,6 +38,10 @@ export function compareJson(left: JsonValue | undefined, comparator: Comparator,
 export function jsonEqual(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
   if (left === right) return true;
   if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
+  // A Date (select() evaluates over decoded instances) is equal by time; any other class instance
+  // (Map, Set, a scalar() runtime class) has no enumerable keys to compare, so only identity counts.
+  if ((left as unknown) instanceof Date && (right as unknown) instanceof Date) return (left as unknown as Date).getTime() === (right as unknown as Date).getTime();
+  if (!isPlain(left) || !isPlain(right)) return false;
   if (Array.isArray(left) || Array.isArray(right)) {
     if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
     return left.every((item, i) => jsonEqual(item, right[i]));
@@ -41,6 +49,12 @@ export function jsonEqual(left: JsonValue | undefined, right: JsonValue | undefi
   const keys = Object.keys(left);
   const others = Object.keys(right);
   return keys.length === others.length && keys.every((key, i) => key === others[i] && jsonEqual(left[key], right[key]));
+}
+
+function isPlain(v: object): boolean {
+  if (Array.isArray(v)) return true;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 /**

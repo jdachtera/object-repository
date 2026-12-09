@@ -38,3 +38,11 @@ describe("compensatedSum", () => {
     expect(reduceWithExpr("avg", field("v"), rows)).toBe(0.6 / 3);
   });
 });
+
+describe("min/max over a very large row set", () => {
+  it("reduce 250k values without spreading them into Math.min/Math.max (which overflows the stack)", () => {
+    const rows: JsonObject[] = Array.from({ length: 250_000 }, (_, i) => ({ uuid: String(i), n: i }));
+    expect(reduceWithExpr("max", field("n"), rows)).toBe(249_999);
+    expect(reduceWithExpr("min", field("n"), rows)).toBe(0);
+  });
+});

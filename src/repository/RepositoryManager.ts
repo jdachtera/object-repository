@@ -328,7 +328,9 @@ export class RepositoryManager {
     // committed with the transaction.
     await this.windows.release();
     await this.windows.ready;
-    if (isTransactional(this.backend)) {
+    // A backend that has transaction() but declares `transactions: false` (a SQL executor with no
+    // transaction hook) can't isolate or roll back: it takes the write-batching path below.
+    if (isTransactional(this.backend) && this.backend.capabilities.transactions) {
       try {
         return await this.backend.transaction(async (txBackend) => {
           const scope = this.scopeOver(txBackend);

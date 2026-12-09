@@ -10,14 +10,11 @@
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, boolean, date, embedded, relationToOne } from "../properties/factories.js";
-import { eq, neq, gt, lte, gte, inList, notInList, startsWith } from "../expressions/builders.js";
+import { eq, neq, gt, lte, gte, inList, startsWith } from "../expressions/builders.js";
 import { field, cmp, cond, div, concat } from "../expressions/values.js";
-import { reduceWithExpr } from "../expressions/aggregateReduce.js";
 import { inc, set } from "../repository/patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
-import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import type { Backend } from "../core/Backend.js";
-import type { JsonValue } from "../core/types.js";
 
 const engines = useEngines("rvvv_");
 const day = (d: number): Date => new Date(Date.UTC(2026, 0, d));
@@ -199,23 +196,6 @@ describe("V8 a date() computed natively past the Date range", () => {
   });
 });
 
-describe("V9 min/max over a large row set (Math.min(...nums))", () => {
-  // Fails on the reference path (RangeError); the same function serves IndexedDB, the decorators and BackendAdapter.
-  it("V9a reduceWithExpr max over 250k rows", () => {
-    const rows = Array.from({ length: 250_000 }, (_, i) => ({ uuid: String(i), n: i }));
-    expect(reduceWithExpr("max", field("n"), rows)).toBe(249_999);
-    expect(reduceWithExpr("min", field("n"), rows)).toBe(0);
-  });
-  it("V9b repository max() over 250k rows on the reference", async () => {
-    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
-    const rows = orm.define({ name: "rvvv_many", properties: { n: integer() } });
-    await orm.ready();
-    for (let i = 0; i < 250_000; i++) rows.save(rows.createInstance({ uuid: `r${i}`, n: i }));
-    await rows.persist();
-    expect(await rows.all().aggregate((a) => ({ mx: a.max("n") }))).toEqual({ mx: 249_999 });
-  }, 300_000);
-});
-
 describe("V10 MySQL div() is DECIMAL with 4 extra digits", () => {
   // Fails on MySQL only.
   onEveryEngine(engines, "V10 groupByExpr(div(field(n), 3)) keys and sum(div)", async (b) => {
@@ -223,34 +203,5 @@ describe("V10 MySQL div() is DECIMAL with 4 extra digits", () => {
     const keys = (await items.all().groupByExpr(div(field("n"), 3), (a: any) => ({ c: a.count() }))).map((r: any) => r.key).sort();
     const sum = await items.all().aggregate((a: any) => ({ s: a.sum(div(field("n"), 3)) }));
     return { keys, sum };
-  });
-});
-
-describe("V11 notInList across a reference relation is not rewritten", () => {
-  // Fails on every engine, reference included: i1 (owner Ann) is matched, and patchWhere writes it.
-  expectEverywhere("V11a notInList('owner.name', ['Ann'])", (b) => ids(b, notInList("owner.name", ["Ann"])), ["i2", "i3"]);
-  expectEverywhere(
-    "V11b patchWhere(notInList('owner.name', ['Ann'])) leaves Ann's item alone",
-    async (b) => {
-      const { items } = await seed(b);
-      await items.patchWhere(notInList("owner.name", ["Ann"]), { label: set("p") } as any);
-      return ((await items.get("i1")) as any).label;
-    },
-    "x"
-  );
-});
-
-describe("V13 groupByExpr's declared key type must admit the Date it returns for a date() field", () => {
-  // A type bug: `tsc --noEmit` fails on the `admits` line today (Date is not assignable to JsonValue).
-  it("V13 key is a Date at runtime and the declared type admits it", async () => {
-    const { items } = await seed(new InMemoryBackend());
-    const rows = await items.all().groupByExpr(field("day"), (a) => ({ c: a.count() }));
-    const key = rows.find((r) => r.key !== null)!.key;
-    type Admits<T, U> = [U] extends [T] ? true : false;
-    const admits: Admits<typeof key, Date> = true;
-    expect(admits).toBe(true);
-    expect(key).toBeInstanceOf(Date);
-    const _jsonValueStillFits: Admits<typeof key, JsonValue> = true;
-    void _jsonValueStillFits;
   });
 });

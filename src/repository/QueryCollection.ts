@@ -349,9 +349,9 @@ export class QueryCollection<T> {
   async groupByExpr<A extends Record<string, AggregateExpr<T>>>(
     keyExpr: ValueExpr,
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: JsonValue | Date } & { [N in keyof A]: number }>> {
     const groups = await this.groupByKeys([keyExpr], build);
-    return groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue, ...values }));
+    return groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue | Date, ...values }));
   }
 
   /**
@@ -362,9 +362,9 @@ export class QueryCollection<T> {
   async groupByMany<A extends Record<string, AggregateExpr<T>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue[] } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: Array<JsonValue | Date> } & { [N in keyof A]: number }>> {
     const groups = await this.groupByKeys(keys, build);
-    return groups.map(({ key, values }) => ({ key: key as JsonValue[], ...values }));
+    return groups.map(({ key, values }) => ({ key: key as Array<JsonValue | Date>, ...values }));
   }
 
   /**

@@ -13,8 +13,6 @@ These were found by an independent review of the fix release in this branch (the
 | [M2](#m2) | high | no | Mongo | A patch with a computed set (setExpr) silently drops push/addToSet/pull ops in the same patch |
 | [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
 | [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
-| [V11](#v11) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | notInList across a reference relation ("owner.name") is never rewritten, so it excludes nothing |
-| [V9](#v9) | high | no | reference, IndexedDB, decorators (Policy/Hooks/Sync), BackendAdapter, SQL in-memory reductions | min/max reduce with Math.min(...nums), which throws RangeError past about 200k values on every in-memory aggregate path |
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
@@ -36,11 +34,8 @@ These were found by an independent review of the fix release in this branch (the
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [L9](#l9) | medium | no | reference, SQLite, IndexedDB | The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree |
 | [R2](#r2) | medium | no | InMemory, Postgres (pg-mem), every engine by code path | While any transaction is open, every outer patch()/patchWhere()/upsert()/create() on the manager is refused, including from unrelated requests |
-| [R4](#r4) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | Regression: a refused or failed patch still evicts the instance, so get() and the cached list() return different objects for one uuid |
 | [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
-| [R6](#r6) | medium | no | MySQL with a bare { query } executor, any SqlBackend whose executor has no transaction hook | orm.transaction over a SQL executor with no transaction hook commits a rolled-back transaction's writes |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
-| [V1](#v1) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | jsonEqual treats any two Date objects as equal, so select() comparisons between date() fields give wrong answers on every engine |
 | [V10](#v10) | medium | no | MySQL | MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference |
 | [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
 | [V3](#v3) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't |
@@ -53,8 +48,6 @@ These were found by an independent review of the fix release in this branch (the
 | [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
 | [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
 | [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
-| [R10](#r10) | low | yes | Postgres (pg-mem) (test only) | foreignWrite.test.ts skips pg-mem without a stated reason |
-| [V13](#v13) | low | yes | all (type-level) | groupByExpr/groupByMany type key as JsonValue but return a Date for a bare date() field |
 | [DOCS-3](#docs-3) | low | yes | Mongo, SQLite, MySQL | UPGRADING's Mongo command for finding NUL text fails, and none of the NUL finders reach array()/embedded() values |
 | [DOCS-4](#docs-4) | low | yes | Postgres | UPGRADING's Postgres duplicate finder for a relation unique index lists missing and JSON-null keys as duplicates |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files still describe their cases as it.fails / @ts-expect-error pins, and passing tests carry bug-describing titles |
@@ -103,35 +96,6 @@ The outer repositories share one backend queue. When any transaction throws, the
 patch() evicts the cached instance before it writes, so adoptCommitted never brings that instance up to date. Other cached instances still hold it through their relations: posts.get(p).author is the old object, and repeated get()s keep returning it. When that object is edited and saved, computeDirty diffs it against the new baseline the patch's change event set, so the patched field counts as dirty and its old value is written back. The patch is silently lost. The base commit behaves the same on every engine. But the new adoptCommitted exists to prevent exactly this (its comment: the next save "diffs them as edits against the new baseline — writing them back over the committed ones"), and patch opts out of it on purpose.
 
 **Fix:** Repository.patch: don't evict. Let the change event's adoptCommitted bring the cached instance up to the committed values (its three-way merge keeps unsaved local edits), and return that instance. If a fresh 'before' object must stay, then when the evicted instance is saved, computeDirty has to diff it against the baseline it was loaded with: keep a per-instance baseline, e.g. a WeakMap keyed by instance, rather than the per-uuid one.
-
-### V11
-
-**notInList across a reference relation ("owner.name") is never rewritten, so it excludes nothing**
-
-- Area: Values, expressions and aggregates
-- Engines: reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo
-- New in the fix release: no
-- Where: `src/repository/Repository.ts:1231-1236 (the nin case only does arrayMembership and foldComparand; no relation rewrite as for compare/in/contains/between)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V11 (V11a and V11b fail on the reference and all 6 engines)
-
-inList("owner.name", ["Ann"]) is rewritten through the owners repository and returns [i1]. notInList("owner.name", ["Ann"]) is passed through as is, and is evaluated against the stored uuid string, where the path is absent. So it matches every row, including i1, whose owner is Ann. The answer is wrong but the same on every engine.
-
-**Fix:** In Repository.preprocessWhere's nin case, when the head of a dotted path is a reference relation: sub-query the target with in(rest, values) for the matching uuids. For a to-one, rewrite to nin(local, uuids), so rows with no owner still match as the reference's nin does. For a to-many, rewrite to and(...uuids.map(u => not(contains(local, u)))). Apply the same treatment to neq across a relation.
-
-### V9
-
-**min/max reduce with Math.min(...nums), which throws RangeError past about 200k values on every in-memory aggregate path**
-
-- Area: Values, expressions and aggregates
-- Engines: reference, IndexedDB, decorators (Policy/Hooks/Sync), BackendAdapter, SQL in-memory reductions
-- New in the fix release: no
-- Where: `src/expressions/aggregateReduce.ts:72-75`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V9 (fails on the in-memory path; no live DB needed)
-
-reduceWithExpr spreads the whole value list into Math.min/Math.max, and V8 throws 'Maximum call stack size exceeded' at about 200k arguments. After C9 every non-push-down aggregate goes through reduceStored → reduceAggregatePlan → reduceWithExpr: the reference, IndexedDB, the decorators, and BackendAdapter's server-side reduction. So a.max("n") over 250k rows throws, while the push-down engines answer.
-
-**Fix:** src/expressions/aggregateReduce.ts reduceWithExpr: replace the spreads with a loop (let m = nums[0]; for (const x of nums) if (x < m) m = x). Check windowReduce.ts and any other Math.min(...)/Math.max(...) over row-sized arrays too.
-
 
 ## Medium
 
@@ -433,20 +397,6 @@ txState.mode belongs to the whole manager, and openTransactions keeps it set unt
 
 **Fix:** Scope the mode to the callback's async context. Have RepositoryManager.transaction run fn inside an AsyncLocalStorage, or a per-scope flag where ALS is unavailable, and have Repository.assertImmediateWriteAllowed check that context instead of the shared txState.mode. Otherwise, document that an open transaction blocks every immediate write on the manager.
 
-### R4
-
-**Regression: a refused or failed patch still evicts the instance, so get() and the cached list() return different objects for one uuid**
-
-- Area: Repository and transactions
-- Engines: reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo
-- New in the fix release: yes
-- Where: src/repository/Repository.ts patch(): `this.cache.deleteInstance(uuid)` before `patchGuarded`/`patchChecked`, with no restore on the `return null` or throw paths
-- Repro: [`open-bugs/repros/repository/patchIdentity.test.ts`](open-bugs/repros/repository/patchIdentity.test.ts) (second case, expect.soft on the guard and ValidationError paths; fails on all 7 engines)
-
-patch() now drops the instance from the identity map before it knows whether the write will happen. Three cases leave the identity map wrong: a guarded patch whose guard fails (resolves null, writes nothing), a computed value refused with ValidationError, or a store error. In each, the result cache is not invalidated, so list() keeps returning the old object. get() loads a new object, and relations keep the old one. An edit to one is invisible through the other, and saving the two in turn overwrites one with the other. The base commit evicted only after a successful write, and its identity held in this scenario.
-
-**Fix:** Repository.patch: keep `const evicted = this.cache.getInstance(uuid)` before deleteInstance. On every `return null` path and in a catch around the write, call cache.setInstance(uuid, evicted) and rethrow. Or evict only once patchGuarded/patchChecked/backend.patch has succeeded, and handle the echo-adoption concern another way (see R3).
-
 ### R5
 
 **Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses**
@@ -461,20 +411,6 @@ The computed-patch validation promises ValidationError on every engine when a co
 
 **Fix:** Repository.safeIntegerGuard -> a general rangeGuard. Keep the existing ±MAX_SAFE_INTEGER bounds for integer(). Add -8.64e15 <= v <= 8.64e15 for date(), and -Number.MAX_VALUE <= v <= Number.MAX_VALUE for float() (this also rejects Infinity and NaN, since NaN fails both comparisons). Use it in patch, patchGuarded and patchWhere. Or make nativePatchable return false for float mul/arith and every computed date op, so they take patchChecked.
 
-### R6
-
-**orm.transaction over a SQL executor with no transaction hook commits a rolled-back transaction's writes**
-
-- Area: Repository and transactions
-- Engines: MySQL with a bare { query } executor, any SqlBackend whose executor has no transaction hook
-- New in the fix release: no
-- Where: `src/backends/sql/SqlBackend.ts:912-917 (bare branch: `await fn(this)`, no discardPending on throw)`; src/repository/RepositoryManager.ts transaction(): `isTransactional(this.backend)` (method presence, not capabilities.transactions)
-- Repro: [`open-bugs/repros/repository/bareSqlTx.test.ts`](open-bugs/repros/repository/bareSqlTx.test.ts) (fails on live MySQL)
-
-SqlBackend always defines transaction(), so isTransactional() is true even when the executor has no transaction hook and capabilities.transactions is false (for example, MySqlBackend over a bare `{ query }` shim). The manager then takes the interactive path and the tx repositories write straight to the outer backend. A tx persist() commits at once. When fn throws, the bare branch rethrows without discarding, so the tx writes still queued are committed by the next unrelated persist(). The manager's catch drops only the identity-map entries. This breaks the documented promise that 'if fn throws, nothing it wrote through the tx scope is stored'. The batching fallback, which would have handled this correctly, is never used.
-
-**Fix:** RepositoryManager.transaction: take the interactive path only when `isTransactional(this.backend) && this.backend.capabilities.transactions`, or have SqlBackend expose transaction() only when exec.transaction exists, so the bare case uses the UnitOfWork path, which holds tx writes and drops them on a throw. At minimum, wrap the bare branch in try/catch and call this.discardPending() before rethrowing.
-
 ### R7
 
 **RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE)**
@@ -488,20 +424,6 @@ SqlBackend always defines transaction(), so isTransactional() is true even when 
 The fix reports the persist reply as change events only when no subscription is open. HttpTransport.subscribe always returns an unsubscribe handle, even when the server refuses or doesn't serve /changes (a stale client refused by a versioned server, or an rpc-only deployment). In that case RemoteBackend counts as subscribed, no events ever arrive, and the Repository's result cache keeps serving results from before the write indefinitely. That is the bug the change set out to fix, still reproducing on the most common transport. With a working SSE feed, events travel on a separate channel from the persist reply, so a list() straight after `await persist()` still returns the stale cached result. That breaks the Backend.changes contract this diff added: events must be reported before persist resolves.
 
 **Fix:** src/transport/RemoteBackend.ts persist(): always fan out result.saved/removed from the reply, and suppress the server's echo of the same write (remember model/uuid/serialized record per delivered event and skip an identical incoming one). Or make HttpTransport.subscribe report a refused or ended feed (an onClose/onError callback) so RemoteBackend clears `subscription` and falls back to reporting from the reply.
-
-### V1
-
-**jsonEqual treats any two Date objects as equal, so select() comparisons between date() fields give wrong answers on every engine**
-
-- Area: Values, expressions and aggregates
-- Engines: reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo
-- New in the fix release: yes
-- Where: `src/expressions/nodes.ts:36-46 (jsonEqual)`; `src/expressions/nodes.ts:9-25 (compareJson =, !=, >=, <=)`; `src/repository/projection.ts:128-141 (projectValue evaluates over decoded instances)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t "cmp\(day" (fails on reference + all 6 engines)
-
-jsonEqual replaced === in compareJson. Both arguments of a Date-vs-Date comparison are objects that are not arrays, so jsonEqual compares Object.keys(): both are [], so it returns true for any two Dates. select() evaluates computed fields over decoded instances, where a date() field is a Date. So cmp(field("day"), "=", field("day2")) is true for any two dates, "!=" is always false, and ">="/"<=" are always true. Before the change, relate() ordered Dates by valueOf, so these unequal-date cases were right. It is the same wrong answer on every engine, because select() computes in JS, and it disagrees with the filter path: eq(field("day"), field("day2")) matches only the rows where the dates really are equal. The same applies to any runtime class instance with no own enumerable keys, such as a Map, Set, or a custom scalar() runtime class.
-
-**Fix:** src/repository/projection.ts projectValue: evaluate value expressions over the stored row (as reduceStored does for aggregates) and decode only the plain selected fields. At minimum, in src/expressions/nodes.ts compareJson, map a Date operand to getTime() before jsonEqual and relate, so equal Dates are equal and ordered by time. Also make jsonEqual return left === right for any non-plain object (prototype not Object.prototype).
 
 ### V10
 
@@ -680,33 +602,6 @@ The test defines the post-migration model (path: text({unique:true})) before orm
 This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
 
 **Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
-
-### R10
-
-**foreignWrite.test.ts skips pg-mem without a stated reason**
-
-- Area: Repository and transactions
-- Engines: Postgres (pg-mem) (test only)
-- New in the fix release: yes
-- Where: `src/repository/foreignWrite.test.ts:119`
-
-`it.skipIf(engine.name === "Postgres (pg-mem)")("a transaction that rolls back leaves the cached instance as it was", ...)` gives no reason in this file. The reason (pg-mem keeps rows after ROLLBACK) appears only in transactionIsolation.test.ts:25.
-
-**Fix:** Add the one-line reason above the skip, or move `rollsBack(engine)` into src/testing/engines.testutil.ts and use it in both files.
-
-### V13
-
-**groupByExpr/groupByMany type key as JsonValue but return a Date for a bare date() field**
-
-- Area: Values, expressions and aggregates
-- Engines: all (type-level)
-- New in the fix release: yes
-- Where: `src/repository/QueryCollection.ts:349-355 (key: (key[0] ?? null) as JsonValue)`; `src/repository/QueryCollection.ts:362-368 (key as JsonValue[])`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V13. This is a type check: copy it with tsconfig.v13.json (renamed to tsconfig.json) into a src/<dir>/ and run tsc --noEmit -p <dir>. It fails with TS2322 on the 'admits' line.
-
-decodeGroupKey decodes a bare field() key through the property codec, so a date() key is a Date. The public type still says JsonValue, via a cast. UPGRADING line 243 documents the runtime Date. But code typed against JsonValue (typeof key === 'number', arithmetic on the key) compiles and then breaks at runtime.
-
-**Fix:** src/repository/QueryCollection.ts groupByExpr/groupByMany: declare key as JsonValue | Date (or unknown), and key[] likewise, instead of casting to JsonValue. Or keep bare-field keys in stored form there and document the difference from groupBy.
 
 ### DOCS-3
 
