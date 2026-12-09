@@ -27,6 +27,7 @@ const DATES: Record<string, number> = {
   dec20: Date.UTC(1969, 11, 20, 18),
   int32Max: INT32_MAX,
   int32Min: INT32_MIN,
+  oneMsBefore: -1,
   pastMax: INT32_MAX + 1,
   pastMin: INT32_MIN - 1,
   later: Date.UTC(1985, 0, 12, 7)
@@ -55,8 +56,7 @@ onEveryEngine(engines, "groupByExpr buckets dates within ±24.8 days of the epoc
     byYear: sortedKeys(await repo.all().groupByExpr(year(at), (a) => ({ n: a.count() })), (g) => g.n),
     byWeekday: sortedKeys(await repo.all().groupByExpr(dayOfWeek(at), (a) => ({ n: a.count() })), (g) => g.n),
     byHour: sortedKeys(await repo.all().groupByExpr(hour(at), (a) => ({ n: a.count() })), (g) => g.n),
-    // To the minute: SQLite truncates a pre-1970 instant's milliseconds toward zero, into the next second.
-    byMinute: sortedKeys(await repo.all().groupByExpr(dateToString(at, "%Y-%m-%d %H:%M"), (a) => ({ n: a.count() })), (g) => g.n),
+    bySecond: sortedKeys(await repo.all().groupByExpr(dateToString(at, "%Y-%m-%d %H:%M:%S"), (a) => ({ n: a.count() })), (g) => g.n),
     januaries: sortedKeys(await repo.all().filter(eq(month(at), 1)).groupByExpr(year(at), (a) => ({ n: a.count() })), (g) => g.n)
   };
 });

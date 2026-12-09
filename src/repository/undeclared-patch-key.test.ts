@@ -24,7 +24,7 @@ async function scenario(backend: Backend) {
   const orm = new RepositoryManager({ backend });
   orm.define({ name: "zlv11_cb", properties: { a: integer(), b: integer(), meta: embedded<{ on: boolean }>() } });
   await orm.ready();
-  const repo = orm.repository("zlv11_cb"); // untyped handle: any key type-checks
+  const repo = orm.repository("zlv11_cb")!; // untyped handle: any key type-checks
   repo.save(repo.createInstance({ uuid: "1", a: 2, b: 1, meta: { on: false } }));
   await repo.persist();
   await repo.patch("1", { extra: set(cmp(field("a"), ">", field("b"))) });

@@ -176,11 +176,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const node = plan.where;
     const indexed = this.indexedProperties(plan.model);
     if (node.type === "compare" && indexed.has(node.property)) {
-      const range = rangeFor(node.comparator, node.value, this.keyRange);
+      const range = exactRangeFor(node.comparator, node.value, this.keyRange);
       return range ? { index: indexName(node.property), range } : null;
     }
     if (node.type === "between" && indexed.has(node.property)) {
-      const range = boundRange(node.lowerEnd, node.upperEnd, this.keyRange);
+      const range = exactBoundRange(node.lowerEnd, node.upperEnd, this.keyRange);
       return range ? { index: indexName(node.property), range } : null;
     }
     return null;
@@ -711,6 +711,35 @@ function rangeFor(
     case "!=":
       return null; // not a contiguous range
   }
+}
+
+/**
+ * `rangeFor`, clamped to the comparand's own type, or `null`, for `count()`, which takes a covered range
+ * as the exact answer where `query()` re-filters it. Key order is Number < Date < String < Array, so an
+ * unclamped `gt(v, 5)` also counts every string and array, and `lt(v, "b")` every number, on an indexed
+ * field holding several types; the reference treats a cross-type comparison as false. Only a number or
+ * string comparand is covered (equality is exact for any key).
+ */
+function exactRangeFor(comparator: Comparator, value: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  const range = rangeFor(comparator, value, keyRange);
+  if (!range || comparator === "=") return range;
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const [low, high] = typeClass(value);
+  const open = comparator === ">" || comparator === "<";
+  return comparator === ">" || comparator === ">="
+    ? keyRange.bound(value, high, open, typeof value === "string")
+    : keyRange.bound(low, value, false, open);
+}
+
+/** `boundRange`, clamped as `exactRangeFor` is: both ends must be numbers, or both strings. */
+function exactBoundRange(lowerEnd: JsonValue, upperEnd: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  const range = boundRange(lowerEnd, upperEnd, keyRange);
+  return range && typeof lowerEnd === typeof upperEnd && (typeof lowerEnd === "number" || typeof lowerEnd === "string") ? range : null;
+}
+
+/** The lowest and highest key of a number's or string's type class (the first Array key, `[]`, is just past strings). */
+function typeClass(value: number | string): [low: number | string, high: number | unknown[]] {
+  return typeof value === "number" ? [-Infinity, Infinity] : ["", []];
 }
 
 /**

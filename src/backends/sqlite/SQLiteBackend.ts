@@ -302,9 +302,15 @@ export class SQLiteBackend
     // SELECT lists group columns first, then aggregate columns; params bind in that order, then the
     // WHERE params. `GROUP BY` uses ordinal positions so a computed key's params aren't bound twice.
     const groupParams: JsonValue[] = [];
+    // A key over a dotted path into an embedded value has no declared type to decode by, and `json_extract`
+    // gives a boolean as 1/0 and an object or array as JSON text. Its `json_type` is selected and grouped
+    // on beside it, so the key comes back as the stored JSON value (and `true` stays apart from `1`).
+    const typed = plan.groupBy.map((node) => node.type === "field" && node.path.includes("."));
+    const typeCols: string[] = [];
     const groupCols = plan.groupBy.map((node, i) => {
       const sql = parseValue(node).compile(SQL_VALUES);
       groupParams.push(...sql.params);
+      if (typed[i]) typeCols.push(`${dataType((node as { path: string }).path)} AS t${i}`);
       return `${sql.sql} AS g${i}`;
     });
     const aggParams: JsonValue[] = [];
@@ -313,16 +319,21 @@ export class SQLiteBackend
       aggParams.push(...sql.params);
       return `${sql.sql} AS a${i}`;
     });
-    const groupBy = plan.groupBy.length
-      ? ` GROUP BY ${plan.groupBy.map((_, i) => i + 1).join(", ")}`
-      : "";
+    const keyCount = groupCols.length + typeCols.length;
+    const groupBy = keyCount ? ` GROUP BY ${Array.from({ length: keyCount }, (_, i) => i + 1).join(", ")}` : "";
     const sql =
-      `SELECT ${[...groupCols, ...aggCols].join(", ")} FROM ${ident(plan.model)} WHERE ${where.sql}` + groupBy;
+      `SELECT ${[...groupCols, ...typeCols, ...aggCols].join(", ")} FROM ${ident(plan.model)} WHERE ${where.sql}` + groupBy;
     const rows = (await this.db
       .prepare(sql)
       .all(...coerce([...groupParams, ...aggParams, ...where.params]))) as Record<string, unknown>[];
     return rows.map((row) => ({
-      key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
+      key: plan.groupBy.map((_, i) => {
+        const raw = row[`g${i}`] as JsonValue;
+        if (!typed[i]) return raw;
+        const type = row[`t${i}`];
+        if (type === "true" || type === "false") return type === "true";
+        return type === "object" || type === "array" ? (JSON.parse(String(raw)) as JsonValue) : raw;
+      }),
       values: Object.fromEntries(plan.aggregates.map((agg, i) => [agg.name, Number(row[`a${i}`] ?? 0)]))
     }));
   }
@@ -636,16 +647,33 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   in(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "0=1", params: [] };
-    if (this.inlineLists) return { sql: `${this.column(property)} IN ${placeholderList(values)}`, params: [...new Set(values)] };
-    return { sql: `${this.column(property)} IN ${valueList()}`, params: [jsonList(values)] };
+    // `json_each` yields SQL NULL for a JSON null member, which `IN` never matches; the reference treats
+    // null as an ordinary member, so it is split out and tested against the stored JSON type instead.
+    const present = values.filter((value) => value !== null);
+    const hasNull = present.length < values.length;
+    const nullTest = `${this.typeColumn(property)} = 'null'`;
+    if (present.length === 0) return { sql: nullTest, params: [] };
+    const list = this.listTest(property, "IN", present);
+    return hasNull ? { sql: `(${list.sql} OR ${nullTest})`, params: list.params } : list;
   }
   nin(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "1=1", params: [] }; // nothing excluded → matches all
+    const present = values.filter((value) => value !== null);
+    const type = this.typeColumn(property);
+    // A list holding null: a stored null is excluded and an absent path is kept (undefined is not null),
+    // and the NULL left in `NOT IN` by the null member is gone because it was split out.
+    if (present.length === 0) return { sql: `${type} IS NOT 'null'`, params: [] };
+    const list = this.listTest(property, "NOT IN", present);
+    return present.length < values.length ? { sql: `(${type} IS NULL OR (${type} <> 'null' AND ${list.sql}))`, params: list.params } : list;
+  }
+  /** `col IN list` / `col NOT IN list` over null-free members; `NOT IN` keeps a missing field, as the reference does. */
+  private listTest(property: string, op: "IN" | "NOT IN", values: JsonValue[]): Sql {
+    const col = this.column(property);
+    const list = this.inlineLists ? placeholderList(values) : valueList();
+    const params = this.inlineLists ? [...new Set(values)] : [jsonList(values)];
     // `NOT IN` is NULL (excluded) when the column is NULL; OR-ing `IS NULL` makes a missing field
     // match, as the in-memory reference does (`undefined` is not in the list).
-    const col = this.column(property);
-    if (this.inlineLists) return { sql: `(${col} IS NULL OR ${col} NOT IN ${placeholderList(values)})`, params: [...new Set(values)] };
-    return { sql: `(${col} IS NULL OR ${col} NOT IN ${valueList()})`, params: [jsonList(values)] };
+    return { sql: op === "IN" ? `${col} IN ${list}` : `(${col} IS NULL OR ${col} NOT IN ${list})`, params };
   }
   contains(property: string, value: JsonValue): Sql {
     return {
@@ -726,7 +754,7 @@ function combine(expressions: readonly Expression[], joiner: "AND" | "OR", visit
  * yields each element as `json_extract` yields a stored value (an integer, a real or text; a boolean as
  * 1/0, an object or array as its JSON text), so membership is as type-exact as a placeholder per value.
  * One parameter however long the list: SQLite refuses a statement with more than 32,766, and D1 one with
- * more than 100. (A list holding NULL still matches nothing, and makes `NOT IN` match nothing, as before.)
+ * more than 100. (A null member never reaches the list: `in`/`nin` split it out and test `json_type` instead.)
  */
 function valueList(): string {
   return "(SELECT value FROM json_each(?))";
@@ -747,7 +775,7 @@ function compile(where: QueryPlan["where"]): Sql {
 }
 
 const AGG_FN: Record<Exclude<AggregateStage["op"], "count" | "countDistinct">, string> = {
-  sum: "SUM",
+  sum: "TOTAL",
   avg: "AVG",
   min: "MIN",
   max: "MAX"
@@ -869,16 +897,16 @@ const SQL_VALUES: ValueVisitor<Sql> = {
   datepart: (part, operand, timezone) => {
     if (timezone) throw new Error(`SQLite can't extract a date part in timezone "${timezone}" — strftime has no IANA support. Use a UTC date part, or Postgres/MySQL/Mongo/in-memory.`);
     const inner = operand.compile(SQL_VALUES);
-    // Stored value is epoch ms → `/1000` to seconds for `unixepoch`; `dayOfWeek` (%w is 0–6, Sun=0)
+    // Stored value is epoch ms → `/1000.0` to seconds for `unixepoch`; `dayOfWeek` (%w is 0–6, Sun=0)
     // is shifted to 1–7 to match Mongo / the in-memory reference.
-    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${inner.sql}) / 1000, 'unixepoch') AS INTEGER)`;
+    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${inner.sql}) / 1000.0, 'unixepoch') AS INTEGER)`;
     return { sql: part === "dayOfWeek" ? `(${extracted} + 1)` : extracted, params: inner.params };
   },
   datestring: (format, operand, timezone) => {
     if (timezone) throw new Error(`SQLite can't format a date in timezone "${timezone}" — strftime has no IANA support.`);
     const inner = operand.compile(SQL_VALUES);
     // The format is a bound param appearing before the operand's params in the SQL text.
-    return { sql: `strftime(?, (${inner.sql}) / 1000, 'unixepoch')`, params: [format, ...inner.params] };
+    return { sql: `strftime(?, (${inner.sql}) / 1000.0, 'unixepoch')`, params: [format, ...inner.params] };
   },
   vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => boolCombine(operands, "AND", "1"),

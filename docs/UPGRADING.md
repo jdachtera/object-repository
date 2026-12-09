@@ -173,6 +173,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Upsert and patch
 
+- **A computed patch (`setExpr`, `inc`, `mul`) on an undeclared key is computed by the library, on every
+  engine.** `patch({ "meta.on": setExpr(...) })` writes a top-level property literally named `"meta.on"`,
+  as the in-memory reference does. SQLite and D1 used to set the nested path (a comparison as `1`).
 - **`upsert()` seeds a new record with the match's equality fields, on every engine.**
   `upsert(eq("k", v), { set })` inserts `k = v`. Before, only Mongo did; the other engines inserted a row
   without `k`, which the same upsert never matched again. Seeded: `eq` on `uuid` or on a declared
@@ -248,6 +251,14 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Queries and aggregates
 
+- **SQLite and D1 now agree with the reference on five edge cases.** `inList`/`notInList` treat a `null`
+  member as an ordinary member (`notInList("s", [null])` keeps every present value and an absent field;
+  `inList("v", [null])` matches a stored null). A pre-1970 instant with milliseconds buckets into its own
+  second in date parts and `dateToString` (`year(-1 ms)` is 1969). An `integer()` sum past 2^53 returns a
+  number, not an `ERR_OUT_OF_RANGE` error. A `groupBy`/`groupByExpr` key over a dotted path into an
+  embedded value (`field("doc.flag")`) is a boolean or object, not `1`/`0` or JSON text, on every engine.
+  IndexedDB `count()` over an indexed field holding several types counts only the comparand's own type, as
+  `list()` does.
 - **groupBy keys have the field's runtime type on every engine.** A push-down engine used to return the
   driver's raw value: on Postgres an `integer()` key was a numeric string; on SQLite and MySQL a
   `boolean()` key or a computed comparison was `1`/`0`; on SQLite, MySQL, Mongo and Postgres a `date()`

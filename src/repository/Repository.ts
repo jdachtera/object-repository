@@ -925,7 +925,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return Object.entries(ops).every(([name, op]) => {
       if (op.kind !== "setExpr" && op.kind !== "inc" && op.kind !== "mul") return true;
       const property = this.properties[name] as AnyProperty | undefined;
-      if (property?.kind !== "scalar") return true; // no schema to hold it to, on any path
+      // An undeclared key (a dotted path, say) is the reference's own to write, as a literal top-level
+      // property: a native patch would set the nested path, and store a comparison as 1 on SQLite.
+      if (!property) return false;
+      if (property.kind !== "scalar") return true; // no schema to hold it to, on any path
       const accepted = BUILTIN_ACCEPTS[property.type];
       if (!accepted || !isBuiltinSchema(property.schema)) return false;
       const kinds = patchValueKinds(name, op, (path) => this.storedKinds(path));

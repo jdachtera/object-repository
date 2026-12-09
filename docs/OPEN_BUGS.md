@@ -32,13 +32,8 @@ These were found by an independent review of the fix release in this branch (the
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
 | [SQL-8](#sql-8) | medium | no | Postgres, Postgres (pg-mem), MySQL | C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres |
 | [SQL-9](#sql-9) | medium | no | Postgres | uniquePreCheck still binds one placeholder per record: a persist of more than 32,767 records fails on Postgres (C39/cloud #3 not applied to the pre-check) |
-| [L10](#l10) | medium | no | SQLite | SQLite integer() sum whose total passes 2^53 throws ERR_OUT_OF_RANGE (node:sqlite) where the reference returns a number |
-| [L3](#l3) | medium | no | SQLite, D1 | SQLite inList/notInList with a null member disagrees with the reference, even on declared fields; SQLite is the only engine that diverges |
-| [L4](#l4) | medium | no | SQLite, D1 | SQLite date parts and dateToString of a pre-1970 instant with milliseconds land a second late (year(-1 ms) is 1970), and the new near-epoch test deliberately steps around it |
 | [L5](#l5) | medium | no | SQLite, D1 | SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1 |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
-| [L7](#l7) | medium | no | IndexedDB | IndexedDB count() uses the index range without the post-filter, so on a mixed-type indexed field it disagrees with list() |
-| [L8](#l8) | medium | no | SQLite, D1 | SQLite returns raw group keys over embedded dotted paths: a boolean comes back as 1/0 and an object as JSON text |
 | [L9](#l9) | medium | no | reference, SQLite, IndexedDB | The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree |
 | [R2](#r2) | medium | no | InMemory, Postgres (pg-mem), every engine by code path | While any transaction is open, every outer patch()/patchWhere()/upsert()/create() on the manager is refused, including from unrelated requests |
 | [R4](#r4) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | Regression: a refused or failed patch still evicts the instance, so get() and the cached list() return different objects for one uuid |
@@ -47,7 +42,6 @@ These were found by an independent review of the fix release in this branch (the
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V1](#v1) | medium | yes | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | jsonEqual treats any two Date objects as equal, so select() comparisons between date() fields give wrong answers on every engine |
 | [V10](#v10) | medium | no | MySQL | MySQL arithmetic division yields a 4-digit DECIMAL, so groupByExpr keys and sums over div() differ from the reference |
-| [V12](#v12) | medium | no | SQLite | groupByExpr(field("doc.flag")) over a dotted embedded boolean returns 0/1 on SQLite (C4 residual, undocumented) |
 | [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
 | [V3](#v3) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
@@ -59,7 +53,6 @@ These were found by an independent review of the fix release in this branch (the
 | [M11](#m11) | low | yes | Mongo | Docs overstate Mongo guarantees: raw() returns __ttl although 'Reads never return it'; README calls the standalone flush atomic |
 | [SQL-14](#sql-14) | low | yes | MySQL | The MySQL 'a migration renames and drops text columns a unique index covers' test never runs RENAME COLUMN, so withoutFunctionalDependents' rename branch is untested |
 | [SQL-15](#sql-15) | low | yes | Postgres (pg-mem) | A custom dialect spread from postgresDialect loses its overrides on pg-mem for ADD COLUMN, every migration statement and every query with an IN list over 1,000 values (UPGRADING says 'for ALTERs') |
-| [L11](#l11) | low | no | SQLite, D1 | A computed patch on an embedded dotted path stores 1/0 on SQLite, while the reference writes a literal top-level key |
 | [R10](#r10) | low | yes | Postgres (pg-mem) (test only) | foreignWrite.test.ts skips pg-mem without a stated reason |
 | [V13](#v13) | low | yes | all (type-level) | groupByExpr/groupByMany type key as JsonValue but return a Date for a bare date() field |
 | [DOCS-3](#docs-3) | low | yes | Mongo, SQLite, MySQL | UPGRADING's Mongo command for finding NUL text fails, and none of the NUL finders reach array()/embedded() values |
@@ -380,51 +373,6 @@ precheckUnique builds `NOT (uuid IN (?, ...))` with one placeholder per saved uu
 
 **Fix:** SqlBackend precheckUnique: on Postgres, bind the freed uuids as one array (`NOT (uuid = ANY(?))` through dialect.anyOf) and the single-column key list the same way. Chunk compound-key tuples so that each SELECT stays under about 30k parameters while keeping the full exclusion array as a single parameter.
 
-### L10
-
-**SQLite integer() sum whose total passes 2^53 throws ERR_OUT_OF_RANGE (node:sqlite) where the reference returns a number**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:702-708 (aggregateSql: COALESCE(SUM(x), 0))`; `src/backends/sqlite/SQLiteBackend.ts:250-287 (aggregate pushes integer sums down)`
-- Repro: [`open-bugs/repros/local/L10-sqlite-int-sum-overflow.test.ts`](open-bugs/repros/local/L10-sqlite-int-sum-overflow.test.ts)
-
-SUM over INTEGER values yields an int64. node:sqlite refuses to read one above Number.MAX_SAFE_INTEGER. Each value can be a safe integer, which C19 now requires, while the group total is not: four rows of 3e15 bytes already overflow it. The aggregate fails outright instead of returning a float, as the reference and IndexedDB do.
-
-**Fix:** In the SQLite aggregate compile (SQLITE aggregate map / aggregateSql in src/backends/sqlite/SQLiteBackend.ts), emit `TOTAL(x)` for sum. TOTAL returns a REAL, is 0.0 for an empty group and is compensated in 3.43+. Alternatively use `SUM(CAST(x AS REAL))`, or read the statement with setReadBigInts and convert to Number.
-
-### L3
-
-**SQLite inList/notInList with a null member disagrees with the reference, even on declared fields; SQLite is the only engine that diverges**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite, D1
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:576-588 (in/nin via valueList/jsonList)`; `src/backends/sqlite/SQLiteBackend.ts:663-669 (comment: 'A list holding NULL still matches nothing, and makes NOT IN match nothing, as before')`
-- Repro: [`open-bugs/repros/local/L3-sqlite-in-null-member.test.ts`](open-bugs/repros/local/L3-sqlite-in-null-member.test.ts)
-
-json_each yields SQL NULL for a JSON null member. `col NOT IN (…, NULL)` is therefore NULL for every present value, and `col IN (NULL)` never matches. The reference (jsonEqual) treats null as an ordinary member. So notInList('status', [null]) matches every row there, and notInList('status', [null, 'closed']) matches every row that isn't 'closed'. The new json_each code keeps the old behaviour on purpose and documents it as intended. foldComparand doesn't remove null members. Postgres and MySQL compileIn decline a list that isn't all-number or all-string, so they fall back to the reference scan and agree with it, which leaves SQLite and D1 as the only engines that disagree. inLists.test.ts never uses a null member.
-
-**Fix:** In SqlVisitor.in/nin (src/backends/sqlite/SQLiteBackend.ts), split null out of the list:
-- `in`: OR `json_type(data, path) = 'null'` when the list held null.
-- `nin`: add `AND json_type(...) IS NOT 'null'` when the list held null, and drop null from the bound list so NOT IN isn't poisoned.
-Apply the same to the inlineLists/placeholderList variant. Add a null-member case to src/backends/inLists.test.ts.
-
-### L4
-
-**SQLite date parts and dateToString of a pre-1970 instant with milliseconds land a second late (year(-1 ms) is 1970), and the new near-epoch test deliberately steps around it**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite, D1
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:808-821 (datepart/datestring: `(x) / 1000` integer division)`; `src/backends/dateBucketsNearEpoch.test.ts:57 (buckets 'to the minute' because of this)`
-- Repro: [`open-bugs/repros/local/L4-sqlite-pre1970-ms.test.ts`](open-bugs/repros/local/L4-sqlite-pre1970-ms.test.ts)
-
-`strftime(fmt, (x)/1000, 'unixepoch')` divides integers, which truncates toward zero. For a negative epoch with a non-zero millisecond part, that moves the instant into the next second. The error crosses minute, day and year boundaries: 1969-12-31T23:59:59.999Z reads as 1970-01-01 00:00:00. The bug affects filters, groupByExpr and computed patches alike. dateBucketsNearEpoch.test.ts, added in this diff, says outright 'SQLite truncates a pre-1970 instant's milliseconds toward zero, into the next second'. It then buckets to the minute so the test passes, instead of pinning or fixing the bug. Dividing by 1000.0 gives the right answer; strftime handles fractional unixepoch to the millisecond.
-
-**Fix:** In src/backends/sqlite/SQLiteBackend.ts datepart and datestring, compile `(x) / 1000.0`. Then tighten src/backends/dateBucketsNearEpoch.test.ts to bucket to the second and add a -1 ms row.
-
 ### L5
 
 **SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1**
@@ -456,34 +404,6 @@ Because json_extract returns true as 1 and coerce binds true as 1, eq/inList wit
 An IndexedDB index leaves out every record whose key-path value isn't a valid key. A native unique index therefore never sees a boolean field, or an array containing a boolean, null or object, and two records with the same such value are accepted. The reference and SQLite refuse them. checkPartialUnique, added for C12, already handles non-key values with a store scan, but only for partial indexes. UPGRADING says declaring boolean({ index: true }) is 'now harmless', and doesn't mention that boolean({ unique: true }) is silently not enforced. A side note: a full unique violation that IndexedDB does catch still surfaces as a raw DOMException 'ConstraintError', while partial violations now throw UniqueConstraintError. That is pre-existing and pinned by indexedDBBackend.test.ts:137.
 
 **Fix:** In src/backends/indexeddb/IndexedDBBackend.ts, run checkPartialUnique's in-transaction JS check (rename it, e.g. checkUniqueInJs) for every unique index whose declared field type can hold non-key values: boolean, array, embedded, json or scalar. Either build those indexes non-unique, or keep native unique and JS-check only records whose key isn't valid (isValidKey false). Optionally map a native ConstraintError to UniqueConstraintError.
-
-### L7
-
-**IndexedDB count() uses the index range without the post-filter, so on a mixed-type indexed field it disagrees with list()**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: IndexedDB
-- New in the fix release: no
-- Where: `src/backends/indexeddb/IndexedDBBackend.ts:157-188 (count + coverableRange)`
-- Repro: [`open-bugs/repros/local/L7-idb-count-mixed-index.test.ts`](open-bugs/repros/local/L7-idb-count-mixed-index.test.ts)
-
-query() narrows candidates with the index range and then re-applies the full filter with scan(). count() trusts a 'covered' range as the exact answer. IndexedDB key order is Number < Date < String < Binary < Array. On an indexed field holding several types (a scalar(), an embedded path or an array), count(gt('v', 5)) therefore counts every string and array too, and count(lt('v', 'b')) counts every number. The reference treats cross-type comparisons as unordered (false). The C41 fold hides this only on declared single-type fields. The diff changed rangeFor/boundRange, which count uses, but this gap stayed. The array order also differs from the reference's own array order (see L9).
-
-**Fix:** In IndexedDBBackend.count/coverableRange (src/backends/indexeddb/IndexedDBBackend.ts), treat a range as covering only when the comparand's type matches the declared single-type field: number/date with a number, text with a string. Otherwise count the post-filtered cursor, or clamp the range to the comparand's type class (upper bound below the first Date/String/Array key).
-
-### L8
-
-**SQLite returns raw group keys over embedded dotted paths: a boolean comes back as 1/0 and an object as JSON text**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite, D1
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:283-286 (key: row[g_i] as returned)`; `src/repository/storedForm.ts:209-216 (pushableGroupKey: an undeclared path is pushable)`; `src/repository/storedForm.ts:191-199 (decodeGroupKey can't type a dotted path)`
-- Repro: [`open-bugs/repros/local/L8-sqlite-embedded-group-keys.test.ts`](open-bugs/repros/local/L8-sqlite-embedded-group-keys.test.ts)
-
-pushableGroupKey treats a path with no declared property as pushable, and keyType can't find a type for 'addr.active' or 'addr.geo'. The SQLite push-down key therefore reaches the caller exactly as json_extract returned it. That is the open lead. Grouping by a declared embedded() field is routed to the stored-row reduction; its sub-paths are not.
-
-**Fix:** In src/repository/storedForm.ts pushableGroupKey, return false for a dotted path whose root is an embedded/json/array property (or any path keyType can't type), so the key is reduced over stored rows. Alternatively, select json_type(...) alongside the key in the SQLite aggregate and decode by it.
 
 ### L9
 
@@ -596,20 +516,6 @@ jsonEqual replaced === in compareJson. Both arguments of a Date-vs-Date comparis
 The reference's div is a float division. On MySQL, x * 1.0 / y is DECIMAL arithmetic with 4 extra digits of scale. The decoded key is 2.33333 instead of 2.3333333333333335, and the C16 'values summed in JS' path sums the truncated decimals.
 
 **Fix:** src/backends/sql/valueSql.ts arithFragment: for '/' (and the '%' truncation path), let the dialect supply the float coercion. On MySQL use A * 1e0 / B (1e0 is a DOUBLE literal) or CAST(A AS DOUBLE) (8.0.17+). Keep * 1.0 for Postgres/SQLite, or use * 1e0 / ::float8 there too.
-
-### V12
-
-**groupByExpr(field("doc.flag")) over a dotted embedded boolean returns 0/1 on SQLite (C4 residual, undocumented)**
-
-- Area: Values, expressions and aggregates
-- Engines: SQLite
-- New in the fix release: no
-- Where: src/repository/storedForm.ts:131-137, 191-200 (keyType/decodeGroupKey: a dotted path has no declared type, so the raw value passes through); `src/repository/storedForm.ts:209-216 (pushableGroupKey returns true for an undeclared dotted path)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V12 (fails on SQLite only)
-
-decodeGroupKey can't type a dotted path, and pushableGroupKey still pushes it down. So SQLite's json_extract 1/0 comes back as the key, where every other engine returns true/false. The fix release noted this, but neither the roadmap's open-bug list nor UPGRADING mentions it.
-
-**Fix:** In src/repository/storedForm.ts pushableGroupKey, return false for a field node whose path contains '.' (or is undeclared), so the key is grouped over stored rows. Alternatively, have SQLite's group key select json(json_extract(...)) or a CASE on json_type, so booleans keep their JSON type.
 
 ### V2
 
@@ -774,20 +680,6 @@ The test defines the post-migration model (path: text({unique:true})) before orm
 This settles the lead. withoutCollation() returns the stock collation-free dialect. alterDialect() feeds that dialect to provision's ADD COLUMN, lowerRecorded, migrate/rollback (runMigrations) and, through readDialect, to any query/count/aggregate/window whose filter holds a list over INLINE_LIST_MAX. On real Postgres the probe returns rows and the custom dialect is kept.
 
 **Fix:** SqlBackend.alterDialect(): derive the collation-free variant from the dialect in use, e.g. `{ ...this.dialect, columnType: (t) => this.dialect.columnType(t).replace(' COLLATE "C"', ''), addColumn/alterColumnType from this.dialect, anyOf: undefined }`, instead of collation.withoutCollation(). Alternatively, widen UPGRADING.md:712-714 to name migrations and reads with IN lists over 1,000 values.
-
-### L11
-
-**A computed patch on an embedded dotted path stores 1/0 on SQLite, while the reference writes a literal top-level key**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite, D1
-- New in the fix release: no
-- Where: `src/repository/Repository.ts:924-934 (nativePatchable: a target with no declared property goes native)`; `src/backends/sqlite/SQLiteBackend.ts:778-783 (setExpr: coerce(true)→1 into json_set)`; src/repository/patch.ts applyPatch (record[field] = …)
-- Repro: [`open-bugs/repros/local/L11-undeclared-patch-key.test.ts`](open-bugs/repros/local/L11-undeclared-patch-key.test.ts)
-
-This settles the 'computed booleans store 1/0' lead. For a declared boolean() field it is fixed: nativePatchable sends the patch to the checked path, and the result is stored as true/false on every engine. A computed patch whose key isn't a declared property, such as 'meta.on' or an undeclared name, still takes the native path. There SQLite writes json_set(data, '$.meta.on', (a > b)), which is the integer 1. The reference and IndexedDB instead write a separate top-level property literally named 'meta.on' and leave meta untouched. A read through an instance shows meta.on = 1 on SQLite and false (unchanged) on the reference. select() computed booleans are evaluated in JS and come back as true on every engine.
-
-**Fix:** In Repository.patch/patchWhere (src/repository/Repository.ts), refuse keys that aren't declared properties (or not the model's overflow), or have nativePatchable return false for an undeclared key whose op may yield a boolean. In the SQLite setExpr compile, a boolean-kind result could be wrapped as CASE WHEN expr THEN json('true') ELSE json('false') END.
 
 ### R10
 

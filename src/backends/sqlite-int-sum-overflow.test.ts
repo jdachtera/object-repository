@@ -21,7 +21,7 @@ async function scenario(backend: Backend) {
   await orm.ready();
   for (let i = 0; i < 4; i++) repo.save(repo.createInstance({ uuid: `r${i}`, host: "h", bytes: 3e15 }));
   await repo.persist();
-  return { grouped: await repo.all().groupBy(["host"], (a) => ({ total: a.sum("bytes") })) };
+  return { grouped: await repo.all().groupBy("host", (a) => ({ total: a.sum("bytes") })) };
 }
 
 describe("L10: integer sums past 2^53", () => {
@@ -30,7 +30,7 @@ describe("L10: integer sums past 2^53", () => {
     ["SQLite", () => new SQLiteBackend(new DatabaseSync(":memory:"))],
     ["IndexedDB", () => new IndexedDBBackend({ name: `zlv10_${idbN++}` })]
   ] as Array<[string, () => Backend]>) {
-    it(`groupBy(['host'], sum('bytes')) over four rows of 3e15 [${name}]`, async () => {
+    it(`groupBy(host, sum('bytes')) over four rows of 3e15 [${name}]`, async () => {
       const expected = (await scenario(new InMemoryBackend())).grouped;
       expect(expected).toEqual([{ key: "h", total: 12e15 }]);
       expect((await scenario(open())).grouped).toEqual(expected);
