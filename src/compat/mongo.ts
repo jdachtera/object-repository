@@ -265,8 +265,11 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
         const inserted = await insertUpsert(filter, update);
         return options.returnDocument === "before" ? null : inserted;
       }
+      // The instance is the record's one cached instance, which the patch brings up to date: the "before"
+      // document is a copy taken first.
+      const snapshot = { ...before };
       const after = await repo.patch(uuidOf(before), typedUpdate(update));
-      return options.returnDocument === "before" ? before : after;
+      return options.returnDocument === "before" ? snapshot : after;
     },
     async replaceOne(filter, replacement, options = {}) {
       const doc = await findFirst(filter);

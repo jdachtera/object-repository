@@ -1,8 +1,7 @@
 /**
  * Bugs found while porting osTicket (see README.md § Findings). Each is a minimal reproduction, now a regression
- * test written as a plain `it` (the bugs are fixed); the one still open is written as `it.fails("BUG: …")`, so
- * it stays green while the bug exists and turns red once it is fixed. Each was run once as a plain `it` and
- * failed for the reason stated in its comment.
+ * test written as a plain `it` (the bugs are fixed). Each was run once as a plain `it` and failed for the
+ * reason stated in its comment.
  *
  * Engine-specific bugs target the engine directly (`engines.list.find(e => e.name === …)!.open()`) and
  * compare with the in-memory reference where that is the point.
@@ -59,8 +58,10 @@ async function request(backend: Backend): Promise<{ orm: RepositoryManager; m: O
 // Cause: src/repository/Repository.ts runQuery() (`this.cache.getResult(hash)`), get()
 // (`this.cache.getInstance(uuid)`), invalidation only in the `backend.changes(...)` listener (constructor).
 // Confirmed as a plain `it`: count() was 4, but get() returned status 1 and list() [1, 2, 4, 5, 6].
+// Fixed: over a store other processes write to (`capabilities.sharedStore`: Postgres, MySQL, Mongo),
+// `get()` and `list()` read through to it by default (`RepositoryManagerOptions.readThrough`).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG: a second process's list()/get() keep serving a ticket another process closed (Postgres)", async (context) => {
+it("a second process's list()/get() see a ticket another process closed (Postgres)", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   const workerA = await helpdesk(backend);
   const pool = new pg.Pool({ connectionString: PG_URL });

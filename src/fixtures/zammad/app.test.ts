@@ -446,7 +446,11 @@ zmCase(
   async (backend) => {
     const { m } = await system(backend);
     // where(escalation_at: ..15.minutes.from_now).find_each — escalation vs escalation_warning
-    const due = await m.tickets.all().filter(lte("escalation_at", NOW + 15 * MIN)).sort("escalation_at").sort("id").list();
+    // Read now: the instances are the records' own, which the patch below brings up to date.
+    const due = (await m.tickets.all().filter(lte("escalation_at", NOW + 15 * MIN)).sort("escalation_at").sort("id").list()).map((t) => [
+      t.id,
+      t.escalation_at!.getTime() < NOW ? "escalation" : "warning"
+    ]);
     // the ticket is answered and closed: assign_reset nulls every escalation timestamp
     await m.tickets.patch("1", { escalation_at: null, first_response_escalation_at: null, update_escalation_at: null, close_escalation_at: null, state_id: STATE.closed });
     const one = (await m.tickets.get("1"))!;
@@ -467,7 +471,7 @@ zmCase(
     await probe.patch("p", { at: unset() });
     const unsetWorks = (await probe.all().filter(and(isNull("at"), isNull("nullable"))).count()) === 1;
     return {
-      due: due.map((t) => [t.id, t.escalation_at!.getTime() < NOW ? "escalation" : "warning"]),
+      due,
       reset: { escalation_at: one.escalation_at ?? null, first_response_escalation_at: one.first_response_escalation_at ?? null },
       unescalated: unescalated.map((t) => t.id).filter((id) => id !== 2),
       dateRejectsNull,

@@ -141,7 +141,7 @@ filter (the docs promise it for reads only) — that is what `discard_with_reblo
 ms) but their signature (`ValueInput`) rejects it at compile time, so the port passes `.getTime()`. A
 `relationToOne` names one model, so the polymorphic `activity` stays two columns (as in Mastodon). Also relevant to
 Mastodon but not re-reproduced here: Puma and Sidekiq are separate processes on one database, so zammad-12 (a second
-process's `get()`/`list()` stay stale) applies.
+process's `get()`/`list()` stayed stale; now fixed by reading through) applied.
 
 ## Takeaway
 

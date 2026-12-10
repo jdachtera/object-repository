@@ -312,7 +312,9 @@ const CAPABILITIES: Capabilities = {
   // No interactive (tx-scoped) transactions. A persist is all or nothing on its own: one transaction on a
   // replica set or a sharded cluster, its writes put back on failure elsewhere (see `persist`).
   transactions: false,
-  changeFeed: true
+  changeFeed: true,
+  // A database server: other app instances write to it too, and nothing here hears of their writes.
+  sharedStore: true
 };
 
 /**

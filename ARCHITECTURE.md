@@ -174,6 +174,13 @@ data arrives, `reconcile()` feeds "these uuids changed" into the `QueryCache`, w
 knows how to invalidate and re-run cached queries. This is worth having even without sync, for
 reactive UIs.
 
+The feed reports one process's writes. A store other processes write to as well (a database server
+several app instances share: `capabilities.sharedStore`, set by the SQL and Mongo backends) can't
+keep a process's caches fresh this way, so there `get()` and `list()` read through to the store by
+default (`RepositoryManagerOptions.readThrough`): the rows that come back update the identity-mapped
+instances in place, keeping fields edited and not yet saved. A cross-process feed (LISTEN/NOTIFY,
+change streams) could bring caching back there later.
+
 ---
 
 ## 8. Access control as a composable layer

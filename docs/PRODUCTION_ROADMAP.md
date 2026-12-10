@@ -381,16 +381,17 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
         `migrate()`/`rollback()` refuse a backend without it. `SyncBackend` gained `discardPending`, and
         `RemoteBackend` reports its own writes when its transport has no push (`backendContract.test.ts`).
 - [ ] **Open bugs** ([OPEN_BUGS.md](OPEN_BUGS.md)). An independent review of the fixture-bug fixes found
-      64 more bugs, each reproduced twice and listed with a failing test. 28 are still open: 2 high,
+      64 more bugs, each reproduced twice and listed with a failing test. 25 are still open, none high,
       6 introduced by those fixes. The list also carries the two bugs recorded before the review that remain, and the
       neighbouring bugs the fixes noted but left alone.
 - [ ] **What real applications need that the library can't express** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)):
-      21 gaps from the ten application fixtures, grouped by how much they matter. Atomic `inc` and
+      20 gaps from the ten application fixtures (one more since built), grouped by how much they matter. Atomic `inc` and
       guarded patches on Postgres/MySQL, and the full-table read behind one uncompilable condition,
       come first.
-- [ ] **Cross-process cache staleness** (a second process's `list()`/`get()` keep serving rows another
-      process changed), pinned as `it.fails` by osticket-1 and zammad-12. Decided: read through by default on
-      Postgres, MySQL and Mongo ([DECISIONS.md](DECISIONS.md) §3).
+- [x] **Cross-process cache staleness** (a second process's `list()`/`get()` kept serving rows another
+      process changed; osticket-1, zammad-12). Over Postgres, MySQL and Mongo (`capabilities.sharedStore`),
+      `get()` and `list()` now read through to the store by default and update the cached instances in place
+      (`readThrough` option; [DECISIONS.md](DECISIONS.md) §3). A cross-process feed could bring caching back.
 - [ ] **Cloud database compatibility** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4). A MongoBackend
       option to drop the `$type` partial filter on unique indexes (DocumentDB and Firestore's MongoDB
       compatibility reject it), a Turso/libSQL preset, and a way to override `transactionalDdl`

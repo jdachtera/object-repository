@@ -60,8 +60,8 @@ const engines = useEngines("mg_");
 // Boot + shared seed data
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-async function boot<M>(backend: Backend, define: (orm: RepositoryManager) => M): Promise<{ orm: RepositoryManager; m: M }> {
-  const orm = new RepositoryManager({ backend });
+async function boot<M>(backend: Backend, define: (orm: RepositoryManager) => M, options: { readThrough?: boolean } = {}): Promise<{ orm: RepositoryManager; m: M }> {
+  const orm = new RepositoryManager({ ...options, backend });
   const m = define(orm);
   await orm.ready();
   return { orm, m };
@@ -617,8 +617,11 @@ describe("Category tree (materialized path)", () => {
   // updates compose; instance edits across overlapping queries silently don't. Missing: dirty-instance protection
   // (or a server-side `UPDATE … SET children_count = children_count ± n`, which patchWhere offers but which can't
   // run inside a transaction on the write-batching engines). The move case above accumulates plain deltas instead.
+  // Partly closed: over a store other processes write to (Postgres, MySQL, Mongo), reads go through to the store
+  // by default and a re-read keeps a field edited here and not yet saved, so there the counters come out right
+  // (readThrough.test.ts). Pinned here with the caches on (`readThrough: false`), as every other engine runs.
   onEveryEngine(engines, "GAP overlapping re-queries refresh unsaved edits (naive changeParent counters drift)", async (backend) => {
-    const { m } = await boot(backend, catalogModels);
+    const { m } = await boot(backend, catalogModels, { readThrough: false });
     await seedTree(m);
     const moved = 3; // Tops (8) + its two children, from Men (1/2/7) to Gear (1/2/3)
     const oldAncestors = await m.category.all().filter(inList("entity_id", [1, 2, 7])).list();
@@ -814,7 +817,8 @@ describe("Inventory (cataloginventory_stock_item)", () => {
   onEveryEngine(engines, "SUPPORTED guarded decrement (WHERE qty >= n), out-of-stock flip (qty <= min_qty), null qty", async (backend) => {
     const { m } = await boot(backend, inventoryModels);
     await seedStock(m);
-    const ok = await m.stockItem.patch("si:2", { qty: inc(-5) }, { where: gte("qty", 5) });
+    // patch() returns the record's one instance, which later patches update: read its qty now.
+    const ok = (await m.stockItem.patch("si:2", { qty: inc(-5) }, { where: gte("qty", 5) }))?.qty;
     const refused = await m.stockItem.patch("si:2", { qty: inc(-5) }, { where: gte("qty", 5) });
     const flipped = await m.stockItem.patchWhere(and(eq("is_in_stock", 1), lte(field("qty"), field("min_qty"))), { is_in_stock: 0 });
     const missingQty = (await m.stockItem.all().filter(isNull("qty")).list()).map((s) => s.item_id);
@@ -822,7 +826,7 @@ describe("Inventory (cataloginventory_stock_item)", () => {
     // Only in-stock rows are candidates: a NULL-qty row flagged in stock trips a Mongo bug, and is_in_stock as a
     // boolean() would crash patchWhere on SQLite (both in bugs.test.ts) — hence Magento's own smallint 0/1.
     const flippedAtZero = await m.stockItem.patchWhere(and(eq("is_in_stock", 1), lte(field("qty"), field("min_qty"))), { is_in_stock: 0 });
-    const result = { ok: ok?.qty ?? null, refused, flipped, missingQty, zeroed: zeroed?.qty ?? null, flippedAtZero, stock: await stockSnapshot(m) };
+    const result = { ok: ok ?? null, refused, flipped, missingQty, zeroed: zeroed?.qty ?? null, flippedAtZero, stock: await stockSnapshot(m) };
     expect(result).toMatchObject({ ok: 0.5, refused: null, flipped: 0, missingQty: [4], zeroed: 0, flippedAtZero: 1 });
     expect(result.stock[1]).toEqual([2, 31, 0, 0, 0]);
     return result;

@@ -1,8 +1,8 @@
 /**
  * Bugs found while porting Zammad (see README.md). Each case is a minimal reproduction, now a regression test:
- * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). The cases still open are written as
- * `it.fails` (zammad-12, zammad-13): they stay green while the bug exists and turn red once it is fixed
- * (flip them to `it`). Every reproduction was run once as a plain `it` and failed for the reason stated in
+ * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). The case still open is written as
+ * `it.fails` (zammad-13): it stays green while the bug exists and turns red once it is fixed (flip it to
+ * `it`). Every reproduction was run once as a plain `it` and failed for the reason stated in
  * its comment.
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
@@ -337,9 +337,9 @@ it("BUG zammad-11: Mongo upsert copies the match's equality fields into the new 
 // instances, invalidated only by its own backend's change feed. (Within one process, two managers over
 // one backend object share that feed: the listing refreshes, but `get()` keeps serving the stale
 // instance.) Ran as plain `it` on live Postgres: the stale listing still contained 1. (Same as
-// osticket-1; still present.)
+// osticket-1.) Fixed: over a store other processes write to, `get()` and `list()` read through to it.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it.fails("BUG zammad-12: a web worker's list()/get() stay stale after the scheduler closes a ticket (live Postgres)", async () => {
+it("zammad-12: a web worker's list()/get() see the scheduler closing a ticket (live Postgres)", async () => {
   const backend = await engine("Postgres");
   const scheduler = new RepositoryManager({ backend });
   const a = defineZammadModels(scheduler);
@@ -358,8 +358,8 @@ it.fails("BUG zammad-12: a web worker's list()/get() stay stale after the schedu
     a.tickets.save({ ...one, state_id: STATE.closed, close_at: at(0) });
     await a.tickets.persist();
     expect(await openQuery().count()).toBe(before.length - 1); // the count is fresh …
-    expect((await openQuery().list()).map((t) => t.id)).not.toContain(1); // … the listing is not
-    expect((await b.tickets.get("1"))!.state_id).toBe(STATE.closed); // … nor the instance
+    expect((await openQuery().list()).map((t) => t.id)).not.toContain(1); // … and so is the listing
+    expect((await b.tickets.get("1"))!.state_id).toBe(STATE.closed); // … and the instance
   } finally {
     await pool.end();
   }

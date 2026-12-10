@@ -53,10 +53,12 @@ await users.persist();
 // (set wins), built like createInstance (defaults filled; setOnInsert may carry a uuid / createdAt):
 await users.upsert(eq("name", "Peter"), { set: { age: 36 } });
 
-// atomic writes: everything the callback queues commits together, or rolls back and re-throws —
+// atomic writes: everything the callback writes commits together, or rolls back and re-throws —
 // nothing is persisted. A real DB transaction on Postgres / MySQL (and a multi-document transaction on
 // a Mongo replica set); elsewhere one flush of the transaction's own unit of work, kept apart from
-// concurrent transactions (a standalone Mongo undoes a failed flush rather than committing atomically):
+// concurrent requests (a standalone Mongo undoes a failed flush rather than committing atomically).
+// The transaction covers the code inside the callback (an AsyncLocalStorage context): writes through
+// the outer repositories there join it, and other requests' writes never do:
 await orm.transaction(async () => {
   users.save(users.createInstance({ name: "Ada", age: 36 }));
   users.save(users.createInstance({ name: "Grace", age: 45 }));
@@ -64,8 +66,8 @@ await orm.transaction(async () => {
 
 // interactive (Postgres / MySQL): the `tx` scope's repositories read/write on the transaction's own
 // connection, so a write you persist mid-callback is visible to the next read — before commit. On the
-// batching backends a `tx` persist() is held until the callback returns. Write through `tx.repository()`
-// where requests run concurrently: outer repositories share the backend's queue.
+// batching backends a `tx` persist() is held until the callback returns. patch / upsert / create run
+// only on `tx.repository()` inside the callback; reads through outer repositories see committed data.
 await orm.transaction(async (tx) => {
   const accounts = tx.repository<typeof users>("User");
   const ada = (await accounts.all().filter(eq("name", "Ada")).list())[0]!;

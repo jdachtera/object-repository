@@ -2,16 +2,14 @@
 
 These were found by an independent review of the fix release in this branch (the commits after `19579fc`, which fixed the bugs the [application fixtures](../src/fixtures/) found). Each area was read by one reviewer and then re-checked by a second agent that tried to refute every finding and reproduced it itself. Only the findings that survived are listed. Fixed entries are removed.
 
-"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): R1, R2, R3, L9, V7, SQL-5, L5, V2, SQL-8, V5, M3, M7 and M12 follow it.
+"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): L9, V7, SQL-5, L5, V2, SQL-8, V5, M3, M7 and M12 follow it.
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-28 bugs: 2 high, 25 medium, 1 low. 6 are new in the fix release, 22 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+25 bugs: 24 medium, 1 low. 6 are new in the fix release, 19 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [R1](#r1) | high | no | InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path | A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded |
-| [R3](#r3) | high | no | reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo | After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines) |
 | [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
 | [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
@@ -27,7 +25,6 @@ These were found by an independent review of the fix release in this branch (the
 | [L5](#l5) | medium | no | SQLite, D1 | SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1 |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [L9](#l9) | medium | no | reference, SQLite, IndexedDB | The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree |
-| [R2](#r2) | medium | no | InMemory, Postgres (pg-mem), every engine by code path | While any transaction is open, every outer patch()/patchWhere()/upsert()/create() on the manager is refused, including from unrelated requests |
 | [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
@@ -38,36 +35,6 @@ These were found by an independent review of the fix release in this branch (the
 | [V7](#v7) | medium | no | SQLite, Mongo | Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
-
-## High
-
-### R1
-
-**A throwing transaction silently discards other requests' queued writes, and their persist() then resolves as if it succeeded**
-
-- Area: Repository and transactions
-- Engines: InMemory, Postgres (pg-mem), every batching engine and SqlBackend with exec.transaction, by code path
-- New in the fix release: no
-- Where: src/repository/RepositoryManager.ts transaction(): batching catch `this.backend.discardPending(); PendingWrites.drop(this.pending.take())`, interactive catch `PendingWrites.drop(this.pending.take())`; `src/backends/sql/SqlBackend.ts:925-930 (moves the whole outer queue into the tx at BEGIN) and :955-957 (discardPending on throw)`; `README.md:56-63 (quick-start example)`; `docs/UPGRADING.md:131-144`
-- Repro: [`open-bugs/repros/repository/txShared.test.ts`](open-bugs/repros/repository/txShared.test.ts) (cases 2 and 3; fail on memory and pg-mem)
-
-The outer repositories share one backend queue. When any transaction throws, the manager discards that whole queue: writes from an unrelated request that is not in a transaction, and writes the same caller queued before the transaction began. On Postgres/MySQL the earlier queue is moved into the transaction at BEGIN and rolled back with it. Nothing raises an error for the other request: its later persist() resolves normally, and PendingWrites.drop removes its instance from the identity map. The documentation understates this. UPGRADING says only that outer writes made "inside the callback" are discarded. The README's first transaction example writes through the outer `users` repository and says it is "kept apart from concurrent transactions", which it is not. The old code also discarded the queue, so this is pre-existing, but the new documentation describes it wrongly.
-
-**Fix:** RepositoryManager.transaction: on a throw, stop calling backend.discardPending() for the whole queue. Either route outer-repository writes made during fn into the UnitOfWork, or snapshot the queue length at entry and discard only what came after it. SqlBackend.transaction: stop adopting the pre-BEGIN saveQueue/removeQueue into the scope, and stop discarding the outer queue in the catch. Change the README first example to use tx.repository(), and correct the UPGRADING wording.
-
-### R3
-
-**After patch(), an instance reached through a relation stays stale, and saving it writes the old values back over the patch (all 7 engines)**
-
-- Area: Repository and transactions
-- Engines: reference, SQLite, IndexedDB, Postgres (pg-mem), Postgres, MySQL, Mongo
-- New in the fix release: no
-- Where: src/repository/Repository.ts patch(): `this.cache.deleteInstance(uuid)` before the write; src/repository/Repository.ts change handler / adoptCommitted()
-- Repro: [`open-bugs/repros/repository/patchIdentity.test.ts`](open-bugs/repros/repository/patchIdentity.test.ts) (first case; fails on all 7 engines)
-
-patch() evicts the cached instance before it writes, so adoptCommitted never brings that instance up to date. Other cached instances still hold it through their relations: posts.get(p).author is the old object, and repeated get()s keep returning it. When that object is edited and saved, computeDirty diffs it against the new baseline the patch's change event set, so the patched field counts as dirty and its old value is written back. The patch is silently lost. The base commit behaves the same on every engine. But the new adoptCommitted exists to prevent exactly this (its comment: the next save "diffs them as edits against the new baseline — writing them back over the committed ones"), and patch opts out of it on purpose.
-
-**Fix:** Repository.patch: don't evict. Let the change event's adoptCommitted bring the cached instance up to the committed values (its three-way merge keeps unsaved local edits), and return that instance. If a fresh 'before' object must stay, then when the evicted instance is saved, computeDirty has to diff it against the baseline it was loaded with: keep a per-instance baseline, e.g. a WeakMap keyed by instance, rather than the per-uuid one.
 
 ## Medium
 
@@ -285,19 +252,6 @@ relate() falls through to the JS `<` operator for arrays and objects. It compare
 
 **Fix:** In relate() (src/expressions/nodes.ts), return NaN when either operand is an object or array, the same as for cross-type operands. Have SQLite compare/compareValues and IndexedDB rangeFor/boundRange decline (match nothing / scan) ordering comparators with array or object comparands, so every engine returns [].
 
-### R2
-
-**While any transaction is open, every outer patch()/patchWhere()/upsert()/create() on the manager is refused, including from unrelated requests**
-
-- Area: Repository and transactions
-- Engines: InMemory, Postgres (pg-mem), every engine by code path
-- New in the fix release: no
-- Where: src/repository/RepositoryManager.ts enterTransaction()/leaveTransaction() (manager-wide txState.mode); src/repository/Repository.ts assertImmediateWriteAllowed(); `docs/UPGRADING.md:136-138`
-- Repro: [`open-bugs/repros/repository/txShared.test.ts`](open-bugs/repros/repository/txShared.test.ts) (case 1; fails on memory and pg-mem)
-
-txState.mode belongs to the whole manager, and openTransactions keeps it set until the last open transaction ends. So on a server where one manager handles several requests, one request's open transaction makes another request's patch()/upsert()/create() throw. On batching engines the error is "cannot run inside a transaction on a non-transactional backend". On Postgres/MySQL it is "on the outer repository inside a transaction would commit outside it". The other request is not inside any transaction and has no tx.repository() it could use. UPGRADING says only that these calls are refused "inside orm.transaction".
-
-**Fix:** Scope the mode to the callback's async context. Have RepositoryManager.transaction run fn inside an AsyncLocalStorage, or a per-scope flag where ALS is unavailable, and have Repository.assertImmediateWriteAllowed check that context instead of the shared txState.mode. Otherwise, document that an open transaction blocks every immediate write on the manager.
 
 ### R5
 

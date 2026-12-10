@@ -119,6 +119,13 @@ export interface Capabilities {
    * its own committed writes on `changes`: the Repository's caches depend on it.
    */
   changeFeed: boolean;
+  /**
+   * Other processes may write to this store (a database server several app instances share), and
+   * `changes` doesn't report their writes. A repository then reads `get()` and `list()` through to the
+   * store instead of serving its caches, which only its own process's writes keep fresh (see
+   * `RepositoryManagerOptions.readThrough`). Unset: false.
+   */
+  sharedStore?: boolean;
   /** Honors `save`'s insert-only mode (`Repository.create`). Absent/false = refused up front rather than silently overwriting. */
   insertOnly?: boolean;
 }

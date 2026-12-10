@@ -25,7 +25,6 @@ production.
 | Gap | Apps | What it would take |
 |---|---|---|
 | **Atomic `inc` and guarded patch on Postgres/MySQL/IndexedDB/in-memory.** `SqlBackend` has no native `patch`/`patchMany`, so `patch(uuid, { qty: inc(-1) })` and a `where`-guarded patch are read, then write. Concurrent writers lose increments (live Postgres lost 2 of 5 concurrent `inc(-1)`), and an optimistic lock (`lock_version`) lets two writers win. | Magento, Discourse, Nextcloud, Redmine, Mastodon | About a week. One `UPDATE … SET x = x + ? WHERE <guard>` on SQL (JSON ops for `_extra` fields), one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
-| **Caches don't see other processes' writes.** A repository's result cache and identity map are refreshed only by its own process's change feed. Over a shared Postgres, MySQL or Mongo, a second app instance keeps serving rows another instance changed, and a CAS retry loop on a stale row never ends. | osTicket, Zammad (and any multi-instance server) | Prototyped in about 15 lines: a `sharedStore` capability on SQL/Mongo that makes `list()` and `get()` read through to the store (object identity stays). The decision is the default: correctness (read through) versus today's cache hits. An opt-in cross-process feed (LISTEN/NOTIFY, change streams) can bring caching back later. |
 | **One uncompilable condition makes a SQL query read the whole table.** `compileWhere` is all or nothing. A `startsWith` value containing `_` or `%`, a case-insensitive match, or equality on a `boolean()` turns the whole query into `SELECT *` filtered in memory, with no warning. The results are right; the cost isn't. | Nextcloud | 1–2 days. Compile the parts that can be compiled as a superset `WHERE`, and re-check in memory, as `scan()` already does. |
 | **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, Mongo; SQLite until it got a real `transaction()`). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
 | **No portable insert-if-absent, and no single unique-violation error.** `create({ onConflict })` works only on in-memory and SQLite. Elsewhere `save()` with a natural uuid silently overwrites. | Magento, Zammad, Nextcloud, Gitea | 1–2 weeks: `insertOnly` on Postgres, MySQL, Mongo and IndexedDB, and `UniqueConstraintError` from every engine. |
@@ -68,4 +67,12 @@ supported:
 - zoned date bucketing on SQLite, written as Magento itself writes it (a `switchExpr` over the time
   zone's DST transitions);
 - Magento's counter update, as `patchWhere(…, inc(±n))`. Instance edits across overlapping queries
-  don't compose: `list()` refreshes cached instances in place. The docs should say so.
+  compose on Postgres, MySQL and Mongo, where a re-read keeps fields edited and not yet saved
+  (read-through, below). On the other engines a re-query that misses the result cache still refreshes
+  cached instances in place, so they don't. The docs should say so.
+
+## Built since
+
+- **Caches over a store other processes write to** (osTicket, Zammad). Over Postgres, MySQL and Mongo,
+  `get()` and `list()` read through to the store by default and update the cached instances in place
+  ([DECISIONS.md](DECISIONS.md) §3).

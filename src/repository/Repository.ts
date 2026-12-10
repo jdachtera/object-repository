@@ -23,6 +23,7 @@ import { substitutePlan, substituteAggregate, substituteWindow, substituteNode, 
 import type { WindowState } from "./windowState.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { PendingWrites, type InstanceHolder, type TakenWrites } from "./pendingWrites.ts";
+import { txContext, type ActiveTransaction } from "./txContext.ts";
 
 /** How many rows `reloadBaselines` asks the store for at once. */
 const RELOAD_CHUNK = 500;
@@ -119,6 +120,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly liveListeners = new Set<{ notify: () => void; matcher: () => Expression | null }>();
   private readonly txState: TransactionState;
   private readonly scoped: boolean;
+  /**
+   * `get()`/`list()` ask the store every time instead of serving the caches: other processes write to
+   * it, and the change feed doesn't report their writes (see `RepositoryManagerOptions.readThrough`).
+   */
+  private readonly readThrough: boolean;
   /** Writes queued through the queue this repository shares with its siblings, not yet flushed. */
   private readonly pending: PendingWrites;
   /** This repository's identity map, as the pending-write tracker drops from it. */
@@ -151,8 +157,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     softDelete: SoftDeleteConfig | null = null,
     generateId: () => string = generateUuid,
     txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites },
-    windows: WindowState | null = null
+    windows: WindowState | null = null,
+    readThrough = false
   ) {
+    this.readThrough = readThrough;
     this.modelName = modelName;
     this.properties = properties;
     this.backend = backend;
@@ -261,6 +269,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     if (changed) this.applyComputed(instance);
     if (unresolved) this.cache.deleteInstance(String(instance.uuid));
+  }
+
+  /** Whether `instance` holds something other than the stored record `was` in field `name`: an unsaved edit. */
+  private editedSince(instance: Record_, was: JsonObject, name: string, property: AnyProperty): boolean {
+    try {
+      return !sameValue(this.currentStoredValue(instance, name, property) ?? null, this.storedValue(was, name) ?? null);
+    } catch {
+      return true; // not encodable: an edit in progress
+    }
   }
 
   /** A field of an instance in its stored form, for comparing against stored records. Null for absent. */
@@ -432,6 +449,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   async get(uuid: Uuid): Promise<InferModel<P> | null> {
+    if (this.readThrough) return ((await this.loadMany([uuid], { refresh: true }))[0] ?? null) as InferModel<P> | null;
     const cached = this.cache.getInstance(uuid);
     if (cached) {
       // A cached instance may be soft-deleted (materialized via an `includeDeleted` read) — exclude it
@@ -444,7 +462,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   async getMany(uuids: Uuid[]): Promise<InferModel<P>[]> {
-    const instances = await this.loadMany(uuids);
+    const instances = await this.loadMany(uuids, { refresh: this.readThrough });
     return instances as InferModel<P>[];
   }
 
@@ -466,7 +484,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       record[this.softDelete.field] = new Date();
       this.enqueueSave(record, new Set());
     } else {
-      this.backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx);
+      this.writeTarget().backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx);
     }
     return this;
   }
@@ -539,6 +557,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // Saves held back while the journal was being read — this repository's and any other's, since a
       // save cascades across models — go out now that it's known which windows are open.
       await this.windows?.release();
+      // Inside a transaction the writes are the transaction's: it commits them, or drops them from the
+      // identity maps when it rolls back. A persist here doesn't settle them.
+      const joined = this.joined();
+      if (joined) return await joined.backend.persist(this.ctx);
       // Taken in the same turn as the backend takes its queue, so this is exactly what the flush carries.
       taken = this.pending.take();
       return await this.backend.persist(this.ctx);
@@ -576,12 +598,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private assertImmediateWriteAllowed(op: string): void {
     this.assertNotMigrating(op);
-    if (this.txState.mode === "batching") {
+    // Where the runtime can tell the transaction's own code from a concurrent caller's, only the code
+    // inside the transaction is held to it; elsewhere, everything is while any transaction is open.
+    const mode = txContext.available ? (txContext.current(this.txState)?.mode ?? "none") : this.txState.mode;
+    if (mode === "batching") {
       throw new Error(
         `${op} cannot run inside a transaction on a non-transactional backend — its write commits immediately and won't roll back. Use save()/remove() inside the transaction, or run on a backend with interactive transactions (Postgres/MySQL).`
       );
     }
-    if (this.txState.mode === "interactive" && !this.scoped) {
+    if (mode === "interactive" && !this.scoped) {
       throw new Error(
         `${op} on the outer repository inside a transaction would commit outside it. Call it on the transaction-scoped repository — tx.repository("${this.modelName}").`
       );
@@ -616,25 +641,49 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
     this.stampUpdatedAt(ops);
-    // `patch` hands back a fresh instance and leaves any it handed out before as they were (a caller may
-    // hold one as the "before" image): out of the identity map first, so its change event doesn't
-    // bring that one up to the patched values (see `adoptCommitted`).
-    const evicted = this.cache.getInstance(uuid);
-    this.cache.deleteInstance(uuid);
-    // A patch that writes nothing — a failed guard, a missing record, a refused computed value, a store
-    // error — puts the instance back, so get() and cached lists keep returning the one object.
-    let wrote = false;
-    try {
-      wrote = await this.writePatch(uuid, ops, options?.where);
-    } finally {
-      if (!wrote && evicted && !this.cache.getInstance(uuid)) this.cache.setInstance(uuid, evicted);
-    }
-    if (!wrote) return null;
-    // Refresh caches: an instance handed out earlier keeps its values (it was evicted before the write),
-    // and the result cache can't tell which cached queries the new values move the record into or out of.
+    // The cached instance stays the record's one instance: the write brings it up to the patched values
+    // (keeping fields edited here and not yet saved), so an object reached through a relation, or held
+    // from an earlier read, never holds the old ones. Saved, those would be written back over the patch.
+    const seen = this.baselinesOf([uuid]);
+    if (!(await this.writePatch(uuid, ops, options?.where))) return null;
+    // The result cache can't tell which cached queries the new values move the record into or out of.
     this.cache.invalidateResults();
-    this.cache.deleteInstance(uuid);
+    await this.catchUp(seen);
     return this.get(uuid);
+  }
+
+  /** The cached instances among `uuids`, each with its write baseline as it stands before a write. */
+  private baselinesOf(uuids: Uuid[]): Map<Uuid, JsonObject | undefined> {
+    const seen = new Map<Uuid, JsonObject | undefined>();
+    for (const uuid of uuids) if (this.cache.getInstance(uuid)) seen.set(uuid, this.cache.getBaseline(uuid));
+    return seen;
+  }
+
+  /**
+   * After a write made here, bring the cached instances in `seen` up to the store. The write's change
+   * event has normally done it already: it moved the baseline (see the change-feed handler). A feed that
+   * reports later than the write resolves (a remote store's) hasn't, and the instance would keep the old
+   * values: those are read back from the store and merged the same way. An instance with no baseline to
+   * merge from is dropped from the identity map, so the next read loads it afresh.
+   */
+  private async catchUp(seen: Map<Uuid, JsonObject | undefined>): Promise<void> {
+    const behind = [...seen].filter(([uuid, was]) => this.cache.getInstance(uuid) && this.cache.getBaseline(uuid) === was).map(([uuid]) => uuid);
+    if (!behind.length) return;
+    const plan: QueryPlan = { model: this.modelName, where: inList("uuid", behind).serialize(), order: [], paging: { start: 0 } };
+    const rows = new Map((await this.backend.query(plan, this.ctx)).map((row) => [String(row.uuid), row]));
+    for (const uuid of behind) {
+      const instance = this.cache.getInstance(uuid) as Record_ | undefined;
+      const was = this.cache.getBaseline(uuid);
+      // Moved on meanwhile (a late event arrived), or gone from the cache: nothing to do.
+      if (!instance || was !== seen.get(uuid)) continue;
+      const row = rows.get(uuid);
+      if (!row || !was) {
+        this.cache.deleteInstance(uuid);
+        continue;
+      }
+      this.adoptCommitted(instance, was, row);
+      this.cache.setBaseline(uuid, row);
+    }
   }
 
   /** Write one record's patch (see `patch`); resolves whether a record changed. */
@@ -733,6 +782,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
 
     let uuids: Uuid[];
+    let seen = new Map<Uuid, JsonObject | undefined>();
     let changed = 0;
     // A native update whose computed `integer()` value would leave the safe range for some matched row
     // can't refuse it in the store: such a patch takes the checked path, which refuses the whole patch.
@@ -747,8 +797,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // matching set between the pre-query and the update, so `uuids.length` may be stale (and a row a
       // concurrent write moves out of the safe range is left unpatched by the guard, not overflowed).
       uuids = await this.backend.queryUuids(plan, this.ctx);
-      // Out of the identity map before the write, as in `patch`: instances handed out earlier stay as they were.
-      for (const uuid of uuids) this.cache.deleteInstance(uuid);
+      seen = this.baselinesOf(uuids);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
       if (uuids.length) changed = await this.backend.patchMany(this.modelName, where, ops, this.ctx);
     } else {
@@ -759,7 +808,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.checkComputed(row, ops);
       }
       uuids = rows.map((row) => String(row.uuid));
-      for (const uuid of uuids) this.cache.deleteInstance(uuid);
+      seen = this.baselinesOf(uuids);
       for (const row of rows) {
         this.backend.save(this.modelName, row, this.ctx);
       }
@@ -768,7 +817,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
 
     this.cache.invalidateResults();
-    for (const uuid of uuids) this.cache.deleteInstance(uuid);
+    // As in `patch`: the cached instances take the patched values, and stay the records' instances.
+    await this.catchUp(seen);
     return changed;
   }
 
@@ -1034,6 +1084,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return this.execute(substitutePlan({ ...plan, where: pre.node }, this.mirrors)); // relational: not result-cached
     }
 
+    if (this.readThrough) return this.execute(substitutePlan(plan, this.mirrors));
     const hash = planHash(plan);
     const cached = this.cache.getResult(hash);
     if (cached) return cached;
@@ -1141,7 +1192,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const rows = await this.backend.query(plan, this.ctx);
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
-    const instances = rows.map((row) => this.materialize(row));
+    const instances = rows.map((row) => this.materialize(row, this.readThrough));
     await this.loadRelationsForBatch(instances, rows);
     return instances as InferModel<P>[];
   }
@@ -1402,15 +1453,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * relation pointing back at an instance already being loaded resolves from the cache instead of
    * recursing forever. On a soft-delete model, deleted rows are excluded by default (both from the
    * backend query and a cached-but-deleted instance) unless `includeDeleted` is set.
+   *
+   * `refresh` reads the cached ones from the store too, into the same instances (see `materialize`), and
+   * drops from the identity map any the store no longer returns.
    */
-  private async loadMany(uuids: Uuid[], options?: ReadOptions): Promise<Record_[]> {
+  private async loadMany(uuids: Uuid[], options?: ReadOptions & { refresh?: boolean }): Promise<Record_[]> {
     if (uuids.length === 0) return [];
 
     const resolved = new Map<Uuid, Record_>();
     const missing: Uuid[] = [];
     for (const uuid of uuids) {
       const cached = this.cache.getInstance(uuid) as Record_ | undefined;
-      if (cached) {
+      if (cached && options?.refresh) {
+        missing.push(uuid);
+      } else if (cached) {
         if (this.softDelete && !options?.includeDeleted && cached[this.softDelete.field] != null) continue; // deleted → excluded
         resolved.set(uuid, cached);
       } else missing.push(uuid);
@@ -1420,9 +1476,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (this.mirrors.size > 0) await this.windows?.ready;
       const where = this.liveWhere(inList("uuid", missing).serialize(), options?.includeDeleted);
       const rows = await this.backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
-      const created = rows.map((row) => this.materialize(row));
+      const created = rows.map((row) => this.materialize(row, options?.refresh));
       await this.loadRelationsForBatch(created, rows);
       for (const instance of created) resolved.set(String(instance.uuid), instance);
+      // Read through: one the store no longer returns (removed, or soft-deleted, elsewhere) isn't served.
+      if (options?.refresh) for (const uuid of missing) if (!resolved.has(uuid)) this.cache.deleteInstance(uuid);
     }
 
     // Preserve the requested order; drop uuids that no longer exist.
@@ -1431,10 +1489,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   // --- (de)serialization ---------------------------------------------------------------------
 
-  /** Build (or refresh) an instance's scalar fields and cache it, without loading relations. */
-  private materialize(row: JsonObject): Record_ {
+  /**
+   * Build (or refresh) an instance's scalar fields and cache it, without loading relations.
+   *
+   * `merge` (a read through, see `readThrough`): read again into a cached instance, a field edited here
+   * and not yet saved keeps the edit, as for a write committed elsewhere (`adoptCommitted`): it no
+   * longer holds what the store held when last read (the baseline). Every other field takes the stored
+   * value. Without it, every field takes the stored value.
+   */
+  private materialize(row: JsonObject, merge = false): Record_ {
     const uuid = String(row.uuid);
     let instance = this.cache.getInstance(uuid) as Record_ | undefined;
+    const was = instance && merge ? this.cache.getBaseline(uuid) : undefined;
     if (!instance) {
       instance = { uuid };
       this.cache.setInstance(uuid, instance as InferModel<P>);
@@ -1447,6 +1513,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar") {
         const value = this.storedValue(row, name);
+        // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
+        // stores null as absent.)
+        if (was && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, was, name, property)) {
+          delete instance[name];
+          continue;
+        }
+        if (was && this.editedSince(instance, was, name, property)) continue;
         if (value !== undefined) instance[name] = property.decode(value);
       } else if (property.kind === "computed") {
         continue; // derived below, after all scalars are decoded
@@ -1817,25 +1890,40 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) this.syncMirrors(instance);
     this.enforceScalars(instance);
     const uuid = instance.uuid as Uuid;
+    const target = this.writeTarget();
     this.cache.setInstance(uuid, instance as InferModel<P>);
-    this.pending.add(this.holder, uuid); // dropped from the identity map again if its flush fails
+    target.pending.add(this.holder, uuid); // dropped from the identity map again if its flush fails
     this.maintainInverse(instance, visited);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
       this.windows.hold(instance, () => {
         if (this.mirrors.size > 0) this.syncMirrors(instance);
-        this.write(instance, insert);
+        this.write(instance, target.backend, insert);
       });
       return;
     }
-    this.write(instance, insert);
+    this.write(instance, target.backend, insert);
   }
 
-  private write(instance: Record_, insert?: InsertMode): void {
+  private write(instance: Record_, backend: Backend, insert?: InsertMode): void {
     const uuid = instance.uuid as Uuid;
     const record = this.serialize(instance);
-    this.backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
+    backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
+  }
+
+  /**
+   * The transaction of this repository's manager that the calling code runs inside, if this is one of
+   * the manager's own (outer) repositories. Its writes join that transaction: committed with it, or
+   * dropped when it rolls back. A transaction scope's repositories already write into theirs.
+   */
+  private joined(): ActiveTransaction | undefined {
+    return this.scoped ? undefined : txContext.current(this.txState);
+  }
+
+  /** Where a write queued now goes, and the tracker that records the instance it carries. */
+  private writeTarget(): { backend: Backend; pending: PendingWrites } {
+    return this.joined() ?? { backend: this.backend, pending: this.pending };
   }
 
   /**

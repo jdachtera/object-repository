@@ -178,7 +178,9 @@ export class SqlBackend
       joins: false,
       transactions: typeof executor.transaction === "function",
       transactionalDdl: dialect.name !== "mysql", // MySQL commits implicitly on DDL
-      changeFeed: true
+      changeFeed: true,
+      // A database server: other app instances write to it too, and nothing here hears of their writes.
+      sharedStore: true
     };
   }
 
@@ -924,9 +926,9 @@ export class SqlBackend
   /**
    * Run `fn` inside one real DB transaction, handing it a tx-scoped backend bound to the same
    * checked-out connection. Reads `fn` issues on that scoped backend see writes it has already
-   * persisted (uncommitted) — true interactive isolation. Any writes queued on *this* (outer) backend
-   * during `fn` are folded into the same transaction and flushed once, so a mixed unit still commits
-   * atomically. `fn` returning commits; throwing rolls back, discards the outer queue, and re-throws.
+   * persisted (uncommitted) — true interactive isolation. Writes queued on *this* (outer) backend
+   * are not part of it: they wait for their own `persist()`. `fn` returning commits; throwing rolls
+   * back and re-throws.
    */
   async transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
@@ -950,46 +952,22 @@ export class SqlBackend
       return result;
     }
     let scoped: SqlBackend | undefined;
-    try {
-      const result = await this.exec.transaction(async (txExec) => {
-        scoped = this.forTransaction(txExec);
-        // Writes queued here before the transaction began go first: `fn` may persist its own through the
-        // scope, and folding the older ones in only at the end would let them land after — overwriting,
-        // say, a newer migration marker with the stale one queued before it.
-        const earlierSaves = new Set(this.saveQueue);
-        const earlierRemoves = new Set(this.removeQueue);
-        scoped.saveQueue.push(...this.saveQueue);
-        scoped.removeQueue.push(...this.removeQueue);
-        this.saveQueue = [];
-        this.removeQueue = [];
-        const result = await fn(scoped);
-        // Fold in writes queued on the outer backend meanwhile (repos not obtained from the tx scope) so
-        // the whole unit commits together — after the earlier ones still queued, which they may
-        // supersede, and ahead of the scope's own — then flush once on the tx connection.
-        const after = <T,>(queue: T[], earlier: Set<T>): number => {
-          let index = 0;
-          while (index < queue.length && earlier.has(queue[index]!)) index++;
-          return index;
-        };
-        scoped.saveQueue.splice(after(scoped.saveQueue, earlierSaves), 0, ...this.saveQueue);
-        scoped.removeQueue.splice(after(scoped.removeQueue, earlierRemoves), 0, ...this.removeQueue);
-        this.saveQueue = [];
-        this.removeQueue = [];
-        await scoped.persist(ctx);
-        return result;
-      });
-      // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
-      // model) is now true of the database, so this backend must stop encoding against the old one.
-      // And what it wrote is now stored: only now do this backend's listeners hear of it.
-      if (scoped) {
-        this.adoptSchema(scoped);
-        for (const event of scoped.held ?? []) this.emit(event);
-      }
+    // Writes queued on this (outer) backend, before the transaction or while it runs, are not its: they
+    // belong to whoever queued them, and go out with their own persist() whether it commits or not.
+    const result = await this.exec.transaction(async (txExec) => {
+      scoped = this.forTransaction(txExec);
+      const result = await fn(scoped);
+      await scoped.persist(ctx);
       return result;
-    } catch (error) {
-      this.discardPending();
-      throw error;
+    });
+    // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
+    // model) is now true of the database, so this backend must stop encoding against the old one.
+    // And what it wrote is now stored: only now do this backend's listeners hear of it.
+    if (scoped) {
+      this.adoptSchema(scoped);
+      for (const event of scoped.held ?? []) this.emit(event);
     }
+    return result;
   }
 
   /**

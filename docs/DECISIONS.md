@@ -5,7 +5,7 @@ Decisions on the open questions raised by [OPEN_BUGS.md](OPEN_BUGS.md),
 says what was decided and which bugs or gaps it settles. Where a decision changes behaviour, the change
 goes into [UPGRADING.md](UPGRADING.md) when it is built.
 
-## 1. Transaction scope (R1, R2)
+## 1. Transaction scope (R1, R2) — built
 
 A transaction covers the code running inside the `orm.transaction(fn)` callback, tracked with
 `AsyncLocalStorage`. It does not cover the whole manager.
@@ -17,16 +17,17 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
 - Where `AsyncLocalStorage` is unavailable (IndexedDB in a browser), the scope falls back to the whole
   manager, and this is documented.
 
-## 2. `patch()` and the identity map (R3)
+## 2. `patch()` and the identity map (R3) — built
 
 `patch()` no longer evicts the cached instance. The committed values are applied to the cached instance
 in place, as for every other committed write, and unsaved local edits are kept. An instance held before a
 `patch()` therefore shows the patched values afterwards.
 
-## 3. Caches over a shared database (cross-process staleness)
+## 3. Caches over a shared database (cross-process staleness) — built
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
-object identity. IndexedDB and in-memory keep caching. Caching on the shared engines can come back later
+object identity (and fields edited here and not yet saved). IndexedDB, SQLite and in-memory keep
+caching; `readThrough` on the manager overrides the default either way. Caching on the shared engines can come back later
 as an opt-in, driven by a cross-process feed (LISTEN/NOTIFY, change streams). This flips the pins
 osticket-1 and zammad-12.
 

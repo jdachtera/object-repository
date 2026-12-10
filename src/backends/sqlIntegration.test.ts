@@ -634,17 +634,20 @@ describe("Postgres (real engine)", () => {
       { uuid: "u2", fullName: "Bo" } // in its column, not the overflow
     ]);
   });
-  it("a transaction keeps the order of writes queued before and during it", async () => {
+  it("a transaction leaves writes queued on the outer backend, before and during it, to their own persist", async () => {
     if (!pool) return;
     await pool.query(`DROP TABLE IF EXISTS "txorder_pg"`);
     const backend = new PostgresBackend(pool);
     await backend.registerModel("txorder_pg", [], [{ name: "v", type: "integer" }]);
+    const read = async () => (await pool!.query(`SELECT "v" FROM "txorder_pg" WHERE "uuid" = 'x'`)).rows.map((row: { v: string }) => Number(row.v));
     backend.save("txorder_pg", { uuid: "x", v: 1 }, ctx); // queued before
     await backend.transaction(async () => {
       backend.save("txorder_pg", { uuid: "x", v: 2 }, ctx); // the outer backend again, meanwhile
     }, ctx);
-    const { rows } = await pool.query(`SELECT "v" FROM "txorder_pg" WHERE "uuid" = 'x'`);
-    expect(rows.map((row: { v: string }) => Number(row.v))).toEqual([2]);
+    expect(await read()).toEqual([]);
+    await expect(backend.transaction(async () => Promise.reject(new Error("rolled back")), ctx)).rejects.toThrow("rolled back");
+    await backend.persist(ctx); // both, in the order queued
+    expect(await read()).toEqual([2]);
   });
 });
 

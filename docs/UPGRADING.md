@@ -176,9 +176,27 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **A layer that checks writes as they are queued sees batched transaction writes at commit.** For a
   `PolicyBackend` write rule or a `HooksBackend` `beforeSave`, a refused `tx` write now fails the whole
   transaction (nothing is stored) instead of throwing at the `save()` call.
-- **Outer-repository writes inside the callback still go on the backend's shared queue.** They commit
-  with the transaction or are discarded with it. An outer `persist()` inside the callback still commits
-  immediately. Write through `tx.repository()` where requests run concurrently.
+- **A transaction covers the code inside its callback, not the whole manager.** The callback runs in an
+  `AsyncLocalStorage` context, followed through every `await`. Writes made through the *outer*
+  repositories inside it join the transaction, as if made through `tx.repository()`: they commit with it
+  or roll back with it, and an outer `persist()` there writes nothing until the transaction ends on the
+  batching engines (on Postgres/MySQL it writes on the transaction's connection). Reads through the outer
+  repositories still see only committed data. Code outside the callback is untouched:
+  - a throwing transaction no longer discards writes another request (or the same caller, before the
+    transaction) queued and hasn't persisted. Before, it dropped the backend's whole queue, and the other
+    request's `persist()` then resolved as if its writes were stored;
+  - a commit on the batching engines flushes the transaction's own writes only. Writes other callers
+    queued are set aside for the flush and queued again in their order, so they go out with their own
+    `persist()`. A `HooksBackend` `beforeSave` or `PolicyBackend` write rule sees such a write a second
+    time when it is queued again;
+  - `patch()`, `patchWhere()`, `upsert()` and `create()` from other requests run while a transaction is
+    open. Before, any open transaction made them throw on every request. Inside the callback they are
+    still refused on outer repositories: call them on `tx.repository()`.
+
+  `AsyncLocalStorage` is found at run time through `process.getBuiltinModule` (Node 20.16+, 22.3+; Deno
+  and Bun provide it too) or a global `AsyncLocalStorage`. Without it (a browser, an older Node), the
+  transaction can't tell its own code from a concurrent caller's, and behaves as before: outer writes go on the shared queue and commit with the transaction, a
+  throw discards that queue, and outer `patch()`/`upsert()`/`create()` are refused while it is open.
 - **Postgres and MySQL interactive transactions hold their change events until commit.** Outer
   repositories, `liveQuery` listeners and `BackendAdapter` subscribers hear about writes made inside the
   transaction only once it commits, and never if it rolls back. Before, they heard at the mid-callback
@@ -192,8 +210,24 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `tx.repository()`, a second manager on the same backend, sync, and the native `patch`/`patchWhere`/
   `upsert` of SQLite and Mongo, which now emit change events (see [SQLite / D1](#sqlite--d1) and
   [Mongo](#mongo)). The fields you haven't edited locally take the committed values, in place. Code that
-  kept a loaded instance as an unchanging "before" snapshot across such a write should copy it. `patch()`
-  and `patchWhere()` still return a fresh instance and leave ones returned earlier untouched.
+  kept a loaded instance as an unchanging "before" snapshot across such a write should copy it.
+- **`patch()` and `patchWhere()` update the cached instance in place.** They used to drop it from the
+  identity map and hand back a fresh one, so an instance reached through a relation (or held from an
+  earlier read) kept the old values, and saving it wrote them back over the patch. Now the record keeps
+  its one instance: it takes the patched values, a field you edited and haven't saved keeps your edit, and
+  `patch()` returns that same instance. Code that kept the instance from before a patch as the "before"
+  image, or read a field of a `patch()` result after a later patch, sees the newer values: copy what you
+  need first. The Mongo compatibility layer's `findOneAndUpdate(…, { returnDocument: "before" })` returns
+  a copy.
+- **Over Postgres, MySQL and Mongo, `get()` and `list()` read through to the store.** The caches only
+  hear this process's writes, so a second app instance on the same database used to keep serving rows
+  the first had changed (`list()` its cached result, `get()` its cached instance) for the life of the
+  repository. Now every `get()`, `getMany()` and `list()` on those engines asks the store, and the records
+  it returns update the cached instances in place: object identity stays, and a field edited here and not
+  yet saved keeps the edit. Records reached through a relation are still served from the identity map once
+  loaded. This costs a query per read that used to be a cache hit. `new RepositoryManager({ readThrough:
+  false })` keeps the caches (one process only, or staleness you accept); `readThrough: true` reads
+  through on any store. A backend opts in with the new `capabilities.sharedStore`.
 
 ### Upsert and patch
 
@@ -821,6 +855,13 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Custom backends and dialects
 
+- **`SqlBackend.transaction()` leaves the outer queue alone.** Writes queued on the backend itself, before
+  the transaction or while it runs, are no longer folded into it (and committed or rolled back with it):
+  they wait for their own `persist()`. Write through the backend `fn` receives.
+- **`Capabilities.sharedStore`** (optional): other processes write to this store and `changes()` doesn't
+  report their writes. The repositories then read `get()`/`list()` through to it (see
+  [Transactions and the identity map](#transactions-and-the-identity-map)). `SqlBackend` and `MongoBackend`
+  set it; a decorator forwards its inner backend's capabilities as before.
 - **`transaction()`, `migrate()` and `rollback()` (and `runMigrations` / `rollbackMigrations`) throw on a
   backend with no interactive `transaction()` that lacks `discardPending()`.** Implement it to drop the
   queued writes, and forward it through any decorator. `changes()` must report every write the backend
