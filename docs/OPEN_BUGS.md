@@ -2,7 +2,7 @@
 
 These were found by an independent review of the fix release in this branch (the commits after `19579fc`, which fixed the bugs the [application fixtures](../src/fixtures/) found). Each area was read by one reviewer and then re-checked by a second agent that tried to refute every finding and reproduced it itself. Only the findings that survived are listed. Fixed entries are removed.
 
-"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Decisions already recorded elsewhere are not repeated here: see [REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md) and the open decisions in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
+"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): R1, R2, R3, L9, V7, SQL-5, L5, V2, SQL-8, V5, M3, M7 and M12 follow it.
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 

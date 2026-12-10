@@ -389,13 +389,14 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
       guarded patches on Postgres/MySQL, and the full-table read behind one uncompilable condition,
       come first.
 - [ ] **Cross-process cache staleness** (a second process's `list()`/`get()` keep serving rows another
-      process changed): an open design decision, pinned as `it.fails` by osticket-1 and zammad-12.
+      process changed), pinned as `it.fails` by osticket-1 and zammad-12. Decided: read through by default on
+      Postgres, MySQL and Mongo ([DECISIONS.md](DECISIONS.md) §3).
 - [ ] **Cloud database compatibility** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4). A MongoBackend
       option to drop the `$type` partial filter on unique indexes (DocumentDB and Firestore's MongoDB
       compatibility reject it), a Turso/libSQL preset, and a way to override `transactionalDdl`
       (CockroachDB).
 - [ ] **DynamoDB backend** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §6). Feasible, about 10–14 weeks to
-      this repository's bar, after the decisions in §6.7. It needs a core capability for the most
+      this repository's bar, after the decisions in §6.7. Deferred until a user needs it ([DECISIONS.md](DECISIONS.md) §8). It needs a core capability for the most
       records one `persist` can commit atomically, so the migration runner and `copyBackend` size
       their pages to fit a 100-action transaction.
 
