@@ -9,7 +9,7 @@ import type {
   PersistResult,
   RawQueryable,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import { isCounting, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
 import { substituteNode } from "../../repository/mirror.ts";
@@ -255,6 +255,20 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   discardPending(): void {
     this.pending = [];
     this.inner.discardPending?.();
+  }
+
+  /**
+   * The writes queued here, already checked as sent (they aren't checked again when put back). Writes
+   * reach the inner backend only from `persist`, which queues and flushes them in one step.
+   */
+  takePending(): PendingQueue {
+    const taken = this.pending;
+    this.pending = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    this.pending = [...(taken as unknown as PendingWrite[]), ...this.pending];
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {

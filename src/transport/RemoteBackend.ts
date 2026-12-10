@@ -8,7 +8,7 @@ import type {
   InsertMode,
   PersistResult,
   PersistedChange,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { AggregatePlan, AggregateResultRow, QueryPlan } from "../core/QueryPlan.ts";
@@ -138,6 +138,19 @@ export class RemoteBackend implements Backend {
   discardPending(): void {
     this.saves = [];
     this.removes = [];
+  }
+
+  takePending(): PendingQueue {
+    const taken = { saves: this.saves, removes: this.removes };
+    this.saves = [];
+    this.removes = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saves = [...saves, ...this.saves];
+    this.removes = [...removes, ...this.removes];
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {

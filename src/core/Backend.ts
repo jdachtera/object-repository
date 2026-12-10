@@ -66,6 +66,24 @@ export interface Backend<_T = JsonObject> {
    */
   discardPending?(): void;
 
+  /**
+   * Take every queued-but-unpersisted write off the queue and return it, as is: nothing runs again
+   * (no hook, no policy check, no new sync version). `restorePending` puts it back. Returns `undefined`
+   * when this backend can't (a decorator over one that can't).
+   *
+   * `RepositoryManager.transaction` uses the pair to commit a write-batching transaction's writes alone:
+   * it takes what other callers queued and haven't persisted, starts the flush of its own writes (which
+   * takes the queue in its first synchronous step), and puts theirs back in the same turn. Without it,
+   * such a commit flushes their writes with its own. A backend whose `persist` takes part of its queue
+   * only after an `await` must not leave that part to be swept up: take it in the first step.
+   */
+  takePending?(): PendingQueue | undefined;
+
+  /**
+   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order.
+   */
+  restorePending?(taken: PendingQueue): void;
+
   // --- reactivity --------------------------------------------------------------------------
 
   /**
@@ -91,6 +109,9 @@ export interface Backend<_T = JsonObject> {
  * `capabilities.insertOnly` is true.
  */
 export type InsertMode = "fail" | "ignore";
+
+/** Writes `Backend.takePending` took off a queue: opaque, handed back to the same backend's `restorePending`. */
+export type PendingQueue = { readonly __pendingQueue: unique symbol };
 
 export interface PersistResult {
   saved: PersistedChange[];

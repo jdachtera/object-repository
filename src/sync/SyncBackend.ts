@@ -5,7 +5,7 @@ import type {
   IndexSpec,
   PersistResult,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
 import { isCounting, isReservedModel, isSchemaAware } from "../core/Backend.ts";
 import type { CountingBackend, MigrationTargeting } from "../core/Backend.ts";
@@ -222,6 +222,23 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.local.discardPending?.();
     this.restoreFieldVersions(this.unflushed);
     this.unflushed = new Map();
+  }
+
+  /** The local queue (stamped records and their outbox entries), as is: nothing is stamped again. */
+  takePending(): PendingQueue | undefined {
+    const local = this.local.takePending?.();
+    if (local === undefined) return undefined;
+    const taken = { local, unflushed: this.unflushed };
+    this.unflushed = new Map();
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { local, unflushed } = taken as unknown as { local: PendingQueue; unflushed: Map<string, Record<string, string> | undefined> };
+    this.local.restorePending?.(local);
+    // The versions from before those writes are the earlier ones.
+    for (const [key, prior] of this.unflushed) if (!unflushed.has(key)) unflushed.set(key, prior);
+    this.unflushed = unflushed;
   }
 
   private restoreFieldVersions(unflushed: Map<string, Record<string, string> | undefined>): void {

@@ -27,6 +27,7 @@ import type {
   MultiPatchingBackend,
   PatchOp,
   PatchingBackend,
+  PendingQueue,
   PersistResult,
   RawQueryable,
   SchemaAwareBackend,
@@ -95,8 +96,22 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
       for (const backend of targets) backend.remove(model, { ...record }, ctx);
     },
     persist: async (ctx): Promise<PersistResult> => {
+      // Every store's queue is claimed now, in the call's first step, as the primary's is: a write queued
+      // while the primary flushes (or put back by a transaction's commit) waits for the next persist
+      // instead of reaching a secondary ahead of the primary. If the primary refuses the batch, the
+      // secondaries' copies of it are dropped with it.
+      const claimed = secondaries.map((backend) => backend.takePending?.());
       const result = await primary.persist(ctx); // source of truth for the change feed
-      await fanSecondary((backend) => backend.persist(ctx));
+      await fanSecondary((backend) => {
+        const own = claimed[secondaries.indexOf(backend)];
+        if (own === undefined || !backend.restorePending) return backend.persist(ctx);
+        // Flush exactly what was claimed: whatever was queued since goes back after the flush took it.
+        const later = backend.takePending!();
+        backend.restorePending(own);
+        const flushing = backend.persist(ctx);
+        if (later !== undefined) backend.restorePending(later);
+        return flushing;
+      });
       return result;
     },
 
@@ -108,6 +123,23 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   if (targets.some((backend) => backend.discardPending)) {
     wrapped.discardPending = () => {
       for (const backend of targets) backend.discardPending?.();
+    };
+  }
+
+  // Move the queues out and back (`Backend.takePending`) only where every store can.
+  if (targets.every((backend) => backend.takePending && backend.restorePending)) {
+    wrapped.takePending = () => {
+      const taken = targets.map((backend) => backend.takePending!());
+      if (taken.every((queue) => queue !== undefined)) return taken as unknown as PendingQueue;
+      // One store (a decorator over one that can't) couldn't: put back what the others gave.
+      targets.forEach((backend, i) => {
+        if (taken[i] !== undefined) backend.restorePending!(taken[i]);
+      });
+      return undefined;
+    };
+    wrapped.restorePending = (taken) => {
+      const queues = taken as unknown as PendingQueue[];
+      targets.forEach((backend, i) => backend.restorePending!(queues[i]!));
     };
   }
 

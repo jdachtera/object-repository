@@ -125,6 +125,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * it, and the change feed doesn't report their writes (see `RepositoryManagerOptions.readThrough`).
    */
   private readonly readThrough: boolean;
+  /**
+   * During a read through, each cached instance being read again → the stored record it was last read
+   * from (its baseline before this read), so the relation loading after `materialize` can tell an edit
+   * made here from a change in the store. Cleared once the read has loaded the relations.
+   */
+  private readonly mergeBase = new WeakMap<Record_, JsonObject>();
   /** Writes queued through the queue this repository shares with its siblings, not yet flushed. */
   private readonly pending: PendingWrites;
   /** This repository's identity map, as the pending-write tracker drops from it. */
@@ -652,6 +658,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this.get(uuid);
   }
 
+  /** Whether a write to `uuid` is queued here (by this repository's queue, or its transaction's) and not yet stored. */
+  private hasQueuedWrite(uuid: Uuid): boolean {
+    return this.pending.has(this.holder, uuid) || (this.joined()?.pending.has(this.holder, uuid) ?? false);
+  }
+
   /** The cached instances among `uuids`, each with its write baseline as it stands before a write. */
   private baselinesOf(uuids: Uuid[]): Map<Uuid, JsonObject | undefined> {
     const seen = new Map<Uuid, JsonObject | undefined>();
@@ -1084,7 +1095,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return this.execute(substitutePlan({ ...plan, where: pre.node }, this.mirrors)); // relational: not result-cached
     }
 
-    if (this.readThrough) return this.execute(substitutePlan(plan, this.mirrors));
+    if (this.readThrough) {
+      const read = await this.execute(substitutePlan(plan, this.mirrors));
+      // A record removed here and not yet persisted is still live in the store; it isn't served.
+      if (!this.softDelete || options?.includeDeleted) return read;
+      return read.filter((instance) => (instance as Record_)[this.softDelete!.field] == null);
+    }
     const hash = planHash(plan);
     const cached = this.cache.getResult(hash);
     if (cached) return cached;
@@ -1193,7 +1209,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
     const instances = rows.map((row) => this.materialize(row, this.readThrough));
-    await this.loadRelationsForBatch(instances, rows);
+    try {
+      await this.loadRelationsForBatch(instances, rows);
+    } finally {
+      for (const instance of instances) this.mergeBase.delete(instance);
+    }
     return instances as InferModel<P>[];
   }
 
@@ -1464,7 +1484,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const missing: Uuid[] = [];
     for (const uuid of uuids) {
       const cached = this.cache.getInstance(uuid) as Record_ | undefined;
-      if (cached && options?.refresh) {
+      // A read through asks the store, except for an instance with a write queued here and not yet
+      // persisted (a save before its persist(), a remove): the store doesn't hold that yet.
+      if (cached && options?.refresh && !this.hasQueuedWrite(uuid)) {
         missing.push(uuid);
       } else if (cached) {
         if (this.softDelete && !options?.includeDeleted && cached[this.softDelete.field] != null) continue; // deleted → excluded
@@ -1477,10 +1499,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const where = this.liveWhere(inList("uuid", missing).serialize(), options?.includeDeleted);
       const rows = await this.backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
       const created = rows.map((row) => this.materialize(row, options?.refresh));
-      await this.loadRelationsForBatch(created, rows);
-      for (const instance of created) resolved.set(String(instance.uuid), instance);
+      try {
+        await this.loadRelationsForBatch(created, rows);
+      } finally {
+        for (const instance of created) this.mergeBase.delete(instance);
+      }
+      for (const instance of created) {
+        // Removed here and not yet persisted (a soft delete stamps the marker): not served.
+        if (this.softDelete && !options?.includeDeleted && instance[this.softDelete.field] != null) continue;
+        resolved.set(String(instance.uuid), instance);
+      }
       // Read through: one the store no longer returns (removed, or soft-deleted, elsewhere) isn't served.
-      if (options?.refresh) for (const uuid of missing) if (!resolved.has(uuid)) this.cache.deleteInstance(uuid);
+      if (options?.refresh) for (const uuid of missing) if (!resolved.has(uuid) && !rows.some((row) => String(row.uuid) === uuid)) this.cache.deleteInstance(uuid);
     }
 
     // Preserve the requested order; drop uuids that no longer exist.
@@ -1501,6 +1531,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = String(row.uuid);
     let instance = this.cache.getInstance(uuid) as Record_ | undefined;
     const was = instance && merge ? this.cache.getBaseline(uuid) : undefined;
+    if (instance && was) this.mergeBase.set(instance, was);
     if (!instance) {
       instance = { uuid };
       this.cache.setInstance(uuid, instance as InferModel<P>);
@@ -1764,6 +1795,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const children: Record_[] = [];
         const childRows: JsonObject[] = [];
         instances.forEach((instance, i) => {
+          if (this.keepsEdit(instance, name, property)) return;
           const nested = rows[i]![name];
           if (isRecord(nested)) {
             const child = target.materialize(nested);
@@ -1780,6 +1812,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const unique = [...new Set(refs.filter((r): r is string => typeof r === "string" && r.length > 0))];
         const byId = indexByUuid(await target.loadMany(unique));
         instances.forEach((instance, i) => {
+          if (this.keepsEdit(instance, name, property)) return;
           const ref = rows[i]![name];
           instance[name] = typeof ref === "string" && ref ? (byId.get(ref) ?? null) : null;
         });
@@ -1792,6 +1825,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const children: Record_[] = [];
       const childRows: JsonObject[] = [];
       instances.forEach((instance, i) => {
+        if (this.keepsEdit(instance, name, property)) return;
         const nested = Array.isArray(rows[i]![name]) ? (rows[i]![name] as JsonObject[]) : [];
         instance[name] = nested.map((child) => {
           const built = target.materialize(child);
@@ -1810,9 +1844,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       });
       const byId = indexByUuid(await target.loadMany([...allRefs]));
       instances.forEach((instance, i) => {
+        if (this.keepsEdit(instance, name, property)) return;
         instance[name] = perInstance[i]!.map((ref) => byId.get(ref)).filter((x): x is Record_ => x !== undefined);
       });
     }
+  }
+
+  /**
+   * A read through into a cached instance (see `materialize`'s `merge`) leaves a relation edited here and
+   * not yet saved as it is, as it leaves such a scalar field.
+   */
+  private keepsEdit(instance: Record_, name: string, property: AnyProperty): boolean {
+    const was = this.mergeBase.get(instance);
+    return was !== undefined && this.editedSince(instance, was, name, property);
   }
 
   /**

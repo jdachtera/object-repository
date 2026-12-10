@@ -8,7 +8,7 @@ import type {
   PersistResult,
   PersistedChange,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
@@ -168,6 +168,19 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   discardPending(): void {
     this.saveQueue = [];
     this.removeQueue = [];
+  }
+
+  takePending(): PendingQueue {
+    const taken = { saves: this.saveQueue, removes: this.removeQueue };
+    this.saveQueue = [];
+    this.removeQueue = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saveQueue = [...saves, ...this.saveQueue];
+    this.removeQueue = [...removes, ...this.removeQueue];
   }
 
   /** Check-and-claim in one synchronous step, so no other caller in this process can interleave. */

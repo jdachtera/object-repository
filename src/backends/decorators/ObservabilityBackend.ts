@@ -128,6 +128,10 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   };
 
   if (backend.discardPending) wrapped.discardPending = () => backend.discardPending!();
+  if (backend.takePending && backend.restorePending) {
+    wrapped.takePending = () => backend.takePending!();
+    wrapped.restorePending = (taken) => backend.restorePending!(taken);
+  }
   (wrapped as Backend & MigrationTargeting).migrationTarget = () => backend;
 
   // Optional capabilities: expose each only when the inner backend has it, so push-down is preserved.

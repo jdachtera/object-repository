@@ -15,6 +15,11 @@ export interface ActiveTransaction {
   backend: Backend;
   /** The tracker of the instances those writes carry, dropped from the identity maps on a rollback. */
   pending: PendingWrites;
+  /**
+   * Set once the callback has returned or thrown. Work it started may still run in its async context
+   * (a timer, a fire-and-forget write): that work is no longer inside the transaction.
+   */
+  closed?: boolean;
 }
 
 interface Storage<T> {
@@ -59,9 +64,32 @@ export const txContext = {
   /** The transaction of `owner` that the calling code runs inside, if any. */
   current(owner: TransactionState): ActiveTransaction | undefined {
     const active = storage?.getStore();
-    return active && active.owner === owner ? active : undefined;
+    return active && active.owner === owner && !active.closed ? active : undefined;
   }
 };
+
+/**
+ * `backend` as a transaction's own repositories use it: once the transaction has ended, every call
+ * throws. A tx-scoped SQL backend's connection has gone back to the pool by then (a write on it could
+ * run inside another request's transaction), and a unit of work's writes would be dropped unseen.
+ */
+export function closedAfter(backend: Backend, active: ActiveTransaction): Backend {
+  return new Proxy(backend, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target) as unknown;
+      if (typeof value !== "function") return value;
+      const method = (value as (...args: unknown[]) => unknown).bind(target);
+      // The repositories subscribe once, when the scope is built, and unsubscribe when it is disposed.
+      if (property === "changes") return method;
+      return (...args: unknown[]) => {
+        if (active.closed) {
+          throw new Error(`A transaction's repository (tx.repository(…)) was used after the transaction ended (${String(property)}). Use the outer repository, or start a new transaction.`);
+        }
+        return method(...args);
+      };
+    }
+  });
+}
 
 /** Tests only: run `fn` as a runtime without `AsyncLocalStorage` would. */
 export async function withoutAsyncContext<T>(fn: () => Promise<T>): Promise<T> {

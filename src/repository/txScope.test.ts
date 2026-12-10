@@ -16,6 +16,8 @@
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.ts";
 import { HooksBackend } from "../backends/decorators/HooksBackend.ts";
+import { multiWriteBackend } from "../backends/decorators/MultiWriteBackend.ts";
+import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { integer, text } from "../properties/factories.ts";
 import { eq } from "../expressions/builders.ts";
@@ -201,7 +203,96 @@ describe("a transaction covers its callback, not the manager", () => {
   }
 });
 
+describe("after the transaction ends", () => {
+  for (const engine of every) {
+    describe(engine.name, () => {
+      it("work the callback started and left running is no longer inside it", async (context) => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        const { orm, items } = await boot(backend);
+        items.save(items.createInstance({ uuid: "x", tag: "x", n: 1 }));
+        await items.persist();
+        const held = gate();
+        let background!: Promise<void>;
+        await orm.transaction(async () => {
+          // A fire-and-forget write: it carries the callback's async context past its end.
+          background = (async () => {
+            await held.opened;
+            items.save(items.createInstance({ uuid: "late", tag: "late", n: 1 }));
+            await items.persist();
+            await items.patch("x", { n: 2 });
+          })();
+        });
+        held.open();
+        await background;
+        expect(await stored(backend, "late")).toEqual({ tag: "late", n: 1 });
+        expect(await stored(backend, "x")).toEqual({ tag: "x", n: 2 });
+      });
+
+      it("a transaction's own repository refuses use once it has ended", async (context) => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        const { orm, items } = await boot(backend);
+        let scoped!: typeof items;
+        await orm.transaction(async (tx) => {
+          scoped = tx.repository<typeof items>("zztxs_items");
+        });
+        expect(() => scoped.save(items.createInstance({ uuid: "s", tag: "s", n: 1 }))).toThrow(/after the transaction ended/);
+        await expect(scoped.get("never-loaded")).rejects.toThrow(/after the transaction ended/);
+      });
+    });
+  }
+});
+
 describe("a commit's flush on a write-batching backend", () => {
+  it("keeps writes queued on the backend directly, and through another manager over a decorator", async () => {
+    const store = new InMemoryBackend();
+    const { orm, items } = await boot(store);
+    const other = define(new RepositoryManager({ backend: new HooksBackend(store, {}) }));
+    store.save("zztxs_items", { uuid: "d", tag: "direct", n: 1 }, SYSTEM_CONTEXT);
+    other.save(other.createInstance({ uuid: "o", tag: "other", n: 1 }));
+    items.save(items.createInstance({ uuid: "b", tag: "b", n: 1 }));
+    await orm.transaction(async (tx) => tx.repository<typeof items>("zztxs_items").save(items.createInstance({ uuid: "t", tag: "t", n: 0 })));
+    expect(await stored(store, "t")).toEqual({ tag: "t", n: 0 });
+    expect(await stored(store, "d")).toBeNull(); // not committed ahead of its own persist
+    await store.persist(SYSTEM_CONTEXT);
+    for (const uuid of ["d", "o", "b"]) expect(await stored(store, uuid)).not.toBeNull();
+  });
+
+  it("doesn't run a hook again on other callers' writes, so it can't fail a commit or stamp twice", async () => {
+    const seen = new Map<string, number>();
+    const backend = new HooksBackend(new InMemoryBackend(), {
+      beforeSave: (_model, record) => {
+        const uuid = String(record.uuid);
+        if (seen.has(uuid)) throw new Error(`already queued: ${uuid}`);
+        seen.set(uuid, 1);
+        record.n = Number(record.n) + 1;
+      }
+    });
+    const { orm, items } = await boot(backend);
+    items.save(items.createInstance({ uuid: "b1", tag: "b1", n: 0 }));
+    items.save(items.createInstance({ uuid: "b2", tag: "b2", n: 0 }));
+    await orm.transaction(async (tx) => tx.repository<typeof items>("zztxs_items").save(items.createInstance({ uuid: "t", tag: "t", n: 0 })));
+    await items.persist();
+    expect(await stored(backend, "t")).toEqual({ tag: "t", n: 1 });
+    expect(await stored(backend, "b1")).toEqual({ tag: "b1", n: 1 });
+    expect(await stored(backend, "b2")).toEqual({ tag: "b2", n: 1 });
+  });
+
+  it("doesn't send another caller's queued write to a multi-write secondary ahead of the primary", async () => {
+    const primary = new InMemoryBackend();
+    const secondary = new InMemoryBackend();
+    const backend = multiWriteBackend({ primary, secondaries: [secondary] });
+    const { orm, items } = await boot(backend);
+    define(new RepositoryManager({ backend: secondary }));
+    items.save(items.createInstance({ uuid: "b", tag: "b", n: 1 }));
+    await orm.transaction(async (tx) => tx.repository<typeof items>("zztxs_items").save(items.createInstance({ uuid: "t", tag: "t", n: 0 })));
+    expect([await stored(primary, "b"), await stored(secondary, "b")]).toEqual([null, null]);
+    expect([await stored(primary, "t"), await stored(secondary, "t")]).toEqual([{ tag: "t", n: 0 }, { tag: "t", n: 0 }]);
+    await items.persist();
+    expect([await stored(primary, "b"), await stored(secondary, "b")]).toEqual([{ tag: "b", n: 1 }, { tag: "b", n: 1 }]);
+  });
+
   it("puts other callers' writes back in their order, ahead of writes queued after", async () => {
     const backend = new InMemoryBackend();
     const { orm, items } = await boot(backend);

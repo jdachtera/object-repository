@@ -34,6 +34,11 @@ export class PendingWrites {
     else this.queued.set(holder, new Set([uuid]));
   }
 
+  /** Whether `holder` has a write to `uuid` queued and not yet confirmed. */
+  has(holder: InstanceHolder, uuid: Uuid): boolean {
+    return this.queued.get(holder)?.has(uuid) ?? false;
+  }
+
   /** The store confirmed a write to `uuid` (its change event): a later failure no longer concerns it. */
   confirm(holder: InstanceHolder, uuid: Uuid): void {
     this.queued.get(holder)?.delete(uuid);

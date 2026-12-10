@@ -18,8 +18,8 @@ import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { OuterQueue, UnitOfWork } from "./unitOfWork.ts";
-import { txContext } from "./txContext.ts";
+import { UnitOfWork } from "./unitOfWork.ts";
+import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 
 /**
  * The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`).
@@ -184,12 +184,6 @@ export class RepositoryManager {
   private openTransactions = 0;
   /** Writes the outer repositories queued on the backend and haven't flushed, so a failed flush can drop them. */
   private readonly pending = new PendingWrites();
-  /**
-   * On a write-batching backend, the outer repositories write through this, so a transaction's commit
-   * can set other callers' queued writes aside and flush its own alone. Null over interactive
-   * transactions, where a transaction has a connection of its own.
-   */
-  private readonly outer: OuterQueue | null;
   /** Whether the repositories read `get()`/`list()` through to the store (see the `readThrough` option). */
   private readonly readThrough: boolean;
   /** Which compatibility windows the store says have closed — read once a model declares one. */
@@ -211,7 +205,6 @@ export class RepositoryManager {
     this.onProvisionError =
       options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
-    this.outer = isTransactional(this.backend) && this.backend.capabilities.transactions ? null : new OuterQueue(this.backend);
     this.ctx = options.context ?? SYSTEM_CONTEXT;
     this.readThrough = options.readThrough ?? this.backend.capabilities.sharedStore === true;
     this.generateId = options.generateId;
@@ -270,7 +263,7 @@ export class RepositoryManager {
     const repository = new Repository<P>(
       config.name,
       typed,
-      this.outer?.view ?? this.backend,
+      this.backend,
       this.ctx,
       (model) => this.registry.get(model),
       config.timestamps ? TIMESTAMP_FIELDS : null,
@@ -370,13 +363,14 @@ export class RepositoryManager {
       let pending: PendingWrites | undefined;
       try {
         return await this.backend.transaction(async (txBackend) => {
-          const scope = this.scopeOver(txBackend);
-          pending = scope.pending;
+          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending: new PendingWrites() };
+          const scope = this.scopeOver(closedAfter(txBackend, active), active.pending);
+          pending = active.pending;
           this.enterTransaction("interactive");
           try {
-            return await txContext.run({ owner: this.txState, mode: "interactive", backend: txBackend, pending: scope.pending }, () => fn(scope.scope));
+            return await txContext.run(active, () => fn(scope.scope));
           } finally {
-            this.leaveTransaction();
+            this.close(active);
             scope.dispose();
           }
         }, this.ctx);
@@ -393,51 +387,54 @@ export class RepositoryManager {
       );
     }
     const unit = new UnitOfWork(this.backend);
-    const scope = this.scopeOver(unit.view);
+    const active: ActiveTransaction = { owner: this.txState, mode: "batching", backend: unit.view, pending: new PendingWrites() };
+    const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");
     let result: T;
     try {
-      result = await txContext.run({ owner: this.txState, mode: "batching", backend: unit.view, pending: scope.pending }, () => fn(scope.scope));
+      result = await txContext.run(active, () => fn(scope.scope));
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      PendingWrites.drop(scope.pending.take());
+      PendingWrites.drop(active.pending.take());
       if (!scoped) {
         // Without the async context, writes made through the outer repositories inside `fn` are on the
         // backend's queue: discard it, and stop serving the instances it carried.
-        (this.outer?.view ?? this.backend).discardPending?.();
+        this.backend.discardPending();
         PendingWrites.drop(this.pending.take());
       }
       throw error;
     } finally {
-      this.leaveTransaction();
+      this.close(active);
       scope.dispose();
     }
-    const taken = scope.pending.take();
-    // Commit. Writes other callers queued and haven't persisted are set aside, so the flush carries the
-    // transaction's writes alone, and are queued again in the same synchronous turn as the flush starts
-    // (it takes the queue in its first step). Without the async context, the writes the outer
-    // repositories made inside `fn` are among them, and commit with the transaction instead.
-    const aside = scoped && this.outer ? this.outer.setAside() : [];
+    const taken = active.pending.take();
     if (!scoped) {
+      // Without the async context, the writes the outer repositories made inside `fn` are on the
+      // backend's queue, and commit with the transaction.
       for (const [holder, uuids] of this.pending.take()) {
         const into = taken.get(holder);
         if (into) uuids.forEach((uuid) => into.add(uuid));
         else taken.set(holder, uuids);
       }
     }
+    // Commit. Writes other callers queued and haven't persisted are taken off the queue as they are
+    // (nothing runs again: see `Backend.takePending`), so the flush carries the transaction's writes
+    // alone, and put back in the same synchronous turn as the flush starts: it takes the queue in its
+    // first step. A backend that can't do that flushes them with the transaction's.
+    const others = scoped ? this.backend.takePending?.() : undefined;
     let flushing: Promise<unknown>;
     try {
       try {
         unit.replay();
-        flushing = (this.outer?.view ?? this.backend).persist(this.ctx);
+        flushing = this.backend.persist(this.ctx);
       } catch (error) {
         // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
         // whole, so drop what was queued already.
-        (this.outer?.view ?? this.backend).discardPending?.();
+        this.backend.discardPending();
         throw error;
       } finally {
-        this.outer?.restore(aside);
+        if (others !== undefined) this.backend.restorePending?.(others);
       }
       await flushing;
     } catch (error) {
@@ -445,6 +442,15 @@ export class RepositoryManager {
       throw error;
     }
     return result;
+  }
+
+  /**
+   * The transaction's callback has returned or thrown: code it started that runs on (a timer, a
+   * fire-and-forget write) is no longer inside it, and its own backend refuses further use.
+   */
+  private close(active: ActiveTransaction): void {
+    active.closed = true;
+    this.leaveTransaction();
   }
 
   private enterTransaction(mode: TransactionMode): void {
@@ -462,12 +468,11 @@ export class RepositoryManager {
    * repositories `fn` reads and writes through, over a unit of work the batching ones. `dispose()`
    * unsubscribes them from the change feed once the transaction ends (they're single-use).
    */
-  private scopeOver(backend: Backend): { scope: TransactionScope; pending: PendingWrites; dispose: () => void } {
+  private scopeOver(backend: Backend, pending: PendingWrites): { scope: TransactionScope; dispose: () => void } {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const registry = new Map<string, Repository<any>>();
     const resolve = (model: string) => registry.get(model);
     // The scope's repositories write through their own queue (the tx connection's, or the unit's).
-    const pending = new PendingWrites();
     for (const [name, def] of this.defs) {
       registry.set(
         name,
@@ -482,7 +487,7 @@ export class RepositoryManager {
         return repository as unknown as R;
       }
     };
-    return { scope, pending, dispose: () => registry.forEach((repository) => repository.dispose()) };
+    return { scope, dispose: () => registry.forEach((repository) => repository.dispose()) };
   }
 
   /**
@@ -550,7 +555,7 @@ export class RepositoryManager {
     await this.windows.release();
     const taken = this.pending.take();
     try {
-      await (this.outer?.view ?? this.backend).persist(this.ctx);
+      await this.backend.persist(this.ctx);
     } catch (error) {
       PendingWrites.drop(taken);
       throw error;

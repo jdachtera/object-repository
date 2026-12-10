@@ -186,12 +186,17 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
     transaction) queued and hasn't persisted. Before, it dropped the backend's whole queue, and the other
     request's `persist()` then resolved as if its writes were stored;
   - a commit on the batching engines flushes the transaction's own writes only. Writes other callers
-    queued are set aside for the flush and queued again in their order, so they go out with their own
-    `persist()`. A `HooksBackend` `beforeSave` or `PolicyBackend` write rule sees such a write a second
-    time when it is queued again;
+    queued and haven't persisted (through any repository, another manager, or the backend directly) are
+    taken off the queue as they are for the flush and put back in their order (`Backend.takePending`), so
+    they go out with their own `persist()`; no hook or policy check runs on them again. A backend that
+    can't move its queue that way still flushes them with the transaction;
   - `patch()`, `patchWhere()`, `upsert()` and `create()` from other requests run while a transaction is
     open. Before, any open transaction made them throw on every request. Inside the callback they are
-    still refused on outer repositories: call them on `tx.repository()`.
+    still refused on outer repositories: call them on `tx.repository()`;
+  - work the callback starts and leaves running (a timer, a fire-and-forget write) is no longer inside the
+    transaction once the callback has returned or thrown: its writes go to the outer queue as usual. A
+    `tx.repository()` used after the transaction has ended throws, rather than writing to a unit of work
+    that is gone or, on Postgres/MySQL, to a connection back in the pool.
 
   `AsyncLocalStorage` is found at run time through `process.getBuiltinModule` (Node 20.16+, 22.3+; Deno
   and Bun provide it too) or a global `AsyncLocalStorage`. Without it (a browser, an older Node), the
@@ -223,8 +228,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   hear this process's writes, so a second app instance on the same database used to keep serving rows
   the first had changed (`list()` its cached result, `get()` its cached instance) for the life of the
   repository. Now every `get()`, `getMany()` and `list()` on those engines asks the store, and the records
-  it returns update the cached instances in place: object identity stays, and a field edited here and not
-  yet saved keeps the edit. Records reached through a relation are still served from the identity map once
+  it returns update the cached instances in place: object identity stays, and a field or relation edited
+  here and not yet saved keeps the edit. A record with a write queued here and not yet persisted (a
+  `save()` before its `persist()`) is served from the cache, and one removed here is not served. Records reached through a relation are still served from the identity map once
   loaded. This costs a query per read that used to be a cache hit. `new RepositoryManager({ readThrough:
   false })` keeps the caches (one process only, or staleness you accept); `readThrough: true` reads
   through on any store. A backend opts in with the new `capabilities.sharedStore`.
@@ -858,6 +864,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **`SqlBackend.transaction()` leaves the outer queue alone.** Writes queued on the backend itself, before
   the transaction or while it runs, are no longer folded into it (and committed or rolled back with it):
   they wait for their own `persist()`. Write through the backend `fn` receives.
+- **`Backend.takePending()` / `restorePending()`** (optional): move the queued writes off the queue and
+  back, as they are. The in-memory, SQLite/D1, IndexedDB, Mongo, SQL, Remote and Sync backends implement
+  them, and `HooksBackend`, `PolicyBackend`, `ObservabilityBackend` and `multiWriteBackend` forward them.
+  A custom batching backend should implement them, or a transaction's commit flushes other callers'
+  queued writes with its own.
+- **`multiWriteBackend` claims every store's queue when `persist()` starts.** A write queued while the
+  primary flushes waits for the next persist instead of reaching the secondaries first; if the primary
+  refuses the batch, the secondaries' copies of it are dropped too (they used to stay queued and reach the
+  secondaries on the next persist).
 - **`Capabilities.sharedStore`** (optional): other processes write to this store and `changes()` doesn't
   report their writes. The repositories then read `get()`/`list()` through to it (see
   [Transactions and the identity map](#transactions-and-the-identity-map)). `SqlBackend` and `MongoBackend`
