@@ -11,6 +11,9 @@ export function compareJson(left: JsonValue | undefined, comparator: Comparator,
   // form (epoch ms), so it equates and orders by time, against another Date or a number, as filters do.
   if ((left as unknown) instanceof Date) left = (left as unknown as Date).getTime();
   if ((right as unknown) instanceof Date) right = (right as unknown as Date).getTime();
+  // Arrays and objects have no order: an ordering comparison with one on either side never holds, as a
+  // comparison across types doesn't (only `=`/`!=` compare them, whole-value).
+  if (comparator !== "=" && comparator !== "!=" && (isComposite(left) || isComposite(right))) return false;
   switch (comparator) {
     case "=":
       return jsonEqual(left, right);
@@ -25,6 +28,11 @@ export function compareJson(left: JsonValue | undefined, comparator: Comparator,
     case "<=":
       return jsonEqual(left, right) || relate(left, right) < 0;
   }
+}
+
+/** An array or object (not null): a value with no order. */
+function isComposite(value: JsonValue | undefined): boolean {
+  return typeof value === "object" && value !== null;
 }
 
 /**

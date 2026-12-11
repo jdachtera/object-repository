@@ -1,5 +1,6 @@
-// SQL-8: a value-expression comparison (field() form) with a mistyped literal or mixed column types is coerced
-// on Postgres/pg-mem/MySQL (or refused by Postgres) where the reference never matches. Compared with InMemory.
+// A value-expression comparison (the field() form) with a mistyped literal, or between columns of different
+// stored types, gets the reference's answer (SQL-8): it used to be coerced on Postgres, pg-mem and MySQL, or
+// refused by Postgres, where the reference never matches. Compared with InMemory.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";

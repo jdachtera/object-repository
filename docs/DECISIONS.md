@@ -31,11 +31,11 @@ caching; `readThrough` on the manager overrides the default either way. Caching 
 as an opt-in, driven by a cross-process feed (LISTEN/NOTIFY, change streams). This flips the pins
 osticket-1 and zammad-12.
 
-## 4. The reference is the spec for values
+## 4. The reference is the spec for values — built
 
 The in-memory reference defines every query's answer. Where an engine's native semantics differ (SQL's
 three-valued logic included), the engine is changed to match, and each change is noted in UPGRADING.
-This settles SQL-5, L5, V2, SQL-8, V5 and the like. Within it:
+This settles SQL-5, L5, V2, SQL-8, V5, SQL-12, V3, SQL-4, L9 and V7. Within it:
 
 - **Arrays and objects have no order (L9).** An ordering comparison (`lt`, `lte`, `gt`, `gte`,
   `between`) with an array or object on either side matches nothing on every engine, like a comparison

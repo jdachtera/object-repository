@@ -385,7 +385,7 @@ describe("the physical index carries the predicate", () => {
     const db = new DatabaseSync(":memory:");
     await declare(new SQLiteBackend(db));
     const row = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'pu_items_live_k_idx'").get() as { sql: string };
-    expect(row.sql).toBe(`CREATE UNIQUE INDEX "pu_items_live_k_idx" ON "pu_items" (json_extract(data, '$.k')) WHERE json_extract(data, '$.status') = 'live'`);
+    expect(row.sql).toBe(`CREATE UNIQUE INDEX "pu_items_live_k_idx" ON "pu_items" (json_extract(data, '$.k')) WHERE (json_type(data, '$.status') = 'text' AND json_extract(data, '$.status') = 'live')`);
   });
 
   it("Postgres builds a partial unique index", async (context) => {

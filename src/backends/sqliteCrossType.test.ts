@@ -1,9 +1,8 @@
 /**
- * L5 (verified): SQLite/D1 order values of different types by storage class (INTEGER < TEXT), so a
- * cross-type comparison the reference calls unordered (false) holds or fails wholesale; and because
- * json_extract reads `true` as 1, a boolean equals the number 1 on an untyped field. C41's fold only
- * covers a plain filter on a declared field with a literal comparand. Each case asserts the reference's
- * answer. Fails today: SQLite and D1. IndexedDB passes.
+ * SQLite compares values of different types the way the reference does (L5): not at all. SQLite orders
+ * every TEXT after every number and reads a JSON boolean as 1/0, so on a field whose stored type isn't
+ * fixed (a `scalar()`, a dotted path into an `embedded()`), `gte(x, 1)` matched strings and `eq(x, true)`
+ * matched a stored 1. Each comparison is now held to its comparand's JSON type.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

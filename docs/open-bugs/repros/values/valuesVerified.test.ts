@@ -104,46 +104,6 @@ describe("V1 select(): a comparison between two date() fields (jsonEqual treats 
   );
 });
 
-describe("V2 C41 not folded for value-expression comparisons", () => {
-  // Fails on Postgres, pg-mem, MySQL (2a, 2d, 2e, 2f); SQLite, Mongo, Postgres, pg-mem (2b); SQLite, MySQL, Postgres, pg-mem (2c, 2g).
-  onEveryEngine(engines, "V2a filter eq(field(n), '7')", (b) => ids(b, eq(field("n"), "7")));
-  onEveryEngine(engines, "V2b filter gt(field(label), 9)", (b) => attempt(() => ids(b, gt(field("label"), 9))));
-  onEveryEngine(engines, "V2c filter eq(field(flag), 1)", (b) => attempt(() => ids(b, eq(field("flag"), 1))));
-  onEveryEngine(engines, "V2d patchWhere(eq(field(n), '7'))", async (b) => {
-    const { items } = await seed(b);
-    const n = await items.patchWhere(eq(field("n"), "7"), { label: set("p") } as any);
-    return [n, (await items.all().filter(eq("label", "p")).listUuids()).sort()];
-  });
-  onEveryEngine(engines, "V2e patch guard where eq(field(n), '7')", async (b) => {
-    const { items } = await seed(b);
-    return ((await items.patch("i1", { label: set("q") } as any, { where: eq(field("n"), "7") })) as any)?.label ?? null;
-  });
-  onEveryEngine(engines, "V2f sum(cond(cmp(field(n), '=', '7'), 1, 0))", async (b) => {
-    const { items } = await seed(b);
-    return attempt(() => items.all().aggregate((a: any) => ({ s: a.sum(cond(cmp(field("n"), "=", "7"), 1, 0)) })));
-  });
-  onEveryEngine(engines, "V2g groupByExpr(cmp(field(flag), '=', 1))", (b) => groupKeys(b, cmp(field("flag"), "=", 1)));
-});
-
-describe("V3 a partial unique index whose predicate has a mistyped comparand", () => {
-  // Fails on Postgres, pg-mem, MySQL (they refuse the second row).
-  onEveryEngine(engines, "V3 two rows sharing code where tier = '1' (tier is an integer)", async (b) => {
-    const orm = new RepositoryManager({ backend: b });
-    const rows = orm.define({
-      name: "rvvv_part",
-      properties: { tier: integer(), code: text() },
-      indexes: [{ name: "rvvv_part_code", fields: ["code"], unique: true, where: eq("tier", "1") }]
-    } as any);
-    await orm.ready();
-    rows.save(rows.createInstance({ uuid: "p1", tier: 1, code: "K" } as any));
-    rows.save(rows.createInstance({ uuid: "p2", tier: 1, code: "K" } as any));
-    return attempt(async () => {
-      await rows.persist();
-      return (await rows.all().listUuids()).sort();
-    }).then((r) => (typeof r === "string" ? "refused" : r));
-  });
-});
-
 describe("V4 C44: NUL comparands that still reach Postgres; NUL in a concat key on SQLite", () => {
   // Fails on Postgres (a-g); V4h fails on SQLite (keys cut at NUL) and on Postgres (the known GROUP BY placeholder bug).
   onEveryEngine(engines, "V4a eq('uuid', 'i1\\0')", (b) => attempt(() => ids(b, eq("uuid", "i1\u0000"))));
@@ -162,13 +122,6 @@ describe("V4 C44: NUL comparands that still reach Postgres; NUL in a concat key 
   onEveryEngine(engines, "V4h groupByExpr(concat(field(label), '\\0')) keys", (b) => groupKeys(b, concat(field("label"), "\u0000")));
 });
 
-describe("V5 C41 on SQLite: dotted embedded paths and text matches on a non-text field", () => {
-  // Fails on SQLite only.
-  onEveryEngine(engines, "V5a gt('doc.s', 9)", (b) => ids(b, gt("doc.s", 9)));
-  onEveryEngine(engines, "V5b eq('doc.flag', 1)", (b) => ids(b, eq("doc.flag", 1)));
-  onEveryEngine(engines, "V5c startsWith('n', '7') on an integer", (b) => ids(b, startsWith("n" as any, "7")));
-});
-
 describe("V6 SQLite select(): an absent date() reads as 1970-01-01, a boolean as 1/0", () => {
   // Fails on SQLite only.
   onEveryEngine(engines, "V6 select({ day, flag, nul: cmp(field(day), '=', null) })", async (b) => {
@@ -176,14 +129,6 @@ describe("V6 SQLite select(): an absent date() reads as 1970-01-01, a boolean as
     const rows = await items.all().sort("uuid").select({ day: true, flag: true, nul: cmp(field("day"), "=", null) } as any);
     return rows.map((r: any) => [r.day ?? null, r.flag ?? null, r.nul]);
   });
-});
-
-describe("V7 plain-filter null comparands disagree across engines", () => {
-  // V7a fails on SQLite; V7b-d fail on Mongo.
-  onEveryEngine(engines, "V7a neq('n', null)", (b) => ids(b, neq("n", null)));
-  onEveryEngine(engines, "V7b lte('n', null)", (b) => ids(b, lte("n", null)));
-  onEveryEngine(engines, "V7c gte('n', null)", (b) => ids(b, gte("n", null)));
-  onEveryEngine(engines, "V7d inList('n', [null])", (b) => ids(b, inList("n", [null])));
 });
 
 describe("V8 a date() computed natively past the Date range", () => {

@@ -20,6 +20,7 @@ import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFiel
 import { PendingWrites } from "./pendingWrites.ts";
 import { UnitOfWork } from "./unitOfWork.ts";
 import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
+import { foldMistypedFilter } from "./storedForm.ts";
 
 /**
  * The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`).
@@ -925,7 +926,8 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       sparse: decl.sparse,
       ttlSeconds: decl.ttlSeconds,
       text: decl.text,
-      where: decl.where?.serialize()
+      // A mistyped comparison in the predicate gets the reference's answer, as in a filter.
+      where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
   }
   return specs;

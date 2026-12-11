@@ -34,8 +34,10 @@ export function compileIndexPredicate(node: ExpressionNode, d: SqlDialect, colum
       return { sql: `(${parts.map((p) => p!.sql).join(node.type === "and" ? " AND " : " OR ")})`, params: parts.flatMap((p) => p!.params) };
     }
     case "not": {
+      // Two-valued, as in a filter (`compileWhere`): a row whose inner test is unknown (an absent field)
+      // is inside `not(...)`, as the reference has it.
       const inner = compileIndexPredicate(node.expression, d, columns);
-      return inner && { sql: `NOT (${inner.sql})`, params: inner.params };
+      return inner && { sql: `NOT COALESCE((${inner.sql}), FALSE)`, params: inner.params };
     }
     case "compare":
       if (typeof node.value === "boolean" && (node.comparator === "=" || node.comparator === "!=") && TOP.test(node.property) && columns?.get(node.property) === "boolean") {

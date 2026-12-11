@@ -644,11 +644,24 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   compare(property: string, comparator: Comparator, value: JsonValue): Sql {
     const col = this.column(property);
-    // `!=` also matches a missing field (NULL), like the in-memory reference and Mongo `$ne`; a bare
-    // `col <> ?` drops those rows under SQL 3-valued logic. (Ordering comparators exclude NULL, which
-    // matches the reference too — see `relate`.)
-    if (comparator === "!=") return { sql: `(${col} ${SQL_OP[comparator]} ? OR ${col} IS NULL)`, params: [value] };
-    return { sql: `${col} ${SQL_OP[comparator]} ?`, params: [value] };
+    const type = this.typeColumn(property);
+    // A null comparand, as the reference compares it: equal only to a stored null (never to an absent
+    // field), and unordered, so `<=`/`>=` hold only where `=` does.
+    if (value === null) {
+      if (comparator === "!=") return { sql: `${type} IS NOT 'null'`, params: [] };
+      return comparator === "<" || comparator === ">" ? { sql: "0=1", params: [] } : { sql: `${type} = 'null'`, params: [] };
+    }
+    // The reference compares type-exactly; SQLite orders every TEXT after every number and reads a JSON
+    // boolean as 1/0, so a field whose stored type isn't fixed (a `scalar()`, a dotted path into an
+    // `embedded()`) is held to the comparand's JSON type.
+    const guard = typeGuard(type, value);
+    // `!=` holds for a missing field, a value of another type, or another value of the same type.
+    if (comparator === "!=") {
+      if (guard) return { sql: `NOT COALESCE(${guard} AND ${col} = ?, 0)`, params: [value] };
+      return { sql: `(${col} <> ? OR ${col} IS NULL)`, params: [value] };
+    }
+    const test = `${col} ${SQL_OP[comparator]} ?`;
+    return { sql: guard ? `(${guard} AND ${test})` : test, params: [value] };
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): Sql {
     return compareValues(comparator, left, right);
@@ -668,7 +681,7 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     const hasNull = present.length < values.length;
     const nullTest = `${this.typeColumn(property)} = 'null'`;
     if (present.length === 0) return { sql: nullTest, params: [] };
-    const list = this.listTest(property, "IN", present);
+    const list = this.typedIn(property, present);
     return hasNull ? { sql: `(${list.sql} OR ${nullTest})`, params: list.params } : list;
   }
   nin(property: string, values: JsonValue[]): Sql {
@@ -678,8 +691,30 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     // A list holding null: a stored null is excluded and an absent path is kept (undefined is not null),
     // and the NULL left in `NOT IN` by the null member is gone because it was split out.
     if (present.length === 0) return { sql: `${type} IS NOT 'null'`, params: [] };
-    const list = this.listTest(property, "NOT IN", present);
-    return present.length < values.length ? { sql: `(${type} IS NULL OR (${type} <> 'null' AND ${list.sql}))`, params: list.params } : list;
+    // Not a member: a missing field, a stored null (unless null is in the list), or a value no member
+    // of its JSON type equals.
+    const list = this.typedIn(property, present);
+    const outside = `NOT COALESCE(${list.sql}, 0)`;
+    return present.length < values.length ? { sql: `(${outside} AND ${type} IS NOT 'null')`, params: list.params } : { sql: outside, params: list.params };
+  }
+  /**
+   * `col IN list` over null-free members, each member matched only by a value of its own JSON type: SQLite
+   * reads a JSON boolean as 1/0, so `true` would match a stored 1, and an untyped field holds any type.
+   */
+  private typedIn(property: string, values: JsonValue[]): Sql {
+    const type = this.typeColumn(property);
+    const groups = new Map<string, JsonValue[]>();
+    for (const value of values) {
+      const guard = typeGuard(type, value) ?? "";
+      const members = groups.get(guard);
+      if (members) members.push(value);
+      else groups.set(guard, [value]);
+    }
+    const parts = [...groups].map(([guard, members]) => {
+      const list = this.listTest(property, "IN", members);
+      return guard ? { sql: `(${guard} AND ${list.sql})`, params: list.params } : list;
+    });
+    return parts.length === 1 ? parts[0]! : { sql: `(${parts.map((part) => part.sql).join(" OR ")})`, params: parts.flatMap((part) => part.params) };
   }
   /** `col IN list` / `col NOT IN list` over null-free members; `NOT IN` keeps a missing field, as the reference does. */
   private listTest(property: string, op: "IN" | "NOT IN", values: JsonValue[]): Sql {
@@ -697,7 +732,14 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     };
   }
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): Sql {
-    return { sql: `${this.column(property)} BETWEEN ? AND ?`, params: [lowerEnd, upperEnd] };
+    // Both ends of one JSON type, which the value must have too (see `compare`); otherwise nothing is
+    // between them, as in the reference.
+    const guard = typeGuard(this.typeColumn(property), lowerEnd);
+    if (lowerEnd === null || upperEnd === null || typeof lowerEnd !== typeof upperEnd) {
+      return lowerEnd === null && upperEnd === null ? { sql: `${this.typeColumn(property)} = 'null'`, params: [] } : { sql: "0=1", params: [] };
+    }
+    const test = `${this.column(property)} BETWEEN ? AND ?`;
+    return { sql: guard ? `(${guard} AND ${test})` : test, params: [lowerEnd, upperEnd] };
   }
   exists(property: string, shouldExist: boolean): Sql {
     // `json_type` is NULL only when the path is absent; a stored null yields `'null'`, so this
@@ -720,6 +762,11 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean): Sql {
     const col = this.column(property);
     if (value === "") return { sql: `typeof(${col}) = 'text'`, params: [] }; // empty matches any string
+    // Only a string matches, as in the reference: `instr` would read a number as its text.
+    const match = this.textMatch(col, value, mode, caseInsensitive);
+    return { sql: `(${this.typeColumn(property)} = 'text' AND ${match.sql})`, params: match.params };
+  }
+  private textMatch(col: string, value: string, mode: TextMode, caseInsensitive: boolean): Sql {
     // For case-insensitive, lower BOTH sides: stock SQLite `lower()` is ASCII-only, so it matches the
     // `asciiLower`-folded needle and the in-memory reference. The needle is a bound value (no LIKE
     // wildcards to escape) used with `instr`/`substr` — exact, literal substring matching.
@@ -750,8 +797,9 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     return combine(expressions, "OR", this);
   }
   not(expression: Expression): Sql {
+    // Two-valued, as the reference negates: an inner test that is NULL (an absent field) counts as false.
     const inner = expression.compile(this);
-    return { sql: `NOT (${inner.sql})`, params: inner.params };
+    return { sql: `NOT COALESCE((${inner.sql}), 0)`, params: inner.params };
   }
 }
 
@@ -928,11 +976,11 @@ const SQL_VALUES: ValueVisitor<Sql> = {
   vand: (operands) => boolCombine(operands, "AND", "1"),
   vor: (operands) => boolCombine(operands, "OR", "0"),
   vnot: (operand) => {
-    const inner = operand.compile(SQL_VALUES);
+    const inner = truth(operand.compile(SQL_VALUES));
     return { sql: `(NOT ${inner.sql})`, params: inner.params };
   },
   cond: (test, then, otherwise) => {
-    const parts = [test, then, otherwise].map((expr) => expr.compile(SQL_VALUES));
+    const parts = [truth(test.compile(SQL_VALUES)), then.compile(SQL_VALUES), otherwise.compile(SQL_VALUES)];
     return {
       sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
       params: parts.flatMap((part) => part.params)
@@ -942,7 +990,7 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     const params: JsonValue[] = [];
     const whens = branches
       .map((branch) => {
-        const when = branch.when.compile(SQL_VALUES);
+        const when = truth(branch.when.compile(SQL_VALUES));
         const then = branch.then.compile(SQL_VALUES);
         params.push(...when.params, ...then.params);
         return `WHEN ${when.sql} THEN ${then.sql}`;
@@ -964,9 +1012,35 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Sql {
 }
 
 /** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
+/**
+ * A value as the reference reads it for `cond`/`switch`/`vand`/`vor`/`vnot` (`truthy`): false, null, 0 and
+ * a missing value are false; anything else is true, every string included (SQLite would read 'abc' as 0).
+ * A JSON boolean reads back as 1/0. Two-valued: a NULL is false, never unknown.
+ */
+function truth(value: Sql): Sql {
+  return { sql: `COALESCE(typeof(${value.sql}) = 'text' OR (${value.sql}) <> 0, 0)`, params: [...value.params, ...value.params] };
+}
+
+/**
+ * The test that a stored value (`type`: its `json_type`) has the JSON type of `value`: a number either
+ * integer or real, a boolean true or false. `null` for a null, array or object comparand.
+ */
+function typeGuard(type: string, value: JsonValue): string | null {
+  switch (typeof value) {
+    case "number":
+      return `${type} IN ('integer', 'real')`;
+    case "string":
+      return `${type} = 'text'`;
+    case "boolean":
+      return `${type} IN ('true', 'false')`;
+    default:
+      return null;
+  }
+}
+
 function boolCombine(operands: readonly ValueExpr[], joiner: "AND" | "OR", empty: string): Sql {
   if (operands.length === 0) return { sql: empty, params: [] };
-  const parts = operands.map((operand) => operand.compile(SQL_VALUES));
+  const parts = operands.map((operand) => truth(operand.compile(SQL_VALUES)));
   return { sql: `(${parts.map((part) => part.sql).join(` ${joiner} `)})`, params: parts.flatMap((part) => part.params) };
 }
 

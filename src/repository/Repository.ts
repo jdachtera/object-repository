@@ -3,7 +3,7 @@ import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, is
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { decodeGroupKey, foldMistypedComparand, foldNulComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { isValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -977,6 +977,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty | undefined;
       if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
+      } else if (op.kind === "setExpr") {
+        // A comparison of mistyped values inside it gets the reference's answer.
+        ops[name] = { ...op, value: foldMistypedValue(op.value, this.properties) };
       }
     }
     return ops;
@@ -1137,7 +1140,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]> {
     this.guardAggregate(plan);
-    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    // A comparison of mistyped values in a key or a reduced value gets the reference's answer.
+    const fold = (node: ValueNode) => foldMistypedValue(node, this.properties);
+    plan = {
+      ...plan,
+      where: this.liveWhere(plan.where, options?.includeDeleted),
+      groupBy: plan.groupBy.map(fold),
+      aggregates: plan.aggregates.map((stage) => (stage.value ? { ...stage, value: fold(stage.value) } : stage))
+    };
     const pre = await this.preprocessWhere(plan.where);
     const effective = substituteAggregate(pre.rewritten ? { ...plan, where: pre.node } : plan, this.mirrors);
     const backend = this.backend;
@@ -1183,7 +1193,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async runWindow(plan: WindowPlan, options?: ReadOptions): Promise<InferModel<P>[] | null> {
     this.guardOrder(plan.order);
     if (!isWindowing(this.backend)) return null;
-    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    plan = {
+      ...plan,
+      where: this.liveWhere(plan.where, options?.includeDeleted),
+      partitionBy: plan.partitionBy.map((node) => foldMistypedValue(node, this.properties))
+    };
     const pre = await this.preprocessWhere(plan.where);
     const effective = substituteWindow(pre.rewritten ? { ...plan, where: pre.node } : plan, this.mirrors);
     const rows = await this.backend.window(effective, this.ctx);
@@ -1387,6 +1401,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const folded = foldNulComparand(node, this.properties);
         return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
       }
+      case "expr": {
+        // A comparison between value expressions whose sides have different fixed JSON types.
+        const folded = foldMistypedExpr(node, this.properties);
+        return folded !== node ? { node: folded, rewritten: true } : { node, rewritten: false };
+      }
       case "and":
       case "or": {
         const children = await Promise.all(node.expressions.map((child) => this.preprocessWhere(child)));
@@ -1453,7 +1472,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private foldComparand(node: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
     const type = storedJsonType(this.properties, node.property);
-    const mistyped = type ? foldMistypedComparand(node, type) : null;
+    const mistyped = (type ? foldMistypedComparand(node, type) : null) ?? foldUnorderedComparand(node);
     // Then a comparand holding U+0000, which Postgres can't bind (`foldNulComparand`).
     const rest = mistyped ?? node;
     const nul = rest.type === "compare" || rest.type === "in" || rest.type === "nin" || rest.type === "between" ? foldNulComparand(rest, this.properties) : null;

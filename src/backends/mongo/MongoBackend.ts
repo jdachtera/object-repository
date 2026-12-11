@@ -1231,6 +1231,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // type only (never missing), so it (and its negation) restores exact parity.
     if (value === null && comparator === "=") return { [prop]: { $type: "null" } };
     if (value === null && comparator === "!=") return { [prop]: { $not: { $type: "null" } } };
+    // Ordered against null, as the reference has it: `<=`/`>=` hold only where `=` does, and `<`/`>`
+    // never. Mongo's `$lte: null` matches a missing field too.
+    if (value === null) return comparator === "<=" || comparator === ">=" ? { [prop]: { $type: "null" } } : { [prop]: { $in: [] } };
     const v = this.val(property, value);
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.

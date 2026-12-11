@@ -2,11 +2,11 @@
 
 These were found by an independent review of the fix release in this branch (the commits after `19579fc`, which fixed the bugs the [application fixtures](../src/fixtures/) found). Each area was read by one reviewer and then re-checked by a second agent that tried to refute every finding and reproduced it itself. Only the findings that survived are listed. Fixed entries are removed.
 
-"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): L9, V7, SQL-5, L5, V2, SQL-8, V5, M3, M7 and M12 follow it.
+"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): M3, M7 and M12 follow it.
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-25 bugs: 24 medium, 1 low. 6 are new in the fix release, 19 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+15 bugs: 14 medium, 1 low. 4 are new in the fix release, 11 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
@@ -16,23 +16,13 @@ These were found by an independent review of the fix release in this branch (the
 | [M7](#m7) | medium | no | Mongo | C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo |
 | [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
-| [SQL-12](#sql-12) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite | cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything' |
 | [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
-| [SQL-4](#sql-4) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates aren't folded for mistyped comparands: Postgres/MySQL coerce them, MySQL's `text = 0` puts every non-numeric string in scope, and Postgres refuses at ready() |
-| [SQL-5](#sql-5) | medium | no | SQLite, Postgres, Postgres (pg-mem), MySQL | NOT over a nullable comparison drops absent rows on the SQL engines, in filters and now also in partial-unique-index scopes; vnot/vand/vor over a null field stay three-valued |
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
-| [SQL-8](#sql-8) | medium | no | Postgres, Postgres (pg-mem), MySQL | C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres |
-| [L5](#l5) | medium | no | SQLite, D1 | SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1 |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
-| [L9](#l9) | medium | no | reference, SQLite, IndexedDB | The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree |
 | [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
-| [V2](#v2) | medium | no | Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo | C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys |
-| [V3](#v3) | medium | yes | Postgres, Postgres (pg-mem), MySQL | Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
-| [V5](#v5) | medium | no | SQLite | C41 incomplete on SQLite: dotted embedded paths and text matches on non-text fields still compare across types |
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
-| [V7](#v7) | medium | no | SQLite, Mongo | Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
@@ -122,19 +112,6 @@ The filter compiler maps uuid to _id and encodes ids for reference fields. The v
 
 **Fix:** Make MONGO_VALUES a factory over (identity, refs) in MongoBackend.ts and thread it through compileMongoFilter.expr, groupId, aggregateAccumulator, pipelineUpdate and the sort compile. field('uuid') maps to '$'+identity.field. For objectId identity, wrap the uuid and reference fields in {$toString:...} so they compare with the hex-string literals. Then keep keyOf from decoding the group keys a second time.
 
-### SQL-12
-
-**cond/switch with a non-boolean test: Postgres throws, MySQL/SQLite read text as false, and numericOperand's doc says the tests 'may be anything'**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem), MySQL, SQLite
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts:320-327`; `src/backends/sql/valueSql.ts:23-46`
-- Repro: [`open-bugs/repros/sql/v-not-null-groupby-cond.test.ts`](open-bugs/repros/sql/v-not-null-groupby-cond.test.ts) (cases 'cond with a numeric test', 'cond with a text test')
-
-compileValue emits `CASE WHEN <test> THEN ...` for any test. The reference's truthy() treats any non-empty string and any non-zero number as true. Postgres requires a boolean, and MySQL/SQLite convert text to a number ('x' becomes 0, false). The integration change makes more cond/switch sums push down, and numericOperand's doc says branch tests may be anything, but a non-boolean test doesn't match the reference.
-
-**Fix:** valueSql.ts / compile.ts compileValue 'cond'/'switch': push down only when each test is provably boolean (vcompare/vand/vor/vnot or a boolean() field); otherwise return null so the reference evaluates it. Or wrap the test in a type-aware truthiness expression: `(col IS NOT NULL AND col <> 0)` for numbers, `(col IS NOT NULL AND col <> '')` for text. Fix the numericOperand doc.
 
 ### SQL-3
 
@@ -150,33 +127,7 @@ mysqlIndexes() reads STATISTICS.EXPRESSION and only replaces `\'` with `'`. The 
 
 **Fix:** SqlBackend.withoutFunctionalDependents(): rebuild dependent indexes from the IndexSpec in this.indexes, recomputing partialIndexWhere/mysqlIndexColumns with the column renamed, instead of re-emitting catalog text. If the catalog must be used, read CAST(expression AS BINARY), decode it as UTF-8, and unescape \\ and \' in a single pass in mysqlIndexes(). keepingIndexes() has the same exposure.
 
-### SQL-4
 
-**Partial unique index predicates aren't folded for mistyped comparands: Postgres/MySQL coerce them, MySQL's `text = 0` puts every non-numeric string in scope, and Postgres refuses at ready()**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem), MySQL
-- New in the fix release: yes
-- Where: `src/backends/sql/indexPredicate.ts:47-49`; `src/backends/sql/indexPredicate.ts:60-71`; `src/backends/sql/SqlBackend.ts:1260`
-- Repro: [`open-bugs/repros/sql/v-partial-index-predicates.test.ts`](open-bugs/repros/sql/v-partial-index-predicates.test.ts) (cases 'mistyped ...'; fail on Postgres, pg-mem, MySQL)
-
-compileIndexPredicate passes a compare straight to compileWhere, and the Repository's foldMistypedComparand (C41) never sees IndexSpec.where. The reference never matches a mistyped comparand, so such an index has no scope. The SQL engines coerce the literal inlined into the DDL, and the bound parameter in the uniquePreCheck SELECT.
-
-**Fix:** Fold the predicate once, before it reaches any backend. In RepositoryManager (where IndexSpecs are built from the declaration), run storedForm.foldMistypedComparand and foldNulComparand over each compare/in/nin/between node of decl.where, using the model's properties. Every backend then receives the reference's predicate. Alternative: compileIndexPredicate takes the column types and folds a comparand whose JSON type does not fit to FALSE (or TRUE for !=).
-
-### SQL-5
-
-**NOT over a nullable comparison drops absent rows on the SQL engines, in filters and now also in partial-unique-index scopes; vnot/vand/vor over a null field stay three-valued**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: SQLite, Postgres, Postgres (pg-mem), MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/compile.ts:100-103`; `src/backends/sql/compile.ts:304-319`; `src/backends/sql/indexPredicate.ts:36-39`
-- Repro: [`open-bugs/repros/sql/v-not-null-groupby-cond.test.ts`](open-bugs/repros/sql/v-not-null-groupby-cond.test.ts) (the not()/negate/allOf/anyOf cases) and [`open-bugs/repros/sql/v-partial-index-predicates.test.ts`](open-bugs/repros/sql/v-partial-index-predicates.test.ts) (cases 'not eq (absent status)', 'not lt (absent n)'); both fail on SQLite, pg-mem, Postgres, MySQL
-
-This is the lead the fix release left open. compileWhere emits `NOT (<inner>)`. When the inner comparison is NULL (field absent), the row is dropped, but the reference's not(eq(f,x)) keeps it. The fix release reuses this compile for partial-index predicates, so a row with the field absent is outside the index on SQL and inside it on the reference, and duplicates there are accepted. C29's compareFragment made vcompare two-valued but left vnot/vand/vor alone. `(NOT flag)` over a null flag is NULL, where the reference's !truthy(null) is true.
-
-**Fix:** compile.ts compileWhere 'not' (and the SQLite compiler's) and indexPredicate.ts 'not': emit `NOT COALESCE((inner), FALSE)`, or push the negation down to the leaves (neq already handles NULL). In valueSql.ts, have vnot/vand/vor coalesce a maybe-null operand to the reference's truthiness (COALESCE(op, FALSE) for booleans).
 
 ### SQL-6
 
@@ -192,37 +143,7 @@ keepingIndexes rebuilds only indexes with a part where `part.name === op.field`.
 
 **Fix:** SqlBackend.keepingIndexes(): also treat an index as covering when any part.expr reads the column (`part.expr?.includes(this.dialect.column(op.field))`). Rebuild such an index from its IndexSpec (partialIndexWhere plus the MySQL partial key parts for the new type, hashing a TEXT part), not from the catalog text.
 
-### SQL-8
 
-**C41's type-exact rule doesn't cover value-expression comparisons: eq(field(n), '7') matches on every SQL engine, eq(field(label), 0) matches 'abc' on MySQL and throws on Postgres**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: Postgres, Postgres (pg-mem), MySQL
-- New in the fix release: no
-- Where: `src/backends/sql/valueSql.ts:187-195`; `src/backends/sql/compile.ts:350-354`
-- Repro: [`open-bugs/repros/sql/v-mistyped-value-expr.test.ts`](open-bugs/repros/sql/v-mistyped-value-expr.test.ts) (fails on Postgres, pg-mem, MySQL)
-
-foldMistypedComparand only rewrites compare/in/nin/between nodes. A comparison built with field() (an `expr` filter, or vcompare inside cond/groupByExpr/aggregates) reaches compareFragment, whose doc says 'Operands of different types still compare as the engine compares them'. UPGRADING.md:272 says 'A filter comparand of the wrong JSON type gets the reference's answer on every engine', and that is not true for these.
-
-**Fix:** Option 1: extend Repository.foldComparand to Expr/vcompare nodes where one side is field(p) of a known stored JSON type and the other is a literal of another JSON type, folding to the constant false (true for !=). Option 2: in valueSql.compareFragment / compile.ts compileComparison, use the column types to emit that constant, including for two columns of different storage types. Either way, narrow UPGRADING.md:272 to string-property comparisons.
-
-### L5
-
-**SQLite orders values of different types by its storage-class order, so cross-type comparisons hold where the reference says false; on scalar() fields a boolean also equals the number 1**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: SQLite, D1
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:857-859 (compareValues → compareFragment)`; `src/backends/sqlite/SQLiteBackend.ts:558-565 (compare)`; `src/backends/sqlite/SQLiteBackend.ts:933-940 (coerce: true→1)`
-- Repro: [`open-bugs/repros/local/L5-sqlite-cross-type.test.ts`](open-bugs/repros/local/L5-sqlite-cross-type.test.ts)
-
-The reference's relate() returns NaN (no match) for operands of different types. SQLite compares INTEGER < TEXT < BLOB, so ordering a number against a string is always true or always false. C41's fold covers only a plain filter on a declared field with a literal comparand. It doesn't cover:
-- value-expression comparisons such as lt(field('n'), '5') or gt(field('label'), field('n')) on declared fields;
-- cmp(...) inside cond, groupByExpr keys or patches;
-- any comparison on a scalar() or other untyped field.
-Because json_extract returns true as 1 and coerce binds true as 1, eq/inList with true also match a stored number 1, and the reverse.
-
-**Fix:** In src/backends/sqlite/SQLiteBackend.ts compareValues/compareFragment and compare, guard ordering operators with a same-class test: json_type/typeof equal, with integer and real counted as one class. For eq/in where either side may be a boolean, also compare json_type ('true'/'false' vs 'integer'). Alternatively, decline untyped operands to the reference scan.
 
 ### L6
 
@@ -237,20 +158,6 @@ Because json_extract returns true as 1 and coerce binds true as 1, eq/inList wit
 An IndexedDB index leaves out every record whose key-path value isn't a valid key. A native unique index therefore never sees a boolean field, or an array containing a boolean, null or object, and two records with the same such value are accepted. The reference and SQLite refuse them. checkPartialUnique, added for C12, already handles non-key values with a store scan, but only for partial indexes. UPGRADING says declaring boolean({ index: true }) is 'now harmless', and doesn't mention that boolean({ unique: true }) is silently not enforced. A side note: a full unique violation that IndexedDB does catch still surfaces as a raw DOMException 'ConstraintError', while partial violations now throw UniqueConstraintError. That is pre-existing and pinned by indexedDBBackend.test.ts:137.
 
 **Fix:** In src/backends/indexeddb/IndexedDBBackend.ts, run checkPartialUnique's in-transaction JS check (rename it, e.g. checkUniqueInJs) for every unique index whose declared field type can hold non-key values: boolean, array, embedded, json or scalar. Either build those indexes non-unique, or keep native unique and JS-check only records whose key isn't valid (isValidKey false). Optionally map a native ConstraintError to UniqueConstraintError.
-
-### L9
-
-**The reference orders arrays and objects by their toString, so gt(x, x) holds for an array and every object is 'greater' than every other; the engines each disagree**
-
-- Area: SQLite, IndexedDB, in-memory
-- Engines: reference, SQLite, IndexedDB
-- New in the fix release: no
-- Where: `src/expressions/nodes.ts:78-84 (relate: `return left < right ? -1 : 1` for objects)`
-- Repro: [`open-bugs/repros/local/L9-reference-array-order.test.ts`](open-bugs/repros/local/L9-reference-array-order.test.ts)
-
-relate() falls through to the JS `<` operator for arrays and objects. It compares [9] and [10] as the strings '9' and '10', and returns 1, not 0, for equal-but-distinct arrays, so gt('nums', [10]) matches a record whose nums is [10]. For objects, both sides are '[object Object]', so every gt/gte between objects holds. SQLite compares JSON text and IndexedDB compares element-wise, so all three engines give different answers. This was made more visible by the C35 work: it fixed array equality but not ordering.
-
-**Fix:** In relate() (src/expressions/nodes.ts), return NaN when either operand is an object or array, the same as for cross-type operands. Have SQLite compare/compareValues and IndexedDB rangeFor/boundRange decline (match nothing / scan) ordering comparators with array or object comparands, so every engine returns [].
 
 
 ### R5
@@ -282,33 +189,7 @@ The fix reports the persist reply as change events only when no subscription is 
 **Fix:** src/transport/RemoteBackend.ts persist(): always fan out result.saved/removed from the reply, and suppress the server's echo of the same write (remember model/uuid/serialized record per delivered event and skip an identical incoming one). Or make HttpTransport.subscribe report a refused or ended feed (an onClose/onError callback) so RemoteBackend clears `subscription` and falls back to reporting from the reply.
 
 
-### V2
 
-**C41 fold skips value-expression comparisons: eq(field("n"), "7") still coerces in filters, patchWhere/patch guards, cond() aggregates and groupByExpr keys**
-
-- Area: Values, expressions and aggregates
-- Engines: Postgres, Postgres (pg-mem), MySQL, SQLite, Mongo
-- New in the fix release: no
-- Where: `src/repository/Repository.ts:1224-1307 (preprocessWhere has no case for type "expr")`; `src/repository/storedForm.ts:48-62 (foldMistypedComparand only takes compare/in/nin/between)`; `src/expressions/builders.ts:31-41 (comparison() builds an Expr node when left is a ValueExpr)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V2 (V2a/d/e/f fail on PG, pg-mem, MySQL; V2b on SQLite, Mongo, PG, pg-mem; V2c/V2g on SQLite, MySQL, PG, pg-mem)
-
-foldComparand runs only on plain property nodes. The Expr form (eq/neq/gt/... with field(...) on the left) and cmp() inside cond/switch/aggregates/groupByExpr reach the engines unfolded. Postgres, pg-mem and MySQL cast the string, SQLite and Mongo order across types, and Postgres throws 'operator does not exist'. This affects writes too: patchWhere updates rows that the reference leaves alone, and a patch guard passes. UPGRADING says a mistyped comparand "gets the reference's answer on every engine", including "the guards of patch, patchWhere and upsert", and the value-expression null section says such comparisons follow the reference.
-
-**Fix:** Add an 'expr' case to Repository.preprocessWhere, and walk ValueNodes in aggregate plans (values and groupBy) and in setExpr patches. Where one side of a vcompare/expr is field(p) with storedJsonType(p) fixed and the other is a non-null lit of a different JSON type, fold: '=' and the orderings become lit(false) (an expr filter becomes the empty in), and '!=' becomes lit(true) (an expr filter becomes all). Put the helper next to foldMistypedComparand in src/repository/storedForm.ts.
-
-### V3
-
-**Partial unique index predicates are not folded: a mistyped where makes Postgres/MySQL enforce a key the reference doesn't**
-
-- Area: Values, expressions and aggregates
-- Engines: Postgres, Postgres (pg-mem), MySQL
-- New in the fix release: yes
-- Where: `src/backends/util/unique.ts:119-127 (inUniqueScope matches the raw predicate type-exactly)`; src/backends/sql/lower.ts / dialect.ts createIndex (native WHERE compiled from the raw predicate); `src/repository/Repository.ts:1339 (foldComparand is never applied to index specs)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V3 (fails on Postgres, pg-mem, MySQL)
-
-An index { fields:["code"], unique:true, where: eq("tier","1") } on an integer tier is out of scope for every row on the reference, SQLite, IndexedDB and Mongo (type-exact). The native Postgres and MySQL partial indexes compile tier = '1', which casts to 1, so they enforce the key over tier=1 rows. Two rows sharing a code with tier 1 are accepted by the reference and refused by Postgres, pg-mem and MySQL.
-
-**Fix:** Fold index predicates with the same folds used for filters. Either do it in RepositoryManager where IndexDecl.where is serialized (around lines 594/717, indexSpecs), running foldMistypedComparand/foldNulComparand over each compare/in/nin/between node using the model's properties, or refuse a mistyped predicate at define(). Then compileIndexPredicate, Mongo's partialFilterExpression and uniqueKeySpecs all see the folded form.
 
 ### V4
 
@@ -329,19 +210,6 @@ The reference answers. UPGRADING says a NUL comparand "now answers on Postgres i
 
 **Fix:** Refuse U+0000 in a uuid in createInstance and save. Then treat 'uuid' and reference relationToOne/relationToMany paths as NUL-free in storedForm.ts foldNulComparand. Extend the NUL fold to expr/vcompare literals ('=' becomes false, '!=' true, orderings by NUL-free prefix) in preprocessWhere and the aggregate plan walk. For get/getMany, return null or empty for a NUL uuid before reaching the backend. For a NUL literal that is not compared (concat), refuse it with a clear error.
 
-### V5
-
-**C41 incomplete on SQLite: dotted embedded paths and text matches on non-text fields still compare across types**
-
-- Area: Values, expressions and aggregates
-- Engines: SQLite
-- New in the fix release: no
-- Where: `src/repository/storedForm.ts:29-33 (storedJsonType returns undefined for a dotted path)`; src/backends/sqlite/SQLiteBackend.ts:558-565, 616-620 (json_extract compare / LIKE on any type)
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V5 (fails on SQLite only)
-
-The fold needs a fixed stored type, so dotted paths into embedded() are never folded. SQLite then shows the original C41 bug on them: TEXT sorts after INTEGER, so gt("doc.s", 9) matches every string. json_extract returns a boolean as 1, so eq("doc.flag", 1) matches true. Separately, startsWith/endsWith/includesText on an integer field uses LIKE, which coerces the integer to text. Every other engine gives the reference's answer.
-
-**Fix:** In src/backends/sqlite/SQLiteBackend.ts compare/between/in (around lines 558-600), for a path with no declared type, AND a json_type(data, '$.path') check matching the comparand's JSON type: integer/real for a number, text for a string, true/false for a boolean (compare a boolean as json_type IN ('true','false') rather than to 1/0). In textmatch (line 616), guard with json_type(...) = 'text'.
 
 ### V6
 
@@ -357,23 +225,6 @@ The projection builds json_object('day', json_extract(data,'$.day')), which turn
 
 **Fix:** In Repository.decodeScalars, treat a stored null like an absent value unless the property is null-tolerant (as materialize does). Or, in SQLiteBackend selectExpr, keep absent paths absent and booleans typed: json_remove the null pairs, or use json(json_extract(...)) / CASE json_type(...).
 
-### V7
-
-**Null comparands bypass the fold and engines disagree: SQLite neq(x, null) drops present rows; Mongo lte/gte/in null match absent rows**
-
-- Area: Values, expressions and aggregates
-- Engines: SQLite, Mongo
-- New in the fix release: no
-- Where: `src/repository/storedForm.ts:49 ("A null comparand fits any field" — never folded)`; `src/backends/sqlite/SQLiteBackend.ts:563 ((col <> ? OR col IS NULL) with ? = NULL)`; `src/backends/mongo (compare/in compile {$lte:null}, {$in:[null]})`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V7 (V7a fails on SQLite; V7b-d fail on Mongo)
-
-The reference compares type-exactly: neq("n", null) matches every row, because no stored value is null and an absent value isn't equal to null. lte/gte/in null match nothing. On SQLite, neq with a null comparand compiles to (col <> NULL OR col IS NULL), which keeps only the rows where the field is absent. On Mongo, {$lte:null}, {$gte:null} and {$in:[null]} match missing fields.
-
-**Fix:** In Repository.preprocessWhere/foldComparand (or a new foldNullComparand in storedForm.ts), rewrite plain null comparands to forms every engine compiles identically:
-- '!=' null: all, matching the reference, since no columnar store keeps a present null distinct;
-- '<=', '>=' and between with a null end: match only a stored null (or the empty in when the field can't hold null);
-- in/nin: drop null members, or turn them into an explicit-null test.
-Alternatively, special-case null in SQLiteBackend.compare ('<>' with NULL) and in Mongo's compare/in compile ($type: 'null' instead of matching missing).
 
 ### V8
 

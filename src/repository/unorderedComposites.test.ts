@@ -1,12 +1,8 @@
 /**
- * L9 (verified): the reference's `relate()` orders arrays and objects with JS `<`, i.e. by their
- * toString: [9] vs [10] compares "9" with "10", two equal-but-distinct arrays relate as 1 (not 0), and
- * every object relates as 1 to every other ("[object Object]"). So gt(x, x) holds. SQLite compares JSON
- * text and IndexedDB compares element-wise, so the three engines all give different answers.
- *
- * Asserts: (1) an ordering comparison is irreflexive on the reference — gt(nums, [10]) doesn't match a
- * record whose nums is [10], gt(meta, {a: 1}) doesn't match a record whose meta is {a: 1}; (2) every engine
- * agrees with the reference. Fails today: reference (1), SQLite and IndexedDB (2).
+ * Arrays and objects have no order (L9). The reference used to order them by their toString — [9] after
+ * [10], every object "greater" than every other, so gt(x, x) held — while SQLite compared JSON text and
+ * IndexedDB compared element-wise. Now an ordering comparison with an array or object on either side
+ * matches nothing, on every engine.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";
@@ -36,7 +32,7 @@ async function scenario(backend: Backend) {
   };
 }
 
-describe("L9: ordering arrays and objects", () => {
+describe("ordering arrays and objects", () => {
   it("gt(x, x) does not hold on the reference", async () => {
     const reference = await scenario(new InMemoryBackend());
     expect(reference.gtArr).not.toContain("n10");

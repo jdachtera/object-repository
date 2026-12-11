@@ -97,7 +97,7 @@ describe("the partial unique index's SQL predicate", () => {
   it("compares a boolean column with a boolean literal", () => {
     expect(partialIndexWhere("t", partial(eq("active", true)), PG, COLUMNS)).toBe(`"active" = TRUE`);
     expect(partialIndexWhere("t", partial(neq("active", false)), MY, COLUMNS)).toBe("(`active` <> FALSE OR `active` IS NULL)");
-    expect(partialIndexWhere("t", partial(not(or(eq("active", true), eq("status", "x")))), PG, COLUMNS)).toBe(`NOT (("active" = TRUE OR "status" = 'x'))`);
+    expect(partialIndexWhere("t", partial(not(or(eq("active", true), eq("status", "x")))), PG, COLUMNS)).toBe(`NOT COALESCE((("active" = TRUE OR "status" = 'x')), FALSE)`);
     expect(compileIndexPredicate(and().serialize(), PG, COLUMNS)).toEqual({ sql: "1=1", params: [] });
     expect(compileIndexPredicate(or().serialize(), PG, COLUMNS)).toEqual({ sql: "0=1", params: [] });
     // a boolean against a column of another type stays with compileWhere, which has no form for it

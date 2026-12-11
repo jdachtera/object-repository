@@ -98,8 +98,10 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
       return { sql: `(${parts.map((p) => p!.sql).join(join)})`, params: parts.flatMap((p) => p!.params) };
     }
     case "not": {
+      // The reference negates a two-valued match: an inner test that is unknown (NULL, over an absent
+      // field) counts as false, so its negation holds. SQL's NOT of NULL is NULL, which drops the row.
       const inner = compileWhere(node.expression, d, columns);
-      return inner && { sql: `NOT (${inner.sql})`, params: inner.params };
+      return inner && { sql: `NOT COALESCE((${inner.sql}), FALSE)`, params: inner.params };
     }
     case "compare":
       return compileCompare(node.property, node.comparator, node.value, d, columns);
@@ -329,18 +331,18 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return compileComparison(node.op, node.left, node.right, d, columns);
     case "vand":
     case "vor": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => compileTruth(operand, d, columns));
       if (ps.some((p) => !p)) return null;
       if (ps.length === 0) return { sql: node.type === "vand" ? "TRUE" : "FALSE", params: [] };
       const join = node.type === "vand" ? " AND " : " OR ";
       return { sql: `(${ps.map((p) => p!.sql).join(join)})`, params: ps.flatMap((p) => p!.params) };
     }
     case "vnot": {
-      const i = value(node.operand);
+      const i = compileTruth(node.operand, d, columns);
       return i && { sql: `(NOT ${i.sql})`, params: i.params };
     }
     case "cond": {
-      const parts = [value(node.test), value(node.then), value(node.otherwise)];
+      const parts = [compileTruth(node.test, d, columns), value(node.then), value(node.otherwise)];
       if (parts.some((p) => !p)) return null;
       return {
         sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
@@ -351,7 +353,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       const params: JsonValue[] = [];
       const whens: string[] = [];
       for (const branch of node.branches) {
-        const w = value(branch.when);
+        const w = compileTruth(branch.when, d, columns);
         const t = value(branch.then);
         if (!w || !t) return null;
         params.push(...w.params, ...t.params);
@@ -365,6 +367,30 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     default:
       return null; // datepart / datestring → scan fallback
   }
+}
+
+/**
+ * `node` as the reference reads it for `cond`/`switch`/`vand`/`vor`/`vnot` (`truthy`): false, null, 0 and
+ * a missing value are false, anything else true (a string too, the empty one included). A two-valued SQL
+ * boolean, so a NULL never makes a test unknown. `null` where the type of `node` isn't known well enough
+ * to say (a field with no column of a fixed type, a concatenation…): the expression is then evaluated in
+ * memory.
+ */
+function compileTruth(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (node.type === "lit") {
+    const value = node.value;
+    return { sql: value !== false && value !== null && value !== 0 ? "TRUE" : "FALSE", params: [] };
+  }
+  const frag = compileValue(node, d, columns);
+  if (!frag) return null;
+  // A comparison or a combination of tests: two-valued already (`compileComparison`, and the operands of
+  // vand/vor/vnot are read through here).
+  if (node.type === "vcompare" || node.type === "vand" || node.type === "vor" || node.type === "vnot") return frag;
+  if (node.type === "field" && columns?.get(node.path) === "boolean") return { sql: `COALESCE(${frag.sql}, FALSE)`, params: frag.params };
+  if (numericOperand(node, (path) => columns?.get(path))) return { sql: `COALESCE((${frag.sql}) <> 0, FALSE)`, params: frag.params };
+  // Every string is true, the empty one included.
+  if (node.type === "field" && (node.path === "uuid" || columns?.get(node.path) === "text")) return { sql: `(${frag.sql} IS NOT NULL)`, params: frag.params };
+  return null;
 }
 
 /**
@@ -473,6 +499,14 @@ export function compileAggregate(
     const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
     keyParams.push(...g.params);
+    groupCols.push(`${g.sql} AS g${i}`);
+    // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
+    // refuses a constant in GROUP BY: it is selected only. pg-mem (asked for `repeatKeys`) crashes on
+    // such a select, so there the aggregate is reduced in memory.
+    if (plan.groupBy[i]!.type === "lit") {
+      if (repeatKeys) return null;
+      continue;
+    }
     // A key that binds a parameter is grouped by its position in the select list: repeating it would bind
     // fresh placeholders, which Postgres takes for a different expression ("must appear in the GROUP BY
     // clause"), and its alias `g<i>` would name a model column of that name instead (Postgres and MySQL
@@ -483,7 +517,6 @@ export function compileAggregate(
       groupExprs.push(g.sql);
       groupParams.push(...g.params);
     }
-    groupCols.push(`${g.sql} AS g${i}`);
   }
   const aggParams: JsonValue[] = [];
   const aggCols: string[] = [];
@@ -517,7 +550,9 @@ export function compileAggregate(
     }
     aggCols.push(`COALESCE(${AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
   }
-  const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : "";
+  // Every key constant: one group, and none at all when no row matches (as the reference has it), not
+  // the single row an aggregate with no GROUP BY returns.
+  const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
   const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...keyParams, ...aggParams], groupParams };
   return finish.length ? { ...sql, finish } : sql;
 }

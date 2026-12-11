@@ -35,7 +35,7 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(w(between("age", 18, 65), PG)).toEqual({ sql: `"age" BETWEEN ? AND ?`, params: [18, 65] });
     expect(w(and(gt("age", 18), eq("city", "eu")), PG)).toEqual({ sql: `("age" > ? AND "city" = ?)`, params: [18, "eu"] });
     expect(w(or(eq("a", "x"), eq("b", "y")), PG)!.sql).toBe(`("a" = ? OR "b" = ?)`);
-    expect(w(not(gt("age", 5)), PG)!.sql).toBe(`NOT ("age" > ?)`);
+    expect(w(not(gt("age", 5)), PG)!.sql).toBe(`NOT COALESCE(("age" > ?), FALSE)`);
   });
 
   it("computed expr filter (price * qty > 100) — numeric literals inline, operands null-coerced", () => {

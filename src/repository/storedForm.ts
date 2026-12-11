@@ -62,6 +62,21 @@ export function foldMistypedComparand(node: ComparandNode, type: StoredJsonType)
   }
 }
 
+const isComposite = (value: JsonValue): boolean => typeof value === "object" && value !== null;
+
+/**
+ * Fold an ordering comparison (`<`, `<=`, `>`, `>=`, `between`) against an array or object to the
+ * reference's answer — it matches nothing: arrays and objects have no order (`compareJson`). The
+ * engines would order them each their own way (SQLite by JSON text, IndexedDB element-wise, Mongo by
+ * BSON type and element). `null` when there is nothing to fold.
+ */
+export function foldUnorderedComparand(node: ComparandNode): ExpressionNode | null {
+  const none: ExpressionNode = { type: "in", property: node.property, values: [] };
+  if (node.type === "compare") return node.comparator !== "=" && node.comparator !== "!=" && isComposite(node.value) ? none : null;
+  if (node.type === "between") return isComposite(node.lowerEnd) || isComposite(node.upperEnd) ? none : null;
+  return null;
+}
+
 /** The stored types whose strings `ScalarProperty.validate` holds free of U+0000 (NUL), at any depth. */
 const NUL_FREE_TYPES = new Set(["text", "json", "array", "embedded"]);
 
@@ -213,4 +228,112 @@ export function pushableGroupKey(node: ValueNode, properties: PropertyMap): bool
   if (property.kind === "scalar") return STORED_JSON_TYPE.has(property.type);
   if (property.kind === "relationToOne") return property.storage !== "embed";
   return false;
+}
+
+/** The JSON type `node` evaluates to where it is fixed: a field of a fixed stored type, or a non-null scalar literal. */
+function valueJsonType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
+  if (node.type === "field") return storedJsonType(properties, node.path);
+  if (node.type !== "lit") return undefined;
+  const type = typeof node.value;
+  return type === "number" || type === "string" || type === "boolean" ? type : undefined;
+}
+
+/** Apply `fold` to each direct child value node of `node`, returning `node` itself when none changed. */
+function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): ValueNode {
+  const each = (children: ValueNode[]): ValueNode[] | null => {
+    const next = children.map(fold);
+    return next.some((child, i) => child !== children[i]) ? next : null;
+  };
+  switch (node.type) {
+    case "arith":
+    case "concat":
+    case "coalesce":
+    case "vand":
+    case "vor": {
+      const operands = each(node.operands);
+      return operands ? { ...node, operands } : node;
+    }
+    case "neg":
+    case "vnot":
+    case "datepart":
+    case "datestring": {
+      const operand = fold(node.operand);
+      return operand !== node.operand ? { ...node, operand } : node;
+    }
+    case "vcompare": {
+      const [left, right] = [fold(node.left), fold(node.right)];
+      return left !== node.left || right !== node.right ? { ...node, left, right } : node;
+    }
+    case "cond": {
+      const [test, then, otherwise] = [fold(node.test), fold(node.then), fold(node.otherwise)];
+      return test !== node.test || then !== node.then || otherwise !== node.otherwise ? { ...node, test, then, otherwise } : node;
+    }
+    case "switch": {
+      const branches = node.branches.map((branch) => ({ when: fold(branch.when), then: fold(branch.then) }));
+      const otherwise = fold(node.otherwise);
+      const changed = otherwise !== node.otherwise || branches.some((branch, i) => branch.when !== node.branches[i]!.when || branch.then !== node.branches[i]!.then);
+      return changed ? { ...node, branches, otherwise } : node;
+    }
+    default:
+      return node;
+  }
+}
+
+/**
+ * Fold each comparison inside a value expression (`cmp(field("n"), "=", "7")`, a `cond` test, a group
+ * key) whose two sides have fixed JSON types that differ to the reference's answer: `!=` is `true`, and
+ * `=` and the orderings are `false` (values of different types are never equal, and are unordered).
+ * The SQL engines would coerce instead, and SQLite and Mongo order across types. A side is fixed where
+ * it is a field of a fixed stored type (`storedJsonType`) or a non-null scalar literal; anything else
+ * (a null, a computed value, a field with no fixed type) is left to the engine. Returns `node` itself
+ * when nothing folds.
+ */
+export function foldMistypedValue(node: ValueNode, properties: PropertyMap): ValueNode {
+  const folded = mapChildren(node, (child) => foldMistypedValue(child, properties));
+  if (folded.type !== "vcompare") return folded;
+  // An ordering against an array or object literal never holds: they have no order.
+  const composite = (side: ValueNode) => side.type === "lit" && isComposite(side.value);
+  if (folded.op !== "=" && folded.op !== "!=" && (composite(folded.left) || composite(folded.right))) return { type: "lit", value: false };
+  const left = valueJsonType(folded.left, properties);
+  const right = valueJsonType(folded.right, properties);
+  return left && right && left !== right ? { type: "lit", value: folded.op === "!=" } : folded;
+}
+
+/**
+ * Fold every mistyped comparison in a filter — a plain one (`foldMistypedComparand`) or one between
+ * value expressions (`foldMistypedValue`) — to the reference's answer, with no store access: for a
+ * partial index's predicate, which is compiled once, when the index is built. Returns `node` itself
+ * when nothing folds.
+ */
+export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap): ExpressionNode {
+  switch (node.type) {
+    case "compare":
+    case "in":
+    case "nin":
+    case "between": {
+      const type = storedJsonType(properties, node.property);
+      return (type && foldMistypedComparand(node, type)) || foldUnorderedComparand(node) || node;
+    }
+    case "expr":
+      return foldMistypedExpr(node, properties);
+    case "not": {
+      const expression = foldMistypedFilter(node.expression, properties);
+      return expression !== node.expression ? { type: "not", expression } : node;
+    }
+    case "and":
+    case "or": {
+      const expressions = node.expressions.map((child) => foldMistypedFilter(child, properties));
+      return expressions.some((child, i) => child !== node.expressions[i]) ? { type: node.type, expressions } : node;
+    }
+    default:
+      return node;
+  }
+}
+
+/** An `expr` filter's comparison, folded as `foldMistypedValue` folds a value comparison. */
+export function foldMistypedExpr(node: Extract<ExpressionNode, { type: "expr" }>, properties: PropertyMap): ExpressionNode {
+  const comparison = foldMistypedValue({ type: "vcompare", op: node.comparator, left: node.left, right: node.right }, properties);
+  if (comparison.type === "lit") return comparison.value === true ? { type: "all" } : { type: "in", property: "uuid", values: [] };
+  if (comparison.type !== "vcompare" || (comparison.left === node.left && comparison.right === node.right)) return node;
+  return { type: "expr", left: comparison.left, comparator: node.comparator, right: comparison.right };
 }

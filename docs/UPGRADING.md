@@ -367,7 +367,33 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `between` match nothing, `!=` matches every row, and mistyped `inList`/`notInList` members are ignored.
   Postgres, pg-mem and MySQL used to coerce such comparands (`'1' = 1`, `'012' = 12`), and SQLite matched
   every string for `gt(text, 9)`. Convert the value first (`eq("count", Number(id))`). This applies to
-  reads and to the guards of `patch`, `patchWhere` and `upsert`.
+  reads and to the guards of `patch`, `patchWhere` and `upsert`. It also applies to comparisons written
+  as value expressions (`eq(field("n"), "7")`, `cmp(...)` inside `cond`/`switch`, aggregates, group keys,
+  windows and `setExpr` patches), to a comparison between two fields whose stored types differ, and to a
+  partial unique index's `where`: where one side is a field of a fixed stored type and the other a
+  value of another JSON type, `=` and the orderings are false and `!=` is true. Before, Postgres, pg-mem
+  and MySQL coerced them (or Postgres refused), and SQLite and Mongo ordered across types. A group key
+  folded this way is a constant: it is selected, not grouped by.
+- **The reference is the spec for the remaining value rules** ([DECISIONS.md](DECISIONS.md) §4). Each of
+  these changes what an engine returns:
+  - **Arrays and objects have no order.** `lt`/`lte`/`gt`/`gte`/`between` with an array or object on
+    either side match nothing on every engine; `=`/`!=` still compare them whole. The in-memory reference
+    used to order them by their string form (`gt(x, x)` held), SQLite by JSON text and IndexedDB
+    element-wise.
+  - **`not(...)` keeps rows where the field is absent**, on Postgres, MySQL and SQLite as everywhere
+    else, in filters and in a partial index's `where`: `not(eq("status", "x"))` now matches a row with no
+    status. SQL used to drop it (`NOT NULL` is unknown). `vnot`/`vand`/`vor` and a `cond`/`switch` test
+    read a null or missing value as false, never unknown, and a non-boolean test as the reference does
+    (0 is false, every string true); a test whose type isn't known on Postgres/MySQL is evaluated in
+    memory.
+  - **A `null` comparand equals only a stored null, and is unordered.** `neq(x, null)` matches every
+    row but a stored null (SQLite kept only rows where x was absent); `lte`/`gte` with `null` match a
+    stored null only (Mongo matched a missing field too); `lt`/`gt` with `null` match nothing. Test for a
+    missing field with `isNull`/`isNotNull`.
+  - **SQLite compares across types as the reference does.** On a field whose stored type isn't fixed (a
+    `scalar()`, a dotted path into an `embedded()`), a comparison or `inList` member matches only values
+    of its own JSON type: `gte(x, 1)` no longer matches strings, `eq(x, true)` no longer matches a stored
+    1. A text match (`startsWith`…) matches strings only, not a number's digits.
 - **`scalar()` filters on Postgres, MySQL and pg-mem match.** `eq`/`neq`/`inList`/`notInList` on a
   `scalar()` property compare the JSON encoding the column holds, so lookups that silently returned
   nothing (or everything, for `neq`/`notInList`) now return the right rows, and `patchWhere` over such a

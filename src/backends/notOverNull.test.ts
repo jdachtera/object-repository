@@ -1,6 +1,7 @@
-// SQL-5 (not()/negate/allOf/anyOf over an absent field), SQL-10 (Postgres GROUP BY of a key with a bound text
-// literal) and SQL-12 (cond with a non-boolean test). Every engine is compared with the reference (InMemory);
-// the "sum of cond with float branch" probes pass everywhere and are kept as controls.
+// Negation and boolean values over an absent field are two-valued, as in the reference: not(), negate,
+// allOf/anyOf (SQL-5), a cond with a non-boolean test (SQL-12), and a group key with a bound text literal
+// (SQL-10). Every engine is compared with the reference (InMemory); the "sum of cond with float branch"
+// probes are controls.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, float, boolean, relationToOne } from "../properties/factories.js";
@@ -40,7 +41,7 @@ async function seed(backend: Backend) {
 const ids = (rows: Array<{ uuid: string }>) => rows.map((r) => r.uuid).sort();
 const keys = (rows: Array<{ key: unknown; c: number }>) => rows.map((r) => [JSON.stringify(r.key), r.c]).sort();
 
-describe("sql review probes", () => {
+describe("negation and truth over absent values", () => {
   onEveryEngine(engines, "groupByExpr over concat with a bound text literal", async (b) => {
     const { items } = await seed(b);
     return keys(await items.all().groupByExpr(concat(field("label"), "!"), (a) => ({ c: a.count() })));
