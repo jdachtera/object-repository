@@ -392,7 +392,7 @@ describe("the physical index carries the predicate", () => {
     const backend = await engine("Postgres").open();
     if (!backend || !pgPool) return context.skip();
     await declare(backend);
-    const { rows } = await pgPool.query("SELECT indexdef FROM pg_indexes WHERE indexname = 'pu_items_live_k'");
+    const { rows } = await pgPool.query("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'pu_items_live_k'");
     expect(rows[0].indexdef).toMatch(/^CREATE UNIQUE INDEX pu_items_live_k ON .*pu_items USING btree \(k\) WHERE \(status = 'live'::text\)$/);
   });
 

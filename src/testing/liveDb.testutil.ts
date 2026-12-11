@@ -8,7 +8,8 @@ export function requireLiveDb(error: unknown): void {
 }
 
 /**
- * Hold the live databases exclusively for one test file. The live suites share one database per engine
+ * Hold the live databases exclusively for one test file, where it doesn't have a schema (Postgres) or a
+ * database (MySQL) of its own (`isolateLiveDbs.testutil.ts`). Otherwise the live suites share one per engine
  * and the library's reserved tables (the migration journal, the lease), and vitest runs files in
  * parallel — so one file dropping the journal while another is migrating is a flake, not a finding.
  * Acquired in a fixed order (Postgres, then MySQL), so two files can never deadlock on each other.
@@ -16,7 +17,8 @@ export function requireLiveDb(error: unknown): void {
  */
 export async function exclusiveLiveDbs(pgUrl: string, mysqlUrl: string): Promise<() => Promise<void>> {
   const releases: Array<() => Promise<void>> = [];
-  try {
+  // A file with a schema of its own (isolateLiveDbs.testutil.ts) shares nothing to lock.
+  if (!process.env.PG_ISOLATED) try {
     const { default: pg } = await import("pg");
     const client = new pg.Client({ connectionString: pgUrl, connectionTimeoutMillis: 2000 });
     await client.connect();
@@ -28,7 +30,7 @@ export async function exclusiveLiveDbs(pgUrl: string, mysqlUrl: string): Promise
   } catch {
     // unreachable: nothing to share
   }
-  try {
+  if (!process.env.MYSQL_ISOLATED) try {
     const { createConnection } = await import("mysql2/promise");
     const connection = await createConnection({ uri: mysqlUrl, connectTimeout: 2000 });
     await connection.query("SELECT GET_LOCK('object_repository_tests', 600)");

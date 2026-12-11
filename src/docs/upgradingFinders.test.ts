@@ -110,7 +110,7 @@ it("UPGRADING Postgres duplicate finder lists only rows the relation unique inde
     expect((await pool.query(finder)).rows).toEqual([]);
     // a real duplicate (inserted past the index by dropping it first) is listed
     await pool.query(`DROP INDEX IF EXISTS "zzdv4_tt_term_tax_idx"`);
-    const idx = (await pool.query(`SELECT indexname FROM pg_indexes WHERE tablename = 'zzdv4_tt' AND indexname LIKE '%term_tax%'`)).rows;
+    const idx = (await pool.query(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'zzdv4_tt' AND indexname LIKE '%term_tax%'`)).rows;
     for (const r of idx) await pool.query(`DROP INDEX "${r.indexname}"`);
     await pool.query(`INSERT INTO "zzdv4_tt" (uuid, taxonomy, _extra) VALUES ('d1', 'tag', '{"term":"t1"}'), ('d2', 'tag', '{"term":"t1"}')`);
     expect((await pool.query(finder)).rows).toEqual([{ term: "t1", taxonomy: "tag", n: 2 }]);

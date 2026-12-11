@@ -639,7 +639,7 @@ describe("a phase on a transactional store", () => {
       }
     };
     await expect(runMigrations(backend, [broken], { models: personModels })).rejects.toThrow("backfill failed");
-    const columns = await pgPool.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'Person'`);
+    const columns = await pgPool.query(`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'Person'`);
     expect(columns.rows.map((row: { column_name: string }) => row.column_name)).not.toContain("tier");
     expect(await new BackendJournal(backend, ctx).load()).toEqual([]);
   });

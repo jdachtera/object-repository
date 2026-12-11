@@ -29,7 +29,7 @@ afterAll(async () => {
 
 const B = "b".repeat(54);
 const A = `${B}_uniq`;
-const indexdefs = async () => (await pool.query("SELECT indexdef FROM pg_indexes WHERE tablename = 'zzsqli_m' ORDER BY 1")).rows.map((r) => String(r.indexdef));
+const indexdefs = async () => (await pool.query("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'zzsqli_m' ORDER BY 1")).rows.map((r) => String(r.indexdef));
 
 function define(backend: PostgresBackend) {
   const orm = new RepositoryManager({ backend });

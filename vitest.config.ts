@@ -4,6 +4,8 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // Each file's own Postgres schema and MySQL database, so the live-database files run in parallel.
+    setupFiles: ["src/testing/isolateLiveDbs.testutil.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "html"],

@@ -49,6 +49,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Each test file gets a MySQL database of its own (src/testing/isolateLiveDbs.testutil.ts), so the
+      # live-database files run in parallel: let the test user create them.
+      - run: docker exec ${{ job.services.mysql.id }} mysql -uroot -proot -e "GRANT ALL PRIVILEGES ON \`zt\_%\`.* TO 'test'@'%'"
       # Known-vulnerable dependencies fail the build (production dependencies; dev tooling is audited
       # weekly by the scheduled job below).
       - run: pnpm audit --prod --audit-level high
