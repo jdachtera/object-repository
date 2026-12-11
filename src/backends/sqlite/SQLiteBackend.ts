@@ -950,16 +950,20 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
 
 /**
  * A date part's operand as epoch ms. SQLite's arithmetic reads text by its numeric prefix — "2020-01-01"
- * as 2020 — where the reference reads it with `Number()`, which gives NaN and so no date: text counts
- * only when the whole of it (trimmed) is a number, taken here as a JSON number (so "+1", ".5" and hex,
- * which `Number()` also reads, are no date on SQLite).
+ * as 2020 — where the reference reads it with `Number()`, which gives NaN and so no date. Text counts
+ * as `Number()` reads it: trimmed of whitespace, empty as 0, otherwise only when the whole of it is a
+ * number, taken here as a JSON number with an optional leading "+" (so ".5", "5." and hex, which
+ * `Number()` also reads, are no date on SQLite).
  */
 function epochOperand(inner: Sql): Sql {
   const x = `(${inner.sql})`;
-  return {
-    sql: `(CASE WHEN typeof(${x}) <> 'text' THEN ${x} WHEN json_valid(trim(${x})) AND json_type(trim(${x})) IN ('integer', 'real') THEN trim(${x}) + 0 END)`,
-    params: [...inner.params, ...inner.params, ...inner.params, ...inner.params, ...inner.params]
-  };
+  const t = `trim(${x}, ' ' || char(9, 10, 11, 12, 13, 160, 65279))`;
+  const u = `(CASE WHEN substr(${t}, 1, 1) = '+' AND substr(${t}, 2, 1) <> '-' THEN substr(${t}, 2) ELSE ${t} END)`;
+  const sql =
+    `(CASE WHEN typeof(${x}) <> 'text' THEN ${x} WHEN ${t} = '' THEN 0 ` +
+    `WHEN json_valid(${u}) AND json_type(${u}) IN ('integer', 'real') THEN ${u} + 0 END)`;
+  const uses = sql.split(x).length - 1;
+  return { sql, params: Array.from({ length: uses }, () => inner.params).flat() };
 }
 
 /** Compiles value expressions to SQL arithmetic (ARCHITECTURE.md §11). The arithmetic / concat /

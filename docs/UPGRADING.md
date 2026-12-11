@@ -781,9 +781,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 - **A date part over text reads it as `Number()` does.** `year(field("label"))`, `dateToString(...)` and
   the other date parts over text whose whole is not a number give null, as in the reference: SQLite used
-  to read the numeric prefix, so "2020-01-01" was 2020 ms (1970). Text that is a JSON number
-  ("1700000000000", "1.7e12") still counts; "+1", ".5" and hex, which `Number()` also reads, give null on
-  SQLite.
+  to read the numeric prefix, so "2020-01-01" was 2020 ms (1970). Text is trimmed of whitespace, empty
+  text is 0, and text that is a JSON number with an optional leading "+" ("1700000000000", "1.7e12",
+  "+5") counts; ".5", "5." and hex, which `Number()` also reads, give null on SQLite.
 - **A boolean in a set-based write works.** `patch`, a conditional `patch`, `patchWhere` and `upsert`
   setting a `boolean()` field threw "Provided value cannot be bound to SQLite parameter N". They now store a
   JSON boolean, the same as `save()`. No data changes.
@@ -805,7 +805,8 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **A date part over a value `Number()` can't read gives null.** Date parts and `dateToString` converted
   with `$toLong`, which failed the whole aggregate, `$expr` filter or computed patch over one document
   holding text such as an ISO date. They now convert through a double with `$convert` and
-  `onError: null`, as the reference reads the value with `Number()`. A compiled-pipeline pin that matched
+  `onError: null`, trimming text and reading empty text as 0 first, as the reference reads the value
+  with `Number()`. A compiled-pipeline pin that matched
   `{ $toLong: ... }` now sees `{ $convert: { input: { $convert: { input, to: "double", ... } }, to: "long", ... } }`.
 - **A unique index can't meet an array.** Mongo enforces a unique index element by element. A unique
   index over a declared `array()` field was refused already; now a write that would put an array in any

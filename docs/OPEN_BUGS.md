@@ -6,7 +6,7 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-10 bugs: 9 medium, 1 low. 3 are new in the fix release, 7 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+11 bugs: 10 medium, 1 low. 3 are new in the fix release, 8 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
@@ -18,6 +18,7 @@ These were found by an independent review of the fix release in this branch (the
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
+| [MIG-2](#mig-2) | medium | no | MySQL | copyField (and any set-based rewrite) into a field under a unique index fails with a unique violation on MySQL when values move between rows, though the end state is unique |
 | [MIG-1](#mig-1) | medium | no | MySQL | A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL (found once by the crash-injection property test) |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
@@ -153,6 +154,20 @@ The projection builds json_object('day', json_extract(data,'$.day')), which turn
 
 **Fix:** In Repository.decodeScalars, treat a stored null like an absent value unless the property is null-tolerant (as materialize does). Or, in SQLiteBackend selectExpr, keep absent paths absent and booleans typed: json_remove the null pairs, or use json(json_extract(...)) / CASE json_type(...).
 
+
+### MIG-2
+
+**copyField into a field under a unique index fails on MySQL when values move between rows**
+
+- Area: Migrations
+- Engines: MySQL (real)
+- New in the fix release: no (found while committing an unrelated change; replays at the commit before it)
+- Where: the MySQL migration step that rewrites a field with one `UPDATE` (copyField here). MySQL checks a unique index row by row during an `UPDATE`, not at the end of the statement as Postgres and SQLite do, so a row that takes a value another row is about to give up collides.
+- Repro: [`open-bugs/repros/migrations/mysql-copyfield-unique.counterexample.txt`](open-bugs/repros/migrations/mysql-copyfield-unique.counterexample.txt): replay with `PROPERTY_SEED=-412033056` in `src/migrations/property.test.ts`.
+
+Rows `r00 {c: "42"}` and `r01 {c: 0, g: "42"}`, a unique index on `g`, then `copyField c→g` with overwrite: the reference ends with g = "42" and "0", which is unique. MySQL refuses with a unique violation, because it writes r00's "42" while r01 still holds "42".
+
+**Fix:** on MySQL, run such a rewrite in two passes inside the step: first set the target to NULL (or a value no unique index can hold) for every row it rewrites, then write the new values; or order the `UPDATE` so no intermediate state collides, which isn't possible in general (a swap). Check every set-based migration step that writes an indexed field (copy, transform, retype).
 
 ### MIG-1
 

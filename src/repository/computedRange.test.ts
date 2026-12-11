@@ -84,6 +84,12 @@ describe("M8 a date bucket over text Number() can't read", () => {
     rows.save(rows.createInstance({ uuid: "2", label: "1700000000000", n: 2 }));
     rows.save(rows.createInstance({ uuid: "3", label: "1.7e12", n: 3 }));
     rows.save(rows.createInstance({ uuid: "4", n: 4 }));
+    // Number() trims whitespace, reads empty text as 0 and takes a leading "+".
+    rows.save(rows.createInstance({ uuid: "5", label: "", n: 5 }));
+    rows.save(rows.createInstance({ uuid: "6", label: "   ", n: 6 }));
+    rows.save(rows.createInstance({ uuid: "7", label: " 1700000000000 ", n: 7 }));
+    rows.save(rows.createInstance({ uuid: "8", label: "\t1700000000000\n", n: 8 }));
+    rows.save(rows.createInstance({ uuid: "9", label: "+1700000000000", n: 9 }));
     await rows.persist();
     return rows;
   }
@@ -104,6 +110,6 @@ describe("M8 a date bucket over text Number() can't read", () => {
 
   it("the reference reads text it can't parse as no date", async () => {
     const rows = await labels(engines.reference());
-    expect((await rows.all().filter(eq(year(field("label")), 2023)).listUuids()).sort()).toEqual(["2", "3"]);
+    expect((await rows.all().filter(eq(year(field("label")), 2023)).listUuids()).sort()).toEqual(["2", "3", "7", "8", "9"]);
   });
 });

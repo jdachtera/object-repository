@@ -87,9 +87,9 @@ describe("Mongo value-expression compilation", () => {
   });
 
   it("passes a timezone through to date operators and $dateToString", () => {
-    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: { $convert: { input: { $convert: { input: "$t", to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "Europe/Berlin" } });
+    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$t" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$t" } }, ""] }, 0, { $trim: { input: "$t" } }] }, "$t"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "Europe/Berlin" } });
     expect(compile(dateToString(field("t"), "%Y", "UTC"))).toEqual({
-      $dateToString: { format: "%Y", date: { $toDate: { $convert: { input: { $convert: { input: "$t", to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "UTC" }
+      $dateToString: { format: "%Y", date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$t" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$t" } }, ""] }, 0, { $trim: { input: "$t" } }] }, "$t"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "UTC" }
     });
   });
 

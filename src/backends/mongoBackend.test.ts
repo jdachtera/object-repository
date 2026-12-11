@@ -107,6 +107,8 @@ function evalExpr(doc: Record<string, unknown>, expr: unknown): unknown {
       const [test, then, otherwise] = e.$cond as unknown[];
       return evalExpr(doc, test) ? evalExpr(doc, then) : evalExpr(doc, otherwise);
     }
+    if ("$eq" in e) { const [a, b] = e.$eq as unknown[]; return evalExpr(doc, a) === evalExpr(doc, b); }
+    if ("$trim" in e) { const v = evalExpr(doc, (e.$trim as { input: unknown }).input); return typeof v === "string" ? v.trim() : null; }
     if ("$in" in e) {
       const [needle, list] = e.$in as unknown[];
       return (evalExpr(doc, list) as unknown[]).includes(evalExpr(doc, needle));
@@ -128,8 +130,9 @@ function evalExpr(doc: Record<string, unknown>, expr: unknown): unknown {
       if (v == null) return null;
       if (to === "double") {
         if (v instanceof Date) return v.getTime();
+        // The server's string-to-double takes no whitespace and no empty string (toMongoDate trims first).
         const n = Number(v);
-        return typeof v === "string" && (v.trim() === "" || Number.isNaN(n)) ? null : n;
+        return typeof v === "string" && (v !== v.trim() || v === "" || Number.isNaN(n)) ? null : n;
       }
       const n = typeof v === "bigint" ? v : Number(v);
       if (typeof n === "bigint") return n;

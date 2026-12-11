@@ -1739,13 +1739,17 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Mongo
  * int ("Unsupported conversion from int to date"), failing the whole command over one such document; so
  * a long first, which takes an int, long, double or decimal (truncating a fraction toward zero, as a
  * JS Date does) and passes null and missing through. Through a double, as the reference reads the value with
- * `Number()` — a string "1.5" or "1e3" converts to a double but not straight to a long — and with
+ * `Number()` — text trimmed, empty text as 0, a string "1.5" or "1e3" converts to a double but not straight to a long — and with
  * `$convert`'s `onError: null` rather than `$toLong`, which fails the whole command on a value it can't
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
 function toMongoDate(operand: ValueExpr): MongoExpr {
-  const double = { $convert: { input: operand.compile(MONGO_VALUES), to: "double", onError: null, onNull: null } };
+  const value = operand.compile(MONGO_VALUES);
+  // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
+  const trimmed = { $trim: { input: value } };
+  const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
+  const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
