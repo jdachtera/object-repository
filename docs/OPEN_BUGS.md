@@ -6,7 +6,7 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-12 bugs: 11 medium, 1 low. 3 are new in the fix release, 9 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+13 bugs: 12 medium, 1 low. 3 are new in the fix release, 10 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
@@ -21,6 +21,7 @@ These were found by an independent review of the fix release in this branch (the
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
 | [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
+| [MIG-1](#mig-1) | medium | no | MySQL | A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL (found once by the crash-injection property test) |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
 ## Medium
@@ -197,6 +198,20 @@ The projection builds json_object('day', json_extract(data,'$.day')), which turn
 The reference, IndexedDB, Postgres and MySQL refuse inc(8.64e15) on a date() with 'Expected a valid Date'. SQLite and Mongo compute it in the store and store 8.64e15 + epoch, past ±8.64e15 ms. It then reads back as Invalid Date and can't be saved again.
 
 **Fix:** Generalize Repository.safeIntegerGuard to date() fields: for inc/mul/setExpr into a date(), add expr bounds value <= 8.64e15 and >= -8.64e15 to the native update's WHERE. Excluded rows then finish on the checked path, which refuses them. This applies to SQLite and Mongo native patches and to upsert's native path if it computes.
+
+### MIG-1
+
+**A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL**
+
+- Area: Migrations
+- Engines: MySQL (real)
+- New in the fix release: no (found while committing an unrelated change; the same test passed on the runs before and after)
+- Where: `src/migrations/crash.test.ts` ("MySQL (real) ends exactly where an uninterrupted run does"); MySQL commits each DDL statement at once, so the runner journals its progress page by page (`runPhase`), and the index's `CREATE UNIQUE INDEX` can land before the crash without the journal knowing
+- Repro: the property test's shrunk counterexample and seed, in [`open-bugs/repros/migrations/mysql-crash-addindex.counterexample.txt`](open-bugs/repros/migrations/mysql-crash-addindex.counterexample.txt). Replay it with `fc.assert(..., { seed, path, endOnFailure: true })` in `crash.test.ts`.
+
+The failure: `index "i_h" could not be created on "Prop": Duplicate key name 'Prop_i_h'` (`CREATE UNIQUE INDEX \`Prop_i_h\` ON \`Prop\` (\`h\`)`), after a crash injected inside a run whose intents add, rename and drop indexes and transform records. The rerun creates an index the interrupted run had already created.
+
+**Fix:** make MySQL's `addIndex` idempotent on rerun: before `CREATE INDEX`, look the name up in `information_schema.statistics`, and if an index of that name is there with the same columns and uniqueness, treat the step as done (a different definition still fails). Then replay the counterexample to confirm no other step has the same window.
 
 ## Low
 

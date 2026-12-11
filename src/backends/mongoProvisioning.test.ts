@@ -251,7 +251,7 @@ describe("MongoBackend index builds and writes", () => {
     const backend = new MongoBackend(mongo(db));
     await db.collection("inbox").insertMany([{ uuid: "1", ids: ["2", "3"] }]);
     const op = { kind: "addIndex" as const, model: "inbox", index: { name: "ids", fields: [{ path: "ids" }], unique: true } };
-    await expect(backend.lowerMigrationOp(op, SYSTEM_CONTEXT)).rejects.toThrow(/unique index "ids" on "inbox": "ids" is an array\(\) field/);
+    await expect(backend.lowerMigrationOp(op, SYSTEM_CONTEXT)).rejects.toThrow(/unique index "ids" on "inbox": "ids" holds an array/);
     // A field that holds no array is built.
     await expect(backend.lowerMigrationOp({ ...op, index: { name: "uuid_ids", fields: [{ path: "uuid" }, { path: "other" }], unique: true } }, SYSTEM_CONTEXT)).resolves.toEqual({ rows: 0 });
   });

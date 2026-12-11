@@ -280,6 +280,21 @@ const errorMessage = (error: unknown): string => (error instanceof Error ? error
  * collide, and so would the same elements in another order — where the reference and every other store
  * compare the whole array, in order. Mongo has no index over a whole array, so this backend refuses it.
  */
+/**
+ * Whether an array lies anywhere along `path` in `value` (`self`: `value` itself counts): at the end, or
+ * at a segment on the way, which Mongo indexes element by element too (`doc.k` over `doc: [{k: 1}]`).
+ */
+function arrayOnPath(value: JsonValue | undefined, path: string, self = false): boolean {
+  if (self && Array.isArray(value)) return true;
+  let current: JsonValue | undefined = value;
+  for (const segment of path.split(".")) {
+    if (current === null || current === undefined || typeof current !== "object" || Array.isArray(current)) return false;
+    current = (current as JsonObject)[segment];
+    if (Array.isArray(current)) return true;
+  }
+  return false;
+}
+
 /** A write that would put an array in a field a unique index covers (see `arrayUniqueError`). */
 function arrayKeyError(model: string, index: string, path: string): Error {
   return new Error(
@@ -295,7 +310,7 @@ const NEVER_HOLDS_ARRAYS = new Set(["text", "integer", "float", "boolean", "date
 function arrayUniqueError(model: string, index: string, fields: readonly string[]): Error {
   const named = fields.map((field) => `"${field}"`).join(", ");
   return new Error(
-    `MongoBackend can't build the unique index "${index}" on "${model}": ${named} ${fields.length === 1 ? "is an array() field" : "are array() fields"}. ` +
+    `MongoBackend can't build the unique index "${index}" on "${model}": ${named} ${fields.length === 1 ? "holds" : "hold"} an array, or a path through one. ` +
       "Mongo indexes an array element by element, so the index would refuse two records sharing any one element, where every other " +
       "store compares the whole array. Keep the key in a text() field instead (the elements joined in a fixed order, say) and declare " +
       "the unique index over that."
@@ -375,6 +390,8 @@ export class MongoBackend
   private readonly provisioned = new Map<string, Promise<void>>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
+  /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
+  private readonly registering = new Set<string>();
   /** Whether the deployment runs multi-document transactions, once the server has said. */
   private canTransact: Promise<boolean> | undefined;
   private saveQueue: PersistedChange[] = [];
@@ -423,7 +440,12 @@ export class MongoBackend
     if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySpecs(indexes));
     this.provisioned.delete(model);
     this.provisionNotices.delete(model);
-    await this.ensure(model);
+    this.registering.add(model);
+    try {
+      await this.ensure(model);
+    } finally {
+      this.registering.delete(model);
+    }
     // Provisioned, and its writes go on; what an earlier deploy or release left is the operator's to drop.
     const notices = this.provisionNotices.get(model);
     if (notices?.length) throw new ProvisionWarning(model, notices.join("\n"));
@@ -496,6 +518,9 @@ export class MongoBackend
       );
     }
     this.provisionNotices.set(model, notices);
+    // A build a write started (an earlier one failed: duplicates under a unique index, say) has no
+    // registration to report what it found; say it here rather than drop it.
+    if (notices.length && !this.registering.has(model)) console.warn(`[object-repository] ${new ProvisionWarning(model, notices.join("\n")).message}`);
   }
 
   /** The fields `indexes` declare a TTL index over. */
@@ -558,6 +583,25 @@ export class MongoBackend
           // to build it again with other options — IndexOptionsConflict (85) or, for another partial
           // filter, IndexKeySpecsConflict (86). Keep the one there: it still enforces the uniqueness, only
           // stricter about a missing or null key until it is rebuilt, which the operator is told how to do.
+          // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
+          // expireAfterSeconds in place, for a unique index as for a plain one.
+          if (code === 85 && index.ttlSeconds !== undefined && typeof this.db.command === "function") {
+            existing ??= this.listIndexes(model);
+            const found = (await existing).find((candidate) => candidate.name === index.name);
+            const same =
+              found?.expireAfterSeconds !== undefined &&
+              sameValue(found.key, keys) &&
+              Boolean(found.unique) === Boolean(options.unique) &&
+              sameValue(found.partialFilterExpression ?? null, (options.partialFilterExpression as Record<string, unknown> | undefined) ?? null);
+            if (same) {
+              try {
+                await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
+                return undefined;
+              } catch {
+                // fall through: reported or rethrown below
+              }
+            }
+          }
           if ((code === 85 || code === 86) && index.unique) {
             if (typeof collection.listIndexes !== "function") {
               if (code === 85 && keyFilter) return undefined; // can't look: the shape this always kept
@@ -583,15 +627,6 @@ export class MongoBackend
           if ((code === 85 || code === 86) && !index.unique) {
             existing ??= this.listIndexes(model);
             const found = (await existing).find((candidate) => candidate.name === index.name);
-            // Only the TTL changed: Mongo applies a new expireAfterSeconds in place.
-            if (code === 85 && index.ttlSeconds !== undefined && found?.expireAfterSeconds !== undefined && sameValue(found.key, keys) && typeof this.db.command === "function") {
-              try {
-                await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
-                return undefined;
-              } catch {
-                // reported below
-              }
-            }
             const path = index.fields[0]!.path;
             notices.push(
               `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
@@ -628,7 +663,8 @@ export class MongoBackend
       }
     }
     if (index.unique && !index.text) {
-      const arrays = index.fields.filter((field) => types.get(field.path) === "array").map((field) => field.path);
+      // An array() field, or a path through one (`items.k`, `xs.0`).
+      const arrays = index.fields.filter((field) => types.get(field.path.split(".")[0]!) === "array").map((field) => field.path);
       if (arrays.length) throw arrayUniqueError(model, index.name, arrays);
     }
     const keys = Object.fromEntries(
@@ -753,7 +789,11 @@ export class MongoBackend
     if (op.kind === "addIndex") {
       const types = this.fieldTypes.get(op.model) ?? new Map<string, string>();
       if (op.index.unique && !op.index.text) await this.refuseStoredArrays(op.model, op.index, types);
-      await this.provisionIndexes(op.model, [op.index], types);
+      // A migration asked for this index: one that can't be built as declared fails it, rather than be
+      // journalled as applied with the old index left in place.
+      const conflicts: string[] = [];
+      await this.provisionIndexes(op.model, [op.index], types, conflicts);
+      if (conflicts.length) throw new Error(conflicts.join("\n"));
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
       const path = op.index.fields[0]!.path;
       this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), path])]);
@@ -1176,10 +1216,10 @@ export class MongoBackend
   }
 
   /** Each field a unique index of `model` covers, with that index's name (the uuid aside). */
-  private uniqueFields(model: string): Array<{ path: string; index: string }> {
+  private uniqueFields(model: string): Array<{ path: string; index: string; where?: ExpressionNode }> {
     return (this.indexSpecs.get(model) ?? [])
       .filter((index) => index.unique && !index.text)
-      .flatMap((index) => index.fields.filter((field) => field.path !== "uuid").map((field) => ({ path: field.path, index: index.name })));
+      .flatMap((index) => index.fields.filter((field) => field.path !== "uuid").map((field) => ({ path: field.path, index: index.name, where: index.where })));
   }
 
   /**
@@ -1188,9 +1228,11 @@ export class MongoBackend
    * patch's or upsert's fields, keyed by path, where only the fields named are checked.
    */
   private refuseArrayKeys(model: string, record: JsonObject, partial = false): void {
-    for (const { path, index } of this.uniqueFields(model)) {
-      const value = partial ? (path in record ? record[path] : getPath(record, path)) : getPath(record, path);
-      if (Array.isArray(value)) throw arrayKeyError(model, index, path);
+    for (const { path, index, where } of this.uniqueFields(model)) {
+      // A whole record its `where` leaves out isn't indexed.
+      if (!partial && where && !parse(where).match(record)) continue;
+      const hit = partial && path in record ? Array.isArray(record[path]) : arrayOnPath(record, path);
+      if (hit) throw arrayKeyError(model, index, path);
     }
   }
 
@@ -1199,8 +1241,8 @@ export class MongoBackend
     for (const { path, index } of this.uniqueFields(model)) {
       for (const [name, op] of Object.entries(ops)) {
         if (name !== path && !path.startsWith(`${name}.`)) continue;
-        const value = op.kind === "set" ? (name === path ? op.value : getPath(op.value as JsonObject, path.slice(name.length + 1))) : undefined;
-        if (op.kind === "push" || op.kind === "addToSet" || Array.isArray(value)) throw arrayKeyError(model, index, path);
+        const hit = op.kind === "push" || op.kind === "addToSet" || (op.kind === "set" && (name === path ? Array.isArray(op.value) : arrayOnPath(op.value, path.slice(name.length + 1), true)));
+        if (hit) throw arrayKeyError(model, index, path);
       }
     }
   }
@@ -1213,7 +1255,11 @@ export class MongoBackend
     const collection = this.db.collection(model);
     for (const { path } of index.fields) {
       if (path === "uuid" || types.has(path)) continue; // a declared field: `planIndex` decides
-      const [holder] = await collection.find({ [path]: { $type: "array" } }, { limit: 1, projection: { _id: 1 } }).toArray();
+      // An array at the path or at any prefix of it (`doc` holding [{k: 1}] for `doc.k`).
+      const segments = path.split(".");
+      const prefixes = segments.map((_, i) => segments.slice(0, i + 1).join("."));
+      const filter = prefixes.length === 1 ? { [path]: { $type: "array" } } : { $or: prefixes.map((prefix) => ({ [prefix]: { $type: "array" } })) };
+      const [holder] = await collection.find(filter, { limit: 1, projection: { _id: 1 } }).toArray();
       if (holder) throw arrayUniqueError(model, index.name, [path]);
     }
   }

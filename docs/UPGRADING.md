@@ -374,13 +374,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   value of another JSON type, `=` and the orderings are false and `!=` is true. Before, Postgres, pg-mem
   and MySQL coerced them (or Postgres refused), and SQLite and Mongo ordered across types. A group key
   folded this way is a constant: it is selected, not grouped by.
-- **A dotted path through a declared `array()` field is refused**, in a filter or a sort, on every engine:
+- **A dotted path through a declared `array()` field is refused**, in a filter (value expressions and
+  `any(...)`'s own path included), a sort, a group key or a window partition, on every engine:
   `eq("tags.name", …)`, `gt("xs.0", …)`. Mongo matched it against every element (and read `xs.0` as the
   first one) where the other engines matched nothing. Use `any("tags", eq("name", …))` for "some element",
   or compare the whole array. Through an `embedded()` value the path isn't refused and Mongo still differs
   (QUERY_SURFACE.md §4).
 - **`timestamps` takes the field names**: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`
-  (a name left out keeps its default). The model type names them the same.
+  (a name left out keeps its default). The model type names them the same; a name only known as
+  `string` adds no key to it. A name can't be the soft-delete marker's.
 - **A `Date` operand of a value expression is its epoch ms** (`cmp(field("due"), "<", new Date())`,
   `lit(date)`, `cond(…, date, …)`), as a `date()` field stores it. It used to reach SQL as an ISO string
   (Postgres refused it) and compare as an object elsewhere.
@@ -792,7 +794,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   index over a declared `array()` field was refused already; now a write that would put an array in any
   field a unique index covers (an `embedded()`, a custom `scalar()`, an undeclared field) is refused too,
   from `persist`, `patch` (a `set` to an array, a `push`/`addToSet`) and `upsert`, and so is registering
-  such an index when a stored document already holds an array there.
+  such an index when a stored document already holds an array there. That includes an array on the way
+  along a dotted key (`doc.k` over `doc: [{ k: 1 }]`) and a key through a declared `array()` field
+  (`items.k`, `xs.0`). A record a partial index's `where` leaves out may hold one.
 
 - **Small Mongo parity fixes.** A patch that mixes a computed `set(expr)` with `push`, `addToSet` or
   `pull` applies the array ops (they were silently dropped). They join the same single pipeline update,
@@ -810,8 +814,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   cause, and the next write tries the build again. A plain or TTL index whose definition changed under the
   same name (Mongo refuses to build it again) doesn't stop writes: it is reported to `onProvisionError` as a
   `ProvisionWarning` with the `dropIndex` to run, and a changed `ttlSeconds` alone is applied in place
-  (`collMod`). That includes a TTL index an earlier release built over the epoch-ms field itself, which
-  used to fail every write. Causes include duplicates already stored under a declared unique index, or an index
+  (`collMod`), a unique one's too. That includes a TTL index an earlier release built over the epoch-ms
+  field itself, which used to fail every write. A migration's `addIndex` that meets such a conflict still
+  fails. Causes include duplicates already stored under a declared unique index, or an index
   refused as described here. Before, such writes went through without the index. Run `await orm.ready()`
   against a copy of production before deploying. To find duplicates for a unique index over `(a, b)`:
 

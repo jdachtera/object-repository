@@ -134,8 +134,8 @@ it("mastodon-2: Mongo refuses a unique index over an array at define(), never a 
   expect(reference).toEqual({ secondRejected: false, sameRejected: true, rows: 2 });
   // Mongo refuses the declaration by name, and doesn't write without the index it can't build.
   expect(mongo).toEqual({
-    refused: expect.stringMatching(/"participant_account_ids" is an array\(\) field.*Keep the key in a text\(\) field/),
-    write: expect.stringMatching(/"participant_account_ids" is an array\(\) field/)
+    refused: expect.stringMatching(/"participant_account_ids" holds an array.*Keep the key in a text\(\) field/),
+    write: expect.stringMatching(/"participant_account_ids" holds an array/)
   });
 });
 

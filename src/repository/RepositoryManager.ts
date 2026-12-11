@@ -32,7 +32,8 @@ import { foldMistypedFilter } from "./storedForm.ts";
  * PropertyMap>`) came out `never` for every repository defined with `timestamps` or `softDelete`.
  */
 export type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = {
-  [K in C | U]: ScalarProperty<Date, number>;
+  // A name only known as `string` adds no key: the type can't say which one the runtime uses.
+  [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>;
 };
 
 /** `define()`'s `timestamps`: `true` for `createdAt`/`updatedAt`, or the names to store them under. */
@@ -265,6 +266,12 @@ export class RepositoryManager {
       ? { field: (typeof config.softDelete === "object" ? config.softDelete.field : undefined) ?? SOFT_DELETE_FIELD }
       : null;
     const timestamps = timestampFields(config.name, config.timestamps);
+    if (timestamps) {
+      for (const name of [timestamps.createdAt, timestamps.updatedAt]) {
+        // Stamped on every save: under the soft-delete marker's name it would hide every record.
+        if (softDelete?.field === name) throw new Error(`define("${config.name}"): timestamps can't use "${name}", the soft-delete marker's name.`);
+      }
+    }
     let properties = timestamps ? withTimestamps(config.properties, timestamps) : config.properties;
     if (softDelete) properties = withSoftDelete(properties, softDelete.field);
     const typed = properties as P;

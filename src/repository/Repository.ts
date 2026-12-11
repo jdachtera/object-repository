@@ -1173,8 +1173,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * would read as absent everywhere — a silent null key or zero, as a filter or sort by one would be.
    */
   private guardAggregate(plan: AggregatePlan): void {
-    if (this.computedFields.size === 0) return;
     const nodes = [...plan.groupBy, ...plan.aggregates.flatMap((stage) => (stage.value ? [stage.value] : []))];
+    for (const path of nodes.flatMap(valueNodePaths)) this.guardArrayPath(path);
+    if (this.computedFields.size === 0) return;
     for (const path of nodes.flatMap(valueNodePaths)) {
       const head = path.split(".")[0]!;
       if (this.computedFields.has(head)) {
@@ -1193,6 +1194,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async runWindow(plan: WindowPlan, options?: ReadOptions): Promise<InferModel<P>[] | null> {
     this.guardOrder(plan.order);
+    for (const path of plan.partitionBy.flatMap(valueNodePaths)) this.guardArrayPath(path);
     if (!isWindowing(this.backend)) return null;
     plan = {
       ...plan,
@@ -1329,7 +1331,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Every read that substitutes window names passes through here: wait until this process knows
     // which windows are still open.
     if (this.mirrors.size > 0) await this.windows?.ready;
-    if ("property" in node && node.type !== "any") this.guardArrayPath(node.property);
+    if ("property" in node) this.guardArrayPath(node.property);
+    if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
     switch (node.type) {
       case "nin": {
         const membership = this.arrayMembership(node);

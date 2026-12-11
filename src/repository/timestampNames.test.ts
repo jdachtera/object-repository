@@ -43,10 +43,16 @@ describe("timestamps under names of the model's choosing", () => {
     expectTypeOf<Model<typeof posts>["updatedAt"]>().toEqualTypeOf<Date>();
     const both = orm.define({ name: "zztsn_both", properties: { title: text() }, timestamps: true, softDelete: true });
     expectTypeOf<Model<typeof both>["createdAt"]>().toEqualTypeOf<Date>();
+    // A name only known as `string` adds no key, so an unknown property doesn't type-check.
+    const names = { createdAt: "created_at", updatedAt: "updated_at" };
+    const widened = orm.define({ name: "zztsn_wide", properties: { title: text() }, timestamps: names });
+    // @ts-expect-error -- not a property of the model
+    void ({} as Model<typeof widened>).nonexistent;
   });
 
-  it("refuses a name that isn't a plain field name, or one name for both", () => {
+  it("refuses a name that isn't a plain field name, one name for both, or the soft-delete marker's", () => {
     const orm = new RepositoryManager();
+    expect(() => orm.define({ name: "zztsn_sd", properties: { title: text() }, timestamps: { updatedAt: "deletedAt" }, softDelete: true })).toThrow(/soft-delete marker/);
     expect(() => orm.define({ name: "zztsn_bad", properties: { title: text() }, timestamps: { createdAt: "a.b" } })).toThrow(/plain field name/);
     expect(() => orm.define({ name: "zztsn_same", properties: { title: text() }, timestamps: { createdAt: "at", updatedAt: "at" } })).toThrow(/can't share/);
   });

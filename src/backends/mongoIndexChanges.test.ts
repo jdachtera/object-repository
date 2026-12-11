@@ -15,9 +15,10 @@
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
-import { date, embedded, integer, text } from "../properties/factories.ts";
+import { array, date, embedded, integer, text } from "../properties/factories.ts";
 import { push, set } from "../repository/patch.ts";
 import { eq } from "../expressions/builders.ts";
+import type { JsonValue } from "../core/types.ts";
 import { isProvisionWarning, type Backend } from "../core/Backend.ts";
 import { useEngines } from "../testing/engines.testutil.ts";
 
@@ -111,5 +112,87 @@ describe("a unique index over a field holding an array (M7)", () => {
     const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
     define(orm);
     await expect(orm.ready()).rejects.toThrow(/unique index "members_u".*"members"/s);
+  });
+});
+
+describe("review follow-ups", () => {
+  const listIndex = async (backend: Backend, collection: string, name: string) => {
+    const db = (backend as unknown as { db: { collection(name: string): { listIndexes(): { toArray(): Promise<Array<{ name: string; key: object; expireAfterSeconds?: number }>> } } } }).db;
+    return (await db.collection(collection).listIndexes().toArray()).find((candidate) => candidate.name === name);
+  };
+
+  it("a migration's addIndex that conflicts with an index already there fails, and isn't journalled as applied", async (context) => {
+    const backend = await mongo();
+    if (!backend) return context.skip();
+    const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+    orm.define({ name: "zzmic_items", properties: { name: text(), n: integer() }, indexes: [{ name: "ix", fields: ["name"] }] });
+    await orm.ready();
+    await expect(
+      orm.migrate([{ name: "0001_ix", up: (m) => m.addIndex("zzmic_items", { name: "ix", fields: [{ path: "name" }, { path: "n" }] }) }])
+    ).rejects.toThrow(/"ix".*dropIndex/s);
+    expect((await listIndex(backend, "zzmic_items", "ix"))?.key).toEqual({ name: 1 });
+  });
+
+  it("a unique TTL index whose only change is ttlSeconds is updated in place too", async (context) => {
+    const backend = await mongo();
+    if (!backend) return context.skip();
+    const properties = { name: text(), at: date() };
+    const v1 = new RepositoryManager({ backend });
+    v1.define({ name: "zzmic_items", properties, indexes: [{ name: "ix", fields: ["at"], ttlSeconds: 3600, unique: true }] });
+    await v1.ready();
+    const v2 = new RepositoryManager({ backend });
+    const b = v2.define({ name: "zzmic_items", properties, indexes: [{ name: "ix", fields: ["at"], ttlSeconds: 7200, unique: true }] });
+    await v2.ready();
+    b.save(b.createInstance({ uuid: "1", name: "x", at: new Date() }));
+    await b.persist();
+    expect((await listIndex(backend, "zzmic_items", "ix"))?.expireAfterSeconds).toBe(7200);
+  });
+
+  it("a unique index over a dotted path refuses an array anywhere along it", async (context) => {
+    const backend = await mongo();
+    if (!backend) return context.skip();
+    const orm = new RepositoryManager({ backend });
+    const rows = orm.define({ name: "zzmic_docs", properties: { doc: embedded<JsonValue>() }, indexes: [{ name: "k_u", fields: ["doc.k"], unique: true }] });
+    await orm.ready();
+    rows.save(rows.createInstance({ uuid: "1", doc: [{ k: 1 }, { k: 2 }] }));
+    await expect(rows.persist()).rejects.toThrow(/can't store an array in "doc\.k"/);
+    rows.save(rows.createInstance({ uuid: "2", doc: { k: 1 } }));
+    await rows.persist();
+    await expect(rows.patch("2", { doc: set([{ k: 7 }]) })).rejects.toThrow(/can't store an array/);
+    await expect(rows.patch("2", { doc: set({ k: [7] }) })).rejects.toThrow(/can't store an array/);
+    await rows.patch("2", { doc: set(null) }); // a null parent: nothing to refuse
+    expect((await rows.get("2"))?.doc ?? null).toBeNull();
+  });
+
+  it("a unique index through a declared array() field, or at registration over stored arrays on the way, is refused", async (context) => {
+    const backend = await mongo();
+    if (!backend) return context.skip();
+    const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+    orm.define({ name: "zzmic_lists", properties: { xs: array<number>() }, indexes: [{ name: "first_u", fields: ["xs.0"], unique: true }] });
+    await expect(orm.ready()).rejects.toThrow(/"first_u".*"xs\.0"/s);
+    const plain = new RepositoryManager({ backend });
+    const before = plain.define({ name: "zzmic_docs", properties: { doc: embedded<JsonValue>() } });
+    await plain.ready();
+    before.save(before.createInstance({ uuid: "1", doc: [{ k: 1 }] }));
+    await before.persist();
+    const after = new RepositoryManager({ backend, onProvisionError: () => {} });
+    after.define({ name: "zzmic_docs", properties: { doc: embedded<JsonValue>() }, indexes: [{ name: "k_u", fields: ["doc.k"], unique: true }] });
+    await expect(after.ready()).rejects.toThrow(/"k_u".*"doc\.k"/s);
+  });
+
+  it("a partial unique index lets a record its where leaves out hold an array", async (context) => {
+    const backend = await mongo();
+    if (!backend) return context.skip();
+    const orm = new RepositoryManager({ backend });
+    const groups = orm.define({
+      name: "zzmic_groups",
+      properties: { name: text(), members: embedded<JsonValue>() },
+      indexes: [{ name: "members_u", fields: ["members"], unique: true, where: eq("name", "indexed") }]
+    });
+    await orm.ready();
+    groups.save(groups.createInstance({ uuid: "1", name: "other", members: ["a"] }));
+    await groups.persist();
+    groups.save(groups.createInstance({ uuid: "2", name: "indexed", members: ["a"] }));
+    await expect(groups.persist()).rejects.toThrow(/can't store an array/);
   });
 });

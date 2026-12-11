@@ -7,25 +7,31 @@ import { text } from "../properties/factories.js";
 import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { exclusiveLiveDbs } from "../testing/liveDb.testutil.js";
 
+// Live Postgres only: skipped without PG_URL (the pre-commit run), unless REQUIRE_LIVE_DBS asks for it.
+const live = !!process.env.PG_URL || !!process.env.REQUIRE_LIVE_DBS;
+
 let release: () => Promise<void>;
 let pool: pg.Pool;
 beforeAll(async () => {
+  if (!live) return;
   release = await exclusiveLiveDbs(process.env.PG_URL!, process.env.MYSQL_URL!);
   pool = new pg.Pool({ connectionString: process.env.PG_URL! });
   await pool.query('DROP TABLE IF EXISTS "zzsqpc_users"');
 }, 600_000);
 beforeEach(async () => {
+  if (!live) return;
   await pool.query('DROP TABLE IF EXISTS "zzsqpc_users"');
   await pool.query('DROP TABLE IF EXISTS "zzsqpc_pairs"');
 });
 afterAll(async () => {
+  if (!live) return;
   await pool.query('DROP TABLE IF EXISTS "zzsqpc_users"');
   await pool.query('DROP TABLE IF EXISTS "zzsqpc_pairs"');
   await pool.end();
   await release();
 });
 
-it("[Postgres + uniquePreCheck] persists 40,000 new records with a unique email", async () => {
+it.skipIf(!live)("[Postgres + uniquePreCheck] persists 40,000 new records with a unique email", async () => {
   const orm = new RepositoryManager({ backend: new PostgresBackend(pool, undefined, { uniquePreCheck: true }) });
   const users = orm.define({ name: "zzsqpc_users", properties: { email: text({ unique: true }) } });
   await orm.ready();
@@ -40,7 +46,7 @@ it("[Postgres + uniquePreCheck] persists 40,000 new records with a unique email"
   expect(await users.all().count()).toBe(40_000);
 }, 120_000);
 
-it("[Postgres + uniquePreCheck] still refuses a duplicate of an existing row in a 40,000-record persist", async () => {
+it.skipIf(!live)("[Postgres + uniquePreCheck] still refuses a duplicate of an existing row in a 40,000-record persist", async () => {
   const orm = new RepositoryManager({ backend: new PostgresBackend(pool, undefined, { uniquePreCheck: true }) });
   const users = orm.define({ name: "zzsqpc_users", properties: { email: text({ unique: true }) } });
   await orm.ready();
@@ -51,7 +57,7 @@ it("[Postgres + uniquePreCheck] still refuses a duplicate of an existing row in 
   expect(await users.all().count()).toBe(1);
 }, 120_000);
 
-it("[Postgres + uniquePreCheck] persists 40,000 records under a compound unique key", async () => {
+it.skipIf(!live)("[Postgres + uniquePreCheck] persists 40,000 records under a compound unique key", async () => {
   const orm = new RepositoryManager({ backend: new PostgresBackend(pool, undefined, { uniquePreCheck: true }) });
   const rows = orm.define({
     name: "zzsqpc_pairs",

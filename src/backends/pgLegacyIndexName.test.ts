@@ -10,13 +10,18 @@ import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { exclusiveLiveDbs } from "../testing/liveDb.testutil.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
+// Live Postgres only: skipped without PG_URL (the pre-commit run), unless REQUIRE_LIVE_DBS asks for it.
+const live = !!process.env.PG_URL || !!process.env.REQUIRE_LIVE_DBS;
+
 let release: () => Promise<void>;
 let pool: pg.Pool;
 beforeAll(async () => {
+  if (!live) return;
   release = await exclusiveLiveDbs(process.env.PG_URL!, process.env.MYSQL_URL!);
   pool = new pg.Pool({ connectionString: process.env.PG_URL! });
 }, 600_000);
 afterAll(async () => {
+  if (!live) return;
   await pool.query('DROP TABLE IF EXISTS "zzsqli_m"');
   await pool.end();
   await release();
@@ -39,7 +44,7 @@ function define(backend: PostgresBackend) {
   return { orm, m };
 }
 
-it("[Postgres] a unique index whose first 63 characters are another index's whole name is built and enforced", async () => {
+it.skipIf(!live)("[Postgres] a unique index whose first 63 characters are another index's whole name is built and enforced", async () => {
   await pool.query('DROP TABLE IF EXISTS "zzsqli_m"');
   const { orm, m } = define(new PostgresBackend(pool));
   await orm.ready();
@@ -55,7 +60,7 @@ it("[Postgres] a unique index whose first 63 characters are another index's whol
   expect({ second, uniqueOnA: (await indexdefs()).some((d) => /UNIQUE INDEX .* \(a\)/.test(d)) }).toEqual({ second: "rejected", uniqueOnA: true });
 }, 60_000);
 
-it("[Postgres] dropIndex of that unique index leaves the other index alone", async () => {
+it.skipIf(!live)("[Postgres] dropIndex of that unique index leaves the other index alone", async () => {
   await pool.query('DROP TABLE IF EXISTS "zzsqli_m"');
   const backend = new PostgresBackend(pool);
   const { orm } = define(backend);

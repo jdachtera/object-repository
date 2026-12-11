@@ -11,17 +11,22 @@ import { MySqlBackend } from "./sql/MySqlBackend.js";
 import { exclusiveLiveDbs } from "../testing/liveDb.testutil.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
+// Live MySQL only: skipped without MYSQL_URL (the pre-commit run), unless REQUIRE_LIVE_DBS asks for it.
+const live = !!process.env.MYSQL_URL || !!process.env.REQUIRE_LIVE_DBS;
+
 let release: () => Promise<void>;
 let my: MySqlPool;
 const drop = async () => {
   await my.query("DROP TABLE IF EXISTS zzmyrn_slugs");
 };
 beforeAll(async () => {
+  if (!live) return;
   release = await exclusiveLiveDbs(process.env.PG_URL!, process.env.MYSQL_URL!);
   my = createPool({ uri: process.env.MYSQL_URL! });
   await drop();
 }, 600_000);
 afterAll(async () => {
+  if (!live) return;
   await drop();
   await my.end();
   await release();
@@ -46,7 +51,7 @@ function traced(pool: MySqlPool, log: string[]): MySqlPool {
   return wrap(pool);
 }
 
-it("[MySQL] renaming a column under a unique and a partial unique index runs RENAME COLUMN and keeps both enforced", async () => {
+it.skipIf(!live)("[MySQL] renaming a column under a unique and a partial unique index runs RENAME COLUMN and keeps both enforced", async () => {
   await drop();
   const log: string[] = [];
   const backend = new MySqlBackend(traced(my, log) as never);
