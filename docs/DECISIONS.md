@@ -45,7 +45,7 @@ This settles SQL-5, L5, V2, SQL-8, V5, SQL-12, V3, SQL-4, L9 and V7. Within it:
   stored `null`. Absent fields are tested with `isNull`/`isNotNull`.
 - **`not(...)` keeps rows where the field is absent (SQL-5)**, as the reference does.
 
-## 5. Mongo
+## 5. Mongo — built
 
 - **Dotted paths through arrays (M12).** A dotted path whose prefix is a declared `array()` field is
   refused, with an error pointing to `any()`. For `embedded()` values with no declared shape, the
@@ -56,7 +56,7 @@ This settles SQL-5, L5, V2, SQL-8, V5, SQL-12, V3, SQL-4, L9 and V7. Within it:
   index failures are reported through `onProvisionError`, and a `ttlSeconds` change is applied in place
   with `collMod`.
 
-## 6. Timestamp names (C47 leftover)
+## 6. Timestamp names (C47 leftover) — built
 
 `timestamps` accepts field names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`.
 

@@ -2,18 +2,15 @@
 
 These were found by an independent review of the fix release in this branch (the commits after `19579fc`, which fixed the bugs the [application fixtures](../src/fixtures/) found). Each area was read by one reviewer and then re-checked by a second agent that tried to refute every finding and reproduced it itself. Only the findings that survived are listed. Fixed entries are removed.
 
-"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. Where a bug needed a design choice, the choice is recorded in [DECISIONS.md](DECISIONS.md): M3, M7 and M12 follow it.
+"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. The design choices the fixed bugs needed are recorded in [DECISIONS.md](DECISIONS.md).
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-15 bugs: 14 medium, 1 low. 4 are new in the fix release, 11 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+12 bugs: 11 medium, 1 low. 3 are new in the fix release, 9 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [M12](#m12) | medium | no | Mongo | Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither |
-| [M3](#m3) | medium | yes | Mongo | The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds) |
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
-| [M7](#m7) | medium | no | Mongo | C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo |
 | [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
 | [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
@@ -28,33 +25,7 @@ These were found by an independent review of the fix release in this branch (the
 
 ## Medium
 
-### M12
 
-**Dotted paths that pass through arrays match by element on Mongo, and positional segments (xs.0) index the array; the reference does neither**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1053-1066 (dotted property passed through as a Mongo path)`
-- Repro: [`open-bugs/repros/mongo/V_M12_dottedArrayPath.test.ts`](open-bugs/repros/mongo/V_M12_dottedArrayPath.test.ts)
-
-A filter on doc.items.sku, where doc.items is an array of subdocuments, matches on Mongo if any element has that sku. The reference's getPath gives undefined and does not match. gt('xs.0', 0) indexes the array on Mongo, and the reference does not. This is separate from C35, and every embedded() model that holds arrays of objects hits it.
-
-**Fix:** Either compile dotted filter leaves on Mongo through a non-traversing form, an $expr over nested $getField with a $type:'object' guard at each step (this loses the index), or refuse a dotted path whose prefix is a declared array() field. At minimum, state the Mongo divergence in docs/QUERY_SURFACE.md §4 and add a cross-engine test.
-
-### M3
-
-**The fail-closed index gate blocks every write when a non-unique or TTL index changes under the same name (for example a new ttlSeconds)**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: yes
-- Where: `src/backends/mongo/MongoBackend.ts:385-398 (ensure)`; `src/backends/mongo/MongoBackend.ts:415-438 (provisionIndexes: code 85 is tolerated only when keyFilter, code 86 rethrown)`; `src/backends/mongo/MongoBackend.ts:789 (persist awaits ensureAll)`; `docs/UPGRADING.md:612-619`
-- Repro: [`open-bugs/repros/mongo/V_M3_indexRedefined.test.ts`](open-bugs/repros/mongo/V_M3_indexRedefined.test.ts)
-
-Every Mongo write now waits for ensure(model), and a failed createIndex fails the write. createIndex fails with IndexOptionsConflict (85) or IndexKeySpecsConflict (86) when an index keeps its name but changes its options or keys. Changing ttlSeconds is an ordinary edit. So is adding a key to a plain index. After such an edit, every persist/patch/patchWhere/upsert to the model fails on Mongo until someone runs dropIndex by hand. On the SQL engines, CREATE INDEX IF NOT EXISTS keeps the old index and writes go on. Before this change the Mongo writes also went on; only ready() rejected. Failing closed protects nothing for a non-unique index. UPGRADING lists duplicates and 'an index refused as described here' as causes, but not a changed index definition.
-
-**Fix:** In MongoBackend.ensure/provisionIndexes, gate writes only on indexes that carry a constraint (unique, including partial unique). For a non-unique or TTL index whose build fails, report it through onProvisionError and let writes proceed. For a TTL index whose only change is ttlSeconds (code 85 with an existing expireAfterSeconds), run collMod {index:{name, expireAfterSeconds}} in place. Document the behaviour for a changed definition in UPGRADING's 'Writes wait for the model's index build' bullet.
 
 ### M4
 
@@ -70,19 +41,6 @@ The C7 decision is that an upsert's insert seeds only uuid and declared top-leve
 
 **Fix:** In MongoBackend.upsert, collect the top-level paths the compiled filter's equality leaves would seed (compare '=', isNull, contains, single $in) that are not in mappedInsert or mappedSet. When result.upsertedId is set, $unset them in a follow-up updateOne({_id:upsertedId}) before emitWritten. Or compile those leaves under $expr only for the upsert filter, so the server does not seed from them. Fix the UPGRADING wording.
 
-### M7
-
-**C36 residual: a unique index over an embedded() (or scalar()) field that holds arrays is still enforced per element on Mongo**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:460-463 (planIndex refuses only types.get(path) === 'array')`; `src/backends/mongo/MongoBackend.ts:969-976 (refuseStoredArrays only for undeclared fields in a migration addIndex)`
-- Repro: [`open-bugs/repros/mongo/V_M7_uniqueEmbeddedArray.test.ts`](open-bugs/repros/mongo/V_M7_uniqueEmbeddedArray.test.ts)
-
-The refusal checks only the declared type 'array'. An embedded<string[]>() field, or a custom scalar() that stores arrays, builds a multikey unique index. Mongo then refuses two records that share any one element, and the same elements reordered, where the reference compares the whole value. The fix release listed this as a concern, but UPGRADING only says 'A unique index over an array() field is refused'.
-
-**Fix:** In MongoBackend.registerModel/planIndex, for a unique index over an embedded or other non-array scalar field, run refuseStoredArrays at registration. In persist/patch/upsert (toStored), refuse writing an array value into a field covered by a declared unique index. Add to UPGRADING that unique over a field holding arrays is refused on Mongo.
 
 ### M8
 

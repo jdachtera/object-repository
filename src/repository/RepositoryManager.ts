@@ -23,16 +23,20 @@ import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
 
 /**
- * The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`).
+ * The `createdAt` / `updatedAt` properties added by `timestamps` (typed as `Date`), under their
+ * configured names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }` types
+ * `created_at` and `updated_at`.
  *
  * A type alias, not an interface: an interface has no implicit index signature, so `P &` an interface
  * is no `PropertyMap`, and `Model<typeof repo>` (which infers through `Repository<P extends
  * PropertyMap>`) came out `never` for every repository defined with `timestamps` or `softDelete`.
  */
-export type TimestampProperties = {
-  createdAt: ScalarProperty<Date, number>;
-  updatedAt: ScalarProperty<Date, number>;
+export type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = {
+  [K in C | U]: ScalarProperty<Date, number>;
 };
+
+/** `define()`'s `timestamps`: `true` for `createdAt`/`updatedAt`, or the names to store them under. */
+export type TimestampsOption<C extends string = "createdAt", U extends string = "updatedAt"> = true | { createdAt?: C; updatedAt?: U };
 
 /** The default column name the soft-delete marker is stored under. */
 export const SOFT_DELETE_FIELD = "deletedAt";
@@ -104,9 +108,11 @@ export interface DefineConfig<P extends PropertyMap> {
   /**
    * Auto-manage `createdAt` / `updatedAt` (`date()` fields, added to the model type). `createdAt`
    * is set once on first save; `updatedAt` is set on every save and `patch`. Fields you declare
-   * yourself with those names are respected (not overwritten with a default property).
+   * yourself with those names are respected (not overwritten with a default property). Pass the names
+   * to store them under another (`{ createdAt: "created_at", updatedAt: "updated_at" }`, an existing
+   * table's columns); the model type names them the same.
    */
-  timestamps?: boolean;
+  timestamps?: boolean | { createdAt?: string; updatedAt?: string };
   /**
    * Soft-delete: `remove()` stamps a nullable `deletedAt` marker instead of deleting the row, and every
    * read excludes soft-deleted rows by default (use `.includeDeleted()` to include them, `restore()` to
@@ -244,19 +250,22 @@ export class RepositoryManager {
   }
 
   /** Define a model and get back a repository typed by its property map. */
-  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD>(
-    config: DefineConfig<P> & { timestamps: true; softDelete: true | { field?: F } }
-  ): Repository<WithInjected<P, TimestampProperties & SoftDeleteProperties<F>>>;
+  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD, C extends string = "createdAt", U extends string = "updatedAt">(
+    config: DefineConfig<P> & { timestamps: TimestampsOption<C, U>; softDelete: true | { field?: F } }
+  ): Repository<WithInjected<P, TimestampProperties<C, U> & SoftDeleteProperties<F>>>;
   define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD>(
     config: DefineConfig<P> & { softDelete: true | { field?: F } }
   ): Repository<WithInjected<P, SoftDeleteProperties<F>>>;
-  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true }): Repository<WithInjected<P, TimestampProperties>>;
+  define<P extends PropertyMap, C extends string = "createdAt", U extends string = "updatedAt">(
+    config: DefineConfig<P> & { timestamps: TimestampsOption<C, U> }
+  ): Repository<WithInjected<P, TimestampProperties<C, U>>>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P> {
     const softDelete = config.softDelete
       ? { field: (typeof config.softDelete === "object" ? config.softDelete.field : undefined) ?? SOFT_DELETE_FIELD }
       : null;
-    let properties = config.timestamps ? withTimestamps(config.properties) : config.properties;
+    const timestamps = timestampFields(config.name, config.timestamps);
+    let properties = timestamps ? withTimestamps(config.properties, timestamps) : config.properties;
     if (softDelete) properties = withSoftDelete(properties, softDelete.field);
     const typed = properties as P;
     assertNoReservedNames(config.name, typed);
@@ -267,7 +276,7 @@ export class RepositoryManager {
       this.backend,
       this.ctx,
       (model) => this.registry.get(model),
-      config.timestamps ? TIMESTAMP_FIELDS : null,
+      timestamps,
       softDelete,
       this.generateId,
       { state: this.txState, scoped: false, pending: this.pending },
@@ -278,7 +287,7 @@ export class RepositoryManager {
     this.registry.set(config.name, repository);
     this.defs.set(config.name, {
       properties: typed,
-      timestamps: config.timestamps ? TIMESTAMP_FIELDS : null,
+      timestamps,
       softDelete,
       indexes: config.indexes
     });
@@ -783,8 +792,22 @@ export class RepositoryManager {
 }
 
 /** Add default `date()` timestamp properties, but never clobber ones the caller declared. */
-function withTimestamps(properties: PropertyMap): PropertyMap {
-  return { [TIMESTAMP_FIELDS.createdAt]: date(), [TIMESTAMP_FIELDS.updatedAt]: date(), ...properties };
+/** The field names `timestamps` asks for, or `null` without it. */
+function timestampFields(model: string, option: DefineConfig<PropertyMap>["timestamps"]): TimestampFields | null {
+  if (!option) return null;
+  if (option === true) return TIMESTAMP_FIELDS;
+  const fields = { createdAt: option.createdAt ?? TIMESTAMP_FIELDS.createdAt, updatedAt: option.updatedAt ?? TIMESTAMP_FIELDS.updatedAt };
+  for (const name of [fields.createdAt, fields.updatedAt]) {
+    if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error(`define("${model}"): timestamps field name ${JSON.stringify(name)} must be a plain field name (letters, digits and _).`);
+    }
+  }
+  if (fields.createdAt === fields.updatedAt) throw new Error(`define("${model}"): timestamps' createdAt and updatedAt can't share the name "${fields.createdAt}".`);
+  return fields;
+}
+
+function withTimestamps(properties: PropertyMap, fields: TimestampFields): PropertyMap {
+  return { [fields.createdAt]: date(), [fields.updatedAt]: date(), ...properties };
 }
 
 /** Add the nullable soft-delete marker property, unless the caller already declared one by that name. */

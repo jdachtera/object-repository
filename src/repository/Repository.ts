@@ -1079,6 +1079,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * no-op but caught in `preprocessWhere`. This keeps the footgun a clear error, not a mystery.
    */
   private guardOrder(order: readonly SortKey[]): void {
+    for (const key of order) this.guardArrayPath(key.property);
     if (this.computedFields.size === 0) return;
     for (const key of order) {
       if (this.computedFields.has(key.property)) {
@@ -1328,6 +1329,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Every read that substitutes window names passes through here: wait until this process knows
     // which windows are still open.
     if (this.mirrors.size > 0) await this.windows?.ready;
+    if ("property" in node && node.type !== "any") this.guardArrayPath(node.property);
     switch (node.type) {
       case "nin": {
         const membership = this.arrayMembership(node);
@@ -1420,6 +1422,26 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
       default:
         return { node, rewritten: false };
+    }
+  }
+
+  /**
+   * Refuse a dotted path that goes through a declared `array()` field (`tags.name`, `xs.0`). The engines
+   * read it each their own way: Mongo matches it against every element and reads `xs.0` as the first one,
+   * where the reference (and SQL's JSON paths, for `tags.name`) finds no such field. `any()` says which
+   * is meant, the same on every engine.
+   */
+  private guardArrayPath(path: string): void {
+    const dot = path.indexOf(".");
+    if (dot < 0) return;
+    const head = path.slice(0, dot);
+    const property = this.properties[head] as AnyProperty | undefined;
+    if (property?.kind === "scalar" && property.type === "array") {
+      const rest = path.slice(dot + 1);
+      const advice = /^\d+(\.|$)/.test(rest)
+        ? `An element's position isn't addressable: match the elements with any("${head}", …), or compare the whole array.`
+        : `Match its elements with any("${head}", …) instead — any("${head}", eq("${rest}", …)) for a field of each element.`;
+      throw new Error(`Cannot query "${this.modelName}" by "${path}": "${head}" is an array() field, and a path through an array means something different on each engine. ${advice}`);
     }
   }
 

@@ -14,6 +14,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClientSession, MongoClient, ObjectId, type Db } from "mongodb";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
+import { isProvisionWarning } from "../core/Backend.ts";
 import { MongoBackend, objectIdIdentity, type MongoDatabase } from "./mongo/MongoBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { array, date, integer, text } from "../properties/factories.js";
@@ -167,17 +168,23 @@ describe("MongoBackend TTL indexes", () => {
 
     // An earlier release's TTL index, over the epoch-ms field itself.
     await db.collection("sessions").createIndex({ seenAt: 1 }, { name: "sessions_ttl", expireAfterSeconds: 3600 });
+    // A TTL index carries no constraint: it is reported (a ProvisionWarning, with the dropIndex), and
+    // writes go on.
     const errors: unknown[] = [];
-    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
+    const backend = new MongoBackend(mongo(db));
+    const orm = new RepositoryManager({ backend, onProvisionError: (_model, error) => errors.push(error) });
     const sessions = orm.define({ name: "sessions", properties: { seenAt: date() }, indexes: [{ name: "sessions_ttl", fields: ["seenAt"], ttlSeconds: 3600 }] });
-    await expect(orm.ready()).rejects.toThrow(/Drop it \(db\.sessions\.dropIndex\("sessions_ttl"\)\)/);
+    await orm.ready();
     expect(errors).toHaveLength(1);
-    sessions.save(sessions.createInstance({ seenAt: new Date() }));
-    await expect(sessions.persist()).rejects.toThrow(/earlier release/);
-    // Dropped, the next write builds it over the copy and goes through.
-    await db.collection("sessions").dropIndex("sessions_ttl");
+    expect(isProvisionWarning(errors[0])).toBe(true);
+    expect(String((errors[0] as Error).message)).toMatch(/earlier release built over "seenAt".*db\.sessions\.dropIndex\("sessions_ttl"\)/s);
     sessions.save(sessions.createInstance({ seenAt: new Date() }));
     await sessions.persist();
+    // Dropped and registered again, it is built over the copy.
+    await db.collection("sessions").dropIndex("sessions_ttl");
+    const again = new RepositoryManager({ backend, onProvisionError: () => {} });
+    again.define({ name: "sessions", properties: { seenAt: date() }, indexes: [{ name: "sessions_ttl", fields: ["seenAt"], ttlSeconds: 3600 }] });
+    await again.ready();
     expect((await db.collection("sessions").listIndexes().toArray()).find((ix) => ix.name === "sessions_ttl")!.key).toEqual({ "__ttl.seenAt": 1 });
   });
 });

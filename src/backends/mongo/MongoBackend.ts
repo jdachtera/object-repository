@@ -280,6 +280,18 @@ const errorMessage = (error: unknown): string => (error instanceof Error ? error
  * collide, and so would the same elements in another order — where the reference and every other store
  * compare the whole array, in order. Mongo has no index over a whole array, so this backend refuses it.
  */
+/** A write that would put an array in a field a unique index covers (see `arrayUniqueError`). */
+function arrayKeyError(model: string, index: string, path: string): Error {
+  return new Error(
+    `MongoBackend can't store an array in "${path}" on "${model}": the unique index "${index}" covers it, and Mongo indexes an ` +
+      "array element by element, so it would refuse two records sharing any one element where every other store compares the " +
+      "whole value. Keep the key in a text() field instead (the elements joined in a fixed order, say) and declare the unique index over that."
+  );
+}
+
+/** The stored-type tags whose values are never an array (and `array`, which `planIndex` refuses outright). */
+const NEVER_HOLDS_ARRAYS = new Set(["text", "integer", "float", "boolean", "date", "json", "array"]);
+
 function arrayUniqueError(model: string, index: string, fields: readonly string[]): Error {
   const named = fields.map((field) => `"${field}"`).join(", ");
   return new Error(
@@ -458,6 +470,15 @@ export class MongoBackend
    */
   private async provisionModel(model: string, indexes: IndexSpec[]): Promise<void> {
     const notices: string[] = [];
+    // A unique index over a field whose declared type can hold an array (an `embedded()`, a custom
+    // `scalar()`): one a stored document already holds an array in can't be enforced as declared.
+    const types = this.fieldTypes.get(model) ?? new Map<string, string>();
+    for (const index of indexes) {
+      if (!index.unique || index.text) continue;
+      const canHoldArray = (path: string) => !NEVER_HOLDS_ARRAYS.has(types.get(path.split(".")[0]!) ?? "");
+      const fields = index.fields.filter((field) => field.path !== "uuid" && canHoldArray(field.path));
+      if (fields.length) await this.refuseStoredArrays(model, { ...index, fields }, new Map());
+    }
     // The builds are issued at once, as before; the listing runs beside them.
     const listing = this.listIndexes(model);
     const [existing] = await Promise.all([listing, this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing)]);
@@ -555,17 +576,31 @@ export class MongoBackend
               }
             }
           }
-          // An earlier release built the TTL index over the epoch-ms field itself, which the monitor never
-          // expires by. It has to go before the one over the date copy can take its name.
-          if (code === 86 && index.ttlSeconds !== undefined) {
+          // An index without a constraint (a plain or TTL index) whose definition changed under the same
+          // name: Mongo won't build it again. Nothing it holds back is a write's correctness, so writes go
+          // on, and the operator is told how to rebuild it (`ProvisionWarning`). Failing closed here
+          // stopped every write to the model after an ordinary edit, a new `ttlSeconds` say.
+          if ((code === 85 || code === 86) && !index.unique) {
+            existing ??= this.listIndexes(model);
+            const found = (await existing).find((candidate) => candidate.name === index.name);
+            // Only the TTL changed: Mongo applies a new expireAfterSeconds in place.
+            if (code === 85 && index.ttlSeconds !== undefined && found?.expireAfterSeconds !== undefined && sameValue(found.key, keys) && typeof this.db.command === "function") {
+              try {
+                await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
+                return undefined;
+              } catch {
+                // reported below
+              }
+            }
             const path = index.fields[0]!.path;
-            const conflict = new Error(
-              `The TTL index "${index.name}" on "${model}" can't be built: an index of that name is already there over other fields — ` +
-                `the one an earlier release built over "${path}", whose epoch-ms numbers Mongo's TTL monitor never expires, most likely. ` +
-                `Drop it (db.${model}.dropIndex("${index.name}")); the next registration builds it over "${ttlShadow(path)}", the BSON date this backend keeps.`
+            notices.push(
+              `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
+                (code === 86 && index.ttlSeconds !== undefined
+                  ? ` — the one an earlier release built over "${path}" itself, whose epoch-ms numbers Mongo's TTL monitor never expires, most likely`
+                  : ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})`) +
+                `. Writes go on; the old index stays until it is dropped: db.${model}.dropIndex("${index.name}"), then register the model again.`
             );
-            (conflict as { cause?: unknown }).cause = error;
-            throw conflict;
+            return undefined;
           }
           throw error;
         })
@@ -683,6 +718,7 @@ export class MongoBackend
    */
   async patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
     await this.ensure(model);
+    this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
     const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model));
@@ -776,6 +812,7 @@ export class MongoBackend
    */
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
+    this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
     const filter = this.filter(model, where);
@@ -800,6 +837,8 @@ export class MongoBackend
    */
   async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
     await this.ensure(model);
+    this.refuseArrayKeys(model, set, true);
+    this.refuseArrayKeys(model, setOnInsert, true);
     const update: Record<string, object> = {};
     const mappedSet = toStoredFields(set, model, this.identityFor(model));
     const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model));
@@ -960,6 +999,7 @@ export class MongoBackend
     }
 
     await this.ensureAll([...saved, ...removed].map((change) => change.model));
+    for (const change of saved) this.refuseArrayKeys(change.model, change.record);
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
 
     const writes = new Map<string, CollectionWrites>();
@@ -1133,6 +1173,36 @@ export class MongoBackend
       }
     }
     if (failure) throw failure.error;
+  }
+
+  /** Each field a unique index of `model` covers, with that index's name (the uuid aside). */
+  private uniqueFields(model: string): Array<{ path: string; index: string }> {
+    return (this.indexSpecs.get(model) ?? [])
+      .filter((index) => index.unique && !index.text)
+      .flatMap((index) => index.fields.filter((field) => field.path !== "uuid").map((field) => ({ path: field.path, index: index.name })));
+  }
+
+  /**
+   * Refuse a record that holds an array in a field a unique index covers (`arrayKeyError`): the field's
+   * declared type can hold one (an `embedded()`, a custom `scalar()`) or it isn't declared. `partial`: a
+   * patch's or upsert's fields, keyed by path, where only the fields named are checked.
+   */
+  private refuseArrayKeys(model: string, record: JsonObject, partial = false): void {
+    for (const { path, index } of this.uniqueFields(model)) {
+      const value = partial ? (path in record ? record[path] : getPath(record, path)) : getPath(record, path);
+      if (Array.isArray(value)) throw arrayKeyError(model, index, path);
+    }
+  }
+
+  /** A patch that would leave an array in a field a unique index covers: a `set` to one, a push or addToSet. */
+  private refuseArrayOps(model: string, ops: Record<string, PatchOp>): void {
+    for (const { path, index } of this.uniqueFields(model)) {
+      for (const [name, op] of Object.entries(ops)) {
+        if (name !== path && !path.startsWith(`${name}.`)) continue;
+        const value = op.kind === "set" ? (name === path ? op.value : getPath(op.value as JsonObject, path.slice(name.length + 1))) : undefined;
+        if (op.kind === "push" || op.kind === "addToSet" || Array.isArray(value)) throw arrayKeyError(model, index, path);
+      }
+    }
   }
 
   /**

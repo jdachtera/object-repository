@@ -381,8 +381,8 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
         `migrate()`/`rollback()` refuse a backend without it. `SyncBackend` gained `discardPending`, and
         `RemoteBackend` reports its own writes when its transport has no push (`backendContract.test.ts`).
 - [ ] **Open bugs** ([OPEN_BUGS.md](OPEN_BUGS.md)). An independent review of the fixture-bug fixes found
-      64 more bugs, each reproduced twice and listed with a failing test. 15 are still open, none high,
-      4 introduced by those fixes. The list also carries the two bugs recorded before the review that remain, and the
+      64 more bugs, each reproduced twice and listed with a failing test. 12 are still open, none high,
+      3 introduced by those fixes. The list also carries the two bugs recorded before the review that remain, and the
       neighbouring bugs the fixes noted but left alone.
 - [ ] **What real applications need that the library can't express** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)):
       20 gaps from the ten application fixtures (one more since built), grouped by how much they matter. Atomic `inc` and

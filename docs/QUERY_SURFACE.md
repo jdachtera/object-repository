@@ -91,7 +91,13 @@ memory (`getPath`), pushed down to a `jsonb` extraction on Postgres/MySQL (verif
 
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` (ordinal into an array) and `'items.sku'` (a field across an array of subdocuments) don't
-resolve — `getPath` won't index arrays by position or map over them.
+resolve — `getPath` won't index arrays by position or map over them. Through a declared `array()` field
+such a path is refused, in a filter or a sort, with an error pointing to `any("items", …)`, which matches
+elements the same way on every engine. Through an `embedded()` value, whose shape isn't declared, it isn't
+refused, and the engines differ: **Mongo matches `doc.items.sku` against every element of an array at
+`doc.items`, and reads `doc.xs.0` as the array's first element**; the in-memory reference, SQLite,
+IndexedDB, Postgres and MySQL find no such field there. Use `any("doc.items", eq("sku", …))` for "some
+element".
 
 ### 5. Update operators the facade rejects
 `$pullAll`, `$currentDate`, and `$pull` with a `{ $in: [...] }` condition are now supported (see the
