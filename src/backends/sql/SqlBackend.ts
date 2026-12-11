@@ -1248,7 +1248,16 @@ export class SqlBackend
       try {
         await this.exec.run(this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed), []);
       } catch (error) {
-        if (!(await this.indexNames(model))?.has(name)) throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
+        // Two processes building the same index at once: Postgres can fail the second
+        // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index while the first is still being
+        // committed, so it may not show yet. Give it a moment before calling the build failed.
+        const racing = (error as { code?: unknown }).code === "23505";
+        let built = (await this.indexNames(model))?.has(name);
+        for (let attempt = 0; !built && racing && attempt < 20; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          built = (await this.indexNames(model))?.has(name);
+        }
+        if (!built) throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
       }
     }
   }

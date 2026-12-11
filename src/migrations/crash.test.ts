@@ -406,81 +406,98 @@ const REGRESSIONS: Scenario[] = [
   }
 ];
 
+/**
+ * The stores run side by side (each test is concurrent); the tests of one store run one at a time, since
+ * they share its tables.
+ */
+const queues = new Map<string, Promise<unknown>>();
+function exclusive(store: string, fn: () => Promise<void>): Promise<void> {
+  const run = (queues.get(store) ?? Promise.resolve()).then(fn, fn);
+  queues.set(store, run.catch(() => {}));
+  return run;
+}
+
 describe("a migration interrupted anywhere, then run again", () => {
   for (const store of STORES) {
-    it(`${store.name} ends exactly where an uninterrupted run does`, async (context) => {
-      const probe = await store.open();
-      if (!probe) return context.skip();
-      await probe.close();
-      await fc.assert(
-        fc.asyncProperty(scenarioArb, async (scenario) => {
-          const { initial, rows, intents, mode, crashAt, after } = scenario;
-          const planned = plan(initial, intents);
-          if (!planned.steps.length) return;
-          fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...scenario.late])));
-          const expected = await reference(scenario, planned);
-          fc.pre(expected !== null);
-          // Count the writes the uninterrupted deploys make, so the crash always falls inside them.
-          const count = await writesOf(store, scenario, planned);
-          fc.pre(count > 0);
-          const actual = await crashThenRestart(store, scenario, planned, 1 + (crashAt % count), after);
-          const steps = [`(${mode})`, ...planned.describe];
-          expect({ steps, crashAt, after, rows: actual }).toEqual({ steps, crashAt, after, rows: expected });
-        }),
-        { numRuns: RUNS, ...(SEED === undefined ? {} : { seed: SEED }) }
-      );
+    it.concurrent(`${store.name} ends exactly where an uninterrupted run does`, async (context) => {
+      await exclusive(store.name, async () => {
+        const probe = await store.open();
+        if (!probe) return context.skip() as never;
+        await probe.close();
+        await fc.assert(
+          fc.asyncProperty(scenarioArb, async (scenario) => {
+            const { initial, rows, intents, mode, crashAt, after } = scenario;
+            const planned = plan(initial, intents);
+            if (!planned.steps.length) return;
+            fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...scenario.late])));
+            const expected = await reference(scenario, planned);
+            fc.pre(expected !== null);
+            // Count the writes the uninterrupted deploys make, so the crash always falls inside them.
+            const count = await writesOf(store, scenario, planned);
+            fc.pre(count > 0);
+            const actual = await crashThenRestart(store, scenario, planned, 1 + (crashAt % count), after);
+            const steps = [`(${mode})`, ...planned.describe];
+            expect({ steps, crashAt, after, rows: actual }).toEqual({ steps, crashAt, after, rows: expected });
+          }),
+          { numRuns: RUNS, ...(SEED === undefined ? {} : { seed: SEED }) }
+        );
+      });
     }, 900_000);
 
-    it(`${store.name} survives a crash at every write of each known counterexample`, async (context) => {
-      const probe = await store.open();
-      if (!probe) return context.skip();
-      await probe.close();
-      for (const scenario of REGRESSIONS) {
-        const planned = plan(scenario.initial, scenario.intents);
-        const expected = await reference(scenario, planned);
-        const count = await writesOf(store, scenario, planned);
-        for (let at = 1; at <= count; at++) {
-          for (const after of [false, true]) {
-            const actual = await crashThenRestart(store, scenario, planned, at, after);
-            expect({ steps: planned.describe, at, after, rows: actual }).toEqual({ steps: planned.describe, at, after, rows: expected });
+    it.concurrent(`${store.name} survives a crash at every write of each known counterexample`, async (context) => {
+      await exclusive(store.name, async () => {
+        const probe = await store.open();
+        if (!probe) return context.skip() as never;
+        await probe.close();
+        for (const scenario of REGRESSIONS) {
+          const planned = plan(scenario.initial, scenario.intents);
+          const expected = await reference(scenario, planned);
+          const count = await writesOf(store, scenario, planned);
+          for (let at = 1; at <= count; at++) {
+            for (const after of [false, true]) {
+              const actual = await crashThenRestart(store, scenario, planned, at, after);
+              expect({ steps: planned.describe, at, after, rows: actual }).toEqual({ steps: planned.describe, at, after, rows: expected });
+            }
           }
         }
-      }
+      });
     }, 900_000);
   }
 });
 
 describe("two runners started together", () => {
   for (const store of STORES) {
-    it(`${store.name} applies the migration once`, async (context) => {
-      const probe = await store.open();
-      if (!probe) return context.skip();
-      await probe.close();
-      await fc.assert(
-        fc.asyncProperty(scenarioArb, async ({ initial, rows, intents }) => {
-          const planned = plan(initial, intents);
-          if (!planned.steps.length) return;
-          fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits(rows)));
-          const expected = await reference({ initial, rows, intents, mode: "plain" }, planned);
-          fc.pre(expected !== null);
+    it.concurrent(`${store.name} applies the migration once`, async (context) => {
+      await exclusive(store.name, async () => {
+        const probe = await store.open();
+        if (!probe) return context.skip() as never;
+        await probe.close();
+        await fc.assert(
+          fc.asyncProperty(scenarioArb, async ({ initial, rows, intents }) => {
+            const planned = plan(initial, intents);
+            if (!planned.steps.length) return;
+            fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits(rows)));
+            const expected = await reference({ initial, rows, intents, mode: "plain" }, planned);
+            fc.pre(expected !== null);
 
-          const storage = (await store.open())!;
-          try {
-            await seed(storage.backend(), initial, rows);
-            // Both hold the lease protocol; one runs, the other is turned away or finds it done.
-            const [deploy] = scriptOf(planned, "plain").deploys;
-            const both = await Promise.allSettled([deploy!(storage.backend(), { batchSize: BATCH }), deploy!(storage.backend(), { batchSize: BATCH })]);
-            for (const result of both) {
-              if (result.status === "rejected") expect(result.reason).toBeInstanceOf(MigrationLockedError);
+            const storage = (await store.open())!;
+            try {
+              await seed(storage.backend(), initial, rows);
+              // Both hold the lease protocol; one runs, the other is turned away or finds it done.
+              const [deploy] = scriptOf(planned, "plain").deploys;
+              const both = await Promise.allSettled([deploy!(storage.backend(), { batchSize: BATCH }), deploy!(storage.backend(), { batchSize: BATCH })]);
+              for (const result of both) {
+                if (result.status === "rejected") expect(result.reason).toBeInstanceOf(MigrationLockedError);
+              }
+              expect(both.some((result) => result.status === "fulfilled")).toBe(true);
+              expect(await readBack(storage.backend(), planned.final)).toEqual(expected);
+            } finally {
+              await storage.close();
             }
-            expect(both.some((result) => result.status === "fulfilled")).toBe(true);
-            expect(await readBack(storage.backend(), planned.final)).toEqual(expected);
-          } finally {
-            await storage.close();
-          }
-        }),
-        { numRuns: Math.max(5, Math.floor(RUNS / 2)), ...(SEED === undefined ? {} : { seed: SEED }) }
-      );
+          }),
+          { numRuns: Math.max(5, Math.floor(RUNS / 2)), ...(SEED === undefined ? {} : { seed: SEED }) }
+        );
+      });
     }, 900_000);
   }
 });

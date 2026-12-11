@@ -48,6 +48,11 @@ export interface Engines {
   list: Engine[];
   /** The reference: what every engine is held to. */
   reference(): Backend;
+  /**
+   * Run `fn` with the engine named `name` to itself: concurrent tests in a file queue here, one at a time
+   * per engine, so one never empties the tables another is using.
+   */
+  exclusive<T>(name: string, fn: () => Promise<T>): Promise<T>;
 }
 
 /**
@@ -107,8 +112,16 @@ export function useEngines(prefix: string): Engines {
     return rows.map((row) => row.name).filter((name) => name.startsWith(prefix) || RESERVED.includes(name));
   };
 
+  const queues = new Map<string, Promise<unknown>>();
+  const exclusive = <T,>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (queues.get(name) ?? Promise.resolve()).then(fn, fn);
+    queues.set(name, run.catch(() => {}));
+    return run;
+  };
+
   return {
     prefix,
+    exclusive,
     reference: () => new InMemoryBackend(),
     list: [
       { name: "SQLite", open: async () => new SQLiteBackend(new DatabaseSync(":memory:")) },
@@ -151,17 +164,24 @@ export function useEngines(prefix: string): Engines {
  * one that throws only on an engine fails that engine's test with the error.
  */
 export function onEveryEngine(engines: Engines, title: string, scenario: (backend: Backend) => Promise<unknown>, timeout = 120_000): void {
+  // The reference's answer, computed once and shared by every engine's test.
+  let reference: Promise<unknown> | undefined;
+  const expected = () => (reference ??= scenario(engines.reference()));
   for (const engine of engines.list) {
-    it(`${title} [${engine.name}]`, async (context) => {
-      const backend = await engine.open();
-      if (!backend) return context.skip();
-      const expected = await scenario(engines.reference());
-      try {
-        const actual = await scenario(backend);
-        expect(actual).toEqual(expected);
-      } finally {
-        (backend as Partial<{ close(): void }>).close?.();
-      }
+    // The engines run at the same time (their waits on the live servers overlap); one engine runs one
+    // scenario at a time, since each opens a fresh store over the same tables (`Engines.exclusive`).
+    it.concurrent(`${title} [${engine.name}]`, async (context) => {
+      await engines.exclusive(engine.name, async () => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        try {
+          const want = await expected();
+          const actual = await scenario(backend);
+          context.expect(actual).toEqual(want);
+        } finally {
+          (backend as Partial<{ close(): void }>).close?.();
+        }
+      });
     }, timeout);
   }
 }
