@@ -62,7 +62,8 @@ export function foldMistypedComparand(node: ComparandNode, type: StoredJsonType)
   }
 }
 
-const isComposite = (value: JsonValue): boolean => typeof value === "object" && value !== null;
+/** An array or object (not null): a value with no order. A `Date` (a `cmp()` literal) is its epoch ms, a number. */
+const isComposite = (value: JsonValue): boolean => typeof value === "object" && value !== null && !((value as unknown) instanceof Date);
 
 /**
  * Fold an ordering comparison (`<`, `<=`, `>`, `>=`, `between`) against an array or object to the
@@ -234,6 +235,7 @@ export function pushableGroupKey(node: ValueNode, properties: PropertyMap): bool
 function valueJsonType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
   if (node.type === "field") return storedJsonType(properties, node.path);
   if (node.type !== "lit") return undefined;
+  if ((node.value as unknown) instanceof Date) return "number"; // compared as its epoch ms
   const type = typeof node.value;
   return type === "number" || type === "string" || type === "boolean" ? type : undefined;
 }
@@ -290,6 +292,16 @@ function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): Va
  */
 export function foldMistypedValue(node: ValueNode, properties: PropertyMap): ValueNode {
   const folded = mapChildren(node, (child) => foldMistypedValue(child, properties));
+  // A test folded to a constant picks its branch, so no engine is handed `CASE WHEN FALSE …`.
+  if (folded.type === "cond" && folded.test.type === "lit") return truthyLit(folded.test.value) ? folded.then : folded.otherwise;
+  if (folded.type === "switch" && folded.branches.some((branch) => branch.when.type === "lit")) {
+    const branches: typeof folded.branches = [];
+    for (const branch of folded.branches) {
+      if (branch.when.type !== "lit") branches.push(branch);
+      else if (truthyLit(branch.when.value)) return branches.length ? { ...folded, branches, otherwise: branch.then } : branch.then;
+    }
+    return branches.length ? { ...folded, branches } : folded.otherwise;
+  }
   if (folded.type !== "vcompare") return folded;
   // An ordering against an array or object literal never holds: they have no order.
   const composite = (side: ValueNode) => side.type === "lit" && isComposite(side.value);
@@ -298,6 +310,9 @@ export function foldMistypedValue(node: ValueNode, properties: PropertyMap): Val
   const right = valueJsonType(folded.right, properties);
   return left && right && left !== right ? { type: "lit", value: folded.op === "!=" } : folded;
 }
+
+/** The reference's `truthy` for a literal: false, null and 0 are false. */
+const truthyLit = (value: JsonValue): boolean => value !== false && value !== null && value !== 0;
 
 /**
  * Fold every mistyped comparison in a filter — a plain one (`foldMistypedComparand`) or one between

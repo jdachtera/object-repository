@@ -374,6 +374,9 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   value of another JSON type, `=` and the orderings are false and `!=` is true. Before, Postgres, pg-mem
   and MySQL coerced them (or Postgres refused), and SQLite and Mongo ordered across types. A group key
   folded this way is a constant: it is selected, not grouped by.
+- **A `Date` operand of a value expression is its epoch ms** (`cmp(field("due"), "<", new Date())`,
+  `lit(date)`, `cond(…, date, …)`), as a `date()` field stores it. It used to reach SQL as an ISO string
+  (Postgres refused it) and compare as an object elsewhere.
 - **The reference is the spec for the remaining value rules** ([DECISIONS.md](DECISIONS.md) §4). Each of
   these changes what an engine returns:
   - **Arrays and objects have no order.** `lt`/`lte`/`gt`/`gte`/`between` with an array or object on
@@ -382,13 +385,18 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
     element-wise.
   - **`not(...)` keeps rows where the field is absent**, on Postgres, MySQL and SQLite as everywhere
     else, in filters and in a partial index's `where`: `not(eq("status", "x"))` now matches a row with no
-    status. SQL used to drop it (`NOT NULL` is unknown). `vnot`/`vand`/`vor` and a `cond`/`switch` test
+    status. **A partial unique index an earlier release built keeps its old predicate** (the index name
+    doesn't change with it, and provisioning skips an index that exists): on Postgres, MySQL and SQLite,
+    drop each partial unique index whose `where` uses `not(...)` or a comparand of the wrong JSON type
+    before deploying, and let provisioning build it again with the reference's scope. SQL used to drop it (`NOT NULL` is unknown). `vnot`/`vand`/`vor` and a `cond`/`switch` test
     read a null or missing value as false, never unknown, and a non-boolean test as the reference does
     (0 is false, every string true); a test whose type isn't known on Postgres/MySQL is evaluated in
     memory.
   - **A `null` comparand equals only a stored null, and is unordered.** `neq(x, null)` matches every
     row but a stored null (SQLite kept only rows where x was absent); `lte`/`gte` with `null` match a
-    stored null only (Mongo matched a missing field too); `lt`/`gt` with `null` match nothing. Test for a
+    stored null only (Mongo matched a missing field too); `lt`/`gt` with `null` match nothing. On Mongo
+    an array holding a null element no longer counts as null, except in a partial index's `where`, which
+    can't say so (`$not` isn't allowed there). Test for a
     missing field with `isNull`/`isNotNull`.
   - **SQLite compares across types as the reference does.** On a field whose stored type isn't fixed (a
     `scalar()`, a dotted path into an `embedded()`), a comparison or `inList` member matches only values

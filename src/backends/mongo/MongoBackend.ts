@@ -1229,11 +1229,14 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // not `null`). Plain `{x: null}` in Mongo also matches missing, and `{x: {$ne: null}}` fails to
     // match a missing field — both inverted from the reference. `$type: "null"` matches the BSON null
     // type only (never missing), so it (and its negation) restores exact parity.
-    if (value === null && comparator === "=") return { [prop]: { $type: "null" } };
-    if (value === null && comparator === "!=") return { [prop]: { $not: { $type: "null" } } };
+    // An array holding a null element would match `$type: "null"` too (Mongo looks inside arrays), where
+    // the reference compares the whole array, which is not null.
+    const storedNull = { [prop]: { $type: "null", $not: { $type: "array" } } };
+    if (value === null && comparator === "=") return storedNull;
+    if (value === null && comparator === "!=") return { $nor: [storedNull] };
     // Ordered against null, as the reference has it: `<=`/`>=` hold only where `=` does, and `<`/`>`
     // never. Mongo's `$lte: null` matches a missing field too.
-    if (value === null) return comparator === "<=" || comparator === ">=" ? { [prop]: { $type: "null" } } : { [prop]: { $in: [] } };
+    if (value === null) return comparator === "<=" || comparator === ">=" ? storedNull : { [prop]: { $in: [] } };
     const v = this.val(property, value);
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
@@ -1341,7 +1344,11 @@ class PartialFilterVisitor extends MongoVisitor {
     super(identity, refs);
   }
   override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
-    return comparator === "!=" ? this.refuse(`neq("${property}", …)`) : super.compare(property, comparator, value);
+    if (comparator === "!=") return this.refuse(`neq("${property}", …)`);
+    // A partialFilterExpression takes no `$not`, so a stored null is `$type: "null"` alone here: an array
+    // holding a null element is inside the index's scope too.
+    if (value === null) return comparator === "<" || comparator === ">" ? { [this.prop(property)]: { $in: [] } } : { [this.prop(property)]: { $type: "null" } };
+    return super.compare(property, comparator, value);
   }
   override expr(): MongoFilter {
     return this.refuse("a value-expression comparison");

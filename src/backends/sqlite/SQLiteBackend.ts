@@ -976,11 +976,11 @@ const SQL_VALUES: ValueVisitor<Sql> = {
   vand: (operands) => boolCombine(operands, "AND", "1"),
   vor: (operands) => boolCombine(operands, "OR", "0"),
   vnot: (operand) => {
-    const inner = truth(operand.compile(SQL_VALUES));
+    const inner = truth(operand);
     return { sql: `(NOT ${inner.sql})`, params: inner.params };
   },
   cond: (test, then, otherwise) => {
-    const parts = [truth(test.compile(SQL_VALUES)), then.compile(SQL_VALUES), otherwise.compile(SQL_VALUES)];
+    const parts = [truth(test), then.compile(SQL_VALUES), otherwise.compile(SQL_VALUES)];
     return {
       sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
       params: parts.flatMap((part) => part.params)
@@ -990,7 +990,7 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     const params: JsonValue[] = [];
     const whens = branches
       .map((branch) => {
-        const when = truth(branch.when.compile(SQL_VALUES));
+        const when = truth(branch.when);
         const then = branch.then.compile(SQL_VALUES);
         params.push(...when.params, ...then.params);
         return `WHEN ${when.sql} THEN ${then.sql}`;
@@ -1014,11 +1014,17 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Sql {
 /** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
 /**
  * A value as the reference reads it for `cond`/`switch`/`vand`/`vor`/`vnot` (`truthy`): false, null, 0 and
- * a missing value are false; anything else is true, every string included (SQLite would read 'abc' as 0).
- * A JSON boolean reads back as 1/0. Two-valued: a NULL is false, never unknown.
+ * a missing value are false; anything else is true, every string included (SQLite would read 'abc' as 0
+ * in a boolean context). A JSON boolean reads back as 1/0. Two-valued: a NULL is false, never unknown.
  */
-function truth(value: Sql): Sql {
-  return { sql: `COALESCE(typeof(${value.sql}) = 'text' OR (${value.sql}) <> 0, 0)`, params: [...value.params, ...value.params] };
+function truth(expr: ValueExpr): Sql {
+  const value = expr.compile(SQL_VALUES);
+  // A comparison or a combination of tests is 0/1 already, never NULL (`compareValues`, and the operands
+  // here are read through `truth`).
+  const type = expr.serialize().type;
+  if (type === "vcompare" || type === "vand" || type === "vor" || type === "vnot") return value;
+  // Read once: any TEXT is unequal to the integer 0, so every string is true; NULL is false.
+  return { sql: `COALESCE((${value.sql}) <> 0, 0)`, params: value.params };
 }
 
 /**
@@ -1040,7 +1046,7 @@ function typeGuard(type: string, value: JsonValue): string | null {
 
 function boolCombine(operands: readonly ValueExpr[], joiner: "AND" | "OR", empty: string): Sql {
   if (operands.length === 0) return { sql: empty, params: [] };
-  const parts = operands.map((operand) => truth(operand.compile(SQL_VALUES)));
+  const parts = operands.map((operand) => truth(operand));
   return { sql: `(${parts.map((part) => part.sql).join(` ${joiner} `)})`, params: parts.flatMap((part) => part.params) };
 }
 

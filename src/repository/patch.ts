@@ -21,7 +21,8 @@ export type PatchSpecFor<T> = {
  * `set(mul(field("price"), field("qty")))` or `set(cond(...))`.
  */
 export const set = (value: ValueInput): PatchOp =>
-  isValueExpr(value) ? { kind: "setExpr", value: value.serialize() } : { kind: "set", value };
+  // A literal (a `Date` for a `date()` field included) is encoded by the field's property when the patch runs.
+  isValueExpr(value) ? { kind: "setExpr", value: value.serialize() } : { kind: "set", value: value as JsonValue };
 /** Remove a field (Mongo `$unset` / SQL `json_remove`). */
 export const unset = (): PatchOp => ({ kind: "unset" });
 /** Atomically add to a numeric field. */
