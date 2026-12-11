@@ -948,6 +948,20 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
   return { expr, params };
 }
 
+/**
+ * A date part's operand as epoch ms. SQLite's arithmetic reads text by its numeric prefix — "2020-01-01"
+ * as 2020 — where the reference reads it with `Number()`, which gives NaN and so no date: text counts
+ * only when the whole of it (trimmed) is a number, taken here as a JSON number (so "+1", ".5" and hex,
+ * which `Number()` also reads, are no date on SQLite).
+ */
+function epochOperand(inner: Sql): Sql {
+  const x = `(${inner.sql})`;
+  return {
+    sql: `(CASE WHEN typeof(${x}) <> 'text' THEN ${x} WHEN json_valid(trim(${x})) AND json_type(trim(${x})) IN ('integer', 'real') THEN trim(${x}) + 0 END)`,
+    params: [...inner.params, ...inner.params, ...inner.params, ...inner.params, ...inner.params]
+  };
+}
+
 /** Compiles value expressions to SQL arithmetic (ARCHITECTURE.md §11). The arithmetic / concat /
  *  coalesce operators (null-coercion + the divide-by-zero guard) come from the shared `valueSql`
  *  assembler so they stay in exact parity with the columnar Postgres/MySQL compiler. */
@@ -963,14 +977,15 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     const inner = operand.compile(SQL_VALUES);
     // Stored value is epoch ms → `/1000.0` to seconds for `unixepoch`; `dayOfWeek` (%w is 0–6, Sun=0)
     // is shifted to 1–7 to match Mongo / the in-memory reference.
-    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${inner.sql}) / 1000.0, 'unixepoch') AS INTEGER)`;
-    return { sql: part === "dayOfWeek" ? `(${extracted} + 1)` : extracted, params: inner.params };
+    const ms = epochOperand(inner);
+    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${ms.sql}) / 1000.0, 'unixepoch') AS INTEGER)`;
+    return { sql: part === "dayOfWeek" ? `(${extracted} + 1)` : extracted, params: ms.params };
   },
   datestring: (format, operand, timezone) => {
     if (timezone) throw new Error(`SQLite can't format a date in timezone "${timezone}" — strftime has no IANA support.`);
-    const inner = operand.compile(SQL_VALUES);
+    const ms = epochOperand(operand.compile(SQL_VALUES));
     // The format is a bound param appearing before the operand's params in the SQL text.
-    return { sql: `strftime(?, (${inner.sql}) / 1000.0, 'unixepoch')`, params: [format, ...inner.params] };
+    return { sql: `strftime(?, (${ms.sql}) / 1000.0, 'unixepoch')`, params: [format, ...ms.params] };
   },
   vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => boolCombine(operands, "AND", "1"),

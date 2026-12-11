@@ -45,6 +45,17 @@ const STORED_KINDS: Readonly<Record<string, ReadonlySet<ValueKind>>> = {
  * types a native patch may compute into (see `nativePatchable`). A boolean is not among them: SQLite
  * computes a comparison as 1/0.
  */
+/**
+ * The largest magnitude a natively computed value may have in each stored type that has a range
+ * (`rangeGuard`): `integer()` validates a safe integer, `float()` a finite number, `date()` a valid
+ * `Date` (±8.64e15 ms from the epoch).
+ */
+const COMPUTED_RANGE: Readonly<Record<string, number>> = {
+  integer: Number.MAX_SAFE_INTEGER,
+  float: Number.MAX_VALUE,
+  date: 8.64e15
+};
+
 const BUILTIN_ACCEPTS: Readonly<Record<string, readonly ValueKind[]>> = {
   integer: ["integer", "null"],
   float: ["integer", "number", "null"],
@@ -701,13 +712,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async writePatch(uuid: Uuid, ops: Record<string, PatchOp>, where: Expression | undefined): Promise<boolean> {
     if (where) return this.patchGuarded(uuid, ops, where);
     if (isPatching(this.backend) && this.nativePatchable(ops)) {
-      const range = this.safeIntegerGuard(ops);
+      const range = this.rangeGuard(ops);
       if (!range) {
         await this.backend.patch(this.modelName, uuid, ops, this.ctx);
         return true;
       }
       if (isMultiPatching(this.backend) && (await this.backend.patchMany(this.modelName, and(eq("uuid", uuid), parse(range)).serialize(), ops, this.ctx)) > 0) return true;
-      // Missing, or its result would leave the safe-integer range: the checked path tells which.
+      // Missing, or its result would leave its field's range: the checked path tells which.
     }
     return this.patchChecked(eq("uuid", uuid).serialize(), ops);
   }
@@ -718,10 +729,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
     pre.node = substituteNode(pre.node, this.mirrors); // a guard naming a renamed field reads the live one
     if (isMultiPatching(this.backend) && this.nativePatchable(ops)) {
-      const range = this.safeIntegerGuard(ops);
+      const range = this.rangeGuard(ops);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
       if ((await this.backend.patchMany(this.modelName, where, ops, this.ctx)) > 0) return true;
-      // No row passed the guard — or one did, but its result would leave the safe-integer range.
+      // No row passed the guard — or one did, but its result would leave its field's range.
       if (!range) return false;
     }
     return this.patchChecked(pre.node, ops);
@@ -749,17 +760,21 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * What keeps a patch the store computes natively (`inc`, `mul`, `setExpr` into an `integer()`) inside
-   * the safe-integer range `integer()` validates (|n| ≤ 2^53 − 1), as `checkComputed` holds the checked
-   * path to it — `null` when no op computes into an `integer()`. The store can't refuse a computed
-   * value, so the guard joins the update's `WHERE`: a row whose result would leave the range is left
-   * out, and the caller finishes it on the checked path, which refuses it.
+   * What keeps a patch the store computes natively (`inc`, `mul`, `setExpr`) inside the range its field
+   * validates, as `checkComputed` holds the checked path to it: the safe-integer range for an
+   * `integer()` (|n| ≤ 2^53 − 1), a finite number for a `float()` (|n| ≤ Number.MAX_VALUE, which leaves
+   * out ±Infinity and NaN), and the `Date` range for a `date()` (|ms| ≤ 8.64e15). `null` when no op
+   * computes into such a field. The store can't refuse a computed value, so the guard joins the
+   * update's `WHERE`: a row whose result would leave the range is left out, and the caller finishes it
+   * on the checked path, which refuses it.
    */
-  private safeIntegerGuard(ops: Record<string, PatchOp>): ExpressionNode | null {
+  private rangeGuard(ops: Record<string, PatchOp>): ExpressionNode | null {
     const bounds: ExpressionNode[] = [];
     for (const [name, op] of Object.entries(ops)) {
       const property = this.properties[name] as AnyProperty | undefined;
-      if (property?.kind !== "scalar" || property.type !== "integer") continue;
+      if (property?.kind !== "scalar") continue;
+      const limit = COMPUTED_RANGE[property.type];
+      if (limit === undefined) continue;
       const value: ValueNode | null =
         op.kind === "inc" || op.kind === "mul"
           ? { type: "arith", op: op.kind === "inc" ? "+" : "*", operands: [{ type: "field", path: name }, { type: "lit", value: op.by }] }
@@ -768,8 +783,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             : null;
       if (!value) continue;
       bounds.push(
-        { type: "expr", left: value, comparator: "<=", right: { type: "lit", value: Number.MAX_SAFE_INTEGER } },
-        { type: "expr", left: value, comparator: ">=", right: { type: "lit", value: Number.MIN_SAFE_INTEGER } }
+        { type: "expr", left: value, comparator: "<=", right: { type: "lit", value: limit } },
+        { type: "expr", left: value, comparator: ">=", right: { type: "lit", value: -limit } }
       );
     }
     return bounds.length ? { type: "and", expressions: bounds } : null;
@@ -795,9 +810,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     let uuids: Uuid[];
     let seen = new Map<Uuid, JsonObject | undefined>();
     let changed = 0;
-    // A native update whose computed `integer()` value would leave the safe range for some matched row
+    // A native update whose computed value would leave its field's range (`rangeGuard`) for some matched row
     // can't refuse it in the store: such a patch takes the checked path, which refuses the whole patch.
-    const range = this.safeIntegerGuard(ops);
+    const range = this.rangeGuard(ops);
     const native =
       isMultiPatching(this.backend) &&
       this.nativePatchable(ops) &&
@@ -806,7 +821,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // Ids only (cheap) — for precise cache invalidation; the heavy field rewrite stays server-side
       // in `patchMany`. The returned count is the store's own: a concurrent write can change the
       // matching set between the pre-query and the update, so `uuids.length` may be stale (and a row a
-      // concurrent write moves out of the safe range is left unpatched by the guard, not overflowed).
+      // concurrent write moves out of range is left unpatched by the guard, not overflowed).
       uuids = await this.backend.queryUuids(plan, this.ctx);
       seen = this.baselinesOf(uuids);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;

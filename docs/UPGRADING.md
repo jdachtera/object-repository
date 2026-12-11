@@ -237,6 +237,13 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Upsert and patch
 
+- **A computed patch is held to a `float()`'s or `date()`'s range on SQLite and Mongo too.** `mul`,
+  `inc` or `set(expr)` computed natively in the store used to store `Infinity` in a `float()` (`mul(10)`
+  on 1e308) or an epoch past ±8.64e15 ms in a `date()`, which reads back as Invalid Date. They now throw
+  `ValidationError` and write nothing, as every other engine does. The native update carries the range
+  in its `WHERE`, as it already did for `integer()`; a row outside it is finished on the checked path.
+  A computed patch into a `float()` or `date()` with a custom `patch` spy will see `patchMany` called
+  where `patch` used to be.
 - **A computed patch (`setExpr`, `inc`, `mul`) on an undeclared key is computed by the library, on every
   engine, and SQLite and D1 write a dotted patch key literally.** `patch({ "meta.on": setExpr(...) })`
   writes a top-level property literally named `"meta.on"`, as the in-memory reference, Postgres and MySQL
@@ -772,6 +779,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### SQLite / D1
 
+- **A date part over text reads it as `Number()` does.** `year(field("label"))`, `dateToString(...)` and
+  the other date parts over text whose whole is not a number give null, as in the reference: SQLite used
+  to read the numeric prefix, so "2020-01-01" was 2020 ms (1970). Text that is a JSON number
+  ("1700000000000", "1.7e12") still counts; "+1", ".5" and hex, which `Number()` also reads, give null on
+  SQLite.
 - **A boolean in a set-based write works.** `patch`, a conditional `patch`, `patchWhere` and `upsert`
   setting a `boolean()` field threw "Provided value cannot be bound to SQLite parameter N". They now store a
   JSON boolean, the same as `save()`. No data changes.
@@ -790,6 +802,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Mongo
 
+- **A date part over a value `Number()` can't read gives null.** Date parts and `dateToString` converted
+  with `$toLong`, which failed the whole aggregate, `$expr` filter or computed patch over one document
+  holding text such as an ISO date. They now convert through a double with `$convert` and
+  `onError: null`, as the reference reads the value with `Number()`. A compiled-pipeline pin that matched
+  `{ $toLong: ... }` now sees `{ $convert: { input: { $convert: { input, to: "double", ... } }, to: "long", ... } }`.
 - **A unique index can't meet an array.** Mongo enforces a unique index element by element. A unique
   index over a declared `array()` field was refused already; now a write that would put an array in any
   field a unique index covers (an `embedded()`, a custom `scalar()`, an undeclared field) is refused too,
@@ -884,9 +901,10 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   no update. `upsert` reads the key it would update before writing, and reads the result back. A
   migration's `dropField` is still one `updateMany`, with no events.
 - **Date bucketing works near the epoch.** `year`/`month`/`dayOfMonth`/`dayOfWeek`/`hour`/…/
-  `dateToString` compile to `{ $toDate: { $toLong: x } }`. Before, any aggregate, filter or computed patch
+  `dateToString` convert the stored value to a long before `$toDate` (now through `$convert`; see the
+  entry above on values `Number()` can't read). Before, any aggregate, filter or computed patch
   failed if one record held a date between 1969-12-07T03:28:36.352Z and 1970-01-25T20:31:23.647Z ("Unsupported
-  conversion from int to date"). A MongoDB-compatible service must support `$toLong`.
+  conversion from int to date"). A MongoDB-compatible service must support `$convert`.
 - **`sum`/`avg`/`min`/`max` see only numbers.** Each accumulator is wrapped in a `$type` guard (MongoDB
   3.4+); `$min`/`$max` no longer return a string.
 

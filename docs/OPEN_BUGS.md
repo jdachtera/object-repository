@@ -6,21 +6,18 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-13 bugs: 12 medium, 1 low. 3 are new in the fix release, 10 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+10 bugs: 9 medium, 1 low. 3 are new in the fix release, 7 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
-| [M8](#m8) | medium | no | Mongo | Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
 | [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
 | [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
-| [R5](#r5) | medium | no | SQLite, Mongo | Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
 | [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
-| [V8](#v8) | medium | no | SQLite, Mongo | A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo |
 | [MIG-1](#mig-1) | medium | no | MySQL | A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL (found once by the crash-injection property test) |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
@@ -42,20 +39,6 @@ The C7 decision is that an upsert's insert seeds only uuid and declared top-leve
 
 **Fix:** In MongoBackend.upsert, collect the top-level paths the compiled filter's equality leaves would seed (compare '=', isNull, contains, single $in) that are not in mappedInsert or mappedSet. When result.upsertedId is set, $unset them in a follow-up updateOne({_id:upsertedId}) before emitWritten. Or compile those leaves under $expr only for the upsert filter, so the server does not seed from them. Fix the UPGRADING wording.
 
-
-### M8
-
-**Mongo date buckets now throw on any non-numeric string ($toLong), where the reference returns null**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1412-1414 (toMongoDate = {$toDate:{$toLong:x}})`; `src/expressions/values.ts:130-137 (reference: Number(value), non-finite -> null)`
-- Repro: [`open-bugs/repros/mongo/V_M8_dateBucketText.test.ts`](open-bugs/repros/mongo/V_M8_dateBucketText.test.ts)
-
-C37 changed datepart/datestring to $toDate($toLong(x)). $toLong raises ConversionFailure on a non-numeric string, so a single document whose operand is, say, an ISO date string or any text fails the whole aggregate, $expr filter or computed patch. The reference evaluates Number(value) and gives null for NaN. Before the change, an ISO string at least converted. Now the entire query throws. ttlStage guards with $type, but toMongoDate has no guard.
-
-**Fix:** In toMongoDate (MongoBackend.ts:1412), use {$toDate:{$convert:{input:x, to:'long', onError:null, onNull:null}}}, so a value Number() can't read yields null, as in the reference.
 
 ### M9
 
@@ -119,20 +102,6 @@ An IndexedDB index leaves out every record whose key-path value isn't a valid ke
 **Fix:** In src/backends/indexeddb/IndexedDBBackend.ts, run checkPartialUnique's in-transaction JS check (rename it, e.g. checkUniqueInJs) for every unique index whose declared field type can hold non-key values: boolean, array, embedded, json or scalar. Either build those indexes non-unique, or keep native unique and JS-check only records whose key isn't valid (isValidKey false). Optionally map a native ConstraintError to UniqueConstraintError.
 
 
-### R5
-
-**Native computed patches into float() and date() skip range validation on SQLite and Mongo, storing Infinity or an invalid date that every other engine refuses**
-
-- Area: Repository and transactions
-- Engines: SQLite, Mongo
-- New in the fix release: no
-- Where: src/repository/Repository.ts nativePatchable() / BUILTIN_ACCEPTS (float takes any "number", date takes "integer"); src/repository/Repository.ts safeIntegerGuard() (guards type === "integer" only); src/repository/patch.ts valueKinds() ("number" is described as 'any finite one', but arithmetic can overflow)
-- Repro: [`open-bugs/repros/repository/patchFloat.test.ts`](open-bugs/repros/repository/patchFloat.test.ts) (fails on SQLite and Mongo) and [`open-bugs/repros/repository/patchRange.test.ts`](open-bugs/repros/repository/patchRange.test.ts) (dateOverflow; fails on SQLite and Mongo)
-
-The computed-patch validation promises ValidationError on every engine when a computed value fails the field's schema. nativePatchable treats float arithmetic and integer arithmetic into date() as always valid, and only integer() gets an in-store range guard. So on SQLite and Mongo: mul(10) on a float holding 1e308 stores Infinity (float's schema requires a finite number), and inc(9e15) on a date() stores an epoch past ±8.64e15 ms, which reads back as Invalid Date. The reference, IndexedDB, pg-mem, Postgres and MySQL throw ValidationError and write nothing. The integer cases are correct: inc/mul/setExpr overflow and patchWhere overflow are refused natively on SQLite and Mongo and on the checked path.
-
-**Fix:** Repository.safeIntegerGuard -> a general rangeGuard. Keep the existing ±MAX_SAFE_INTEGER bounds for integer(). Add -8.64e15 <= v <= 8.64e15 for date(), and -Number.MAX_VALUE <= v <= Number.MAX_VALUE for float() (this also rejects Infinity and NaN, since NaN fails both comparisons). Use it in patch, patchGuarded and patchWhere. Or make nativePatchable return false for float mul/arith and every computed date op, so they take patchChecked.
-
 ### R7
 
 **RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE)**
@@ -184,20 +153,6 @@ The projection builds json_object('day', json_extract(data,'$.day')), which turn
 
 **Fix:** In Repository.decodeScalars, treat a stored null like an absent value unless the property is null-tolerant (as materialize does). Or, in SQLiteBackend selectExpr, keep absent paths absent and booleans typed: json_remove the null pairs, or use json(json_extract(...)) / CASE json_type(...).
 
-
-### V8
-
-**A date() computed natively past the Date range is stored as an unreadable Invalid Date on SQLite and Mongo**
-
-- Area: Values, expressions and aggregates
-- Engines: SQLite, Mongo
-- New in the fix release: no
-- Where: src/repository/Repository.ts patch/patchWhere native computed path (the C19 safe-range guard covers integer() only); `src/properties/factories.ts:27-30 (epochCodec.decode gives Invalid Date)`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V8 (fails on SQLite and Mongo)
-
-The reference, IndexedDB, Postgres and MySQL refuse inc(8.64e15) on a date() with 'Expected a valid Date'. SQLite and Mongo compute it in the store and store 8.64e15 + epoch, past ±8.64e15 ms. It then reads back as Invalid Date and can't be saved again.
-
-**Fix:** Generalize Repository.safeIntegerGuard to date() fields: for inc/mul/setExpr into a date(), add expr bounds value <= 8.64e15 and >= -8.64e15 to the native update's WHERE. Excluded rows then finish on the checked path, which refuses them. This applies to SQLite and Mongo native patches and to upsert's native path if it computes.
 
 ### MIG-1
 

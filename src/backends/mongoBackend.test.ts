@@ -120,7 +120,21 @@ function evalExpr(doc: Record<string, unknown>, expr: unknown): unknown {
     if ("$mod" in e) { const n = nums("$mod"); return (n[0] ?? 0) % (n[1] ?? 1); }
     if ("$concat" in e) return (e.$concat as unknown[]).map((x) => String(evalExpr(doc, x))).join("");
     if ("$ifNull" in e) { const args = e.$ifNull as unknown[]; const v = evalExpr(doc, args[0]); return v ?? evalExpr(doc, args[1]); }
-    if ("$toLong" in e) { const v = evalExpr(doc, e.$toLong); return v == null ? null : BigInt(Math.trunc(Number(v))); }
+    if ("$convert" in e) {
+      // As the server, with onError/onNull null: a double reads text as a number (or fails), a long
+      // truncates a double toward zero (and fails past the long range).
+      const { input, to } = e.$convert as { input: unknown; to: string };
+      const v = evalExpr(doc, input);
+      if (v == null) return null;
+      if (to === "double") {
+        if (v instanceof Date) return v.getTime();
+        const n = Number(v);
+        return typeof v === "string" && (v.trim() === "" || Number.isNaN(n)) ? null : n;
+      }
+      const n = typeof v === "bigint" ? v : Number(v);
+      if (typeof n === "bigint") return n;
+      return Number.isFinite(n) && Math.abs(n) < 2 ** 63 ? BigInt(Math.trunc(n)) : null;
+    }
     if ("$toDate" in e) {
       // As the server: an int (what the driver stores a 32-bit whole number as) is refused.
       const v = evalExpr(doc, e.$toDate);
@@ -144,7 +158,7 @@ function getPath(doc: Record<string, unknown>, path: string): unknown {
 
 /**
  * The `$type` name of a value as the Node driver stores it: a whole number that fits in 32 bits is an
- * `int`, any other number a `double`. The evaluator's `$toLong` yields a bigint, a `long`.
+ * `int`, any other number a `double`. The evaluator's `$convert` to long yields a bigint, a `long`.
  */
 function bsonType(value: unknown): string {
   if (value === undefined) return "missing";
@@ -642,7 +656,7 @@ describe("MongoBackend (round-trip against an in-memory Mongo evaluator)", () =>
 });
 
 describe("Mongo date buckets near the epoch (no server)", () => {
-  it("buckets a date the driver stores as an int: $toLong before $toDate", async () => {
+  it("buckets a date the driver stores as an int: converted to a long before $toDate", async () => {
     const orm = new RepositoryManager({ backend: new MongoBackend(new FakeDb()) });
     const events = orm.define({ name: "Event", properties: { ts: date() } });
     // 1970-01-10 is 777,600,000 ms, an int; 1969-12-20 a negative int; 1985 a double.

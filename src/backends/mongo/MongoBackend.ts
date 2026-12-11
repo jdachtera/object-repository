@@ -1737,11 +1737,16 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Mongo
  * A stored date (epoch ms) as the BSON date Mongo's date operators take. The driver writes a whole number
  * that fits in 32 bits as an int — every date within ±24.8 days of 1970-01-01 — and `$toDate` refuses an
  * int ("Unsupported conversion from int to date"), failing the whole command over one such document; so
- * `$toLong` first, which takes an int, long, double or decimal (truncating a fraction toward zero, as a
- * JS Date does) and passes null and missing through.
+ * a long first, which takes an int, long, double or decimal (truncating a fraction toward zero, as a
+ * JS Date does) and passes null and missing through. Through a double, as the reference reads the value with
+ * `Number()` — a string "1.5" or "1e3" converts to a double but not straight to a long — and with
+ * `$convert`'s `onError: null` rather than `$toLong`, which fails the whole command on a value it can't
+ * convert (text, say, or a double past the long range): the reference reads such a value as no date,
+ * and gives null.
  */
 function toMongoDate(operand: ValueExpr): MongoExpr {
-  return { $toDate: { $toLong: operand.compile(MONGO_VALUES) } };
+  const double = { $convert: { input: operand.compile(MONGO_VALUES), to: "double", onError: null, onNull: null } };
+  return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
 /** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */

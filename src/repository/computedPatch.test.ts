@@ -138,18 +138,18 @@ describe("SQLite keeps the atomic native patch where the result is sure to fit",
     const lines = await boot(backend);
     const patch = vi.spyOn(backend, "patch");
     const patchMany = vi.spyOn(backend, "patchMany");
-    // Into an integer() the native update carries a safe-integer guard, so `patch` goes through
-    // `patchMany` (`uuid = ? AND <result within ±(2^53 − 1)>`): still one atomic UPDATE.
+    // Into an integer(), float() or date() the native update carries a range guard, so `patch` goes
+    // through `patchMany` (`uuid = ? AND <result within its field's range>`): still one atomic UPDATE.
     await lines.patch("1", { n: inc(1), f: div(field("a"), field("b")), label: concat(field("label"), "!") });
     await lines.patch("1", { n: add(field("n"), mul(field("a"), field("b"))) }, { where: gt("a", 0) });
     await lines.patchWhere(eq("a", 2), { n: sub(field("n"), 1) });
-    await lines.patch("1", { f: div(field("a"), field("b")) }); // no integer() target: the plain native patch
+    await lines.patch("1", { label: concat(field("label"), "!") }); // no ranged target: the plain native patch
     expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 3]);
 
     await lines.patch("1", { n: div(field("n"), 3) }); // 39 / 3: not sure to be an integer → read, check, write
     await lines.patch("1", { stock: inc(1) }); // a schema of its own: only a check in JS can apply it
     await lines.patch("1", { flag: cmp(field("a"), ">", 1) }); // SQLite would store 1, not true
     expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 3]);
-    expect(await stored(backend)).toEqual([{ uuid: "1", n: 13, f: 2 / 3, label: "x!", flag: true, stock: 4, meta: null }]);
+    expect(await stored(backend)).toEqual([{ uuid: "1", n: 13, f: 2 / 3, label: "x!!", flag: true, stock: 4, meta: null }]);
   });
 });
