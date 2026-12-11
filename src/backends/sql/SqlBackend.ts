@@ -1245,19 +1245,26 @@ export class SqlBackend
         if (names?.has(legacy) && !names.has(name)) continue;
       }
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
-      try {
-        await this.exec.run(this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed), []);
-      } catch (error) {
-        // Two processes building the same index at once: Postgres can fail the second
-        // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index while the first is still being
-        // committed, so it may not show yet. Give it a moment before calling the build failed.
-        const racing = (error as { code?: unknown }).code === "23505";
-        let built = (await this.indexNames(model))?.has(name);
-        for (let attempt = 0; !built && racing && attempt < 20; attempt++) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          built = (await this.indexNames(model))?.has(name);
+      const create = this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
+      // Two processes building the same index at once: Postgres can fail the second
+      // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index (23505) while the first is not yet
+      // committed — inside a transaction that may stay open a while. Running the statement again waits
+      // for that transaction, then skips the index it built (or builds it, if that one rolled back).
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.exec.run(create, []);
+          break;
+        } catch (error) {
+          // Only the catalog's own index: a unique index over duplicate rows is 23505 too, and is no race.
+          const { code, constraint } = error as { code?: unknown; constraint?: unknown };
+          const racing = code === "23505" && constraint === "pg_class_relname_nsp_index";
+          if (racing && attempt < 5) {
+            await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+            continue;
+          }
+          if ((await this.indexNames(model))?.has(name)) break;
+          throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
         }
-        if (!built) throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
       }
     }
   }

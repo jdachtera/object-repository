@@ -19,6 +19,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   class instance (a `Map`, a `scalar()` runtime class) is equal only to itself. A `date()` field also
   compares with an epoch-milliseconds number, as it does in a filter or an aggregate:
   `cmp(field("due"), "<", Date.now())` was never true in `select()`.
+- **SQLite `select()` returns fields as stored.** A field the record doesn't hold is absent in the result
+  (a `date()` read as 1970-01-01 before), and a `boolean()` is `true`/`false` (was 1/0). The query
+  reads each matched record whole rather than only the selected fields: picking fields out in SQL was
+  slower than reading the record on SQLite (it parses the JSON once per field). On D1 a `select()`
+  transfers whole rows.
 - **`groupByExpr` / `groupByMany` key types admit `Date`.** A bare `date()` field's key was already a
   `Date` at runtime; the declared type (`JsonValue`) now says `JsonValue | Date`, so code that narrowed
   the key as a `JsonValue` needs a `Date` branch.

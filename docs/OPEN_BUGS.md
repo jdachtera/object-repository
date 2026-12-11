@@ -6,7 +6,7 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-11 bugs: 10 medium, 1 low. 3 are new in the fix release, 8 were already there. Two more were known before the review and are listed [at the end](#known-before-the-review).
+10 bugs: 9 medium, 1 low. 3 are new in the fix release, 7 were already there. One more was known before the review and is listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
@@ -17,7 +17,6 @@ These were found by an independent review of the fix release in this branch (the
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
-| [V6](#v6) | medium | no | SQLite | SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too |
 | [MIG-2](#mig-2) | medium | no | MySQL | copyField (and any set-based rewrite) into a field under a unique index fails with a unique violation on MySQL when values move between rows, though the end state is unique |
 | [MIG-1](#mig-1) | medium | no | MySQL | A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL (found once by the crash-injection property test) |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
@@ -140,21 +139,6 @@ The reference answers. UPGRADING says a NUL comparand "now answers on Postgres i
 **Fix:** Refuse U+0000 in a uuid in createInstance and save. Then treat 'uuid' and reference relationToOne/relationToMany paths as NUL-free in storedForm.ts foldNulComparand. Extend the NUL fold to expr/vcompare literals ('=' becomes false, '!=' true, orderings by NUL-free prefix) in preprocessWhere and the aggregate plan walk. For get/getMany, return null or empty for a NUL uuid before reaching the backend. For a NUL literal that is not compared (concat), refuse it with a clear error.
 
 
-### V6
-
-**SQLite select(): an absent date() field comes back as 1970-01-01 (and booleans as 1/0), changing computed fields too**
-
-- Area: Values, expressions and aggregates
-- Engines: SQLite
-- New in the fix release: no
-- Where: `src/backends/sqlite/SQLiteBackend.ts:879-884 (selectExpr json_object emits JSON null for absent fields)`; `src/repository/Repository.ts:1430-1440 (decodeScalars decodes a null via the codec)`; `src/properties/factories.ts:27-30 (epochCodec.decode(null) = new Date(0))`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) -t V6 (fails on SQLite only)
-
-The projection builds json_object('day', json_extract(data,'$.day')), which turns an absent field into JSON null. decodeScalars decodes every value that isn't undefined, and epochCodec.decode(null) is new Date(0). So select({ day: true }) returns 1970-01-01 for a row without a date, where every other engine returns nothing. Computed fields then see that Date: cmp(field("day"), "=", null) is false on SQLite and true elsewhere. The roadmap lists only the boolean 1/0 half of this bug.
-
-**Fix:** In Repository.decodeScalars, treat a stored null like an absent value unless the property is null-tolerant (as materialize does). Or, in SQLiteBackend selectExpr, keep absent paths absent and booleans typed: json_remove the null pairs, or use json(json_extract(...)) / CASE json_type(...).
-
-
 ### MIG-2
 
 **copyField into a field under a unique index fails on MySQL when values move between rows**
@@ -215,18 +199,3 @@ The review reproduced these again but didn't count them, because they were alrea
 `eq(xs, [1, 2])` matches both `[1, 2]` and `[[1, 2], 3]` on Mongo; the reference matches only the first. The same holds for `neq`, `inList`, `notInList` and `contains` over nested arrays. Documented as a residual in [QUERY_SURFACE.md](QUERY_SURFACE.md).
 
 **Fix:** add an `$expr` whole-value equality beside the `$eq` in `MongoVisitor.compare` when the comparand is an array.
-
-### SEL-1
-
-**`select()` computed fields evaluate over decoded instances, so a `date()` field is a `Date` there**
-
-- Area: Values, expressions and aggregates
-- Engines: all
-- New in the fix release: no
-- Where: `src/repository/projection.ts`
-- Repro: [`open-bugs/repros/values/valuesVerified.test.ts`](open-bugs/repros/values/valuesVerified.test.ts) (see V1 and V6, which share the cause)
-
-`cmp(field("due"), "<", ms)` inside `select()` is never true on any engine, while the same comparison inside an aggregate (`sum(cond(cmp(...), 1, 0))`) is right, because aggregates now reduce stored values. V1 (two `Date`s always equal) and V6 (an absent date reads as 1970 on SQLite) come from the same path.
-
-**Fix:** evaluate computed fields over the stored form, as aggregates do (`storedForm.ts`), then decode the result.
-

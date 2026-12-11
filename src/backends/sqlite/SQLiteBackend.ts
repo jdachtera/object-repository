@@ -243,8 +243,12 @@ export class SQLiteBackend
   private async queryNow(plan: QueryPlan): Promise<JsonObject[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
+    // The whole stored record even for a projection (`plan.project`): picking fields out with
+    // `json_object(..., json_extract(...))` turned an absent field into a JSON null and a boolean into
+    // 1/0 (V6), and any form that keeps them as stored parses the blob once per field, which is slower
+    // than reading the blob. The repository reads only the fields a selection names.
     const sql =
-      `SELECT ${selectExpr(plan.project)} AS data FROM ${ident(plan.model)} WHERE ${where.sql}` +
+      `SELECT data FROM ${ident(plan.model)} WHERE ${where.sql}` +
       orderClause(plan.order) +
       pagingClause(plan.paging);
     const rows = await this.db.prepare(sql).all(...coerce(where.params));
@@ -1078,14 +1082,6 @@ const SQL_DATE_FMT: Record<DatePart, string> = {
   minute: "%M",
   second: "%S"
 };
-
-/** The SELECT expression: the whole `data` blob, or a `json_object` of just the projected fields. */
-function selectExpr(project: string[] | undefined): string {
-  if (!project) return "data";
-  const fields = ["uuid", ...project.filter((field) => field !== "uuid")];
-  const pairs = fields.map((field) => `'${path(field)}', ${dataColumn(field)}`);
-  return `json_object(${pairs.join(", ")})`;
-}
 
 /** Top-level column: the `uuid` primary key directly, else a `json_extract` of the data blob. */
 function dataColumn(property: string): string {
