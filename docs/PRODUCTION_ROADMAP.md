@@ -91,7 +91,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 - [ ] **Publish 3.0.0 (S).** The version and CHANGELOG are cut. The release workflow
       (`.github/workflows/release.yml`) publishes a `vX.Y.Z` tag to npm with provenance and to JSR once
-      the `NPM_TOKEN` secret exists and the JSR package is linked to the repository; then push `v3.0.0`.
+      npm trusts the workflow (Trusted Publisher: `release.yml`) and the JSR package is linked to the
+      repository; then push `v3.0.0`.
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 

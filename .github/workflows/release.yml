@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # npm provenance and JSR's tokenless publish
+      id-token: write # npm trusted publishing (with provenance) and JSR's tokenless publish
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -30,6 +30,8 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11
       - name: The tag, package.json, jsr.json and the CHANGELOG agree
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -41,7 +43,7 @@ jobs:
       - run: pnpm run build
       - run: node scripts/check-package.mjs
       - run: pnpm dlx publint@0.3.12
+      # No token: npm trusts this workflow (package settings on npmjs.com -> Trusted Publisher ->
+      # GitHub Actions, repository jdachtera/object-repository, workflow release.yml).
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - run: pnpm dlx jsr@0.13.4 publish
