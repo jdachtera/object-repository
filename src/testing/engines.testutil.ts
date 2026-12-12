@@ -163,7 +163,14 @@ export function useEngines(prefix: string): Engines {
  * explicit sort is not part of the contract). A scenario that throws on the reference fails as such;
  * one that throws only on an engine fails that engine's test with the error.
  */
-export function onEveryEngine(engines: Engines, title: string, scenario: (backend: Backend) => Promise<unknown>, timeout = 120_000): void {
+export function onEveryEngine(
+  engines: Engines,
+  title: string,
+  scenario: (backend: Backend) => Promise<unknown>,
+  timeout = 120_000,
+  /** Engines (by name) skipped for this scenario, each with the reason — a test engine's own bug. */
+  skip: Record<string, string> = {}
+): void {
   // The reference's answer, computed once and shared by every engine's test.
   let reference: Promise<unknown> | undefined;
   const expected = () => (reference ??= scenario(engines.reference()));
@@ -171,6 +178,7 @@ export function onEveryEngine(engines: Engines, title: string, scenario: (backen
     // The engines run at the same time (their waits on the live servers overlap); one engine runs one
     // scenario at a time, since each opens a fresh store over the same tables (`Engines.exclusive`).
     it.concurrent(`${title} [${engine.name}]`, async (context) => {
+      if (skip[engine.name]) return context.skip(skip[engine.name]);
       await engines.exclusive(engine.name, async () => {
         const backend = await engine.open();
         if (!backend) return context.skip();

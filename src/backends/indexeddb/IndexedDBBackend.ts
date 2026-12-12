@@ -18,6 +18,9 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
+import type { PatchOp } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeyValue, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
 
@@ -363,6 +366,38 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     this.droppedIndexes.add(`${op.model}\0${op.index}`);
     await this.ensureOpen(op.model);
     return { rows: 0 };
+  }
+
+  /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where` inside one readwrite transaction: IndexedDB runs
+   * readwrite transactions over a store one at a time, so the records read here can't change before
+   * they are written back — concurrent `inc`s all count, and a `where` guard admits one writer. The ops
+   * are applied as the reference applies them (`applyPatch`). Returns the number of records patched.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+    const db = await this.ensureOpen(model);
+    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    const hint = parse(where).compile(new IndexHintVisitor(this.indexedProperties(model), this.keyRange));
+    const tx = db.transaction(model, "readwrite");
+    const store = tx.objectStore(model);
+    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
+    const candidates = await requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+    const saved: PersistedChange[] = scan(candidates, plan).map((record) => {
+      applyPatch(record, ops);
+      return { model, record };
+    });
+    if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
+    for (const change of saved) store.put(change.record);
+    await transactionDone(tx);
+    for (const change of saved) {
+      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: structuredClone(change.record) });
+    }
+    return saved.length;
   }
 
   discardPending(): void {

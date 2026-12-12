@@ -1312,16 +1312,15 @@ describe("discourse", () => {
   // (`Post.where(topic_id:, post_number:).update_all "reads = reads + 1"`) and TopicViewItem.add
   // (`Topic.where(id:).update_all "views = views + 1"`). `inc()` is atomic on SQLite and Mongo (a native
   // update) and on Postgres and MySQL (rows locked and patched in one transaction, src/backends/sqlAtomicPatch.test.ts);
-  // the reference and IndexedDB read-modify-write (documented), so concurrent increments are lost there
-  // (5 concurrent readers → 1 on the reference).
-  describe("GAP: concurrent `reads = reads + 1` increments", () => {
+  // and IndexedDB and the in-memory reference (a native patch in one step / one readwrite transaction).
+  describe("SUPPORTED (was a GAP): concurrent `reads = reads + 1` increments", () => {
     const fiveReaders = async (backend: Backend) => {
       const { m } = await forum(backend);
       await Promise.all(Array.from({ length: 5 }, () => m.posts.patchWhere(and(eq("topic_id", 11), eq("post_number", 1)), { reads: inc(1) })));
       return (await reopen(backend).posts.get("101"))!.reads;
     };
-    it("are lost on the read-modify-write reference", async () => {
-      expect(await fiveReaders(engines.reference())).toBeLessThan(5);
+    it("all land on the reference", async () => {
+      expect(await fiveReaders(engines.reference())).toBe(5);
     });
     it("all land on SQLite (native UPDATE … SET reads = reads + 1)", async () => {
       expect(await fiveReaders((await engines.list.find((e) => e.name === "SQLite")!.open())!)).toBe(5);

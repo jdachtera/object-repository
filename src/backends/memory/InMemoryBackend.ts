@@ -14,6 +14,9 @@ import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../c
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { scan } from "../util/scan.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
+import type { PatchOp } from "../../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 
 // Re-exported so existing importers (`backends/index.ts` and consumers) are unaffected by the move.
@@ -162,6 +165,33 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       kept.push(change);
     }
     return kept;
+  }
+
+  /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where`, as one step: the records are found, patched
+   * (`applyPatch`), checked against the unique keys and written without yielding, so no other write
+   * lands in between — concurrent `inc`s all count, and a `where` guard admits one writer. Returns the
+   * number of records patched.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+    const matched = scan([...this.modelStore(model).values()], { model, where, order: [], paging: { start: 0 } });
+    const saved: PersistedChange[] = matched.map((stored) => {
+      const record = clone(stored);
+      applyPatch(record, ops);
+      return { model, record };
+    });
+    if (saved.length === 0) return 0;
+    this.checkUnique(saved, []);
+    for (const change of saved) this.removeFromUniqueIndex(model, String(change.record.uuid));
+    for (const change of saved) this.modelStore(model).set(change.record.uuid as Uuid, clone(change.record));
+    for (const change of saved) this.addToUniqueIndex(model, change.record);
+    for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
+    return saved.length;
   }
 
   discardPending(): void {

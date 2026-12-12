@@ -62,12 +62,18 @@ import { seedHelpdesk, NOW, at, AGENT, OTHER_AGENT, STATUS } from "./seed.ts";
 const engines = useEngines("ost_");
 
 /** One osTicket case on every engine; when `expected` is given the reference is also held to it. */
-function ostCase(title: string, expected: unknown, scenario: (backend: Backend) => Promise<unknown>): void {
-  onEveryEngine(engines, title, async (backend) => {
-    const result = await scenario(backend);
-    if (expected !== undefined) expect(result).toEqual(expected);
-    return result;
-  });
+function ostCase(title: string, expected: unknown, scenario: (backend: Backend) => Promise<unknown>, skip?: Record<string, string>): void {
+  onEveryEngine(
+    engines,
+    title,
+    async (backend) => {
+      const result = await scenario(backend);
+      if (expected !== undefined) expect(result).toEqual(expected);
+      return result;
+    },
+    undefined,
+    skip
+  );
 }
 
 /** A fresh manager on `backend` with every model defined (one PHP request, in osTicket terms). */
@@ -1504,7 +1510,10 @@ ostCase(
     const flagged = sortedIds(await m.ticket.all().filter(eq("isoverdue", true)).list(), "ticket_id");
     const events = (await m.threadEvent.all().filter(and(eq("event_id", EVENT.overdue), gte("timestamp", NOW))).list()).map((e) => e.thread_id - 100).sort(byNumber);
     return { sla, overdue: ids(found, "ticket_id"), rerun: ids(rerun, "ticket_id"), flagged, events };
-  }
+  },
+  // pg-mem returns no row for `col IS NOT NULL AND col < x` over an indexed column (src/backends/pgMemQuirks.test.ts);
+  // live Postgres answers correctly. The query reaches it since a filter is pushed down in part.
+  { "Postgres (pg-mem)": "pg-mem bug: IS NOT NULL AND < over an indexed column returns nothing" }
 );
 
 // GAP · Nullable columns. osTicket clears dates to NULL all the time: setStatus('closed') → clearOverdue()

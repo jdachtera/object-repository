@@ -25,7 +25,6 @@ production.
 
 | Gap | Apps | What it would take |
 |---|---|---|
-| **Atomic `inc` and guarded patch on IndexedDB and in-memory.** These read, then write, so concurrent writers in one process lose increments, and an optimistic lock (`lock_version`) lets two writers win. (Built on Postgres and MySQL; SQLite and Mongo were atomic already.) | Magento, Discourse, Nextcloud, Redmine, Mastodon | 2–3 days: one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
 | **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, SQLite/D1, Mongo). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
 | **No portable insert-if-absent, and no single unique-violation error.** `create({ onConflict })` works only on in-memory and SQLite. Elsewhere `save()` with a natural uuid silently overwrites. | Magento, Zammad, Nextcloud, Gitea | 1–2 weeks: `insertOnly` on Postgres, MySQL, Mongo and IndexedDB, and `UniqueConstraintError` from every engine. |
 
@@ -79,6 +78,9 @@ Three fixture findings were expressible with what exists, and the fixtures label
   Postgres and MySQL the conditions that compile still narrow the read (`WHERE storage = ?`), and the
   rest is checked in memory. What can't compile (a `LIKE` with `_` or `%` in the pattern, a
   case-insensitive match, equality on a `boolean()`) is still evaluated in memory, over fewer rows.
+- **Atomic `inc` and guarded patches on IndexedDB and in memory.** The in-memory store patches in
+  one step, IndexedDB in one readwrite transaction, so every engine now counts concurrent increments
+  and lets one optimistic-lock writer through (pg-mem, a test engine without real locks, aside).
 - **Atomic `inc` and guarded patches on Postgres and MySQL** (Magento, Discourse, Nextcloud, Redmine,
   Mastodon). `patch` and `patchWhere` lock the matching rows (`SELECT … FOR UPDATE`) and patch them in
   one transaction: concurrent increments all count, and an optimistic lock lets one writer through. A

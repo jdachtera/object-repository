@@ -116,6 +116,11 @@ first production run of a migration, read
 
 ### Upsert and patch
 
+- **Every engine patches natively now** — the in-memory store in one step, IndexedDB in one readwrite
+  transaction, Postgres and MySQL on locked rows — so concurrent `inc`s all count and a `where` guard
+  admits one writer. A native patch writes only the patched record: saves queued and not yet persisted
+  are no longer flushed with it (as on SQLite and Mongo before). A computed patch into a field with a
+  schema of the app's own still reads, checks and writes.
 - **`upsert()` seeds a new record with the match's equality fields, on every engine.**
   `upsert(eq("k", v), { set })` inserts `k = v`. Before, only Mongo did; the other engines inserted a
   row without `k`, which the same upsert never matched again. Seeded: `eq` on `uuid` or on a declared

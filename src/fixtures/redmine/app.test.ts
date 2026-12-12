@@ -1453,7 +1453,7 @@ describe("redmine GAP pins on specific engines", () => {
   // read-then-write (documented in the README). Two users submitting the same issue form at once both
   // pass the `lock_version = 0` guard there, and the second silently overwrites the first — exactly the
   // lost update Redmine's StaleObjectError exists to prevent. Pinned on the deterministic engines.
-  it("GAP concurrent lock_version guard: both writers win on the reference, exactly one on SQLite", async () => {
+  it("SUPPORTED (was a GAP) concurrent lock_version guard: exactly one writer wins on the reference and SQLite", async () => {
     const race = async (backend: Backend) => {
       const { m } = await site(backend);
       const outcome = await Promise.all([
@@ -1463,7 +1463,7 @@ describe("redmine GAP pins on specific engines", () => {
       const row = (await reopen(backend).issues.get("1"))!;
       return { winners: outcome.filter(Boolean).length, lock_version: row.lock_version };
     };
-    expect(await race(engines.reference())).toEqual({ winners: 2, lock_version: 1 }); // lost update
+    expect(await race(engines.reference())).toEqual({ winners: 1, lock_version: 1 });
     const sqlite = await engines.list.find((e) => e.name === "SQLite")!.open();
     expect(await race(sqlite!)).toEqual({ winners: 1, lock_version: 1 });
   });

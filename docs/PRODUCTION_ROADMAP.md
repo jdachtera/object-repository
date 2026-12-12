@@ -112,10 +112,9 @@ is left is guidance.
 
 ### Queries and storage
 
-- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 21
-      gaps from the ten fixtures. Next: atomic `inc` on IndexedDB and in memory (Postgres, MySQL,
-      SQLite and Mongo have it), then the common features (case-insensitive keys, sorting by an
-      expression, decimals, 64-bit integers). Joins and recursive queries come later.
+- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 20
+      gaps from the ten fixtures. Next: the common features (case-insensitive keys, sorting by an
+      expression, decimals, 64-bit integers, cascades on relations). Joins and recursive queries come later.
 - [ ] **Deeper push-down on Postgres/MySQL (M).** `exists`, array-of-object filters (`any`, `size`),
       comparators on nested JSON paths, and JSON paths into declared `json()` columns still scan on
       the columnar backends (they push down on SQLite and Mongo).

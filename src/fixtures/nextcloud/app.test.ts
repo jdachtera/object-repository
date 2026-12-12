@@ -949,9 +949,9 @@ describe("cross-cutting gaps", () => {
   // GAP — concurrency of guarded updates. DBLockingProvider (the default file locking without Redis)
   // relies on `UPDATE file_locks SET lock = -1 WHERE key = ? AND lock = 0` being atomic, JobList::getNext
   // on `… WHERE reserved_at = ? AND last_checked = ?`, the Propagator on `size = size + ?`. A guarded
-  // `patch`/`patchWhere` (and `inc`) is atomic where the backend has a native set-update (SQLite, Mongo)
-  // or locks the rows it patches (Postgres, MySQL); on the reference, IndexedDB and pg-mem (no real
-  // locks) it is read-then-write (documented). Pinned
+  // `patch`/`patchWhere` (and `inc`) is atomic on every engine: a native set-update (SQLite, Mongo), rows
+  // locked for the write (Postgres, MySQL), one step (the reference) or one readwrite transaction
+  // (IndexedDB). pg-mem has no real locks, so there both still win. Pinned
   // deterministically: two app servers race for the same exclusive lock with their reads forced to
   // happen before either write (a read barrier wrapped around the backend) — both are granted the lock
   // where the guard is read-then-write; exactly one where it is a single statement.
@@ -970,7 +970,7 @@ describe("cross-cutting gaps", () => {
         // acquireLock(LOCK_EXCLUSIVE) on an existing row: UPDATE file_locks SET lock = -1 WHERE key = ? AND lock = 0
         const exclusive = (nc: Nextcloud) => nc.fileLocks.patchWhere(and(eq("key", key), eq("lock", 0)), { lock: -1, ttl: T + 3_600 });
         const results = await Promise.all([exclusive(a.nc), exclusive(b.nc)]);
-        const atomic = ["SQLite", "Mongo", "Postgres", "MySQL"].includes(engine.name);
+        const atomic = engine.name !== "Postgres (pg-mem)";
         expect(results.filter((changed) => changed === 1).length).toBe(atomic ? 1 : 2);
       } finally {
         (backend as Partial<{ close(): void }>).close?.();

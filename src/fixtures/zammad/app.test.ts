@@ -202,14 +202,14 @@ zmCase(
 // the conditional patch is read-then-write, so two *concurrent* CAS calls through two managers both
 // "win" on the in-memory store: two tickets would get the same number (and the second create then fails
 // on the unique index). SQL/SQLite/Mongo run guard + write as one statement and hand out 15 and 16.
-it("GAP Ticket::Number concurrency: the in-memory CAS is not atomic (two processes both get 31015)", async () => {
+it("SUPPORTED (was a GAP) Ticket::Number concurrency: the in-memory CAS is atomic (two processes get 31015 and 31016)", async () => {
   const backend = engines.reference();
   const { m } = await open(backend);
   await m.counters.upsert(eq("generator", "Increment"), { setOnInsert: { generator: "Increment", content: "14" } });
   const a = await open(backend);
   const b = await open(backend);
   const raced = (await Promise.all([counterNext(a.m), counterNext(b.m)])).map((n) => formatNumber(n));
-  expect(raced).toEqual(["31015", "31015"]);
+  expect(raced.sort()).toEqual(["31015", "31016"]);
 });
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════════

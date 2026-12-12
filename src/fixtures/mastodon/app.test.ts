@@ -420,15 +420,15 @@ onEveryEngine(engines, "GAP AccountStat upsert-increment + GREATEST(last_status_
   return result;
 });
 
-it("GAP AccountStat increments are read-modify-write on the in-memory store: concurrent bumps lose one (reference)", async () => {
+it("SUPPORTED (was a GAP) AccountStat increments are atomic on the in-memory store: concurrent bumps both count (reference)", async () => {
   const orm = new RepositoryManager({ backend: new InMemoryBackend() });
   const seed = await seedMastodon(orm);
   const { alice } = seed.a;
   const stats = seed.world.m.accountStats;
   const start = (await stats.get(alice.id))!.followers_count;
   await Promise.all([stats.patch(alice.id, { followers_count: inc(1) }), stats.patch(alice.id, { followers_count: inc(1) })]);
-  // Postgres would hold start + 2 (`SET followers_count = followers_count + 1` twice).
-  expect((await stats.get(alice.id))!.followers_count).toBe(start + 1);
+  // As Postgres (`SET followers_count = followers_count + 1` twice): the in-memory store patches natively.
+  expect((await stats.get(alice.id))!.followers_count).toBe(start + 2);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

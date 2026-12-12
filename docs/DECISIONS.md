@@ -106,7 +106,7 @@ concurrent increments and optimistic locks correct. The cost is a round trip mor
 ## 7. What to build next
 
 Atomic `inc` and guarded patches on Postgres and MySQL, and compiling what can be compiled of a partly
-uncompilable condition, nullable scalars (`nullable(date())`) and `removeWhere` are built. Joins
+uncompilable condition, nullable scalars (`nullable(date())`), `removeWhere`, and atomic patches on every engine are built. Joins
 and recursive queries come later. The wider list is in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
 
 ## 8. DynamoDB

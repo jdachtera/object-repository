@@ -839,11 +839,11 @@ describe("Inventory (cataloginventory_stock_item)", () => {
   // `inc(-1)` leave qty at 99, not 95. (A probe on live Postgres lost a timing-dependent 2 of 5; SQLite and Mongo
   // lost none.) Inside orm.transaction a tx-scoped read-then-save is no better on Postgres/MySQL: there is no
   // SELECT … FOR UPDATE, so two transactions can both read 10 and both write 9.
-  it("GAP concurrent inc(-1) ×5 loses updates (no atomic patch / SELECT … FOR UPDATE)", async () => {
+  it("SUPPORTED (was a GAP) concurrent inc(-1) ×5 all land (native patch on every engine but pg-mem)", async () => {
     const { m } = await boot(engines.reference(), inventoryModels);
     await seedStock(m);
     await Promise.all([1, 2, 3, 4, 5].map(() => m.stockItem.patch("si:1", { qty: inc(-1) })));
-    expect((await m.stockItem.get("si:1"))!.qty).toBe(99); // 4 of 5 decrements lost
+    expect((await m.stockItem.get("si:1"))!.qty).toBe(95);
   });
 });
 

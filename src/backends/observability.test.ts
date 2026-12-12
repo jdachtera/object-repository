@@ -45,7 +45,7 @@ describe("observe: capability preservation", () => {
     expect(isTransactional(obs)).toBe(false); // no `transaction` method (the capabilities flag is separate)
     expect(isMigratable(obs)).toBe(false);
     expect(isRawQueryable(obs)).toBe(false);
-    expect(isPatching(obs)).toBe(false);
+    expect(isPatching(obs)).toBe(true); // the in-memory store patches natively (atomically) now
   });
 
   it("preserves the SQL backend's capabilities so push-down is not lost", () => {
