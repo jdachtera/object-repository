@@ -25,7 +25,7 @@ production.
 
 | Gap | Apps | What it would take |
 |---|---|---|
-| **Atomic `inc` and guarded patch on Postgres/MySQL/IndexedDB/in-memory.** `SqlBackend` has no native `patch`/`patchMany`, so `patch(uuid, { qty: inc(-1) })` and a `where`-guarded patch are read, then write. Concurrent writers lose increments (live Postgres lost 2 of 5 concurrent `inc(-1)`), and an optimistic lock (`lock_version`) lets two writers win. | Magento, Discourse, Nextcloud, Redmine, Mastodon | About a week. One `UPDATE … SET x = x + ? WHERE <guard>` on SQL (JSON ops for `_extra` fields), one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
+| **Atomic `inc` and guarded patch on IndexedDB and in-memory.** These read, then write, so concurrent writers in one process lose increments, and an optimistic lock (`lock_version`) lets two writers win. (Built on Postgres and MySQL; SQLite and Mongo were atomic already.) | Magento, Discourse, Nextcloud, Redmine, Mastodon | 2–3 days: one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
 | **One uncompilable condition makes a SQL query read the whole table.** `compileWhere` is all or nothing. A `startsWith` value containing `_` or `%`, a case-insensitive match, or equality on a `boolean()` turns the whole query into `SELECT *` filtered in memory, with no warning. The results are right; the cost isn't. | Nextcloud | 1–2 days. Compile the parts that can be compiled as a superset `WHERE`, and re-check in memory, as `scan()` already does. |
 | **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, SQLite/D1, Mongo). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
 | **No portable insert-if-absent, and no single unique-violation error.** `create({ onConflict })` works only on in-memory and SQLite. Elsewhere `save()` with a natural uuid silently overwrites. | Magento, Zammad, Nextcloud, Gitea | 1–2 weeks: `insertOnly` on Postgres, MySQL, Mongo and IndexedDB, and `UniqueConstraintError` from every engine. |
@@ -73,6 +73,10 @@ Three fixture findings were expressible with what exists, and the fixtures label
 
 ## Built since
 
+- **Atomic `inc` and guarded patches on Postgres and MySQL** (Magento, Discourse, Nextcloud, Redmine,
+  Mastodon). `patch` and `patchWhere` lock the matching rows (`SELECT … FOR UPDATE`) and patch them in
+  one transaction: concurrent increments all count, and an optimistic lock lets one writer through. A
+  field with a schema of the app's own (not a built-in type) still takes the read-then-write path.
 - **Caches over a store other processes write to** (osTicket, Zammad). Over Postgres, MySQL and Mongo,
   `get()` and `list()` read through to the store by default and update the cached instances in place
   ([DECISIONS.md](DECISIONS.md) §3).

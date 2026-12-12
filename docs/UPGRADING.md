@@ -632,6 +632,10 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### `PolicyBackend`
 
+- **New: `AccessPolicy.hide(model, ctx)`** names top-level fields a context may not see. They are
+  removed from its query results and change events; a filter or sort that names one is refused with
+  `PolicyError` (its result would reveal the value), as is a save that sets one; a save without them
+  keeps their stored values. `raw()` is not covered. A policy without `hide` behaves as before.
 - **It checks the stored row at `persist`.** Before, a write was authorized only against the record the
   caller sent. A client over the transport chooses the uuid, so it could overwrite or delete another
   tenant's row by sending a record that claimed to be its own. Now, at `persist`, the stored row behind
@@ -649,6 +653,26 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### The transport (`BackendAdapter`, `RemoteBackend`)
 
+- **`new SyncTargetAdapter({ target, models, policy, … })` replaces the positional constructor**,
+  which still works and is deprecated. The options form validates pushed records against `models`,
+  applies an `AccessPolicy` to pulls and pushes (it needs the target's new `latest()`; both built-in
+  targets have it), pages pulls (`maxChanges`, default 1,000, with `SyncPullResult.hasMore`), caps
+  pushes (`maxPush`) and keeps store error messages on the server. `SyncBackend` follows `hasMore`, so
+  update clients before a server starts paging: an older client stops after the first page until its
+  next `reconcile`. A custom `SyncTarget` may take the new `options.limit` on `pull` and set `hasMore`.
+- **`RemoteBackend.count()` asks the server** (a new `count` wire method) instead of fetching the rows;
+  against an older server it falls back to fetching them.
+- **`new BackendAdapter({ backend, models, … })` replaces the positional constructor**, which still
+  works and is deprecated. Move a server to it: pass the server's `RepositoryManager` as `models`
+  (define the models the clients use on it), and the adapter validates every record a client persists
+  against them (`VALIDATION_FAILED`), exposes only those models (`expose` narrows them; the old
+  `allowedModels`), and refuses a result over `maxRows` (default 10,000) with `TOO_MANY_ROWS`. The old
+  `maxPageSize` cut such a result short instead, so a client saw a partial `list()` as the whole one
+  (`queryUuids` and `count` aren't capped; a grouped aggregate with more groups than `maxRows` is);
+  a client that reads more than 10,000 rows in one request should page (`page()`, `limit`), or the
+  server pass a higher `maxRows`. A server with no models of its own passes `models: null` and
+  validates in its backend. `fingerprint` and `schema` are options of the same names. A refusal by a
+  `PolicyBackend` now reaches the client as `FORBIDDEN` with its message, not `BACKEND_ERROR`.
 - **`RemoteBackend` reports its own writes before `persist()` resolves, with or without a change
   feed.** It reported them from the persist reply only when no feed was open, and over `HttpTransport`
   a feed counts as open even when the server refuses or doesn't serve it — so a client never saw its
@@ -682,6 +706,11 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### Postgres
 
+- **`patch` and `patchWhere` lock the rows they change** (Postgres and MySQL). They read the matching
+  rows with `SELECT … FOR UPDATE` and write them back in one transaction, instead of a plain read and
+  a separate write: concurrent increments all count, and a `where` guard is tested against the row as
+  it stands once locked. A concurrent writer of the same row now waits for the patch to commit. With an
+  executor that has no `transaction`, the read and the write are still separate. Applies to MySQL too.
 - **Text sorts and compares by code point.** New tables declare every text-backed column
   `text COLLATE "C"`: the `uuid` key, `text()`, the JSON-string types (`json()`, `array()`,
   `embedded()`, custom scalar codecs) and `_extra`. So does any column that provisioning or a migration

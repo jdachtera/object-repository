@@ -1310,10 +1310,10 @@ describe("discourse", () => {
 
   // GAP — hot counters bumped by many concurrent requests: PostTiming.record_new_timing
   // (`Post.where(topic_id:, post_number:).update_all "reads = reads + 1"`) and TopicViewItem.add
-  // (`Topic.where(id:).update_all "views = views + 1"`). `inc()` is an atomic UPDATE only on engines with a
-  // native patch (SQLite, Mongo); the reference, IndexedDB, Postgres and MySQL read-modify-write (documented),
-  // so concurrent increments are lost (5 concurrent readers → 1 on the reference; 2 seen on live Postgres while
-  // probing). There is no portable atomic increment.
+  // (`Topic.where(id:).update_all "views = views + 1"`). `inc()` is atomic on SQLite and Mongo (a native
+  // update) and on Postgres and MySQL (rows locked and patched in one transaction, src/backends/sqlAtomicPatch.test.ts);
+  // the reference and IndexedDB read-modify-write (documented), so concurrent increments are lost there
+  // (5 concurrent readers → 1 on the reference).
   describe("GAP: concurrent `reads = reads + 1` increments", () => {
     const fiveReaders = async (backend: Backend) => {
       const { m } = await forum(backend);

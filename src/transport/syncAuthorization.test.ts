@@ -1,0 +1,215 @@
+/**
+ * `SyncTargetAdapter`'s options form: pulls are paged and scoped to what the caller may see, pushes are
+ * validated and authorized against the record they replace, and store errors stay on the server.
+ */
+import { describe, it, expect } from "vitest";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { SyncBackend } from "../sync/SyncBackend.js";
+import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
+import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
+import { SyncTargetAdapter } from "./SyncTargetAdapter.js";
+import { InProcessTransport } from "./InProcessTransport.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import type { AccessPolicy } from "../backends/decorators/PolicyBackend.js";
+import { text, integer } from "../properties/factories.js";
+import { all, eq } from "../expressions/index.js";
+import type { Context, JsonObject } from "../core/types.js";
+import type { QueryPlan } from "../core/QueryPlan.js";
+import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
+import type { WireResponse } from "../core/Transport.js";
+
+const alice: Context = { identity: { id: "alice" } };
+const bob: Context = { identity: { id: "bob" } };
+const allNotes: QueryPlan = { model: "Note", where: all().serialize(), order: [], paging: { start: 0 } };
+
+/** Each user syncs only their own notes, and nobody but the owner sees `secret`. */
+const policy: AccessPolicy = {
+  read: (_model, ctx) => eq("owner", String(ctx.identity?.id)),
+  write: (_model, record, ctx) => record.owner === ctx.identity?.id,
+  hide: (_model, ctx) => (ctx.identity?.id === "admin" ? null : ["secret"])
+};
+
+function models() {
+  const orm = new RepositoryManager();
+  orm.define({ name: "Note", properties: { owner: text({ required: true }), text: text(), n: integer(), secret: text() } });
+  return orm;
+}
+
+function serve(target: SyncTarget = new InMemorySyncTarget(), extra: { maxChanges?: number; maxPush?: number } = {}) {
+  const adapter = new SyncTargetAdapter({ target, models: models(), policy, ...extra });
+  return { target, adapter, remote: new RemoteSyncTarget(new InProcessTransport(adapter)) };
+}
+
+function change(uuid: string, record: JsonObject, version: string): SyncChange {
+  return { model: "Note", uuid, kind: "saved", record: { uuid, ...record }, version };
+}
+
+async function push(adapter: SyncTargetAdapter, changes: unknown[], ctx: Context): Promise<WireResponse> {
+  return adapter.handle({ method: "push", params: { changes } as never }, ctx);
+}
+
+describe("SyncTargetAdapter options form: pulls", () => {
+  it("pages a large pull, and a client keeps pulling until it has everything", async () => {
+    const target = new BackendSyncTarget(new InMemoryBackend());
+    const changes = Array.from({ length: 25 }, (_, i) => change(`n${i}`, { owner: "alice", text: `t${i}` }, `v${String(i).padStart(3, "0")}`));
+    await target.push(changes, alice);
+    const { adapter, remote } = serve(target, { maxChanges: 10 });
+    const first = await adapter.handle({ method: "pull", params: { cursor: null } as never }, alice);
+    expect(first.ok && (first.result as { changes: unknown[]; hasMore?: boolean })).toMatchObject({ hasMore: true });
+    expect(first.ok && (first.result as { changes: unknown[] }).changes).toHaveLength(10);
+
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
+    await device.reconcile(alice);
+    expect(await device.query(allNotes, alice)).toHaveLength(25);
+  });
+
+  it("gives each caller only the changes it may see, without hidden fields", async () => {
+    const target = new InMemorySyncTarget();
+    await target.push(
+      [change("a1", { owner: "alice", text: "mine", secret: "s" }, "v1"), change("b1", { owner: "bob", text: "his", secret: "t" }, "v2")],
+      alice
+    );
+    const { remote } = serve(target);
+    const pulled = await remote.pull(null, bob);
+    expect(pulled.changes.map((c) => c.uuid)).toEqual(["b1"]);
+    expect(pulled.changes[0]!.record).toEqual({ uuid: "b1", owner: "bob", text: "his" });
+  });
+});
+
+describe("SyncTargetAdapter options form: pushes", () => {
+  it("refuses a change that would take over another user's record", async () => {
+    const { target, adapter } = serve();
+    expect((await push(adapter, [change("a1", { owner: "alice", text: "mine" }, "v1")], alice)).ok).toBe(true);
+    const takeover = await push(adapter, [change("a1", { owner: "bob", text: "now mine" }, "v9")], bob);
+    expect(takeover).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    const removal = await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: "v9" }], bob);
+    expect(removal).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    expect((await target.latest!("Note", "a1", alice))!.record).toMatchObject({ owner: "alice", text: "mine" });
+  });
+
+  it("refuses a record that fails the write rule or the model", async () => {
+    const { adapter } = serve();
+    expect(await push(adapter, [change("x", { owner: "alice" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    expect(await push(adapter, [change("x", { owner: "bob", n: "seven" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
+    expect(await push(adapter, [change("x", { owner: "bob", _extra: "{}" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
+    expect(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), model: "Secret" }], bob)).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    expect(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), uuid: ["x"] }], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
+  });
+
+  it("refuses setting a hidden field, and keeps its stored value when a change leaves it out", async () => {
+    const { target, adapter } = serve();
+    const admin: Context = { identity: { id: "admin" } };
+    // admin's policy: write requires owner === admin, so seed directly on the target
+    await target.push([change("a1", { owner: "alice", text: "t", secret: "s" }, "v1")], admin);
+    expect(await push(adapter, [change("a1", { owner: "alice", text: "t", secret: "mine" }, "v2")], alice)).toMatchObject({
+      ok: false,
+      error: { code: "FORBIDDEN" }
+    });
+    expect((await push(adapter, [change("a1", { owner: "alice", text: "edited" }, "v3")], alice)).ok).toBe(true);
+    expect((await target.latest!("Note", "a1", admin))!.record).toMatchObject({ text: "edited", secret: "s" });
+  });
+
+  it("returns conflicts scoped like a pull", async () => {
+    const { target, adapter } = serve();
+    await target.push([change("a1", { owner: "alice", text: "new", secret: "s" }, "v5")], alice);
+    const stale = await push(adapter, [change("a1", { owner: "alice", text: "old" }, "v1")], alice);
+    expect(stale.ok && (stale.result as { conflicts: SyncChange[] }).conflicts[0]!.record).toEqual({ uuid: "a1", owner: "alice", text: "new" });
+  });
+
+  it("stores a removal's record as its tombstone only", async () => {
+    const { target, adapter } = serve();
+    await push(adapter, [change("a1", { owner: "alice", text: "t" }, "v1")], alice);
+    await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: "v2", record: { owner: "alice", text: "smuggled" } }], alice);
+    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", _version: "v2", _deleted: true });
+  });
+
+  it("caps a push", async () => {
+    const { adapter } = serve(undefined, { maxPush: 2 });
+    const changes = [1, 2, 3].map((i) => change(`n${i}`, { owner: "alice" }, `v${i}`));
+    expect(await push(adapter, changes, alice)).toMatchObject({ ok: false, error: { code: "TOO_MANY_CHANGES" } });
+  });
+});
+
+describe("SyncTargetAdapter options form: setup and errors", () => {
+  it("asks for models, and for a target with latest() under a policy", () => {
+    expect(() => new SyncTargetAdapter({ target: new InMemorySyncTarget() } as never)).toThrow(/models/);
+    const bare: SyncTarget = { pull: async () => ({ changes: [], cursor: "0" }), push: async () => ({ acknowledged: [], conflicts: [] }) };
+    expect(() => new SyncTargetAdapter({ target: bare, models: null, policy })).toThrow(/latest/);
+    expect(() => new SyncTargetAdapter({ target: bare, models: null })).not.toThrow();
+  });
+
+  it("keeps a store error's detail on the server", async () => {
+    const failing: SyncTarget = {
+      pull: async () => {
+        throw new Error('relation "secret_table" does not exist');
+      },
+      push: async () => ({ acknowledged: [], conflicts: [] })
+    };
+    const adapter = new SyncTargetAdapter({ target: failing, models: null });
+    const response = await adapter.handle({ method: "pull", params: { cursor: null } as never }, alice);
+    expect(response).toMatchObject({ ok: false, error: { code: "SYNC_ERROR", message: "An internal error occurred." } });
+  });
+});
+
+describe("two users syncing through a scoped server", () => {
+  it("each converges on their own records only", async () => {
+    const { remote } = serve(new BackendSyncTarget(new InMemoryBackend()));
+    const a = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
+    const b = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "B" });
+    a.save("Note", { uuid: "a1", owner: "alice", text: "hers" }, alice);
+    await a.persist(alice);
+    b.save("Note", { uuid: "b1", owner: "bob", text: "his" }, bob);
+    await b.persist(bob);
+    await a.reconcile(alice);
+    await b.reconcile(bob);
+    await a.reconcile(alice);
+    expect((await a.query(allNotes, alice)).map((r) => r.uuid)).toEqual(["a1"]);
+    expect((await b.query(allNotes, bob)).map((r) => r.uuid)).toEqual(["b1"]);
+  });
+});
+
+describe("SyncTargetAdapter options form: what a push can't smuggle in", () => {
+  it("a fractional limit is still held to maxChanges", async () => {
+    const target = new InMemorySyncTarget();
+    await target.push(Array.from({ length: 30 }, (_, i) => change(`n${i}`, { owner: "alice" }, `v${String(i).padStart(3, "0")}`)), alice);
+    const { adapter } = serve(target, { maxChanges: 10 });
+    const pulled = await adapter.handle({ method: "pull", params: { cursor: null, limit: 0.5 } as never }, alice);
+    expect(pulled.ok && (pulled.result as { changes: unknown[] }).changes).toHaveLength(1);
+  });
+
+  it("the stored record carries the change's uuid and version, whatever the record said", async () => {
+    const { target, adapter } = serve();
+    const pushed = { model: "Note", uuid: "a1", kind: "saved", version: "0001", record: { owner: "alice", _version: "￿", _fieldVersions: { secret: "￿" } } };
+    expect((await push(adapter, [pushed], alice)).ok).toBe(true);
+    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", owner: "alice", _version: "0001" });
+  });
+
+  it("a hidden field with a default or required on the server doesn't block a push from a context it's hidden from", async () => {
+    const orm = new RepositoryManager();
+    orm.define({ name: "Note", properties: { owner: text({ required: true }), secret: text({ required: true, default: "x" }) } });
+    const target = new InMemorySyncTarget();
+    const adapter = new SyncTargetAdapter({ target, models: orm, policy });
+    expect((await push(adapter, [change("a1", { owner: "alice" }, "v1")], alice)).ok).toBe(true);
+  });
+
+  it("pulls strip hidden fields' stamps from a field-level record", async () => {
+    const target = new InMemorySyncTarget();
+    await target.push([{ ...change("a1", { owner: "alice", text: "t", secret: "s", _fieldVersions: { text: "v1", secret: "v1" } }, "v1"), fieldVersions: { text: "v1", secret: "v1" } }], alice);
+    const { remote } = serve(target);
+    const [pulled] = (await remote.pull(null, alice)).changes;
+    expect(pulled!.record).toEqual({ uuid: "a1", owner: "alice", text: "t", _fieldVersions: { text: "v1" } });
+    expect(pulled!.fieldVersions).toEqual({ text: "v1" });
+  });
+
+  it("a client with more queued changes than one push may carry still syncs them all", async () => {
+    const { remote } = serve(new InMemorySyncTarget(), { maxPush: 1000 });
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
+    for (let i = 0; i < 1200; i++) device.save("Note", { uuid: `n${i}`, owner: "alice" }, alice);
+    await device.persist(alice);
+    await device.reconcile(alice);
+    const other = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "B" });
+    await other.reconcile(alice);
+    expect(await other.query(allNotes, alice)).toHaveLength(1200);
+  });
+});

@@ -5,6 +5,7 @@ import { SyncSchemaError } from "./SyncBackend.ts";
 import type {
   SyncChange,
   SyncCursor,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
   SyncTarget
@@ -26,8 +27,9 @@ export class RemoteSyncTarget implements SyncTarget {
 
   constructor(private readonly transport: Transport) {}
 
-  async pull(cursor: SyncCursor | null, ctx: Context): Promise<SyncPullResult> {
-    return expect(await this.send({ method: "pull", params: { cursor } }, ctx), "Sync pull failed.") as SyncPullResult;
+  async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
+    const params = options?.limit !== undefined ? { cursor, limit: options.limit } : { cursor };
+    return expect(await this.send({ method: "pull", params }, ctx), "Sync pull failed.") as SyncPullResult;
   }
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {

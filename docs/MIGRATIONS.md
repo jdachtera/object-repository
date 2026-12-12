@@ -251,8 +251,8 @@ any data moves.
 
 ```ts
 // server
-new BackendAdapter(backend, manager.fingerprint(), commands, allowed, maxPage,
-  { schemaVersion: 7, minSupportedSchemaVersion: 5 });
+new BackendAdapter({ backend, models: manager, fingerprint: manager.fingerprint(), commands,
+  schema: { schemaVersion: 7, minSupportedSchemaVersion: 5 } });
 
 // client
 await remote.handshake(manager.fingerprint(), ctx, { schemaVersion: 6 });

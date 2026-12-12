@@ -26,6 +26,19 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
 - Mongo: `MongoIdentity.expressions` (read/write value expressions for custom `_id` types; the
   ObjectId identity uses `$toString`/`$toObjectId`), `MongoRestoreError`,
   `MongoBackendOptions.transactions`.
+- Postgres/MySQL: `patch` and `patchWhere` are atomic per record (rows locked with `SELECT … FOR
+  UPDATE` and patched in one transaction), so concurrent `inc`s all count and a `where` guard works as an
+  optimistic lock.
+- `new SyncTargetAdapter({ target, models, policy, maxChanges, maxPush })`: sync pulls and pushes
+  scoped by an `AccessPolicy` (pushes checked against the record they replace), pushed records
+  validated, pulls paged (`SyncPullResult.hasMore`, `SyncTarget.latest()`); store errors stay on the
+  server. `RemoteBackend.count()` counts on the server.
+- Field-level read authorization: `AccessPolicy.hide(model, ctx)` on `PolicyBackend` keeps fields out
+  of a context's reads, change feed, filters, sorts and writes.
+- `new BackendAdapter({ backend, models, expose, commands, maxRows })`: the server validates every
+  record a client persists against its model definitions, exposes only the models it defines, and
+  refuses a result over `maxRows` (default 10,000) instead of cutting it short. The positional
+  constructor is deprecated.
 - `DurableObjectSocketHost` in `object-repository/transport`; an optional `onEnd` callback on
   `Transport.subscribe`.
 

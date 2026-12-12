@@ -163,6 +163,8 @@ export interface SqlDialect {
   deleteByUuid(model: string): string;
   /** `DELETE … WHERE uuid IN (…)` for `count` uuids in one statement. */
   deleteMany(model: string, count: number): string;
+  /** `SELECT * … WHERE uuid IN (…) FOR UPDATE`: read `count` rows and lock them until the transaction ends. */
+  lockMany(model: string, count: number): string;
   /** `LIMIT/OFFSET` clause (numbers inlined, validated by the caller). */
   paging(limit: number | null, offset: number): string;
   /**
@@ -438,6 +440,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     },
     deleteByUuid: (m) => `DELETE FROM "${ident(m)}" WHERE uuid = $1`,
     deleteMany: (m, count) => `DELETE FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")})`,
+    lockMany: (m, count) => `SELECT * FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")}) ORDER BY uuid FOR UPDATE`,
     paging: (limit, offset) => {
       if (limit === null && offset === 0) return "";
       if (limit === null) return ` OFFSET ${pageBound(offset)}`;
@@ -510,6 +513,7 @@ export const mysqlDialect: SqlDialect = {
   },
   deleteByUuid: (m) => `DELETE FROM \`${ident(m)}\` WHERE uuid = ?`,
   deleteMany: (m, count) => `DELETE FROM \`${ident(m)}\` WHERE uuid IN (${Array.from({ length: count }, () => "?").join(", ")})`,
+  lockMany: (m, count) => `SELECT * FROM \`${ident(m)}\` WHERE uuid IN (${Array.from({ length: count }, () => "?").join(", ")}) ORDER BY uuid FOR UPDATE`,
   paging: (limit, offset) => {
     if (limit === null && offset === 0) return "";
     return ` LIMIT ${limit === null ? "18446744073709551615" : pageBound(limit)} OFFSET ${pageBound(offset)}`;

@@ -34,6 +34,7 @@ export type WireMethod =
   | "handshake"
   | "query"
   | "queryUuids"
+  | "count"
   | "aggregate"
   | "save"
   | "remove"

@@ -50,7 +50,12 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     private readonly hooks: Hooks
   ) {
     this.capabilities = inner.capabilities;
+    // The fields an access policy beneath hides (`PolicyBackend.hiddenFields`), for a `BackendAdapter` above.
+    const hidden = (inner as { hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null }).hiddenFields;
+    if (typeof hidden === "function") this.hiddenFields = (model, ctx) => hidden.call(inner, model, ctx);
   }
+
+  hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null;
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);

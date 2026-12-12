@@ -134,6 +134,11 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   }
   (wrapped as Backend & MigrationTargeting).migrationTarget = () => backend;
 
+  // The fields an access policy beneath hides, for a `BackendAdapter` above (see `PolicyBackend.hiddenFields`).
+  const hidden = (backend as { hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null }).hiddenFields;
+  if (typeof hidden === "function") {
+    (wrapped as { hiddenFields?: unknown }).hiddenFields = (model: string, ctx: Context) => hidden.call(backend, model, ctx);
+  }
   // Optional capabilities: expose each only when the inner backend has it, so push-down is preserved.
   if (isSchemaAware(backend)) {
     const inner = backend;

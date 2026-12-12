@@ -119,10 +119,23 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "textmatch":
       return compileTextMatch(node, d, columns);
     case "expr":
+      // A comparison against a number near the float range's end (`Repository.rangeGuard`'s
+      // `x * 10 <= 1.79e308`) is computed in memory: the database overflows on such arithmetic and
+      // raises where the reference just compares Infinity, and pg-mem can't parse the literal.
+      if (hasHugeLiteral(node.left) || hasHugeLiteral(node.right)) return null;
       return compileComparison(node.comparator, node.left, node.right, d, columns);
     default:
       return null; // exists / size / contains / any → scan fallback
   }
+}
+
+/** Whether a value expression holds a numeric literal past 1e300 (see the `expr` case of `compileWhere`). */
+function hasHugeLiteral(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasHugeLiteral);
+  if (typeof node !== "object" || node === null) return false;
+  const value = node as { type?: unknown; value?: unknown };
+  if (value.type === "lit" && typeof value.value === "number" && Math.abs(value.value) > 1e300) return true;
+  return Object.values(node).some(hasHugeLiteral);
 }
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */

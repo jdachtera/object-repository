@@ -92,6 +92,23 @@ export class RemoteBackend implements Backend {
     return expect(await this.send({ method: "migrationState", params: {} }, ctx)) as JournalRow[];
   }
 
+  /**
+   * Count on the server, so a count never moves the rows (and isn't refused by the server's row cap).
+   * A server older than the `count` method answers `UNSUPPORTED_METHOD`; then the rows are counted here.
+   */
+  async count(plan: QueryPlan, ctx: Context): Promise<number> {
+    if (!this.noCount) {
+      const response = await this.send({ method: "count", params: { plan } }, ctx);
+      if (response.ok) return expect(response) as number;
+      if (response.error?.code !== "UNSUPPORTED_METHOD") return expect(response) as number;
+      this.noCount = true;
+    }
+    return (await this.query(plan, ctx)).length;
+  }
+
+  /** The server doesn't know the `count` method (an older release). */
+  private noCount = false;
+
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
     const response = await this.send({ method: "queryUuids", params: { plan } }, ctx);
     return expect(response) as Uuid[];

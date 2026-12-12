@@ -84,6 +84,7 @@ export type {
   SyncTarget,
   SyncCursor,
   SyncChange,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
   ConflictPolicy

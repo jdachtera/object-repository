@@ -322,10 +322,16 @@ new RepositoryManager({
 // Row-level security by wrapping any backend:
 const secured = new PolicyBackend(new InMemoryBackend(), {
   read:  (model, ctx) => eq("owner", ctx.identity!.id),
-  write: (model, record, ctx) => record.owner === ctx.identity?.id
+  write: (model, record, ctx) => record.owner === ctx.identity?.id,
+  // field-level: hidden fields are stripped from reads and the change feed, can't be filtered or
+  // sorted by, can't be written, and keep their stored values when a record is saved back
+  hide:  (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["email", "passwordHash"] : null)
 });
 
-// Client/server — the same ORM, just a different backend:
+// Client/server — the same ORM, just a different backend. The server defines the same models and
+// serves its (secured) store; every write a client sends is validated against those models:
+const serverOrm = new RepositoryManager({ backend: secured });   // define() the models on it
+createServer(createRequestListener(new BackendAdapter({ backend: secured, models: serverOrm })));
 const remote = new RemoteBackend(new HttpTransport("http://localhost:3000"), capabilities);
 new RepositoryManager({ backend: remote });
 
@@ -337,6 +343,13 @@ await device.reconcile(ctx);
 
 The query language and model code are identical across all of these — embedded, client/server,
 and offline-sync are backend swaps, not rewrites.
+
+`BackendAdapter` checks each record a client persists the way a local `save` would build it — types,
+`required`, defaults, relation shapes, no computed or reserved fields — and refuses the write with
+`VALIDATION_FAILED` otherwise. It exposes only the models `models` defines (`expose` narrows that
+further), and refuses a result over `maxRows` (default 10,000) with `TOO_MANY_ROWS` instead of cutting
+it short, so a client pages through large results. Authorization stays a decorator on the backend
+(`PolicyBackend`); authentication sets the `ctx` the transport hands the adapter.
 
 ### Version-gated schema migrations
 
@@ -478,7 +491,7 @@ export const commands = {
     }
   })
 };
-new BackendAdapter(backend, fingerprint, commands);    // register on the server adapter
+new BackendAdapter({ backend, models: orm, commands }); // register on the server adapter
 
 // client.ts — fully typed from `typeof commands`, no codegen
 import type { commands } from "./server";

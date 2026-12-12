@@ -47,6 +47,9 @@ export class SyncSchemaError extends Error {
 export const lastWriteWins: ConflictPolicy = (local, remote) =>
   remote.version > local.version ? remote : local;
 
+/** Changes per push request: under `SyncTargetAdapter`'s default `maxPush` (1,000). */
+const PUSH_CHUNK = 500;
+
 export interface SyncBackendOptions {
   local: Backend;
   remote: SyncTarget;
@@ -283,8 +286,17 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.schemaChecked = true;
   }
 
+  /** Pull pages until the remote says nothing more follows (a server caps each pull). */
   private async pull(ctx: Context): Promise<void> {
-    const { changes, cursor } = await this.remote.pull(this.cursor, ctx);
+    for (;;) {
+      const before = this.cursor;
+      const more = await this.pullPage(ctx);
+      if (!more || this.cursor === before) return;
+    }
+  }
+
+  private async pullPage(ctx: Context): Promise<boolean> {
+    const { changes, cursor, hasMore } = await this.remote.pull(this.cursor, ctx);
     // Load every incoming change's current local record up front — one `uuid IN (…)` per model
     // instead of a query per change. Local writes here only queue (they persist after the loop), so
     // every `applyIncoming` sees the same pre-pull state whether read one-by-one or in a batch.
@@ -297,6 +309,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     this.cursor = cursor;
     if (applied > 0) await this.local.persist(ctx);
+    return hasMore === true;
   }
 
   /** Batch-load the current local record for every incoming change, keyed by `model\0uuid`. */
@@ -328,19 +341,22 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     );
     if (entries.length === 0) return;
 
-    const batch = entries.map((entry) => entry.change as unknown as SyncChange);
-    const { conflicts } = await this.remote.push(batch, ctx);
+    // In chunks a server takes (it caps one push), each dropped from the outbox once the server has it.
+    for (let i = 0; i < entries.length; i += PUSH_CHUNK) {
+      const chunk = entries.slice(i, i + PUSH_CHUNK);
+      const { conflicts } = await this.remote.push(chunk.map((entry) => entry.change as unknown as SyncChange), ctx);
 
-    // The remote rejected some in favour of a newer version — adopt it locally. (Conflicts are few,
-    // so resolving each one's local record individually is fine.)
-    for (const conflict of conflicts) {
-      await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
+      // The remote rejected some in favour of a newer version — adopt it locally. (Conflicts are few,
+      // so resolving each one's local record individually is fine.)
+      for (const conflict of conflicts) {
+        await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
+      }
+      // Drop the pushed entries (acknowledged or superseded — either way resolved).
+      for (const entry of chunk) {
+        this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
+      }
+      await this.local.persist(ctx);
     }
-    // Drop the pushed entries (acknowledged or superseded — either way resolved).
-    for (const entry of entries) {
-      this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
-    }
-    await this.local.persist(ctx);
   }
 
   /** Apply a remote change locally if the conflict policy says it wins. Returns whether it applied.

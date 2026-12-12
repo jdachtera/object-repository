@@ -74,9 +74,38 @@ and its removals after all of them. The SQL store keeps that order (runs of the 
 rather than one group per column set; MySQL's batch `UPDATE` ordered by the queue). To swap, persist
 twice through a temporary value.
 
+## 6b. The server surface — built
+
+- **The server validates what clients write.** `BackendAdapter` and `SyncTargetAdapter` take the
+  server's `RepositoryManager` as `models` and check each record as a local `save` would build it.
+  Undeclared plain fields are kept (two builds share a store during a rolling deploy); fields that
+  name a store's internals are refused. Fields hidden from the writer are neither required nor
+  defaulted: the store keeps their stored values.
+- **Oversized results are refused, not cut short.** `maxRows` (default 10,000) answers
+  `TOO_MANY_ROWS`, since a silently truncated `list()` looks complete. Counts and uuid lists aren't
+  capped; `count` became a wire method so a count never moves rows.
+- **Field-level hiding is part of the access policy** (`AccessPolicy.hide`), applied to reads, the
+  change feed, the persist result, filters and sorts (refused: they would reveal the value), writes
+  (refused) and sync. A save without a hidden field keeps its stored value. Top-level fields only.
+- **Sync uses the same policy, checked against the stored record.** A push is judged by the record it
+  replaces (`SyncTarget.latest()`), so a client can't take over a record by its uuid; the server
+  stamps pushed records with their change's uuid and version. Versions themselves stay client-chosen
+  for now (see the roadmap).
+- **Positional constructors stay, deprecated**, with their old behaviour; the options forms are the
+  restrictive ones.
+
+## 6c. Atomic patches on Postgres and MySQL — built
+
+`patch`/`patchWhere` lock the matching rows (`SELECT … FOR UPDATE`, in uuid order so overlapping
+patches can't deadlock) and apply the ops in JS with the reference's own `applyPatch`, in one
+transaction. Chosen over compiling each op to `UPDATE … SET x = x + ?`: one code path gives the
+reference's exact semantics for every op (arrays, `_extra` fields, value expressions) and still makes
+concurrent increments and optimistic locks correct. The cost is a round trip more than a compiled
+`UPDATE`.
+
 ## 7. What to build next
 
-Next: atomic `inc` and guarded patches on Postgres and MySQL, then compiling what can be compiled of
+Atomic `inc` and guarded patches on Postgres and MySQL are built. Next: compiling what can be compiled of
 a partly uncompilable condition (no full-table read), then nullable scalars and `removeWhere`. Joins
 and recursive queries come later. The wider list is in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
 

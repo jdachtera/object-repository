@@ -23,6 +23,9 @@ import type {
   IndexSpec,
   PersistResult,
   PersistedChange,
+  PatchOp,
+  PatchingBackend,
+  MultiPatchingBackend,
   RawQueryable,
   SchemaAwareBackend,
   TransactionalBackend,
@@ -35,6 +38,7 @@ import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, Wind
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
+import { applyPatch } from "../../repository/patch.ts";
 import { compileAggregate, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
 import {
   encodeValue,
@@ -136,7 +140,9 @@ export class SqlBackend
     RawQueryable<SqlRawQuery>,
     TransactionalBackend,
     MigratableBackend,
-    LeasingBackend
+    LeasingBackend,
+    PatchingBackend,
+    MultiPatchingBackend
 {
   readonly capabilities: Capabilities;
   /** Declared fields are real columns: a model's layout decides where its values are stored. */
@@ -853,7 +859,67 @@ export class SqlBackend
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
     for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensure(model);
 
-    const writes = async (exec: SqlExecutor) => {
+    const writes = (exec: SqlExecutor) => this.writeChanges(exec, saved, removed);
+    if (this.exec.transaction) await this.exec.transaction(writes);
+    else await writes(this.exec);
+
+    for (const change of saved) {
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    }
+    for (const change of removed) {
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    }
+    return { saved, removed };
+  }
+
+  /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where`, atomically per record: the matching rows are read
+   * with `SELECT … FOR UPDATE` inside a transaction, so a concurrent patch of the same row waits for
+   * this one and then sees its result — concurrent `inc`s all count, and a guard (`where`) is tested
+   * against the row as it stands once locked, so an optimistic lock lets one writer through. The ops are
+   * applied as the reference applies them (`applyPatch`), and the rows written back in the same
+   * transaction. Returns the number of records patched.
+   *
+   * The candidates are found first, without a lock; each is then tested again once locked. A record
+   * that starts to match in between is not patched — as if the patch had run just before that write.
+   * Without a transaction-capable executor the read-modify-write is not atomic.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    await this.ensure(model);
+    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    // The candidates come from a superset of `where` without its value expressions: a computed patch's
+    // range guard (`Repository.rangeGuard`) would overflow in the database (`1e308 * 10`), where the
+    // reference just leaves the row out. The exact filter is tested on the locked rows below.
+    // Locked in uuid order, in every chunk and across chunks, so two patches over overlapping rows
+    // take their locks in the same order and can't deadlock.
+    const candidates = (await this.queryUuids({ ...plan, where: withoutValueExpressions(where) }, ctx)).sort(byCodePoint);
+    if (candidates.length === 0) return 0;
+    const run = async (exec: SqlExecutor): Promise<PersistedChange[]> => {
+      const locked: JsonObject[] = [];
+      for (const chunk of chunked(candidates, MAX_BATCH_ROWS)) {
+        const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk);
+        for (const row of rows) locked.push(this.decodeRow(model, row));
+      }
+      const changes: PersistedChange[] = scan(locked, plan).map((row) => {
+        applyPatch(row, ops);
+        return { model, record: row, dirty: Object.keys(ops) };
+      });
+      if (changes.length) await this.writeChanges(exec, changes, []);
+      return changes;
+    };
+    const written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    return written.length;
+  }
+
+  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
+  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
+    {
       // Opt-in: raise a friendly UniqueConstraintError before any write, on the same executor (so it
       // sees the tx's own uncommitted rows and rolls back cleanly on a throw). The DB unique index
       // remains the real backstop for a concurrent racing insert.
@@ -880,17 +946,7 @@ export class SqlBackend
           await exec.run(this.dialect.deleteMany(model, chunk.length), chunk.map((c) => String(c.record.uuid)));
         }
       }
-    };
-    if (this.exec.transaction) await this.exec.transaction(writes);
-    else await writes(this.exec);
-
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
-    }
-    return { saved, removed };
   }
 
   discardPending(): void {
@@ -1693,4 +1749,28 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
 /** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
 function withoutCollation(dialect: SqlDialect): SqlDialect {
   return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
+}
+
+function byCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * A filter that matches at least what `node` matches, without value-expression comparisons (`expr`):
+ * each is widened to "all", and so is a `not` or an `any` around one (narrowing it would drop rows).
+ */
+function withoutValueExpressions(node: ExpressionNode): ExpressionNode {
+  const hasExpr = (n: ExpressionNode): boolean =>
+    n.type === "expr" ||
+    ((n.type === "and" || n.type === "or") && n.expressions.some(hasExpr)) ||
+    ((n.type === "not") && hasExpr(n.expression)) ||
+    (n.type === "any" && hasExpr(n.predicate));
+  if (!hasExpr(node)) return node;
+  switch (node.type) {
+    case "and":
+    case "or":
+      return { ...node, expressions: node.expressions.map(withoutValueExpressions) };
+    default:
+      return { type: "all" };
+  }
 }

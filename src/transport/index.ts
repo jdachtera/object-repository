@@ -5,6 +5,7 @@
  */
 export { RemoteBackend, SchemaMismatchError, SchemaTooOldError, SchemaTooNewError } from "./RemoteBackend.ts";
 export { BackendAdapter } from "./BackendAdapter.ts";
+export type { BackendAdapterOptions, ModelSource } from "./BackendAdapter.ts";
 export { SyncTargetAdapter } from "./SyncTargetAdapter.ts";
 export { InProcessTransport } from "./InProcessTransport.ts";
 export type { InProcessTransportOptions } from "./InProcessTransport.ts";

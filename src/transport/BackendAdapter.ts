@@ -1,5 +1,6 @@
 import {
   isAggregating,
+  isCounting,
   type Backend,
   type ChangeEvent,
   type PersistedChange,
@@ -14,6 +15,53 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
+import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
+import type { PropertyMap } from "../properties/infer.ts";
+import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
+
+/** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
+export interface ModelSource {
+  repository(model: string): { readonly properties: PropertyMap } | undefined;
+}
+
+/**
+ * How a `BackendAdapter` serves a backend over a transport. Prefer this form to the positional
+ * constructor: it exposes only the models the server defines and validates every write against them.
+ */
+export interface BackendAdapterOptions {
+  /** The store to serve — usually a `PolicyBackend` (or another decorator stack) over the real one. */
+  backend: Backend;
+  /**
+   * The server's model definitions, usually its `RepositoryManager`. Every record a client persists is
+   * checked against its model as a local `save` would build it (types, `required`, defaults, relation
+   * shapes, no computed or reserved fields) and refused with `VALIDATION_FAILED` otherwise, and only
+   * these models are reachable. Omit it only for a backend that validates on its own.
+   */
+  models: ModelSource | null;
+  /**
+   * Narrows which of the defined models a client may reach (default: all of them). Without `models`,
+   * the only list of what is exposed. Reserved models (names starting with `_`) are never reachable.
+   */
+  expose?: Iterable<string>;
+  /** Task-based RPC handlers dispatched on the `command` message (the command plane). */
+  commands?: CommandMap;
+  /**
+   * The most rows one `query`/`queryUuids` may return (default 10,000). A request whose result would be
+   * larger is refused with `TOO_MANY_ROWS` rather than cut short, so a client never mistakes a partial
+   * result for the whole one: page through larger results (`page()`, `limit`). `Infinity` lifts it.
+   */
+  maxRows?: number;
+  /** The server's schema fingerprint (`manager.fingerprint()`); enables the drift check on handshake. */
+  fingerprint?: string;
+  /** The server's declared schema versions (see the positional constructor's `schema`). */
+  schema?: SchemaVersioning;
+}
+
+const DEFAULT_MAX_ROWS = 10_000;
+
+function isOptions(value: Backend | BackendAdapterOptions): value is BackendAdapterOptions {
+  return typeof (value as Backend).query !== "function" && "backend" in value;
+}
 
 /**
  * Server side of the transport boundary (ARCHITECTURE.md §10): wraps a real `Backend`, decodes a
@@ -26,13 +74,35 @@ import { ValidationError } from "../properties/schema.ts";
  */
 export class BackendAdapter implements TransportAdapter {
   private readonly allowedModels?: ReadonlySet<string>;
+  private readonly backend: Backend;
+  private readonly schemaFingerprint?: string;
+  private readonly commands?: CommandMap;
+  private readonly maxPageSize?: number;
+  private readonly schema?: SchemaVersioning;
+  /** Refuse (rather than clamp) a result over this many rows; set by the options form. */
+  private readonly maxRows?: number;
+  /** The server's models, when writes are validated against them (the options form). */
+  private readonly models?: ModelSource;
 
+  constructor(options: BackendAdapterOptions);
+  /**
+   * @deprecated Pass a `BackendAdapterOptions` object instead: the positional form exposes every
+   * non-reserved model, returns unbounded pages unless `maxPageSize` is given, and doesn't validate writes.
+   */
   constructor(
-    private readonly backend: Backend,
+    backend: Backend,
+    schemaFingerprint?: string,
+    commands?: CommandMap,
+    allowedModels?: Iterable<string>,
+    maxPageSize?: number,
+    schema?: SchemaVersioning
+  );
+  constructor(
+    backendOrOptions: Backend | BackendAdapterOptions,
     /** The server's schema fingerprint (`manager.fingerprint()`); enables the drift check on handshake. */
-    private readonly schemaFingerprint?: string,
+    schemaFingerprint?: string,
     /** Task-based RPC handlers dispatched on the `command` message (the command plane). */
-    private readonly commands?: CommandMap,
+    commands?: CommandMap,
     /**
      * Optional allow-list of model names a client may read/write over the wire. When set, any other
      * model is rejected — the recommended defense-in-depth scoping for a public endpoint. Regardless
@@ -44,15 +114,36 @@ export class BackendAdapter implements TransportAdapter {
      * ask for an unbounded window (`paging.end` omitted) and dump a whole model in one request; when set
      * this clamps the returned window to `start + maxPageSize`. Unset = unbounded (backward-compatible).
      */
-    private readonly maxPageSize?: number,
+    maxPageSize?: number,
     /**
      * The server's declared schema versions. When the client advertises them too, compatibility is
      * judged by range instead of fingerprint equality — which is what lets a client mid-way through a
      * rolling deploy connect at all, since during a compatibility window the two ends' model
      * definitions legitimately differ.
      */
-    private readonly schema?: SchemaVersioning
+    schema?: SchemaVersioning
   ) {
+    if (isOptions(backendOrOptions)) {
+      const options = backendOrOptions;
+      this.backend = options.backend;
+      this.schemaFingerprint = options.fingerprint;
+      this.commands = options.commands;
+      this.schema = options.schema;
+      this.models = options.models ?? undefined;
+      const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
+      if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
+      this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
+      if (options.models === undefined) {
+        throw new Error("BackendAdapter: pass `models` (the server's RepositoryManager), or `models: null` for a backend that validates writes itself.");
+      }
+      this.allowedModels = options.expose ? new Set(options.expose) : undefined;
+      return;
+    }
+    this.backend = backendOrOptions;
+    this.schemaFingerprint = schemaFingerprint;
+    this.commands = commands;
+    this.maxPageSize = maxPageSize;
+    this.schema = schema;
     this.allowedModels = allowedModels ? new Set(allowedModels) : undefined;
   }
 
@@ -63,19 +154,49 @@ export class BackendAdapter implements TransportAdapter {
     };
   }
 
-  /** Clamp a returned window to `maxPageSize` so a client can't request an unbounded bulk read. */
+  /**
+   * Clamp a returned window to `maxPageSize` so a client can't request an unbounded bulk read. Under
+   * `maxRows` it asks for one row more than allowed instead, so `capped` can tell an oversized result.
+   */
   private clamp(plan: QueryPlan): QueryPlan {
+    const asked = (plan.paging ?? {}) as { start?: unknown; end?: unknown };
+    if (
+      !Number.isInteger(asked.start) ||
+      (asked.start as number) < 0 ||
+      (asked.end !== undefined && (!Number.isInteger(asked.end) || (asked.end as number) < (asked.start as number)))
+    ) {
+      throw new InvalidRequest("paging.start must be a non-negative integer, and paging.end an integer.");
+    }
+    if (this.maxRows !== undefined) {
+      const cap = plan.paging.start + this.maxRows + 1;
+      const end = plan.paging.end === undefined ? cap : Math.min(plan.paging.end, cap);
+      return { ...plan, paging: { ...plan.paging, end } };
+    }
     if (this.maxPageSize === undefined) return plan;
     const cap = plan.paging.start + this.maxPageSize;
     const end = plan.paging.end === undefined ? cap : Math.min(plan.paging.end, cap);
     return { ...plan, paging: { ...plan.paging, end } };
   }
 
-  /** Reject reserved (`_`-prefixed) models always, and anything outside the allow-list when one is set. */
+  /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
+  private capped<T>(rows: T[]): WireResponse {
+    if (this.maxRows !== undefined && rows.length > this.maxRows) {
+      return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`);
+    }
+    return ok(rows);
+  }
+
+  /**
+   * Reject reserved (`_`-prefixed) models always, anything the server's `models` don't define, and
+   * anything outside the allow-list when one is set.
+   */
   private modelAllowed(model: string): boolean {
-    if (model.startsWith("_")) return false;
+    if (typeof model !== "string" || model.startsWith("_")) return false;
+    if (this.models && !this.models.repository(model)) return false;
     return this.allowedModels ? this.allowedModels.has(model) : true;
   }
+
+  private readonly lookup: ModelLookup = (model) => this.models?.repository(model)?.properties;
 
   async handle(request: WireRequest, ctx: Context): Promise<WireResponse> {
     try {
@@ -97,28 +218,42 @@ export class BackendAdapter implements TransportAdapter {
         case "query": {
           const { plan } = request.params as unknown as { plan: QueryPlan };
           if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
-          return ok(await this.backend.query(this.clamp(plan), ctx));
+          return this.capped(await this.backend.query(this.clamp(plan), ctx));
         }
         case "queryUuids": {
           const { plan } = request.params as unknown as { plan: QueryPlan };
           if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
-          return ok(await this.backend.queryUuids(this.clamp(plan), ctx));
+          // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
+          if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
+          return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
+        }
+        case "count": {
+          const { plan } = request.params as unknown as { plan: QueryPlan };
+          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const whole = { ...plan, paging: { start: 0 } };
+          if (isCounting(this.backend)) return ok(await this.backend.count(whole, ctx));
+          return ok((await this.backend.queryUuids(whole, ctx)).length);
         }
         case "aggregate": {
           const { plan } = request.params as unknown as { plan: AggregatePlan };
           if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
           // Reduce next to the data: natively if the store compiles `GROUP BY` / `$group`, else with
           // the shared reference reducer over the filtered rows. Either way only the summary returns.
-          if (isAggregating(this.backend)) return ok(await this.backend.aggregate(plan, ctx));
+          if (isAggregating(this.backend)) return this.capped(await this.backend.aggregate(plan, ctx));
           const rows = await this.backend.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx);
-          return ok(reduceAggregatePlan(plan, rows));
+          return this.capped(reduceAggregatePlan(plan, rows));
         }
         case "persist": {
           const { saves, removes } = request.params as unknown as {
             saves: PersistedChange[];
             removes: PersistedChange[];
           };
+          if (!Array.isArray(saves) || !Array.isArray(removes)) return err("INVALID_RECORD", "persist takes arrays of saves and removes.");
           for (const change of [...saves, ...removes]) {
+            if (typeof change !== "object" || change === null) return err("INVALID_RECORD", "A change must be an object.");
+            if (change.insert !== undefined && change.insert !== "fail" && change.insert !== "ignore") {
+              return err("INVALID_RECORD", 'insert must be "fail" or "ignore".');
+            }
             if (!this.modelAllowed(change.model)) return err("FORBIDDEN_MODEL", `Model "${change.model}" is not exposed.`);
             // Every store stringifies a uuid it deletes or updates by, so `["<uuid>"]` would name a real
             // row while slipping past checks that look for a string. A save may omit it (a fresh insert).
@@ -126,8 +261,22 @@ export class BackendAdapter implements TransportAdapter {
             const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
-          for (const change of saves) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
-          for (const change of removes) this.backend.remove(change.model, change.record, ctx);
+          let checked: PersistedChange[];
+          try {
+            checked = saves.map((change) => (this.models ? this.checkSave(change, ctx) : change));
+          } catch (error) {
+            if (error instanceof ValidationError) return err("VALIDATION_FAILED", error.message);
+            throw error;
+          }
+          try {
+            for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
+            for (const change of removes) this.backend.remove(change.model, change.record, ctx);
+          } catch (error) {
+            // A save refused part-way (a PolicyBackend checks each as it is queued) leaves the ones before
+            // it queued — the next request's persist would write them under its own context.
+            this.backend.discardPending?.();
+            throw error;
+          }
           return ok(await this.backend.persist(ctx));
         }
         case "command":
@@ -138,8 +287,42 @@ export class BackendAdapter implements TransportAdapter {
           return err("UNSUPPORTED_METHOD", `Adapter cannot handle "${request.method}"`);
       }
     } catch (error) {
+      if (error instanceof InvalidRequest) return err("INVALID_REQUEST", error.message);
       return safeError("BACKEND_ERROR", error);
     }
+  }
+
+  /** A uuid query's window under `maxRows`: as asked, and well-formed. */
+  private clampedUuids(plan: QueryPlan): QueryPlan {
+    this.clamp(plan); // validates the paging
+    return plan;
+  }
+
+  /**
+   * A client's save, checked against the server's model (`validateWireRecord`) and in its canonical
+   * stored form. A field the check filled (a default) joins the `dirty` hint, so a store that writes
+   * only the changed columns writes it too; a `dirty` entry must be a field name.
+   */
+  /**
+   * Fields the backend hides from `ctx` (a `PolicyBackend`'s `hide`): the context can't set them, so
+   * the check neither requires them nor fills their defaults — the backend keeps the stored values.
+   */
+  private hiddenFrom(model: string, ctx: Context): ReadonlySet<string> | undefined {
+    const backend = this.backend as Backend & { hiddenFields?(model: string, ctx: Context): ReadonlySet<string> | null };
+    return backend.hiddenFields?.(model, ctx) ?? undefined;
+  }
+
+  private checkSave(change: PersistedChange, ctx: Context): PersistedChange {
+    const record = validateWireRecord(this.lookup, change.model, change.record, [], this.hiddenFrom(change.model, ctx));
+    if (change.dirty === undefined) return { ...change, record };
+    if (!Array.isArray(change.dirty) || change.dirty.some((name) => typeof name !== "string")) {
+      throw new ValidationError([{ message: "dirty must be a list of field names." }]);
+    }
+    const sent = change.record as Record<string, unknown>;
+    const filled = Object.keys(record).filter((name) => !(name in sent));
+    const declared = this.lookup(change.model) ?? {};
+    const dirty = [...new Set([...change.dirty, ...filled])].filter((name) => Object.prototype.hasOwnProperty.call(record, name) || Object.prototype.hasOwnProperty.call(declared, name));
+    return { ...change, record, dirty };
   }
 
   /**
@@ -201,6 +384,9 @@ export class BackendAdapter implements TransportAdapter {
   }
 }
 
+/** A malformed request: the client's mistake, answered as such. */
+class InvalidRequest extends Error {}
+
 function ok(result: unknown): WireResponse {
   return { ok: true, result: result as WireResponse["result"] };
 }
@@ -217,5 +403,7 @@ function err(code: string, message: string): WireResponse {
  */
 function safeError(code: string, error: unknown): WireResponse {
   if (error instanceof ValidationError) return err(code, error.message);
+  // A refusal by the access policy is the client's answer, not an internal failure.
+  if (error instanceof PolicyError) return err("FORBIDDEN", error.message);
   return err(code, "An internal error occurred.");
 }

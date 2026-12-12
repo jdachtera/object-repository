@@ -43,10 +43,11 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
   with one reference executor, expand/contract phases behind `minSupportedSchemaVersion`, rename
   windows, `orm.plan()`, a compare-and-set lease, resumable phases, client/server schema-version
   negotiation. Covered by conformance, property-based and crash-injection tests on every engine.
-- **Sync and transport.** HTTP and WebSocket transports, `BackendAdapter`, `RemoteBackend` with a
+- **Sync and transport.** HTTP and WebSocket transports, `BackendAdapter` (validates every client
+  write against the server's models, exposes only those, refuses oversized results), `RemoteBackend` with a
   change feed, offline-first `SyncBackend` (HLC, tombstones, durable outbox, optional field-level
   merge), a durable `BackendSyncTarget`, `DurableObjectSocketHost`, row-level `PolicyBackend`,
-  `HooksBackend`, `observe()`, the command plane with middleware, `liveQuery` with predicate-scoped
+  field-level hiding (`AccessPolicy.hide`), sync scoped by the same policy (`SyncTargetAdapter`), `HooksBackend`, `observe()`, the command plane with middleware, `liveQuery` with predicate-scoped
   invalidation.
 - **Moving data.** `copyBackend` (paged bulk copy between any two stores), `multiWriteBackend`
   (dual writes for a cutover), `defineFactory` for seed data.
@@ -57,22 +58,11 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
 
 ### Security of the server surface
 
-The server side of the transport assumes a trusted client more than it should. These come first.
+Writes from the wire are validated, reads can hide fields, and sync is scoped by the same policy. What
+is left is guidance.
 
-- [ ] **Validate writes that arrive over the wire (M).** `BackendAdapter` hands a client's `save` /
-      `patch` / `upsert` records to the backend as sent. A server should decode and validate them
-      against the model (types, `required`, `text()` NUL refusal, unknown fields) exactly as a local
-      `Repository` write does, and refuse the rest with a typed error.
-- [ ] **Field-level read authorization (M).** `PolicyBackend` scopes rows; there is no way to hide a
-      field (a password hash, an email) from some callers, on reads, the change feed and sync pulls.
-- [ ] **Sync authorization and limits (L).** `SyncTargetAdapter` serves every model's changelog to any
-      caller: pulls are not scoped by the caller's policy, are not paginated or chunked, and a
-      `SyncTarget` has no hook to accept or refuse a pushed change. Errors can carry server detail to
-      the client.
-- [ ] **Safer transport defaults (S).** `BackendAdapter` exposes every non-reserved model and returns
-      unbounded pages unless `allowedModels` and `maxPageSize` are passed, and it takes them as
-      positional arguments that are easy to misorder. Move them to an options object, make the
-      defaults restrictive, and document them in a deployment/security guide.
+- [ ] **A deployment and security guide (S).** How to put authentication, `PolicyBackend`, the
+      adapter's `models`/`expose`/`maxRows`, and migrations together for a public endpoint.
 
 ### Errors and diagnostics
 
@@ -91,11 +81,15 @@ The server side of the transport assumes a trusted client more than it should. T
       request opens a new socket, and the changes made in between are never delivered: there is no
       heartbeat, no reconnect with backoff and no resume from the last seen change. `HttpTransport`
       has no timeout, custom headers (auth) or retry options.
-- [ ] **Wire protocol completeness (M).** `patch`, `upsert`, `count` and windowed queries are not
-      wire operations (the protocol has `query`, `queryUuids`, `aggregate`, `persist`, `command`), so
+- [ ] **Wire protocol completeness (M).** `patch`, `upsert` and windowed queries are not wire
+      operations (the protocol has `query`, `queryUuids`, `count`, `aggregate`, `persist`, `command`), so
       over a transport they fall back to read-then-write or to the reference on the client. Add them, with capability negotiation in the handshake.
 - [ ] **A WHATWG `fetch` handler (S).** Today the HTTP server is a Node request listener; Workers,
       Deno, Bun and edge runtimes need `(Request) => Promise<Response>`.
+- [ ] **Sync refusals and versions (M).** A change the server refuses fails the whole `reconcile` and
+      stays in the outbox, blocking that device's sync; it needs a per-change rejection the client can
+      resolve or discard. Versions are client-chosen HLC stamps, so a writer can push one that outranks
+      later changes; the server should assign or bound them.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
       (several processes need a shared sequence), and the changelog is never compacted.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
@@ -119,9 +113,9 @@ The server side of the transport assumes a trusted client more than it should. T
 ### Queries and storage
 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 23
-      gaps from the ten fixtures. In order ([DECISIONS.md](DECISIONS.md) §7): atomic `inc` and
-      guarded patches on Postgres/MySQL (concurrent writers lose increments today), compiling the
-      compilable part of a partly uncompilable condition, nullable scalars, `removeWhere`. Joins and
+      gaps from the ten fixtures. In order ([DECISIONS.md](DECISIONS.md) §7): compiling the
+      compilable part of a partly uncompilable condition, nullable scalars, `removeWhere`, and atomic
+      `inc` on IndexedDB and in memory (Postgres, MySQL, SQLite and Mongo have it). Joins and
       recursive queries come later.
 - [ ] **Deeper push-down on Postgres/MySQL (M).** `exists`, array-of-object filters (`any`, `size`),
       comparators on nested JSON paths, and JSON paths into declared `json()` columns still scan on

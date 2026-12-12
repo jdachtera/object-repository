@@ -10,8 +10,12 @@ import type { SchemaAdvertisement, SchemaCompatibility } from "./schema.ts";
  * `Backend`, but `SyncTarget` is the minimum a `SyncBackend` needs from its remote.
  */
 export interface SyncTarget<_T = JsonObject> {
-  /** Pull changes the client has not seen yet, identified by an opaque cursor/checkpoint. */
-  pull(cursor: SyncCursor | null, ctx: Context): Promise<SyncPullResult>;
+  /**
+   * Pull changes the client has not seen yet, identified by an opaque cursor/checkpoint. A target that
+   * honours `options.limit` returns at most that many changes and sets `hasMore` when more follow; the
+   * client pulls again from the returned cursor until `hasMore` is false.
+   */
+  pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult>;
 
   /** Push the client's queued local changes. Idempotent: replays upsert by uuid (§9). */
   push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult>;
@@ -25,6 +29,18 @@ export interface SyncTarget<_T = JsonObject> {
    * understands, which is the failure mode this exists to turn into a clear error.
    */
   handshake?(client: SchemaAdvertisement, ctx: Context): Promise<SchemaCompatibility>;
+
+  /**
+   * The change that currently stands for a record (the highest version), or `null`. Optional; a
+   * `SyncTargetAdapter` with an access policy needs it, to authorize a push against the record it
+   * replaces rather than against what the client claims.
+   */
+  latest?(model: string, uuid: Uuid, ctx: Context): Promise<SyncChange | null>;
+}
+
+export interface SyncPullOptions {
+  /** The most changes to return; the rest follow on the next pull (`SyncPullResult.hasMore`). */
+  limit?: number;
 }
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */
@@ -50,6 +66,8 @@ export interface SyncPullResult {
   changes: SyncChange[];
   /** Cursor to pass to the next `pull`. */
   cursor: SyncCursor;
+  /** More changes follow the returned cursor (the pull was cut at `SyncPullOptions.limit`). */
+  hasMore?: boolean;
 }
 
 export interface SyncPushResult {

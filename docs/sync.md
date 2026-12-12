@@ -23,7 +23,7 @@ Four pieces, all shipped:
 ## Server
 
 ```ts
-import { RepositoryManager } from "object-repository";
+import { RepositoryManager, text, eq } from "object-repository";
 import { SQLiteBackend } from "object-repository/sqlite";               // or object-repository/postgres, object-repository/mongo …
 import { BackendSyncTarget } from "object-repository/sync";
 import { SyncTargetAdapter } from "object-repository/transport";
@@ -34,7 +34,21 @@ import { createServer } from "node:http";
 const store = new SQLiteBackend(db);
 const target = new BackendSyncTarget(store);            // durable hub
 
-const listener = createRequestListener(new SyncTargetAdapter(target), {
+// The same model definitions the clients use: pushed records are validated against them.
+const models = new RepositoryManager();
+models.define({ name: "Note", properties: { owner: text({ required: true }), text: text() } });
+
+const adapter = new SyncTargetAdapter({
+  target,
+  models,
+  policy: {                                             // the same rules as PolicyBackend's
+    read: (model, ctx) => eq("owner", ctx.identity!.id),               // pull only your own records
+    write: (model, record, ctx) => record.owner === ctx.identity?.id,  // checked on what's replaced, too
+    hide: (model, ctx) => (isAdmin(ctx) ? null : ["internalNotes"])
+  },
+  maxChanges: 1_000                                     // per pull; the client pulls again for the rest
+});
+const listener = createRequestListener(adapter, {
   context: (req) => authenticate(req),                  // → the Context every pull/push runs under
 });
 createServer(listener).listen(8080);
@@ -81,5 +95,20 @@ fields of one record both survive) — it must be uniform across the deployment.
 - **Transport.** `pull`/`push` are request/response, so `HttpTransport` is the natural fit; reconcile is
   client-driven (poll / on-reconnect). A server→client *push* of new changes (so clients reconcile the
   instant a peer writes) would ride the WebSocket change feed — not wired into the sync path yet.
-- **Auth.** Authenticated via the `Context` the transport supplies; wrap the target for per-request
-  authorization the same way you'd wrap a backend with `PolicyBackend`.
+- **Auth.** Authenticated via the `Context` the transport supplies, authorized by the adapter's
+  `policy`. A pull leaves out changes whose record the caller can't `read` (a removal carries no
+  record and passes: it reveals only a uuid) and strips `hide`'s fields. A push is refused unless every
+  change passes `write`, and so does the record it replaces (the adapter reads it with the target's
+  `latest()`), so a client can't take over someone else's record by pushing under its uuid. A pushed
+  record without its hidden fields keeps their stored values; one that sets them is refused. A record
+  that stops matching the read filter (its owner changed) stays on the clients that had it.
+- **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
+  keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes;
+  `SyncBackend` pushes its outbox 500 at a time. A refused push fails the whole `reconcile`, and the
+  outbox keeps the change: there is no per-change rejection or discard yet, so one change the policy
+  refuses (a record transferred away while a device edited it offline) blocks that device's sync.
+- **Versions are the client's.** The server stamps a pushed record with its change's `version`, but
+  the version itself is chosen by the client's clock: a client can push a version that outranks every
+  later one for a record it may write. Server-assigned versions are not built.
+- **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
+  Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).
