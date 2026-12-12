@@ -74,6 +74,8 @@ describe("BackendAdapter options form: writes are validated against the server's
     ["a dotted field name", { uuid: "p1", title: "x", "meta.secret": 1 }],
     ["an operator-like field name", { uuid: "p1", title: "x", $where: "1" }],
     ["the sync layer's bookkeeping", { uuid: "p1", title: "x", _version: "9" }],
+    ["a field named after an Object.prototype method", { uuid: "p1", title: "x", hasOwnProperty: 1 }],
+    ["a constructor field", { uuid: "p1", title: "x", constructor: "x" }],
     ["a uuid that isn't a string", { uuid: ["p1"], title: "x" }],
     ["a record that isn't an object", ["p1"]]
   ])("refuses %s with VALIDATION_FAILED and writes nothing", async (_label, record) => {

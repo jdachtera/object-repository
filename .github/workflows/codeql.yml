@@ -18,4 +18,11 @@ jobs:
         with:
           languages: javascript-typescript
           queries: security-extended
+          # Scan what ships. Tests and the application fixtures model other apps' schemas (Nextcloud's
+          # md5 path hashes, for one) and would only raise alerts about code no one runs in production.
+          config: |
+            paths-ignore:
+              - "src/fixtures/**"
+              - "src/testing/**"
+              - "**/*.test.ts"
       - uses: github/codeql-action/analyze@v3

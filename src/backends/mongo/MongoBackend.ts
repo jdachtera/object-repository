@@ -1347,19 +1347,21 @@ function findOptions(plan: QueryPlan, identity: MongoIdentity): MongoFindOptions
     // nothing — as the reference and SQL's ORDER BY have it, and as `page()`'s keyset seek assumes when it
     // appends `uuid` to a sort already holding it. A document's later key would keep the first one's
     // position but take its own direction, so each stored field is set once, by its first occurrence.
-    const sort: Record<string, 1 | -1> = {};
+    // Built with `Object.fromEntries`: a field name from the query becomes an own key, whatever it is.
+    const sort = new Map<string, 1 | -1>();
     for (const key of plan.order) {
       const field = key.property === "uuid" ? identity.field : key.property;
-      if (!(field in sort)) sort[field] = key.descending ? -1 : 1;
+      if (!sort.has(field)) sort.set(field, key.descending ? -1 : 1);
     }
-    options.sort = sort;
+    options.sort = Object.fromEntries(sort);
   }
   if (plan.paging.start > 0) options.skip = plan.paging.start;
   if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
   if (plan.project) {
     // Keep the key field so `fromStored` can recover `uuid`: `_id` when that's the key, else drop `_id`.
-    options.projection = identity.field === "uuid" ? { _id: 0, uuid: 1 } : { _id: 1 };
-    for (const field of plan.project) if (field !== "uuid") options.projection[field] = 1;
+    const keep: [string, 0 | 1][] = identity.field === "uuid" ? [["_id", 0], ["uuid", 1]] : [["_id", 1]];
+    for (const field of plan.project) if (field !== "uuid") keep.push([field, 1]);
+    options.projection = Object.fromEntries(keep);
   }
   return options;
 }

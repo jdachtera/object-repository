@@ -38,7 +38,8 @@ function isPlainObject(value: unknown): value is JsonObject {
  *   relation holds records of the target model, checked the same way;
  * - a computed field is refused (it is never stored);
  * - a field the model doesn't declare is kept, as a local save keeps it (two builds can share a store),
- *   unless it names a store's internals or can't be a plain field name (`.`, a leading `$` or `_`, NUL).
+ *   unless it names a store's internals or can't be a plain field name (`.`, a leading `$` or `_`, NUL,
+ *   or a name `Object.prototype` defines, such as `constructor` or `toString`).
  */
 export function validateWireRecord(
   lookup: ModelLookup,
@@ -52,6 +53,9 @@ export function validateWireRecord(
   if (!properties) refuse(model, path, "this model is not defined on the server.");
   if (!isPlainObject(record)) refuse(model, path, "a record must be an object.");
   const out: JsonObject = {};
+  // Fields the model doesn't declare: kept apart and turned into an object with `Object.fromEntries`,
+  // which defines each key as an own property, so no client-chosen name ever runs a prototype setter.
+  const undeclared: [string, JsonValue][] = [];
   // canonical field → the legacy field mirroring it in an open rename window (either satisfies `required`)
   const legacyOf = new Map<string, string>();
   for (const [name, property] of Object.entries(properties) as [string, AnyProperty][]) {
@@ -65,11 +69,19 @@ export function validateWireRecord(
       out.uuid = value;
       continue;
     }
-    if (key in properties) continue; // checked below
-    if (STORE_KEYS.has(key) || key.startsWith("_") || key.startsWith("$") || key.includes(".") || key.includes("\u0000") || key === "") {
+    if (Object.prototype.hasOwnProperty.call(properties, key)) continue; // declared: checked below
+    if (
+      STORE_KEYS.has(key) ||
+      key.startsWith("_") ||
+      key.startsWith("$") ||
+      key.includes(".") ||
+      key.includes("\u0000") ||
+      key === "" ||
+      key in Object.prototype // `constructor`, `toString`, `hasOwnProperty`, …: it would shadow a method
+    ) {
       refuse(model, [...path, key], "this field name is reserved or can't be written.");
     }
-    out[key] = value as JsonValue;
+    undeclared.push([key, value as JsonValue]);
   }
   for (const [name, property] of Object.entries(properties) as [string, AnyProperty][]) {
     const at = [...path, name];
@@ -115,7 +127,7 @@ export function validateWireRecord(
         break;
     }
   }
-  return out;
+  return { ...Object.fromEntries(undeclared), ...out };
 }
 
 /** Decode, validate and re-encode one stored scalar; any failure is the client's input, refused. */
