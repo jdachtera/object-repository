@@ -423,14 +423,17 @@ counters.queueCreate({ uuid: "c2" });  // batch with other writes, then `await c
 
 // conditional patch: applies only if the guard also holds; resolves null (writing nothing) otherwise
 const updated = await wallets.patch(id, { used: inc(n) }, { where: lte("used", cap - n) });
+
+// delete by filter, in one persist (a soft-delete model stamps the marker unless { hard: true })
+const removed = await sessions.removeWhere(lt("expiresAt", Date.now()));
 ```
 
 - **`create` / `queueCreate` with `onConflict`** (`"fail"` default throws on an existing uuid; `"ignore"`
   resolves `{ inserted: false }`). Only backends with `capabilities.insertOnly` support it: **in-memory
   and SQLite/D1**. Mongo, Postgres/MySQL, IndexedDB, `SyncBackend` and `MultiWriteBackend` would overwrite
   on conflict, so `create` **throws** there; use `save` or `upsert` instead.
-- **Conditional `patch(uuid, spec, { where })`** is atomic (guard and write are one `UPDATE ... WHERE`)
-  only on backends with `patchMany`, and only as long as each computed op's result is provably valid for
+- **Conditional `patch(uuid, spec, { where })`** is atomic (guard and write in one statement, or on
+  rows locked for the write) on SQLite, Mongo, Postgres and MySQL, as long as each computed op's result is provably valid for
   its field's built-in type (integer arithmetic into `integer()`, arithmetic into `float()`, text into
   `text()`). Other computed writes, and every patch elsewhere, are read-then-write: correct, but not atomic
   against another writer.

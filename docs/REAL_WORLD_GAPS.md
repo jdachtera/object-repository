@@ -33,7 +33,7 @@ production.
 
 | Gap | Apps | What it would take |
 |---|---|---|
-| **Delete by filter.** There is `patchWhere` but no `removeWhere`, and relations have no cascades. | 8 of 10 | 1–2 days for `removeWhere`; 1–2 weeks for `ON DELETE CASCADE / SET NULL` on relations. |
+| **Cascades on relations.** `removeWhere` deletes by filter, but removing a record leaves the records that reference it as they are. | 8 of 10 | 1–2 weeks for `ON DELETE CASCADE / SET NULL` on relations. |
 | **Sequences and increment-and-return.** No auto-increment, no `UPDATE … RETURNING`, no row lock. | 6 of 10 | 2–3 weeks, after atomic patch: `patch(…, { returning })` from the same statement, plus a `sequence()` helper. |
 | **Case-insensitive equality, unique keys and ordering.** No `lower()`, no expression index. | 9 of 10 | 1–2 days for an ASCII `lower()`/`upper()` value expression; 1–2 weeks for case-insensitive unique keys (a maintained shadow column). |
 | **Sort by an expression, and choosing where NULLs go.** `sort()` takes field names only, and NULLs always sort first ascending. | 7 of 10 | About 1–1.5 weeks, including keyset paging over expressions. |
@@ -71,6 +71,8 @@ Three fixture findings were expressible with what exists, and the fixtures label
 
 ## Built since
 
+- **Delete by filter** (8 of 10). `removeWhere(filter)` removes every matching record in one persist,
+  through relation filters; on a soft-delete model it stamps the marker unless `{ hard: true }`.
 - **Nullable scalars** (osTicket, Zammad, Ghost, Mastodon). `nullable(date())`, `nullable(text())`
   and so on take `null` as a value, typed `T | null`, read back as `null` on every engine.
 - **One uncompilable condition no longer makes a SQL query read the whole table** (Nextcloud). On

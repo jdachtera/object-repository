@@ -810,6 +810,31 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * Remove every record matching `filter` — `removeWhere(lt("expiresAt", now))` — and resolve how many
+   * were removed. `filter` is preprocessed as for `patchWhere` (relation filters, renamed fields), the
+   * matching records are found, and their removals go out in one `persist`: one transaction on the
+   * stores that have them, so either all are removed or none. On a soft-delete model this stamps the
+   * marker on the matching live records, as `remove()` does; `{ hard: true }` deletes them (soft-deleted
+   * ones included). Applied immediately, like `patchWhere`.
+   */
+  async removeWhere(filter: Expression, options?: { hard?: boolean }): Promise<number> {
+    this.assertImmediateWriteAllowed("removeWhere()");
+    if (this.softDelete && !options?.hard) {
+      const live = and(filter, isNull(this.softDelete.field));
+      return this.patchWhere(live, { [this.softDelete.field]: new Date() } as unknown as PatchSpecFor<InferModel<P>>);
+    }
+    if (this.mirrors.size > 0) await this.windows?.ready;
+    const pre = await this.preprocessWhere(filter.serialize());
+    pre.node = substituteNode(pre.node, this.mirrors);
+    const uuids = await this.backend.queryUuids({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } }, this.ctx);
+    if (uuids.length === 0) return 0;
+    for (const uuid of uuids) this.backend.remove(this.modelName, { uuid }, this.ctx);
+    const result = await this.flush();
+    this.cache.invalidateResults();
+    return result.removed.filter((change) => change.model === this.modelName).length || uuids.length;
+  }
+
+  /**
    * Atomically mutate every record matching `filter` — `patchWhere(lt("stock", 1), { status: set("oos") })`.
    * Uses the backend's native set-update (`updateMany` / SQL `UPDATE ... WHERE`) when available, else
    * falls back to query-then-write. Returns the number of records the store actually changed. `filter` is preprocessed so
