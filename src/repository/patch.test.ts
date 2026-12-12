@@ -8,6 +8,7 @@ import { inc, mul, set, unset, push, addToSet, pull } from "./patch.js";
 import { eq, exists, gt, lte, field, mul as mulExpr, cond, cmp } from "../expressions/index.js";
 import { text, integer, array } from "../properties/factories.js";
 import type { Backend } from "../core/Backend.js";
+import type { JsonValue } from "../core/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -70,6 +71,27 @@ function runSuite(name: string, makeBackend: () => Backend) {
 
       const [reloaded] = await users.all().list();
       expect(reloaded!.tags).toEqual(["b", "d"]);
+    });
+
+    it("push / addToSet / pull keep objects, arrays, booleans and nulls as they are", async () => {
+      const orm = new RepositoryManager({ backend: makeBackend() });
+      const carts = orm.define({ name: "Cart", properties: { name: text(), items: array<JsonValue>() } });
+      const cart = carts.createInstance({ name: "x", items: [{ sku: "a", q: 1 }, true] });
+      carts.save(cart);
+      await carts.persist();
+
+      expect((await carts.patch(cart.uuid, { items: push({ sku: "b", q: 2 }, [1, 2], false, null) }))!.items).toEqual([
+        { sku: "a", q: 1 }, true, { sku: "b", q: 2 }, [1, 2], false, null
+      ]);
+      // `true` is not `1`; a value given twice is added once; an existing object or null isn't added again
+      expect((await carts.patch(cart.uuid, { items: addToSet(1, 1, { sku: "a", q: 1 }, null, "true") }))!.items).toEqual([
+        { sku: "a", q: 1 }, true, { sku: "b", q: 2 }, [1, 2], false, null, 1, "true"
+      ]);
+      expect((await carts.patch(cart.uuid, { items: pull({ sku: "a", q: 1 }, null, true, [1, 2]) }))!.items).toEqual([
+        { sku: "b", q: 2 }, false, 1, "true"
+      ]);
+      const [reloaded] = await carts.all().list();
+      expect(reloaded!.items).toEqual([{ sku: "b", q: 2 }, false, 1, "true"]);
     });
 
     it("push onto a missing array field starts a new array", async () => {

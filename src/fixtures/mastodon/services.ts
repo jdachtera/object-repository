@@ -557,9 +557,4 @@ export function pair(accountId: string, targetId: string) {
   return and(eq("account_id", accountId), eq("target_account_id", targetId));
 }
 
-/** `account_id = a AND target_account_id = b` OR the reverse — used by BlockService. */
-export function eitherWay(a: string, b: string) {
-  return or(pair(a, b), pair(b, a));
-}
-
 export { sid };

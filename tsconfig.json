@@ -17,16 +17,6 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": [
-    "src/index.ts",
-    "src/core/**/*.ts",
-    "src/properties/**/*.ts",
-    "src/expressions/**/*.ts",
-    "src/backends/**/*.ts",
-    "src/migrations/**/*.ts",
-    "src/repository/**/*.ts",
-    "src/transport/**/*.ts",
-    "src/sync/**/*.ts",
-    "src/compat/**/*.ts"
-  ]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/fixtures/**"]
 }

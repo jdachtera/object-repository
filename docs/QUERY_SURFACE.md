@@ -10,28 +10,11 @@ ORM and replayed as tests.
 - Provisioning: [`provisioning.test.ts`](../src/fixtures/shop/provisioning.test.ts) — define + build tables/indexes on InMemory and SQLite.
 - Query battery: [`surface.test.ts`](../src/fixtures/shop/surface.test.ts) — representative query/update/aggregation shapes, each labelled SUPPORTED or GAP. **The GAP tests are green** (they pin the current boundary), so implementing a feature flips its test — the file doubles as a TODO ledger.
 
-## Bugs found and fixed during the port
-
-1. **Index names with non-identifier characters crashed provisioning.** The compound index on
-   `wishlistItems` is named `productId-customerId`; both SQL backends fed that straight into a bare SQL
-   identifier and threw `Invalid SQL identifier`. Fixed by folding non-`[A-Za-z0-9_]` to `_`
-   (`SqlBackend` + `SQLiteBackend`).
-2. **`Date` filter comparands stopped matching** (a regression from the null/type-parity work). A
-   `date()` field stores epoch-ms, but a filter like `{ createdAt: { $gte: new Date(...) } }` passed a
-   `Date` object; the new type-exact comparison treats `number` vs `Date` as unordered → no match.
-   Fixed by normalising a `Date` comparand to `.getTime()` at AST construction, so every backend and
-   the reference compare the same numeric form. (`Date` was never a valid `JsonValue` in the AST
-   anyway.)
-3. **A comparand of the wrong JSON type** (`eq("count", "5")` on an `integer()`) was coerced by the SQL
-   engines and matched type-exactly by the reference. `preprocessWhere` now folds it to the reference's
-   answer before the query reaches a store: `=`, ordering and `between` match nothing, `!=` matches every
-   row, and mistyped `inList`/`notInList` members are dropped. The builders' types accept a `Date`
-   (`Comparand`).
-
 ## Supported — the app's bread-and-butter runs unchanged
 
-Through the Mongo compat facade (`mongoCollection`) and native builders, verified cross-backend
-(InMemory ⇄ SQLite) where it matters:
+Through the Mongo compat facade (`mongoCollection`) and native builders. This battery checks the
+reference against SQLite (InMemory ⇄ SQLite); the ten application fixtures in
+[REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md) run the same kinds of operations on every engine:
 
 - **Filters:** equality, `$or`/`$and`/`$nor`, `$in`/`$nin`, `$ne`, `$gt/$gte/$lt/$lte`, `$exists`,
   `$size`, `$all`, `$elemMatch` (with a field sub-filter), `$not`, anchored literal `$regex` →
@@ -44,10 +27,12 @@ Through the Mongo compat facade (`mongoCollection`) and native builders, verifie
   stages — pushed down onto the query builder before a `$group`, applied in-memory over the grouped
   rows after one.
 - **Pagination:** keyset/cursor (`page()`), skip/limit.
-- **Schema:** unique / compound / TTL / partial / text index declarations; nested dotted index paths
-  on SQLite; discriminated-union subdocuments modeled natively via `embedded()`.
+- **Schema:** unique / compound / TTL / partial / text index declarations; indexes over dotted paths
+  into `embedded()` (on Postgres a `jsonb` expression index, on MySQL a functional key part, on SQLite
+  a `json_extract` index), unique ones enforced on every engine; discriminated-union subdocuments
+  modeled natively via `embedded()`.
 - **Distinct counts** (`countDistinct` — the portable `$size` of `$addToSet`): unique-customers-per-
-  bucket, the single most-used analytics reducer, now native and push-downable (`COUNT(DISTINCT)` on
+  bucket, the single most-used analytics reducer, native and push-downable (`COUNT(DISTINCT)` on
   SQL, `$addToSet`+size on Mongo). Verified on live Postgres.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")` — DST-aware on
   the in-memory reference and Postgres/MySQL (which reduce date parts in memory) and pushed down
@@ -60,10 +45,10 @@ Through the Mongo compat facade (`mongoCollection`) and native builders, verifie
 ## Gaps — what's still missing (ranked by how much an analytics-heavy app leans on it)
 
 ### 1. Aggregation beyond `$match`/`$group` (the analytics surface) — biggest gap
-The facade's `aggregate()` now handles `$match`, `$group`, and the windowing stages
+The facade's `aggregate()` handles `$match`, `$group`, and the windowing stages
 `$sort`/`$skip`/`$limit`/`$count` (pushed down before a `$group`, applied in-memory after one);
 everything else throws `Unsupported aggregate stage`. The reducer/expression gaps (distinct counts,
-timezone date parts) are now closed natively — see the Supported list. What remains are the
+timezone date parts) are closed natively — see the Supported list. What remains are the
 document-reshaping and relational stages: `$lookup` (incl. `let`+`pipeline`+`$expr` self-joins),
 `$facet`, `$unwind`, `$project`/`$addFields` stages, `$merge`, and a few expression operators
 (`$toString`/`$toDouble`, `$indexOfArray`). Window functions (`$setWindowFields`+`$rank`) are native via
@@ -72,7 +57,7 @@ document-reshaping and relational stages: `$lookup` (incl. `let`+`pipeline`+`$ex
 expression surface. This is the largest area a Mongo-heavy analytics app can't port as-is.
 
 ### 2. Implicit array-element semantics — CLOSED ✅
-Mongo's `{ tags: 'vip' }` matches a document whose `tags` **array contains** `'vip'`. Now handled: a
+Mongo's `{ tags: 'vip' }` matches a document whose `tags` **array contains** `'vip'`. Handled: a
 scalar `eq`/`!=` against a declared `array()` field is schema-rewritten to a membership (`contains`)
 check in `preprocessWhere` (benefits native queries and the Mongo facade; scalar fields untouched, so
 their equality still pushes down). `$in`/`$nin` on an `array()` field mean the `or` of the member
@@ -101,15 +86,18 @@ IndexedDB, Postgres and MySQL find no such field there. Use `any("doc.items", eq
 element".
 
 ### 5. Update operators the facade rejects
-`$pullAll`, `$currentDate`, and `$pull` with a `{ $in: [...] }` condition are now supported (see the
+`$pullAll`, `$currentDate`, and `$pull` with a `{ $in: [...] }` condition are supported (see the
 Supported list). Still open: positional `$` updates and dot-path `$set` into nested docs. Also: an
 upsert's **insert** path seeds only from equality + `$set` + `$setOnInsert`, so `$inc`/`$push` are
 dropped on first insert (the stock-counter `{ $inc, $setOnInsert }` pattern).
 
 ### 6. `$push`/`$pull` on object-element arrays
-The array patch ops only operate on a native `array()` column, which holds **scalars only**. Arrays of
-objects (`orders.items`) must be `json()`, which the ops can't touch — attempting a `$push` corrupts the
-blob. **Needs:** array patch ops over JSON arrays, or an object-array property type.
+`array()` takes any JSON element, objects included (`array<{ sku: string; quantity: number }>()`), and
+`any("items", eq("sku", …))` filters into them. `push`/`addToSet`/`pull` of object, array, boolean
+and null elements give the reference's result on every engine: read-modify-write on Postgres, MySQL
+and IndexedDB, a native `json_each` rebuild on SQLite/D1, and `$push`/`$addToSet`/`$pullAll` on Mongo.
+A field declared `json()` (as `orders.items` is in
+this fixture) is an opaque string the array ops can't touch.
 
 ### 7. Filter operators not mapped
 `$type` (polymorphic field discrimination, mixed `_id` types), `$mod`, non-literal/diacritic `$regex`
@@ -130,8 +118,13 @@ blob. **Needs:** array patch ops over JSON arrays, or an object-array property t
 
 ## Takeaway
 
-The **entity/CRUD + simple-aggregate surface ports cleanly** and runs identically across backends. The
-distance to "drop-in for a Mongo app" is dominated by **(1) the rich aggregation pipeline** and, for
-write-heavy correctness, **(3) queryable nested documents** and **(2) implicit array semantics**. Those
-three are where to invest next; the rest are smaller, well-scoped operator additions tracked by the
-green GAP tests.
+The **entity/CRUD + simple-aggregate surface ports cleanly** and runs identically across backends;
+implicit array semantics and nested filters (§2, §3) are closed. What is still open:
+
+- **The rich aggregation pipeline (§1)** — `$lookup`, `$facet`, `$unwind`, reshaping stages, and
+  `$setWindowFields` through the facade. This dominates the distance to "drop-in for a Mongo app".
+- **Updates into nested documents and arrays (§3, §5, §6)** — dotted-path and positional `$` updates,
+  and `$inc`/`$push` on an upsert's insert.
+- **Array-of-subdocs paths through `embedded()` (§4)**, where Mongo still differs from the other engines.
+- Smaller, well-scoped items: the unmapped filter operators (§7), TTL sweeping off Mongo, `_id` mapping
+  in the facade, and interactive transactions on Mongo (§8). The green GAP tests track them.

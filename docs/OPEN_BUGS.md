@@ -1,7 +1,11 @@
 # Open bugs
 
-These were found by an independent review of the fix release in this branch (the commits after `19579fc`, which fixed the bugs the [application fixtures](../src/fixtures/) found). Each area was read by one reviewer and then re-checked by a second agent that tried to refute every finding and reproduced it itself. Only the findings that survived are listed. Fixed entries are removed.
+No bugs are open.
 
-"New" says whether the fix release introduced the bug (a regression or a broken new feature) or it was already there. The design choices the fixed bugs needed are recorded in [DECISIONS.md](DECISIONS.md).
+When a bug is found, list it here with a short description, the engines it affects, and a failing test
+(`it.fails` in the suite, so the build stays green and the fix flips it). Remove the entry when it is
+fixed; the fix's behaviour change, if any, goes into [UPGRADING.md](UPGRADING.md), and a design
+question it raises into [DECISIONS.md](DECISIONS.md).
 
-No bugs are open. Every finding of the review has been fixed; each fix has a regression test in the suite, and the behaviour changes are in [UPGRADING.md](UPGRADING.md). When a new bug is found, list it here with a failing test, and remove the entry when it is fixed.
+Missing features are not bugs: those are in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md) and
+[REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md).

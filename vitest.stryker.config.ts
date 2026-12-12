@@ -9,6 +9,7 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    testTimeout: 30_000,
     exclude: ["src/backends/sqlIntegration.test.ts", "src/backends/mongoIntegration.test.ts"]
   }
 });

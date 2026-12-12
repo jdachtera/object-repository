@@ -93,7 +93,7 @@ pnpm demo:web --db=memory         # in-process store
 pnpm demo:web --db=postgres       # in-process Postgres emulator (pg-mem), zero setup
 pnpm demo:web --db=mongo-memory   # ephemeral MongoDB (mongodb-memory-server)
 POSTGRES_URL=postgres://localhost/app pnpm demo:web --db=postgres   # a real Postgres (pg)
-MYSQL_URL=mysql://root@localhost/app   pnpm demo:web --db=mysql     # MySQL (needs `pnpm add mysql2`)
+MYSQL_URL=mysql://root@localhost/app   pnpm demo:web --db=mysql     # MySQL (mysql2 is a devDependency here)
 MONGO_URL=mongodb://localhost:27017    pnpm demo:web --db=mongo     # a real MongoDB
 ```
 
@@ -101,9 +101,10 @@ MONGO_URL=mongodb://localhost:27017    pnpm demo:web --db=mongo     # a real Mon
 `jsonb` SQL and `GROUP BY` push-down with zero setup and no network — and with a `POSTGRES_URL` it
 uses the `pg` driver against a real server. `--db=mongo-memory` spins up a throwaway `mongod` via
 `mongodb-memory-server` (downloads a binary on first run, so it needs one-time network access;
-offline environments should use `sqlite`/`memory`/`postgres`). `--db=mysql` needs a `MYSQL_URL` and
-the `mysql2` package. The active store is shown on the stats page header and in `/api/orm/info`. The
-offline-sync "cloud" is a `SyncTarget` (a different interface), so it stays an in-memory changelog.
+offline environments should use `sqlite`/`memory`/`postgres`). `--db=mysql` needs a `MYSQL_URL`; it uses
+the `mysql2` driver, a devDependency of this repository (an app using `MySqlBackend` adds it itself).
+The active store is shown on the stats page header and in `/api/orm/info`. The offline-sync "cloud" is
+a `SyncTarget` (a different interface), so it stays an in-memory changelog.
 
 ### Offline Sync — `/sync.html`  (IndexedDB · `SyncBackend` · HLC)
 

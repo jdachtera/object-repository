@@ -102,9 +102,9 @@ Folded: the `event` table (names → ids) is the `EVENT` constant (osTicket cach
 
 ## Findings
 
-### Bugs (reproduced in `bugs.test.ts` with `it.fails`; each was run once as a plain `it` and failed for the stated reason)
+### Bugs (regression tests in `bugs.test.ts`)
 
-**Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour. osticket-1 is still OPEN (C26, cross-process cache staleness, an open design decision) and stays pinned as `it.fails`.
+**Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour. None is open: osticket-1 (C26, cross-process cache staleness) was fixed by read-through caches over a shared database.
 
 | id | Severity | Engines | What happens (osTicket context) | What should happen / cause |
 | --- | --- | --- | --- | --- |

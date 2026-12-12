@@ -130,7 +130,7 @@ search), `app/models/user_action.rb` (`log_action!`, `remove_action!`, `stats`, 
 
 ## Findings
 
-### Bugs (reproduced in `bugs.test.ts`; each was run once as a plain `it` and fails for the stated reason)
+### Bugs (regression tests in `bugs.test.ts`)
 
 **Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour.
 

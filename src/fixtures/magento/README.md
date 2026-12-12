@@ -85,18 +85,18 @@ row; the payment row lives on the order; the three sequence tables are one count
 | NULL handling (guest orders, nullable qty/note, `!=` keeps NULLs, IFNULL) | `isNull`/`isNotNull`/`neq`/`coalesce` | SUPPORTED |
 | Admin grid: date range, status IN, store, keyword (FULLTEXT MATCH … AGAINST) | `between`/`gte`/`lt`, `inList`, OR of `includesText` | SUPPORTED (no relevance ranking: full-text is a GAP) |
 | Sales report `GROUP BY (day, store_id, status)` with `SUM((IFNULL(a)-IFNULL(b))*IFNULL(rate))` | `groupByMany([dateToString, field, field])` with `sum(mul(sub(coalesce…)))` | SUPPORTED (UTC day; float sums → **BUG** (fixed) on SQLite/Mongo) |
-| Same report in the store's timezone (`getStoreTZOffsetQuery`) | `dateToString(…, "%Y-%m-%d", "Europe/Berlin")` | **GAP** on SQLite (documented) |
+| Same report in the store's timezone (`getStoreTZOffsetQuery`) | `dateToString(…, "%Y-%m-%d", "Europe/Berlin")`; on SQLite, a `switchExpr` over the zone's DST transitions (as Magento writes it) | SUPPORTED (zoned `dateToString` is refused on SQLite; the fixture pins that) |
 | Multi-currency `base_*` vs order amounts, `base_to_global_rate` | float columns + arithmetic in the aggregate | SUPPORTED |
 | decimal(20,4) money / decimal(12,4) qty | `float()`; workaround integer ten-thousandths | **GAP** |
 | Relations order ⇄ items (eager load, inverse) | `relationToMany`/`relationToOne` | SUPPORTED |
 | Cross-relation filter (items of complete orders) | `eq("order.status", …)` | SUPPORTED except pg-mem (**BUG** (fixed)) |
 | Long text (MEDIUMTEXT descriptions, LONGTEXT JSON) + Unicode | `text()`, `json()` | SUPPORTED to ~40 KB; > 64 KB on MySQL → **BUG** (fixed) |
-| Multi-step updates on instances (naive `changeParent` counters) | identity-mapped instances | **GAP** (a re-query refreshes unsaved edits) |
+| Multi-step updates on instances (naive `changeParent` counters) | identity-mapped instances; or `patchWhere(…, inc(±n))` | SUPPORTED with `patchWhere`; instance edits compose on Postgres/MySQL/Mongo (read-through keeps unsaved edits), not on the other engines, where a re-query that misses the cache refreshes them |
 | Soft delete | — | not used by Magento (quotes use an `is_active` flag, modeled as a column) |
 
 ## Findings
 
-### Bugs (reproduced in `bugs.test.ts` with `it.fails`; each confirmed failing as a plain `it`)
+### Bugs (regression tests in `bugs.test.ts`)
 
 **Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour.
 
@@ -177,10 +177,12 @@ row; the payment row lives on the order; the three sequence tables are one count
 - **No delete-by-filter / FK cascade** (medium): subtree delete and its `catalog_category_product` links by hand.
 - **`create({ onConflict })` (INSERT IGNORE) only on in-memory/SQLite** (medium): portable substitute is `upsert`.
 - **No bigint** (medium): `bigint unsigned` ids > 2^53 as padded strings in `text()`.
-- **Zoned date buckets unsupported on SQLite** (low, documented): store-timezone reports.
+- **Zoned `dateToString` refused on SQLite** (low, documented): store-timezone reports there use a `switchExpr`
+  over the zone's DST transitions, as Magento itself writes them.
 - **No runtime full-text search** (low): admin grid keyword search is an OR of substring matches, no relevance.
-- **Identity map refreshes unsaved edits on re-query** (low/medium): a naive port of `changeParent`'s two counter
-  updates drifts by the moved subtree size on the shared ancestors.
+- **Identity map refreshes unsaved edits on re-query on SQLite/IndexedDB/in-memory** (low): a naive port of
+  `changeParent`'s two counter updates drifts by the moved subtree size on the shared ancestors there; on
+  Postgres/MySQL/Mongo read-through keeps the unsaved edits. `patchWhere(…, inc(±n))` works on every engine.
 
 ## Operation index
 

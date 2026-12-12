@@ -2,22 +2,23 @@
 
 We ported the core schema and queries of 10 open-source applications into cross-engine fixtures under
 `src/fixtures/`: WordPress, Magento, Redmine, osTicket, Zammad, Discourse, Mastodon, Nextcloud, Gitea
-and Ghost. Each fixture runs every operation on all six engines (SQLite, IndexedDB, pg-mem, Postgres,
-MySQL, Mongo) and requires the same result as the in-memory reference.
+and Ghost. Each fixture runs every operation on the in-memory reference plus six engines (SQLite,
+IndexedDB, pg-mem, Postgres, MySQL, Mongo) and requires each engine to give the reference's result.
 
 The port found two kinds of problem:
 
 - **Bugs**, where an engine gave a different answer from the reference, or the library broke its own
   contract. They were verified independently and fixed, each with a regression test; see each
   fixture's README. A later review of those fixes found more bugs; they are fixed too (see
-  [OPEN_BUGS.md](OPEN_BUGS.md)).
+  [UPGRADING.md](UPGRADING.md)).
 - **Gaps**, where an application needs something the library has no way to express. Each gap below was
   checked by a design review against the code. Its "what it would take" estimate comes from that
   review, and assumes the tests run on every engine.
 
-This page lists the gaps, grouped by how much they matter, so we can decide which to build.
+This page lists the gaps, grouped by how much they matter. The build order is in
+[DECISIONS.md §7](DECISIONS.md#7-what-to-build-next).
 
-## Correctness under concurrency, and silent behaviour: recommended next
+## Correctness under concurrency, and silent behaviour
 
 These affect applications that work correctly today on one process and one connection, then break in
 production.
@@ -26,7 +27,7 @@ production.
 |---|---|---|
 | **Atomic `inc` and guarded patch on Postgres/MySQL/IndexedDB/in-memory.** `SqlBackend` has no native `patch`/`patchMany`, so `patch(uuid, { qty: inc(-1) })` and a `where`-guarded patch are read, then write. Concurrent writers lose increments (live Postgres lost 2 of 5 concurrent `inc(-1)`), and an optimistic lock (`lock_version`) lets two writers win. | Magento, Discourse, Nextcloud, Redmine, Mastodon | About a week. One `UPDATE … SET x = x + ? WHERE <guard>` on SQL (JSON ops for `_extra` fields), one readwrite transaction on IndexedDB, a synchronous read-apply-write in memory. No API change. |
 | **One uncompilable condition makes a SQL query read the whole table.** `compileWhere` is all or nothing. A `startsWith` value containing `_` or `%`, a case-insensitive match, or equality on a `boolean()` turns the whole query into `SELECT *` filtered in memory, with no warning. The results are right; the cost isn't. | Nextcloud | 1–2 days. Compile the parts that can be compiled as a superset `WHERE`, and re-check in memory, as `scan()` already does. |
-| **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, Mongo; SQLite until it got a real `transaction()`). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
+| **`patch`/`patchWhere`/`upsert` are refused inside `orm.transaction` on batching engines** (in-memory, IndexedDB, SQLite/D1, Mongo). Apps run set-based updates inside transactions. | Magento, Redmine, Discourse, Gitea, Ghost | 3–5 days: queue set-based patches in the unit of work and apply them at commit. Mongo can use real transactions on a replica set. |
 | **No portable insert-if-absent, and no single unique-violation error.** `create({ onConflict })` works only on in-memory and SQLite. Elsewhere `save()` with a natural uuid silently overwrites. | Magento, Zammad, Nextcloud, Gitea | 1–2 weeks: `insertOnly` on Postgres, MySQL, Mongo and IndexedDB, and `UniqueConstraintError` from every engine. |
 
 ## Common application features
@@ -53,15 +54,14 @@ production.
 | **Non-numeric aggregates and per-group rows** (string `MAX`, `array_agg`, top-N per group). | osTicket, Mastodon | 3–5 days for typed `min`/`max`/`first`/`push`; 2–4 days for a QUALIFY-style filter on `windowed()`. |
 | **String functions in value expressions** (`substr`, `strLen`, `replaceAll`, `md5`), for set-based subtree moves. | Magento, Nextcloud | 2–4 days, plus 1–2 for `md5`. |
 | **Bitwise flags.** | osTicket, Nextcloud | Half a day for `hasBits`-style builders over the existing `mod()`; 2 days for native operators. |
-| **Dotted-path updates inside `embedded()` values.** | Discourse | 2–4 days; meanwhile, refuse dotted keys in `patch` instead of mishandling them (half a day). |
+| **Dotted-path updates inside `embedded()` values.** | Discourse | 2–4 days. Today a dotted `patch` key is a literal top-level key on every engine except Mongo, which treats it as a path; patch the whole `embedded()` value to change a nested value portably. |
 | **Conditional insert** (insert only if another row exists). | Mastodon | 2–4 days. |
 | **Unicode and accent-insensitive text matching** (documented as ASCII only). | 5 of 10 | 1–2 days to scan with Unicode folding; 1–2 weeks to push it down with a folded shadow column. |
 | **Full-text search with ranking** (documented as out of scope; `orm.raw` per engine). | Magento, osTicket, Discourse, Mastodon | About a day to give SQLite `raw()` and document a per-engine recipe; 2–4 weeks for a portable `textSearch()`. |
 
 ## Not gaps after all
 
-Three fixture findings were expressible with what exists. The fixtures should be relabelled as
-supported:
+Three fixture findings were expressible with what exists, and the fixtures label them supported:
 
 - integer division and `floor`, as `div(sub(a, mod(a, b)), b)`; a named `idiv()` would only be sugar;
 - zoned date bucketing on SQLite, written as Magento itself writes it (a `switchExpr` over the time
@@ -69,7 +69,7 @@ supported:
 - Magento's counter update, as `patchWhere(…, inc(±n))`. Instance edits across overlapping queries
   compose on Postgres, MySQL and Mongo, where a re-read keeps fields edited and not yet saved
   (read-through, below). On the other engines a re-query that misses the result cache still refreshes
-  cached instances in place, so they don't. The docs should say so.
+  cached instances in place, so they don't.
 
 ## Built since
 

@@ -11,12 +11,14 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design and rationale.
 pnpm install
 pnpm test          # vitest
 pnpm test:coverage # vitest --coverage (v8; ratcheted thresholds)
+pnpm test:mutation # Stryker mutation testing (slow; CI runs it nightly)
 pnpm typecheck     # tsc --noEmit
 pnpm build         # tsup -> dist/ (ESM + d.ts)
 pnpm demo          # build + run examples/multi-backend.ts
 pnpm demo:chat     # realtime chat: 3 clients + 1 server over WebSocket
 pnpm demo:stats    # high-volume stats: aggregate push-down over HTTP
 pnpm demo:web      # interactive web demos hub on http://localhost:8080
+pnpm demo:web:verify # headless-Chromium check of the web demos (Playwright)
 ```
 
 See [`examples/`](./examples) for runnable demos:
@@ -66,8 +68,9 @@ await orm.transaction(async () => {
 
 // interactive (Postgres / MySQL): the `tx` scope's repositories read/write on the transaction's own
 // connection, so a write you persist mid-callback is visible to the next read — before commit. On the
-// batching backends a `tx` persist() is held until the callback returns. patch / upsert / create run
-// only on `tx.repository()` inside the callback; reads through outer repositories see committed data.
+// batching backends a `tx` persist() is held until the callback returns. On Postgres/MySQL patch / upsert /
+// create run on `tx.repository()` inside the callback; on the batching backends (in-memory, IndexedDB,
+// SQLite/D1, Mongo) they are refused inside a transaction. Reads through outer repositories see committed data.
 await orm.transaction(async (tx) => {
   const accounts = tx.repository<typeof users>("User");
   const ada = (await accounts.all().filter(eq("name", "Ada")).list())[0]!;
@@ -453,8 +456,7 @@ are pinned by live-engine tests (`src/backends/sqlIntegration.test.ts`) so any c
   the last bit on near-tie inputs.
 - **IN lists have no length limit**: SQLite/D1 bind one as a single `json_each` parameter (D1 caps one
   string at 2 MB, about 50,000 uuids), Postgres binds one over 1,000 values as an array.
-- **On Mongo, `eq(arrayField, [x])`** also matches a stored array that holds `[x]` as an element (nested
-  arrays only). pg-mem (a test engine) orders strings by UTF-16 code unit, not code point.
+- pg-mem (a test engine) orders strings by UTF-16 code unit, not code point.
 
 ## Commands (task-based RPC)
 
@@ -505,7 +507,7 @@ await people.countDocuments({ role: { $in: ["admin", "owner"] } });
 await people.aggregate([{ $match: { active: true } }, { $group: { _id: "$city", n: { $sum: 1 } } }]);
 
 // writes too — insert / update / delete / findOneAndUpdate, with $-operators mapped to atomic patches:
-await people.findOneAndUpdate({ _id }, { $inc: { plays: 1 }, $set: { seenAt: now } });  // returns the doc
+await people.findOneAndUpdate({ uuid }, { $inc: { plays: 1 }, $set: { seenAt: now } });  // returns the doc
 await people.updateMany({ active: false }, { $set: { archived: true } });               // native UPDATE … WHERE
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```

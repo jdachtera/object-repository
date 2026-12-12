@@ -9,11 +9,11 @@
 | Database | Verdict | Through | The one thing to know | Vendor facts |
 |---|---|---|---|---|
 | MongoDB Atlas | Works today | `MongoBackend` + `mongodb` driver | The reference target for MongoBackend. TTL indexes fire (over a BSON date copy the backend keeps), and a persist that spans models is one multi-document transaction on a replica set. | unverified |
-| Aurora PostgreSQL, RDS for PostgreSQL | Works today | `PostgresBackend` + `pg` Pool | This is real Postgres. The catalog probes aren't schema-qualified, and IAM tokens expire, so use a password callback. | unverified |
-| Cloud SQL for PostgreSQL, AlloyDB, PlanetScale Postgres, Azure Database for PostgreSQL flexible server | Works today | `PostgresBackend` | Same catalog caveat. Run migrations on the direct endpoint, not through the pooler. | unverified |
+| Aurora PostgreSQL, RDS for PostgreSQL | Works today | `PostgresBackend` + `pg` Pool | This is real Postgres. The catalog probes look only in `current_schema()`, and IAM tokens expire, so use a password callback. | unverified |
+| Cloud SQL for PostgreSQL, AlloyDB, PlanetScale Postgres, Azure Database for PostgreSQL flexible server | Works today | `PostgresBackend` | Run migrations on the direct endpoint, not through the pooler. | unverified |
 | Aurora MySQL v3, RDS for MySQL 8.0/8.4, Cloud SQL for MySQL 8.x | Works today | `MySqlBackend` + `mysql2` | Needs MySQL 8.0 semantics. On 5.7-compatible engines, renames and window queries throw. | unverified |
 | Neon | Works today; the driver choice matters | `PostgresBackend` + `pg` or Neon's WebSocket `Pool`/`Client` | Don't wrap the HTTP `neon()` function. BEGIN and COMMIT would go out as separate requests, and atomicity would be lost silently. | unverified |
-| Supabase | Works today, with care | `PostgresBackend` | Models named like Supabase's own tables (`users`, `sessions`, `identities`, `objects`, `buckets`) break provisioning. Tables are created without RLS. | unverified |
+| Supabase | Works today, with care | `PostgresBackend` | Tables go in `current_schema()`, so a model named like one of Supabase's own tables in another schema (`auth.users`) gets its own table. Tables are created without RLS. | unverified |
 | Cloudflare D1 | Works today | `D1Backend` | An `in` list binds as one `json_each` parameter, so relation loads and long lists fit the 100-parameter limit; one string value is capped at 2 MB (about 50,000 uuids). | unverified |
 | CockroachDB | Works at runtime; migrations need care | `PostgresBackend` | The library assumes transactional DDL. Pass an `isRetryable` that adds SQLSTATE 40001. | unverified |
 | PlanetScale (Vitess MySQL) | Works, with caveats | `MySqlBackend` + `mysql2` over TLS | Filters the SQL compiler can't push down fall back to `SELECT *`, which hits a per-query row cap on large tables. Safe-migration branches reject runtime DDL. | unverified |
@@ -62,7 +62,7 @@ That one fact decides the landscape:
 
 **Applies to:** Aurora PostgreSQL, RDS for PostgreSQL, Cloud SQL for PostgreSQL, AlloyDB, PlanetScale Postgres, Azure Database for PostgreSQL flexible server, Neon, Supabase, and CockroachDB (with the extra notes at the end of this section).
 
-**Setup:** `new PostgresBackend(new Pool({ connectionString }))` (PostgresBackend.ts:7-8) [code]. Filters, sort, paging, COUNT and grouped aggregates are pushed down to SQL. Transactional DDL is assumed: `transactionalDdl: dialect.name !== "mysql"` (SqlBackend.ts:143) [code].
+**Setup:** `new PostgresBackend(new Pool({ connectionString }))` (PostgresBackend.ts:7-8) [code]. Filters, sort, paging, COUNT and grouped aggregates are pushed down to SQL. Transactional DDL is assumed: `transactionalDdl: dialect.name !== "mysql"` (the `SqlBackend` constructor's capabilities) [code].
 
 **Things to get right:**
 
@@ -70,10 +70,10 @@ That one fact decides the landscape:
   - Neon's HTTP `neon()` function is stateless [unverified]. Wrapping it would make persist() and migrations non-atomic without any error.
   - Use `pg`, or Neon's WebSocket `Pool`/`Client`, which are drop-in compatible with node-postgres [unverified].
   - The header comment at PostgresBackend.ts:3 lists "a serverless Neon client". Read that as the WebSocket client.
-- **The catalog probes look only in `current_schema()`** (fixed; they read by table name only). `columnsQuery`, `columnTypesQuery` and `indexesQuery` filter `table_schema` / `schemaname = current_schema()`, which is where an unqualified CREATE TABLE puts the table [code].
-  - A table with the same name in another schema (Supabase keeps users in `auth.users`) is no longer taken for the model's table.
+- **The catalog probes look only in `current_schema()`.** `columnsQuery`, `columnTypesQuery` and `indexesQuery` filter `table_schema` / `schemaname = current_schema()`, which is where an unqualified CREATE TABLE puts the table [code].
+  - A table with the same name in another schema (Supabase keeps users in `auth.users`) is not taken for the model's table.
   - `SELECT current_schema();` must name the schema that holds your tables; otherwise the library creates new, empty ones in `current_schema()`. Put that schema first on the `search_path`.
-- **Provisioning failures are reported** (fixed; ADD COLUMN and CREATE INDEX failures used to be swallowed). Only "already there", checked by a catalog read of the name, is ignored; anything else rejects `ready()` and every operation on that model until the DDL succeeds [code]. On a service that restricts DDL, create the schema through its own process and expect `ready()` to report what it couldn't build.
+- **Provisioning failures are reported.** Only "already there", checked by a catalog read of the name, is ignored; anything else rejects `ready()` and every operation on that model until the DDL succeeds [code]. On a service that restricts DDL, create the schema through its own process and expect `ready()` to report what it couldn't build.
 - **Poolers.** Neon's `-pooler` endpoint, Supabase's Supavisor (port 6543) and PlanetScale Postgres's port 6432 are PgBouncer-style transaction-mode poolers [unverified].
   - The library's BEGIN…COMMIT on one checked-out connection works through them.
   - Run migrations over the direct endpoint.
@@ -94,7 +94,7 @@ That one fact decides the landscape:
 
 - **MySQL 8.0 semantics are required:**
   - `ALTER TABLE … RENAME COLUMN`, for the `renameField` lowering;
-  - window functions (`window()` has no fallback, so errors propagate);
+  - window functions (`windowed()` has no fallback, so errors propagate);
   - `utf8mb4_0900_bin` (8.0.17+) and functional key parts (8.0.13+), for unique indexes over text, JSON keys and partial unique indexes [code]. MariaDB has neither.
 
   Aurora MySQL v3 is MySQL 8.0-compatible [unverified]. Whether PlanetScale/Vitess accepts functional key parts in unique indexes is unverified. A 5.7-compatible engine (Aurora MySQL v2, a legacy Cloud SQL 5.7 instance) breaks renames and window queries.
@@ -107,14 +107,14 @@ That one fact decides the landscape:
 ### 3.3 MongoDB Atlas
 
 - **Setup:** `MongoBackend` with the official driver. Atlas is the target the backend was written for.
-- **TTL indexes fire** (fixed; they never expired anything). The library stores a `date()` as epoch ms, which TTL ignores, so every write keeps a BSON date copy under `__ttl.<field>` and the TTL index is built over it [code]. Every process writing the model must run a release that keeps the copy. Expiry was observed on a replica set.
-- **Persist is all or nothing** (fixed; it was one ordered `bulkWrite` per collection). On a replica set or sharded cluster, Atlas included, a persist of several records runs as one multi-document transaction; on a standalone server the backend undoes what it wrote when a write fails [code]. The migration runner still journals page by page, but each page now commits whole.
+- **TTL indexes fire.** The library stores a `date()` as epoch ms, which TTL ignores, so every write keeps a BSON date copy under `__ttl.<field>` and the TTL index is built over it [code]. Every process writing the model must run a release that keeps the copy. Expiry was observed on a replica set.
+- **Persist is all or nothing.** On a replica set or sharded cluster, Atlas included, a persist of several records runs as one multi-document transaction; on a standalone server the backend undoes what it wrote when a write fails [code]. The migration runner journals page by page, and each page commits whole.
 - **Change feed and text indexes.** The change feed is process-local [code]. Text indexes are created but never used, because `textmatch` compiles to `$regex` [code].
 
 ### 3.4 Cloudflare D1
 
 - **Setup:** `D1Backend`, a `SQLiteBackend` preset [code]. persist is atomic through `db.batch`, which runs as one transaction [unverified].
-- **The bound-parameter limit** (fixed). D1 allows 100 bound parameters per query [unverified]. An `in`/`nin` list now binds as one JSON parameter read back by `json_each`, and a filter across a to-many relation as one `EXISTS` over it, so relation loads and long lists fit [code]. D1 caps one string value at 2 MB [unverified], about 50,000 uuids in one list.
+- **The bound-parameter limit.** D1 allows 100 bound parameters per query [unverified]. An `in`/`nin` list binds as one JSON parameter read back by `json_each`, and a filter across a to-many relation as one `EXISTS` over it, so relation loads and long lists fit [code]. D1 caps one string value at 2 MB [unverified], about 50,000 uuids in one list.
 - **No interactive transactions.** With `batchWrite`, `upsert()` is a non-atomic read-then-write [code], and manager transactions only batch writes. Databases are capped at 10 GB [unverified].
 
 ## 4. Works with small changes
@@ -122,18 +122,18 @@ That one fact decides the landscape:
 | Target | Change | Where | Size |
 |---|---|---|---|
 | Turso / libSQL | An adapter onto `@libsql/client`. Map `rowsAffected` to `changes`; otherwise `insert: 'ignore'` reports nothing saved and `patchMany` returns 0. Supply `batchWrite` via `client.batch(stmts, 'write')`; otherwise remote BEGIN and COMMIT are separate calls and atomicity is lost. `upsert()` stays non-atomic, as on D1. | a `TursoBackend` preset next to `D1Backend`, or in the app | about 15 lines + tests; about 1 day |
-| DocumentDB, Firestore with MongoDB compatibility, Azure DocumentDB, Cosmos DB for MongoDB | An option that turns off the automatic partial filter on unique indexes | MongoBackend.ts:251-259 | about 1 day + tests |
-| the same services | Tests for the error-code paths: duplicate key 11000 (lease, :450), IndexOptionsConflict 85 (:264), `IndexNotFound` (:352); error codes may differ from MongoDB [unverified]. Per-engine checks of `$expr`, `$toDate` over `$convert`, `$dateToString` with timezone, `$switch`, `$mul`, `$pullAll` and pipeline updates; an unsupported operator throws rather than falling back. | a suite run against each service | 1–2 days per service |
+| DocumentDB, Firestore with MongoDB compatibility, Azure DocumentDB, Cosmos DB for MongoDB | An option that turns off the automatic partial filter on unique indexes | `MongoBackend.planIndex` | about 1 day + tests |
+| the same services | Tests for the error-code paths: duplicate key 11000 (`acquireLease`, `upsert`), IndexOptionsConflict 85 and IndexKeySpecsConflict 86 (`provisionIndexes`), `IndexNotFound` (`lowerMigrationOp`); error codes may differ from MongoDB [unverified]. Per-engine checks of `$expr`, `$toDate` over `$convert`, `$dateToString` with timezone, `$switch`, `$mul`, `$pullAll` and pipeline updates; an unsupported operator throws rather than falling back. | a suite run against each service | 1–2 days per service |
 | Supabase, and any Postgres with several schemas | Filter the catalog probes by `table_schema = current_schema()` (`schemaname` on `pg_indexes`) | done | — |
 | D1, and any SQLite with a bound-parameter limit | Bind `in`/`nin` value lists as one `json_each` parameter (done by single-parameter binding rather than chunking) | done | — |
-| CockroachDB | Let callers override `capabilities.transactionalDdl`, and document `isRetryable` with 40001 | SqlBackend.ts:143 | under 1 day |
+| CockroachDB | Let callers override `capabilities.transactionalDdl`, and document `isRetryable` with 40001 | the `SqlBackend` constructor | under 1 day |
 | PlanetScale serverless driver | A `SqlExecutor` around `@planetscale/database` that maps its errors to mysql2 `errno` values | `src/backends/sql/` | 1–2 days |
 
 **Why the MongoDB-compatible services fail today.**
-- MongoBackend adds `partialFilterExpression: {field: {$type: [non-null types]}}` to every unique, non-sparse, non-text index that has no explicit `where`. This makes a missing or null field unenforced, as in SQL (MongoBackend.ts:251-259) [code].
-- It tolerates only error 85 from `createIndex`, and any other error makes `registerModel` throw (:260-265) [code].
+- MongoBackend adds `partialFilterExpression: {field: {$type: [non-null types]}}` to every unique, non-sparse, non-text index that has no explicit `where`. This makes a missing or null field unenforced, as in SQL (`MongoBackend.planIndex`) [code].
+- When `createIndex` fails with 85 or 86 because an index of that name is already there with another definition, `provisionIndexes` keeps the existing one and reports it as a `ProvisionWarning`; writes go on. A unique index an earlier release built with another filter is kept the same way. Any other `createIndex` error (an unsupported `partialFilterExpression`, say) fails provisioning, and `ready()` and writes to that model fail until it succeeds [code].
 - DocumentDB's `partialFilterExpression` doesn't accept `$type`, and partial indexes need a 5.0+ instance-based cluster [unverified]. Firestore's MongoDB compatibility lists partial indexes as unsupported [unverified].
-- The no-code workaround is to declare unique indexes `sparse: true`. That skips the partial filter, but two explicit nulls then collide (two records with `email: null` conflict), unlike on every other backend (code comment at :252-254).
+- The no-code workaround is to declare unique indexes `sparse: true`. That skips the partial filter, but two explicit nulls then collide (two records with `email: null` conflict), unlike on every other backend (code comment in `planIndex`).
 
 **Cosmos DB for MongoDB (RU-based) has limits no library change fixes:**
 - **Unique indexes on populated collections.** A unique index can be created only while the collection is empty, and on continuous-backup accounts only at collection creation [unverified]. Declare every unique index before data arrives. A unique `addIndex` on a populated model will fail.
@@ -473,7 +473,7 @@ This is a judgement, not a measurement. It assumes one engineer who knows the co
 
 ## 7. Verification status and how to close it
 
-- **Library-side statements** come from reading the repository and carry file:line references [code]. The library was not modified for this document.
+- **Library-side statements** come from reading the repository and carry file:line references [code].
 - **DynamoDB behaviour** comes from running the spike and its review against DynamoDB Local 3.3.2 [Local]. Local is AWS's emulator. It cannot show GSI lag, TransactionConflict, throttling or real billing, and on some details it behaved differently from what real DynamoDB is expected to do. For example, it put an item whose value had the wrong type into a newly built index.
 - **Vendor documentation:** 75 claims were sent for checking, and 74 could not be checked. The documentation sites of AWS, Microsoft, Google, MongoDB, MySQL, PostgreSQL, Neon, Supabase, PlanetScale, Cloudflare, Turso and Cockroach Labs weren't reachable from the environment this was written in.
 

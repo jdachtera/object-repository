@@ -2,38 +2,70 @@
 
 ## Unreleased
 
-- Added `create` / `queueCreate` with `onConflict` ("fail" | "ignore") on insert-only backends (in-memory, SQLite/D1).
-- Added conditional `patch(uuid, spec, { where })`.
-- `patchWhere` now returns the number of records actually changed.
-- SQLite/D1 unique violations map to `UniqueConstraintError`; added `SqliteBackendOptions.ensureSchema`.
-- Added `DurableObjectSocketHost` to `object-repository/transport`.
-- Fixed: `patch` / `patchWhere` now validate and encode `set` values through the field's codec, like `create`/`save`. A `json()` field patched with an object was stored raw and broke the next read; a `date()` field was stored as an ISO string instead of epoch ms.
+Every behaviour change below, with the SQL or steps to run on an existing deployment, is in
+[docs/UPGRADING.md](docs/UPGRADING.md). Design choices are in [docs/DECISIONS.md](docs/DECISIONS.md).
 
-- Fixed the cross-engine bugs the ten application fixtures found (`src/fixtures/*/bugs.test.ts`) and the
-  five issues of the cloud-database study. Each behaviour change, with the SQL to run on an existing
-  deployment, is in `docs/UPGRADING.md` under "Behaviour changes". In short:
-  - Transactions: each batching transaction has its own unit of work (isolated, atomic, dropped on a
-    throw); a refused flush evicts what it carried from the identity map; cached instances adopt writes
-    committed elsewhere. `discardPending` is required without an interactive `transaction()`.
-  - Upsert builds its insert like `createInstance`, seeds the match's equality fields, and lets `set` win
-    over `setOnInsert` everywhere; computed patches are validated against the field's schema.
-  - groupBy keys are decoded (a relation key is its uuid); aggregates without push-down reduce stored
-    values; non-numeric values are ignored by sum/avg/min/max; float sums are compensated; a mistyped
-    comparand gets the reference's answer; `select()` fetches what computed fields read; strings order by
-    code point; arrays compare by value; value-expression comparisons with nulls follow the reference.
-    `AggregateExpr.reduce` was removed.
-  - `integer()` holds safe integers, `text()` refuses U+0000, `define()` refuses reserved names; `Model<>`
-    works for `timestamps`/`softDelete`; builders accept a `Date` (`Comparand`).
-  - Partial unique indexes hold their key only where `where` matches, on every engine.
-  - Postgres: text columns `COLLATE "C"`, catalog probes in `current_schema()`, `->` JSON paths, `mod()`
-    without `trunc()`. MySQL (8.0.17+): `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuid, whole-value
-    unique keys over text. SQL provisioning reports failures, builds unique indexes over JSON fields, and
-    shortens long index names.
-  - SQLite/D1: booleans in set-based writes, change events from native writes, IN lists as one parameter.
-  - Mongo: writes wait for index builds; persist is all or nothing; TTL indexes expire; partial
-    `isNotNull` builds; a unique index over `array()` is refused; upsert, near-epoch dates, repeated sort
-    keys and empty `and()`/`or()` fixed; native writes emit change events. Added `MongoRestoreError` and
-    `MongoBackendOptions.transactions`.
-  - IndexedDB: non-key comparands and reversed ranges scan instead of throwing `DataError`.
+### Added
 
-See the README section "Insert-only writes, conditional patch, and SQLite schema ownership".
+- `create` / `queueCreate` with `onConflict` ("fail" | "ignore") on insert-only backends (in-memory,
+  SQLite/D1); conditional `patch(uuid, spec, { where })`; `patchWhere` returns the number of records
+  changed.
+- A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
+  `orm.plan`): an operation IR with one reference executor, expand/contract phases behind
+  `minSupportedSchemaVersion`, rename windows, a compare-and-set lease, resumable phases, and
+  client/server schema-version negotiation on the handshake and the sync path. See
+  [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
+- `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo,
+  `get()` and `list()` read through to the store by default and update cached instances in place.
+- Optional `Backend.takePending()` / `restorePending()` for custom backends; `discardPending` is
+  required without an interactive `transaction()`.
+- `timestamps` accepts field names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`.
+- `ProvisionWarning` and `isProvisionWarning`: an index that can't be built as declared is reported
+  through `onProvisionError` while the model stays usable.
+- `uniqueKeySpecs()` (root export) for custom backends; `SqliteBackendOptions.ensureSchema`.
+- Mongo: `MongoIdentity.expressions` (read/write value expressions for custom `_id` types; the
+  ObjectId identity uses `$toString`/`$toObjectId`), `MongoRestoreError`,
+  `MongoBackendOptions.transactions`.
+- `DurableObjectSocketHost` in `object-repository/transport`; an optional `onEnd` callback on
+  `Transport.subscribe`.
+
+### Changed
+
+- Transactions are scoped by `AsyncLocalStorage` to the code inside the `orm.transaction` callback.
+  Each batching transaction has its own unit of work (isolated, atomic, dropped on a throw); writes
+  from outside the callback are never pulled in or refused.
+- `patch()` keeps the cached instance and applies the committed values to it in place.
+- The in-memory reference defines every query's answer, and every engine now gives it: comparisons
+  with `null` and across types (also inside value expressions), `NOT` over absent fields, no ordering
+  of arrays and objects, code-point string order, whole-value array equality, compensated float sums,
+  decoded `groupBy` keys. `AggregateExpr.reduce` was removed.
+- Unique values: a swap of two records' unique values within one persist is refused on every engine
+  (persist twice through a temporary value); partial unique indexes hold their key only where `where`
+  matches.
+- `integer()` holds safe integers; `text()` and uuids refuse U+0000; `define()` refuses reserved names;
+  a dotted path through an `array()` field is refused (use `any()`).
+- Upsert builds its insert like `createInstance`, seeds the match's equality fields, and lets `set`
+  win over `setOnInsert`; `patch`/`patchWhere` validate and encode `set` values through the field's
+  codec.
+- Postgres: text columns `COLLATE "C"`, catalog probes in `current_schema()`. MySQL (8.0.17+):
+  `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text; a column
+  rename or retype that would need an index rebuild is refused or rebuilds the index. SQL provisioning
+  reports failures, builds unique indexes over JSON fields and shortens long index names.
+- SQLite/D1: `push`/`addToSet`/`pull` keep object, array and boolean elements as they are (they were
+  stored as strings and numbers); `select()` returns stored values as stored; date parts read text dates; booleans in
+  set-based writes; change events from native writes; IN lists bound as one parameter.
+- Mongo: writes wait for index builds; persist is all or nothing; TTL indexes expire; equality with an
+  array value matches the whole array; upsert seeds survive concurrent inserts; a unique index over
+  `array()` is refused; native writes emit change events.
+- IndexedDB: non-key comparands and reversed ranges scan instead of throwing `DataError`; unique
+  indexes over non-key values are checked.
+- `RemoteBackend` reports its own writes once, even when the change feed echoes them.
+
+- Package: `engines` (Node 20.16+), a `default` condition on every export and `./package.json` in
+  `exports`, sourcemaps in `dist`; the unused optional `zod` peer dependency is gone (any Standard
+  Schema validator works).
+
+### Fixed
+
+- About a hundred cross-engine bugs found by the ten application fixtures (`src/fixtures/`), the
+  cloud-database study and the review that followed; each has a regression test.

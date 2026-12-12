@@ -28,59 +28,76 @@
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
   "sideEffects": false,
+  "engines": {
+    "node": ">=20.16"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./indexeddb": {
       "types": "./dist/backends/indexeddb/index.d.ts",
-      "import": "./dist/backends/indexeddb/index.js"
+      "import": "./dist/backends/indexeddb/index.js",
+      "default": "./dist/backends/indexeddb/index.js"
     },
     "./sqlite": {
       "types": "./dist/backends/sqlite/index.d.ts",
-      "import": "./dist/backends/sqlite/index.js"
+      "import": "./dist/backends/sqlite/index.js",
+      "default": "./dist/backends/sqlite/index.js"
     },
     "./sql": {
       "types": "./dist/backends/sql/index.d.ts",
-      "import": "./dist/backends/sql/index.js"
+      "import": "./dist/backends/sql/index.js",
+      "default": "./dist/backends/sql/index.js"
     },
     "./postgres": {
       "types": "./dist/backends/sql/PostgresBackend.d.ts",
-      "import": "./dist/backends/sql/PostgresBackend.js"
+      "import": "./dist/backends/sql/PostgresBackend.js",
+      "default": "./dist/backends/sql/PostgresBackend.js"
     },
     "./mysql": {
       "types": "./dist/backends/sql/MySqlBackend.d.ts",
-      "import": "./dist/backends/sql/MySqlBackend.js"
+      "import": "./dist/backends/sql/MySqlBackend.js",
+      "default": "./dist/backends/sql/MySqlBackend.js"
     },
     "./mongo": {
       "types": "./dist/backends/mongo/index.d.ts",
-      "import": "./dist/backends/mongo/index.js"
+      "import": "./dist/backends/mongo/index.js",
+      "default": "./dist/backends/mongo/index.js"
     },
     "./decorators": {
       "types": "./dist/backends/decorators/index.d.ts",
-      "import": "./dist/backends/decorators/index.js"
+      "import": "./dist/backends/decorators/index.js",
+      "default": "./dist/backends/decorators/index.js"
     },
     "./migrations": {
       "types": "./dist/migrations/index.d.ts",
-      "import": "./dist/migrations/index.js"
+      "import": "./dist/migrations/index.js",
+      "default": "./dist/migrations/index.js"
     },
     "./sync": {
       "types": "./dist/sync/index.d.ts",
-      "import": "./dist/sync/index.js"
+      "import": "./dist/sync/index.js",
+      "default": "./dist/sync/index.js"
     },
     "./transport": {
       "types": "./dist/transport/index.d.ts",
-      "import": "./dist/transport/index.js"
+      "import": "./dist/transport/index.js",
+      "default": "./dist/transport/index.js"
     },
     "./compat/mongo": {
       "types": "./dist/compat/mongo.d.ts",
-      "import": "./dist/compat/mongo.js"
+      "import": "./dist/compat/mongo.js",
+      "default": "./dist/compat/mongo.js"
     },
     "./embedded": {
       "types": "./dist/embedded.d.ts",
-      "import": "./dist/embedded.js"
-    }
+      "import": "./dist/embedded.js",
+      "default": "./dist/embedded.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist"
@@ -101,14 +118,6 @@
     "demo:web": "pnpm run build && node examples/web/server.mjs",
     "demo:web:verify": "pnpm run build && node examples/web/verify.mjs",
     "test:mutation": "stryker run"
-  },
-  "peerDependencies": {
-    "zod": "^3.24.0"
-  },
-  "peerDependenciesMeta": {
-    "zod": {
-      "optional": true
-    }
   },
   "devDependencies": {
     "@stryker-mutator/core": "^9.6.1",

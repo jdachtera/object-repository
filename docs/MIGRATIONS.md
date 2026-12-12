@@ -331,7 +331,7 @@ whatever persists next.
 
 Where a single persist is atomic (in-memory, IndexedDB, MySQL), each page is persisted together with its
 marker, and a resume is exact. Where it isn't promised (Mongo, and a journal kept in another store, which
-can't share the page's flush), the marker is written after the page lands. Mongo's persist is now all or
+can't share the page's flush), the marker is written after the page lands. Mongo's persist is all or
 nothing on its own (a multi-document transaction on a replica set, undone on failure on a standalone
 server), so a page lands whole there, but its capabilities still don't promise a shared flush, so its
 marker follows it. For
@@ -414,10 +414,16 @@ Stated plainly, because a safety mechanism you misunderstand is worse than none.
 
 ## Upgrading an existing database
 
-Nothing to do. A database migrated under the previous SQL-only mechanism has a populated
-`_object_repository_migrations` table; its history is adopted into the journal on the first run, so
-those migrations are recognised as applied rather than re-run against live data. The original table is
-left untouched as your record.
+Nothing to run. A database migrated under the previous SQL-only mechanism has a populated
+`_object_repository_migrations` table; its history is adopted into the journal on the first
+`migrate()` or `rollback()`, so those migrations are recognised as applied rather than re-run against
+live data. Rolling back adopted history requires `rollbackAdopted: true` (see [Rollback](#rollback)).
+The original table is left untouched as your record.
+
+Adoption happens once, while the new journal is empty, and the new runner never writes the old table.
+**Upgrade every process that migrates the store at once.** A migration that an older build (or a direct
+`sqlBackend.migrate()`) records in the old table after the first new-style run is not seen, and would
+be applied again.
 
 ## Rollback
 

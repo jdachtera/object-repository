@@ -16,6 +16,8 @@ echo "pre-commit: type-checking…"
 # vitest transpiles with esbuild (which does NOT type-check), so without this a type error can
 # reach a commit even with every test green — it has, twice.
 pnpm exec tsc --noEmit
+# The fixtures hold type-level regression tests that only a typecheck catches (CI runs this too).
+pnpm exec tsc --noEmit -p tsconfig.fixtures.json
 
 echo "pre-commit: checking tests + coverage thresholds…"
 pnpm exec vitest run --coverage --coverage.reporter=text --exclude '**/mongoIntegration.test.ts' --exclude '**/sqlIntegration.test.ts'

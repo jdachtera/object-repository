@@ -73,7 +73,7 @@ async function makeBackend(label) {
     case "mysql": {
       const url = process.env.MYSQL_URL;
       if (!url) throw new Error("--db=mysql requires MYSQL_URL (e.g. mysql://user:pass@host:3306/db)");
-      const mysql = await import("mysql2/promise"); // requires `npm i mysql2`
+      const mysql = await import("mysql2/promise"); // a devDependency here; an app using MySqlBackend installs mysql2 itself
       return new MySqlBackend(mysql.createPool(url));
     }
     default:

@@ -99,7 +99,7 @@ adds a structure the slice doesn't already exercise.
 | Polymorphic refs: reaction on issue vs comment; comment `ref_repo/issue/comment_id`; JSON `comment_meta_data` | id columns with 0 = none; `json()` nullable | SUPPORTED |
 | Reactions: 7-column UNIQUE, insert-or-detect duplicate, FindAndCount, `type IN (allowed)` | compound unique; `save()` + catch + lookup; `count()` + `slice` | SUPPORTED (`create()` insert-only exists on in-memory/SQLite only — **GAP**, documented) |
 | Tracked time soft delete (`deleted` flag), SUM through `JOIN issue`, date ranges, per-milestone totals | `eq("deleted", false)` everywhere; semi-join on issue ids; `groupBy("issue_id")` folded per milestone | SUPPORTED (flag via `patchWhere` on SQLite: gitea-6) |
-| Heatmap `created_unix / 900 * 900` GROUP BY | `groupBy("created_unix")` + JS fold | **GAP** — no integer division; `sub(x, mod(x, 900))` fails on pg-mem (osticket-9), string keys on PG/MySQL (gitea-5) |
+| Heatmap `created_unix / 900 * 900` GROUP BY | `groupBy("created_unix")` + JS fold | SUPPORTED — integer division as `sub(x, mod(x, 900))` in `groupByExpr` gives the same numeric buckets on every engine (osticket-9 and gitea-5 fixed); the fixture still pins the GROUP BY second + JS fold |
 | Fork tree (`fork_id`): forks, GetForkedRepo, ancestors, ConvertForkToNormalRepository | parent-pointer queries, one per level; detach in one tx | SUPPORTED (Gitea never recurses) |
 | Unicode titles/bodies, 62 KB LONGTEXT bodies | `text()` | SUPPORTED < 64 KB (MySQL: gitea-4) |
 | NUL in text (Gitea's `sanitizeDatabaseStringContent`) | port sanitizes like Gitea | SUPPORTED with the app's sanitizer; raw NUL: gitea-3 |
@@ -109,7 +109,7 @@ adds a structure the slice doesn't already exercise.
 
 ## Findings
 
-### Bugs (reproduced in `bugs.test.ts`; each was run once as a plain `it` and fails for the stated reason)
+### Bugs (regression tests in `bugs.test.ts`)
 
 **Status:** every bug below is **FIXED** in this release unless its row says otherwise; each row says what changed (C1, C2, … name the cross-fixture bug cluster the fix belongs to; the same cluster recurs across fixtures). Their repros in `bugs.test.ts` now run as plain `it` and assert the fixed behaviour.
 
@@ -124,12 +124,12 @@ adds a structure the slice doesn't already exercise.
 | gitea-4 **FIXED** | high (for Gitea) | MySQL | (same root cause as wordpress-4 / redmine-5 / discourse-7 / mastodon-8) `text()` is TEXT (65,535 bytes): a 70 KB issue body is refused ("Data too long for column 'content'"). Gitea declares issue.content, comment.content and comment.patch LONGTEXT. | LONGTEXT, or honour `text({ length })` (src/backends/sql/dialect.ts:126). **Fixed (C2):** MySQL `text()` is `LONGTEXT`. |
 | gitea-8 **FIXED** | medium | live Postgres | (same root cause as wordpress-1 / redmine-6 / discourse-11 / zammad-1) `sort("name")` follows the en_US collation: GetOrgsCanCreateRepoByUserID's `ORDER BY user.name` gives "acme, Go-Gitea" on Postgres, "Go-Gitea, acme" elsewhere. | Code-unit order everywhere (e.g. `COLLATE "C"`). **Fixed (C1):** Postgres declares every text-backed column `text COLLATE "C"` (created, added or retyped), so sorts, ranges, keyset pages and MIN/MAX follow code-point order; tables from an earlier release need the ALTER in docs/UPGRADING.md. |
 
-Also hit, verified still present, not re-pinned: Mongo accepts writes before its unique indexes exist unless the app
-`await orm.ready()` (redmine-4 — the fixture calls it); a single-column boolean index makes equality throw on
-IndexedDB (zammad-8 — Gitea's `is_active`/`is_private`/`has_merged`/`is_public` indexes are left out); `upsert`'s
-setOnInsert uuid is ignored on SQLite/Mongo (wordpress-5) and only Mongo seeds the match's equality fields into the
-insert (osticket-5) — `setUserSetting` names the key columns in setOnInsert; `scalar()` BigInt-as-text filters are
-wrong on Postgres/MySQL/pg-mem (mastodon-6); every `%` expression fails on pg-mem (osticket-9).
+Also hit, not re-pinned here (each fixed, with its regression test in its own fixture): Mongo writes racing
+the unique-index build (redmine-4 — the fixture still calls `await orm.ready()`); a single-column boolean index
+on IndexedDB (zammad-8 — Gitea's `is_active`/`is_private`/`has_merged`/`is_public` indexes are left out);
+`upsert`'s setOnInsert uuid and seeding of the match's equality fields (wordpress-5, osticket-5 —
+`setUserSetting` names the key columns in setOnInsert); `scalar()` BigInt-as-text filters on SQL (mastodon-6);
+`%` expressions on pg-mem (osticket-9).
 
 ### Gaps (pinned in `app.test.ts` with the workaround that works)
 

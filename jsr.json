@@ -18,7 +18,16 @@
     "./embedded": "./src/embedded.ts"
   },
   "publish": {
-    "include": ["src", "README.md", "LICENSE", "jsr.json"],
-    "exclude": ["src/**/*.test.ts", "src/fixtures", "src/**/__tests__"]
+    "include": [
+      "src",
+      "README.md",
+      "LICENSE",
+      "jsr.json"
+    ],
+    "exclude": [
+      "src/**/*.test.ts",
+      "src/fixtures",
+      "src/testing"
+    ]
   }
 }

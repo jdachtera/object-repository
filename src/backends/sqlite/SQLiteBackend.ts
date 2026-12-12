@@ -870,26 +870,33 @@ function aggregateSql(agg: AggregateStage): Sql {
  */
 /**
  * SQL building a new JSON array for `push`/`addToSet`/`pull`. `current` is the `json_extract` of the
- * field; the new values bind as a JSON-array param (`?`). Ordering is preserved; scalar elements.
+ * field; the new values bind as a JSON-array param (`?`). Ordering is preserved.
+ *
+ * `json_each` hands an element back as a plain SQL value: an object or array as its JSON text, `true`
+ * and `false` as 1 and 0. `elementSql` turns each back into JSON by its `type`, or the rebuilt array
+ * would hold objects as strings and booleans as numbers. Membership (`addToSet`, `pull`) compares
+ * `elementKey`, the element's JSON text, which is the reference's `sameValue` (`JSON.stringify`
+ * equality): `true` is not `1`, and a `null` element is matched (a bare `NOT IN` with a NULL never is).
  * The result is wrapped in `json(...)`: a bare subquery result is TEXT, so `json_set` would store the
  * array as a JSON *string* instead of a nested array (the subtype is lost across the subquery).
  */
 function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string {
   const existing = `COALESCE(${current}, json('[]'))`;
-  if (kind === "pull") {
-    return (
-      `json((SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
-      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k))`
-    );
-  }
+  const elementKey =
+    "CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' " +
+    "WHEN 'text' THEN json_quote(value) ELSE CAST(value AS TEXT) END";
+  const elementSql =
+    "CASE t WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') " +
+    "WHEN 'object' THEN json(value) WHEN 'array' THEN json(value) ELSE value END";
+  const rows = (source: string, s: number) => `SELECT ${s} AS s, key AS k, value, type AS t, ${elementKey} AS e FROM json_each(${source})`;
+  const keys = (source: string) => `SELECT ${elementKey} FROM json_each(${source})`;
+  const rebuild = (union: string) => `json((SELECT json_group_array(${elementSql}) FROM (${union}) ORDER BY s, k))`;
+  if (kind === "pull") return rebuild(`SELECT * FROM (${rows(existing, 0)}) WHERE e NOT IN (${keys("?")})`);
   const newRows =
     kind === "addToSet"
-      ? `SELECT 1 AS s, key AS k, value FROM json_each(?) WHERE value NOT IN (SELECT value FROM json_each(${existing}))`
-      : `SELECT 1 AS s, key AS k, value FROM json_each(?)`;
-  return (
-    `json((SELECT json_group_array(value) FROM (` +
-    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k))`
-  );
+      ? `SELECT * FROM (${rows("?", 1)}) WHERE e NOT IN (${keys(existing)})`
+      : rows("?", 1);
+  return rebuild(`${rows(existing, 0)} UNION ALL ${newRows}`);
 }
 
 /**
@@ -940,9 +947,11 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
       params.push(...coerce(value.params));
     } else if (op.kind === "push" || op.kind === "addToSet" || op.kind === "pull") {
       // Rebuild the array with a subquery over `json_each` of the *original* column (snapshot), so
-      // ordering is preserved; scalar elements (the common case — tokens/ids/roles).
+      // ordering is preserved. `addToSet` adds a value given twice once, as the reference does.
       valueSql = arrayOpSql(op.kind, current);
-      params.push(JSON.stringify(op.values));
+      const values =
+        op.kind === "addToSet" ? [...new Map(op.values.map((v) => [JSON.stringify(v), v])).values()] : op.values;
+      params.push(JSON.stringify(values));
     } else {
       valueSql = `COALESCE(${current}, 0) ${op.kind === "inc" ? "+" : "*"} ?`;
       params.push(op.by);

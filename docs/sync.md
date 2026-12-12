@@ -18,7 +18,7 @@ Four pieces, all shipped:
 | `BackendSyncTarget` | server | a durable `SyncTarget` — the append-only changelog + last-write-wins protocol, persisted in an injected `Backend` (survives restarts) |
 | `SyncTargetAdapter` | server | exposes a `SyncTarget`'s `pull`/`push` over a transport (the sync analogue of `BackendAdapter`) |
 | `RemoteSyncTarget` | client | a `SyncTarget` that proxies `pull`/`push` to the server over a `Transport` |
-| `SyncBackend` | client | the offline-first local store + reconcile loop (unchanged) |
+| `SyncBackend` | client | the offline-first local store + reconcile loop |
 
 ## Server
 

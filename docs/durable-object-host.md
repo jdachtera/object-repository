@@ -66,17 +66,3 @@ The `object-repository/transport` entry imports nothing Node-only at runtime
 (`src/transport/workerSafe.test.ts` walks the import graph to keep it that way). `upgrade()` needs
 the Workers `WebSocketPair` and a `Response` that accepts status 101 and `webSocket`. Outside
 workerd, inject `options.WebSocketPair` or call `accept(serverSocket, ctx)` yourself.
-
-## Note for the D1 migration plan (saztunes-labs `docs/d1-migration.md`, slice O6)
-
-Section 7 of the plan describes O6 as `createFetchHandler` (a fetch-style command endpoint).
-Section 9 describes O6 as this Durable Object host. Section 9 owns the slice, and L2 needs this
-host, so this is what was built. The fetch handler was not built, because labs hand-rolls its
-command endpoint (`lib/adsRpc.ts`).
-
-The plan also leaves one gap that L2 has to fill. The Durable Object's feed only sees writes made
-through its own backend, but L1 writes the room models from Pages Functions. So L2 has to forward
-those change events to the object, which then calls `publish()`. Another option is to route the
-room writes through the object.
-
-This note lives here, not in the plan, because another agent was editing saztunes-labs at the time.
