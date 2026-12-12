@@ -79,3 +79,66 @@ describe("objectIdIdentity and value expressions", () => {
     expect(await scenario(await mongo())).toEqual(expected);
   });
 });
+
+describe("a custom MongoIdentity and value expressions (M14)", () => {
+  const custom = (withExpressions: boolean) => ({
+    field: "key",
+    encode: (id: string) => `k:${id}`,
+    decode: (stored: unknown) => String(stored).slice(2),
+    ...(withExpressions ? { expressions: { read: (stored: unknown) => ({ $substrCP: [stored, 2, 1000] }), write: (id: unknown) => ({ $concat: ["k:", id] }) } } : {})
+  });
+
+  async function scenario(backend: Backend) {
+    const orm = new RepositoryManager({ backend });
+    const items = orm.define({ name: "moe_custom", properties: { n: integer() } });
+    await orm.ready();
+    items.save(items.createInstance({ uuid: "a1", n: 1 }));
+    items.save(items.createInstance({ uuid: "a2", n: 2 }));
+    await items.persist();
+    const groups = (await (items.all() as any).groupByExpr(field("uuid"), (a: any) => ({ c: a.count() }))) as { key: unknown; c: number }[];
+    return { byUuid: await items.all().filter(eq(field("uuid"), "a1")).count(), keys: groups.map((g) => g.key).sort() };
+  }
+
+  it.skipIf(!live)("with expressions: reads its key as the model's id", async (context) => {
+    if (!client) return context.skip();
+    await db?.dropDatabase();
+    db = client.db(`moe_${process.pid}_${n++}`);
+    const backend = new MongoBackend(db as unknown as MongoDatabase, custom(true));
+    expect(await scenario(backend)).toEqual(await scenario(new InMemoryBackend()));
+  });
+
+  it.skipIf(!live)("without them: refuses the value expression rather than read the stored key", async (context) => {
+    if (!client) return context.skip();
+    await db?.dropDatabase();
+    db = client.db(`moe_${process.pid}_${n++}`);
+    const backend = new MongoBackend(db as unknown as MongoDatabase, custom(false));
+    await expect(scenario(backend)).rejects.toThrow(/aggregation expressions/);
+  });
+});
+
+describe("an identity that keeps the model's id as it is", () => {
+  it.skipIf(!live)("needs no mapping in value expressions, group keys or countDistinct", async (context) => {
+    if (!client) return context.skip();
+    await db?.dropDatabase();
+    db = client.db(`moe_${process.pid}_${n++}`);
+    const identity = { field: "_id", encode: (id: string) => id, decode: (stored: unknown) => String(stored), references: { moe_kept: ["owner"] } };
+    const run = async (backend: Backend) => {
+      const orm = new RepositoryManager({ backend });
+      const owners = orm.define({ name: "moe_kowners", properties: { name: text() } });
+      const items = orm.define({ name: "moe_kept", properties: { n: integer(), owner: relationToOne({ model: "moe_kowners" }) } });
+      await orm.ready();
+      const o = owners.createInstance({ uuid: "o1", name: "Ann" });
+      owners.save(o);
+      await owners.persist();
+      items.save(items.createInstance({ uuid: "a1", n: 1, owner: o } as never));
+      items.save(items.createInstance({ uuid: "a2", n: 2, owner: o } as never));
+      await items.persist();
+      return {
+        byUuid: await items.all().filter(eq(field("uuid"), "a1")).count(),
+        byOwner: await items.all().filter(eq(field("owner"), "o1")).count(),
+        distinct: await items.all().aggregate((a: any) => ({ c: a.countDistinct("owner") }))
+      };
+    };
+    expect(await run(new MongoBackend(db as unknown as MongoDatabase, identity))).toEqual(await run(new InMemoryBackend()));
+  });
+});

@@ -9,8 +9,8 @@ The port found two kinds of problem:
 
 - **Bugs**, where an engine gave a different answer from the reference, or the library broke its own
   contract. They were verified independently and fixed, each with a regression test; see each
-  fixture's README. A later review of those fixes found more bugs, listed in
-  [OPEN_BUGS.md](OPEN_BUGS.md).
+  fixture's README. A later review of those fixes found more bugs; they are fixed too (see
+  [OPEN_BUGS.md](OPEN_BUGS.md)).
 - **Gaps**, where an application needs something the library has no way to express. Each gap below was
   checked by a design review against the code. Its "what it would take" estimate comes from that
   review, and assumes the tests run on every engine.

@@ -67,7 +67,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received pages [["m7","m6","m5"],["m1","m2","m3"],["m1","m2"]] vs the
   // reference's [["m7","m6","m5"],["m4","m3","m2"],["m1"]]; idDesc likewise out of order.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-1 BUG: keyset page() over `created_at DESC, id DESC` (and `id DESC`) duplicates and skips members [Mongo]", async (ctx) => {
+  it("ghost-1: keyset page() over `created_at DESC, id DESC` (and `id DESC`) pages members as the reference does [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       const orm = new RepositoryManager({ backend });
       const members = orm.define({ name: "gh_members", properties: { email: text(), created_at: date() } });
@@ -108,7 +108,7 @@ describe("ghost bugs", () => {
   // an `or()` of zero terms.
   // Confirmed as a plain `it`: "$or argument must be a non-empty array" (MongoServerError).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-2 BUG: `tag:<missing>` through a relationToMany filter (and or()/and() with no terms) throws on Mongo", async (ctx) => {
+  it("ghost-2: `tag:<missing>` through a relationToMany filter (an or()/and() with no terms) matches nothing [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       type Tag = { uuid: string; slug: string };
       const orm = new RepositoryManager({ backend });
@@ -142,13 +142,13 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference — define() did not throw (the save/get round-trip "worked");
   // Postgres — "column "uuid" specified more than once" from ready() vs the reference's value.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-3 BUG: define() accepts a property named `uuid` (it should refuse the reserved identity name) [reference]", () => {
+  it("ghost-3: define() refuses a property named `uuid` (the reserved identity name) [reference]", () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     expect(() => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } })).toThrow(/uuid/);
   });
   // (The scenario reports define()'s refusal rather than throwing it, so the engines are compared on it.)
   for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it(`ghost-3 BUG: a \`uuid\` property breaks table provisioning here but aliases the identity on the reference [${name}]`, async (ctx) => {
+    it(`ghost-3: define() refuses a \`uuid\` property, as on the reference [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const orm = new RepositoryManager({ backend });
         const define = () => orm.define({ name: "gh_members", properties: { uuid: text({ unique: true }), email: text() } });
@@ -174,7 +174,7 @@ describe("ghost bugs", () => {
   // discourse-7. Suspected cause: src/backends/sql/dialect.ts MYSQL_TYPES.text = "text".
   // Confirmed as a plain `it`: "Data too long for column 'lexical' at row 1".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-4 BUG: a 100 KB lexical document is refused (TEXT, not LONGTEXT) [MySQL]", async (ctx) => {
+  it("ghost-4: a 100 KB lexical document is stored (LONGTEXT) [MySQL]", async (ctx) => {
     await agrees("MySQL", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       const lexical = JSON.stringify({ root: { children: Array.from({ length: 2500 }, (_, i) => ({ type: "paragraph", text: `Absatz ${i} — Grüße 👋` })) } });
@@ -192,7 +192,7 @@ describe("ghost bugs", () => {
   // Suspected cause: src/backends/sqlite/SQLiteBackend.ts setFieldsExpr / patchDataExpr bind JS booleans.
   // Confirmed as a plain `it`: "Provided value cannot be bound to SQLite parameter 1."
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-5 BUG: patching a boolean (email_disabled on suppression) throws [SQLite]", async (ctx) => {
+  it("ghost-5: patching a boolean (email_disabled on suppression) writes it [SQLite]", async (ctx) => {
     await agrees("SQLite", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       await g.members.patch(ID.zoe, { email_disabled: true });
@@ -217,7 +217,7 @@ describe("ghost bugs", () => {
   // ["free", "vip"] } vs expected { afterCommit: "paid", stored: ["paid", "vip"] }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "SQLite", "Postgres", "Mongo"]) {
-    it(`ghost-6 BUG: outer get() returns the pre-transaction member and saving it reverts the committed status [${name}]`, async (ctx) => {
+    it(`ghost-6: outer get() returns the committed member and saving it keeps the committed status [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       try {
         const { orm, g } = await ghost(backend);
@@ -253,7 +253,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: reference/IndexedDB received [["a",2,0],["b",1,0]] vs [["a",2,1],["b",1,1]].
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "IndexedDB"]) {
-    it(`ghost-7 BUG: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts 0 [${name}]`, async (ctx) => {
+    it(`ghost-7: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts the opened rows [${name}]`, async (ctx) => {
       const backend = await open(name, () => ctx.skip());
       const orm = new RepositoryManager({ backend });
       const recipients = orm.define({ name: "gh_email_recipients", properties: { member_id: text(), opened_at: date() } });
@@ -278,7 +278,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received { byId: null, … } vs { byId: "comments_enabled", … }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["SQLite", "Mongo"]) {
-    it(`ghost-8 BUG: a setting upserted with an application-minted ObjectId gets a different id [${name}]`, async (ctx) => {
+    it(`ghost-8: a setting upserted with an application-minted ObjectId keeps that id [${name}]`, async (ctx) => {
       await agrees(name, () => ctx.skip(), async (backend) => {
         const { g } = await ghost(backend);
         const id = objectId(NOW, 0x5e7);
@@ -298,7 +298,7 @@ describe("ghost bugs", () => {
   // Confirmed as a plain `it`: received ["Ärzte","beta","Import 2024-02","import-legacy","VIP"] vs the
   // reference's ["Import 2024-02","VIP","beta","import-legacy","Ärzte"].
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-9 BUG: labels ORDER BY name follow the database collation [Postgres]", async (ctx) => {
+  it("ghost-9: labels ORDER BY name follow code-point order, as on the reference [Postgres]", async (ctx) => {
     await agrees("Postgres", () => ctx.skip(), async (backend) => {
       const { g } = await ghost(backend);
       g.labels.save(g.labels.createInstance({ name: "Ärzte", slug: "arzte", created_at: NOW }));
@@ -318,7 +318,7 @@ describe("ghost bugs", () => {
   // Same root cause as discourse-8 / osticket-3. Suspected cause: src/backends/mongo/MongoBackend.ts persist.
   // Confirmed as a plain `it`: received { members: 8, pivots: 2 } vs { members: 8, pivots: 0 }.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("ghost-10 BUG: a failed member signup leaves its label/newsletter rows behind [Mongo]", async (ctx) => {
+  it("ghost-10: a failed member signup leaves no label/newsletter rows behind [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
       const { orm, g } = await ghost(backend);
       const id = objectId(NOW, 0xd0b);

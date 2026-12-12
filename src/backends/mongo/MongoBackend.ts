@@ -121,11 +121,13 @@ export interface MongoIdentity {
   /** Per-model foreign-key fields whose stored values are ids, mapped like the key on read/write/filter. */
   references?: Record<string, readonly string[]>;
   /**
-   * Set by `objectIdIdentity`: the key and reference fields hold `ObjectId`s, whose string is the model's
-   * id — so a value expression reads them through `$toString`, and a computed write into a reference
-   * field stores `$toObjectId` of it.
+   * `encode`/`decode` as aggregation expressions, for value expressions (`field("uuid")`, a reference
+   * field, a computed write into one), which run on the server where no JavaScript can: `read` turns a
+   * stored key (an aggregation expression) into the model's id, `write` the model's id into the stored
+   * value. `objectIdIdentity` has them; a custom identity without them is refused in a value expression
+   * over its key or reference fields, rather than compared in its stored form.
    */
-  objectId?: boolean;
+  expressions?: { read(stored: unknown): unknown; write(id: unknown): unknown };
 }
 
 const UUID_IDENTITY: MongoIdentity = {
@@ -144,7 +146,17 @@ export function objectIdIdentity(
   ObjectId: new (hex: string) => unknown,
   references?: Record<string, readonly string[]>
 ): MongoIdentity {
-  return { field: "_id", encode: (id) => new ObjectId(id), decode: (stored) => String(stored), references, objectId: true };
+  return {
+    field: "_id",
+    encode: (id) => new ObjectId(id),
+    decode: (stored) => String(stored),
+    references,
+    expressions: {
+      read: (stored) => ({ $toString: stored }),
+      // A computed id (a hex string) as the `ObjectId` a reference field holds; null stays null.
+      write: (id) => ({ $let: { vars: { v: id }, in: { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] } } })
+    }
+  };
 }
 
 /** Map a stored document to an ORM record: extract `uuid` from the key, decode FK ids, drop `_id`. */
@@ -726,10 +738,23 @@ export class MongoBackend
     return (await this.query(plan, ctx)).map((doc) => String(doc.uuid));
   }
 
-  /** The fields a computed write stores as `ObjectId`s: `model`'s reference fields under `objectIdIdentity`. */
-  private idFieldsFor(model: string): ReadonlySet<string> {
+  /** `model`'s reference fields, which a computed write stores through the identity's `expressions.write`. */
+  private idFieldsFor(model: string): IdFields {
     const identity = this.identityFor(model);
-    return identity.objectId ? new Set(identity.references?.[model] ?? []) : new Set();
+    const fields = new Set(identity.references?.[model] ?? []);
+    if (!fields.size || keepsIds(identity)) return NO_ID_FIELDS;
+    return {
+      fields,
+      write: (field, value) => {
+        if (!identity.expressions) {
+          throw new Error(
+            `A computed write into "${field}" needs this MongoIdentity's mapping as aggregation expressions: its encode is JavaScript, ` +
+              "which the server can't run. Give the identity `expressions: { read, write }` (objectIdIdentity has them), or set the field to a value."
+          );
+        }
+        return identity.expressions.write(value);
+      }
+    };
   }
 
   /** The value-expression compiler for `model`'s identity and reference fields. */
@@ -925,28 +950,28 @@ export class MongoBackend
     // `where` matches, so the written document is read back by its key, not by `where`.
     const field = this.identityFor(model).field;
     const [found] = await collection.find(filter, { limit: 1, projection: { [field]: 1 } }).toArray();
-    const result = (await collection.updateOne(filter, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
-    // An insert reports the new document's `_id` (the driver's `upsertedId`).
-    if (result?.upsertedId != null) {
-      // The server seeds the inserted document from the filter's equalities too — `contains(tags, "x")`
-      // as `tags: "x"`, `isNull(nick)` as `nick: null`, a dotted path or an undeclared field — where the
-      // reference seeds only what the record is created with (`setOnInsert`, M4). Clear those: the
-      // fields the filter names that the upsert didn't write, each only while it still holds what the
-      // server put there, so a write that landed since is kept.
-      const ours = new Set([...Object.keys(mappedSet), ...Object.keys(mappedInsert), ...Object.keys(unsetCopies), field, "_id"].map((path) => path.split(".")[0]!));
-      const named = filterHeads(filter).filter((head) => !ours.has(head));
-      if (named.length) {
-        const [inserted] = await collection.find({ _id: result.upsertedId }, { limit: 1 }).toArray();
-        for (const head of named) {
-          if (!inserted || !(head in inserted)) continue;
-          await collection.updateOne(
-            { _id: result.upsertedId, $expr: { $eq: ["$" + head, { $literal: inserted[head] }] } },
-            { $unset: { [head]: "" } }
-          );
-        }
-      }
-      await this.emitWritten(model, { _id: result.upsertedId });
+    // The server seeds an inserted document from the filter's equalities — `contains(tags, "x")` as
+    // `tags: "x"`, `isNull(nick)` as `nick: null`, a dotted path or an undeclared field — where the
+    // reference's insert holds only what the record is created with (`setOnInsert`, M4), and a seeded
+    // path under a unique index could collide (M13). Where the filter names a path the insert doesn't
+    // write, it goes beside a clause that never matches (no stored `_id` is the BSON MinKey; one the
+    // optimizer can't drop, as it drops `$in: []`): the server seeds from an `$or` only of one clause, so
+    // it means the same and seeds nothing. A filter of only written paths stays as it is — the server
+    // retries a duplicate key between two concurrent upserts only for a plain equality filter — and the
+    // wrapped one retries it here, once: the other upsert's insert is now there to update.
+    const insertWrites = [...Object.keys(mappedSet), ...Object.keys(mappedInsert), field];
+    const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
+    const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
+    const upsertOnce = async () => (await collection.updateOne(sent, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
+    let result: { upsertedId?: unknown } | null | undefined;
+    try {
+      result = await upsertOnce();
+    } catch (error) {
+      if (!seeds || (error as { code?: unknown }).code !== 11000) throw error;
+      result = await upsertOnce();
     }
+    // An insert reports the new document's `_id` (the driver's `upsertedId`).
+    if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
     else if (found) await this.emitWritten(model, { [field]: found[field] });
   }
 
@@ -1602,7 +1627,7 @@ function compileMongoUpdate(
   ops: Record<string, PatchOp>,
   ttl: readonly string[] = [],
   values: ValueVisitor<MongoExpr> = MONGO_VALUES,
-  idFields: ReadonlySet<string> = new Set()
+  idFields: IdFields = NO_ID_FIELDS
 ): { update: object; after?: object[] } {
   const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
   const computed = Object.values(ops).some((op) => op.kind === "setExpr");
@@ -1659,25 +1684,41 @@ function classicUpdate(ops: Record<string, PatchOp>): Record<string, Record<stri
   return update;
 }
 
-/** The top-level fields a filter's conditions name (outside its operators), as the server seeds an upsert from. */
-function filterHeads(filter: MongoFilter): string[] {
-  const heads = new Set<string>();
+/** The field paths a filter's conditions name outside its operators — what the server seeds an upsert from. */
+function filterPaths(filter: MongoFilter): string[] {
+  const paths: string[] = [];
   const walk = (node: unknown): void => {
     if (Array.isArray(node)) return node.forEach(walk);
     if (typeof node !== "object" || node === null) return;
     for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
       if (key === "$and" || key === "$or") walk(value);
-      else if (!key.startsWith("$")) heads.add(key.split(".")[0]!);
+      else if (!key.startsWith("$")) paths.push(key);
     }
   };
   walk(filter);
-  return [...heads];
+  return paths;
 }
 
-/** A computed id (a hex string, under `objectIdIdentity`) as the `ObjectId` a reference field holds; null stays null. */
-function asObjectId(value: MongoExpr): MongoExpr {
-  return { $let: { vars: { v: value }, in: { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] } } };
+/**
+ * Whether an identity stores the model's id as it is (`encode` and `decode` give it back unchanged), so
+ * a value expression reads its key and reference fields as ids with no mapping. Asked of a sample id;
+ * an `encode` that refuses it (an `ObjectId` of a non-hex string) maps.
+ */
+function keepsIds(identity: MongoIdentity): boolean {
+  try {
+    const sample = "keepsIds-probe";
+    return identity.encode(sample) === sample && identity.decode(sample) === sample;
+  } catch {
+    return false;
+  }
 }
+
+/** A model's reference fields, and how a computed id is written into one (`MongoIdentity.expressions.write`). */
+interface IdFields {
+  fields: ReadonlySet<string>;
+  write(field: string, value: MongoExpr): MongoExpr;
+}
+const NO_ID_FIELDS: IdFields = { fields: new Set(), write: (_field, value) => value };
 
 /** The field's pre-update value where it is an array, else [] (the reference's `asArray`). */
 function asArrayExpr(field: string): object {
@@ -1685,7 +1726,7 @@ function asArrayExpr(field: string): object {
 }
 
 /** Patch ops as the stages of a pipeline update, every value evaluated against the document as it was. */
-function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<MongoExpr>, idFields: ReadonlySet<string> = new Set()): object[] {
+function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<MongoExpr>, idFields: IdFields = NO_ID_FIELDS): object[] {
   const setStage: Record<string, unknown> = {};
   const unsetFields: string[] = [];
   for (const [field, op] of Object.entries(ops)) {
@@ -1694,7 +1735,7 @@ function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<Mongo
         setStage[field] = { $literal: op.value };
         break;
       case "setExpr":
-        setStage[field] = idFields.has(field) ? asObjectId(parseValue(op.value).compile(values)) : parseValue(op.value).compile(values);
+        setStage[field] = idFields.fields.has(field) ? idFields.write(field, parseValue(op.value).compile(values)) : parseValue(op.value).compile(values);
         break;
       case "inc":
         setStage[field] = { $add: [{ $ifNull: [`$${field}`, 0] }, op.by] };
@@ -1848,20 +1889,30 @@ function wholeEq(prop: string, value: unknown[]): MongoFilter {
 
 /**
  * Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11), for a model with
- * `identity` and the reference fields `refs`. `field("uuid")` reads the identity's key field, and under
- * `objectIdIdentity` the key and the reference fields read as their strings, so they compare with the
- * model's ids (M9).
+ * `identity` and the reference fields `refs`. `field("uuid")` reads the identity's key field, and the key
+ * and the reference fields read as the model's ids through the identity's `expressions` (M9, M14).
  */
 function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<string> = new Set()): ValueVisitor<MongoExpr> {
-  const stringIds = identity.objectId === true;
+  // The default identity stores the model's id as it is; another maps it through its `expressions`.
+  const mapped = identity !== UUID_IDENTITY && !keepsIds(identity);
+  const read = (path: string, stored: string): MongoExpr => {
+    if (!mapped) return stored;
+    if (!identity.expressions) {
+      throw new Error(
+        `A value expression over "${path}" needs this MongoIdentity's mapping as aggregation expressions: its encode/decode are JavaScript, ` +
+          "which the server can't run. Give the identity `expressions: { read, write }` (objectIdIdentity has them), or filter on the field directly."
+      );
+    }
+    return identity.expressions.read(stored);
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
       // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
       if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
         throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
       }
-      if (path === "uuid") return stringIds ? { $toString: `$${identity.field}` } : `$${identity.field}`;
-      return stringIds && refs.has(path) ? { $toString: `$${path}` } : `$${path}`;
+      if (path === "uuid") return read(path, `$${identity.field}`);
+      return refs.has(path) ? read(path, `$${path}`) : `$${path}`;
     },
     lit: (value) => ({ $literal: value }),
     arith: (op, operands) => {

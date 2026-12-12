@@ -41,9 +41,11 @@ export class HttpTransport implements Transport {
     return (await response.json()) as WireResponse;
   }
 
-  subscribe(op: WireRequest, onEvent: (event: unknown) => void, _ctx: Context): WireUnsubscribe {
+  subscribe(op: WireRequest, onEvent: (event: unknown) => void, _ctx: Context, onEnd?: () => void): WireUnsubscribe {
     const controller = new AbortController();
-    void this.stream(controller.signal, onEvent, op.schema);
+    void this.stream(controller.signal, onEvent, op.schema).then(() => {
+      if (!controller.signal.aborted) onEnd?.(); // refused, not served, or ended — not unsubscribed
+    });
     return () => controller.abort();
   }
 

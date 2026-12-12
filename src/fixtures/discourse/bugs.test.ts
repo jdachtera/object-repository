@@ -59,7 +59,7 @@ describe("discourse bugs", () => {
     return fields;
   };
   for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
-    it(`discourse-1: a post with a 'notice' custom field can't get a second, unrelated custom field [${name}]`, async (context) => {
+    it(`discourse-1: a post with a 'notice' custom field can get a second, unrelated custom field [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       const fields = await customFieldsOn(backend);
@@ -84,7 +84,7 @@ describe("discourse bugs", () => {
   });
   // The soft-delete flavour: PostActionCreator re-flagging after a rejected flag. Confirmed as a plain `it`:
   // "Unique constraint violated on "dc_post_actions" (user_id, post_id, targets_topic)."
-  it("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is refused [reference]", async () => {
+  it("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is stored [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const actions = orm.define({
       name: "dc_post_actions",
@@ -119,7 +119,7 @@ describe("discourse bugs", () => {
   // Confirmed as a plain `it`: "Duplicate entry 'https://blog.example.com/2026/01/a-very-long-article-slug-a-very'
   // for key 'dc_topic_embeds.dc_topic_embeds_embed_url'".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-2: two embed URLs that differ after character 255 collide on MySQL's unique (255) prefix index [MySQL]", async (context) => {
+  it("discourse-2: two embed URLs that differ after character 255 are both stored under a unique index [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -169,7 +169,7 @@ describe("discourse bugs", () => {
     return (await options.all().filter(eq("theme_ids", [3])).list()).map((o) => o.user_id);
   };
   for (const name of ["reference", "IndexedDB", "Postgres", "MySQL"]) {
-    it(`discourse-3: UserOption.where(theme_ids: [3]) matches nothing [${name}]`, async (context) => {
+    it(`discourse-3: UserOption.where(theme_ids: [3]) returns the exact match [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await themeOptionsOn(backend)).toEqual([2]);
@@ -192,7 +192,7 @@ describe("discourse bugs", () => {
   // as read + save (app.test.ts `updateAllBoolean`).
   // Confirmed as a plain `it`: "TypeError: Provided value cannot be bound to SQLite parameter 1."
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-4: Notification.read — update_all(read: true) as patchWhere throws on SQLite [SQLite]", async (context) => {
+  it("discourse-4: Notification.read — update_all(read: true) as patchWhere writes the boolean [SQLite]", async (context) => {
     const backend = await open("SQLite");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -228,7 +228,7 @@ describe("discourse bugs", () => {
     return rows.map((g) => g.key).sort((a, b) => Number(a[0]) - Number(b[0]));
   };
   for (const name of ["SQLite", "MySQL", "Postgres"]) {
-    it(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as raw driver values [${name}]`, async (context) => {
+    it(`discourse-5: Notification::Feed group keys (type, read, id > seen) come back as numbers and booleans [${name}]`, async (context) => {
       const backend = await open(name);
       if (!backend) return context.skip();
       expect(await feedKeys(backend)).toEqual([
@@ -248,7 +248,7 @@ describe("discourse bugs", () => {
   // engine — but it is one of the harness's engines, so app.test.ts runs that case on every engine but pg-mem.
   // Confirmed as a plain `it`: "💔 Your query failed to parse. Unexpected op_compare token: ">"" (the `#>`).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-6: eq on an embedded dotted path (notifications.data.display_username) fails to parse [Postgres (pg-mem)]", async (context) => {
+  it("discourse-6: eq on an embedded dotted path (notifications.data.display_username) finds the row [Postgres (pg-mem)]", async (context) => {
     const backend = await open("Postgres (pg-mem)");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -268,7 +268,7 @@ describe("discourse bugs", () => {
   // (`MYSQL_TYPES.text = "text"` in src/backends/sql/dialect.ts; the comment there says "no length cap").
   // Confirmed as a plain `it`: "Data too long for column 'raw' at row 1".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-7: a 32,000-character Chinese post (96 KB) is refused on MySQL [MySQL]", async (context) => {
+  it("discourse-7: a 32,000-character Chinese post (96 KB) is stored [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -291,7 +291,7 @@ describe("discourse bugs", () => {
   // the README promises "commits together … or rolls back … nothing is persisted".
   // Confirmed as a plain `it`: "expected 9 to be 8" (highest_post_number was bumped although the transaction threw).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-8: a PostCreator transaction whose post insert hits UNIQUE (topic_id, post_number) still bumps the topic [Mongo]", async (context) => {
+  it("discourse-8: a PostCreator transaction whose post insert hits UNIQUE (topic_id, post_number) throws and leaves the topic unchanged [Mongo]", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -337,7 +337,7 @@ describe("discourse bugs", () => {
     const byDay = await users.all().groupByExpr(dateToString(field("date_of_birth"), "%m-%d"), (a) => ({ n: a.count() }));
     return { byMonth: byMonth.map((g) => [Number(g.key), g.n]).sort((a, b) => a[0]! - b[0]!), byDay: byDay.map((g) => String(g.key)).sort() };
   };
-  it("discourse-9: birthdays grouped by month fail when a date_of_birth is within 24.8 days of the epoch [Mongo]", async (context) => {
+  it("discourse-9: birthdays group by month and day when a date_of_birth is within 24.8 days of the epoch [Mongo]", async (context) => {
     const backend = await open("Mongo");
     if (!backend) return context.skip();
     expect(await birthdays(backend)).toEqual({ byMonth: [[1, 2], [12, 1]], byDay: ["01-10", "01-12", "12-20"] });
@@ -354,7 +354,7 @@ describe("discourse bugs", () => {
   // reads the newest post with ORDER BY created_at DESC LIMIT 1 instead.
   // Confirmed as a plain `it`: "expected +0 to be 1767607200000".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-10: Topic.reset_highest's MAX(created_at) is 0 on the reference [reference]", async () => {
+  it("discourse-10: Topic.reset_highest's MAX(created_at) is the newest post's epoch ms [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const posts = orm.define({ name: "dc_posts", properties: { topic_id: integer(), created_at: date() } });
     posts.save(posts.createInstance({ uuid: "107", topic_id: 11, created_at: utc(2026, 1, 4) }));
@@ -373,7 +373,7 @@ describe("discourse bugs", () => {
   // Confirmed as a plain `it`: "expected [ 'faq', 'featured', 'feature-request', 'ux' ] to deeply equal
   // [ 'faq', 'feature-request', 'featured', 'ux' ]".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  it("discourse-11: tags ORDER BY name puts 'featured' before 'feature-request' on live Postgres [Postgres]", async (context) => {
+  it("discourse-11: tags ORDER BY name puts 'feature-request' before 'featured' (code-point order) [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

@@ -83,6 +83,20 @@ const NUL_FREE_TYPES = new Set(["text", "json", "array", "embedded"]);
 
 const hasNul = (value: JsonValue): value is string => typeof value === "string" && value.includes("\u0000");
 
+/**
+ * Whether no stored value at `path` holds U+0000: the uuid and a relation (its ids are uuids, refused
+ * with NUL), and a `text()`, a `json()` (its JSON text escapes it) or a string inside an
+ * `array()`/`embedded()` — validation refuses NUL in each on every engine.
+ */
+function nulFree(properties: PropertyMap, path: string): boolean {
+  if (path === "uuid") return true;
+  const [top, ...rest] = path.split(".");
+  const property = properties[top!] as AnyProperty | undefined;
+  if (property?.kind === "relationToOne" || property?.kind === "relationToMany") return rest.length === 0;
+  if (property?.kind !== "scalar" || !NUL_FREE_TYPES.has(property.type)) return false;
+  return rest.length === 0 || property.type === "array" || property.type === "embedded";
+}
+
 type NulFoldable = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" | "contains" | "textmatch" }>;
 
 /**
@@ -97,10 +111,7 @@ type NulFoldable = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "b
  * a NUL-free `s`, `s < p + "\0…"` exactly when `s <= p`, and `s > p + "\0…"` exactly when `s > p`.
  */
 export function foldNulComparand(node: NulFoldable, properties: PropertyMap): ExpressionNode | null {
-  const [top, ...rest] = node.property.split(".");
-  const property = properties[top!] as AnyProperty | undefined;
-  if (property?.kind !== "scalar" || !NUL_FREE_TYPES.has(property.type)) return null;
-  if (rest.length > 0 && property.type !== "array" && property.type !== "embedded") return null;
+  if (!nulFree(properties, node.property)) return null;
   const none: ExpressionNode = { type: "in", property: node.property, values: [] };
   const prefix = (value: string): string => value.slice(0, value.indexOf("\u0000"));
   const below = (bound: string, inclusive: boolean): ExpressionNode =>
@@ -291,7 +302,13 @@ function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): Va
  * when nothing folds.
  */
 export function foldMistypedValue(node: ValueNode, properties: PropertyMap): ValueNode {
-  const folded = mapChildren(node, (child) => foldMistypedValue(child, properties));
+  const folded = foldValue(node, properties);
+  refuseNulLiterals(folded);
+  return folded;
+}
+
+function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
+  const folded = mapChildren(node, (child) => foldValue(child, properties));
   // A test folded to a constant picks its branch, so no engine is handed `CASE WHEN FALSE …`.
   if (folded.type === "cond" && folded.test.type === "lit") return truthyLit(folded.test.value) ? folded.then : folded.otherwise;
   if (folded.type === "switch" && folded.branches.some((branch) => branch.when.type === "lit")) {
@@ -308,7 +325,51 @@ export function foldMistypedValue(node: ValueNode, properties: PropertyMap): Val
   if (folded.op !== "=" && folded.op !== "!=" && (composite(folded.left) || composite(folded.right))) return { type: "lit", value: false };
   const left = valueJsonType(folded.left, properties);
   const right = valueJsonType(folded.right, properties);
-  return left && right && left !== right ? { type: "lit", value: folded.op === "!=" } : folded;
+  if (left && right && left !== right) return { type: "lit", value: folded.op === "!=" };
+  return foldNulCompare(folded, properties) ?? folded;
+}
+
+/**
+ * A comparison of a NUL-free field (`nulFree`) with a string literal holding U+0000, answered as
+ * `foldNulComparand` answers a plain one: never equal; ordered by the literal's NUL-free prefix, as NUL
+ * is the lowest code point (`s < p + "\0…"` exactly when `s <= p`). Postgres can't bind the literal (V4).
+ */
+function foldNulCompare(node: Extract<ValueNode, { type: "vcompare" }>, properties: PropertyMap): ValueNode | null {
+  const flipped: Record<string, typeof node.op> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!=" };
+  const [field, literal, op] =
+    node.left.type === "field" && node.right.type === "lit"
+      ? [node.left, node.right.value, node.op]
+      : node.right.type === "field" && node.left.type === "lit"
+        ? [node.right, node.left.value, flipped[node.op]!]
+        : [null, null, node.op];
+  if (!field || typeof literal !== "string" || !hasNul(literal) || !nulFree(properties, field.path)) return null;
+  if (op === "=") return { type: "lit", value: false };
+  if (op === "!=") return { type: "lit", value: true };
+  const prefix: ValueNode = { type: "lit", value: literal.slice(0, literal.indexOf("\u0000")) };
+  return { type: "vcompare", op: op === "<" || op === "<=" ? "<=" : ">", left: field, right: prefix };
+}
+
+/**
+ * Refuse a string literal holding U+0000 left in a value expression once comparisons are folded: no
+ * store holds such a value, Postgres can't bind one, and SQLite cuts a string at it — so a key or value
+ * computed with one (`concat(field("label"), "\0")`) would differ by engine (V4).
+ */
+function refuseNulLiterals(node: ValueNode): void {
+  if (node.type === "lit") {
+    if (containsNul(node.value)) throw new Error("A value expression cannot use a string holding U+0000 (NUL): no store holds one, and Postgres can't bind it.");
+    return;
+  }
+  mapChildren(node, (child) => {
+    refuseNulLiterals(child);
+    return child;
+  });
+}
+
+function containsNul(value: unknown): boolean {
+  if (typeof value === "string") return value.includes("\u0000");
+  if (Array.isArray(value)) return value.some(containsNul);
+  if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => key.includes("\u0000") || containsNul(inner));
+  return false;
 }
 
 /** The reference's `truthy` for a literal: false, null and 0 are false. */
@@ -349,6 +410,8 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
 export function foldMistypedExpr(node: Extract<ExpressionNode, { type: "expr" }>, properties: PropertyMap): ExpressionNode {
   const comparison = foldMistypedValue({ type: "vcompare", op: node.comparator, left: node.left, right: node.right }, properties);
   if (comparison.type === "lit") return comparison.value === true ? { type: "all" } : { type: "in", property: "uuid", values: [] };
-  if (comparison.type !== "vcompare" || (comparison.left === node.left && comparison.right === node.right)) return node;
-  return { type: "expr", left: comparison.left, comparator: node.comparator, right: comparison.right };
+  if (comparison.type !== "vcompare" || (comparison.left === node.left && comparison.right === node.right && comparison.op === node.comparator)) return node;
+  // The fold may change the comparator too (a NUL bound's `<` becomes `<=` its prefix, and a literal
+  // on the left swaps the sides): take the folded comparison whole.
+  return { type: "expr", left: comparison.left, comparator: comparison.op, right: comparison.right };
 }

@@ -100,7 +100,7 @@ it("a second process's list()/get() see a ticket another process closed (Postgre
 // patch()/patchMany()/upsert() — no this.emit(); Repository.patch() only clears its own result cache.
 // Confirmed as a plain `it`: SQLite live snapshot stayed [] (expected [2, 5]); Mongo second manager read 0.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: liveQuery does not re-run after patch/patchWhere (SQLite)", async (context) => {
+it("liveQuery re-runs after patch/patchWhere (SQLite)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   const live = liveQuery(m.ticket.all().filter(gt("sort", 0)));
@@ -117,7 +117,7 @@ it("BUG: liveQuery does not re-run after patch/patchWhere (SQLite)", async (cont
   }
 });
 
-it("BUG: a patch through one manager is invisible to another manager's cached list() (Mongo)", async (context) => {
+it("a patch through one manager is visible to another manager's list() (Mongo)", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   const a = await helpdesk(backend);
   const b = await request(backend);
@@ -141,7 +141,7 @@ it("BUG: a patch through one manager is invisible to another manager's cached li
 // reached through RepositoryManager.transaction()'s write-batching fallback.
 // Confirmed as a plain `it`: the ticket count was 1 (expected 0).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: orm.transaction on Mongo keeps the ticket when a later write in the unit hits a unique key", async (context) => {
+it("orm.transaction on Mongo rolls back the ticket when a later write in the unit hits a unique key", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   const { orm, m } = await helpdesk(backend);
   const outcome = await orm
@@ -185,7 +185,7 @@ async function textMax(backend: Backend) {
     .filter(inList("entry_id", [1, 2]))
     .groupBy("entry_id", (a) => ({ subject: a.max(cond(cmp(field("field_id"), "=", 20), field("value"), null)) }));
 }
-it("BUG: max() over a text-valued expression is NaN on SQLite where the reference says 0", async (context) => {
+it("max() over a text-valued expression is 0 on SQLite, as on the reference", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const expected = (await textMax(engines.reference())).map((g) => [Number(g.key), g.subject]).sort();
   expect(expected).toEqual([
@@ -194,7 +194,7 @@ it("BUG: max() over a text-valued expression is NaN on SQLite where the referenc
   ]);
   expect((await textMax(backend)).map((g) => [Number(g.key), g.subject]).sort()).toEqual(expected);
 });
-it("BUG: max() over a text-valued expression throws on Postgres", async (context) => {
+it("max() over a text-valued expression resolves on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   await expect(textMax(backend)).resolves.toBeDefined();
 });
@@ -220,7 +220,7 @@ async function cdataUpserts(backend: Backend) {
   await m.ticketCdata.upsert(eq("ticket_id", 9), { set: { subject: "nine again" } });
   return (await m.ticketCdata.all().list()).map((row) => [row.ticket_id ?? null, row.subject]).sort();
 }
-it("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields, the reference does not", async (context) => {
+it("upsert without the key in setOnInsert — Mongo and the reference agree on the rows", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
   expect(await cdataUpserts(backend)).toEqual(await cdataUpserts(engines.reference()));
 });
@@ -234,7 +234,7 @@ it("BUG: upsert without the key in setOnInsert — Mongo seeds the match fields,
 // JSON true/false) like save() does. Cause: src/backends/sqlite/SQLiteBackend.ts patchDataExpr() binds
 // op.value unconverted. Confirmed as a plain `it`: TypeError "Provided value cannot be bound …".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: patchWhere({ annulled: true }) throws on SQLite (ThreadEvents::annul)", async (context) => {
+it("patchWhere({ annulled: true }) writes the boolean on SQLite (ThreadEvents::annul)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   expect(await m.threadEvent.patchWhere(and(eq("thread_id", 103), eq("event_id", EVENT.closed)), { annulled: true })).toBe(1);
@@ -251,7 +251,7 @@ it("BUG: patchWhere({ annulled: true }) throws on SQLite (ThreadEvents::annul)",
 // MYSQL_TYPES.text = "text" (the comment there says "no length cap").
 // Confirmed as a plain `it`: "Data too long for column 'body' at row 1".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEXT = 64 KiB)", async (context) => {
+it("a 25,000-character CJK thread entry body is stored by MySQL", async (context) => {
   const backend = await engine("MySQL", () => context.skip());
   const { m } = await helpdesk(backend);
   const body = "还是着火了".repeat(5000);
@@ -272,7 +272,7 @@ it("BUG: a 25,000-character CJK thread entry body is refused by MySQL (TEXT = 64
 // (`key: plan.groupBy.map((_, i) => row[`g${i}`])`, no decodeValue).
 // Confirmed as plain `it`s: Postgres keys were ["1", …]; SQLite keys were [0, 1].
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: groupBy over an integer column returns string keys on Postgres", async (context) => {
+it("groupBy over an integer column returns number keys on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   const { m } = await helpdesk(backend);
   const stats = await m.threadEvent.all().filter(eq("thread_type", OBJ.TICKET)).groupBy("event_id", (a) => ({ n: a.count() }));
@@ -280,7 +280,7 @@ it("BUG: groupBy over an integer column returns string keys on Postgres", async 
   // here was a miscount the string key hid: the lookup missed before it could compare).
   expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(7);
 });
-it("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (context) => {
+it("groupBy over a boolean column returns false/true keys on SQLite", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
   const { m } = await helpdesk(backend);
   const byAnswered = await m.ticket.all().groupBy("isanswered", (a) => ({ n: a.count() }));
@@ -298,7 +298,7 @@ it("BUG: groupBy over a boolean column returns 0/1 keys on SQLite", async (conte
 // columns), or decline to push down there. Cause: src/backends/sql/valueSql.ts (mod formula) +
 // postgresDialect.truncate. Confirmed as a plain `it`: "function trunc(float) does not exist".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async (context) => {
+it("a mod() filter (flags__hasbit FLAG_HIDDEN) answers on pg-mem", async (context) => {
   const backend = await engine("Postgres (pg-mem)", () => context.skip());
   const { m } = await helpdesk(backend);
   expect((await m.threadEntry.all().filter(hasBitMod("flags", ENTRY_FLAG.HIDDEN)).list()).map((e) => e.id)).toEqual([1005]);
@@ -314,7 +314,7 @@ it("BUG: a mod() filter (flags__hasbit FLAG_HIDDEN) crashes pg-mem", async (cont
 // src/repository/RepositoryManager.ts define() overloads (`SoftDeleteProperties` hard-codes deletedAt).
 // Confirmed as a plain `it`: `deletedAt` was undefined.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG: softDelete { field: 'deleted_at' } is typed as deletedAt (undefined at runtime)", async () => {
+it("softDelete { field: 'deleted_at' } is typed and stored as deleted_at", async () => {
   const { m } = await helpdesk(engines.reference());
   const [form] = await m.form.all().filter(eq("id", 3)).list();
   m.form.remove(form!);

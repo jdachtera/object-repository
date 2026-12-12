@@ -380,10 +380,10 @@ access. The **command plane** (task-based RPC for non-CRUD verbs) now rides the 
         Checked at runtime, not in the type: `transaction()` on a batching backend and
         `migrate()`/`rollback()` refuse a backend without it. `SyncBackend` gained `discardPending`, and
         `RemoteBackend` reports its own writes when its transport has no push (`backendContract.test.ts`).
-- [ ] **Open bugs** ([OPEN_BUGS.md](OPEN_BUGS.md)). An independent review of the fixture-bug fixes found
-      64 more bugs, each reproduced twice and listed with a failing test. 6 are still open, none high,
-      3 introduced by those fixes. The list also carries the two bugs recorded before the review that remain, and the
-      neighbouring bugs the fixes noted but left alone.
+- [x] **Open bugs** ([OPEN_BUGS.md](OPEN_BUGS.md)). An independent review of the fixture-bug fixes found
+      64 more bugs, each reproduced twice and listed with a failing test; the fixes for them found a few
+      more. All are fixed, each with a regression test, and the decisions they needed are in
+      [DECISIONS.md](DECISIONS.md).
 - [ ] **What real applications need that the library can't express** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)):
       20 gaps from the ten application fixtures (one more since built), grouped by how much they matter. Atomic `inc` and
       guarded patches on Postgres/MySQL, and the full-table read behind one uncompilable condition,

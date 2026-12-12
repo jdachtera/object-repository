@@ -64,6 +64,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### The transport (`BackendAdapter`, `RemoteBackend`)
 
+- **`RemoteBackend` reports its own writes before `persist()` resolves, with or without a change feed.**
+  It reported them from the persist reply only when no feed was open, and over `HttpTransport` a feed
+  counts as open even when the server refuses or doesn't serve it — so a client never saw its own writes
+  in a cached `list()`, or saw them late over SSE. Now the reply is always reported, and the feed's echo
+  of the same write is skipped (an identical event, within a minute), so a listener sees each event once.
 - **Every server refuses a bad uuid.** It refuses a `persist` whose record has a non-string or empty
   `uuid` (except a fresh save, which gets one) with `INVALID_RECORD`, with or without `PolicyBackend`.
 - **Change feeds carry only exposed models.** A server's feed carries only models a client may query:
@@ -279,10 +284,12 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **Mongo: an upsert's insert holds only what the record is created with.** Mongo's server seeds an
   inserted document from the filter's equalities too: `contains(tags, "x")` stored the string `"x"` in an
   `array()` field, `isNull(nick)` an explicit null, and a dotted path or an undeclared field its value.
-  These are now cleared right after the insert, as no other engine seeds them: each field the filter
-  names that the upsert didn't write, and only while it still holds the seeded value, so a write that
-  lands in between is kept. For a moment another reader can see them. To have such a field set on
-  insert, put it in `setOnInsert`.
+  Where the filter names a path the insert doesn't write, it is now sent beside a clause that never
+  matches, so the server seeds nothing and the inserted document holds only what the record is created
+  with, as on every other engine (a seeded dotted path no longer collides with a unique index either);
+  a duplicate key between two concurrent such upserts is retried once. A filter of written paths only —
+  the usual `upsert(eq("email", k), …)` — is sent as before, keeping the server's own retry. To have such a field set on insert, put it
+  in `setOnInsert`.
 - **Native upsert (SQLite, D1, Mongo) builds the inserted record like `createInstance`.** It keeps a
   `uuid` and `createdAt` given in `setOnInsert`, fills property defaults, and starts relations empty. Rows
   these engines inserted earlier have a generated uuid and lack defaulted fields. An upsert by the same
@@ -473,6 +480,15 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Properties, types and `define()`
 
+- **A uuid can't hold U+0000 (NUL), and a NUL comparand answers everywhere.** `createInstance` and
+  `save` refuse a uuid holding NUL (`ValidationError`), as `text()` already refused NUL in a value:
+  Postgres can't store one. A comparison with a NUL string now gets the reference's answer on every
+  engine also on a uuid, a relation and in a value expression (`eq(field("label"), "x\0")`, a `cmp` in
+  an aggregate): it can't hold, `!=` always does, an ordering goes by the string's NUL-free prefix.
+  `get`/`getMany`/`patch`/`restore` of a NUL uuid find nothing. A record a store already holds with a
+  NUL uuid (SQLite or Mongo could store one) still reads in a list, but saving it now throws. A NUL literal a value expression uses otherwise
+  (`concat(field("label"), "\0")`) is refused, on every engine alike: SQLite cut a key at it and
+  Postgres couldn't bind it.
 - **`integer()` holds safe integers only** (|n| ≤ 2^53 − 1), on every engine. Larger values throw
   `ValidationError` ("Expected a safe integer …") at `createInstance`/`patch`/`upsert`, also with a custom
   `schema` or codec on an integer-typed property. Before, they were stored by the reference, SQLite,
@@ -846,8 +862,13 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   `field("uuid")` reads `_id`, and the key and the mapped reference fields read as their hex strings, so
   `eq(field("owner"), id)`, a group key or a computed patch over them gives the reference's answer; they
   read a missing `uuid` field and an `ObjectId` before. A computed patch that writes an id into a reference
-  field stores it as an `ObjectId`, as a plain write does. This applies to `objectIdIdentity`, which now
-  marks itself with `objectId: true`; another custom `MongoIdentity` is read as stored.
+  field stores it as an `ObjectId`, as a plain write does.
+- **A custom `MongoIdentity` gives its mapping as aggregation expressions for value expressions.** Its
+  `encode`/`decode` are JavaScript, which the server can't run, so a value expression over the key or a
+  reference field read the stored form. Add `expressions: { read(stored), write(id) }` (aggregation
+  expressions; `objectIdIdentity` has them). Without them, such a value expression or a computed write
+  into a reference field now throws, naming the field; filters on the fields directly work as before. An
+  identity whose `encode`/`decode` keep the id as it is needs none.
 
 - **A date part over a value `Number()` can't read gives null.** Date parts and `dateToString` converted
   with `$toLong`, which failed the whole aggregate, `$expr` filter or computed patch over one document
@@ -958,6 +979,11 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### IndexedDB
 
+- **A unique index holds for a value IndexedDB can't key.** IndexedDB leaves a record out of an index
+  when its value isn't a valid IndexedDB key — a boolean, or an array holding a boolean, null or object,
+  or an `embedded()` object — so a `unique` index over such a field accepted duplicates. Such a key is
+  now checked in the write transaction (as a partial unique index's already was) and a duplicate throws
+  `UniqueConstraintError`. Existing duplicates stay; find them with a `groupBy` over the field.
 - **Filters that used to throw `DataError` scan instead.** That covers `eq`, ranges, `between` and
   `count()` on an indexed field when the comparand isn't an IndexedDB key (a boolean, null or object), and
   `between` with its ends reversed. IndexedDB never puts a record with a boolean value into an index, so

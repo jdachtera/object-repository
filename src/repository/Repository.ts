@@ -63,6 +63,16 @@ const BUILTIN_ACCEPTS: Readonly<Record<string, readonly ValueKind[]>> = {
   date: ["integer", "null"]
 };
 
+/**
+ * A uuid can't hold U+0000 (NUL): Postgres can't store it, so it is refused on every engine, as a `text()`
+ * value holding one is — which lets a comparison with one be answered without the store (V4).
+ */
+function refuseNulUuid(uuid: unknown): void {
+  if (typeof uuid === "string" && uuid.includes("\u0000")) {
+    throw new ValidationError([{ message: "A uuid cannot contain U+0000 (NUL): Postgres can't store it", path: ["uuid"] }]);
+  }
+}
+
 /** Resolves a model name to its repository (the RepositoryManager registry). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type RelationResolver = (model: string) => Repository<any> | undefined;
@@ -440,6 +450,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private buildInstance(source: Record_): Record_ {
     const uuid =
       typeof source.uuid === "string" && source.uuid.length > 0 ? source.uuid : this.generateId();
+    refuseNulUuid(uuid);
     const instance: Record_ = { uuid };
 
     for (const name of Object.keys(this.properties)) {
@@ -466,6 +477,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   async get(uuid: Uuid): Promise<InferModel<P> | null> {
+    // No record has a uuid holding U+0000 (`refuseNulUuid`), and Postgres can't even bind one (V4).
+    if (typeof uuid === "string" && uuid.includes("\u0000")) return null;
     if (this.readThrough) return ((await this.loadMany([uuid], { refresh: true }))[0] ?? null) as InferModel<P> | null;
     const cached = this.cache.getInstance(uuid);
     if (cached) {
@@ -479,6 +492,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   async getMany(uuids: Uuid[]): Promise<InferModel<P>[]> {
+    uuids = uuids.filter((uuid) => !(typeof uuid === "string" && uuid.includes("\u0000"))); // as `get`
     const instances = await this.loadMany(uuids, { refresh: this.readThrough });
     return instances as InferModel<P>[];
   }
@@ -513,6 +527,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async restore(uuid: Uuid): Promise<InferModel<P> | null> {
     if (!this.softDelete) throw new Error(`restore() requires softDelete on "${this.modelName}".`);
+    if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
     const [row] = await this.loadMany([uuid], { includeDeleted: true });
     if (!row) return null;
     (row as Record_)[this.softDelete.field] = null;
@@ -653,6 +668,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression }): Promise<InferModel<P> | null> {
     this.assertImmediateWriteAllowed("patch()");
+    if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
@@ -1987,6 +2003,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
+    refuseNulUuid(instance.uuid);
     visited.add(instance);
 
     this.applyTimestamps(instance);

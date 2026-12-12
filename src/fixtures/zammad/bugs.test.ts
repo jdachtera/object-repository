@@ -64,7 +64,7 @@ async function sortedGroups(backend: Backend) {
     after: (await groups.all().filter(gt("name", "S")).list()).map((g) => g.name).sort()
   };
 }
-it("BUG zammad-1: Postgres sorts/compares text by its collation (Group.sorted, filter_by_name)", async () => {
+it("zammad-1: Postgres sorts/compares text in code-point order, as the reference does (Group.sorted, filter_by_name)", async () => {
   const { reference, engine } = await both("Postgres", sortedGroups);
   expect(reference.sorted).toEqual(["Billing", "Sales", "Zentrale", "archiv", "sales intern", "Ärger-Management", "äpfel"]);
   expect(engine).toEqual(reference);
@@ -88,7 +88,7 @@ async function sortedTags(backend: Backend) {
 }
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
   // Fixed: the reference orders by code point too (expressions/nodes.ts compareText), so "！bang" first.
-  it(`BUG zammad-2: ${name} orders emoji after U+FF01 (code point), the reference before (UTF-16)`, async () => {
+  it(`zammad-2: ${name} and the reference both order emoji after U+FF01 (code point)`, async () => {
     const { reference, engine } = await both(name, sortedTags);
     expect(reference).toEqual(["Störung", "vpn", "！bang", "🔥hot"]);
     expect(engine).toEqual(reference);
@@ -122,7 +122,7 @@ async function codecAggregates(backend: Backend) {
   await ta.persist();
   return ta.all().aggregate((a) => ({ sum: a.sum("time_unit"), max: a.max(field("created_at")) }));
 }
-it("BUG zammad-3: sum/max over a codec'd field (decimal time_unit, date) — reference reduces decoded values, SQLite stored", async () => {
+it("zammad-3: sum/max over a codec'd field (decimal time_unit, date) agree between SQLite and the reference", async () => {
   const { reference, engine } = await both("SQLite", codecAggregates);
   expect(engine).toEqual(reference);
 });
@@ -145,7 +145,7 @@ async function floatSum(backend: Backend) {
   return ta.all().aggregate((a) => ({ s: a.sum("time_unit") }));
 }
 for (const name of ["SQLite", "Mongo"]) {
-  it(`BUG zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to 0.6, the reference to 0.6000000000000001`, async () => {
+  it(`zammad-4: ${name} sums 0.1 + 0.2 + 0.3 to the same float as the reference`, async () => {
     const { reference, engine } = await both(name, floatSum);
     expect(engine).toEqual(reference);
   });
@@ -157,9 +157,9 @@ for (const name of ["SQLite", "Mongo"]) {
 // Tag::Item.recommended groups tags by tag_item_id; ticket statistics group by state_id / group_id.
 // `groupBy("tag_item_id")` yields `key: "3"` on live Postgres (a bigint column read through `pg`), `3`
 // everywhere else — a `Map` keyed by item id silently misses on Postgres. Ran as plain `it`: received
-// "string" vs "number". (Same root cause as osticket-8; still present.)
+// "string" vs "number". (Same root cause as osticket-8; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-5: Postgres groupBy key of an integer column is a string (Tag::Item.recommended)", async () => {
+it("zammad-5: Postgres groupBy key of an integer column is a number (Tag::Item.recommended)", async () => {
   const backend = await engine("Postgres");
   const orm = new RepositoryManager({ backend });
   const tags = orm.define({ name: "zm_bug_tags", properties: { tag_item_id: integer(), o_id: integer() } });
@@ -174,7 +174,7 @@ it("BUG zammad-5: Postgres groupBy key of an integer column is a string (Tag::It
 // (public vs internal replies per agent) gives `key: 0` there and `false` on the reference. Ran as plain
 // `it` on SQLite: [0, 1] vs [false, true].
 for (const name of ["SQLite", "MySQL"]) {
-  it(`BUG zammad-5b: ${name} groupBy key of a boolean column is 0/1 (articles by internal)`, async () => {
+  it(`zammad-5b: ${name} groupBy key of a boolean column is false/true (articles by internal)`, async () => {
     const backend = await engine(name);
     const orm = new RepositoryManager({ backend });
     const articles = orm.define({ name: "zm_bug_articles", properties: { internal: boolean(), ticket_id: integer() } });
@@ -193,9 +193,9 @@ for (const name of ["SQLite", "MySQL"]) {
 // 1,500,000 characters (Ticket::Article#check_body); an HTML newsletter or a forwarded thread routinely
 // exceeds 64 KB. On MySQL the insert fails — the article (and, inside a transaction, the whole incoming
 // mail) is lost. 30,000 characters of German/CJK text (≈ 75 KB) suffice. Ran as plain `it`: "Data too
-// long for column 'body' at row 1". (Same root cause as osticket-7; still present.)
+// long for column 'body' at row 1". (Same root cause as osticket-7; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-6: MySQL rejects an article body over 64 KB ('Data too long for column body')", async () => {
+it("zammad-6: MySQL stores an article body over 64 KB", async () => {
   const backend = await engine("MySQL");
   const orm = new RepositoryManager({ backend });
   const articles = orm.define({ name: "zm_bug_long_articles", properties: { ticket_id: integer(), body: text() } });
@@ -212,9 +212,9 @@ it("BUG zammad-6: MySQL rejects an article body over 64 KB ('Data too long for c
 // OnlineNotification.mark_as_seen! (`update!(seen: true)`), the Ticket::Article `internal` toggle, user
 // deactivation (`active: false`) — every set-based boolean update. `patchWhere(…, { seen: true })` throws
 // "Provided value cannot be bound to SQLite parameter 1." on SQLite; `save()` of the same value works.
-// Ran as plain `it`: TypeError as quoted. (Same root cause as osticket-6; still present.)
+// Ran as plain `it`: TypeError as quoted. (Same root cause as osticket-6; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-7: SQLite patchWhere({ seen: true }) throws (OnlineNotification.mark_as_seen!)", async () => {
+it("zammad-7: SQLite patchWhere({ seen: true }) writes the boolean (OnlineNotification.mark_as_seen!)", async () => {
   const backend = await engine("SQLite");
   const orm = new RepositoryManager({ backend });
   const notifications = orm.define({ name: "zm_bug_notifications", properties: { user_id: integer(), seen: boolean() } });
@@ -235,7 +235,7 @@ it("BUG zammad-7: SQLite patchWhere({ seen: true }) throws (OnlineNotification.m
 // in IndexedDB also never contains a record, so it can't serve the query at all.) The fix is to keep
 // boolean equality off the index path. Ran as plain `it`: DataError as quoted.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) throws DataError", async () => {
+it("zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) counts the matching rows", async () => {
   const backend = await engine("IndexedDB");
   const orm = new RepositoryManager({ backend });
   const notifications = orm.define({ name: "zm_bug_seen_index", properties: { user_id: integer(), seen: boolean({ index: true }) } });
@@ -276,7 +276,7 @@ async function externalSyncLookup(backend: Backend) {
   return (await syncs.all().filter(and(eq("source", "Twitter"), eq("source_id", "1789012345678901234"))).list()).map((s) => s.uuid);
 }
 for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
-  it(`BUG zammad-9: ${name} eq() on a scalar() string column (BigInt-as-text external id) matches nothing`, async () => {
+  it(`zammad-9: ${name} eq() on a scalar() string column (BigInt-as-text external id) finds the row`, async () => {
     const { reference, engine } = await both(name, externalSyncLookup);
     expect(reference).toEqual(["1"]);
     expect(engine).toEqual(reference);
@@ -293,7 +293,7 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
 // uuid)` — throws there; live Postgres and the other engines answer it. app.test.ts reads the (tiny)
 // states table with the relation eager-loaded instead. Ran as plain `it`: the pg-mem parse error.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-10: pg-mem crashes on a relationToOne filter (Ticket::State by state_type.name)", async () => {
+it("zammad-10: pg-mem answers a relationToOne filter (Ticket::State by state_type.name)", async () => {
   const backend = await engine("Postgres (pg-mem)");
   const orm = new RepositoryManager({ backend });
   const m = defineZammadModels(orm);
@@ -311,7 +311,7 @@ it("BUG zammad-10: pg-mem crashes on a relationToOne filter (Ticket::State by st
 // `{ generator: "Increment", content: "0" }` (its native upsert copies the filter's equality fields), so
 // the next call finds the row; every other engine inserts a row *without* `generator` (the documented
 // "setOnInsert + set"), so each call inserts another counter and the re-read returns nothing. One call,
-// two semantics. Ran as plain `it` on Mongo: count 1 vs reference 2. (Same as osticket-5; still present.)
+// two semantics. Ran as plain `it` on Mongo: count 1 vs reference 2. (Same as osticket-5; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function findOrCreateCounter(backend: Backend) {
   const orm = new RepositoryManager({ backend });
@@ -321,7 +321,7 @@ async function findOrCreateCounter(backend: Backend) {
   await counters.upsert(eq("generator", "Increment"), { setOnInsert: { content: "0" } });
   return { rows: await counters.all().count(), withGenerator: await counters.all().filter(eq("generator", "Increment")).count() };
 }
-it("BUG zammad-11: Mongo upsert copies the match's equality fields into the new row, other engines don't", async () => {
+it("zammad-11: Mongo upsert treats the match's equality fields as the reference does", async () => {
   const { reference, engine } = await both("Mongo", findOrCreateCounter);
   expect(engine).toEqual(reference);
 });
@@ -395,9 +395,9 @@ it.fails("BUG zammad-13: pg-mem returns nothing for isNotNull(owner_id) AND notI
 // ticket and article are stored anyway (the write-batching fallback flushes an unordered bulkWrite that
 // applies every other write). The reference, SQLite, IndexedDB, Postgres and MySQL store nothing, as the
 // README promises ("commits together … or rolls back … nothing is persisted"). Ran as plain `it`:
-// tickets 1 vs 0. (Same as osticket-3; still present.)
+// tickets 1 vs 0. (Same as osticket-3; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-it("BUG zammad-14: Mongo keeps the ticket of a create transaction that failed on a duplicate tag", async () => {
+it("zammad-14: Mongo stores no ticket from a create transaction that failed on a duplicate tag", async () => {
   const backend = await engine("Mongo");
   const orm = new RepositoryManager({ backend });
   const m = defineZammadModels(orm);

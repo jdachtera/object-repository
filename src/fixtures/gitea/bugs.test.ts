@@ -37,7 +37,7 @@ describe("gitea bugs", () => {
   // a port would project instead of sorting in the database. Confirmed as a plain `it`: "expected [ null, null ]
   // to deeply equal [ 253370764800, 1767225600 ]".
   for (const engine of ["reference", "SQLite", "Postgres"]) {
-    it(`gitea-1: select({ key: cond(…) }) evaluates without the fields it reads [${engine}]`, async (context) => {
+    it(`gitea-1: select({ key: cond(…) }) fetches the fields it reads [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });
@@ -53,7 +53,7 @@ describe("gitea bugs", () => {
 
   // Confirmed as a plain `it`: "expected [ 1970, 1970 ] to deeply equal [ 1970, 2026 ]" (datePart) and, with the
   // first assertion removed, "expected [ 2, 2 ] to deeply equal [ 1, 2 ]" (switchExpr over allOf).
-  it("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) read missing fields [reference]", async () => {
+  it("gitea-1: select({ y: year(…) }) and select({ k: switchExpr(…) }) fetch the fields they read [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const milestones = orm.define({ name: "gt_milestone", properties: { id: integer(), is_closed: boolean(), num_issues: integer(), deadline_unix: integer() } });
     milestones.save(milestones.createInstance({ uuid: "1", id: 1, is_closed: true, num_issues: 0, deadline_unix: 0 }));
@@ -182,7 +182,7 @@ describe("gitea bugs", () => {
     const stored = (await fresh.all().list()).map((issue) => issue.name);
     return { refused, stored, search: await fresh.all().filter(eq("name", "pasted from a log\u0000 file")).count() };
   };
-  it("gitea-3: an issue title containing NUL cannot be stored [Postgres]", async (context) => {
+  it("gitea-3: an issue title containing NUL is refused by text() validation, the rest of the batch kept [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     expect(await nulTitle(backend)).toEqual({ refused: "ValidationError", stored: ["clean"], search: 0 });
@@ -199,7 +199,7 @@ describe("gitea bugs", () => {
   // body (a pasted log, a long RFC-style proposal, a 25,000-character CJK description) or a review comment's
   // diff hunk is refused with "Data too long for column 'content'" on MySQL only. Confirmed as a plain `it`:
   // "Data too long for column 'content' at row 1".
-  it("gitea-4: a 70 KB issue body is refused [MySQL]", async (context) => {
+  it("gitea-4: a 70 KB issue body is stored [MySQL]", async (context) => {
     const backend = await open("MySQL");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });
@@ -220,7 +220,7 @@ describe("gitea bugs", () => {
   // timestamp the client plots; a string "1767225600" makes `timestamp - offset` arithmetic in the caller go wrong
   // (`"1767225600" + 900` concatenates). Confirmed as plain `it`s: "expected '1767225600' to be type of 'number'".
   for (const engine of ["Postgres", "MySQL"]) {
-    it(`gitea-5: heatmap bucket keys (x - x % 900) come back as strings [${engine}]`, async (context) => {
+    it(`gitea-5: heatmap bucket keys (x - x % 900) come back as numbers [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       const orm = new RepositoryManager({ backend });
@@ -235,13 +235,13 @@ describe("gitea bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // gitea-6 · (same root cause as discourse-4 / mastodon-5 / redmine-8 / osticket-6 / zammad-7, still present)
+  // gitea-6 · (same root cause as discourse-4 / mastodon-5 / redmine-8 / osticket-6 / zammad-7, since fixed)
   // On SQLite — Gitea's default database — any `patch`/`patchWhere` carrying a boolean throws "Provided value
   // cannot be bound to SQLite parameter 1". Gitea's two hottest boolean writes: SetIssueAsClosed's guarded
   // `UPDATE issue SET is_closed = true, closed_unix = ? WHERE id = ? AND is_closed = false` (every close/reopen/
   // merge) and deleteTimes' `UPDATE tracked_time SET deleted = true WHERE …`. The port uses read + save().
   // Confirmed as plain `it`s: "Provided value cannot be bound to SQLite parameter 1."
-  it("gitea-6: closing an issue with a guarded boolean patch throws [SQLite]", async () => {
+  it("gitea-6: closing an issue with a guarded boolean patch writes it [SQLite]", async () => {
     const orm = new RepositoryManager({ backend: (await open("SQLite"))! });
     const issues = orm.define({ name: "gt_issue", properties: { is_closed: boolean(), closed_unix: integer() } });
     issues.save(issues.createInstance({ uuid: "1", is_closed: false, closed_unix: 0 }));
@@ -250,7 +250,7 @@ describe("gitea bugs", () => {
     expect(closed?.is_closed).toBe(true);
   });
 
-  it("gitea-6: deleteTimes' patchWhere({ deleted: true }) throws [SQLite]", async () => {
+  it("gitea-6: deleteTimes' patchWhere({ deleted: true }) writes the boolean [SQLite]", async () => {
     const orm = new RepositoryManager({ backend: (await open("SQLite"))! });
     const times = orm.define({ name: "gt_tracked_time", properties: { issue_id: integer(), user_id: integer(), time: integer(), deleted: boolean() } });
     times.save(times.createInstance({ uuid: "1", issue_id: 1, user_id: 3, time: 3600, deleted: false }));
@@ -303,7 +303,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite", "IndexedDB", "Mongo"]) {
-    it(`gitea-7: a failing transaction discards a concurrent committed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a failing transaction leaves a concurrent committed transaction's writes stored [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, false)).toEqual({ a: "committed", b: "rolled back", stored: ["A"] });
@@ -311,7 +311,7 @@ describe("gitea bugs", () => {
   }
 
   for (const engine of ["reference", "SQLite"]) {
-    it(`gitea-7: a committing transaction persists a concurrent failed transaction's writes [${engine}]`, async (context) => {
+    it(`gitea-7: a committing transaction does not persist a concurrent failed transaction's writes [${engine}]`, async (context) => {
       const backend = await open(engine);
       if (!backend) return context.skip();
       expect(await interleaved(backend, true)).toEqual({ a: "rolled back", b: "committed", stored: ["B"] });
@@ -335,7 +335,7 @@ describe("gitea bugs", () => {
   // other engine — the "New Repository → Owner" dropdown and every `ORDER BY name` user/org/repo list (explore
   // pages, keyset cursors over names) differ by store. Confirmed as a plain `it`: "expected [ 'acme', 'Go-Gitea' ]
   // to deeply equal [ 'Go-Gitea', 'acme' ]".
-  it("gitea-8: organizations ordered by name follow the database collation [Postgres]", async (context) => {
+  it("gitea-8: organizations ordered by name follow code-point order [Postgres]", async (context) => {
     const backend = await open("Postgres");
     if (!backend) return context.skip();
     const orm = new RepositoryManager({ backend });

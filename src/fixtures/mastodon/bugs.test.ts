@@ -207,7 +207,7 @@ for (const name of ["SQLite", "Mongo"]) {
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // mastodon-5 (high) — SQLite can't bind a boolean in `patch` / `patchWhere` / a conditional patch.
 //
-// Same defect as zammad-7 / osticket-6, still present. Mastodon flips booleans set-wise all the time:
+// Same defect as zammad-7 / osticket-6, since fixed. Mastodon flips booleans set-wise all the time:
 // ProcessStatusUpdateService `mentions.where.not(account_id: …).update_all(silent: true)`,
 // Trends::StatusBatch `statuses.update_all(trendable: true)`, AccountConversation `unread`, a tag review
 // (`listable: false`), `Follow#notify`. On SQLite each throws "Provided value cannot be bound to SQLite
@@ -238,7 +238,7 @@ it("mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) write bo
 // but bind a filter's comparand raw, so `eq("id", "0117…")` matches nothing on Postgres, MySQL and
 // pg-mem, and `lt("id", max_id)` compares against the quote character (every row is "less"), so
 // paginate_by_max_id returns the wrong page. The reference, SQLite, IndexedDB and Mongo answer correctly.
-// Same defect as zammad-9, still present. Workaround in models.ts: padded ids in a plain `text()`.
+// Same defect as zammad-9, since fixed. Workaround in models.ts: padded ids in a plain `text()`.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 const bigintId = () =>
@@ -305,7 +305,7 @@ it("mastodon-7: pg-mem returns each row once for repeated IN values (Account.whe
 // posts at 500 characters, but ActivityPub::Activity::Create stores remote content as received — long-form
 // servers (WriteFreely, Pleroma/Akkoma with raised limits, Lemmy posts) federate articles well past 64 KB
 // of HTML. `text()` is a MySQL TEXT column (65,535 bytes), so the insert fails with "Data too long for
-// column 'text'" and the status is dropped. Same defect as zammad-6 / osticket-7, still present.
+// column 'text'" and the status is dropped. Same defect as zammad-6 / osticket-7, since fixed.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-8: MySQL stores a federated status whose text is over 64 KB", async () => {
@@ -365,7 +365,7 @@ it("mastodon-9 (type-level): Model<> of a softDelete repository is its row type,
 // (written before the status) is stored, the status is refused, and the conversation is left as an orphan
 // whose `parent_status_id` points at a status that doesn't exist (the next status that tries to start a
 // conversation with that parent then collides with it). Every other engine stores nothing. Same defect as
-// zammad-14 / osticket-3, still present.
+// zammad-14 / osticket-3, since fixed.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-10: Mongo rolls back the conversation of a Create whose status hit the unique URI (transaction is atomic)", async () => {
