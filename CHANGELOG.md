@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2026-12-12
 
-The next release is a major version (3.0.0). What to change or run on an existing deployment is in
+A major release: some changes break existing code. What to change or run on an existing deployment is in
 [docs/UPGRADING.md](docs/UPGRADING.md); start with its [checklist](docs/UPGRADING.md#before-you-upgrade). Design choices are in
 [docs/DECISIONS.md](docs/DECISIONS.md).
 

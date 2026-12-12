@@ -4,9 +4,7 @@ What changes for an existing application when it moves to a newer release, and w
 change. New API you can ignore is under [New, opt-in](#new-opt-in). Before the first production run of
 a migration, read [Running a migration safely](MIGRATIONS.md#running-a-migration-safely).
 
-## Unreleased (since 2.1.0)
-
-The next release is a major version (3.0.0).
+## 3.0.0 (from 2.x)
 
 ### Before you upgrade
 

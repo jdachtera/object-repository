@@ -8,7 +8,7 @@ affected, how to reproduce it, and the impact you see. You'll get an answer with
 
 ## Supported versions
 
-Fixes go into the latest release. Until 3.0, earlier minor versions are not patched.
+Fixes go into the latest release; earlier versions are not patched.
 
 ## Scope
 

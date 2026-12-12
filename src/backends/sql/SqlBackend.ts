@@ -863,7 +863,7 @@ export class SqlBackend
    * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
    * so define models against the post-migration shape.
    *
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in the next major (docs/UPGRADING.md).
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
    */
   async migrate(migrations: Migration[]): Promise<MigrationReport> {
     warnLegacyMigrations();
@@ -872,7 +872,7 @@ export class SqlBackend
 
   /**
    * Revert the `count` most-recently-applied migrations that declare a `down` (default 1).
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in the next major (docs/UPGRADING.md).
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
    */
   async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
     warnLegacyMigrations();

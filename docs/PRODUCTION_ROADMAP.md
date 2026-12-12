@@ -62,7 +62,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       batch so this stays additive).
 - [ ] **Remove the legacy SQL migrations (S).** `SqlBackend.migrate()` / `rollback()` and the
       SQL-only `Migration` exports of `object-repository/sql` are deprecated (they warn once, and
-      [UPGRADING.md](UPGRADING.md) has the move to `orm.migrate()`). Remove them in the next major.
+      [UPGRADING.md](UPGRADING.md) has the move to `orm.migrate()`). Remove them in 4.0.
 
 ### Queries and storage
 
@@ -89,10 +89,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **First tagged release (S).** The release workflow (`.github/workflows/release.yml`) publishes a
-      `vX.Y.Z` tag to npm with provenance and to JSR; it needs an `NPM_TOKEN` secret and the JSR
-      package linked to the repository. Cut the CHANGELOG's Unreleased section into a version (the
-      Unreleased changes are breaking in places, so the next release is 3.0.0) and push the tag.
+- [ ] **Publish 3.0.0 (S).** The version and CHANGELOG are cut. The release workflow
+      (`.github/workflows/release.yml`) publishes a `vX.Y.Z` tag to npm with provenance and to JSR once
+      the `NPM_TOKEN` secret exists and the JSR package is linked to the repository; then push `v3.0.0`.
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 
