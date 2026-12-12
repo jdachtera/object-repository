@@ -116,7 +116,7 @@ field's type**: `text({ schema: z.enum(["song", "exercise"]) })` is typed `"song
 `string`, so the model matches a zod-typed collection exactly:
 
 ```ts
-import { text, integer, float, boolean, date, json, array, embedded } from "object-repository";
+import { text, integer, float, boolean, date, json, array, embedded, nullable } from "object-repository";
 import { z } from "zod";
 
 orm.define({
@@ -130,6 +130,7 @@ orm.define({
     role:    text({ required: true, default: "member" }), // required at save; the default satisfies it
     active:  boolean(),
     createdAt: date(),                 // model holds a Date; stored as an epoch int
+    closedAt: nullable(date()),        // Date | null: null is stored and read back as null everywhere
     tags:    array<string>(),          // native JSON array (push/addToSet/pull patch ops)
     prefs:   json<{ theme: string }>(),// opaque blob — model holds an object, stored as a JSON string
     // nested subdoc, queryable by dotted path. Either name the type…

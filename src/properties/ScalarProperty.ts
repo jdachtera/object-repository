@@ -35,6 +35,8 @@ export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   deprecatedSince?: number;
   /** The property this one shadows while a rename's compatibility window is open. */
   mirrors?: string;
+  /** `null` is a value of this field (see `nullable()`). */
+  nullable?: boolean;
 }
 
 /**
@@ -58,8 +60,17 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
   readonly type: string;
   readonly deprecatedSince: number | undefined;
   readonly mirrors: string | undefined;
+  /** `null` is a value of this field: validated, stored and read back as `null` on every engine. */
+  readonly nullable: boolean;
+  /** What this property was built from, so `nullable()` can build the same one taking `null`. */
+  readonly config: ScalarPropertyConfig<Runtime, Stored>;
 
   constructor(config: ScalarPropertyConfig<Runtime, Stored>) {
+    this.config = config;
+    this.nullable = config.nullable ?? false;
+    if (this.nullable && config.required) {
+      throw new Error("A field can't be both nullable and required: required refuses null.");
+    }
     this.schema = config.schema;
     this.codec = config.codec;
     this.unique = config.unique ?? false;
@@ -89,11 +100,13 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
    * `array`/`embedded` value with U+0000 in a string or key.
    */
   validate(value: unknown): Runtime {
+    if (value === null && this.nullable) return null as Runtime;
     return this.checkStored(validateSync(this.schema, value));
   }
 
   /** Async counterpart of `validate`, for validators that resolve asynchronously. */
   async validateAsync(value: unknown): Promise<Runtime> {
+    if (value === null && this.nullable) return null as Runtime;
     return this.checkStored(await validateAsync(this.schema, value));
   }
 
@@ -106,11 +119,13 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
 
   /** Encode a runtime value to its stored JSON form (for writing to a backend). */
   encode(value: Runtime): Stored {
+    if (value === null && this.nullable) return null as Stored;
     return this.codec.encode(value);
   }
 
   /** Decode a stored JSON value back to its runtime form (for reading from a backend). */
   decode(stored: Stored): Runtime {
+    if (stored === null && this.nullable) return null as Runtime;
     return this.codec.decode(stored);
   }
 }

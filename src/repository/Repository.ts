@@ -281,8 +281,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
       if (!sameValue(current, before)) continue; // edited here: the local edit wins
       if (property.kind === "scalar") {
-        if (after === null) delete instance[name];
-        else instance[name] = property.decode(after);
+        if (after === null) {
+          if (property.nullable) instance[name] = null; // a nullable field reads null as null
+          else delete instance[name];
+        } else instance[name] = property.decode(after);
         changed = true;
         continue;
       }
@@ -458,6 +460,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property.kind === "scalar") {
         if (name in source) instance[name] = property.validate(source[name]);
         else if (property.hasDefault) instance[name] = property.makeDefault();
+        else if (property.nullable) instance[name] = null;
       } else if (property.kind === "computed") {
         // Derived on read — filled by applyComputed below, never from `source`.
         continue;
@@ -1618,7 +1621,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar") {
-        const value = this.storedValue(row, name);
+        // A nullable field reads absent as null: the SQL stores keep null and absent both as NULL.
+        const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
         // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
         // stores null as absent.)
         if (was && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, was, name, property)) {
@@ -1655,7 +1659,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar") {
-        const value = this.storedValue(row, name);
+        const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
         if (value !== undefined) instance[name] = property.decode(value);
       }
     }

@@ -21,6 +21,7 @@ export {
   array,
   embedded,
   scalar,
+  nullable,
   computed,
   relationToOne,
   relationToMany

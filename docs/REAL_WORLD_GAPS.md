@@ -33,7 +33,6 @@ production.
 
 | Gap | Apps | What it would take |
 |---|---|---|
-| **Nullable scalars.** `date()`, `integer()` and `text()` refuse `null`, and the model types have no `null`. Apps clear dates and ids all the time. | osTicket, Zammad, Ghost, Mastodon | 1–2 days: `{ nullable: true }` on each factory, and `null` read back the same on every engine. |
 | **Delete by filter.** There is `patchWhere` but no `removeWhere`, and relations have no cascades. | 8 of 10 | 1–2 days for `removeWhere`; 1–2 weeks for `ON DELETE CASCADE / SET NULL` on relations. |
 | **Sequences and increment-and-return.** No auto-increment, no `UPDATE … RETURNING`, no row lock. | 6 of 10 | 2–3 weeks, after atomic patch: `patch(…, { returning })` from the same statement, plus a `sequence()` helper. |
 | **Case-insensitive equality, unique keys and ordering.** No `lower()`, no expression index. | 9 of 10 | 1–2 days for an ASCII `lower()`/`upper()` value expression; 1–2 weeks for case-insensitive unique keys (a maintained shadow column). |
@@ -72,6 +71,8 @@ Three fixture findings were expressible with what exists, and the fixtures label
 
 ## Built since
 
+- **Nullable scalars** (osTicket, Zammad, Ghost, Mastodon). `nullable(date())`, `nullable(text())`
+  and so on take `null` as a value, typed `T | null`, read back as `null` on every engine.
 - **One uncompilable condition no longer makes a SQL query read the whole table** (Nextcloud). On
   Postgres and MySQL the conditions that compile still narrow the read (`WHERE storage = ?`), and the
   rest is checked in memory. What can't compile (a `LIKE` with `_` or `%` in the pattern, a

@@ -312,6 +312,16 @@ export function scalar<Runtime, Stored extends JsonValue>(
   });
 }
 
+/**
+ * The same field, taking `null` as a value: `nullable(date())`, `nullable(integer({ index: true }))`.
+ * `null` is validated, stored and read back as `null` on every engine — an absent value reads back as
+ * `null` too, since the SQL stores keep both as NULL — and a new instance without the field starts at
+ * `null` (unless the field has a `default`). Filter for it with `isNull`. Can't be `required`.
+ */
+export function nullable<Runtime, Stored extends JsonValue>(property: ScalarProperty<Runtime, Stored>): ScalarProperty<Runtime | null, Stored | null> {
+  return new ScalarProperty({ ...property.config, nullable: true }) as unknown as ScalarProperty<Runtime | null, Stored | null>;
+}
+
 // --- computed / virtual fields ------------------------------------------------------------
 
 /**

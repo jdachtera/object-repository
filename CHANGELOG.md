@@ -17,6 +17,8 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
   [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
 - `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo,
   `get()` and `list()` read through to the store by default and update cached instances in place.
+- `nullable(property)`: a scalar field that takes `null`, typed `T | null` and read back as `null` on
+  every engine (an absent value too); `isNull` finds it.
 - Optional `Backend.takePending()` / `restorePending()` for custom backends; `discardPending` is
   required without an interactive `transaction()`.
 - `timestamps` accepts field names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`.
