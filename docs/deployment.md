@@ -1,8 +1,7 @@
 # Deploying a server
 
-How to put the pieces together for a server that clients reach over the network: who the caller is,
-what they may do, what they may send, and how the schema changes under them. Every option named here
-is documented in the API reference (`pnpm docs:api`).
+A server that clients reach over the network: who the caller is, what they may do, what they may
+send, and how the schema changes under them. Every option is in the API reference (`pnpm docs:api`).
 
 ## The stack
 
@@ -103,9 +102,8 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   `retries`) so a stalled statement fails instead of hanging a request. Reads and whole transactions
   are retried; single writes only time out.
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
-  operation (`onSlowQuery` fires past `slowThresholdMs`); `onScan`
-  on the SQL backends reports queries answered by filtering rows in memory — the ones to index or
-  rewrite.
+  operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
+  ones to index or rewrite.
 - **Clients.** Both transports reopen a dropped change feed with backoff; `onReconnect` is where a
   client refetches what changed while it was down (missed changes aren't replayed).
 - **Several server processes.** Caches read through to Postgres, MySQL and Mongo by default, so a

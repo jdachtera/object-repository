@@ -7,55 +7,29 @@ The release history is in [CHANGELOG.md](../CHANGELOG.md), behaviour changes in
 
 ## Positioning
 
-This is an **isomorphic query + offline-sync layer** (peers: RxDB, Replicache, ElectricSQL), not a
-server-side relational mapper like TypeORM/Prisma/Mongoose. The roadmap leans into that lane: make
-the SQL backends first-class *and* keep the sync/isomorphic story strong, rather than becoming a
-second Prisma.
-
-It is the **data plane** of a full-stack app — typed queries, entity writes, realtime, offline, and
-row-level auth over one transport, replacing most of what teams reach for tRPC/GraphQL to do for data
-access. The **command plane** (task-based RPC for non-CRUD verbs) rides the same transport, so it can
-be a one-stop client↔server surface rather than needing a parallel RPC stack.
+An isomorphic query and offline-sync layer (peers: RxDB, Replicache, ElectricSQL), not a server-side
+relational mapper like TypeORM or Prisma. It is the data plane of a full-stack app (typed queries,
+writes, realtime, offline and row-level auth over one transport), with a command plane for non-CRUD
+calls on the same transport.
 
 ## Built
 
-The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides under `docs/`.
+Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides under `docs/`.
 
-- **Storage.** In-memory reference, IndexedDB, SQLite/D1 (JSON blob), Postgres and MySQL (columnar:
-  one typed column per scalar field plus a `_extra` JSON overflow), Mongo. Declared and partial
-  unique indexes, TTL indexes, additive column provisioning, multi-row batched writes, per-call
-  timeout and retry (`resilientExecutor`).
-- **Queries.** Typed `where`, push-down with the in-memory reference as the fallback (text search,
-  `isNull`, nested paths, `embedded()` paths, IN lists of any length), aggregates and `groupBy`,
-  `countDistinct`, zoned date parts, ranking windows (`windowed()`), keyset paging (`page()`),
-  batched relation loading (no N+1), to-one relation filters, array membership, computed fields,
-  soft deletes, `orm.raw()`, and a Mongo query and write facade (`object-repository/compat/mongo`).
-- **Writes.** Dirty tracking scoped to changed columns, `create` with `onConflict`, conditional and
-  computed `patch`/`patchWhere`/`upsert`, field defaults and `required`, unique checks before the
-  write (`uniquePreCheck`), interactive transactions on Postgres/MySQL and a per-transaction unit of
-  work elsewhere, scoped by `AsyncLocalStorage` (writes from outside the callback are never pulled
-  in).
-- **Consistency across engines.** The reference is the spec ([DECISIONS.md](DECISIONS.md) §4): the
-  ten application fixtures under `src/fixtures/` and the review that followed them found about a
-  hundred cross-engine bugs, all fixed with regression tests. Caches read through to the store on
-  Postgres, MySQL and Mongo, so a second process's writes are seen (§3).
-- **Migrations.** A portable, version-gated runner ([MIGRATIONS.md](MIGRATIONS.md)): an operation IR
-  with one reference executor, expand/contract phases behind `minSupportedSchemaVersion`, rename
-  windows, `orm.plan()`, a compare-and-set lease, resumable phases, client/server schema-version
-  negotiation. Covered by conformance, property-based and crash-injection tests on every engine.
-- **Sync and transport.** HTTP and WebSocket transports, `BackendAdapter` (validates every client
-  write against the server's models, exposes only those, refuses oversized results), `RemoteBackend` with a
-  change feed, offline-first `SyncBackend` (HLC, tombstones, durable outbox, optional field-level
-  merge), a durable `BackendSyncTarget`, `DurableObjectSocketHost`, row-level `PolicyBackend`,
-  field-level hiding (`AccessPolicy.hide`), sync scoped by the same policy (`SyncTargetAdapter`), `HooksBackend`, `observe()` (windowing included), typed errors across the wire
-  (`ObjectRepositoryError`), a scan signal on the SQL backends (`onScan`), the command plane with middleware, `liveQuery` with predicate-scoped
-  invalidation.
-- **Moving data.** `copyBackend` (paged bulk copy between any two stores), `multiWriteBackend`
-  (dual writes for a cutover), `defineFactory` for seed data.
-- **Packaging and release.** ESM subpath exports, `sideEffects: false`, injected drivers (none bundled),
-  JSR config, generated API reference (`pnpm docs:api`), a consumer-side package check and publint in
-  CI, a tagged release workflow (npm with provenance, JSR), Dependabot, `SECURITY.md`, and a
-  deployment and security guide ([deployment.md](deployment.md)).
+- Storage: in-memory, IndexedDB, SQLite/D1, Postgres and MySQL (columnar), Mongo; unique, partial and
+  TTL indexes; per-call timeout and retry.
+- Queries: push-down with the in-memory reference as fallback, aggregates, windows, keyset paging,
+  batched relation loading, soft deletes, `orm.raw()`, a Mongo compatibility facade.
+- Writes: dirty tracking, `create` with `onConflict`, conditional and computed `patch`/`patchWhere`/`upsert`, scoped
+  transactions.
+- Cross-engine consistency: the reference is the spec ([DECISIONS.md](DECISIONS.md) §4), enforced by
+  ten application fixtures.
+- Migrations: a portable, version-gated runner ([MIGRATIONS.md](MIGRATIONS.md)).
+- Sync and transport: HTTP and WebSocket, `RemoteBackend`, offline-first `SyncBackend`, row- and
+  field-level policy, `liveQuery`, the command plane.
+- Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
+- Packaging: ESM subpath exports, JSR, generated API reference, a tagged release workflow
+  ([deployment.md](deployment.md)).
 
 ## Open
 
@@ -66,7 +40,8 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
       replayed: that needs a server-side change log a client can resume from by cursor.
 - [ ] **Wire protocol completeness (M).** `patch`, `upsert` and windowed queries are not wire
       operations (the protocol has `query`, `queryUuids`, `count`, `aggregate`, `persist`, `command`), so
-      over a transport they fall back to read-then-write or to the reference on the client. Add them, with capability negotiation in the handshake.
+      over a transport they fall back to read-then-write or to the reference on the client. Add them,
+      with capability negotiation in the handshake.
 - [ ] **A WHATWG `fetch` handler (S).** Today the HTTP server is a Node request listener; Workers,
       Deno, Bun and edge runtimes need `(Request) => Promise<Response>`.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
@@ -94,9 +69,10 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 20
       gaps from the ten fixtures. Next: the common features (case-insensitive keys, sorting by an
       expression, decimals, 64-bit integers, cascades on relations). Joins and recursive queries come later.
-- [ ] **Deeper push-down on Postgres/MySQL (M).** `exists`, array-of-object filters (`any`, `size`),
-      comparators on nested JSON paths, and JSON paths into declared `json()` columns still scan on
-      the columnar backends (they push down on SQLite and Mongo).
+- [ ] **Deeper push-down on Postgres/MySQL (M).** The compilable parts of a filter already narrow the
+      rows read; `exists`, array-of-object filters (`any`, `size`), comparators on nested JSON paths
+      and JSON paths into `json()` columns are still evaluated in memory over those rows (they push
+      down on SQLite and Mongo).
 - [ ] **Single-query relation filters (M).** A to-one relation filter resolves the target predicate
       with a second query; a correlated `EXISTS` (or a `JOIN`) needs cross-model resolution in the
       SQL compiler.
@@ -104,26 +80,25 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
       the caching engines clears every result for a model on any write.
 - [ ] **SQLite onto the columnar layout (M).** SQLite/D1 still store one JSON blob per record, so
       dirty tracking can't scope writes and indexes are expression indexes.
-- [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §4): a Mongo
+- [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md §4](CLOUD_DATABASES.md#4-works-with-small-changes)): a Mongo
       option to drop the `$type` partial filter on unique indexes (DocumentDB, Firestore), a
       Turso/libSQL preset, a `transactionalDdl` override (CockroachDB), a PlanetScale executor, a
-      Mongo retry wrapper for Cosmos DB's rate limiting (error 16500), and a suite that checks each
-      engine's error codes map to the library's errors.
-- [ ] **DynamoDB backend (L)** ([CLOUD_DATABASES.md](CLOUD_DATABASES.md) §6). Deferred until a user
+      Mongo retry wrapper for Cosmos DB's throttling, and an error-code suite per service.
+- [ ] **DynamoDB backend (L)** ([CLOUD_DATABASES.md §6](CLOUD_DATABASES.md#6-dynamodb)). Deferred until a user
       needs it ([DECISIONS.md](DECISIONS.md) §8).
 
 ### Release and packaging
 
 - [ ] **First tagged release (S).** The release workflow (`.github/workflows/release.yml`) publishes a
       `vX.Y.Z` tag to npm with provenance and to JSR; it needs an `NPM_TOKEN` secret and the JSR
-      package linked to the repository. Cut the CHANGELOG's Unreleased section into a version (this
-      branch's changes are breaking in places: a major) and push the tag.
+      package linked to the repository. Cut the CHANGELOG's Unreleased section into a version (the
+      Unreleased changes are breaking in places, so the next release is 3.0.0) and push the tag.
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 
 ### CI and testing
 
-- [ ] **Broader CI (M).** A Node version matrix, lint, type-checking and running the examples,
+- [ ] **Broader CI (M).** A Node version matrix, lint and running the examples,
       IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd, Bun and Deno smoke
       tests, and the Mongo replica-set suite (TTL expiry and multi-document transactions run locally
       only). Pin actions by SHA.

@@ -2,8 +2,7 @@
 
 `DurableObjectSocketHost` (from `object-repository/transport/server`) is the server side of
 `WebSocketTransport` for a Durable Object that uses the WebSocket hibernation API. It speaks the
-same frames as `attachWebSocketServer` (both use `src/transport/ws/frames.ts`), so a client cannot
-tell which host it is talking to.
+same frames as `attachWebSocketServer`, so a client cannot tell which host it is talking to.
 
 ```ts
 import { BackendAdapter, DurableObjectSocketHost } from "object-repository/transport/server";
@@ -14,7 +13,7 @@ export class Room {
   constructor(state: DurableObjectState, env: Env) {
     // Build the host in the constructor: it runs again on every wake, which is when the per-socket
     // change-feed subscriptions are rebuilt from `state.getWebSockets()`.
-    this.host = new DurableObjectSocketHost(state, new BackendAdapter(backendFor(env)), {
+    this.host = new DurableObjectSocketHost(state, new BackendAdapter({ backend: backendFor(env), models: modelsFor(env) }), {
       context: (request) => authenticate(request, env), // throw -> 401, no socket accepted
       visible: (event, ctx) => canSee(event, ctx)         // gate for publish() only
     });
@@ -62,7 +61,7 @@ it every socket receives every published event.
 
 ## Runtime surface
 
-The `object-repository/transport` and `object-repository/transport/server` entries import nothing Node-only at runtime
-(`src/transport/workerSafe.test.ts` walks the import graph to keep it that way). `upgrade()` needs
+The `object-repository/transport` and `object-repository/transport/server` entries import nothing
+Node-only at runtime. `upgrade()` needs
 the Workers `WebSocketPair` and a `Response` that accepts status 101 and `webSocket`. Outside
 workerd, inject `options.WebSocketPair` or call `accept(serverSocket, ctx)` yourself.

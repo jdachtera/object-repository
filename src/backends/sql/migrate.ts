@@ -1,6 +1,6 @@
 /**
- * A versioned, runnable migration flow for the columnar SQL backends (ARCHITECTURE.md §3;
- * PRODUCTION_ROADMAP.md "Full migrations").
+ * The deprecated SQL-only migration flow for the columnar SQL backends (ARCHITECTURE.md §3). The
+ * portable runner in src/migrations replaces it and adopts the names it recorded.
  *
  * A `Migration` names an ordered schema change; its `up` (and optional `down`) receive a
  * `SchemaBuilder` that records dialect-specific DDL — create/drop table, add/drop/rename/retype

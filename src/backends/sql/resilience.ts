@@ -1,5 +1,5 @@
 /**
- * Connection resilience for the SQL executor (PRODUCTION_ROADMAP.md "Connection resilience"): a
+ * Connection resilience for the SQL executor: a
  * timeout on every driver call plus retry-with-backoff for transient failures — wrapped at the
  * `SqlExecutor` seam, which is the only layer that can retry *safely*.
  *
