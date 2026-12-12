@@ -26,6 +26,8 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
 - Mongo: `MongoIdentity.expressions` (read/write value expressions for custom `_id` types; the
   ObjectId identity uses `$toString`/`$toObjectId`), `MongoRestoreError`,
   `MongoBackendOptions.transactions`.
+- Postgres/MySQL: a filter that can't be compiled whole no longer reads the whole table; its
+  compilable conditions narrow the read and the rest is checked in memory.
 - Postgres/MySQL: `patch` and `patchWhere` are atomic per record (rows locked with `SELECT … FOR
   UPDATE` and patched in one transaction), so concurrent `inc`s all count and a `where` guard works as an
   optimistic lock.

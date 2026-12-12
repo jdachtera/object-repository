@@ -112,11 +112,10 @@ is left is guidance.
 
 ### Queries and storage
 
-- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 23
-      gaps from the ten fixtures. In order ([DECISIONS.md](DECISIONS.md) §7): compiling the
-      compilable part of a partly uncompilable condition, nullable scalars, `removeWhere`, and atomic
-      `inc` on IndexedDB and in memory (Postgres, MySQL, SQLite and Mongo have it). Joins and
-      recursive queries come later.
+- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 22
+      gaps from the ten fixtures. In order ([DECISIONS.md](DECISIONS.md) §7): nullable scalars,
+      `removeWhere`, and atomic `inc` on IndexedDB and in memory (Postgres, MySQL, SQLite and Mongo
+      have it). Joins and recursive queries come later.
 - [ ] **Deeper push-down on Postgres/MySQL (M).** `exists`, array-of-object filters (`any`, `size`),
       comparators on nested JSON paths, and JSON paths into declared `json()` columns still scan on
       the columnar backends (they push down on SQLite and Mongo).

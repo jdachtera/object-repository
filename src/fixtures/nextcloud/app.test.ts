@@ -978,17 +978,17 @@ describe("cross-cutting gaps", () => {
     });
   }
 
-  // GAP — joins / partial push-down / the scan cliff, measured on the SQL the Postgres backend emits
-  // (pg-mem, through a logging client — the documented "inject any pg client" seam). When *any* part of
-  // a filter can't be compiled, the whole query becomes `SELECT * FROM table` with no WHERE and is
-  // filtered in memory: the pushable `storage = ?` is dropped too. In Nextcloud that is
+  // SUPPORTED (was a GAP) — partial push-down, measured on the SQL the Postgres backend emits (pg-mem,
+  // through a logging client — the documented "inject any pg client" seam). When part of a filter can't
+  // be compiled, the compilable conjuncts still narrow the read (`WHERE storage = ?`) and the rest is
+  // checked in memory; before, the whole query became `SELECT * FROM table`. In Nextcloud that is
   //   - getChildIds of any folder whose name has `_`, `%` or `\` ("Photos_2024") — LIKE metacharacters
   //     scan instead of being escaped;
   //   - every case-insensitive search (file search, user/group search) — ILIKE never pushes down;
   //   - any equality on a boolean column (share.reminder_sent / password_by_talk);
-  // each a full read of oc_filecache / oc_share — the largest tables of an instance. ARCHITECTURE.md §11
-  // promises a warning for unbounded in-memory work; nothing is logged.
-  it("GAP no partial push-down: one non-pushable conjunct turns a query into SELECT * without WHERE [Postgres dialect]", async () => {
+  // each a full read of oc_filecache / oc_share — the largest tables of an instance — before. No warning
+  // is logged for the in-memory part (see the roadmap's scan-fallback signal).
+  it("SUPPORTED partial push-down: a non-pushable conjunct no longer drops the pushable ones [Postgres dialect]", async () => {
     const statements: string[] = [];
     const pool = new (newDb().adapters.createPg().Pool)();
     const client = {
@@ -1004,9 +1004,9 @@ describe("cross-cutting gaps", () => {
       return statements.filter((s) => s.startsWith("SELECT")).map((s) => s.replace(/"/g, ""));
     };
     expect(await run(getChildIds(nc, 1, "files/Documents"))).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1 AND path LIKE $2) ORDER BY fileid ASC NULLS FIRST"]);
-    expect(await run(getChildIds(nc, 1, "files/Photos_2024"))).toEqual(["SELECT * FROM nc_filecache"]);
-    expect(await run(nc.filecache.all().filter(and(eq("storage", 1), includesText("name", "readme", { caseInsensitive: true }))).list())).toEqual(["SELECT * FROM nc_filecache"]);
-    expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("reminder_sent", false))).count())).toEqual(["SELECT * FROM nc_share"]);
+    expect(await run(getChildIds(nc, 1, "files/Photos_2024"))).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1)"]);
+    expect(await run(nc.filecache.all().filter(and(eq("storage", 1), includesText("name", "readme", { caseInsensitive: true }))).list())).toEqual(["SELECT * FROM nc_filecache WHERE (storage = $1)"]);
+    expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("reminder_sent", false))).count())).toEqual(["SELECT * FROM nc_share WHERE (share_type = $1)"]);
     expect(await run(nc.share.all().filter(and(eq("share_type", ShareType.USER), eq("share_with", "bob"))).count())).toEqual(["SELECT COUNT(*) AS n FROM nc_share WHERE (share_type = $1 AND share_with = $2)"]);
   });
 });

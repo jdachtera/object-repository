@@ -138,6 +138,28 @@ function hasHugeLiteral(node: unknown): boolean {
   return Object.values(node).some(hasHugeLiteral);
 }
 
+/**
+ * A `WHERE` that matches at least the rows `node` matches, for a filter `compileWhere` can't compile
+ * whole: each conjunct that can't be compiled is left out (read as "all"), and the rows it returns are
+ * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
+ * pattern, a case-insensitive match) no longer turns the whole query into a read of the table: the
+ * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
+ * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
+ */
+export function compileSuperset(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (node.type === "and") {
+    const parts = node.expressions.map((e) => compileSuperset(e, d, columns)).filter((p): p is SqlFrag => p !== null);
+    if (parts.length === 0) return null;
+    return { sql: `(${parts.map((p) => p.sql).join(" AND ")})`, params: parts.flatMap((p) => p.params) };
+  }
+  if (node.type === "or") {
+    const parts = node.expressions.map((e) => compileSuperset(e, d, columns));
+    if (parts.length === 0 || parts.some((p) => p === null)) return null;
+    return { sql: `(${parts.map((p) => p!.sql).join(" OR ")})`, params: parts.flatMap((p) => p!.params) };
+  }
+  return compileWhere(node, d, columns);
+}
+
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
 function isJsonScalar(value: JsonValue): value is string | number | boolean {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean";

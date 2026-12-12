@@ -39,7 +39,7 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
-import { compileAggregate, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
+import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -736,9 +736,21 @@ export class SqlBackend
       const rows = await this.exec.run(sql, coerce(where.params));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
-    // Scan fallback: fetch everything, evaluate the whole plan in memory (filter + order + paging).
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    return this.project(scan(rows.map((r) => this.decodeRow(plan.model, r)), plan), plan.project);
+    // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
+    // plan in memory over it (filter + order + paging).
+    return this.project(scan(await this.scanRows(plan.model, plan.where, dialect, cols), plan), plan.project);
+  }
+
+  /**
+   * The rows a filter that can't be compiled whole may match: those of the compilable part of it
+   * (`compileSuperset`), or every row when no part narrows it. The caller filters them again in memory.
+   */
+  private async scanRows(model: string, where: ExpressionNode, dialect: SqlDialect, cols: ReadonlyMap<string, string> | undefined): Promise<JsonObject[]> {
+    const narrowed = cols ? compileSuperset(where, dialect, cols) : null;
+    const rows = narrowed
+      ? await this.exec.run(dialect.finalize(`SELECT * FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`), coerce(narrowed.params))
+      : await this.exec.run(`SELECT * FROM ${this.dialect.ref(model)}`, []);
+    return rows.map((r) => this.decodeRow(model, r));
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -754,8 +766,8 @@ export class SqlBackend
       const row = (await this.exec.run(sql, coerce(where.params)))[0] as { n: unknown } | undefined;
       return row ? Number(row.n) : 0;
     }
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    return scan(rows.map((r) => this.decodeRow(plan.model, r)), { ...plan, order: [], paging: { start: 0 } }).length;
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    return scan(await this.scanRows(plan.model, plan.where, dialect, cols), { ...plan, order: [], paging: { start: 0 } }).length;
   }
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
@@ -777,8 +789,7 @@ export class SqlBackend
         values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
     }
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    const filtered = scan(rows.map((r) => this.decodeRow(plan.model, r)), { model: plan.model, where: plan.where, order: [], paging: { start: 0 } });
+    const filtered = scan(await this.scanRows(plan.model, plan.where, dialect, cols), { model: plan.model, where: plan.where, order: [], paging: { start: 0 } });
     return reduceAggregatePlan(plan, filtered);
   }
 
