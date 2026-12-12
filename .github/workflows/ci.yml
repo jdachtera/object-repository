@@ -9,6 +9,12 @@ on:
   # The release workflow runs this whole suite on the tagged commit before it publishes.
   workflow_call:
 
+# A new push to a branch or PR cancels its run still in progress. A tag's run (the release gate) and
+# the nightly run are never cancelled.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
+
 # Read-only by default: no job here writes to the repository or publishes anything.
 permissions:
   contents: read

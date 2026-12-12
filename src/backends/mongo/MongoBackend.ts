@@ -770,21 +770,26 @@ export class MongoBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     const values = this.valuesFor(plan.model);
-    const group: Record<string, unknown> = { _id: groupId(plan.groupBy, values) };
-    for (const agg of plan.aggregates) group[agg.name] = aggregateAccumulator(agg, values);
+    // Each accumulator gets a positional name (`a0`, `a1`, …): the caller's names never become keys of
+    // the stage, so one named `_id` (the group key) or `$x` means what it does on every other engine.
+    const group = Object.fromEntries([
+      ["_id", groupId(plan.groupBy, values)],
+      ...plan.aggregates.map((agg, i) => [`a${i}`, aggregateAccumulator(agg, values)] as const)
+    ]);
     const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
     return docs.map((doc) => ({
       key: keyOf(doc._id, plan.groupBy),
       values: Object.fromEntries(
-        plan.aggregates.map((agg) => {
+        plan.aggregates.map((agg, i) => {
+          const result = doc[`a${i}`];
           // countDistinct returned the `$addToSet` array — size it, skipping null (matches COUNT(DISTINCT)).
           if (agg.op === "countDistinct") {
-            const set = (doc[agg.name] as unknown[] | undefined) ?? [];
+            const set = (result as unknown[] | undefined) ?? [];
             return [agg.name, set.filter((v) => v !== null && v !== undefined).length];
           }
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
-          return [agg.name, Number(doc[agg.name] ?? 0)];
+          return [agg.name, Number(result ?? 0)];
         })
       )
     }));

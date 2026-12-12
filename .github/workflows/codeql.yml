@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "17 4 * * 1" # weekly, so new queries reach code that hasn't changed
 
+# A new push to a branch or PR cancels its analysis still in progress.
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
