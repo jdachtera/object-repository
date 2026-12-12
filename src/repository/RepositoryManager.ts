@@ -566,6 +566,9 @@ export class RepositoryManager {
   private async migrating<T>(what: string, body: () => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`${what} while ${this.txState.migrating} is already running on this manager.`);
     if (this.txState.mode !== "none") throw new Error(`${what} can't run inside a transaction.`);
+    // Models defined just before the run may still be provisioning; their DDL racing the run's writes
+    // deadlocks on MySQL. A failed provisioning is reported through onProvisionError and ready().
+    await Promise.allSettled(this.provisioning);
     // Writes the application queued and hasn't persisted yet go out first, as it asked, under the shape
     // it wrote them for. Left queued, the runner's first flush would commit them with its own writes,
     // and a failed run's discard would drop them.
