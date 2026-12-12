@@ -7,12 +7,26 @@ contract, composed.
 
 See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design and rationale.
 
+## Install
+
+```bash
+npm install object-repository        # or: pnpm add / yarn add; Deno and JSR: jsr add @jdachtera/object-repository
+```
+
+Node 20.16+ (or any modern browser, Deno, Bun, Cloudflare Workers), ESM only. No database driver is
+bundled: install the one your backend takes — `pg` for Postgres, `mysql2` for MySQL, `mongodb` for
+Mongo — and pass it in. SQLite uses `node:sqlite` (Node 22.5+) or a D1 binding; IndexedDB and the
+in-memory store need nothing.
+
+## Developing
+
 ```bash
 pnpm install
 pnpm test          # vitest
 pnpm test:coverage # vitest --coverage (v8; ratcheted thresholds)
 pnpm test:mutation # Stryker mutation testing (slow; CI runs it nightly)
 pnpm typecheck     # tsc --noEmit
+pnpm check:package # pack, install and import every export as a consumer would; publint
 pnpm build         # tsup -> dist/ (ESM + d.ts)
 pnpm demo          # build + run examples/multi-backend.ts
 pnpm demo:chat     # realtime chat: 3 clients + 1 server over WebSocket
@@ -362,6 +376,9 @@ so `catch (e) { if (e instanceof UniqueConstraintError) … }` works in-process 
 internal error reaches the client as `BACKEND_ERROR: An internal error occurred.` and the adapter's
 `onError` hook, so the server can log it. On Postgres/MySQL, `onScan` reports each query answered by
 reading rows and filtering them in memory.
+
+Putting a server on the network: [docs/deployment.md](docs/deployment.md) (authentication,
+policies, what clients may send, errors, schema changes).
 
 `BackendAdapter` checks each record a client persists the way a local `save` would build it — types,
 `required`, defaults, relation shapes, no computed or reserved fields — and refuses the write with

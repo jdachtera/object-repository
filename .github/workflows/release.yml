@@ -1,0 +1,43 @@
+name: Release
+
+# Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` whose version
+# matches package.json and jsr.json, after the CHANGELOG has a section for it.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance and JSR's tokenless publish
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - name: The tag, package.json, jsr.json and the CHANGELOG agree
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$(node -p "require('./package.json').version")" = "$version"
+          test "$(node -p "require('./jsr.json').version")" = "$version"
+          grep -q "^## $version" CHANGELOG.md
+      - run: pnpm run typecheck
+      - run: pnpm run typecheck:fixtures
+      # The live-engine suites ran in CI on the tagged commit; here the in-process suite is the gate.
+      - run: pnpm exec vitest run
+      - run: pnpm run build
+      - run: node scripts/check-package.mjs
+      - run: pnpm dlx publint@0.3.12
+      - run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: pnpm dlx jsr@0.13.4 publish

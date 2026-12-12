@@ -52,18 +52,12 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
   invalidation.
 - **Moving data.** `copyBackend` (paged bulk copy between any two stores), `multiWriteBackend`
   (dual writes for a cutover), `defineFactory` for seed data.
-- **Packaging.** ESM subpath exports, `sideEffects: false`, injected drivers (none bundled), JSR
-  config, generated API reference (`pnpm docs:api`).
+- **Packaging and release.** ESM subpath exports, `sideEffects: false`, injected drivers (none bundled),
+  JSR config, generated API reference (`pnpm docs:api`), a consumer-side package check and publint in
+  CI, a tagged release workflow (npm with provenance, JSR), Dependabot, `SECURITY.md`, and a
+  deployment and security guide ([deployment.md](deployment.md)).
 
 ## Open
-
-### Security of the server surface
-
-Writes from the wire are validated, reads can hide fields, and sync is scoped by the same policy. What
-is left is guidance.
-
-- [ ] **A deployment and security guide (S).** How to put authentication, `PolicyBackend`, the
-      adapter's `models`/`expose`/`maxRows`, and migrations together for a public endpoint.
 
 ### Transport and sync
 
@@ -120,29 +114,30 @@ is left is guidance.
 
 ### Release and packaging
 
-- [ ] **Release process (M).** No git tags, no publish workflow, and the CHANGELOG has only an
-      Unreleased section. Add a tagged release workflow (npm with provenance, JSR), a versioning
-      policy and Dependabot or Renovate.
-- [ ] **Package checks in CI (S).** Run publint, attw (are the types right) and a JSR dry run on
-      every push, so a broken `exports` map or type entry fails before a release.
+- [ ] **First tagged release (S).** The release workflow (`.github/workflows/release.yml`) publishes a
+      `vX.Y.Z` tag to npm with provenance and to JSR; it needs an `NPM_TOKEN` secret and the JSR
+      package linked to the repository. Cut the CHANGELOG's Unreleased section into a version (this
+      branch's changes are breaking in places: a major) and push the tag.
+- [ ] **Server-only types out of the browser entry (S).** `object-repository/transport` declares the
+      HTTP and WebSocket servers too, whose types name `node:http`: a browser app type-checking its
+      dependencies (`skipLibCheck: false`) needs `@types/node`. A `transport/server` entry would fix it.
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 
 ### CI and testing
 
-- [ ] **Broader CI (M).** A Node version matrix, lint, the API reference build, type-checking and
-      running the examples, IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd,
-      Bun and Deno smoke tests, and the Mongo replica-set suite (TTL expiry and multi-document
-      transactions run locally only). Pin actions by SHA, set a minimal `permissions` block, and add
-      `SECURITY.md`.
+- [ ] **Broader CI (M).** A Node version matrix, lint, type-checking and running the examples,
+      IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd, Bun and Deno smoke
+      tests, and the Mongo replica-set suite (TTL expiry and multi-document transactions run locally
+      only). Pin actions by SHA.
 - [ ] **Benchmarks (M).** No performance baseline exists: per-engine read/write/persist throughput,
       relation loading, sync pull/push, tracked across releases.
 
 ### Docs
 
-- [ ] **Guides (M).** The README is the only user guide. Missing: an install section, a guide per
-      backend (driver setup, provisioning, limits), a deployment and security guide (transport
-      hardening, policies, migrations in CI/CD), and publishing the API reference.
+- [ ] **Guides (M).** The README, [deployment.md](deployment.md), [MIGRATIONS.md](MIGRATIONS.md) and
+      [sync.md](sync.md) are the guides. Missing: a guide per backend (driver setup, provisioning,
+      limits) and publishing the API reference (it builds in CI but isn't hosted).
 
 ## Already strong (keep the edge)
 

@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # One pull request for the dev tooling, one for the database drivers the tests run against.
+      dev-tooling:
+        dependency-type: development
+        patterns: ["*"]
+        exclude-patterns: ["pg", "pg-mem", "mysql2", "mongodb", "mongodb-memory-server", "fake-indexeddb", "ws"]
+      drivers:
+        patterns: ["pg", "pg-mem", "mysql2", "mongodb", "mongodb-memory-server", "fake-indexeddb", "ws"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
