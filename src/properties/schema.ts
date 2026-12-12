@@ -14,6 +14,7 @@ import { ObjectRepositoryError } from "../core/errors.ts";
 export class ValidationError extends ObjectRepositoryError {
   constructor(readonly issues: ReadonlyArray<StandardSchemaV1.Issue>) {
     super(issues.map((issue) => issue.message).join("; ") || "Validation failed", "VALIDATION_FAILED");
+    this.name = "ValidationError";
   }
 }
 

@@ -66,12 +66,15 @@ export class HttpTransport implements Transport {
     const retries = IDEMPOTENT.has(op.method) ? Math.max(0, this.options.retries ?? 2) : 0;
     for (let attempt = 0; ; attempt++) {
       try {
-        const response = await this.send(op);
-        if (attempt < retries && (response.status === 502 || response.status === 503 || response.status === 504)) {
-          await delay(200 * 2 ** attempt);
-          continue;
+        const answer = await this.send(op);
+        if (answer === "retry") {
+          if (attempt < retries) {
+            await delay(200 * 2 ** attempt);
+            continue;
+          }
+          return { ok: false, error: { code: "HTTP_503", message: "The server is unavailable." } };
         }
-        return await wireResponse(response);
+        return answer;
       } catch (error) {
         if (error instanceof ObjectRepositoryError || attempt >= retries) throw error;
         await delay(200 * 2 ** attempt); // the network failed: the server may never have seen it
@@ -79,18 +82,26 @@ export class HttpTransport implements Transport {
     }
   }
 
-  /** One attempt, with the configured headers and timeout. */
-  private async send(op: WireRequest): Promise<Response> {
+  /**
+   * One attempt, with the configured headers, the timeout covering the whole exchange (the answer's
+   * body too: a server can stall mid-response). `"retry"` for a gateway's 502/503/504.
+   */
+  private async send(op: WireRequest): Promise<WireResponse | "retry"> {
     const timeoutMs = this.options.timeoutMs;
     const controller = timeoutMs ? new AbortController() : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
     try {
-      return await this.fetchImpl(this.baseUrl + this.rpcPath, {
+      const response = await this.fetchImpl(this.baseUrl + this.rpcPath, {
         method: "POST",
         headers: { ...(await this.headers()), "content-type": "application/json" },
         body: JSON.stringify(op),
         ...(controller ? { signal: controller.signal } : {})
       });
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        await response.body?.cancel().catch(() => {});
+        return "retry";
+      }
+      return await wireResponse(response);
     } catch (error) {
       if (controller?.signal.aborted) throw new RemoteError("TIMEOUT", `TIMEOUT: no answer to ${op.method} within ${timeoutMs}ms`);
       throw error;
@@ -106,6 +117,7 @@ export class HttpTransport implements Transport {
       let delayMs = 0;
       let opened = false;
       for (;;) {
+        const started = Date.now();
         const outcome = await this.stream(controller.signal, onEvent, op.schema, () => {
           if (opened) {
             try {
@@ -115,8 +127,10 @@ export class HttpTransport implements Transport {
             }
           }
           opened = true;
-          delayMs = 0;
         });
+        // A feed that stayed up a while starts its backoff over; one dropped at once (an auth proxy's
+        // page, a balancer cutting streams) keeps backing off, or it would be reopened twice a second.
+        if (Date.now() - started > 10_000) delayMs = 0;
         if (controller.signal.aborted) return;
         // Refused by the server (a stale client) or reconnecting turned off: the feed has ended.
         if (outcome === "refused" || reconnect === false) return onEnd?.();
@@ -144,7 +158,12 @@ export class HttpTransport implements Transport {
         headers: { ...(await this.headers()), accept: "text/event-stream", ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}) },
         signal
       });
-      if (!response.ok) return response.status >= 500 ? "ended" : "refused";
+      // Refused for good: a stale client's schema (409), or no feed served here (404, 405, 410, 501). Any
+      // other failure — 401/403 while a token refreshes, 408, 429, a 5xx — is tried again later.
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return [400, 404, 405, 409, 410, 501].includes(response.status) ? "refused" : "ended";
+      }
       const body = response.body;
       if (!body) return "refused";
       onOpen();
@@ -191,10 +210,12 @@ async function wireResponse(response: Response): Promise<WireResponse> {
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
+    const done = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
       resolve();
-    });
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
   });
 }

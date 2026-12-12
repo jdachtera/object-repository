@@ -6,6 +6,8 @@ on:
   schedule:
     - cron: "43 3 * * *" # nightly: the soak job
   workflow_dispatch:
+  # The release workflow runs this whole suite on the tagged commit before it publishes.
+  workflow_call:
 
 # Read-only by default: no job here writes to the repository or publishes anything.
 permissions:

@@ -18,6 +18,7 @@ export class UniqueConstraintError extends ObjectRepositoryError {
     readonly fields: string[]
   ) {
     super(`Unique constraint violated on "${model}" (${fields.join(", ")}).`, "UNIQUE_CONSTRAINT");
+    this.name = "UniqueConstraintError";
   }
 }
 

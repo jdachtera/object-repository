@@ -8,7 +8,7 @@ is documented in the API reference (`pnpm docs:api`).
 
 ```ts
 import { createServer } from "node:http";
-import { RepositoryManager } from "object-repository";
+import { RepositoryManager, eq } from "object-repository";
 import { PostgresBackend } from "object-repository/postgres";
 import { PolicyBackend, observe } from "object-repository/decorators";
 import { BackendAdapter, createRequestListener } from "object-repository/transport";
@@ -29,7 +29,7 @@ await orm.ready();
 
 // 3. The wire: only these models, validated writes, bounded results, errors logged.
 const adapter = new BackendAdapter({
-  backend: observe(secured, { onSlowQuery: logSlow }),
+  backend: observe(secured, { slowThresholdMs: 200, onSlowQuery: logSlow }),
   models: orm,
   expose: ["Post", "Comment", "User"],
   maxRows: 10_000,
@@ -80,8 +80,9 @@ larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request
 
 A refusal reaches the client with its code and details, as a typed error (`ValidationError`,
 `UniqueConstraintError`, `PolicyError`; others as `RemoteError` with the code). Anything else — a
-driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.`, so table names,
-hosts and stack traces stay on the server; log them through `onError`.
+driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
+command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
+log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.
 
 ## Schema changes
 
@@ -101,7 +102,8 @@ See [MIGRATIONS.md](MIGRATIONS.md).
 - **Connections.** Give the SQL backends a pool, and `resilientExecutor` options (`timeoutMs`,
   `retries`) so a stalled statement fails instead of hanging a request. Reads and whole transactions
   are retried; single writes only time out.
-- **Observability.** `observe(backend, { onOperation, onSlowQuery })` times every operation; `onScan`
+- **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
+  operation (`onSlowQuery` fires past `slowThresholdMs`); `onScan`
   on the SQL backends reports queries answered by filtering rows in memory — the ones to index or
   rewrite.
 - **Clients.** Both transports reopen a dropped change feed with backoff; `onReconnect` is where a

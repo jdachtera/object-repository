@@ -25,6 +25,7 @@ export class CoercionError extends ObjectRepositoryError {
     readonly to: StoredType
   ) {
     super(`Cannot convert ${JSON.stringify(value)} to ${to} without losing or inventing information.`, "COERCION_FAILED");
+    this.name = "CoercionError";
   }
 }
 

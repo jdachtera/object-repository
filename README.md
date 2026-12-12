@@ -10,7 +10,8 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design and rationale.
 ## Install
 
 ```bash
-npm install object-repository        # or: pnpm add / yarn add; Deno and JSR: jsr add @jdachtera/object-repository
+npm install object-repository                  # or pnpm add / yarn add
+npx jsr add @jdachtera/object-repository       # from JSR; in Deno: deno add jsr:@jdachtera/object-repository
 ```
 
 Node 20.16+ (or any modern browser, Deno, Bun, Cloudflare Workers), ESM only. No database driver is
@@ -369,7 +370,7 @@ await device.reconcile(ctx);
 The query language and model code are identical across all of these — embedded, client/server,
 and offline-sync are backend swaps, not rewrites.
 
-Errors keep their type across the wire. Every error the library throws is an `ObjectRepositoryError`
+Errors keep their type across the wire. Every error class the library defines extends `ObjectRepositoryError`
 with a stable `code`; a server answers a refusal with it, and `RemoteBackend` rebuilds the typed error,
 so `catch (e) { if (e instanceof UniqueConstraintError) … }` works in-process and remote alike
 (`ValidationError`, `UniqueConstraintError`, `PolicyError`; any other code is a `RemoteError`). An

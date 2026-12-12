@@ -10,7 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  # The full CI suite — live Postgres, MySQL and Mongo included — on the tagged commit. Nothing is
+  # published unless it passes.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -32,8 +38,6 @@ jobs:
           grep -q "^## $version" CHANGELOG.md
       - run: pnpm run typecheck
       - run: pnpm run typecheck:fixtures
-      # The live-engine suites ran in CI on the tagged commit; here the in-process suite is the gate.
-      - run: pnpm exec vitest run
       - run: pnpm run build
       - run: node scripts/check-package.mjs
       - run: pnpm dlx publint@0.3.12

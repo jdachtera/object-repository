@@ -26,6 +26,7 @@ import { ObjectRepositoryError } from "../../core/errors.ts";
 export class PolicyError extends ObjectRepositoryError {
   constructor(message: string) {
     super(message, "FORBIDDEN");
+    this.name = "PolicyError";
   }
 }
 

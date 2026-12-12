@@ -1,5 +1,5 @@
 /**
- * The base class of every error the library throws on purpose, so one `catch` can tell them apart from
+ * The base class of the errors the library defines, so one `catch` can tell them apart from
  * a bug or a driver error: `error instanceof ObjectRepositoryError`, then `error.code`.
  *
  * `code` is stable and machine-readable (`VALIDATION_FAILED`, `UNIQUE_CONSTRAINT`, `FORBIDDEN`, …): it
@@ -11,7 +11,9 @@ export class ObjectRepositoryError extends Error {
   constructor(message: string, code: string) {
     super(message);
     this.code = code;
-    this.name = new.target.name;
+    // Each subclass sets its own name as a string: a minifier renames classes, so `new.target.name`
+    // would read `t` in a consumer's production bundle. This is only the fallback.
+    this.name = "ObjectRepositoryError";
   }
 }
 
@@ -22,6 +24,7 @@ export class ObjectRepositoryError extends Error {
 export class RemoteError extends ObjectRepositoryError {
   constructor(code: string, message: string) {
     super(message, code);
+    this.name = "RemoteError";
   }
 }
 

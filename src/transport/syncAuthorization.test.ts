@@ -262,3 +262,47 @@ describe("SyncTargetAdapter options form: refusals are per change", () => {
     expect(heard).toHaveLength(2);
   });
 });
+
+describe("sync review regressions", () => {
+  it("a node id with colons syncs", async () => {
+    const { remote, target } = serve();
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "user:42" });
+    device.save("Note", { uuid: "n1", owner: "alice", text: "t" }, alice);
+    await device.persist(alice);
+    await device.reconcile(alice);
+    expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "t" });
+    expect(await device.query(allNotes, alice)).toHaveLength(1);
+  });
+
+  it("an edit stamped by a clock that ran ahead is stamped again, not dropped", async () => {
+    const { remote, target } = serve();
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
+    const realNow = Date.now;
+    Date.now = () => realNow() + 3_600_000; // an hour fast
+    try {
+      device.save("Note", { uuid: "n1", owner: "alice", text: "written fast" }, alice);
+      await device.persist(alice);
+    } finally {
+      Date.now = realNow; // corrected (NTP)
+    }
+    await device.reconcile(alice); // refused, re-stamped from real time
+    await device.reconcile(alice); // goes through
+    expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "written fast" });
+    expect((await device.query(allNotes, alice)).map((r) => r.text)).toEqual(["written fast"]);
+  });
+
+  it("a refused edit against a target that can't look keeps the client's copy", async () => {
+    const inner = new InMemorySyncTarget();
+    const blind: SyncTarget = { pull: (c, x, o) => inner.pull(c, x, o), push: (c, x) => inner.push(c, x) };
+    const adapter = new SyncTargetAdapter({ target: blind, models: models() });
+    const remote = new RemoteSyncTarget(new InProcessTransport(adapter));
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
+    device.save("Note", { uuid: "n1", owner: "alice", text: "ok" }, alice);
+    await device.persist(alice);
+    await device.reconcile(alice);
+    device.save("Note", { uuid: "n1", owner: "alice", n: "not a number" } as never, alice);
+    await device.persist(alice);
+    await device.reconcile(alice);
+    expect(await device.query(allNotes, alice)).toHaveLength(1);
+  });
+});

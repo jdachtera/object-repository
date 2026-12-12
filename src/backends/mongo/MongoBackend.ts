@@ -285,6 +285,7 @@ export class MongoRestoreError extends ObjectRepositoryError {
       `A persist failed (${errorMessage(cause)}), and putting back what it had already written failed too (${errorMessage(restoreError)}): ` +
         "the store may hold part of that persist."
     , "MONGO_RESTORE_FAILED");
+    this.name = "MongoRestoreError";
     (this as { cause?: unknown }).cause = cause;
     this.restoreError = restoreError;
   }

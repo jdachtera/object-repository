@@ -298,6 +298,7 @@ export const LOCK_RENEW_MS = 60_000;
 export class MigrationLockedError extends ObjectRepositoryError {
   constructor(message: string) {
     super(message, "MIGRATION_LOCKED");
+    this.name = "MigrationLockedError";
   }
 }
 

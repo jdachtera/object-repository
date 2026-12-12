@@ -64,6 +64,8 @@ export class WebSocketTransport implements Transport {
   private reconnectDelay = 0;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private lastHeard = 0;
+  /** The server on this connection answers pings. */
+  private pongSeen = false;
   /** Set by `close()`: no reconnect after the caller closed the transport. */
   private closed = false;
   /** A connection was lost while the feed was open, so the next one that opens is a reconnect. */
@@ -165,9 +167,12 @@ export class WebSocketTransport implements Transport {
     this.stopHeartbeat();
     if (!(every > 0)) return;
     this.lastHeard = Date.now();
+    this.pongSeen = false;
     this.heartbeat = setInterval(() => {
       if (this.socket !== socket) return this.stopHeartbeat();
-      if (Date.now() - this.lastHeard > every * 2) {
+      // Only a server that has answered a ping before is expected to (one older than the heartbeat
+      // ignores it): until then, silence proves nothing.
+      if (this.pongSeen && Date.now() - this.lastHeard > every * 2) {
         // Silent for two beats: dead, whatever its readyState says. Its close event may take as long as
         // the closing handshake does (a half-open connection never answers), so it is lost now.
         this.lost(socket);
@@ -230,6 +235,10 @@ export class WebSocketTransport implements Transport {
       message = JSON.parse(data) as ResponseMessage | EventMessage;
     } catch {
       return; // a malformed server frame must not throw out of the socket's message handler
+    }
+    if ((message as { type?: string }).type === "pong") {
+      this.pongSeen = true;
+      return;
     }
     if (message.type === "response") {
       const entry = this.pending.get(message.id);

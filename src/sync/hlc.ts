@@ -22,6 +22,15 @@ export class HybridLogicalClock {
     return format(this.lastPhysical, this.counter, this.nodeId);
   }
 
+  /**
+   * Forget the time this clock has seen, so its next stamp is real time again: after a server refused
+   * a stamp as too far ahead (a device clock that ran fast, and was corrected since).
+   */
+  reset(): void {
+    this.lastPhysical = 0;
+    this.counter = 0;
+  }
+
   /** Advance the clock to account for a timestamp received from another replica. */
   update(remote: string): void {
     const parsed = parse(remote);
@@ -66,7 +75,9 @@ function pad(value: number, width: number): string {
  * server can't place in time and so can't bound (see `SyncTargetAdapterOptions.maxClockSkewMs`).
  */
 export function hlcPhysicalTime(timestamp: unknown): number | null {
-  if (typeof timestamp !== "string" || !/^\d{15}:\d{6}:[^:]+$/.test(timestamp)) return null;
+  // The node id after the second colon is the replica's own choice (it may hold colons, or be empty),
+  // and the counter widens past six digits after a long burst within one millisecond.
+  if (typeof timestamp !== "string" || !/^\d{15}:\d{6,}:/.test(timestamp)) return null;
   const physical = Number(timestamp.slice(0, PHYSICAL_WIDTH));
   return Number.isSafeInteger(physical) ? physical : null;
 }

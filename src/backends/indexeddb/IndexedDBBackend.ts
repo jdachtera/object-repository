@@ -54,6 +54,7 @@ export class SchemaUpgradeBlockedError extends ObjectRepositoryError {
     super(
       `Upgrading IndexedDB database "${database}"${version === undefined ? "" : ` to version ${version}`} is blocked by another open connection. Close other tabs using this database and retry.`
     , "SCHEMA_UPGRADE_BLOCKED");
+    this.name = "SchemaUpgradeBlockedError";
   }
 }
 

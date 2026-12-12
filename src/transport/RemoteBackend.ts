@@ -326,6 +326,7 @@ export class SchemaMismatchError extends ObjectRepositoryError {
     readonly code: SchemaRefusalCode = "SCHEMA_MISMATCH"
   ) {
     super(message, code);
+    this.name = "SchemaMismatchError";
   }
 }
 

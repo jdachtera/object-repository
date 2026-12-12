@@ -51,6 +51,8 @@ export interface SyncTargetAdapterOptions {
   schema?: SchemaVersioning;
   /** The server's schema fingerprint, used when either end declares no version. */
   fingerprint?: string;
+  /** Called with each internal error a client is told only "An internal error occurred." about. */
+  onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 }
 
 const DEFAULT_MAX_CHANGES = 1_000;
@@ -78,6 +80,7 @@ export class SyncTargetAdapter implements TransportAdapter {
   /** Built with the options form: models, exposure, policy and limits apply. */
   private readonly scoped: boolean = false;
   private readonly maxClockSkewMs: number | null = null;
+  private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 
   constructor(options: SyncTargetAdapterOptions);
   /**
@@ -108,6 +111,7 @@ export class SyncTargetAdapter implements TransportAdapter {
     this.policy = options.policy;
     this.maxChanges = positive("maxChanges", options.maxChanges ?? DEFAULT_MAX_CHANGES);
     this.maxPush = positive("maxPush", options.maxPush ?? DEFAULT_MAX_CHANGES);
+    this.onError = options.onError;
     this.maxClockSkewMs = options.maxClockSkewMs === undefined ? DEFAULT_MAX_SKEW_MS : options.maxClockSkewMs;
   }
 
@@ -167,6 +171,11 @@ export class SyncTargetAdapter implements TransportAdapter {
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
       // The positional form kept its old behaviour of forwarding the message.
       if (!this.isScoped()) return fail("SYNC_ERROR", String((error as Error)?.message ?? error));
+      try {
+        this.onError?.(error, request, ctx);
+      } catch {
+        // a logging hook must not change the answer
+      }
       return fail("SYNC_ERROR", "An internal error occurred.");
     }
   }
@@ -245,9 +254,13 @@ export class SyncTargetAdapter implements TransportAdapter {
         const model = typeof change?.model === "string" ? change.model : "";
         const uuid = typeof change?.uuid === "string" ? change.uuid : "";
         // What the client should hold instead: the server's own version, as the client may see it.
-        const stored = this.modelAllowed(model) && uuid && this.target.latest ? await this.target.latest(model, uuid, ctx) : null;
-        const current = stored ? this.visibleChange(stored, ctx) : null;
-        rejected.push({ model, uuid, code: error.code, message: error.message, ...(current ? { current } : {}) });
+        // `null`: the server has nothing for it the client may see. Left out: it couldn't look.
+        let current: SyncChange | null | undefined;
+        if (this.target.latest && this.modelAllowed(model) && uuid) {
+          const stored = await this.target.latest(model, uuid, ctx);
+          current = stored ? this.visibleChange(stored, ctx) : null;
+        }
+        rejected.push({ model, uuid, code: error.code, message: error.message, ...(current !== undefined ? { current } : {}) });
       }
     }
     return { accepted, rejected };
@@ -333,6 +346,7 @@ class VersionAheadError extends ValidationError {
   readonly code = "VERSION_AHEAD";
   constructor(message: string) {
     super([{ message }]);
+    this.name = "VersionAheadError";
   }
 }
 

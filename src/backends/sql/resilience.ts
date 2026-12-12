@@ -18,6 +18,7 @@ import { ObjectRepositoryError } from "../../core/errors.ts";
 export class TimeoutError extends ObjectRepositoryError {
   constructor(timeoutMs: number) {
     super(`Database operation timed out after ${timeoutMs}ms.`, "TIMEOUT");
+    this.name = "TimeoutError";
   }
 }
 

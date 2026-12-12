@@ -21,6 +21,7 @@ export class MigrationNotSupportedError extends ObjectRepositoryError {
   ) {
     const target = "model" in op ? ` on "${op.model}"` : "";
     super(`Migration operation "${op.kind}"${target} is not supported by ${backend}.`, "MIGRATION_NOT_SUPPORTED");
+    this.name = "MigrationNotSupportedError";
   }
 }
 
@@ -28,6 +29,7 @@ export class MigrationNotSupportedError extends ObjectRepositoryError {
 export class MigrationBlockedError extends ObjectRepositoryError {
   constructor(readonly blockers: MigrationBlocker[]) {
     super(`Migration blocked:\n${blockers.map((b) => `  [${b.code}] ${b.message}`).join("\n")}`, "MIGRATION_BLOCKED");
+    this.name = "MigrationBlockedError";
   }
 }
 
@@ -43,6 +45,7 @@ export class SchemaUnknownError extends ObjectRepositoryError {
     super(
       `No field schema for model "${model}". Pass it via \`options.models\`, or run the migration through a RepositoryManager that defines it.`
     , "SCHEMA_UNKNOWN");
+    this.name = "SchemaUnknownError";
   }
 }
 
@@ -54,6 +57,7 @@ export class SchemaVersionError extends ObjectRepositoryError {
     message: string
   ) {
     super(message, "SCHEMA_VERSION");
+    this.name = "SchemaVersionError";
   }
 }
 
@@ -78,5 +82,6 @@ export class MigrationInterruptedError extends ObjectRepositoryError {
         `Records from ${from} through ${JSON.stringify(through)} may or may not have been rewritten. ` +
         `Check them, then re-run with interruptedPage: "reapply" or "skip".`
     , "MIGRATION_INTERRUPTED");
+    this.name = "MigrationInterruptedError";
   }
 }

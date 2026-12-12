@@ -87,6 +87,7 @@ export class CommandError extends ObjectRepositoryError {
     message: string
   ) {
     super(message, code);
+    this.name = "CommandError";
   }
 }
 

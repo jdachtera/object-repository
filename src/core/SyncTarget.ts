@@ -91,8 +91,12 @@ export interface SyncRejection {
   /** Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, … */
   code: string;
   message: string;
-  /** The server's current change for the record, as the client may see it; absent where it has none. */
-  current?: SyncChange;
+  /**
+   * The server's current change for the record, as the client may see it, or `null` where it has none
+   * the client may see. Absent when the server couldn't look (a target without `latest()`): the client
+   * then keeps its copy.
+   */
+  current?: SyncChange | null;
 }
 
 /**

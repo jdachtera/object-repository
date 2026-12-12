@@ -157,10 +157,79 @@ describe("WebSocketTransport", () => {
     transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
     try {
       await transport.request(query, ctx);
+      await new Promise((r) => setTimeout(r, 100)); // a ping or two answered: the server speaks heartbeat
       // The server stops reading: pings go unanswered, as on a half-open connection.
       for (const client of wss.clients) (client as unknown as { _socket: { pause(): void } })._socket.pause();
       for (let i = 0; i < 100 && reconnected === 0; i++) await new Promise((r) => setTimeout(r, 20));
       expect(reconnected).toBe(1);
+    } finally {
+      transport.close();
+      wss.close();
+    }
+  });
+});
+
+describe("transport review regressions", () => {
+  it("HttpTransport's timeout covers a response body that stalls", async () => {
+    const server: Server = createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write("{"); // and never more
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      await expect(new HttpTransport(url, { timeoutMs: 100, retries: 0 }).request(query, ctx)).rejects.toMatchObject({ code: "TIMEOUT" });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it("a feed answered 401 is tried again (a token may refresh); 409 ends it", async () => {
+    for (const [status, expectEnd] of [[401, false], [409, true]] as const) {
+      let calls = 0;
+      const { impl } = fakeFetch(() => {
+        calls++;
+        return new Response("no", { status });
+      });
+      let ended = false;
+      const stop = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } }).subscribe({ method: "changes", params: {} }, () => {}, ctx, () => {
+        ended = true;
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      stop();
+      expect(ended).toBe(expectEnd);
+      expect(calls > 1).toBe(!expectEnd);
+    }
+  });
+
+  it("a feed that drops at once backs off instead of reopening at the first delay forever", async () => {
+    const at: number[] = [];
+    const { impl } = fakeFetch(() => {
+      at.push(Date.now());
+      return new Response("data: {}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const stop = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 10, maxDelayMs: 10_000 } }).subscribe({ method: "changes", params: {} }, () => {}, ctx);
+    await new Promise((r) => setTimeout(r, 400));
+    stop();
+    const gaps = at.slice(1).map((t, i) => t - at[i]!);
+    expect(gaps.length).toBeGreaterThan(2);
+    expect(gaps[gaps.length - 1]!).toBeGreaterThan(gaps[0]! * 2);
+  });
+
+  it("the heartbeat doesn't drop a connection to a server that never answered a ping (an older one)", async () => {
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await new Promise<void>((resolve) => wss.on("listening", resolve));
+    // An older server: answers requests, ignores pings.
+    wss.on("connection", (socket) =>
+      socket.on("message", (data) => {
+        const message = JSON.parse(String(data)) as { type: string; id?: number };
+        if (message.type === "request") setTimeout(() => socket.send(JSON.stringify({ type: "response", id: message.id, response: { ok: true, result: [] } })), 200);
+      })
+    );
+    const transport = new WebSocketTransport(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`, { WebSocket: WsClient as unknown as never, heartbeatMs: 30 });
+    try {
+      expect(await transport.request(query, ctx)).toEqual({ ok: true, result: [] });
     } finally {
       transport.close();
       wss.close();

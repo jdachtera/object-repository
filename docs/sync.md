@@ -110,7 +110,8 @@ fields of one record both survive) — it must be uniform across the deployment.
   the rest of the push goes through. `SyncBackend` drops the refused change from its outbox, takes the
   server's version (or drops its copy where the server has none it may see), and calls `onRejected`,
   so one refused edit — a record handed to someone else while a device edited it offline — never
-  blocks the device's sync.
+  blocks the device's sync. A change refused only for its stamp (`VERSION_AHEAD`) keeps the edit: the
+  device's clock starts from real time again and the record is pushed again under a new stamp.
 - **Versions are bounded.** A version is the client's HLC timestamp, which last-write-wins trusts. The
   server refuses (`VERSION_AHEAD`) one that isn't a well-formed HLC timestamp or is more than
   `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions included. `maxClockSkewMs:

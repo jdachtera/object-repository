@@ -677,13 +677,18 @@ engine now follows it. Each of these changes what an engine returns.
   (still an `Error`) and has a `code`. A server answers a unique violation with `UNIQUE_CONSTRAINT`
   and its model and fields (it was `BACKEND_ERROR: An internal error occurred.`), and `RemoteBackend`
   throws a `UniqueConstraintError`, `ValidationError` or `PolicyError` where it threw a plain `Error`;
-  other codes throw a `RemoteError` whose message is `CODE: message`, as before. `RemoteSyncTarget`
-  errors now lead with the code too. Code that matched the old message text still matches it.
+  other codes throw a `RemoteError` whose message is `CODE: message`, as before. Code that matched the
+  message text: a `ValidationError`'s or `PolicyError`'s message no longer starts with
+  `VALIDATION_FAILED:` / `FORBIDDEN:` — check `error.code` (or the class) instead. `RemoteSyncTarget`'s
+  errors other than those now lead with their code (`SYNC_ERROR: …`), where they were bare.
 - **A sync push refused in part answers with the refusals, not an error.** With the options form, a
   change the policy or the model refuses is listed in `SyncPushResult.rejected` and the rest of the
   push goes through (it used to fail the whole push with `FORBIDDEN`/`VALIDATION_FAILED`).
   `SyncBackend` drops a refused change from its outbox and takes the server's version of the record;
-  pass `onRejected` to hear of it. Versions must be HLC timestamps no more than `maxClockSkewMs`
+  pass `onRejected` to hear of it. A change refused for its stamp (`VERSION_AHEAD`, a device clock
+  that ran fast) is stamped again from real time and pushed again, not dropped. **Update clients
+  before the server:** an older `SyncBackend` ignores `rejected`, drops those changes from its outbox
+  and keeps the refused edit locally. Versions must be HLC timestamps no more than `maxClockSkewMs`
   (default 5 minutes) ahead of the server's clock; a deployment whose own target uses another version
   scheme passes `maxClockSkewMs: null`.
 - **`new SyncTargetAdapter({ target, models, policy, … })` replaces the positional constructor**,

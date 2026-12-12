@@ -40,6 +40,7 @@ export class SyncSchemaError extends ObjectRepositoryError {
     message: string
   ) {
     super(message, code);
+    this.name = "SyncSchemaError";
   }
 }
 
@@ -359,7 +360,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const conflict of conflicts) {
         await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
       }
-      for (const rejection of rejected ?? []) this.adoptRejected(rejection, ctx);
+      for (const rejection of rejected ?? []) await this.adoptRejected(rejection, ctx);
       // Drop the pushed entries (acknowledged or superseded — either way resolved).
       for (const entry of chunk) {
         this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
@@ -373,13 +374,36 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * (the local edit will never be accepted), or the local copy goes where the server has none this
    * client may see. Then `onRejected` hears of it.
    */
-  private adoptRejected(rejection: SyncRejection, ctx: Context): void {
+  private async adoptRejected(rejection: SyncRejection, ctx: Context): Promise<void> {
+    if (rejection.code === "VERSION_AHEAD") {
+      // This replica's clock ran ahead of the server's. The edit is fine; its stamp isn't. Start the clock
+      // from real time again and queue the record as it stands here under a new stamp — refused again
+      // only while the device clock is still wrong, and never dropped.
+      this.hlc.reset();
+      const local = await this.localRecord(rejection.model, rejection.uuid, ctx);
+      if (local && local[TOMBSTONE_FIELD] === true) this.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      else if (local) {
+        const record: JsonObject = {};
+        for (const [key, value] of Object.entries(local)) if (!RESERVED.has(key)) record[key] = value;
+        this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+        this.save(rejection.model, record, ctx);
+      }
+      try {
+        this.onRejected?.(rejection);
+      } catch {
+        // a notification hook must not stop the sync
+      }
+      return;
+    }
     const current = rejection.current;
     if (current?.record) {
       this.local.save(rejection.model, current.record, ctx);
       if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
-    } else if (rejection.uuid) {
+    } else if (current === null && rejection.uuid) {
+      // The server has nothing for it this client may see: its copy goes too.
       this.local.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+    } else if (current) {
       this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
     }
     try {
