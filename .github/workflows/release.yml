@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` whose version
+# Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` on a main commit whose version
 # matches package.json and jsr.json, after the CHANGELOG has a section for it.
 on:
   push:
@@ -10,9 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  # Only a commit on main is released: a tag on any other branch stops here.
+  on-main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; tag a commit on main to release."
+            exit 1
+          fi
+
   # The full CI suite — live Postgres, MySQL and Mongo included — on the tagged commit. Nothing is
   # published unless it passes.
   ci:
+    needs: on-main
     uses: ./.github/workflows/ci.yml
 
   publish:
