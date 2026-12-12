@@ -7,7 +7,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "./sqlite/D1Backend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text, integer, array } from "../properties/factories.js";
+import { text, integer, array, boolean } from "../properties/factories.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 import { eq, gt, lte } from "../expressions/index.js";
 import { inc, push, addToSet, pull } from "../repository/patch.js";
 
@@ -124,7 +125,7 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect((await users.get(user.uuid))!.tags).toEqual(["a", "c", "d"]);
   });
 
-  it("patchWhere and a conditional patch count rows via D1's meta.changes", async () => {
+  it("patchWhere and a conditional patch count the rows they wrote", async () => {
     const d1 = new FakeD1(new DatabaseSync(":memory:"));
     const orm = new RepositoryManager({ backend: new D1Backend(d1) });
     const days = orm.define({ name: "Day", properties: { used: integer() } });
@@ -137,6 +138,30 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect(await days.patchWhere(gt("used", 100), { used: inc(1) })).toBe(0);
     expect((await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) }))!.used).toBe(3);
     expect(await days.patch(a.uuid, { used: inc(1) }, { where: lte("used", 2) })).toBeNull();
+  });
+
+  it("patch, patchWhere and upsert write a boolean, and announce each row they wrote", async () => {
+    const backend = new D1Backend(new FakeD1(new DatabaseSync(":memory:")));
+    const events: unknown[] = [];
+    backend.changes((event) => events.push([event.kind, event.uuid, event.record?.key, event.record?.on]), SYSTEM_CONTEXT);
+    const orm = new RepositoryManager({ backend });
+    const flags = orm.define({ name: "Flag", properties: { key: integer(), on: boolean() } });
+    flags.save(flags.createInstance({ uuid: "a", key: 1, on: true }));
+    flags.save(flags.createInstance({ uuid: "b", key: 2, on: true }));
+    await flags.persist();
+    events.length = 0;
+
+    expect((await flags.patch("a", { on: false }))!.on).toBe(false);
+    expect(await flags.patchWhere(eq("key", 2), { on: false })).toBe(1);
+    expect((await flags.upsert(eq("key", 2), { set: { on: true } })).on).toBe(true);
+    expect((await flags.upsert(eq("key", 3), { set: { on: false }, setOnInsert: { key: 3 } })).on).toBe(false);
+    const inserted = (await flags.all().filter(eq("key", 3)).list())[0]!.uuid;
+    expect(events).toEqual([
+      ["saved", "a", 1, false],
+      ["saved", "b", 2, false],
+      ["saved", "b", 2, true],
+      ["saved", inserted, 3, false]
+    ]);
   });
 
   it("insert-only create reports inserted from batch meta.changes", async () => {

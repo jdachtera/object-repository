@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "17 4 * * 1" # weekly, so new queries reach code that hasn't changed
 
+# A new push to a branch or PR cancels its analysis still in progress.
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
@@ -18,4 +23,11 @@ jobs:
         with:
           languages: javascript-typescript
           queries: security-extended
+          # Scan what ships. Tests and the application fixtures model other apps' schemas (Nextcloud's
+          # md5 path hashes, for one) and would only raise alerts about code no one runs in production.
+          config: |
+            paths-ignore:
+              - "src/fixtures/**"
+              - "src/testing/**"
+              - "**/*.test.ts"
       - uses: github/codeql-action/analyze@v3

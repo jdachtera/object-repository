@@ -3,6 +3,7 @@ import type { Context, JsonObject } from "../core/types.ts";
 import type {
   SyncChange,
   SyncCursor,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
   SyncTarget
@@ -79,12 +80,28 @@ export class BackendSyncTarget implements SyncTarget {
     return this.ready;
   }
 
-  async pull(cursor: SyncCursor | null, _ctx: Context): Promise<SyncPullResult> {
+  async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
     await this.ensureReady();
     const from = cursor ? Number(cursor) : 0;
-    const rows = (await this.changes.all().filter(gt("seq", from)).sort("seq").list()) as unknown as ChangeRow[];
+    const limit = options?.limit;
+    const query = this.changes.all().filter(gt("seq", from)).sort("seq");
+    let rows: ChangeRow[];
+    let hasMore = false;
+    if (limit !== undefined && limit > 0) {
+      const page = await query.page({ limit });
+      rows = page.items as unknown as ChangeRow[];
+      hasMore = page.hasMore;
+    } else {
+      rows = (await query.list()) as unknown as ChangeRow[];
+    }
     const next = rows.length ? rows[rows.length - 1]!.seq : from;
-    return { changes: rows.map(toChange), cursor: String(next) };
+    return { changes: rows.map(toChange), cursor: String(next), ...(hasMore ? { hasMore: true } : {}) };
+  }
+
+  async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
+    await this.ensureReady();
+    const row = await this.latestRow(model, uuid);
+    return row ? toChange(row) : null;
   }
 
   async push(changes: SyncChange[], _ctx: Context): Promise<SyncPushResult> {
@@ -108,7 +125,7 @@ export class BackendSyncTarget implements SyncTarget {
         acknowledged.push(change.uuid);
         continue;
       }
-      const current = await this.latest(change.model, change.uuid);
+      const current = await this.latestRow(change.model, change.uuid);
       if (!current || change.version > current.version) {
         this.append(change);
         acknowledged.push(change.uuid);
@@ -136,7 +153,7 @@ export class BackendSyncTarget implements SyncTarget {
   }
 
   /** The most recent logged change for a record (highest HLC version), if any. */
-  private async latest(model: string, uuid: string): Promise<ChangeRow | undefined> {
+  private async latestRow(model: string, uuid: string): Promise<ChangeRow | undefined> {
     const page = await this.changes
       .all()
       .filter(and(eq("srcModel", model), eq("srcUuid", uuid)))

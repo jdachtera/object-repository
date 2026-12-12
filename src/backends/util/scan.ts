@@ -2,6 +2,7 @@ import type { JsonObject, Paging, SortKey } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
 import { getPath } from "../../expressions/path.ts";
+import { compareText } from "../../expressions/nodes.ts";
 
 /**
  * Reference query execution for scan-only backends (in-memory, localStorage, ...): filter by
@@ -41,5 +42,7 @@ function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0;
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
+  // Strings by code point, as every store orders them (`compareText`), not by UTF-16 code unit.
+  if (typeof a === "string" && typeof b === "string") return compareText(a, b);
   return (a as number | string) < (b as number | string) ? -1 : 1;
 }

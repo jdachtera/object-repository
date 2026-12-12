@@ -113,6 +113,13 @@ describe("IndexedDBBackend", () => {
     expect(await backend.count(plan("User", eq("name", "Jane").serialize()), ctx)).toBe(1); // fallback
   });
 
+  it("between with its ends reversed matches nothing, as on the reference (no DataError from the key range)", async () => {
+    const backend = makeBackend();
+    await seed(backend);
+    expect(await backend.query(plan("User", between("age", 36, 24).serialize()), ctx)).toEqual([]);
+    expect(await backend.count(plan("User", between("age", 36, 24).serialize()), ctx)).toBe(0);
+  });
+
   it("reports compiling-backend capabilities", () => {
     const backend = makeBackend();
     expect(backend.capabilities.indexes).toBe(true);

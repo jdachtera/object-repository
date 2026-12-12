@@ -10,6 +10,11 @@
  * Each model is a real columnar table (one typed column per scalar field + a `_extra` JSON overflow
  * column); filters/sort/paging/COUNT and grouped aggregates push down to SQL, with the in-memory
  * reference as the fallback for ops the compiler doesn't yet emit.
+ *
+ * Text-backed columns are created `COLLATE "C"`, so text sorts and range-compares by code point, as on
+ * every other backend, whatever the database's default collation. A table created by an earlier
+ * release keeps its columns' collation until it is altered (see the upgrade notes). Tables are looked
+ * up in `current_schema()`, where an unqualified `CREATE TABLE` puts them.
  */
 import { SqlBackend, type SqlBackendOptions, type SqlExecutor } from "./SqlBackend.ts";
 import { postgresDialect } from "./dialect.ts";

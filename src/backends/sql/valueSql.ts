@@ -10,7 +10,46 @@
  * to `{ sql, params }` fragments and combine them, so that rule lives in one place.
  */
 import type { JsonValue } from "../../core/types.ts";
-import type { ArithOp } from "../../core/QueryPlan.ts";
+import type { ArithOp, Comparator, ValueNode } from "../../core/QueryPlan.ts";
+
+/** Stored-type tags whose values are always numbers (a `date` is stored as epoch milliseconds). */
+const NUMERIC_TYPES: ReadonlySet<string> = new Set(["integer", "float", "date"]);
+
+/**
+ * Whether a value expression is a number or null on every row, as far as the stored types of the fields
+ * it reads show. `fieldType` gives a property's stored-type tag (`undefined` where it isn't a declared
+ * top-level field).
+ *
+ * `sum`/`avg`/`min`/`max` reduce finite numbers only and ignore every other value (the reference,
+ * `aggregateReduce.ts`). SQL's aggregates don't: MAX over text returns the text, MySQL's SUM reads '42'
+ * as 42 and a boolean as 0/1, and Postgres refuses SUM(text) and COALESCE(MAX(text), 0). So the SQL
+ * backends push one of these down only over an operand this proves numeric, and reduce any other in
+ * memory with the reference. A field of any other type, a string or boolean literal, a comparison or a
+ * concatenation is not; arithmetic is when its operands are (the SQL arithmetic coalesces a NULL operand
+ * to 0 the way the reference does, but over text it differs or fails); `cond`/`switch` when each branch
+ * value is (their tests may be anything); `coalesce` when each operand is.
+ */
+export function numericOperand(node: ValueNode, fieldType: (path: string) => string | undefined): boolean {
+  const numeric = (n: ValueNode): boolean => numericOperand(n, fieldType);
+  switch (node.type) {
+    case "field":
+      return NUMERIC_TYPES.has(fieldType(node.path) ?? "");
+    case "lit":
+      return node.value === null || typeof node.value === "number";
+    case "arith":
+    case "coalesce":
+      return node.operands.every(numeric);
+    case "neg":
+    case "datepart":
+      return numeric(node.operand);
+    case "cond":
+      return numeric(node.then) && numeric(node.otherwise);
+    case "switch":
+      return node.branches.every((branch) => numeric(branch.then)) && numeric(node.otherwise);
+    default:
+      return false; // concat / datestring (text), vcompare / vand / vor / vnot (boolean)
+  }
+}
 
 export interface SqlFragment {
   sql: string;
@@ -20,34 +59,54 @@ export interface SqlFragment {
 const zero = (part: SqlFragment): string => `COALESCE(${part.sql}, 0)`;
 
 /** Truncate-toward-zero for the mod formula. SQLite's default (`CAST … AS INTEGER`) truncates; the SQL
- *  engines pass their own (`trunc()` / `truncate(x,0)`) because CAST *rounds* there. */
+ *  engines pass their own (a corrected CAST / `truncate(x,0)`) because CAST *rounds* there. */
 const defaultTruncate = (sql: string): string => `CAST(${sql} AS INTEGER)`;
+
+/** Stands for the operand while a dialect's truncation is rendered; never valid SQL, so never a clash. */
+const OPERAND = "\u0000operand\u0000";
+
+/**
+ * `truncate(q)`, with q's params bound once for every place the truncation names it: Postgres's builds
+ * on CAST and comparisons and repeats its argument (see `SqlDialect.truncate`).
+ */
+function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
+  const pieces = truncate(OPERAND).split(OPERAND);
+  return { sql: pieces.join(q.sql), params: pieces.slice(1).flatMap(() => q.params) };
+}
 
 /**
  * Arithmetic over already-compiled operands. Each operand is `COALESCE`d to 0 because the in-memory
  * reference coerces a null/missing operand to 0 (`num()`) — a bare `a + b` would NULL-propagate. The
  * reference is JS arithmetic, so:
  *  - `/` is **float** division (`b === 0 ? 0 : a / b`); a bare `a / b` truncates on Postgres and SQLite
- *    for integer operands, so force float with `* 1.0`.
+ *    for integer operands, so force float with `* 1.0`
+ *    (`* 1e0` on MySQL, where `1.0` is a DECIMAL that keeps only four more digits than its operands: 1/3 is 0.3333).
  *  - `%` is the JS remainder (`b === 0 ? 0 : a % b`), truncated toward zero — `a - b * trunc(a / b)`.
  *    A bare `%` errors on Postgres for floats and truncates to integer on SQLite; this formula matches
- *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`).
+ *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`), and may
+ *    name its argument more than once (see `truncated`).
  * Both are wrapped in a `CASE` that returns 0 for a zero divisor. Division/modulo are binary here.
  */
-export function arithFragment(op: ArithOp, parts: SqlFragment[], truncate: (sql: string) => string = defaultTruncate): SqlFragment {
+export function arithFragment(
+  op: ArithOp,
+  parts: SqlFragment[],
+  truncate: (sql: string) => string = defaultTruncate,
+  one = "1.0"
+): SqlFragment {
   if ((op === "/" || op === "%") && parts.length === 2) {
     const [a, b] = parts as [SqlFragment, SqlFragment];
     const A = zero(a);
     const B = zero(b);
     if (op === "/") {
       return {
-        sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} * 1.0 / ${B}) END)`,
+        sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} * ${one} / ${B}) END)`,
         params: [...b.params, ...a.params, ...b.params] // WHEN(b), then a, b in the ELSE
       };
     }
+    const t = truncated({ sql: `${A} * ${one} / ${B}`, params: [...a.params, ...b.params] }, truncate);
     return {
-      sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${truncate(`${A} * 1.0 / ${B}`)}) END)`,
-      params: [...b.params, ...a.params, ...b.params, ...a.params, ...b.params] // WHEN(b), a, b, a, b
+      sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${t.sql}) END)`,
+      params: [...b.params, ...a.params, ...b.params, ...t.params] // WHEN(b), a, b, then the truncation's
     };
   }
   return { sql: `(${parts.map(zero).join(` ${op} `)})`, params: parts.flatMap((part) => part.params) };
@@ -70,4 +129,73 @@ export function concatFragment(parts: SqlFragment[], join: (sqls: string[]) => s
 /** `COALESCE(a, b, …)` — first non-null operand; no per-operand coercion (that IS the operator). */
 export function coalesceFragment(parts: SqlFragment[]): SqlFragment {
   return { sql: `COALESCE(${parts.map((part) => part.sql).join(", ")})`, params: parts.flatMap((part) => part.params) };
+}
+
+/**
+ * Whether a value expression can be null: `always` for the null literal; `never` for any other literal
+ * and for the operators that never yield null on any engine — arithmetic and negation (a null operand
+ * counts as 0), concatenation (as `""`) and a comparison (two-valued, `compareFragment`); `maybe` for
+ * anything else (a field, absent or null on some row; `coalesce`, `cond`, … over one). The comparison
+ * compilers leave out a null test that can't hold.
+ */
+export type Nullability = "never" | "always" | "maybe";
+
+export function nullability(node: ValueNode): Nullability {
+  switch (node.type) {
+    case "lit":
+      return node.value === null ? "always" : "never";
+    case "arith":
+    case "neg":
+    case "concat":
+    case "vcompare":
+      return "never";
+    default:
+      return "maybe";
+  }
+}
+
+const COMPARE_OP: Record<Comparator, string> = { "=": "=", "!=": "<>", ">": ">", "<": "<", ">=": ">=", "<=": "<=" };
+const TRUE: SqlFragment = { sql: "TRUE", params: [] };
+const FALSE: SqlFragment = { sql: "FALSE", params: [] };
+
+/** `part IS NULL`, folded to a constant where the nullability decides it. */
+function isNullFragment(part: SqlFragment, can: Nullability): SqlFragment {
+  if (can === "never") return FALSE;
+  if (can === "always") return TRUE;
+  return { sql: `(${part.sql} IS NULL)`, params: part.params };
+}
+
+function andFragment(a: SqlFragment, b: SqlFragment): SqlFragment {
+  if (a === FALSE || b === FALSE) return FALSE;
+  if (a === TRUE) return b;
+  if (b === TRUE) return a;
+  return { sql: `(${a.sql} AND ${b.sql})`, params: [...a.params, ...b.params] };
+}
+
+function notFragment(a: SqlFragment): SqlFragment {
+  if (a === TRUE) return FALSE;
+  if (a === FALSE) return TRUE;
+  return { sql: `(NOT ${a.sql})`, params: a.params };
+}
+
+/**
+ * A comparison of two compiled value expressions, two-valued as the reference's `compareJson` is — a
+ * missing field reads as null there, and is SQL NULL here:
+ *  - `=` holds when the sides are equal or both null, and `!=` is its negation (so `5 != null` holds);
+ *  - `<` and `>` hold only between two present values;
+ *  - `<=` and `>=` hold when the sides are equal — both null included — or ordered.
+ * Bare SQL is three-valued: `x = NULL` is NULL, which a WHERE or a CASE takes as false and `NOT` keeps
+ * NULL, so `cmp(x, "=", null)` never held and `x != 5` missed a null `x`. Here the comparison is the bare
+ * one when both sides are present, and `COALESCE`s to what it is with a null side. Each side's
+ * `Nullability` keeps out a test that can't hold — and a `? IS NULL` over a bound string, a parameter
+ * Postgres can't type. (Operands of different types still compare as the engine compares them.)
+ */
+export function compareFragment(op: Comparator, left: SqlFragment, leftCan: Nullability, right: SqlFragment, rightCan: Nullability): SqlFragment {
+  const bothNull = andFragment(isNullFragment(left, leftCan), isNullFragment(right, rightCan));
+  const whenNull = op === "<" || op === ">" ? FALSE : op === "!=" ? notFragment(bothNull) : bothNull;
+  // A comparison with the null literal is NULL whatever the other side holds: only the null case is left.
+  if (leftCan === "always" || rightCan === "always") return whenNull;
+  const bare: SqlFragment = { sql: `(${left.sql} ${COMPARE_OP[op]} ${right.sql})`, params: [...left.params, ...right.params] };
+  if (leftCan === "never" && rightCan === "never") return bare;
+  return { sql: `COALESCE(${bare.sql}, ${whenNull.sql})`, params: [...bare.params, ...whenNull.params] };
 }

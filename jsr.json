@@ -1,6 +1,6 @@
 {
   "name": "@jdachtera/object-repository",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
@@ -14,11 +14,21 @@
     "./migrations": "./src/migrations/index.ts",
     "./sync": "./src/sync/index.ts",
     "./transport": "./src/transport/index.ts",
+    "./transport/server": "./src/transport/server.ts",
     "./compat/mongo": "./src/compat/mongo.ts",
     "./embedded": "./src/embedded.ts"
   },
   "publish": {
-    "include": ["src", "README.md", "LICENSE", "jsr.json"],
-    "exclude": ["src/**/*.test.ts", "src/fixtures", "src/**/__tests__"]
+    "include": [
+      "src",
+      "README.md",
+      "LICENSE",
+      "jsr.json"
+    ],
+    "exclude": [
+      "src/**/*.test.ts",
+      "src/fixtures",
+      "src/testing"
+    ]
   }
 }

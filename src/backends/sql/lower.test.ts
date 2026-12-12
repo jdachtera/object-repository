@@ -21,7 +21,7 @@ describe("lowering to Postgres", () => {
         indexes: [{ name: "by_name", fields: [{ path: "name" }] }]
       })
     ).toEqual([
-      `CREATE TABLE IF NOT EXISTS "User" ("uuid" text PRIMARY KEY, "name" text, "_extra" text)`,
+      `CREATE TABLE IF NOT EXISTS "User" ("uuid" text COLLATE "C" PRIMARY KEY, "name" text COLLATE "C", "_extra" text COLLATE "C")`,
       `CREATE INDEX IF NOT EXISTS "User_by_name" ON "User" ("name")` // scoped: index names are schema-global
     ]);
   });
@@ -33,11 +33,11 @@ describe("lowering to Postgres", () => {
       fields: [{ name: "email", type: "text" }],
       indexes: [
         { name: "email", fields: [{ path: "email" }], unique: true },
-        { name: "nested", fields: [{ path: "profile.city" }] } // no column: skipped, as provisioning skips it
+        { name: "nested", fields: [{ path: "profile.city" }] } // no column: skipped, as provisioning skips a non-unique one
       ]
     };
     expect((lowerToSql(op, mysqlDialect, new Set()) ?? []).map((s) => s.sql).slice(1)).toEqual([
-      "CREATE UNIQUE INDEX `User_email` ON `User` (`email`(255))"
+      "CREATE UNIQUE INDEX `User_email` ON `User` (`email`(255), (CAST(UNHEX(SHA2(`email`, 256)) AS BINARY(32))))"
     ]);
   });
 
@@ -81,7 +81,7 @@ describe("lowering to Postgres", () => {
       postgresDialect,
       present
     )!;
-    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN "tier" text`);
+    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN "tier" text COLLATE "C"`);
     expect(statements[1]!.sql).toBe(`UPDATE "User" SET "tier" = $1 WHERE "tier" IS NULL`);
     expect(statements[1]!.params).toEqual(["free"]);
   });
@@ -156,7 +156,7 @@ describe("lowering to MySQL", () => {
       mysqlDialect,
       present
     )!;
-    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255))");
+    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))");
   });
 
   it("keeps the exact name of an index made by the legacy createIndex alias", () => {

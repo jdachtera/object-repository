@@ -16,14 +16,15 @@
  */
 import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** A value that has no exact representation under the target type. */
-export class CoercionError extends Error {
+export class CoercionError extends ObjectRepositoryError {
   constructor(
     readonly value: JsonValue,
     readonly to: StoredType
   ) {
-    super(`Cannot convert ${JSON.stringify(value)} to ${to} without losing or inventing information.`);
+    super(`Cannot convert ${JSON.stringify(value)} to ${to} without losing or inventing information.`, "COERCION_FAILED");
     this.name = "CoercionError";
   }
 }
@@ -54,6 +55,9 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
     case "integer": {
       const number = toNumber(value, to);
       if (!Number.isInteger(number)) throw new CoercionError(value, to); // SQL rounds, JS truncates: neither is safe
+      // Past 2^53 the number is already rounded (and past 2^63 the SQL stores refuse it): the same
+      // limit `integer()` validates writes against.
+      if (!Number.isSafeInteger(number)) throw new CoercionError(value, to);
       return number;
     }
     case "boolean":

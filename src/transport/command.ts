@@ -1,4 +1,5 @@
 import type { SchemaAdvertisement } from "../core/schema.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 /**
  * Typed commands — the task-based RPC seam that rides the existing transport (ARCHITECTURE.md §10).
  *
@@ -80,12 +81,12 @@ export function isChangeDeliverable(backend: object): backend is ChangeDeliverab
 }
 
 /** Thrown on the client when a command fails on the server (`code` is the server's error code). */
-export class CommandError extends Error {
+export class CommandError extends ObjectRepositoryError {
   constructor(
     readonly code: string,
     message: string
   ) {
-    super(message);
+    super(message, code);
     this.name = "CommandError";
   }
 }

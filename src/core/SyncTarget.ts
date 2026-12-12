@@ -10,8 +10,12 @@ import type { SchemaAdvertisement, SchemaCompatibility } from "./schema.ts";
  * `Backend`, but `SyncTarget` is the minimum a `SyncBackend` needs from its remote.
  */
 export interface SyncTarget<_T = JsonObject> {
-  /** Pull changes the client has not seen yet, identified by an opaque cursor/checkpoint. */
-  pull(cursor: SyncCursor | null, ctx: Context): Promise<SyncPullResult>;
+  /**
+   * Pull changes the client has not seen yet, identified by an opaque cursor/checkpoint. A target that
+   * honours `options.limit` returns at most that many changes and sets `hasMore` when more follow; the
+   * client pulls again from the returned cursor until `hasMore` is false.
+   */
+  pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult>;
 
   /** Push the client's queued local changes. Idempotent: replays upsert by uuid (§9). */
   push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult>;
@@ -25,6 +29,18 @@ export interface SyncTarget<_T = JsonObject> {
    * understands, which is the failure mode this exists to turn into a clear error.
    */
   handshake?(client: SchemaAdvertisement, ctx: Context): Promise<SchemaCompatibility>;
+
+  /**
+   * The change that currently stands for a record (the highest version), or `null`. Optional; a
+   * `SyncTargetAdapter` with an access policy needs it, to authorize a push against the record it
+   * replaces rather than against what the client claims.
+   */
+  latest?(model: string, uuid: Uuid, ctx: Context): Promise<SyncChange | null>;
+}
+
+export interface SyncPullOptions {
+  /** The most changes to return; the rest follow on the next pull (`SyncPullResult.hasMore`). */
+  limit?: number;
 }
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */
@@ -50,6 +66,8 @@ export interface SyncPullResult {
   changes: SyncChange[];
   /** Cursor to pass to the next `pull`. */
   cursor: SyncCursor;
+  /** More changes follow the returned cursor (the pull was cut at `SyncPullOptions.limit`). */
+  hasMore?: boolean;
 }
 
 export interface SyncPushResult {
@@ -57,6 +75,28 @@ export interface SyncPushResult {
   acknowledged: Uuid[];
   /** Changes the server rejected as conflicts, for the client's merge policy to resolve. */
   conflicts: SyncChange[];
+  /**
+   * Changes the server refused outright (a write its access policy denies, a record its model refuses,
+   * a version stamped too far ahead of its clock). The rest of the push went through. Retrying a refused
+   * change would be refused again, so the client drops it from its outbox and takes the server's version
+   * of the record (`current`), or drops its own copy where the server has none it may see.
+   */
+  rejected?: SyncRejection[];
+}
+
+/** One change a server refused (see `SyncPushResult.rejected`). */
+export interface SyncRejection {
+  model: string;
+  uuid: Uuid;
+  /** Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, … */
+  code: string;
+  message: string;
+  /**
+   * The server's current change for the record, as the client may see it, or `null` where it has none
+   * the client may see. Absent when the server couldn't look (a target without `latest()`): the client
+   * then keeps its copy.
+   */
+  current?: SyncChange | null;
 }
 
 /**

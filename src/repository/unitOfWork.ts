@@ -1,0 +1,58 @@
+import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
+import type { Context, JsonObject } from "../core/types.ts";
+
+type HeldWrite =
+  | { kind: "save"; model: string; record: JsonObject; ctx: Context; dirty?: readonly string[]; insert?: InsertMode }
+  | { kind: "remove"; model: string; record: JsonObject; ctx: Context };
+
+/**
+ * One write-batching transaction's own write queue, in front of a backend that has no interactive
+ * transaction (in-memory, IndexedDB, SQLite, Mongo).
+ *
+ * Such a backend has a single queue, shared by everything that writes through it. A transaction that
+ * queued its writes there, and ended by flushing or discarding that queue, would take every other
+ * in-flight transaction's writes with it: a failing transaction discarded a concurrent one's writes,
+ * and a committing one stored another's half-done work. The transaction's repositories write to
+ * `view` instead — the backend, except that `save`/`remove` are held here, and `persist()` keeps them
+ * held until the transaction ends (it can't flush part of a transaction that may still roll back).
+ * Reads, the change feed and everything else go straight to the backend.
+ *
+ * At commit, `replay()` hands the held writes to the backend's queue; the caller flushes it in the same
+ * synchronous turn, which is when every backend takes its queue, so no other transaction's writes can
+ * slip in between. On a throw the unit is simply dropped.
+ *
+ * So a layer that checks writes as they are queued (a `PolicyBackend`'s write rule, a hook's
+ * `beforeSave`) sees the transaction's writes at commit, not at each `save()`: a refusal then fails the
+ * whole transaction rather than the one call.
+ */
+export class UnitOfWork {
+  private held: HeldWrite[] = [];
+  readonly view: Backend;
+
+  constructor(private readonly backend: Backend) {
+    const overrides: Partial<Backend> = {
+      save: (model, record, ctx, dirty, insert) => void this.held.push({ kind: "save", model, record, ctx, dirty, insert }),
+      remove: (model, record, ctx) => void this.held.push({ kind: "remove", model, record, ctx }),
+      // Held until the transaction commits: nothing it writes is in the store before then.
+      persist: async (): Promise<PersistResult> => ({ saved: [], removed: [] }),
+      discardPending: () => void (this.held = [])
+    };
+    this.view = new Proxy(backend, {
+      get(target, property) {
+        if (Object.prototype.hasOwnProperty.call(overrides, property)) return overrides[property as keyof Backend];
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      }
+    });
+  }
+
+  /** Queue the held writes on the backend, in the order they were made. Flush it in the same turn. */
+  replay(): void {
+    const held = this.held;
+    this.held = [];
+    for (const write of held) {
+      if (write.kind === "save") this.backend.save(write.model, write.record, write.ctx, write.dirty, write.insert);
+      else this.backend.remove(write.model, write.record, write.ctx);
+    }
+  }
+}

@@ -16,4 +16,4 @@ export * from "./repository/index.ts";
 // no `pg`/`mysql2`/`mongodb`/IndexedDB code reachable from here.
 export { InMemoryBackend, UniqueConstraintError } from "./backends/memory/InMemoryBackend.ts";
 export { scan, applyOrder, applyPaging } from "./backends/util/scan.ts";
-export { uniqueKeySets, uniqueKey, sameBatchConflict } from "./backends/util/unique.ts";
+export { uniqueKeySpecs, uniqueKeySets, uniqueKey, uniqueScope, inUniqueScope, sameBatchConflict, type UniqueKeySpec } from "./backends/util/unique.ts";

@@ -44,22 +44,61 @@ export interface Backend<_T = JsonObject> {
   /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
   remove(model: string, record: JsonObject, ctx: Context): void;
 
-  /** Flush queued writes/removes. Resolves with what changed (drives cache + changelog). */
+  /**
+   * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
+   * whole queue in the call's first synchronous step, before any `await`; a flush that fails leaves
+   * nothing queued (and, where `capabilities.transactions` is set, stores none of it).
+   */
   persist(ctx: Context): Promise<PersistResult>;
 
   /**
-   * Drop queued-but-unpersisted writes/removes without applying them — the rollback path for
-   * `RepositoryManager.transaction` when its callback throws before the flush. Optional; a backend
-   * that buffers a unit of work implements it.
+   * Drop queued-but-unpersisted writes/removes without applying them.
+   *
+   * Required in practice by every backend without an interactive `transaction()`: it is how
+   * `RepositoryManager.transaction` rolls back writes queued through the outer repositories when its
+   * callback throws, and how a migration drops a page that failed half-queued. Without it, the next
+   * `persist()` — anyone's — commits what was rolled back. So `RepositoryManager.transaction()`,
+   * `migrate()` and `rollback()` refuse such a backend rather than leave it to chance. A decorator that
+   * forwards writes to an inner backend must forward this too.
+   *
+   * Optional in the type only so that a backend that never runs those (a read model, a test double)
+   * needn't implement it.
    */
   discardPending?(): void;
+
+  /**
+   * Take every queued-but-unpersisted write off the queue and return it, as is: nothing runs again
+   * (no hook, no policy check, no new sync version). `restorePending` puts it back. Returns `undefined`
+   * when this backend can't (a decorator over one that can't).
+   *
+   * `RepositoryManager.transaction` uses the pair to commit a write-batching transaction's writes alone:
+   * it takes what other callers queued and haven't persisted, starts the flush of its own writes (which
+   * takes the queue in its first synchronous step), and puts theirs back in the same turn. Without it,
+   * such a commit flushes their writes with its own. A backend whose `persist` takes part of its queue
+   * only after an `await` must not leave that part to be swept up: take it in the first step.
+   */
+  takePending?(): PendingQueue | undefined;
+
+  /**
+   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order.
+   */
+  restorePending?(taken: PendingQueue): void;
 
   // --- reactivity --------------------------------------------------------------------------
 
   /**
-   * Subscribe to changes. Required because sync is *push*, not just pull (§7): the
-   * request/response methods can only answer "the value now". Backends that cannot emit a
-   * feed (`capabilities.changeFeed === false`) return a no-op unsubscribe.
+   * Subscribe to changes. Required because sync is *push*, not just pull (§7): the request/response
+   * methods can only answer "the value now".
+   *
+   * The Repository keeps its caches fresh from this feed alone — the query-result cache, the identity
+   * map, and the write baselines its dirty diff and field preservation work from (Repository.ts, the
+   * constructor's handler). A `persist()` does not refresh them itself. So every write this backend
+   * commits must be reported here: one `saved` event with the full stored record per saved record and
+   * one `removed` event per removal, once the write has committed (never for one that rolls back) —
+   * an in-process store before the call that committed it resolves. A backend that doesn't is not a
+   * valid `Backend`: its own writes leave every cached query stale. What may be missing is only what
+   * this backend can't observe: writes other processes make to the same store (`capabilities.changeFeed`
+   * says whether those are reported).
    */
   changes(listener: ChangeListener, ctx: Context): Unsubscribe;
 }
@@ -70,6 +109,9 @@ export interface Backend<_T = JsonObject> {
  * `capabilities.insertOnly` is true.
  */
 export type InsertMode = "fail" | "ignore";
+
+/** Writes `Backend.takePending` took off a queue: opaque, handed back to the same backend's `restorePending`. */
+export type PendingQueue = { readonly __pendingQueue: unique symbol };
 
 export interface PersistResult {
   saved: PersistedChange[];
@@ -95,8 +137,13 @@ export interface IndexField {
 /**
  * A secondary index a backend should build for a model — derived from property `index`/`unique`
  * hints (single-field) or declared at the model level (`define({ indexes })`). A backend builds what
- * it can and ignores the rest: SQLite/IndexedDB do compound + unique (+ direction); `ttlSeconds`,
- * `text`, and `where` (partial) are Mongo features the others skip without loss of correctness.
+ * it can and ignores the rest: SQLite/IndexedDB do compound + unique (+ direction); `ttlSeconds` and
+ * `text` are Mongo features the others skip without loss of correctness.
+ *
+ * `where` (partial) may be skipped on a non-unique index — a full index serves the same lookups — but
+ * never on a unique one: there it says which records hold the key, and enforced on every record the
+ * constraint would refuse the records the predicate leaves out. Every backend honours it or refuses the
+ * index when the model is registered (see `IndexSpec.where`).
  */
 export interface IndexSpec {
   name: string;
@@ -104,11 +151,24 @@ export interface IndexSpec {
   fields: IndexField[];
   unique?: boolean;
   sparse?: boolean;
-  /** Mongo TTL — expire documents `ttlSeconds` after the (single, date) field's value. */
+  /**
+   * Mongo TTL — expire documents `ttlSeconds` after the value of the index's one field, a `date()`.
+   * MongoBackend builds it over a BSON date copy of the field that every write keeps, and refuses one
+   * over several fields or over a field declared with another type.
+   */
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
-  /** Partial index predicate (Mongo `partialFilterExpression`). */
+  /**
+   * Partial index predicate. On a `unique` index, only a record it matches — as the reference evaluates
+   * a filter — holds the key; any number of the others may share the values. Mongo builds a
+   * `partialFilterExpression`, SQLite and Postgres a native partial index, MySQL (which has none) keys
+   * each part on `CASE WHEN <where> THEN <part> END`, IndexedDB checks the key inside the write
+   * transaction, and the reference and the SQL/Mongo pre-checks test the predicate (`uniqueKey`). A
+   * predicate an engine can't express is refused when the model is registered: Postgres/MySQL take one
+   * that compiles to SQL; MongoBackend takes what a partial index can hold — eq, inList, contains,
+   * ranges, between, exists(field), isNull, isNotNull, and()/or() — and refuses the rest by name.
+   */
   where?: ExpressionNode;
 }
 
@@ -145,6 +205,27 @@ export interface SchemaAwareBackend {
    * store it has no model layout for can register the rest unchanged rather than lose them.
    */
   registeredIndexes?(model: string): IndexSpec[] | undefined;
+}
+
+/**
+ * What a schema-aware backend's `registerModel` rejects with when the model is provisioned and its writes
+ * go on, but something in the store needs the operator: an index an earlier deploy or release left that
+ * this one keeps rather than fail every write over (MongoBackend names the `dropIndex` to run). The
+ * RepositoryManager reports it through `onProvisionError` and does not reject `ready()` with it; the
+ * migration runner's own registrations pass over it.
+ */
+export class ProvisionWarning extends Error {
+  readonly model: string;
+  constructor(model: string, message: string) {
+    super(message);
+    this.name = "ProvisionWarning";
+    this.model = model;
+  }
+}
+
+/** True for a `ProvisionWarning`: provisioning succeeded, with something to report. */
+export function isProvisionWarning(error: unknown): error is ProvisionWarning {
+  return error instanceof ProvisionWarning || (error as { name?: unknown } | null)?.name === "ProvisionWarning";
 }
 
 /** Narrow a backend to the schema-aware interface. */
@@ -363,6 +444,9 @@ export type PatchOp =
  * Optional capability: apply field mutations to one record atomically, server-side — an `inc`/`mul`
  * avoids the read-modify-write race a whole-record upsert has. Backends that can't (in-memory,
  * IndexedDB) omit it, and the Repository falls back to read-modify-write.
+ *
+ * Like `persist`, a native write announces itself on `changes`: a `saved` event for each record it
+ * wrote, carrying the record as stored after the write (the same holds for `patchMany` and `upsert`).
  */
 export interface PatchingBackend {
   patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void>;
@@ -393,6 +477,11 @@ export function isMultiPatching(backend: object): backend is MultiPatchingBacken
  * `upsert: true`). `set` applies on both insert and update; `setOnInsert` only on insert. A store
  * that can do this race-free implements it; otherwise the Repository falls back to read-then-write
  * (correct, but not atomic). Records are the stored JSON form.
+ *
+ * `setOnInsert` is the whole record an insert creates — its `uuid`, the match's equality fields,
+ * defaults, empty relations — less the fields in `set`, which never repeat there: the new record is
+ * `{ ...setOnInsert, ...set }`, nothing taken from `where` (Mongo's server copies the filter's equality
+ * fields into an upserted document; `setOnInsert` already holds the declared ones).
  */
 export interface UpsertingBackend {
   upsert(
@@ -431,8 +520,11 @@ export function isRawQueryable(backend: object): backend is RawQueryable {
  * Optional capability: run `fn` inside a real, *interactive* backend transaction. `fn` receives a
  * tx-scoped `Backend` — writes it persists are visible to reads it issues on that same scoped backend
  * *before* commit, which the plain write-batching `persist` can't do (its writes only land at flush).
- * `fn` returning commits; throwing rolls back and re-throws. Backends without engine-level isolation
- * (in-memory, IndexedDB) omit this and the manager falls back to write-batching.
+ * `fn` returning commits; throwing rolls back, drops this backend's queue, and re-throws. The change
+ * events of writes made inside reach this backend's listeners only once the transaction commits.
+ * Each call must be isolated from every other one in flight (its own connection). Backends without
+ * that (in-memory, IndexedDB, SQLite's single connection, Mongo) omit this, and the manager gives each
+ * transaction a unit of work of its own instead (write-batching).
  */
 export interface TransactionalBackend {
   transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T>;

@@ -1,218 +1,170 @@
 # object-repository
 
-A composable, isomorphic TypeScript ORM. One typed query language that runs everywhere — in
-memory, in the browser (IndexedDB), across a network, and offline-with-sync — because **every
-layer is a `Backend`**: stores, access control, network transport, and sync are all the same
-contract, composed.
+A typed TypeScript ORM with one query language for every store: in memory, IndexedDB in the browser,
+SQLite/D1, Postgres, MySQL and MongoDB, across a network, and offline with sync. Every layer
+implements the same `Backend` contract, so a store, access control, a network transport and sync
+compose by wrapping one another. Model and query code stays the same when you swap them. See
+[ARCHITECTURE.md](./ARCHITECTURE.md) for the design.
 
-See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design and rationale.
+## Install
 
 ```bash
-pnpm install
-pnpm test          # vitest
-pnpm test:coverage # vitest --coverage (v8; ratcheted thresholds)
-pnpm typecheck     # tsc --noEmit
-pnpm build         # tsup -> dist/ (ESM + d.ts)
-pnpm demo          # build + run examples/multi-backend.ts
-pnpm demo:chat     # realtime chat: 3 clients + 1 server over WebSocket
-pnpm demo:stats    # high-volume stats: aggregate push-down over HTTP
-pnpm demo:web      # interactive web demos hub on http://localhost:8080
+npm install object-repository                  # or pnpm add / yarn add
+npx jsr add @jdachtera/object-repository       # from JSR; in Deno: deno add jsr:@jdachtera/object-repository
 ```
 
-See [`examples/`](./examples) for runnable demos:
-
-- **`multi-backend`** — one model + one block of query/write code against in-memory, SQLite, and
-  IndexedDB (and live Mongo if `MONGO_URL` is set), checked byte-for-byte identical.
-- **`realtime-chat`** — the same model in three "browser" clients talking to one server over a
-  `WebSocketTransport`; messages fan out live via the server's change feed.
-- **`stats-aggregation`** — `groupBy` over a `RemoteBackend` pushes down to a server-side `GROUP BY`,
-  so only the summary rows cross the wire (≈14,000× less data than fetching the table).
-- **`web`** — an interactive three-demo hub (no bundler; the page imports the built ORM):
-  **offline sync** (per-device IndexedDB + `SyncBackend`, edit offline, converge across devices,
-  last-write-wins conflicts), **live stats** (browser `RemoteBackend` pushing `groupBy` down to a
-  server SQLite table), and **realtime chat** (browser clients over a `WebSocketTransport`, fanned
-  out by the change feed).
+Node 20.16+, modern browsers, Deno, Bun and Cloudflare Workers; ESM only. No database driver is
+bundled: install the one your backend needs (`pg` for Postgres, `mysql2` for MySQL, `mongodb` for
+Mongo) and pass the client in. SQLite uses `node:sqlite` (Node 22.5+) or a D1 binding. IndexedDB and
+the in-memory store need nothing.
 
 ## Quick start
 
 ```ts
 import { RepositoryManager, text, integer, eq, gt } from "object-repository";
 
-const orm = new RepositoryManager();            // defaults to an in-memory backend
+const orm = new RepositoryManager();            // in-memory backend by default
 
 const users = orm.define({
   name: "User",
   properties: { name: text(), age: integer() }
 });
 
-const peter = users.createInstance({ name: "Peter", age: 35 }); // peter.age: number (inferred)
+const peter = users.createInstance({ name: "Peter", age: 35 }); // peter.age: number
 users.save(peter);
 await users.persist();
 
-// insert-or-update by a key (setOnInsert applies only on insert):
-await users.upsert(eq("name", "Peter"), { set: { age: 36 }, setOnInsert: { name: "Peter" } });
+const adults = await users.all().filter(gt("age", 18)).sort("age").list();
 
-// atomic writes: everything the callback queues commits together (a real DB transaction on
-// SQLite / Postgres / MySQL), or rolls back and re-throws — nothing is persisted:
+// insert-or-update by a key
+await users.upsert(eq("name", "Peter"), { set: { age: 36 } });
+
+// everything written inside the callback commits together, or rolls back and re-throws
 await orm.transaction(async () => {
   users.save(users.createInstance({ name: "Ada", age: 36 }));
   users.save(users.createInstance({ name: "Grace", age: 45 }));
 });
-
-// interactive: the `tx` scope's repositories read/write on the transaction's own connection, so a
-// write you persist mid-callback is visible to the next read — before commit:
-await orm.transaction(async (tx) => {
-  const accounts = tx.repository<typeof users>("User");
-  const ada = (await accounts.all().filter(eq("name", "Ada")).list())[0]!;
-  accounts.save({ ...ada, age: ada.age + 1 });
-  await accounts.persist(); // now visible to the next read in this tx; atomic on commit
-});
-
-const adults = await users.all().filter(gt("age", 18)).sort("age").list();
-const peters = await users.all().filter(eq("name", "Peter")).list(); // peters[0] === peter
-
-// portable migrations for non-additive schema changes (rename/drop/retype + data backfills), on every
-// backend; each runs once, journalled in the store, and rollback() reverts via down():
-await orm.migrate([
-  { name: "0001_add_status", up: (m) => m.addField("User", "status", "text", { fill: "active" }) },
-  { name: "0002_rename", up: (m) => m.renameField("User", "status", "state", "text"),
-    down: (m) => m.renameField("User", "state", "status", "text") }
-]);
 ```
 
-The instance type is **inferred from the property map** (the `z.infer` of this ORM), so
-`createInstance`, query predicates, and results are all type-checked end to end — no codegen. Pull
-the inferred type out with `Model<>` when you need to name it:
+`orm.transaction()` is a database transaction on Postgres, MySQL and a Mongo replica set, and one
+flush of its own unit of work elsewhere; concurrent requests' writes never join it. On Postgres and
+MySQL the callback can read its own uncommitted writes through `tx.repository("User")`.
 
-```ts
-import { Model } from "object-repository";
-const users = orm.define({ name: "User", properties: { name: text(), age: integer() } });
-type User = Model<typeof users>;   // { uuid: string; name: string; age: number }
-```
-
-(Scalar fields infer automatically; **relations** still take a target-type annotation —
-`relationToMany<EventModel>(…)` — because a mutually-recursive `User ⇄ Event` type can't infer
-itself mid-definition. That's the one place you write the shape by hand.)
+The instance type is inferred from the property map, so `createInstance`, filters and results are
+type-checked without codegen. `type User = Model<typeof users>` names it.
 
 ## Models & properties
 
-Scalars carry a [Standard Schema](https://standardschema.dev) validator (a zero-dependency
-built-in by default, or bring Zod / ArkType / Valibot) and a codec for serialization. When the
-validator's output is a *subtype* of the base — an enum, a literal union — it also **narrows the
-field's type**: `text({ schema: z.enum(["song", "exercise"]) })` is typed `"song" | "exercise"`, not
-`string`, so the model matches a zod-typed collection exactly:
+Each scalar has a [Standard Schema](https://standardschema.dev) validator (a built-in one by default,
+or Zod, ArkType, Valibot) and a codec. If the validator narrows the type (an enum, a literal union),
+the field's type narrows too.
 
 ```ts
-import { text, integer, float, boolean, date, json, array, embedded } from "object-repository";
+import { text, integer, float, date, json, array, embedded, nullable, eq } from "object-repository";
 import { z } from "zod";
 
 orm.define({
   name: "Account",
-  timestamps: true,                    // auto createdAt (first save) + updatedAt (every save/patch); typed as Date
+  timestamps: true,                     // createdAt on first save, updatedAt on every write (Date)
   properties: {
     handle:  text({ unique: true, schema: z.string().min(3) }),
-    tier:    text({ schema: z.enum(["free", "pro"]) }), // model type is "free" | "pro", validated on write
-    age:     integer({ index: true }),
-    balance: float({ default: 0 }),      // fills an absent field (a `() => …` factory works too)
-    role:    text({ required: true, default: "member" }), // required at save; the default satisfies it
-    active:  boolean(),
-    createdAt: date(),                 // model holds a Date; stored as an epoch int
-    tags:    array<string>(),          // native JSON array (push/addToSet/pull patch ops)
-    prefs:   json<{ theme: string }>(),// opaque blob — model holds an object, stored as a JSON string
-    // nested subdoc, queryable by dotted path. Either name the type…
-    billing: embedded<{ customerId: string; plan: { tier: string } }>(),
-    // …or pass a zod (Standard Schema) validator — the model type is *inferred* from it AND it
-    // validates every write. A discriminated union survives intact, matching a zod-typed collection.
-    // `json(schema)` takes the same form (opaque blob); `embedded(schema)` stays dotted-path queryable:
-    subscription: embedded(
-      z.discriminatedUnion("provider", [
-        z.object({ provider: z.literal("stripe"), customerId: z.string() }),
-        z.object({ provider: z.literal("apple"), orderId: z.string() })
-      ])
-    )
+    tier:    text({ schema: z.enum(["free", "pro"]) }), // typed "free" | "pro"
+    age:     integer({ index: true }),  // safe integers only
+    balance: float({ default: 0 }),     // default value or () => value
+    role:    text({ required: true, default: "member" }),
+    closedAt: nullable(date()),         // Date | null
+    tags:    array<string>(),           // supports push / addToSet / pull patches
+    prefs:   json<{ theme: string }>(), // stored as an opaque JSON blob
+    billing: embedded<{ customerId: string }>(), // queryable by dotted path; or embedded(zodSchema)
   },
-  // model-level indexes: compound, unique, TTL, text, partial (built per backend's capabilities)
   indexes: [
     { fields: ["handle", { path: "createdAt", descending: true }], unique: true },
-    { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 } // Mongo TTL
+    // partial unique: only records matching `where` hold the key
+    { name: "paid_billing", fields: ["billing.customerId"], unique: true, where: eq("tier", "pro") },
+    // TTL: Mongo only; other engines build no index and expire nothing
+    { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 }
   ]
 });
 ```
 
+Values follow the same rules on every engine: `integer()` holds a safe integer, text can't contain
+U+0000, and computed writes are validated like literals. `define()` refuses reserved names (`uuid`,
+`_id`, `_extra`, …) and names containing `.` or starting with `$`.
+
+Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `includeDeleted()`,
+`restore()`), `computed()` fields, and `defineFactory` / `sequence` for seed data.
+
 ## Querying
 
 ```ts
-users.all()
-  .filter(gt("age", 30))   // eq/neq/gt/lt/gte/lte/and/or/not/inList/contains/between
+import { eq, gt, lt, lte, field, mul, year, op } from "object-repository";
+
+await users.all()
+  .filter(gt("age", 30))     // eq neq gt gte lt lte and or not inList contains between isNull …
   .sort("age", true)
   .slice(0, 10)
   .list();
 
-// keyset (cursor) pagination — seeks past the last row instead of OFFSET, so it pushes down
-// and never skips rows; the cursor is opaque and bound to the sort:
 let p = await users.all().sort("age").page({ limit: 20 });
-while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.nextCursor });
+while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.nextCursor }); // keyset paging
 
-// advanced pipeline (typed; runs in memory, pushed down where the backend supports it)
-await users.patch(id, { total: mul(field("price"), field("qty")) }); // computed write, server-side (a bare value expression is a `setExpr`; `op.set(…)` is the explicit form)
-await users.all().count();
-await users.all().filter(gt("age", 30)).select({ name: true, age: true });   // typed projection → { name: string; age: number }[]
-await users.all().aggregate((a) => ({ adults: a.sum(cond(cmp(field("age"), ">=", 18), 1, 0)) })); // cond/switch
-await users.all().distinct("city");
+await users.all().select({ name: true, age: true });            // typed projection
 await users.all().aggregate((a) => ({ total: a.count(), avgAge: a.avg("age") }));
-await users.all().groupBy("city", (a) => ({ headcount: a.count(), distinctNames: a.countDistinct("name") })); // COUNT(DISTINCT)
-await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() })); // time buckets
-await users.all().groupByExpr(dateToString(field("createdAt"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ n: a.count() })); // tz-aware
-await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ paymentNo: w.rowNumber(), rank: w.rank() })); // OVER(...)
+await users.all().groupBy("city", (a) => ({ n: a.count(), names: a.countDistinct("name") }));
+await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() }));
+await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ n: w.rowNumber() }));
 
-// escape hatch for what the compiler can't express — runs through the ORM's own connection/pool,
-// not the bare driver. SQL backends take { sql, params }; Mongo takes { collection, pipeline }.
-const pairs = await orm.raw<{ a: string; b: string }>({
-  sql: `SELECT a.name a, b.name b FROM "User" a JOIN "User" b ON a.age = b.age AND a.name < b.name`
-});
+// server-side writes
+await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
+await wallets.patch(id, { used: op.inc(n) }, { where: lte("used", cap - n) }); // null if the guard fails
+await sessions.removeWhere(lt("expiresAt", Date.now()));
+await users.patchWhere(eq("active", false), { archived: true });               // returns the count changed
 ```
 
-### Typed filters (`where`) — the zod-collection-grade surface
+Filters, sorts, paging, counts and aggregates compile to native SQL or Mongo queries where the
+backend supports them, and run in memory otherwise, with the same results. Group keys come back as
+runtime values (a `Date` for `date()`, a uuid for a relation). `count()` and `distinct()` work the
+same way. For what the builder can't express, `orm.raw()` runs `{ sql, params }` (SQL) or
+`{ collection, pipeline }` (Mongo) through the ORM's own connection. The full surface is in
+[docs/QUERY_SURFACE.md](docs/QUERY_SURFACE.md).
 
-`filter(eq("age", 30))` is composable but stringly-typed: a field typo or a wrong-typed value only
-surfaces at runtime. `where({ … })` is the type-safe alternative — a mapped type over the model that
-checks **field names and value types at compile time**, including nested dotted paths, exactly like a
-zod-typed Mongo collection. It desugars to the same expression AST, so it runs identically everywhere.
+A conditional `patch(id, spec, { where })` is atomic on every built-in store with a native
+`patchMany` (one statement on SQLite and Mongo, locked rows on Postgres/MySQL, one transaction on
+IndexedDB and in memory) when each computed op's result is provably valid for its field's type.
+Other computed writes are read, checked and written back, which is correct but not atomic against
+another writer.
+
+### Typed `where`
+
+`filter(eq("age", 30))` checks names and values only at runtime. `where({ … })` checks field names and
+value types at compile time, including dotted paths, and compiles to the same expressions:
 
 ```ts
-users.all().where({ age: { $gte: 30 }, "sub.tier": "gold" }).sort("age");
+users.all().where({ age: { $gte: 30 }, "sub.tier": "gold" });
 users.all().where({ $or: [{ name: "bo" }, { age: { $gt: 35 } }] });
-
-users.all().where({ naem: "x" });                 // ✗ compile error — unknown field
-users.all().where({ age: "old" });                // ✗ compile error — age is a number
-users.all().where({ "sub.details.seats": "many" }); // ✗ compile error — wrong type at a dotted path
-await users.patch(id, { age: "old" });            // ✗ compile error — typed patch spec too
+users.all().where({ age: "old" });        // compile error: age is a number
+await users.patch(id, { age: "old" });    // compile error: patches are typed too
 ```
 
-### Reactive queries (`liveQuery`)
+### Live queries
 
-Any query can be made **live** — it re-runs and pushes fresh results after every committed change to its
-model (a local write, or one over the change feed: cascades, remote/sync writes). The core ships one
-framework-agnostic primitive; the React/Solid/Vue/Svelte hooks are ~5-line adapters kept **out of the
-package**, so `object-repository` never depends on a UI framework.
+`liveQuery` re-runs a query after each committed change that could affect it, local or from the
+change feed, and notifies subscribers:
 
 ```ts
 import { liveQuery } from "object-repository";
 
 const live = liveQuery(users.all().where({ active: true }).sort("name"));
-const stop = live.subscribe(() => render(live.getSnapshot())); // { data, error, loading }, stable ref
-
-// imperative sugar:
-const stop2 = users.all().subscribe((rows) => render(rows));
+const stop = live.subscribe(() => render(live.getSnapshot())); // { data, error, loading }
 ```
 
-`getSnapshot`/`subscribe` are shaped for React's `useSyncExternalStore` and Solid's `from`; the runner
-is pluggable (`liveQuery(coll, c => c.count())`). Invalidation is **predicate-scoped** — a query re-runs
-only when the changed record matches its filter before or after the write, so a write to a row outside
-the filter never wakes it. See [`docs/reactive.md`](./docs/reactive.md) for the copy-paste `useQuery` /
-`createQuery` hooks.
+The shape fits React's `useSyncExternalStore` and Solid's `from`; [docs/reactive.md](docs/reactive.md)
+has `useQuery` / `createQuery` hooks to copy. `collection.subscribe(rows => …)` is the short form.
 
 ## Relations
+
+Relations take the target type as a parameter, because two models that refer to each other can't
+infer each other's types.
 
 ```ts
 import { relationToMany } from "object-repository";
@@ -230,94 +182,117 @@ const eventsRepo = orm.define({ name: "Event", properties: {
 }});
 
 const peter = usersRepo.createInstance({ name: "Peter", events: [birthday, interview] });
-usersRepo.save(peter);     // also keeps event.users in sync and cascades the save
+usersRepo.save(peter);     // updates event.users and cascades the save
 await usersRepo.persist();
 ```
 
-Relations resolve targets by model name (no definition-order problem), eager-load through a
-shared identity map (cycle-safe), and maintain the inverse side on save. Loading is **batched** —
-a relation across N rows is fetched with one `WHERE uuid IN (…)` query per level, not N (no N+1).
+`relationToOne` covers the to-one case. Targets are resolved by model name, so definition order
+doesn't matter, and the inverse side is kept in sync on save. Loading is batched: one `uuid IN (…)`
+query per relation level, not one per row.
 
-## Backends, decorators, transports — all the same contract
+## Backends, decorators, transports
 
-Every store and layer ships from its own subpath, so a bundle only ever pulls the backend it imports
-(`object-repository` core carries no server-driver code at all):
+Each store and layer has its own subpath, so a bundle only includes what it imports.
 
 ```ts
-import { InMemoryBackend } from "object-repository";                     // core: the in-memory reference store
-import { IndexedDBBackend } from "object-repository/indexeddb";          // browser store
-import { SQLiteBackend, D1Backend } from "object-repository/sqlite";     // node:sqlite on the server, D1 on the edge
-import { PostgresBackend } from "object-repository/postgres";            // inject a pg client
-import { MySqlBackend } from "object-repository/mysql";                  // inject a mysql2 client
-import { MongoBackend } from "object-repository/mongo";                  // document store
-import { PolicyBackend, observe } from "object-repository/decorators";   // authorization + observability wrappers
-import { SyncBackend, InMemorySyncTarget } from "object-repository/sync"; // offline-first replication
-import {
-  RemoteBackend, BackendAdapter,                          // transport client/server
-  InProcessTransport, HttpTransport, WebSocketTransport,
-  DurableObjectSocketHost                                 // WS server inside a Cloudflare Durable Object
-} from "object-repository/transport";
+import { RepositoryManager, InMemoryBackend, eq } from "object-repository";
+import { IndexedDBBackend } from "object-repository/indexeddb";
+import { SQLiteBackend, D1Backend } from "object-repository/sqlite";
+import { PostgresBackend } from "object-repository/postgres";
+import { MySqlBackend } from "object-repository/mysql";
+import { MongoBackend } from "object-repository/mongo";
+import { PolicyBackend } from "object-repository/decorators";
+import { SyncBackend } from "object-repository/sync";
+import { RemoteBackend, HttpTransport } from "object-repository/transport";
+import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
 
-// Trace every operation without losing push-down (the wrapper mirrors the inner's capabilities):
-new RepositoryManager({
-  backend: observe(new PostgresBackend(pool), {
-    slowThresholdMs: 50,
-    onSlowQuery: (op) => console.warn(`slow ${op.operation} on ${op.model}: ${op.durationMs}ms`)
-  })
-});
-
-// Browser store with native index push-down:
 new RepositoryManager({ backend: new IndexedDBBackend() });
-
-// Server SQL store — filters/sort/paging/COUNT compile to SQL (node:sqlite injected):
 new RepositoryManager({ backend: new SQLiteBackend(new DatabaseSync("app.db")) });
-
-// MongoDB — the AST compiles to a Mongo query filter (driver Db injected):
+new RepositoryManager({ backend: new D1Backend(env.DB) });           // Cloudflare D1
 new RepositoryManager({ backend: new MongoBackend(mongoDb) });
-
-// Postgres / MySQL — inject any pg / mysql2 client. Each model is a real, typed table (one column
-// per scalar field + a JSON overflow column), so filters/sort/COUNT/aggregate compile to plain
-// column SQL and indexes are real column indexes; anything the compiler can't express falls back to
-// the in-memory reference. Great fit for serverless SQL (Neon, PlanetScale, Turso-style clients):
-new RepositoryManager({ backend: new PostgresBackend(new Pool({ connectionString })) });
 new RepositoryManager({ backend: new MySqlBackend(createPool(uri)) });
-
-// opt into connection resilience — per-call timeout + safe retry/backoff (reads & whole transactions
-// retry transient failures; writes only time out, so a retry can't double-apply):
+// optional timeout and retries: reads and whole transactions retry, writes only time out
 new RepositoryManager({ backend: new PostgresBackend(pool, { timeoutMs: 5000, retries: 3 }) });
 
-// Adopt an existing ObjectId-keyed collection (_id + FK fields ⇄ hex strings):
-new RepositoryManager({
-  backend: new MongoBackend(mongoDb, objectIdIdentity(ObjectId, { Fav: ["userId"] })),
-  generateId: () => new ObjectId().toString()
-});
-
-// Row-level security by wrapping any backend:
+// row- and field-level access control around any backend
 const secured = new PolicyBackend(new InMemoryBackend(), {
   read:  (model, ctx) => eq("owner", ctx.identity!.id),
-  write: (model, record, ctx) => record.owner === ctx.identity?.id
+  write: (model, record, ctx) => record.owner === ctx.identity?.id,
+  hide:  (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["email", "passwordHash"] : null)
 });
 
-// Client/server — the same ORM, just a different backend:
-const remote = new RemoteBackend(new HttpTransport("http://localhost:3000"), capabilities);
-new RepositoryManager({ backend: remote });
+// server: define the same models, then serve the store
+const serverOrm = new RepositoryManager({ backend: secured });
+createServer(createRequestListener(new BackendAdapter({ backend: secured, models: serverOrm })));
 
-// Offline-first sync between replicas:
+// client: the same ORM over HTTP
+const transport = new HttpTransport("http://localhost:3000", {
+  headers: async () => ({ authorization: `Bearer ${await token()}` })
+});
+new RepositoryManager({ backend: new RemoteBackend(transport, capabilities) });
+
+// offline-first replica: write locally, then reconcile() with the server
 const device = new SyncBackend({ local: new IndexedDBBackend(), remote: syncTarget });
-// ...write offline, then:
-await device.reconcile(ctx);
 ```
 
-The query language and model code are identical across all of these — embedded, client/server,
-and offline-sync are backend swaps, not rewrites.
+Postgres and MySQL map each model to a table with one typed column per scalar field plus a JSON
+overflow column. MySQL needs 8.0.17 or later; MariaDB is not supported. Mongo can adopt existing
+ObjectId-keyed collections with `objectIdIdentity`. `observe()` from `object-repository/decorators`
+wraps any backend to time each operation (`onOperation`, `onSlowQuery`) without losing push-down.
 
-### Version-gated schema migrations
+`BackendAdapter` validates every write a client sends against the server's models, exposes only
+those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) so
+clients page. Authorization lives in `PolicyBackend`; authentication sets the `ctx` the transport
+passes in. Errors keep their class across the wire: every library error extends
+`ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
+`e instanceof UniqueConstraintError` works locally and remotely. To put a server on the network, read
+[docs/deployment.md](docs/deployment.md). Sync is covered in [docs/sync.md](docs/sync.md), and running
+the WebSocket server in a Cloudflare Durable Object in
+[docs/durable-object-host.md](docs/durable-object-host.md).
 
-> **Experimental.** Back up first and read the `plan()` — see
+### Inserts and SQLite schema ownership
+
+```ts
+const { inserted } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "ignore" });
+counters.queueCreate({ uuid: "c2" });  // batched with other writes until persist()
+```
+
+`create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
+`"ignore"` resolves `{ inserted: false }`. They need a backend with `capabilities.insertOnly`
+(in-memory and SQLite/D1) and throw elsewhere; use `save` or `upsert` there. Unique violations
+surface as `UniqueConstraintError`, exported from the core entry.
+
+`new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your
+own migrations own the schema. Name unique indexes `<model>_<index>_idx` so violations still map to
+`UniqueConstraintError`.
+
+### Moving data between stores
+
+`copyBackend(source, target, { models, batchSize })` from `object-repository/decorators` copies
+records between any two stores in batches. For a cutover, back-fill with it, then run on
+`multiWriteBackend({ primary, secondaries })`, which reads from the primary and writes to all of them,
+until the new store can become the primary. It is not a two-phase commit: a secondary failure rejects
+after the primary has committed (re-run `copyBackend` to reconcile) unless you pass `onSecondaryError`.
+
+### Engine differences
+
+Results are meant to match across engines. The exceptions that can affect application code:
+
+- A unique index over an `array()` field is refused on Mongo, which would enforce it per element.
+- On Postgres/MySQL, ranges, sorts and expressions over `scalar()`, `array()` or `embedded()` columns
+  run in memory. The backends' `onScan` option reports queries answered that way.
+- Postgres text columns use `COLLATE "C"` (code-point order, as elsewhere). Tables created by older
+  releases keep their collation until altered; see [docs/UPGRADING.md](docs/UPGRADING.md).
+
+## Migrations
+
+> **Experimental.** Back up first and read the `plan()`; see
 > [Running a migration safely](docs/MIGRATIONS.md#running-a-migration-safely).
 
-Migrations run on **every** backend — a rename is `ALTER TABLE … RENAME COLUMN` on Postgres and a
-record rewrite on Mongo, IndexedDB or in-memory, with the same result either way.
+Migrations run on every backend: a rename is `ALTER TABLE … RENAME COLUMN` on Postgres and a record
+rewrite on Mongo, IndexedDB or in memory. Each runs once and is journalled in the store;
+`orm.rollback()` reverts through `down`. Versioned migrations split into expand and contract phases,
+so a destructive step waits until old clients are gone. Full guide: [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
 
 ```ts
 const orm = new RepositoryManager({ backend, schema: { schemaVersion: 7, minSupportedSchemaVersion: 5 } });
@@ -326,225 +301,100 @@ const report = await orm.migrate([
   { name: "0012_fullname", schemaVersion: 7,
     up: (m) => m.renameField("User", "name", "fullName", "text") }
 ]);
-
-report.expanded;  // ["0012_fullname"] — the new field is added and back-filled
-report.deferred;  // the drop, withheld until you raise the floor AND pass applyContracts
+report.expanded;  // ["0012_fullname"]: the new field is added and back-filled
+report.deferred;  // the drop, held until the floor is raised and you pass applyContracts
 ```
 
-A bare `migrate()` never runs a versioned migration's destructive half. See
-[docs/MIGRATIONS.md](docs/MIGRATIONS.md).
+## Commands
 
-### Migrating between stores
-
-Because every store is the same `Backend` contract and records cross it as plain JSON, moving data
-from one store to another is a library primitive, not a bespoke script. Two pieces compose into a
-zero-downtime cutover:
+For server-side operations that aren't CRUD (`checkout`, `sendInvite`), define typed commands and call
+them over the same transport. The client imports only the command map's type.
 
 ```ts
-import { copyBackend, multiWriteBackend } from "object-repository/decorators";
+// server.ts
+import { command, requireRole } from "object-repository/transport";
+import { BackendAdapter } from "object-repository/transport/server";
 
-// 1. Backfill history from the old store into the new one, in batches (any pair — in-memory → Postgres,
-//    SQLite → Mongo, …). The target must already have its models provisioned (define them on a manager).
-const report = await copyBackend(oldStore, newStore, {
-  models: ["User", "Post"],
-  batchSize: 1000,
-  onBatch: (p) => console.log(`${p.model}: ${p.copied}`),
-  // optional: filter a subset, or transform/skip each record
-  where: (model) => (model === "Post" ? gt("createdAt", cutoff).serialize() : undefined),
-  transform: (record) => (record.deleted ? null : record)
-});
-
-// 2. Point the app at a dual-write backend so live traffic keeps the new store in lock-step. Reads and
-//    the change feed still come from the primary; every write also lands in the secondary.
-const orm = new RepositoryManager({ backend: multiWriteBackend({ primary: oldStore, secondaries: [newStore] }) });
-
-// 3. Once the secondary is verified consistent, flip the primary (swap the two) and drop the old store.
-```
-
-`copyBackend` reads through `source.query`, so ordering + paging hold even on scan-only stores.
-`multiWriteBackend` fans a server-side `patch`/`patchMany`/`upsert` to every store only when *all* of
-them support it (otherwise the write falls back to save/remove, which always fan). It is not a
-two-phase commit: `persist` flushes the primary first (the source of truth), then the secondaries;
-the default `"strict"` policy rejects on a secondary failure (the primary has already committed, so a
-lagging secondary is reconciled by re-running `copyBackend`), or pass `onSecondaryError` to
-log-and-tolerate. Cross-store interactive transactions aren't offered, so the manager falls back to
-write-batching — which still fans out.
-
-### Insert-only writes, conditional patch, and SQLite schema ownership
-
-```ts
-// create-if-absent / link-once: never overwrites an existing uuid
-const { inserted, instance } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "ignore" });
-counters.queueCreate({ uuid: "c2" });  // batch with other writes, then `await counters.persist()`
-
-// conditional patch: applies only if the guard also holds; resolves null (writing nothing) otherwise
-const updated = await wallets.patch(id, { used: inc(n) }, { where: lte("used", cap - n) });
-```
-
-- **`create` / `queueCreate` with `onConflict`** (`"fail"` default throws on an existing uuid; `"ignore"`
-  resolves `{ inserted: false }`). Only backends with `capabilities.insertOnly` support it: **in-memory
-  and SQLite/D1**. Mongo, Postgres/MySQL, IndexedDB, `SyncBackend` and `MultiWriteBackend` would overwrite
-  on conflict, so `create` **throws** there; use `save` or `upsert` instead.
-- **Conditional `patch(uuid, spec, { where })`** is atomic (guard and write are one `UPDATE ... WHERE`)
-  only on backends with `patchMany`. Elsewhere it is read-then-write: correct, but not atomic against
-  another writer.
-- **`patchWhere` returns the number of records the store actually changed**, not the number matched.
-- **Unique violations on SQLite/D1** are mapped to `UniqueConstraintError` (exported from the core entry).
-- **`new SQLiteBackend(db, { ensureSchema: false })`** for when migrations own the schema: no
-  `CREATE TABLE`/`CREATE INDEX` is issued, but unique-index names are still recorded so violations map
-  to `UniqueConstraintError`. Your migrated indexes must be named `<model>_<index>_idx` (characters
-  outside `[A-Za-z0-9_]` folded to `_`). `orm.migrate()` still works: its journal tables are created on
-  demand, and `createModel` / `addIndex` / `dropIndex` issue their DDL.
-- Running the WebSocket transport inside a Cloudflare Durable Object: see `docs/durable-object-host.md`
-  in the repository (not shipped in the npm package).
-
-### Cross-engine caveats
-
-The library targets exact parity across backends, but a few things are genuinely engine-specific and
-are pinned by live-engine tests (`src/backends/sqlIntegration.test.ts`) so any change is deliberate:
-
-- **Secondary `unique` indexes are enforced the same way on Postgres and MySQL.** A new record whose
-  unique field collides with a *different* row is rejected on both. (MySQL's `INSERT … ON DUPLICATE
-  KEY UPDATE` fires on every unique key, so `persist()` doesn't use it there: new uuids are plainly
-  inserted and existing ones updated by uuid.)
-
-## Commands (task-based RPC)
-
-The backend contract is the **data plane** (typed queries + entity writes + sync). For the
-**command plane** — server-side operations that aren't CRUD (`checkout`, `sendInvite`) with their own
-input/output types and side effects — define commands and dispatch them over the *same* transport. No
-codegen: the client imports only the command map's *type*.
-
-```ts
-// server.ts — handlers run server-side (close over your repositories/services)
 export const commands = {
   checkout: command({
-    input: z.object({ cartId: z.string() }),          // validated on the server
-    use: [requireRole("customer")],                   // middleware guards (authz, rate limit, ctx augmentation)
-    handler: async ({ cartId }, ctx) => {
-      const receipt = await orders.createInstance(/* … */);
-      orders.save(receipt); await orders.persist();    // a normal write…
-      return receipt.uuid;
-    }
+    input: z.object({ cartId: z.string() }),   // validated on the server
+    use: [requireRole("customer")],            // middleware
+    handler: async ({ cartId }, ctx) => { /* … */ return receiptId; }
   })
 };
-new BackendAdapter(backend, fingerprint, commands);    // register on the server adapter
+new BackendAdapter({ backend, models: orm, commands });
 
-// client.ts — fully typed from `typeof commands`, no codegen
+// client.ts
 import type { commands } from "./server";
 const rpc = orm.commands<typeof commands>(transport);
-const receiptId = await rpc.checkout({ cartId });      // typed input + result
+const receiptId = await rpc.checkout({ cartId });
 ```
 
-It **integrates with the data system**: the change events a command's writes produce come back with
-its reply and are fed through this manager's backend, so the mutation invalidates the same query
-caches and drives the same reactive reloads as a local write — even over request/response HTTP with no
-live subscription.
+The change events from a command's writes come back with its reply, so live queries and caches on the
+client update as they would for a local write.
 
-## Mongo query compatibility (migration on-ramp)
+## Mongo query compatibility
 
-An opt-in facade parses MongoDB's query syntax into the portable AST, so a Mongo-flavoured app can run
-its queries **unchanged on any backend** — including SQL. It's the literal inverse of the Mongo
-*compiler*, so results are identical across stores.
+`object-repository/compat/mongo` parses MongoDB query syntax into the portable expressions, so
+Mongo-style queries run on any backend, SQL included. It throws on anything it can't map exactly
+(`$where`, arbitrary regexes, unsupported stages).
 
 ```ts
-import { mongoCollection } from "object-repository/compat/mongo";  // subpath — not pulled into the core bundle
+import { mongoCollection } from "object-repository/compat/mongo";
 
-const people = mongoCollection(repo);                // repo can be on Postgres, SQLite, in-memory, …
-await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] })
-            .sort({ age: -1 }).limit(20).toArray();  // ← a Mongo query, running on SQL
-await people.countDocuments({ role: { $in: ["admin", "owner"] } });
-await people.aggregate([{ $match: { active: true } }, { $group: { _id: "$city", n: { $sum: 1 } } }]);
-
-// writes too — insert / update / delete / findOneAndUpdate, with $-operators mapped to atomic patches:
-await people.findOneAndUpdate({ _id }, { $inc: { plays: 1 }, $set: { seenAt: now } });  // returns the doc
-await people.updateMany({ active: false }, { $set: { archived: true } });               // native UPDATE … WHERE
+const people = mongoCollection(repo);
+await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] }).sort({ age: -1 }).limit(20).toArray();
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```
 
-It maps the common, portable subset and **throws loudly** on anything it can't express exactly
-(`$where`, arbitrary regexes, unsupported stages) rather than silently diverging.
+## Packaging
 
-## Packaging & tree-shaking
+ESM with `"sideEffects": false`. The core entry contains no driver code, and no driver is bundled.
 
-Pure ESM, `"sideEffects": false`, and **one subpath export per backend** — so a bundle physically
-cannot pull a store it didn't import. The `object-repository` core entry (`RepositoryManager`, the expression and
-property layers, the query builder, and the in-memory reference backend) reaches **no** server-driver
-code at all; each store lives behind its own subpath:
-
-| Import from        | Gets you                                              |
-| ------------------ | ----------------------------------------------------- |
-| `object-repository`              | core + `InMemoryBackend` (isomorphic; zero driver code) |
-| `object-repository/indexeddb`    | `IndexedDBBackend`                                    |
-| `object-repository/sqlite`       | `SQLiteBackend`, `D1Backend` (Cloudflare D1)          |
-| `object-repository/sql`          | `SqlBackend` + dialects, migrations, resilience toolkit |
-| `object-repository/postgres`     | `PostgresBackend` (inject a `pg` client)              |
-| `object-repository/mysql`        | `MySqlBackend` (inject a `mysql2` client)             |
-| `object-repository/mongo`        | `MongoBackend`                                        |
-| `object-repository/decorators`   | `PolicyBackend`, `observe`, `multiWriteBackend`, `copyBackend`, … |
-| `object-repository/migrations`   | portable version-gated migrations, `formatPlan`, the operation IR |
-| `object-repository/sync`         | `SyncBackend`, `InMemorySyncTarget`                   |
-| `object-repository/transport`    | `RemoteBackend`, HTTP/WS/in-process transports, `DurableObjectSocketHost` ([docs](docs/durable-object-host.md)) |
-| `object-repository/compat/mongo` | the Mongo query-language facade (`mongoCollection`)   |
-
-`object-repository/postgres` never drags in the MySQL preset (or vice versa), `object-repository/mongo` never pulls the SQL
-compiler, and `object-repository` core never pulls any of them — verified by bundling each entry in isolation. No
-driver is bundled either (you inject `pg` / `mysql2` / `mongodb` / `node:sqlite`), so nothing forces
-those deps on consumers. The published output is pure ESM with explicit file extensions, so it runs
-unchanged on Node, Bun, and Deno.
-
-## API reference
-
-The full public surface — every exported factory, builder, class, backend, transport, and type — is
-documented inline with JSDoc. Generate a browsable Markdown reference from it with:
-
-```sh
-pnpm docs:api      # TypeDoc → docs/api/ (git-ignored; regenerate on demand)
-```
-
-The generated tree has one page per public entry point (`index`, each backend subpath, `sync`,
-`transport`, and `compat/mongo`). TypeDoc is configured
-with `validation.notDocumented`, so the run also reports any exported member that lacks a doc comment
-— a coverage signal you can drive toward zero. (Every exported *function/factory* is documented today;
-the remaining gaps are mostly trivial result/option interface fields.)
+| Import from | Contents |
+| --- | --- |
+| `object-repository` | `RepositoryManager`, properties, expressions, queries, `InMemoryBackend` |
+| `object-repository/indexeddb` | `IndexedDBBackend` |
+| `object-repository/sqlite` | `SQLiteBackend`, `D1Backend` |
+| `object-repository/sql` | `SqlBackend`, dialects, connection resilience |
+| `object-repository/postgres` | `PostgresBackend` |
+| `object-repository/mysql` | `MySqlBackend` |
+| `object-repository/mongo` | `MongoBackend`, `objectIdIdentity` |
+| `object-repository/decorators` | `PolicyBackend`, `observe`, `multiWriteBackend`, `copyBackend`, … |
+| `object-repository/migrations` | migration types, `formatPlan`, the operation IR |
+| `object-repository/sync` | `SyncBackend`, `InMemorySyncTarget` |
+| `object-repository/transport` | client: `RemoteBackend`, HTTP / WebSocket / stream (NDJSON) / in-process transports, commands |
+| `object-repository/transport/server` | `BackendAdapter`, `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer`, `attachStreamServer`, `DurableObjectSocketHost` |
+| `object-repository/compat/mongo` | `mongoCollection` |
+| `object-repository/embedded` | core plus `SQLiteBackend` in one entry |
 
 ## Status
 
-A TypeScript port and expansion of an old WIP JS ORM. Implemented: typed models + Standard
-Schema validation, relations, an expression AST that evaluates in memory and compiles to native
-queries, six backends (in-memory, IndexedDB with index push-down, SQLite with full SQL push-down,
-Postgres and MySQL over a shared dialect layer, MongoDB), policy (authz) and sync (offline-first,
-HLC + tombstones + durable outbox)
-decorators, in-process / HTTP+SSE / WebSocket transports, and an advanced query pipeline
-(select/count/distinct/aggregate/groupBy) with count and aggregate/groupBy push-down (SQL
-`GROUP BY` / Mongo `$group`, in-memory reference fallback) — including **across the transport**, so
-a remote `groupBy` reduces on the server and only the summary rows cross the wire.
+Version 3. The six backends, transports, policy and sync layers are implemented and tested with
+the same scenarios on every engine. Migrations are experimental. Open work is listed in
+[docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md) and [docs/REAL_WORLD_GAPS.md](docs/REAL_WORLD_GAPS.md);
+[docs/UPGRADING.md](docs/UPGRADING.md) lists behaviour changes and the deprecations 4.0 will
+remove. See also [docs/CLOUD_DATABASES.md](docs/CLOUD_DATABASES.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
 
-Filters on **dotted paths into embedded objects** (in the `_extra` overflow) also push down, to
-type-exact JSON extraction (`jsonb #>` / `JSON_EXTRACT`) — verified against real Postgres 16 and
-MySQL 8 (`sqlIntegration.test.ts`, gated on `PG_URL`/`MYSQL_URL`) so it never diverges from the
-in-memory reference. So do to-one relation-reference filters and the `isNull`/`isNotNull` predicate
-(→ `IS [NOT] NULL`).
+## Developing
 
-Also implemented, mostly as opt-ins that keep the default behaviour unchanged: **dirty / field-level
-change tracking** (`save()` writes only the changed columns/fields), **soft deletes**
-(`define({ softDelete: true })` — a `deletedAt` marker + a live filter that pushes down to
-`IS NULL`, with `includeDeleted()` / `restore()` / a hard-delete hatch), **computed / virtual
-fields** (`computed()`), **seeding factories** (`defineFactory` + `sequence`), an opt-in **pre-write
-unique check** (`{ uniquePreCheck: true }` → a friendly `UniqueConstraintError` on SQL/Mongo), MySQL
-`TEXT` columns with index-prefix lengths (no more `varchar(255)` truncation), and opt-in
-**field-level sync** (`SyncBackend({ fieldLevel: true })` — concurrent edits to different fields of a
-record merge instead of clobbering).
+```bash
+pnpm install
+pnpm test               # vitest
+pnpm test:coverage      # with coverage thresholds
+pnpm test:mutation      # Stryker (slow)
+pnpm typecheck          # tsc --noEmit
+pnpm typecheck:fixtures # type-level tests in the fixtures
+pnpm build              # tsup -> dist/
+pnpm check:package      # pack, install and import every export as a consumer would; publint
+pnpm docs:api           # TypeDoc -> docs/api/
+pnpm demo               # build + run examples/multi-backend.ts
+pnpm demo:chat          # realtime chat over WebSocket
+pnpm demo:stats         # aggregate push-down over HTTP
+pnpm demo:web           # web demos on http://localhost:8080
+pnpm demo:web:verify    # check the web demos in headless Chromium
+```
 
-Every server backend takes an injected client (a `node:sqlite` `DatabaseSync`, a `mongodb` `Db`, or a
-`pg` / `mysql2` client), so the library carries no driver dependency. The Postgres and MySQL backends
-share a `SqlDialect` compiler and map each model to a **real columnar table** (typed column per
-field + a JSON overflow column), pushing the common filter/sort/aggregate ops down to SQL and falling
-back to the in-memory reference for anything a dialect doesn't yet emit.
-
-The SQLite backend's driver seam is **async-tolerant** (`T | Promise<T>`), so the *same* compiling
-backend runs over a synchronous embedded driver (`node:sqlite`, `better-sqlite3`) on the server and
-over an asynchronous, batch-only one on the edge — `new D1Backend(env.DB)` is a thin preset for
-**Cloudflare D1** (async binding style + `db.batch` for atomic writes), the same way `PostgresBackend`
-/ `MySqlBackend` are presets over `SqlBackend`. See `ARCHITECTURE.md` for the design, and
-[`docs/PRODUCTION_ROADMAP.md`](./docs/PRODUCTION_ROADMAP.md) for what's next.
+`pnpm install` sets up the git hooks in `.githooks/`: a commit runs both type-checks; a push also runs
+the test suite with the coverage gate. The tests that need Postgres, MySQL or Mongo run when
+`PG_URL` / `MYSQL_URL` / `MONGO_URL` point at a server and skip otherwise. The demos are described in [examples/README.md](examples/README.md).

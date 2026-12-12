@@ -58,4 +58,33 @@ describe("RemoteBackend", () => {
     const bare: Transport = { request: async () => ({ ok: false }) };
     await expect(new RemoteBackend(bare, new InMemoryBackend().capabilities).query(plan, ctx)).rejects.toThrow(/failed/);
   });
+
+  it("over a transport without push, reports its own writes on changes() so the caches see them", async () => {
+    // The Repository's query cache is invalidated by change events only. With no upstream feed, the
+    // client's own persist used to report nothing, and a list() after it kept serving the old result.
+    const inner = new InMemoryBackend();
+    const adapter = new BackendAdapter(inner);
+    const requestOnly: Transport = { request: (op, requestCtx) => adapter.handle(op, requestCtx) };
+    const orm = new RepositoryManager({ backend: new RemoteBackend(requestOnly, inner.capabilities) });
+    const users = orm.define({ name: "U", properties: { name: text() } });
+    expect(await users.all().list()).toEqual([]);
+    users.save(users.createInstance({ uuid: "a", name: "Ada" }));
+    await users.persist();
+    expect((await users.all().list()).map((u) => u.name)).toEqual(["Ada"]);
+    const ada = (await users.get("a"))!;
+    users.remove(ada, { hard: true });
+    await users.persist();
+    expect(await users.all().list()).toEqual([]);
+  });
+
+  it("with a push feed open, leaves the reporting to the server (each event once)", async () => {
+    const inner = new InMemoryBackend();
+    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter(inner)), inner.capabilities);
+    const seen: string[] = [];
+    const unsubscribe = remote.changes((event) => seen.push(`${event.kind}:${event.uuid}`), ctx);
+    remote.save("U", { uuid: "a", n: 1 }, ctx);
+    await remote.persist(ctx);
+    expect(seen).toEqual(["saved:a"]);
+    unsubscribe();
+  });
 });

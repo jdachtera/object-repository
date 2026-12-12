@@ -49,6 +49,10 @@ export interface TextOptions extends ScalarOptions<string> {
   length?: number;
 }
 
+/**
+ * A string column. Any string but one containing U+0000 (NUL), which Postgres can't store — refused on
+ * every engine, by the default validator and after a custom `schema` alike (`ScalarProperty.validate`).
+ */
 export function text<S extends StandardSchemaV1<unknown, string>>(
   options: TextOptions & { schema: S }
 ): ScalarProperty<StandardSchemaV1.InferOutput<S>, string>;
@@ -72,6 +76,11 @@ export interface NumberOptions extends ScalarOptions<number> {
   schema?: StandardSchemaV1<unknown, number>;
 }
 
+/**
+ * A whole-number column (`bigint` on the SQL stores). Holds a safe integer, |n| ≤ 2^53 − 1: a larger
+ * one is refused on every engine, by the default validator and after a custom `schema` alike — a JS
+ * number past 2^53 is already rounded. A 64-bit id belongs in a zero-padded `text()` key.
+ */
 export function integer<S extends StandardSchemaV1<unknown, number>>(
   options: NumberOptions & { schema: S }
 ): ScalarProperty<StandardSchemaV1.InferOutput<S>, number>;
@@ -301,6 +310,16 @@ export function scalar<Runtime, Stored extends JsonValue>(
     deprecatedSince: options.deprecatedSince,
     mirrors: options.mirrors
   });
+}
+
+/**
+ * The same field, taking `null` as a value: `nullable(date())`, `nullable(integer({ index: true }))`.
+ * `null` is validated, stored and read back as `null` on every engine — an absent value reads back as
+ * `null` too, since the SQL stores keep both as NULL — and a new instance without the field starts at
+ * `null` (unless the field has a `default`). Filter for it with `isNull`. Can't be `required`.
+ */
+export function nullable<Runtime, Stored extends JsonValue>(property: ScalarProperty<Runtime, Stored>): ScalarProperty<Runtime | null, Stored | null> {
+  return new ScalarProperty({ ...property.config, nullable: true }) as unknown as ScalarProperty<Runtime | null, Stored | null>;
 }
 
 // --- computed / virtual fields ------------------------------------------------------------

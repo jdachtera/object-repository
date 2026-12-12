@@ -80,13 +80,13 @@ describe("pre-write unique check (SQL, opt-in) on pg-mem", () => {
     const users = on.define({ name: "u6", properties: { email: text({ unique: true }) } });
     users.save(users.createInstance({ email: "a@x.io" }));
     await users.persist();
-    expect(seen.some((s) => /SELECT uuid FROM "u6" WHERE uuid NOT IN/.test(s))).toBe(true);
+    expect(seen.some((s) => /SELECT uuid FROM "u6" WHERE NOT \(uuid IN/.test(s))).toBe(true);
 
     seen.length = 0;
     const off = new RepositoryManager({ backend: new PostgresBackend(spy) }); // no flag
     const users2 = off.define({ name: "u7", properties: { email: text({ unique: true }) } });
     users2.save(users2.createInstance({ email: "a@x.io" }));
     await users2.persist();
-    expect(seen.some((s) => /SELECT uuid FROM .* WHERE uuid NOT IN/.test(s))).toBe(false);
+    expect(seen.some((s) => /SELECT uuid FROM .* WHERE NOT \(uuid IN/.test(s))).toBe(false);
   });
 });

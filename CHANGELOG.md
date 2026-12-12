@@ -1,12 +1,94 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 - 2026-12-12
 
-- Added `create` / `queueCreate` with `onConflict` ("fail" | "ignore") on insert-only backends (in-memory, SQLite/D1).
-- Added conditional `patch(uuid, spec, { where })`.
-- `patchWhere` now returns the number of records actually changed.
-- SQLite/D1 unique violations map to `UniqueConstraintError`; added `SqliteBackendOptions.ensureSchema`.
-- Added `DurableObjectSocketHost` to `object-repository/transport`.
-- Fixed: `patch` / `patchWhere` now validate and encode `set` values through the field's codec, like `create`/`save`. A `json()` field patched with an object was stored raw and broke the next read; a `date()` field was stored as an ISO string instead of epoch ms.
+A major release: some changes break existing code. What to change or run on an existing deployment is in
+[docs/UPGRADING.md](docs/UPGRADING.md); start with its [checklist](docs/UPGRADING.md#before-you-upgrade). Design choices are in
+[docs/DECISIONS.md](docs/DECISIONS.md).
 
-See the README section "Insert-only writes, conditional patch, and SQLite schema ownership".
+### Added
+
+- A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
+  `orm.plan`, `orm.rollback`) with expand/contract phases, rename windows, a lease, resumable phases and
+  schema-version negotiation. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
+- `create` / `queueCreate` with `onConflict`; conditional `patch(uuid, spec, { where })`;
+  `repo.removeWhere(filter, { hard })`; `nullable(property)`.
+- `timestamps: { createdAt, updatedAt }` field names.
+- `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo, reads go
+  to the store by default ([details](docs/UPGRADING.md#transactions-and-the-identity-map)).
+- `onProvisionError`, `orm.ready()`, `ProvisionWarning` and `isProvisionWarning`.
+- `new BackendAdapter({ backend, models, expose, commands, maxRows })` and
+  `new SyncTargetAdapter({ target, models, policy, maxChanges, maxPush })`: server-side validation,
+  access policy on sync, paged pulls, result caps.
+- `AccessPolicy.hide(model, ctx)` for field-level read authorization.
+- Per-change sync refusals (`SyncPushResult.rejected`, `onRejected`) and `maxClockSkewMs`.
+- Transports: `HttpTransport` `headers`, `timeoutMs`, `retries`; change feeds reconnect (`reconnect`,
+  `onReconnect`); `WebSocketTransport` `heartbeatMs`; `onEnd` on `Transport.subscribe`;
+  `RemoteBackend.count()` on the server; `DurableObjectSocketHost`.
+- `StreamTransport` and `attachStreamServer`: the transport over any byte stream (a TCP or Unix
+  socket, a child process's stdio) as newline-delimited JSON. `WebSocketTransport` `connect` (make the
+  socket yourself, e.g. to send headers) and `onClose`.
+- `ObjectRepositoryError` (with `code`), `RemoteError`, `isObjectRepositoryError`; typed errors cross
+  the wire. `BackendAdapterOptions.onError`, `SqlBackendOptions.onScan`.
+- Native, atomic `patch` / `patchWhere` on every engine (row locks on Postgres and MySQL).
+- Postgres/MySQL: a filter that can't be compiled whole narrows the read with its compilable part.
+- Mongo: `MongoIdentity.expressions`, `MongoRestoreError`, `MongoBackendOptions.transactions`.
+- For custom backends: `Backend.takePending()` / `restorePending()`, `uniqueKeySpecs()`,
+  `SqliteBackendOptions.ensureSchema`.
+
+### Changed
+
+- Breaking: the transport's server half moved to `object-repository/transport/server`
+  ([details](docs/UPGRADING.md#the-transport-backendadapter-remotebackend)).
+- Breaking: MySQL 8.0.17+ is required; Node 20.16+ (`engines`).
+- Transactions are scoped to the code inside the `orm.transaction` callback (`AsyncLocalStorage`), and
+  batching engines give each its own unit of work ([details](docs/UPGRADING.md#transactions-and-the-identity-map)).
+- `patch()` keeps the cached instance and updates it in place.
+- Every engine now returns the in-memory reference's answer for comparisons (null, mixed types, `NOT`
+  over absent fields, arrays and objects, code-point string order), aggregates and `groupBy` keys
+  ([details](docs/UPGRADING.md#value-rules)). `AggregateExpr.reduce` was removed.
+- Unique indexes: a swap within one persist is refused on every engine; partial unique indexes apply
+  only where `where` matches; Postgres and MySQL build unique indexes over JSON fields
+  ([details](docs/UPGRADING.md#unique-indexes)).
+- Validation: `integer()` holds safe integers; `text()` and uuids refuse U+0000; `define()` refuses
+  reserved names; a dotted path through an `array()` field is refused
+  ([details](docs/UPGRADING.md#properties-types-and-define)).
+- Upsert seeds the match's equality fields, builds its insert like `createInstance`, and lets `set` win
+  over `setOnInsert`; computed patches are validated ([details](docs/UPGRADING.md#upsert-and-patch)).
+- Provisioning failures are reported instead of swallowed ([details](docs/UPGRADING.md#provisioning)).
+- `migrate()` and `rollback()` wait for models still being provisioned, and writes are refused while they
+  run.
+- Postgres: text columns `COLLATE "C"`, catalog lookups in `current_schema()` ([details](docs/UPGRADING.md#postgres)).
+- MySQL: `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text
+  ([details](docs/UPGRADING.md#mysql)).
+- SQLite/D1: unique violations throw `UniqueConstraintError`; native writes emit change events
+  ([details](docs/UPGRADING.md#sqlite--d1)).
+- Mongo: writes wait for index builds; multi-record persist is all or nothing; TTL indexes expire;
+  unique indexes ignore missing keys and refuse arrays ([details](docs/UPGRADING.md#mongo)).
+- `PolicyBackend` checks the stored row at `persist` ([details](docs/UPGRADING.md#policybackend)).
+- Sync: clients take the server's version of a refused change; pulls are paged. Update clients before
+  the server.
+- Package: a `default` condition on every export, `./package.json` in `exports`, sourcemaps in `dist`;
+  the unused optional `zod` peer dependency is gone (any Standard Schema validator works).
+
+### Deprecated
+
+- `SqlBackend.migrate()` / `rollback()` and the SQL-only migration exports of `object-repository/sql`
+  (`Migration`, `SchemaBuilder`, `runMigrations`, `rollbackMigrations`, `isMigratable`,
+  `MIGRATIONS_TABLE`). Use `orm.migrate()`, which adopts what they applied ([details](docs/UPGRADING.md#migrations)).
+- The positional constructors of `BackendAdapter` and `SyncTargetAdapter`.
+- `uniqueKeySets()`, in favour of `uniqueKeySpecs()`.
+
+### Fixed
+
+- Cross-engine query results: relation filters (`notInList`, `neq`), `select()` date comparisons,
+  `scalar()` filters on SQL, long IN lists, empty `and()`/`or()` and repeated sort keys on Mongo,
+  aggregates over non-numeric values ([details](docs/UPGRADING.md#queries-and-aggregates)).
+- SQLite: concurrent operations on one connection no longer join each other's transaction; booleans in
+  set-based writes; `push`/`addToSet`/`pull` element types.
+- Postgres: comparisons with fractional numbers, `groupByExpr` keys with parameters, `uniquePreCheck`
+  over 32,767 records.
+- MySQL: a secondary unique collision no longer overwrites the other row; long index names are built.
+- IndexedDB: non-key comparands scan instead of throwing `DataError`; unique indexes over non-key values
+  are enforced.
+- `RemoteBackend` reports its own writes once.

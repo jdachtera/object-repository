@@ -352,7 +352,8 @@ class Switch implements ValueExpr {
 // --- builders -------------------------------------------------------------------------------
 
 /** Anything usable where a value expression is expected: an expression, or a raw literal. */
-export type ValueInput = ValueExpr | JsonValue;
+/** A value-expression operand: an expression, a JSON literal, or a `Date` (its epoch ms, as a `date()` field stores it). */
+export type ValueInput = ValueExpr | JsonValue | Date;
 
 export function isValueExpr(value: unknown): value is ValueExpr {
   return (
@@ -364,11 +365,12 @@ export function isValueExpr(value: unknown): value is ValueExpr {
 }
 
 export function toValueExpr(input: ValueInput): ValueExpr {
+  if (input instanceof Date) return new Lit(input.getTime());
   return isValueExpr(input) ? input : new Lit(input);
 }
 
 export const field = (path: string): ValueExpr => new Field(path);
-export const lit = (value: JsonValue): ValueExpr => new Lit(value);
+export const lit = (value: JsonValue | Date): ValueExpr => new Lit(value instanceof Date ? value.getTime() : value);
 export const add = (...inputs: ValueInput[]): ValueExpr => new Arith("+", inputs.map(toValueExpr));
 export const sub = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("-", [toValueExpr(a), toValueExpr(b)]);
 export const mul = (...inputs: ValueInput[]): ValueExpr => new Arith("*", inputs.map(toValueExpr));

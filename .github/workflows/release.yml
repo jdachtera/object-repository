@@ -1,0 +1,65 @@
+name: Release
+
+# Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` on a main commit whose version
+# matches package.json and jsr.json, after the CHANGELOG has a section for it.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Only a commit on main is released: a tag on any other branch stops here.
+  on-main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; tag a commit on main to release."
+            exit 1
+          fi
+
+  # The full CI suite — live Postgres, MySQL and Mongo included — on the tagged commit. Nothing is
+  # published unless it passes.
+  ci:
+    needs: on-main
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (with provenance) and JSR's tokenless publish
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11
+      - name: The tag, package.json, jsr.json and the CHANGELOG agree
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$(node -p "require('./package.json').version")" = "$version"
+          test "$(node -p "require('./jsr.json').version")" = "$version"
+          grep -q "^## $version" CHANGELOG.md
+      - run: pnpm run typecheck
+      - run: pnpm run typecheck:fixtures
+      - run: pnpm run build
+      - run: node scripts/check-package.mjs
+      - run: pnpm dlx publint@0.3.12
+      # No token: npm trusts this workflow (package settings on npmjs.com -> Trusted Publisher ->
+      # GitHub Actions, repository jdachtera/object-repository, workflow release.yml).
+      - run: npm publish --provenance --access public
+      - run: pnpm dlx jsr@0.13.4 publish

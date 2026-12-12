@@ -23,23 +23,42 @@ import type {
   IndexSpec,
   PersistResult,
   PersistedChange,
+  PatchOp,
+  PatchingBackend,
+  MultiPatchingBackend,
   RawQueryable,
   SchemaAwareBackend,
   TransactionalBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
-import type { AggregatePlan, AggregateResultRow, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
+import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
-import { compileAggregate, compileWhere, compileWindow } from "./compile.ts";
-import { encodeValue, fieldTypeOfColumn, MYSQL_INDEX_PREFIX, MYSQL_PREFIXED_TYPES, OVERFLOW_COLUMN, physicalIndexName, type SqlDialect } from "./dialect.ts";
-import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE } from "./migrate.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
+import {
+  encodeValue,
+  fieldTypeOfColumn,
+  legacyIndexName,
+  mysqlHash,
+  mysqlIndexColumns,
+  mysqlPrefixLength,
+  mysqlWholeBytes,
+  MYSQL_HASH_BYTES,
+  MYSQL_PREFIXED_TYPES,
+  OVERFLOW_COLUMN,
+  physicalIndexName,
+  type IndexKey,
+  type SqlDialect
+} from "./dialect.ts";
+import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE, warnLegacyMigrations } from "./migrate.ts";
 import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySets, sameBatchConflict } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
+import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -59,8 +78,6 @@ export interface SqlRawQuery {
   sql: string;
   params?: unknown[];
 }
-
-const TOP = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
 const MAX_BATCH_ROWS = 500;
@@ -83,6 +100,16 @@ function groupByModel(changes: PersistedChange[]): Map<string, PersistedChange[]
   return groups;
 }
 
+/**
+ * A MySQL index read back from the catalog. A part is a column (`name`, maybe keyed on a prefix of `sub`
+ * characters) or an expression: a functional key part, such as the hash a unique index keys a TEXT
+ * column on.
+ */
+interface MySqlIndex {
+  unique: boolean;
+  parts: { name: string | null; expr: string | null; sub: number | null; desc: boolean }[];
+}
+
 function chunked<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -97,10 +124,30 @@ export interface SqlBackendOptions {
    * default — it costs one round-trip per model per unique key that the DB index already covers. It also
    * closes the MySQL divergence where an `ON DUPLICATE KEY UPDATE` silently absorbs a secondary-unique
    * collision. Not a lock: a concurrent inserter between the SELECT and the write is still caught only by
-   * the DB index (the real backstop). Covers column-backed unique keys; a unique key over an undeclared/
-   * embedded field is enforced by the reference only (there is no DB column/index for it).
+   * the DB index (the real backstop). Covers unique keys over columns and over top-level fields held in
+   * the `_extra` overflow (a to-one relation); one over a dotted path into a subdocument is enforced by the
+   * DB index alone, which raises the driver's own error.
    */
   uniquePreCheck?: boolean;
+  /**
+   * Called each time a query is answered by reading rows and filtering, ordering or paging them in
+   * memory, because the filter or the sort can't be compiled whole (a `LIKE` with `_` in the pattern, a
+   * case-insensitive match, a sort by an undeclared field). `narrowed` says whether the compilable part
+   * of the filter still narrowed the read; `rows` is how many rows were read. Log it, or count it, to find
+   * the queries that read more than they return. Not called for a query that compiles whole.
+   */
+  onScan?: (event: ScanEvent) => void;
+}
+
+/** A query answered in memory over rows read from the store (see `SqlBackendOptions.onScan`). */
+export interface ScanEvent {
+  model: string;
+  /** The filter as given; what part of it couldn't be compiled is what made this a scan. */
+  where: ExpressionNode;
+  /** Whether the compilable part of the filter narrowed the read (else the whole table was read). */
+  narrowed: boolean;
+  /** Rows read from the store. */
+  rows: number;
 }
 
 export class SqlBackend
@@ -112,7 +159,9 @@ export class SqlBackend
     RawQueryable<SqlRawQuery>,
     TransactionalBackend,
     MigratableBackend,
-    LeasingBackend
+    LeasingBackend,
+    PatchingBackend,
+    MultiPatchingBackend
 {
   readonly capabilities: Capabilities;
   /** Declared fields are real columns: a model's layout decides where its values are stored. */
@@ -123,17 +172,33 @@ export class SqlBackend
   private readonly schemas = new Map<string, FieldSpec[]>();
   private readonly indexes = new Map<string, IndexSpec[]>();
   private readonly provisioned = new Map<string, Promise<unknown>>();
+  /** Each model's latest provisioning failure, until a later attempt succeeds (see `ensure`). */
+  private readonly provisionErrors = new Map<string, unknown>();
+  /**
+   * On a transaction's scoped backend: provisioning failures it must not retry. It never provisions
+   * a model the outer backend failed to: that DDL would run inside the transaction, and on MySQL commit
+   * the writes before it. It refuses with the failure instead.
+   */
+  private refused: Map<string, unknown> | null = null;
   /** Models whose layout this backend changed (registration or DDL) — what a transaction scope hands back. */
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
+  private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
+  /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
+  private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
+  /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
+  private held: ChangeEvent[] | null = null;
+  /** See `nativePartialIndexes`. */
+  private nativePartial: Promise<boolean> | undefined;
 
   constructor(dialect: SqlDialect, executor: SqlExecutor, options: SqlBackendOptions = {}) {
     this.dialect = dialect;
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
+    this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
       ranges: true,
@@ -141,7 +206,9 @@ export class SqlBackend
       joins: false,
       transactions: typeof executor.transaction === "function",
       transactionalDdl: dialect.name !== "mysql", // MySQL commits implicitly on DDL
-      changeFeed: true
+      changeFeed: true,
+      // A database server: other app instances write to it too, and nothing here hears of their writes.
+      sharedStore: true
     };
   }
 
@@ -158,6 +225,8 @@ export class SqlBackend
     const previousIndexes = this.indexes.get(model);
     if (!previous || !sameFields(previous, fields) || JSON.stringify(previousIndexes ?? []) !== JSON.stringify(indexes)) {
       this.provisioned.delete(model);
+      this.provisionErrors.delete(model); // a new layout is a new attempt, not the old failure
+      this.refused?.delete(model);
     }
     this.schemas.set(model, fields);
     this.indexes.set(model, indexes);
@@ -199,9 +268,13 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
-      let statements = lowerToSql(op, this.dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined);
+      const dialect = await this.alterDialect();
+      let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
+      if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
+        statements = await this.withoutFunctionalDependents(op, statements);
+      }
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
         // `coerce()`'s text form (safe to repeat, so no journalling needed here).
@@ -228,43 +301,159 @@ export class SqlBackend
   /**
    * MySQL won't change an indexed column to TEXT: a TEXT column is indexed only with a key-length
    * prefix, which the index it already has lacks. The column change becomes one ALTER that drops each
-   * index covering it, modifies it, and adds them back with the prefix provisioning would give them.
-   * One statement, so a crash can't leave the indexes dropped.
+   * index covering it, modifies it, and adds them back as they were, the column keyed the way
+   * provisioning keys a TEXT-backed one: on a prefix, and in a unique index on a hash of its whole value
+   * too (`mysqlIndexColumns`). One statement, so a crash can't leave the indexes dropped.
    */
   private async keepingIndexes(op: Extract<MigrationOp, { kind: "retypeField" }>, statements: Statement[]): Promise<Statement[]> {
     const type = this.dialect.columnType(op.to);
     const alter = this.dialect.finalize(this.dialect.alterColumnType(op.model, op.field, type));
     if (!statements.some((statement) => statement.sql === alter)) return statements;
-    const rows = await this.exec.run(
-      "SELECT index_name AS name, column_name AS col, non_unique AS nonUnique, sub_part AS sub, collation AS coll FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index",
-      [op.model]
-    );
-    const indexes = new Map<string, { unique: boolean; columns: Array<{ name: string; sub: number | null; desc: boolean }> }>();
-    for (const row of rows) {
-      const name = String(row.name);
-      const index = indexes.get(name) ?? { unique: Number(row.nonUnique) === 0, columns: [] };
-      index.columns.push({ name: String(row.col), sub: row.sub === null || row.sub === undefined ? null : Number(row.sub), desc: row.coll === "D" });
-      indexes.set(name, index);
-    }
-    const covering = [...indexes].filter(([, index]) => index.columns.some((column) => column.name === op.field));
+    const indexes = await this.mysqlIndexes(op.model);
+    const field = this.dialect.column(op.field);
+    // An index covers the column if a part is the column, or an expression over it — every part of a
+    // partial unique index is one (`CASE WHEN <where> THEN <part> END`), keyed by the column's type (SQL-6).
+    const covering = [...indexes].filter(([, index]) => index.parts.some((part) => part.name === op.field || part.expr?.includes(field)));
     if (!covering.length) return statements;
     const types = this.columnTypes(op.model);
     types.set(op.field, op.to);
-    const columns = (index: { columns: Array<{ name: string; sub: number | null; desc: boolean }> }) =>
-      index.columns
-        .map((column) => {
-          const prefix = MYSQL_PREFIXED_TYPES.has(types.get(column.name) ?? "") ? `(${MYSQL_INDEX_PREFIX})` : column.sub ? `(${column.sub})` : "";
-          return `${this.dialect.column(column.name)}${prefix}${column.desc ? " DESC" : ""}`;
-        })
-        .join(", ");
+    const present = await this.liveColumns(op.model);
+    const columns = (name: string, index: MySqlIndex) => {
+      // An expression part reading the column is rebuilt from the index's declaration, keyed for the
+      // new type as provisioning would key it; the catalog's text of it would keep the old type.
+      if (index.parts.some((part) => part.expr !== null && keyReads(part.expr, field))) {
+        return this.declaredKeyParts(op.model, name, types, present) ?? refuseRebuild(op.model, name, `retype "${op.field}"`);
+      }
+      const text = MYSQL_PREFIXED_TYPES.has(op.to);
+      const hash = text && index.unique && !index.parts.some((part) => part.expr?.includes(`sha2(${field},256)`));
+      // The bytes the other parts take decide how long a prefix the retyped column gets.
+      const bytes = (part: MySqlIndex["parts"][number]) =>
+        part.expr !== null ? MYSQL_HASH_BYTES : part.sub !== null ? part.sub * 4 : mysqlWholeBytes(part.name === "uuid" ? "uuid" : types.get(part.name!));
+      const others = index.parts.filter((part) => part.name !== op.field);
+      const fixed = others.reduce((sum, part) => sum + bytes(part), 0) + (hash ? MYSQL_HASH_BYTES : 0);
+      const parts = index.parts.map((part) => {
+        const sql =
+          part.expr !== null
+            ? `(${part.expr})`
+            : part.name === op.field
+              ? `${field}${text ? `(${mysqlPrefixLength(fixed, 1)})` : ""}`
+              : `${this.dialect.column(part.name!)}${part.sub !== null ? `(${part.sub})` : ""}`;
+        return `${sql}${part.desc ? " DESC" : ""}`;
+      });
+      return [...parts, ...(hash ? [mysqlHash(field)] : [])].join(", ");
+    };
     const sql =
       `ALTER TABLE ${this.dialect.ref(op.model)} ` +
       [
         ...covering.map(([name]) => `DROP INDEX ${this.dialect.column(name)}`),
         `MODIFY COLUMN ${this.dialect.column(op.field)} ${type}`,
-        ...covering.map(([name, index]) => `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${columns(index)})`)
+        ...covering.map(([name, index]) => `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${columns(name, index)})`)
       ].join(", ");
     return statements.map((statement) => (statement.sql === alter ? { sql: this.dialect.finalize(sql), params: [] } : statement));
+  }
+
+  /**
+   * MySQL won't drop or rename a column a functional key part reads ("has a functional index
+   * dependency"), and a unique index keys each TEXT-backed column on one: the hash of its whole value
+   * (`mysqlIndexColumns`). So the DROP COLUMN or RENAME COLUMN becomes one ALTER that also drops each
+   * index such a part of which reads the column — as Postgres drops an index over a dropped column — and,
+   * for a rename, adds it back over the new name. One statement, so a crash can't leave it half done.
+   * (An index over the column with no functional part is MySQL's to adjust, as before.)
+   */
+  private async withoutFunctionalDependents(
+    op: Extract<MigrationOp, { kind: "dropField" | "renameField" }>,
+    statements: Statement[]
+  ): Promise<Statement[]> {
+    const column = op.kind === "dropField" ? op.field : op.from;
+    const ddl = this.dialect.finalize(
+      op.kind === "dropField" ? this.dialect.dropColumn(op.model, op.field) : this.dialect.renameColumn(op.model, op.from, op.to)
+    );
+    if (!statements.some((statement) => statement.sql === ddl)) return statements;
+    const quoted = this.dialect.column(column);
+    const dependents = [...(await this.mysqlIndexes(op.model))].filter(([, index]) => index.parts.some((part) => part.expr?.includes(quoted)));
+    if (!dependents.length) return statements;
+    const change =
+      op.kind === "dropField"
+        ? `DROP COLUMN ${quoted}`
+        : `RENAME COLUMN ${quoted} TO ${this.dialect.column(op.to)}`;
+    const present = new Set(await this.liveColumns(op.model));
+    if (op.kind === "renameField") {
+      present.delete(op.from);
+      present.add(op.to);
+    }
+    const types = new Map(this.columnTypes(op.model));
+    if (op.kind === "renameField" && !types.has(op.to)) types.set(op.to, types.get(op.from) ?? op.type);
+    types.delete(column);
+    const rebuilt =
+      op.kind === "dropField"
+        ? []
+        : dependents.map(([name, index]) => {
+            // From the index's declaration, renamed: the catalog's text of an expression is escaped twice
+            // and keeps a non-ASCII literal only as mojibake (SQL-3).
+            const declared = this.declaredKeyParts(op.model, name, types, present, { from: op.from, to: op.to });
+            if (declared !== null) return `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${declared})`;
+            if (index.parts.some((part) => part.expr !== null && /[^\x00-\x7f]/.test(part.expr))) refuseRebuild(op.model, name, `rename "${op.from}"`);
+            const renamed = this.dialect.column(op.to);
+            const parts = index.parts.map((part) => {
+              const sql =
+                part.expr !== null
+                  ? `(${part.expr.split(quoted).join(renamed)})`
+                  : `${this.dialect.column(part.name === column ? op.to : part.name!)}${part.sub !== null ? `(${part.sub})` : ""}`;
+              return `${sql}${part.desc ? " DESC" : ""}`;
+            });
+            return `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${parts.join(", ")})`;
+          });
+    const sql =
+      `ALTER TABLE ${this.dialect.ref(op.model)} ` +
+      [...dependents.map(([name]) => `DROP INDEX ${this.dialect.column(name)}`), change, ...rebuilt].join(", ");
+    return statements.map((statement) => (statement.sql === ddl ? { sql: this.dialect.finalize(sql), params: [] } : statement));
+  }
+
+  /** A MySQL table's secondary indexes and their key parts, in order, from the catalog. */
+  private async mysqlIndexes(model: string): Promise<Map<string, MySqlIndex>> {
+    const rows = await this.exec.run(
+      "SELECT index_name AS name, column_name AS col, expression AS expr, non_unique AS nonUnique, sub_part AS sub, collation AS coll FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index",
+      [model]
+    );
+    const indexes = new Map<string, MySqlIndex>();
+    for (const row of rows) {
+      const name = String(row.name);
+      const index = indexes.get(name) ?? { unique: Number(row.nonUnique) === 0, parts: [] };
+      index.parts.push({
+        name: row.col === null || row.col === undefined ? null : String(row.col),
+        // The catalog escapes the expression's text once more (`_utf8mb4\'it\\\'s\'` for `'it\'s'`):
+        // undo that one level, every escape in a single pass.
+        expr: row.expr === null || row.expr === undefined ? null : String(row.expr).replace(/\\(.)/gs, "$1"),
+        sub: row.sub === null || row.sub === undefined ? null : Number(row.sub),
+        desc: row.coll === "D"
+      });
+      indexes.set(name, index);
+    }
+    return indexes;
+  }
+
+  /**
+   * A MySQL index's key parts as provisioning builds them, from the declaration of the index of that
+   * physical name — with `rename` applied to its fields and predicate, and keyed by `types`. `null` when
+   * no declared index of the model has that name (or it has no keys over these columns).
+   */
+  private declaredKeyParts(
+    model: string,
+    physical: string,
+    types: ReadonlyMap<string, string>,
+    present: ReadonlySet<string>,
+    rename?: { from: string; to: string }
+  ): string | null {
+    const spec = (this.indexes.get(model) ?? []).find((index) => physicalIndexName(model, index.name, this.dialect.maxIdentifierLength) === physical);
+    if (!spec || spec.text || spec.ttlSeconds !== undefined) return null;
+    const index = rename ? renameInIndex(spec, rename.from, rename.to) : spec;
+    // A declaration that names a column the table doesn't have isn't this index's (it has drifted from
+    // what was built): building it would key the index on a path that is always NULL.
+    const heads = [...index.fields.map((field) => field.path), ...(index.where !== undefined ? fieldPathsOf(index.where) : [])].map((path) => path.split(".")[0]!);
+    if (!heads.every((head) => head === "uuid" || (types.has(head) && present.has(head)))) return null;
+    const keys = indexKeys(index, types, present);
+    if (typeof keys === "string") return null;
+    return mysqlIndexColumns(keys, types, !!index.unique, partialIndexWhere(model, index, this.dialect, types));
   }
 
   private async runStatements(op: MigrationOp, statements: Statement[], exec: SqlExecutor): Promise<number> {
@@ -317,6 +506,20 @@ export class SqlBackend
     return physical.get(op.from) === kind && physical.get(op.to) === kind;
   }
 
+  /**
+   * The names of a table's indexes, or `null` where there's no catalog to ask (pg-mem has no
+   * `pg_indexes`) — or, with `rethrow`, the error asking failed with.
+   */
+  private async indexNames(model: string, rethrow = false): Promise<Set<string> | null> {
+    try {
+      const probe = this.dialect.indexesQuery(model);
+      return new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.name)));
+    } catch (error) {
+      if (rethrow) throw error;
+      return null;
+    }
+  }
+
   /** Whether the table exists, asked of the catalog: nothing is provisioned. */
   async hasModel(model: string): Promise<boolean> {
     const probe = this.dialect.columnsQuery(model);
@@ -336,21 +539,27 @@ export class SqlBackend
       .filter((field) => field.name !== "uuid" && field.name !== OVERFLOW_COLUMN);
   }
 
+  /** Whether `name` is the physical name of a declared index of the model other than `declared`. */
+  private isOtherIndexName(model: string, declared: string, name: string): boolean {
+    return (this.indexes.get(model) ?? []).some(
+      (other) => other.name !== declared && physicalIndexName(model, other.name, this.dialect.maxIdentifierLength) === name
+    );
+  }
+
   /**
-   * Drop a model's index by its declared name. Provisioning names it `<model>_<name>`; an index made by
-   * the original SQL-only migration builder carries the bare name. Look up which of the two this table
-   * actually has, so neither a legacy index is missed nor another table's same-named index dropped.
+   * Drop a model's index by its declared name. Provisioning names it `<model>_<name>` (shortened with a
+   * hash where that is too long; Postgres kept it under its first 63 characters before); an index made
+   * by the original SQL-only migration builder carries the bare name. Look up which this table actually
+   * has, so neither a legacy index is missed nor another table's same-named index dropped.
    */
   private async dropIndexNamed(model: string, declared: string): Promise<{ rows: number }> {
-    const physical = physicalIndexName(model, declared);
-    let target: string | null = physical;
-    try {
-      const probe = this.dialect.indexesQuery(model);
-      const names = new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.name)));
-      target = names.has(physical) ? physical : names.has(declared) ? declared : null;
-    } catch {
-      // No index catalog to ask (an in-process stand-in): drop the provisioned name if it exists.
-    }
+    const physical = physicalIndexName(model, declared, this.dialect.maxIdentifierLength);
+    const names = await this.indexNames(model);
+    // An old name that is another declared index's whole physical name is that index's, not this one's.
+    const legacy = legacyIndexName(model, declared, this.dialect);
+    const legacyName = legacy !== null && this.isOtherIndexName(model, declared, legacy) ? null : legacy;
+    // No index catalog to ask (an in-process stand-in): drop the provisioned name if it exists.
+    const target = names ? ([physical, legacyName, declared].find((name) => name !== null && names.has(name)) ?? null) : physical;
     if (target !== null) {
       try {
         await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, target)), []);
@@ -442,11 +651,12 @@ export class SqlBackend
       return columns;
     };
     const previews: string[][] = [];
+    const dialect = await this.alterDialect();
     for (const op of ops) {
       const present = "model" in op ? await columnsOf(op.model) : new Set<string>();
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       const native = op.kind !== "copyField" || (await this.copiesAsStored(op, await catalogOf(op.model)));
-      const statements = native ? (lowerToSql(op, this.dialect, present, types) ?? []) : [];
+      const statements = native ? (lowerToSql(op, dialect, present, types, await this.keyedPartial(op)) ?? []) : [];
       previews.push(statements.map((statement) => statement.sql));
       if ("model" in op) {
         followColumns(present, op);
@@ -516,6 +726,12 @@ export class SqlBackend
             fields.map((field) => (field.name === op.from ? { name: op.to, type: field.type } : field))
           );
         }
+        {
+          // The indexes over it follow it too: a later rebuild from their declarations
+          // (`declaredKeyParts`) must name the column as it is now called.
+          const indexes = this.indexes.get(op.model);
+          if (indexes) this.indexes.set(op.model, indexes.map((index) => renameInIndex(index, op.from, op.to)));
+        }
         break;
       case "retypeField":
         if (fields) {
@@ -530,18 +746,39 @@ export class SqlBackend
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
-    const orderOk = plan.order.every((k) => k.property === "uuid" || TOP.test(k.property));
+    const dialect = await this.readDialect(plan.where);
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    const where = cols ? compileWhere(plan.where, dialect, cols) : null;
+    const orderOk = plan.order.every((k) => sortableColumn(k.property, cols));
     if (where && orderOk) {
-      const sql = this.dialect.finalize(
+      const sql = dialect.finalize(
         `SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + this.orderClause(plan) + this.pagingClause(plan)
       );
       const rows = await this.exec.run(sql, coerce(where.params));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
-    // Scan fallback: fetch everything, evaluate the whole plan in memory (filter + order + paging).
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    return this.project(scan(rows.map((r) => this.decodeRow(plan.model, r)), plan), plan.project);
+    // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
+    // plan in memory over it (filter + order + paging).
+    return this.project(scan(await this.scanRows(plan.model, plan.where, dialect, cols), plan), plan.project);
+  }
+
+  /**
+   * The rows a filter that can't be compiled whole may match: those of the compilable part of it
+   * (`compileSuperset`), or every row when no part narrows it. The caller filters them again in memory.
+   */
+  private async scanRows(model: string, where: ExpressionNode, dialect: SqlDialect, cols: ReadonlyMap<string, string> | undefined): Promise<JsonObject[]> {
+    const narrowed = cols ? compileSuperset(where, dialect, cols) : null;
+    const rows = narrowed
+      ? await this.exec.run(dialect.finalize(`SELECT * FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`), coerce(narrowed.params))
+      : await this.exec.run(`SELECT * FROM ${this.dialect.ref(model)}`, []);
+    if (this.onScan) {
+      try {
+        this.onScan({ model, where, narrowed: narrowed !== null, rows: rows.length });
+      } catch {
+        // a diagnostics hook must not fail the query
+      }
+    }
+    return rows.map((r) => this.decodeRow(model, r));
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -550,32 +787,37 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
+    const dialect = await this.readDialect(plan.where);
+    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
-      const sql = this.dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
+      const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
       const row = (await this.exec.run(sql, coerce(where.params)))[0] as { n: unknown } | undefined;
       return row ? Number(row.n) : 0;
     }
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    return scan(rows.map((r) => this.decodeRow(plan.model, r)), { ...plan, order: [], paging: { start: 0 } }).length;
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    return scan(await this.scanRows(plan.model, plan.where, dialect, cols), { ...plan, order: [], paging: { start: 0 } }).length;
   }
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
-    const where = this.schemas.has(plan.model) ? compileWhere(plan.where, this.dialect, this.columnTypes(plan.model)) : null;
-    const agg = this.schemas.has(plan.model) ? compileAggregate(plan, this.dialect) : null;
+    const dialect = await this.readDialect(plan.where);
+    const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
+    const where = cols ? compileWhere(plan.where, dialect, cols) : null;
+    // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
+    // parameter. Asked of the backend's own dialect: `dialect` is already pg-mem's for a long IN list.
+    const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
+    const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
-      const sql = this.dialect.finalize(
+      const sql = dialect.finalize(
         `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`
       );
       const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
-        values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, Number(row[`a${i}`] ?? 0)]))
+        values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
     }
-    const rows = await this.exec.run(`SELECT * FROM ${this.dialect.ref(plan.model)}`, []);
-    const filtered = scan(rows.map((r) => this.decodeRow(plan.model, r)), { model: plan.model, where: plan.where, order: [], paging: { start: 0 } });
+    const filtered = scan(await this.scanRows(plan.model, plan.where, dialect, cols), { model: plan.model, where: plan.where, order: [], paging: { start: 0 } });
     return reduceAggregatePlan(plan, filtered);
   }
 
@@ -587,12 +829,13 @@ export class SqlBackend
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
+    const dialect = await this.readDialect(plan.where);
     const cols = this.columnTypes(plan.model);
-    const where = compileWhere(plan.where, this.dialect, cols);
-    const win = compileWindow(plan, this.dialect, cols);
+    const where = compileWhere(plan.where, dialect, cols);
+    const win = compileWindow(plan, dialect, cols);
     if (!where || !win) return null;
     // Window columns are in the SELECT list, so their params bind before the WHERE params.
-    const sql = this.dialect.finalize(`SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
+    const sql = dialect.finalize(`SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
     const rows = await this.exec.run(sql, coerce([...win.params, ...where.params]));
     return rows.map((r) => {
       const decoded = this.decodeRow(plan.model, r);
@@ -619,14 +862,21 @@ export class SqlBackend
    * raw backfills), each recorded in a `_object_repository_migrations` table so re-runs are no-ops. Run this at
    * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
    * so define models against the post-migration shape.
+   *
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
    */
-  migrate(migrations: Migration[]): Promise<MigrationReport> {
-    return runMigrations(this.exec, this.dialect, migrations, () => Date.now());
+  async migrate(migrations: Migration[]): Promise<MigrationReport> {
+    warnLegacyMigrations();
+    return runMigrations(this.exec, await this.alterDialect(), migrations, () => Date.now());
   }
 
-  /** Revert the `count` most-recently-applied migrations that declare a `down` (default 1). */
-  rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
-    return rollbackMigrations(this.exec, this.dialect, migrations, count);
+  /**
+   * Revert the `count` most-recently-applied migrations that declare a `down` (default 1).
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+   */
+  async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
+    warnLegacyMigrations();
+    return rollbackMigrations(this.exec, await this.alterDialect(), migrations, count);
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
@@ -655,7 +905,67 @@ export class SqlBackend
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
     for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensure(model);
 
-    const writes = async (exec: SqlExecutor) => {
+    const writes = (exec: SqlExecutor) => this.writeChanges(exec, saved, removed);
+    if (this.exec.transaction) await this.exec.transaction(writes);
+    else await writes(this.exec);
+
+    for (const change of saved) {
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    }
+    for (const change of removed) {
+      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
+    }
+    return { saved, removed };
+  }
+
+  /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where`, atomically per record: the matching rows are read
+   * with `SELECT … FOR UPDATE` inside a transaction, so a concurrent patch of the same row waits for
+   * this one and then sees its result — concurrent `inc`s all count, and a guard (`where`) is tested
+   * against the row as it stands once locked, so an optimistic lock lets one writer through. The ops are
+   * applied as the reference applies them (`applyPatch`), and the rows written back in the same
+   * transaction. Returns the number of records patched.
+   *
+   * The candidates are found first, without a lock; each is then tested again once locked. A record
+   * that starts to match in between is not patched — as if the patch had run just before that write.
+   * Without a transaction-capable executor the read-modify-write is not atomic.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    await this.ensure(model);
+    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    // The candidates come from a superset of `where` without its value expressions: a computed patch's
+    // range guard (`Repository.rangeGuard`) would overflow in the database (`1e308 * 10`), where the
+    // reference just leaves the row out. The exact filter is tested on the locked rows below.
+    // Locked in uuid order, in every chunk and across chunks, so two patches over overlapping rows
+    // take their locks in the same order and can't deadlock.
+    const candidates = (await this.queryUuids({ ...plan, where: withoutValueExpressions(where) }, ctx)).sort(byCodePoint);
+    if (candidates.length === 0) return 0;
+    const run = async (exec: SqlExecutor): Promise<PersistedChange[]> => {
+      const locked: JsonObject[] = [];
+      for (const chunk of chunked(candidates, MAX_BATCH_ROWS)) {
+        const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk);
+        for (const row of rows) locked.push(this.decodeRow(model, row));
+      }
+      const changes: PersistedChange[] = scan(locked, plan).map((row) => {
+        applyPatch(row, ops);
+        return { model, record: row, dirty: Object.keys(ops) };
+      });
+      if (changes.length) await this.writeChanges(exec, changes, []);
+      return changes;
+    };
+    const written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    return written.length;
+  }
+
+  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
+  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
+    {
       // Opt-in: raise a friendly UniqueConstraintError before any write, on the same executor (so it
       // sees the tx's own uncommitted rows and rolls back cleanly on a throw). The DB unique index
       // remains the real backstop for a concurrent racing insert.
@@ -682,22 +992,25 @@ export class SqlBackend
           await exec.run(this.dialect.deleteMany(model, chunk.length), chunk.map((c) => String(c.record.uuid)));
         }
       }
-    };
-    if (this.exec.transaction) await this.exec.transaction(writes);
-    else await writes(this.exec);
-
-    for (const change of saved) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     }
-    for (const change of removed) {
-      this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
-    }
-    return { saved, removed };
   }
 
   discardPending(): void {
     this.saveQueue = [];
     this.removeQueue = [];
+  }
+
+  takePending(): PendingQueue {
+    const taken = { saves: this.saveQueue, removes: this.removeQueue };
+    this.saveQueue = [];
+    this.removeQueue = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saveQueue = [...saves, ...this.saveQueue];
+    this.removeQueue = [...removes, ...this.removeQueue];
   }
 
   /**
@@ -735,8 +1048,24 @@ export class SqlBackend
       existing = new Set(locked.map((row) => String(row.uuid)));
     }
 
-    const inserts = [...byUuid.values()].filter((change) => !existing.has(String(change.record.uuid)));
-    if (inserts.length) {
+    // In the order the chunk was queued: runs of inserts and of updates, one statement each (MIG-2).
+    const ordered = [...byUuid.values()];
+    for (let start = 0; start < ordered.length; ) {
+      const inserting = !existing.has(String(ordered[start]!.record.uuid));
+      let end = start + 1;
+      while (end < ordered.length && !existing.has(String(ordered[end]!.record.uuid)) === inserting) end++;
+      const run = ordered.slice(start, end);
+      start = end;
+      if (inserting) await this.insertMySqlRun(exec, model, columns, run, existing);
+      // A row another writer inserted since the read is updated instead (`insertMySqlRun` adds it to `existing`).
+      const updates = run.filter((change) => existing.has(String(change.record.uuid)));
+      if (updates.length) await this.updateMySqlRun(exec, model, columns, updateColumns, updates);
+    }
+  }
+
+  /** Insert a run of new rows in one statement; a uuid another writer inserted meanwhile joins `existing`. */
+  private async insertMySqlRun(exec: SqlExecutor, model: string, columns: string[], inserts: PersistedChange[], existing: Set<string>): Promise<void> {
+    {
       const insert = (changes: PersistedChange[]) =>
         exec.run(
           `INSERT INTO ${this.dialect.ref(model)} (${columns.map((c) => this.dialect.column(c)).join(", ")}) VALUES ${changes
@@ -761,8 +1090,17 @@ export class SqlBackend
       }
     }
 
+  }
+
+  /** Update a run of existing rows in one statement, in the order they were queued. */
+  private async updateMySqlRun(
+    exec: SqlExecutor,
+    model: string,
+    columns: string[],
+    updateColumns: string[] | undefined,
+    updates: PersistedChange[]
+  ): Promise<void> {
     const setColumns = updateColumns ?? columns.filter((column) => column !== "uuid");
-    const updates = [...byUuid.values()].filter((change) => existing.has(String(change.record.uuid)));
     if (!setColumns.length || !updates.length) return;
     // One statement for the whole chunk, keyed by uuid: `col = CASE uuid WHEN ? THEN ? … END`.
     const rows = updates.map((change) => ({ uuid: String(change.record.uuid), values: this.encodeRow(model, change.record) }));
@@ -775,67 +1113,58 @@ export class SqlBackend
       });
       return `${this.dialect.column(column)} = CASE \`uuid\` ${cases.join(" ")} END`;
     });
-    params.push(...rows.map((row) => row.uuid));
-    await exec.run(
-      `UPDATE ${this.dialect.ref(model)} SET ${sets.join(", ")} WHERE \`uuid\` IN (${rows.map(() => "?").join(", ")})`,
-      params
-    );
+    params.push(...rows.map((row) => row.uuid), ...rows.map((row) => row.uuid));
+    // MySQL checks a unique index row by row, in the order the UPDATE visits the rows — the primary
+    // key's unless told otherwise: the queue's order instead.
+    const marks = rows.map(() => "?").join(", ");
+    await exec.run(`UPDATE ${this.dialect.ref(model)} SET ${sets.join(", ")} WHERE \`uuid\` IN (${marks}) ORDER BY FIELD(\`uuid\`, ${marks})`, params);
   }
 
   /**
    * Run `fn` inside one real DB transaction, handing it a tx-scoped backend bound to the same
    * checked-out connection. Reads `fn` issues on that scoped backend see writes it has already
-   * persisted (uncommitted) — true interactive isolation. Any writes queued on *this* (outer) backend
-   * during `fn` are folded into the same transaction and flushed once, so a mixed unit still commits
-   * atomically. `fn` returning commits; throwing rolls back, discards the outer queue, and re-throws.
+   * persisted (uncommitted) — true interactive isolation. Writes queued on *this* (outer) backend
+   * are not part of it: they wait for their own `persist()`. `fn` returning commits; throwing rolls
+   * back and re-throws.
    */
   async transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
-    // CREATE/ALTER inside the tx would silently break its atomicity.
-    await Promise.all([...this.provisioned.values()]);
+    // CREATE/ALTER inside the tx would silently break its atomicity. A model whose provisioning failed
+    // has no memo, so it is attempted again here, on the pool: a passing failure heals before BEGIN.
+    // One that still fails doesn't fail the transaction: only touching that model inside it does (the
+    // scope refuses it with this failure, rather than provisioning it on the transaction's connection).
+    const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
+    await Promise.allSettled([...models].map((model) => this.ensure(model)));
     if (!this.exec.transaction) {
       // Engine can't isolate (bare executor): no uncommitted-read isolation, just batch-flush our queue.
-      const result = await fn(this);
+      // A throw drops what `fn` queued, so the next persist() doesn't commit a rolled-back unit.
+      let result: T;
+      try {
+        result = await fn(this);
+      } catch (error) {
+        this.discardPending();
+        throw error;
+      }
       await this.persist(ctx);
       return result;
     }
     let scoped: SqlBackend | undefined;
-    try {
-      const result = await this.exec.transaction(async (txExec) => {
-        scoped = this.forTransaction(txExec);
-        // Writes queued here before the transaction began go first: `fn` may persist its own through the
-        // scope, and folding the older ones in only at the end would let them land after — overwriting,
-        // say, a newer migration marker with the stale one queued before it.
-        const earlierSaves = new Set(this.saveQueue);
-        const earlierRemoves = new Set(this.removeQueue);
-        scoped.saveQueue.push(...this.saveQueue);
-        scoped.removeQueue.push(...this.removeQueue);
-        this.saveQueue = [];
-        this.removeQueue = [];
-        const result = await fn(scoped);
-        // Fold in writes queued on the outer backend meanwhile (repos not obtained from the tx scope) so
-        // the whole unit commits together — after the earlier ones still queued, which they may
-        // supersede, and ahead of the scope's own — then flush once on the tx connection.
-        const after = <T,>(queue: T[], earlier: Set<T>): number => {
-          let index = 0;
-          while (index < queue.length && earlier.has(queue[index]!)) index++;
-          return index;
-        };
-        scoped.saveQueue.splice(after(scoped.saveQueue, earlierSaves), 0, ...this.saveQueue);
-        scoped.removeQueue.splice(after(scoped.removeQueue, earlierRemoves), 0, ...this.removeQueue);
-        this.saveQueue = [];
-        this.removeQueue = [];
-        await scoped.persist(ctx);
-        return result;
-      });
-      // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
-      // model) is now true of the database, so this backend must stop encoding against the old one.
-      if (scoped) this.adoptSchema(scoped);
+    // Writes queued on this (outer) backend, before the transaction or while it runs, are not its: they
+    // belong to whoever queued them, and go out with their own persist() whether it commits or not.
+    const result = await this.exec.transaction(async (txExec) => {
+      scoped = this.forTransaction(txExec);
+      const result = await fn(scoped);
+      await scoped.persist(ctx);
       return result;
-    } catch (error) {
-      this.discardPending();
-      throw error;
+    });
+    // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
+    // model) is now true of the database, so this backend must stop encoding against the old one.
+    // And what it wrote is now stored: only now do this backend's listeners hear of it.
+    if (scoped) {
+      this.adoptSchema(scoped);
+      for (const event of scoped.held ?? []) this.emit(event);
     }
+    return result;
   }
 
   /**
@@ -858,17 +1187,21 @@ export class SqlBackend
   }
 
   /**
-   * A backend bound to a transaction's executor: same dialect, and it *shares* this backend's schema,
-   * provisioning memo (so it runs no DDL), and change listeners (so writes it flushes invalidate the
-   * same repositories' caches). Its executor has no nested `transaction`, so `persist` writes straight
-   * onto the tx connection rather than opening a second `BEGIN`.
+   * A backend bound to a transaction's executor: same dialect, and it *shares* this backend's schema
+   * and provisioning memo (so it runs no DDL). Its executor has no nested `transaction`, so `persist`
+   * writes straight onto the tx connection rather than opening a second `BEGIN`. The events its writes
+   * produce reach its own listeners (the transaction's repositories) at once, and this backend's only
+   * when the transaction commits — a rolled-back write must not move the outer caches.
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
-    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck });
+    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck, onScan: this.onScan });
+    scoped.collationAnswer = this.collationAnswer;
+    scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
     this.provisioned.forEach((done, model) => scoped.provisioned.set(model, done)); // already provisioned
-    this.listeners.forEach((listener) => scoped.listeners.add(listener)); // snapshot; emits reach outer caches
+    scoped.refused = new Map(this.provisionErrors); // failed just now, before BEGIN: never retried inside
+    scoped.held = [];
     return scoped;
   }
 
@@ -881,6 +1214,7 @@ export class SqlBackend
 
   private emit(event: ChangeEvent): void {
     for (const listener of this.listeners) listener(event);
+    this.held?.push(event);
   }
 
   // --- schema / columns ------------------------------------------------------------------------
@@ -911,31 +1245,122 @@ export class SqlBackend
     changes: PersistedChange[]
   ): { updateColumns: string[] | undefined; items: PersistedChange[] }[] {
     const scalarNames = new Set(this.fields(model).map((f) => f.name));
-    const buckets = new Map<string, { updateColumns: string[] | undefined; items: PersistedChange[] }>();
+    // Runs of consecutive changes, not one bucket per column set: the batch is written in the order it
+    // was queued, which a unique index sees — a save may take a value an earlier one gave up (MIG-2).
+    const runs: { signature: string; updateColumns: string[] | undefined; items: PersistedChange[] }[] = [];
     for (const change of changes) {
       const columns = change.dirty
         ? [...new Set(change.dirty.map((f) => (scalarNames.has(f) ? f : OVERFLOW_COLUMN)))].sort()
         : undefined;
       const signature = columns ? columns.join(",") : "*";
-      let bucket = buckets.get(signature);
-      if (!bucket) {
-        bucket = { updateColumns: columns, items: [] };
-        buckets.set(signature, bucket);
-      }
-      bucket.items.push(change);
+      const last = runs[runs.length - 1];
+      if (last?.signature === signature) last.items.push(change);
+      else runs.push({ signature, updateColumns: columns, items: [change] });
     }
-    return [...buckets.values()];
+    return runs.map(({ updateColumns, items }) => ({ updateColumns, items }));
   }
 
+  /**
+   * The dialect to build ALTER TABLE statements with: this backend's, unless its column types name a
+   * collation the server has none of (`SqlDialect.collation` — pg-mem, which refuses one in ADD COLUMN
+   * and ALTER COLUMN … TYPE). Asked once, and only once an ALTER is due: CREATE TABLE never needs it, so
+   * a backend that only creates tables never asks. Without collations the dialect in use is kept, with
+   * its column types minus their `COLLATE "…"` and no `anyOf`, so a custom dialect's overrides still apply. A
+   * failed probe (a dropped connection) is asked again next time rather than remembered as "no collations".
+   */
+  private alterDialect(): Promise<SqlDialect> {
+    const { dialect } = this;
+    const collation = dialect.collation;
+    if (!collation) return Promise.resolve(dialect);
+    const memo = this.collationAnswer;
+    if (!memo.dialect) {
+      const answer = this.exec.run(collation.probe, []).then((rows) => (rows.length > 0 ? dialect : withoutCollation(dialect)));
+      memo.dialect = answer;
+      answer.catch(() => {
+        if (memo.dialect === answer) delete memo.dialect;
+      });
+    }
+    return memo.dialect;
+  }
+
+  /**
+   * The dialect to compile a read with. A filter holding an IN list longer than `INLINE_LIST_MAX` binds
+   * it as one array parameter (`SqlDialect.anyOf`), except on pg-mem, whose `= ANY` over an indexed
+   * column finds nothing: the server is asked once, with `alterDialect`'s probe (pg-mem is the engine
+   * without collations), and pg-mem's dialect binds a placeholder per value. Shorter lists never ask.
+   */
+  private async readDialect(where: ExpressionNode): Promise<SqlDialect> {
+    if (!this.dialect.anyOf || longestList(where) <= INLINE_LIST_MAX) return this.dialect;
+    return this.alterDialect();
+  }
+
+  /**
+   * Provision a model once: every read and write on it waits for this. A provisioning that fails is not
+   * kept — the model's next operation provisions it again. So a passing failure (a dropped connection, a
+   * lock wait timeout) heals on its own, and a lasting one (a unique index the rows there violate) fails
+   * every operation on the model with its cause, rather than letting one run against a table missing a
+   * declared column or unique index. One attempt runs at a time; calls meanwhile share it. A
+   * transaction's scope never attempts one the outer backend failed: it rejects with that failure.
+   */
   private ensure(model: string): Promise<unknown> {
     let pending = this.provisioned.get(model);
     if (!pending) {
-      pending = this.provision(model);
-      this.provisioned.set(model, pending);
+      if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
+      const attempt = this.provision(model);
+      pending = attempt;
+      this.provisioned.set(model, attempt);
+      attempt.then(
+        () => {
+          if (this.provisioned.get(model) === attempt) this.provisionErrors.delete(model);
+        },
+        (error: unknown) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisioned.delete(model);
+          this.provisionErrors.set(model, error);
+        }
+      );
     }
     return pending;
   }
 
+  /**
+   * Whether the server's own partial indexes (`CREATE INDEX … WHERE`) can be trusted, asked once: on
+   * Postgres, yes. pg-mem builds one, but then answers a query on its columns from it — missing every
+   * row its predicate leaves out — so a partial unique index there keys its parts instead (`keyed`,
+   * `SqlDialect.createIndex`), which enforces the same constraint. pg-mem has no `pg_indexes` catalog,
+   * which is how it is told apart. MySQL has no partial indexes at all.
+   */
+  private nativePartialIndexes(): Promise<boolean> {
+    if (this.dialect.name !== "postgres") return Promise.resolve(false);
+    this.nativePartial ??= this.exec.run("SELECT 1 FROM pg_indexes LIMIT 1", []).then(
+      () => true,
+      () => false
+    );
+    return this.nativePartial;
+  }
+
+  /** Whether `op` builds a partial unique index whose parts are to be keyed (`lowerToSql`'s `keyedPartial`). */
+  private async keyedPartial(op: MigrationOp): Promise<boolean> {
+    const indexes = op.kind === "addIndex" ? [op.index] : op.kind === "createModel" ? (op.indexes ?? []) : [];
+    if (!indexes.some((index) => index.unique && uniqueScope(index) !== undefined)) return false;
+    return !(await this.nativePartialIndexes());
+  }
+
+  /**
+   * Bring a model's table up to its declared layout: create it, add each declared column it lacks, and
+   * build each declared index. Only ever adds — dropping, renaming and retyping are migrations.
+   *
+   * Each step succeeds or rejects. Something already in place counts as done: a column or index another
+   * process created first, an index an earlier run built (MySQL has no `CREATE INDEX IF NOT EXISTS`).
+   * Anything else rejects with its cause — so `registerModel` rejects, the `RepositoryManager` reports it
+   * through `onProvisionError`, and `ready()` rejects — rather than leave the table without it. A unique
+   * index is never left out: one over a field with no column (a to-one relation, an undeclared field, a
+   * field of an embedded subdocument) is keyed on the field's JSON value where `_extra` or the embedded
+   * column holds it, and one that can't be keyed at all is refused. A non-unique index over such a field
+   * is left out: it would serve no lookup, and costs nothing but speed. A partial unique index
+   * (`IndexSpec.where`) holds its key only on the rows its predicate matches (`partialIndexWhere`), and
+   * one whose predicate has no SQL form is refused rather than built whole.
+   */
   private async provision(model: string): Promise<void> {
     const fields = this.fields(model);
     // Introspect first: create the table when absent, otherwise run an additive migration — add any
@@ -958,43 +1383,103 @@ export class SqlBackend
     }
     if (present.size > 0) {
       for (const f of fields) {
-        if (!present.has(f.name)) {
-          await this.exec.run(this.dialect.addColumn(model, f.name, this.dialect.columnType(f.type)), []).catch(() => {});
+        if (present.has(f.name)) continue;
+        const dialect = await this.alterDialect();
+        try {
+          await this.exec.run(dialect.addColumn(model, f.name, dialect.columnType(f.type)), []);
+        } catch (error) {
+          // Another process adding the same column first is fine; anything else is a failure.
+          if (!(await readColumns()).has(f.name)) throw provisionError(`column "${f.name}" could not be added to "${model}"`, error);
         }
       }
     }
-    const known = new Set(fields.map((f) => f.name));
-    for (const index of this.indexes.get(model) ?? []) {
-      // Columnar indexes only: TTL/text are Mongo features; skip an index over a field with no column.
-      if (index.text || index.ttlSeconds !== undefined) continue;
-      const cols = index.fields.map((f) => f.path);
-      if (!cols.every((c) => c === "uuid" || known.has(c))) continue;
+    const types = this.columnTypes(model);
+    const indexes = this.indexes.get(model) ?? [];
+    let existing: Promise<Set<string> | null> | undefined;
+    for (const index of indexes) {
+      if (index.text || index.ttlSeconds !== undefined) continue; // TTL and text indexes are Mongo's
+      const keys = indexKeys(index, types, present);
+      if (keys === "retired") continue;
+      if (keys === "unkeyable") {
+        if (!index.unique) continue;
+        throw new Error(
+          `The unique index "${index.name}" on "${model}" can't be built: one of its fields (${index.fields.map((f) => f.path).join(", ")}) ` +
+            "is neither a column nor a JSON value in one — a path into a json(), array or scalar column, which no index reaches into."
+        );
+      }
+      if (!index.unique && keys.some((key) => typeof key !== "string")) continue;
       // Scope the index name to the table: Postgres index names are schema-global, so a bare field
       // name (e.g. "email") on a second table would collide and — under `IF NOT EXISTS` — silently
-      // skip, dropping that table's constraint. `<model>_<name>` keeps it unique per schema. Fold any
-      // non-identifier characters (a developer-supplied name like "songId-userId") to `_` so the
-      // dialect's identifier check accepts it.
-      const name = physicalIndexName(model, index.name);
-      // CREATE INDEX may already exist on a persistent DB (MySQL has no IF NOT EXISTS) — ignore that.
-      // Pass column types so MySQL can prefix-length a TEXT-backed index column.
-      await this.exec.run(this.dialect.createIndex(model, name, cols, !!index.unique, this.columnTypes(model)), []).catch(() => {});
+      // skip, dropping that table's constraint. `<model>_<name>` keeps it unique per schema, shortened
+      // with a hash where it is longer than the engine keeps (`physicalIndexName`).
+      const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
+      // A partial unique index's predicate, values inlined. One with no SQL form throws here — outside the
+      // catch below — rather than build a full unique index that refuses the rows it leaves out.
+      const where = partialIndexWhere(model, index, this.dialect, types);
+      const legacy = legacyIndexName(model, index.name, this.dialect);
+      // (Nor where `legacy` is another declared index's whole physical name: that index is built under it.)
+      if (legacy !== null && !this.isOtherIndexName(model, index.name, legacy) && indexes.filter((other) => legacyIndexName(model, other.name, this.dialect) === legacy).length === 1) {
+        // Postgres kept an index whose name was too long under its first 63 characters. One there is
+        // this index, built by an earlier release: building it again under the new name would lock the
+        // table for a second copy. (Not where another index was cut to the same name: whose it is is
+        // unclear, and the second was never built.)
+        existing ??= this.indexNames(model);
+        const names = await existing;
+        if (names?.has(legacy) && !names.has(name)) continue;
+      }
+      const keyed = where !== undefined && !(await this.nativePartialIndexes());
+      const create = this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
+      // Two processes building the same index at once: Postgres can fail the second
+      // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index (23505) while the first is not yet
+      // committed — inside a transaction that may stay open a while. Running the statement again waits
+      // for that transaction, then skips the index it built (or builds it, if that one rolled back).
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.exec.run(create, []);
+          break;
+        } catch (error) {
+          // Only the catalog's own index: a unique index over duplicate rows is 23505 too, and is no race.
+          const { code, constraint } = error as { code?: unknown; constraint?: unknown };
+          const racing = code === "23505" && constraint === "pg_class_relname_nsp_index";
+          if (racing && attempt < 5) {
+            await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+            continue;
+          }
+          // MySQL has no `IF NOT EXISTS` for an index: one an earlier run (or another process) built is
+          // "Duplicate key name". Whether it is there decides — and a failure to ask is the failure to
+          // report (a lost connection, say), not the duplicate it would hide (MIG-1).
+          if ((await this.indexNames(model, this.dialect.name === "mysql"))?.has(name)) break;
+          throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
+        }
+      }
     }
   }
 
   /**
    * Pre-write uniqueness check (opt-in): for each model in the batch, catch same-batch duplicates in
-   * memory, then `SELECT` for a pre-existing row with a colliding value on any column-backed unique key
-   * (excluding the batch's own saved/removed rows, so a re-save, remove-then-reuse, or two-record value
-   * swap is not a conflict). Throws `UniqueConstraintError` before any INSERT, so a violation leaves the
-   * store intact. Mirrors `InMemoryBackend.checkUnique` semantics exactly (NULLs distinct, compound keys).
+   * memory, then `SELECT` for a pre-existing row with a colliding value on any unique key over columns
+   * and top-level `_extra` fields (excluding the batch's own saved/removed rows, so a re-save,
+   * remove-then-reuse, or two-record value swap is not a conflict). Throws `UniqueConstraintError`
+   * before any INSERT, so a violation leaves the store intact. Mirrors `InMemoryBackend.checkUnique`
+   * semantics exactly (NULLs distinct, compound keys, and a partial index's key held only by the rows its
+   * `where` matches — in the batch by the reference's reading of it, in the table by its SQL).
    */
   private async precheckUnique(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
     for (const [model, changes] of groupByModel(saved)) {
       const cols = this.columnTypes(model);
-      // Only key-sets fully backed by real columns — exactly what the DB unique index covers.
-      const keySets = uniqueKeySets(this.indexes.get(model) ?? []).filter((fields) =>
-        fields.every((f) => f === "uuid" || cols.has(f))
-      );
+      // A key field is a column, or a path into JSON — a top-level field held in `_extra` (a to-one
+      // relation) or a dotted path into an embedded column or `_extra` — compared as JSON there,
+      // type-exactly, as a filter on that path is. The record's value is read along the same path
+      // (`uniqueKeyValue`). A dotted path through any other column (opaque to SQL) is left to the DB index.
+      const keyColumn = (field: string): string | null => {
+        if (field === "uuid" || cols.has(field)) return this.dialect.column(field);
+        const source = jsonSource(field, cols);
+        return source && this.dialect.jsonExtract(source.column, source.path);
+      };
+      const keyParam = (field: string, value: JsonValue): JsonValue =>
+        field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+      const keyHole = (field: string) => (field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue());
+      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null));
       if (keySets.length === 0) continue;
 
       const dup = sameBatchConflict(changes, keySets);
@@ -1005,22 +1490,50 @@ export class SqlBackend
       for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
       const freedList = [...freed];
 
-      for (const fields of keySets) {
+      for (const spec of keySets) {
+        const fields = spec.fields;
         const tuples = changes
-          .filter((c) => uniqueKey(c.record, fields) !== null)
-          .map((c) => fields.map((f) => c.record[f] as JsonValue));
+          .filter((c) => uniqueKey(c.record, spec) !== null)
+          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f) as JsonValue));
         if (tuples.length === 0) continue;
+        // Provisioning refused a predicate with no SQL form, so this compiles.
+        const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };
+        if (!scope) throw new Error(`The \`where\` of a unique index on "${model}" has no SQL form.`);
 
-        const keyPredicate =
-          fields.length === 1
-            ? `${this.dialect.column(fields[0]!)} IN (${tuples.map(() => "?").join(", ")})`
-            : `(${tuples.map(() => `(${fields.map((f) => `${this.dialect.column(f)} = ?`).join(" AND ")})`).join(" OR ")})`;
-        const keyParams = fields.length === 1 ? tuples.map((t) => t[0]!) : tuples.flat();
+        // Past `INLINE_LIST_MAX` values a placeholder per value would overflow Postgres' 16-bit parameter
+        // count (32,767 records), so the freed uuids and a single column's keys bind as one array each
+        // (`SqlDialect.anyOf`), and a compound key's tuples go in chunks of under 30,000 parameters.
+        const big = freedList.length > INLINE_LIST_MAX || tuples.length > INLINE_LIST_MAX;
+        const d = big && this.dialect.anyOf ? await this.alterDialect() : this.dialect;
+        const freedAny = d.anyOf && freedList.length > INLINE_LIST_MAX ? d.anyOf("uuid", freedList) : null;
+        // `NOT (… IN …)`, the same where uuid is never NULL: pg-mem crashes on `uuid NOT IN (…)` when it
+        // plans it through the primary key and the rest matches nothing (a key no index serves).
+        const notIn = freedAny
+          ? { sql: `NOT (${freedAny.sql})`, params: freedAny.params as JsonValue[] }
+          : { sql: `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`, params: freedList as JsonValue[] };
 
-        const notIn = `uuid NOT IN (${freedList.map(() => "?").join(", ")})`;
-        const sql = this.dialect.finalize(`SELECT uuid FROM ${this.dialect.ref(model)} WHERE ${notIn} AND ${keyPredicate} LIMIT 1`);
-        const rows = await exec.run(sql, coerce([...(freedList as JsonValue[]), ...keyParams]));
-        if (rows.length > 0) throw new UniqueConstraintError(model, fields);
+        const keyParams = (batch: JsonValue[][]) => batch.flatMap((tuple) => tuple.map((value, i) => keyParam(fields[i]!, value)));
+        const keyPredicate = (batch: JsonValue[][]): { sql: string; params: JsonValue[] } => {
+          const params = keyParams(batch);
+          if (fields.length === 1) {
+            const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
+            if (d.anyOf && batch.length > INLINE_LIST_MAX && params.every((v) => typeof v === "string" || typeof v === "number")) {
+              const any = d.anyOf(keyColumn(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
+              return { sql: any.sql, params: any.params };
+            }
+            return { sql: `${keyColumn(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
+          }
+          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumn(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
+          return { sql, params };
+        };
+
+        const batchSize = d.anyOf && fields.length > 1 ? Math.max(1, Math.floor(30_000 / fields.length)) : tuples.length;
+        for (let start = 0; start < tuples.length; start += batchSize) {
+          const keys = keyPredicate(tuples.slice(start, start + batchSize));
+          const sql = d.finalize(`SELECT uuid FROM ${d.ref(model)} WHERE ${notIn.sql} AND ${keys.sql} AND ${scope.sql} LIMIT 1`);
+          const rows = await exec.run(sql, coerce([...notIn.params, ...keys.params, ...scope.params]));
+          if (rows.length > 0) throw new UniqueConstraintError(model, fields);
+        }
       }
     }
   }
@@ -1092,6 +1605,25 @@ function decodeValue(type: string, value: unknown): JsonValue {
 }
 
 /** Coerce filter params to driver-bindable values (booleans → 1/0, objects → JSON text). */
+/**
+ * An aggregate column's value, as `compileAggregate`'s `finish` says: the column itself (0 for an empty
+ * group); a group's values summed or averaged with the reference's compensated sum — Postgres hands back
+ * an array (an int8 or numeric one as strings), MySQL a JSON array; or an exact `SUM` over a `COUNT`.
+ */
+function finishAggregate(op: string, finish: "values" | "ratio" | undefined, row: Record<string, unknown>, i: number): number {
+  const raw = row[`a${i}`];
+  if (finish === "ratio") {
+    const count = Number(row[`c${i}`] ?? 0);
+    return count ? Number(raw) / count : 0;
+  }
+  if (finish !== "values") return Number(raw ?? 0);
+  const list = typeof raw === "string" ? (JSON.parse(raw) as unknown[]) : Array.isArray(raw) ? raw : [];
+  const nums = list.map((v) => (typeof v === "string" ? Number(v) : v)).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  if (nums.length === 0) return 0;
+  const sum = compensatedSum(nums);
+  return op === "avg" ? sum / nums.length : sum;
+}
+
 function coerce(params: JsonValue[]): unknown[] {
   return params.map((value) => {
     if (typeof value === "boolean") return value ? 1 : 0;
@@ -1121,6 +1653,98 @@ function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
     );
   }
   return [...byRecord.values()];
+}
+
+/** A provisioning step's failure: what failed, with the driver's error as the message's end and `cause`. */
+function provisionError(what: string, error: unknown): Error {
+  const wrapped = new Error(`${what}: ${error instanceof Error ? error.message : String(error)}`);
+  (wrapped as { cause?: unknown }).cause = error;
+  return wrapped;
+}
+
+/**
+ * How each field of an index is keyed: its column, or — for a field with none — the JSON value it is
+ * held as, where a filter on it finds it too (`jsonSource`): a to-one relation's uuid or an undeclared
+ * field in `_extra`, a field of an embedded subdocument in that column. `"unkeyable"` when a field has
+ * neither: a path into a json()/array/scalar column, which the reference doesn't reach into either.
+ * `"retired"` when a field is a column the table has and the layout no longer declares (the legacy half
+ * of a closed compatibility window): its values are in that column, not `_extra`, and no longer written.
+ */
+function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physical: ReadonlySet<string>): IndexKey[] | "unkeyable" | "retired" {
+  const keys: IndexKey[] = [];
+  for (const { path } of index.fields) {
+    if (path === "uuid" || types.has(path)) {
+      keys.push(path);
+      continue;
+    }
+    const head = path.split(".")[0]!;
+    if (!types.has(head) && physical.has(head)) return "retired";
+    const source = jsonSource(path, types);
+    if (!source) return "unkeyable";
+    keys.push(source);
+  }
+  return keys;
+}
+
+/** An index spec with field `from` (and paths under it) read as `to`, in its key and its predicate. */
+function renameInIndex(index: IndexSpec, from: string, to: string): IndexSpec {
+  const renamed = (path: string) => (path === from ? to : path.startsWith(`${from}.`) ? to + path.slice(from.length) : path);
+  const walk = (node: unknown, inElement: boolean): unknown => {
+    if (Array.isArray(node)) return node.map((item) => walk(item, inElement));
+    if (typeof node !== "object" || node === null) return node;
+    const source = node as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.entries(source).map(([key, value]) => {
+        if (!inElement && (key === "property" || key === "path") && typeof value === "string") return [key, renamed(value)];
+        // `any(items, pred)`: the predicate names fields of each element, not of this model.
+        return [key, walk(value, inElement || (source.type === "any" && key === "predicate"))];
+      })
+    );
+  };
+  return {
+    ...index,
+    fields: index.fields.map((field) => ({ ...field, path: renamed(field.path) })),
+    ...(index.where !== undefined ? { where: walk(index.where, false) as IndexSpec["where"] } : {})
+  };
+}
+
+/**
+ * Whether a MySQL expression key part keys on `column` — so retyping it changes the key's type. A
+ * partial index's part (`case when <where> then <key> end`) keys on what follows `then`: a column in the
+ * predicate only is compared, not keyed. A unique index's hash of a whole TEXT column (`sha2(col,256)`)
+ * stays as it is, as before.
+ */
+function keyReads(expr: string, column: string): boolean {
+  // A partial part, hashed or not (`cast(unhex(sha2((case when … then col end),256)) as …)`): what
+  // follows the last `then` is the key.
+  const partial = /case when .* then (.*?) end/is.exec(expr);
+  if (partial) return partial[1]!.includes(column);
+  return expr.includes(column) && !expr.includes(`sha2(${column},256)`);
+}
+
+/** The field paths a predicate names (its `property` / `path` keys, outside an `any` element predicate). */
+function fieldPathsOf(node: unknown): string[] {
+  const paths: string[] = [];
+  const walk = (value: unknown, inElement: boolean): void => {
+    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
+    if (typeof value !== "object" || value === null) return;
+    const source = value as Record<string, unknown>;
+    for (const [key, child] of Object.entries(source)) {
+      if (!inElement && (key === "property" || key === "path") && typeof child === "string") paths.push(child);
+      else walk(child, inElement || (source.type === "any" && key === "predicate"));
+    }
+  };
+  walk(node, false);
+  return paths;
+}
+
+/** A MySQL index whose expression parts can only be rebuilt from its declaration, which isn't registered. */
+function refuseRebuild(model: string, index: string, change: string): never {
+  throw new Error(
+    `Can't ${change} on "${model}" on MySQL: the index "${index}" has key parts over it that have to be rebuilt, and only its declaration ` +
+      `says what they are — MySQL's catalog keeps such an expression in a form that can't be read back exactly. Define the model ` +
+      `with its indexes on this RepositoryManager before running the migration.`
+  );
 }
 
 /** A statement that changes rows rather than the schema — one a transaction can hold, even on MySQL. */
@@ -1166,4 +1790,33 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
   // Anchored to the end: the message also quotes the duplicate *value*, which could itself contain
   // "for key 'PRIMARY'" and pass a secondary-key clash off as a uuid race.
   return errno === 1062 && /for key '(?:[^']*\.)?PRIMARY'$/.test(String(message));
+}
+
+/** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
+function withoutCollation(dialect: SqlDialect): SqlDialect {
+  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
+}
+
+function byCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * A filter that matches at least what `node` matches, without value-expression comparisons (`expr`):
+ * each is widened to "all", and so is a `not` or an `any` around one (narrowing it would drop rows).
+ */
+function withoutValueExpressions(node: ExpressionNode): ExpressionNode {
+  const hasExpr = (n: ExpressionNode): boolean =>
+    n.type === "expr" ||
+    ((n.type === "and" || n.type === "or") && n.expressions.some(hasExpr)) ||
+    ((n.type === "not") && hasExpr(n.expression)) ||
+    (n.type === "any" && hasExpr(n.predicate));
+  if (!hasExpr(node)) return node;
+  switch (node.type) {
+    case "and":
+    case "or":
+      return { ...node, expressions: node.expressions.map(withoutValueExpressions) };
+    default:
+      return { type: "all" };
+  }
 }

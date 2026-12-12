@@ -8,13 +8,16 @@ import type {
   PersistResult,
   PersistedChange,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { scan } from "../util/scan.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySets } from "../util/unique.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
+import type { PatchOp } from "../../core/Backend.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 
 // Re-exported so existing importers (`backends/index.ts` and consumers) are unaffected by the move.
 export { UniqueConstraintError } from "../util/unique.ts";
@@ -44,8 +47,11 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   readonly capabilities = CAPABILITIES;
 
   private readonly store = new Map<string, Map<Uuid, JsonObject>>();
-  /** Per model, the field-tuples that must be unique (single-field hints + compound `unique` indexes). */
-  private readonly uniqueKeys = new Map<string, string[][]>();
+  /**
+   * Per model, the keys that must be unique (single-field hints + compound `unique` indexes), each with
+   * its partial-index predicate: a record outside it holds no key.
+   */
+  private readonly uniqueKeys = new Map<string, UniqueKeySpec[]>();
   private readonly indexSpecs = new Map<string, IndexSpec[]>();
   /** Live value→uuid index per unique key-set (`uniqueIndex[model][keySetIndex]`), maintained on
    *  persist so `checkUnique` is an O(batch) lookup instead of an O(store) rescan every flush. */
@@ -61,14 +67,14 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
 
   registerModel(model: string, indexes: IndexSpec[]): void {
     this.indexSpecs.set(model, indexes);
-    const keys = uniqueKeySets(indexes);
+    const keys = uniqueKeySpecs(indexes);
     this.uniqueKeys.set(model, keys);
     // (Re)build the value→uuid index from whatever is already stored (usually empty at define time).
     const perKeySet = new Map<number, Map<string, Uuid>>();
     keys.forEach((_, ki) => perKeySet.set(ki, new Map()));
     for (const [uuid, record] of this.modelStore(model)) {
-      keys.forEach((fields, ki) => {
-        const key = uniqueKey(record, fields);
+      keys.forEach((spec, ki) => {
+        const key = uniqueKey(record, spec);
         if (key !== null) perKeySet.get(ki)!.set(key, uuid);
       });
     }
@@ -116,9 +122,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     // Enforce unique constraints *before* mutating the store, so a violation leaves it untouched.
     this.checkUnique(saved, removed);
 
-    // Update the unique index in two passes so a value *swap* between two records in one batch is
-    // handled: drop every touched record's OLD key first (read from the store before it's mutated),
-    // then add the saved records' NEW keys after.
+    // Update the unique index in two passes: drop every touched record's OLD key first (read from the
+    // store before it's mutated), then add the saved records' NEW keys after.
     for (const change of [...saved, ...removed]) this.removeFromUniqueIndex(change.model, String(change.record.uuid));
 
     for (const change of saved) {
@@ -162,9 +167,49 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     return kept;
   }
 
+  /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where`, as one step: the records are found, patched
+   * (`applyPatch`), checked against the unique keys and written without yielding, so no other write
+   * lands in between — concurrent `inc`s all count, and a `where` guard admits one writer. Returns the
+   * number of records patched.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+    const matched = scan([...this.modelStore(model).values()], { model, where, order: [], paging: { start: 0 } });
+    const saved: PersistedChange[] = matched.map((stored) => {
+      const record = clone(stored);
+      applyPatch(record, ops);
+      return { model, record };
+    });
+    if (saved.length === 0) return 0;
+    this.checkUnique(saved, []);
+    for (const change of saved) this.removeFromUniqueIndex(model, String(change.record.uuid));
+    for (const change of saved) this.modelStore(model).set(change.record.uuid as Uuid, clone(change.record));
+    for (const change of saved) this.addToUniqueIndex(model, change.record);
+    for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
+    return saved.length;
+  }
+
   discardPending(): void {
     this.saveQueue = [];
     this.removeQueue = [];
+  }
+
+  takePending(): PendingQueue {
+    const taken = { saves: this.saveQueue, removes: this.removeQueue };
+    this.saveQueue = [];
+    this.removeQueue = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saveQueue = [...saves, ...this.saveQueue];
+    this.removeQueue = [...removes, ...this.removeQueue];
   }
 
   /** Check-and-claim in one synchronous step, so no other caller in this process can interleave. */
@@ -197,9 +242,17 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   /**
    * Validate the batch's unique constraints against the store and against itself, throwing on the
    * first conflict. A key with any null/absent component is not enforced (NULLs distinct, like a plain
-   * SQL unique index); a save whose uuid matches an existing record updates it (no self-conflict).
+   * SQL unique index), nor is one on a record outside its partial index's `where`; a save whose uuid
+   * matches an existing record updates it (no self-conflict).
    */
-  private checkUnique(saved: PersistedChange[], removed: PersistedChange[]): void {
+  /**
+   * Hold a batch to its unique indexes as every store does: its saves are written in the order they were
+   * queued, each against the records as they stand after the saves before it, and its removals only after
+   * all of them. So a save may take a value an earlier save of the batch gave up, but not one a later
+   * save gives up (a swap of two records' values, or a removal freeing one for a save, is refused): a
+   * store's unique index checks each write as it lands (MIG-2).
+   */
+  private checkUnique(saved: PersistedChange[], _removed: PersistedChange[]): void {
     const byModel = new Map<string, PersistedChange[]>();
     for (const change of saved) {
       const list = byModel.get(change.model);
@@ -210,38 +263,42 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       const keySets = this.uniqueKeys.get(model);
       if (!keySets || keySets.length === 0) continue;
       const index = this.uniqueIndex.get(model)!;
-      // Records this batch rewrites or removes are freeing their old value, so an existing index entry
-      // owned by one of them isn't a real conflict.
-      const freed = new Set(changes.map((c) => String(c.record.uuid)));
-      for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
-      keySets.forEach((fields, ki) => {
+      const store = this.modelStore(model);
+      keySets.forEach((spec, ki) => {
         const stored = index.get(ki)!; // key → uuid for records already in the store
-        const seen = new Map<string, Uuid>(); // key → uuid within this batch
+        const owners = new Map<string, Uuid | null>(); // key → uuid as the batch has left it (null: given up)
+        const holding = new Map<Uuid, string | null>(); // uuid → the key it holds as the batch has left it
+        const ownerOf = (key: string) => (owners.has(key) ? owners.get(key)! : stored.get(key));
+        const keyOf = (uuid: Uuid): string | null => {
+          if (holding.has(uuid)) return holding.get(uuid)!;
+          const before = store.get(uuid);
+          return before ? uniqueKey(before, spec) : null;
+        };
         for (const change of changes) {
-          const key = uniqueKey(change.record, fields);
-          if (key === null) continue;
           const uuid = String(change.record.uuid);
-          const owner = stored.get(key);
-          if (owner !== undefined && owner !== uuid && !freed.has(owner)) {
-            throw new UniqueConstraintError(model, fields);
-          }
-          const batchOwner = seen.get(key);
-          if (batchOwner !== undefined && batchOwner !== uuid) {
-            throw new UniqueConstraintError(model, fields);
-          }
-          seen.set(key, uuid);
+          const old = keyOf(uuid);
+          if (old !== null) owners.set(old, null);
+          const key = uniqueKey(change.record, spec);
+          holding.set(uuid, key);
+          if (key === null) continue;
+          const owner = ownerOf(key);
+          if (owner !== undefined && owner !== null && owner !== uuid) throw new UniqueConstraintError(model, spec.fields);
+          owners.set(key, uuid);
         }
       });
     }
   }
 
-  /** Drop a record's current index entries (read from the store before it is mutated/removed). */
+  /**
+   * Drop a record's current index entries (read from the store before it is mutated/removed). A record
+   * moving out of a partial index's `where` frees its key here: its new version adds none back.
+   */
   private removeFromUniqueIndex(model: string, uuid: Uuid): void {
     const index = this.uniqueIndex.get(model);
     const old = this.modelStore(model).get(uuid);
     if (!index || !old) return;
-    this.uniqueKeys.get(model)!.forEach((fields, ki) => {
-      const key = uniqueKey(old, fields);
+    this.uniqueKeys.get(model)!.forEach((spec, ki) => {
+      const key = uniqueKey(old, spec);
       const map = index.get(ki)!;
       if (key !== null && map.get(key) === uuid) map.delete(key); // only if still ours
     });
@@ -252,8 +309,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     const index = this.uniqueIndex.get(model);
     if (!index) return;
     const uuid = String(record.uuid);
-    this.uniqueKeys.get(model)!.forEach((fields, ki) => {
-      const key = uniqueKey(record, fields);
+    this.uniqueKeys.get(model)!.forEach((spec, ki) => {
+      const key = uniqueKey(record, spec);
       if (key !== null) index.get(ki)!.set(key, uuid);
     });
   }

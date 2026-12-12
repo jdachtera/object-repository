@@ -8,7 +8,7 @@ import type {
   PersistResult,
   PersistedChange,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator } from "../../core/QueryPlan.ts";
@@ -18,7 +18,12 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
+import type { PatchOp } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeyValue, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 const CAPABILITIES: Capabilities = {
   indexes: true,
@@ -41,14 +46,14 @@ function nameList(list: DOMStringList): string[] {
  * holds the database open at the previous version. IndexedDB fires `blocked` and then simply waits, so
  * without this the open request never settles and every awaiting read/write hangs forever.
  */
-export class SchemaUpgradeBlockedError extends Error {
+export class SchemaUpgradeBlockedError extends ObjectRepositoryError {
   constructor(
     readonly database: string,
     readonly version: number | undefined
   ) {
     super(
       `Upgrading IndexedDB database "${database}"${version === undefined ? "" : ` to version ${version}`} is blocked by another open connection. Close other tabs using this database and retry.`
-    );
+    , "SCHEMA_UPGRADE_BLOCKED");
     this.name = "SchemaUpgradeBlockedError";
   }
 }
@@ -175,14 +180,12 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const node = plan.where;
     const indexed = this.indexedProperties(plan.model);
     if (node.type === "compare" && indexed.has(node.property)) {
-      const range = rangeFor(node.comparator, node.value as IDBValidKey, this.keyRange);
+      const range = exactRangeFor(node.comparator, node.value, this.keyRange);
       return range ? { index: indexName(node.property), range } : null;
     }
     if (node.type === "between" && indexed.has(node.property)) {
-      return {
-        index: indexName(node.property),
-        range: this.keyRange.bound(node.lowerEnd as IDBValidKey, node.upperEnd as IDBValidKey, false, false)
-      };
+      const range = exactBoundRange(node.lowerEnd, node.upperEnd, this.keyRange);
+      return range ? { index: indexName(node.property), range } : null;
     }
     return null;
   }
@@ -216,6 +219,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
+        // Only a batch a unique index has to be checked for in JS awaits anything before its writes are issued.
+        if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);
         }
@@ -253,6 +258,83 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return { saved, removed };
   }
 
+  /**
+   * Enforce in JS the unique keys IndexedDB can't: a partial unique index's (IndexedDB has no partial index,
+   * so it is built non-unique, `nativeUnique`), and a full unique index's for a record whose key isn't a
+   * valid IndexedDB key — a boolean, or an array holding one, a null or an object — which IndexedDB leaves
+   * out of the index altogether (L6). Checked inside the batch's own readwrite transaction, which IndexedDB
+   * serializes against every other writer of these stores, so nothing can claim the key in between.
+   *
+   * As every store writes a batch (and the reference checks it): its saves in the order they were queued,
+   * each against the records as the saves before it left them, its removals after all of them. A key is
+   * held only by a record the index's predicate matches (`uniqueKey`). On a conflict the transaction is
+   * aborted (nothing written) and `UniqueConstraintError` thrown.
+   */
+  private async checkUniqueInJs(tx: IDBTransaction, saved: PersistedChange[]): Promise<void> {
+    for (const model of unique(saved.map((change) => change.model))) {
+      const changes = saved.filter((change) => change.model === model);
+      const store = tx.objectStore(model);
+      let everyRecord: JsonObject[] | undefined;
+      const before = new Map<string, JsonObject | undefined>();
+      const stored = async (uuid: string): Promise<JsonObject | undefined> => {
+        if (!before.has(uuid)) before.set(uuid, await requestResult<JsonObject | undefined>(store.get(uuid)));
+        return before.get(uuid);
+      };
+      for (const index of this.uniqueIndexes(model)) {
+        const native = nativeUnique(index);
+        const spec: UniqueKeySpec = { fields: index.fields.map((field) => field.path), where: uniqueScope(index) };
+        const valuesOf = (record: JsonObject) => spec.fields.map((field) => uniqueKeyValue(record, field));
+        // A native unique index checks a valid key itself; here, only what it can't.
+        const checked = (record: JsonObject) => !native || !valuesOf(record).every(isValidKey);
+        if (!changes.some((change) => checked(change.record))) continue;
+        const owners = new Map<string, string | null>(); // key → uuid as the batch has left it (null: given up)
+        const holding = new Map<string, string | null>(); // uuid → the key it holds as the batch has left it
+        const ownerInStore = async (record: JsonObject, key: string): Promise<string | undefined> => {
+          // The stored records holding the same values: through the native index where they are valid
+          // IndexedDB keys, else by reading the store.
+          const values = valuesOf(record);
+          const candidates =
+            values.every(isValidKey) && store.indexNames.contains(index.name)
+              ? await requestResult<JsonObject[]>(store.index(index.name).getAll((values.length === 1 ? values[0] : values) as IDBValidKey))
+              : (everyRecord ??= await requestResult<JsonObject[]>(store.getAll()));
+          return candidates.find((candidate) => uniqueKey(candidate, spec) === key)?.uuid as string | undefined;
+        };
+        for (const change of changes) {
+          const uuid = String(change.record.uuid);
+          const previous = holding.has(uuid) ? holding.get(uuid)! : await stored(uuid).then((record) => (record ? uniqueKey(record, spec) : null));
+          if (previous !== null) owners.set(previous, null);
+          const key = uniqueKey(change.record, spec);
+          holding.set(uuid, key);
+          if (key === null) continue;
+          if (checked(change.record)) {
+            const owner = owners.has(key) ? owners.get(key) : await ownerInStore(change.record, key);
+            if (owner !== undefined && owner !== null && owner !== uuid) {
+              tx.abort();
+              throw new UniqueConstraintError(model, spec.fields);
+            }
+          }
+          owners.set(key, uuid);
+        }
+      }
+    }
+  }
+
+  /** Whether a saved record has a unique key IndexedDB can't check itself (`checkUniqueInJs`). */
+  private needsUniqueCheck(change: PersistedChange): boolean {
+    // A full unique index needs it only for a key it can't hold: one with a value (not null or absent,
+    // which hold no key) that isn't a valid IndexedDB key.
+    return this.uniqueIndexes(change.model).some((index) => {
+      if (!nativeUnique(index)) return true;
+      const spec: UniqueKeySpec = { fields: index.fields.map((field) => field.path), where: uniqueScope(index) };
+      return uniqueKey(change.record, spec) !== null && !index.fields.every((field) => isValidKey(uniqueKeyValue(change.record, field.path)));
+    });
+  }
+
+  /** A model's unique indexes (not a Mongo-only text/TTL index). */
+  private uniqueIndexes(model: string): IndexSpec[] {
+    return (this.models.get(model) ?? []).filter((index) => index.unique && !index.text && index.ttlSeconds === undefined && index.fields.length > 0);
+  }
+
   /** Read and claim inside one readwrite transaction, which IndexedDB serializes against every other. */
   async acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
     const db = await this.ensureOpen(model);
@@ -287,9 +369,54 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return { rows: 0 };
   }
 
+  /** Patch one record (see `patchMany`); a uuid that names none patches nothing. */
+  async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, ctx: Context): Promise<void> {
+    await this.patchMany(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+  }
+
+  /**
+   * Apply `ops` to every record matching `where` inside one readwrite transaction: IndexedDB runs
+   * readwrite transactions over a store one at a time, so the records read here can't change before
+   * they are written back — concurrent `inc`s all count, and a `where` guard admits one writer. The ops
+   * are applied as the reference applies them (`applyPatch`). Returns the number of records patched.
+   */
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+    const db = await this.ensureOpen(model);
+    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    const hint = parse(where).compile(new IndexHintVisitor(this.indexedProperties(model), this.keyRange));
+    const tx = db.transaction(model, "readwrite");
+    const store = tx.objectStore(model);
+    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
+    const candidates = await requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+    const saved: PersistedChange[] = scan(candidates, plan).map((record) => {
+      applyPatch(record, ops);
+      return { model, record };
+    });
+    if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
+    for (const change of saved) store.put(change.record);
+    await transactionDone(tx);
+    for (const change of saved) {
+      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: structuredClone(change.record) });
+    }
+    return saved.length;
+  }
+
   discardPending(): void {
     this.saveQueue = [];
     this.removeQueue = [];
+  }
+
+  takePending(): PendingQueue {
+    const taken = { saves: this.saveQueue, removes: this.removeQueue };
+    this.saveQueue = [];
+    this.removeQueue = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saveQueue = [...saves, ...this.saveQueue];
+    this.removeQueue = [...removes, ...this.removeQueue];
   }
 
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {
@@ -353,7 +480,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
         // A definition changed under the same name (`unique` switched on) counts as missing, so the
         // index is rebuilt rather than left enforcing the old definition.
-        const signature = indexSignature(indexKeyPath(index), index.unique ?? false);
+        const signature = indexSignature(indexKeyPath(index), nativeUnique(index));
         if (this.unbuildable.has(`${model}\0${index.name}\0${signature}`)) continue;
         if (present?.get(index.name) !== signature) return false;
       }
@@ -465,7 +592,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           for (const index of indexes) {
             if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
             const keyPath = indexKeyPath(index);
-            const signature = indexSignature(keyPath, index.unique ?? false);
+            const signature = indexSignature(keyPath, nativeUnique(index));
             const key = `${model}\0${index.name}\0${signature}`;
             if (this.unbuildable.has(key)) continue; // failed before: leave whatever is there alone
             if (store.indexNames.contains(index.name)) {
@@ -473,9 +600,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
               if (indexSignature(existing.keyPath, existing.unique) === signature) continue;
               store.deleteIndex(index.name); // redefined under the same name: rebuild it
             }
-            store.createIndex(index.name, keyPath, { unique: index.unique ?? false });
+            store.createIndex(index.name, keyPath, { unique: nativeUnique(index) });
             // A new store is empty, so its unique indexes can't be what failed.
-            if (index.unique && !created) attempted.push({ key, model, name: index.name, keyPath });
+            if (nativeUnique(index) && !created) attempted.push({ key, model, name: index.name, keyPath });
           }
         }
       };
@@ -554,16 +681,14 @@ class IndexHintVisitor implements ExpressionVisitor<IndexHint | null> {
 
   compare(property: string, comparator: Comparator, value: JsonValue): IndexHint | null {
     if (!this.indexed.has(property)) return null;
-    const range = rangeFor(comparator, value as IDBValidKey, this.keyRange);
+    const range = rangeFor(comparator, value, this.keyRange);
     return range ? { index: indexName(property), range } : null;
   }
 
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): IndexHint | null {
     if (!this.indexed.has(property)) return null;
-    return {
-      index: indexName(property),
-      range: this.keyRange.bound(lowerEnd as IDBValidKey, upperEnd as IDBValidKey, false, false)
-    };
+    const range = boundRange(lowerEnd, upperEnd, this.keyRange);
+    return range ? { index: indexName(property), range } : null;
   }
 
   // `in`/`contains`/`or`/`not`/`expr` aren't a single contiguous range — fall back to a scan.
@@ -615,11 +740,43 @@ function indexName(property: string): string | null {
   return property === "uuid" ? null : property;
 }
 
+/**
+ * Whether an index range bounded by `value` selects what the reference does. IndexedDB orders string
+ * keys by UTF-16 code unit, the reference (like every other store) by code point; the two orders agree
+ * against a bound with no code unit at or above 0xD800 (surrogates and U+E000–U+FFFF), so a bound with
+ * one gets no index range — the store is scanned and `scan()` filters it exactly.
+ */
+function orderedLikeTheReference(value: unknown): boolean {
+  return typeof value !== "string" || !/[\uD800-\uFFFF]/.test(value);
+}
+
+/**
+ * Whether IndexedDB can use `value` as a key: a string, a number other than NaN, a Date, or an array of
+ * keys. Anything else — a boolean, null, an object — is not one: an index leaves out every record whose
+ * value at its key path isn't a key, and `IDBKeyRange` refuses one with a DataError.
+ */
+function isValidKey(value: unknown): value is IDBValidKey {
+  return (
+    typeof value === "string" ||
+    (typeof value === "number" && !Number.isNaN(value)) ||
+    value instanceof Date ||
+    (Array.isArray(value) && value.every(isValidKey))
+  );
+}
+
+/**
+ * The index range a comparison against `value` reads, or `null` (no push-down: the query scans the store
+ * and `count()` counts in memory). A comparand that isn't a key declines, `eq("seen", false)` on an
+ * indexed boolean say: the index holds no record with a boolean there, so it can't serve the query, and
+ * building the range would throw.
+ */
 function rangeFor(
   comparator: Comparator,
-  value: IDBValidKey,
+  value: JsonValue,
   keyRange: typeof IDBKeyRange
 ): IDBKeyRange | null {
+  if (!isValidKey(value)) return null;
+  if (comparator !== "=" && !orderedLikeTheReference(value)) return null;
   switch (comparator) {
     case "=":
       return keyRange.only(value);
@@ -633,6 +790,50 @@ function rangeFor(
       return keyRange.upperBound(value, false);
     case "!=":
       return null; // not a contiguous range
+  }
+}
+
+/**
+ * `rangeFor`, clamped to the comparand's own type, or `null`, for `count()`, which takes a covered range
+ * as the exact answer where `query()` re-filters it. Key order is Number < Date < String < Array, so an
+ * unclamped `gt(v, 5)` also counts every string and array, and `lt(v, "b")` every number, on an indexed
+ * field holding several types; the reference treats a cross-type comparison as false. Only a number or
+ * string comparand is covered (equality is exact for any key).
+ */
+function exactRangeFor(comparator: Comparator, value: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  const range = rangeFor(comparator, value, keyRange);
+  if (!range || comparator === "=") return range;
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const [low, high] = typeClass(value);
+  const open = comparator === ">" || comparator === "<";
+  return comparator === ">" || comparator === ">="
+    ? keyRange.bound(value, high, open, typeof value === "string")
+    : keyRange.bound(low, value, false, open);
+}
+
+/** `boundRange`, clamped as `exactRangeFor` is: both ends must be numbers, or both strings. */
+function exactBoundRange(lowerEnd: JsonValue, upperEnd: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  const range = boundRange(lowerEnd, upperEnd, keyRange);
+  return range && typeof lowerEnd === typeof upperEnd && (typeof lowerEnd === "number" || typeof lowerEnd === "string") ? range : null;
+}
+
+/** The lowest and highest key of a number's or string's type class (the first Array key, `[]`, is just past strings). */
+function typeClass(value: number | string): [low: number | string, high: number | unknown[]] {
+  return typeof value === "number" ? [-Infinity, Infinity] : ["", []];
+}
+
+/**
+ * The inclusive range `between` reads, or `null` (no push-down) when an end isn't a key (see `rangeFor`)
+ * or the range is empty: `bound` refuses a lower end above the upper one with a DataError, where the
+ * reference just matches nothing — and a scan then finds nothing.
+ */
+function boundRange(lowerEnd: JsonValue, upperEnd: JsonValue, keyRange: typeof IDBKeyRange): IDBKeyRange | null {
+  if (!isValidKey(lowerEnd) || !isValidKey(upperEnd)) return null;
+  if (!orderedLikeTheReference(lowerEnd) || !orderedLikeTheReference(upperEnd)) return null;
+  try {
+    return keyRange.bound(lowerEnd, upperEnd, false, false);
+  } catch {
+    return null; // both ends are keys, so the only refusal left is lower > upper: an empty range
   }
 }
 
@@ -662,6 +863,17 @@ function indexKeyPath(index: IndexSpec): string | string[] {
   return index.fields.length === 1 ? index.fields[0]!.path : index.fields.map((field) => field.path);
 }
 
+/**
+ * Whether IndexedDB enforces the index's uniqueness itself. Not for a partial unique index (one with a
+ * `where` that does more than test a key field's presence, `uniqueScope`): IndexedDB has no partial
+ * index, and a native unique one would refuse the records the predicate leaves out. That one is built
+ * non-unique, and `persist` checks its key (`checkUniqueInJs`). An index built unique by an earlier
+ * release is rebuilt non-unique on the next open, since its signature differs.
+ */
+function nativeUnique(index: IndexSpec): boolean {
+  return !!index.unique && uniqueScope(index) === undefined;
+}
+
 /** What makes two index definitions the same index: the key path and uniqueness. */
 function indexSignature(keyPath: string | string[], unique: boolean): string {
   return `${JSON.stringify(keyPath)}|${unique ? "unique" : ""}`;
@@ -673,9 +885,7 @@ function indexSignature(keyPath: string | string[], unique: boolean): string {
  */
 function indexKeyOf(record: JsonObject, keyPath: string | string[]): string | undefined {
   const at = (path: string): unknown => path.split(".").reduce<unknown>((value, part) => (value as Record<string, unknown> | undefined)?.[part], record);
-  const valid = (value: unknown): boolean =>
-    typeof value === "string" || (typeof value === "number" && !Number.isNaN(value)) || value instanceof Date || (Array.isArray(value) && value.every(valid));
   const values = Array.isArray(keyPath) ? keyPath.map(at) : [at(keyPath)];
-  if (!values.every(valid)) return undefined;
+  if (!values.every(isValidKey)) return undefined;
   return JSON.stringify(values);
 }

@@ -78,9 +78,10 @@ describe("array element matching — Mongo compilation", () => {
 });
 
 describe("Mongo compilation — cross-backend edge parity", () => {
-  it("null equality targets the BSON null type only (never a missing field)", () => {
-    expect(compileMongoFilter(eq("x", null).serialize())).toEqual({ x: { $type: "null" } });
-    expect(compileMongoFilter(neq("x", null).serialize())).toEqual({ x: { $not: { $type: "null" } } });
+  it("null equality targets the BSON null type only (never a missing field, nor an array holding a null)", () => {
+    const storedNull = { x: { $type: "null", $not: { $type: "array" } } };
+    expect(compileMongoFilter(eq("x", null).serialize())).toEqual(storedNull);
+    expect(compileMongoFilter(neq("x", null).serialize())).toEqual({ $nor: [storedNull] });
   });
 
   it("division guards a zero divisor and coerces null operands (no aggregation abort)", () => {

@@ -25,7 +25,7 @@ import { MongoBackend } from "../../dist/backends/mongo/index.js";
 import { PostgresBackend } from "../../dist/backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../../dist/backends/sql/MySqlBackend.js";
 import { InMemorySyncTarget } from "../../dist/sync/index.js";
-import { BackendAdapter, createRequestListener, attachWebSocketServer } from "../../dist/transport/index.js";
+import { BackendAdapter, createRequestListener, attachWebSocketServer } from "../../dist/transport/server.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ctx = SYSTEM_CONTEXT;
@@ -73,7 +73,7 @@ async function makeBackend(label) {
     case "mysql": {
       const url = process.env.MYSQL_URL;
       if (!url) throw new Error("--db=mysql requires MYSQL_URL (e.g. mysql://user:pass@host:3306/db)");
-      const mysql = await import("mysql2/promise"); // requires `npm i mysql2`
+      const mysql = await import("mysql2/promise"); // a devDependency here; an app using MySqlBackend installs mysql2 itself
       return new MySqlBackend(mysql.createPool(url));
     }
     default:
@@ -109,7 +109,7 @@ let cloud = new InMemorySyncTarget();
 const COUNTRIES = ["US", "DE", "FR", "GB", "JP", "BR"];
 const N = Number(process.env.N ?? 50_000);
 const statsStore = await makeBackend("stats").catch(onStoreError);
-await seedStats(statsStore, N); // ready before we listen, so the first query sees a full table
+const statsModels = await seedStats(statsStore, N); // ready before we listen, so the first query sees a full table
 
 function onStoreError(err) {
   console.error(`\n  Could not start the "${DB}" store: ${err?.message ?? err}`);
@@ -119,13 +119,15 @@ function onStoreError(err) {
   }
   process.exit(1);
 }
-const ormListener = createRequestListener(new BackendAdapter(statsStore), {
+const ormListener = createRequestListener(new BackendAdapter({ backend: statsStore, models: statsModels, maxRows: Infinity /* the "naive" button pulls every row on purpose */ }), {
   rpcPath: "/api/orm/rpc",
   changesPath: "/api/orm/changes"
 });
 
 // ── Realtime chat: the same selected store behind a WebSocket adapter (attached below) ─────────
 const chatStore = await makeBackend("chat").catch(onStoreError);
+const chatModels = new RepositoryManager({ backend: chatStore });
+chatModels.define({ name: "Message", timestamps: true, properties: { room: text(), author: text(), body: text() } });
 
 function argOf(flag) {
   const i = process.argv.indexOf(flag);
@@ -134,7 +136,7 @@ function argOf(flag) {
   return eq ? eq.slice(flag.length + 1) : undefined;
 }
 
-function seedStats(store, n) {
+async function seedStats(store, n) {
   const mgr = new RepositoryManager({ backend: store });
   const events = mgr.define({ name: "Event", properties: { country: text({ index: true }), amount: integer(), ts: date() } });
   let s = 42 >>> 0;
@@ -145,7 +147,8 @@ function seedStats(store, n) {
     const yr = 2022 + Math.floor(rand() * 3);
     events.save(events.createInstance({ country, amount, ts: new Date(Date.UTC(yr, Math.floor(rand() * 12), 1)) }));
   }
-  return events.persist();
+  await events.persist();
+  return mgr;
 }
 
 const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".map": "application/json" };
@@ -220,7 +223,7 @@ const server = createServer(async (req, res) => {
 });
 
 // Realtime chat over WebSocket, sharing the HTTP server's port.
-attachWebSocketServer(new WebSocketServer({ server, path: "/ws/chat" }), new BackendAdapter(chatStore));
+attachWebSocketServer(new WebSocketServer({ server, path: "/ws/chat" }), new BackendAdapter({ backend: chatStore, models: chatModels }));
 
 server.listen(PORT, () => {
   console.log(`\n  ORM web demos →  http://localhost:${PORT}   (server store: ${DB})\n`);

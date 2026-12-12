@@ -15,6 +15,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, array, date } from "../properties/factories.js";
 import { eq, gt, exists, size, inList, mul, field, year, startsWith } from "../expressions/index.js";
 import { inc, push, pull, set } from "../repository/patch.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 
 let server: MongoMemoryServer | undefined;
 let client: MongoClient | undefined;
@@ -31,6 +32,8 @@ beforeAll(async () => {
     client = new MongoClient(url);
     await client.connect();
     db = client.db("orm_integration");
+    // Each run starts empty: the counts below would otherwise grow with every run.
+    await db.dropDatabase();
   } catch (error) {
       requireLiveDb(error);
     db = undefined; // no server reachable → skip the suite
@@ -132,9 +135,45 @@ describe("MongoBackend against a real mongod", () => {
     expect(fav!.userId).toBe(user.uuid);
   });
 
+  it("upserts an insert half holding the uuid, the match's fields and a field set also writes", async (ctx) => {
+    if (!db) return ctx.skip();
+    const backend = new MongoBackend(db as unknown as MongoDatabase, objectIdIdentity(ObjectId as never));
+    const id = new ObjectId().toString();
+    const byKey = eq("key", "a").serialize();
+    // The insert half may be the whole new record: its uuid (stored as _id), the match's equality field,
+    // and `hits`, which `set` writes too — the server refuses one path under $set and $setOnInsert.
+    await backend.upsert("ups_a", byKey, { hits: 5 }, { uuid: id, key: "a", hits: 0, label: "x" }, SYSTEM_CONTEXT);
+    // Another call brings another uuid: an update keeps the stored one, and only `set` applies.
+    await backend.upsert("ups_a", byKey, { hits: 6 }, { uuid: new ObjectId().toString(), key: "a", hits: 0, label: "q" }, SYSTEM_CONTEXT);
+    // Matched by uuid itself: the filter's _id and the insert half's are the same value.
+    const other = new ObjectId().toString();
+    await backend.upsert("ups_a", eq("uuid", other).serialize(), { hits: 1, label: "y" }, { uuid: other, key: "b", hits: 0, label: "z" }, SYSTEM_CONTEXT);
+    const docs = await db.collection("ups_a").find({}, { sort: { key: 1 } }).toArray();
+    expect(docs.map((doc) => [String(doc._id), doc.key, doc.hits, doc.label])).toEqual([
+      [id, "a", 6, "x"],
+      [other, "b", 1, "y"]
+    ]);
+  });
+
+  it("pages over a sort holding uuid with ObjectId keys: the _id sort keeps its first direction", async (ctx) => {
+    if (!db) return ctx.skip();
+    const members = orm(objectIdIdentity(ObjectId as never)).define({ name: "member_a", properties: { email: text() } });
+    for (let i = 1; i <= 5; i++) members.save(members.createInstance({ email: `m${i}` })); // ObjectIds ascend
+    await members.persist();
+    const seen: string[] = [];
+    let page = await members.all().sort("uuid", true).page({ limit: 2 }); // page() appends uuid ASC
+    seen.push(...page.items.map((member) => member.email));
+    while (page.hasMore) {
+      page = await members.all().sort("uuid", true).page({ limit: 2, after: page.nextCursor });
+      seen.push(...page.items.map((member) => member.email));
+    }
+    expect(seen).toEqual(["m5", "m4", "m3", "m2", "m1"]);
+  });
+
   it("creates declared indexes (unique enforced, TTL/text/partial accepted)", async (ctx) => {
     if (!db) return ctx.skip();
-    orm().define({
+    const manager = orm();
+    manager.define({
       name: "doc_a",
       properties: { a: text(), b: text(), title: text(), createdAt: date() },
       indexes: [
@@ -145,25 +184,17 @@ describe("MongoBackend against a real mongod", () => {
       ]
     });
 
-    // poll until the fire-and-forget createIndex calls land. Until the first index is created the
-    // collection has no namespace, and mongod 8.x throws "ns does not exist" from listIndexes
-    // (older releases returned []); treat that as "not ready yet" and keep polling.
+    // define() starts building them; ready() settles once they are built.
+    await manager.ready();
     const collection = db.collection("doc_a");
-    const wanted = ["ab", "ttl", "search", "partial"];
-    let names: string[] = [];
-    for (let i = 0; i < 40 && !wanted.every((n) => names.includes(n)); i++) {
-      names = await collection
-        .listIndexes()
-        .toArray()
-        .then((ix) => ix.map((x) => x.name as string))
-        .catch(() => []);
-      if (!wanted.every((n) => names.includes(n))) await new Promise((r) => setTimeout(r, 50));
-    }
+    const names = (await collection.listIndexes().toArray()).map((ix) => ix.name as string);
     expect(names).toEqual(expect.arrayContaining(["ab", "ttl", "search", "partial"]));
 
     const indexes = await collection.listIndexes().toArray();
     expect(indexes.find((ix) => ix.name === "ab")!.unique).toBe(true);
     expect(indexes.find((ix) => ix.name === "ttl")!.expireAfterSeconds).toBe(3600);
+    // Over the BSON date copy of createdAt: Mongo's TTL monitor never expires by an epoch-ms number.
+    expect(indexes.find((ix) => ix.name === "ttl")!.key).toEqual({ "__ttl.createdAt": 1 });
     expect(indexes.find((ix) => ix.name === "search")!.key).toMatchObject({ _fts: "text" });
     expect(indexes.find((ix) => ix.name === "partial")!.partialFilterExpression).toEqual({ a: { $exists: true } });
 

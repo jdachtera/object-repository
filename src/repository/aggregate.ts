@@ -1,30 +1,30 @@
 /**
  * Aggregation primitives for the advanced-query surface (ARCHITECTURE.md §11).
  *
- * These define the *reference semantics* of each aggregate, computed in memory over a result set.
- * Per §11, a backend may later push an aggregate down (SQL `SUM`, Mongo `$group`); when it can't,
- * these run as the fallback — so the result is identical everywhere, only the performance differs.
+ * These describe each aggregate; what it *means* is defined once, by the reference reducer in
+ * `expressions/aggregateReduce.ts`. A backend pushes an aggregate down (SQL `SUM`, Mongo `$group`) when
+ * it can; otherwise the repository runs that reducer over the stored rows — so the result is
+ * identical everywhere, only the performance differs.
  */
 import { field, isValueExpr, type ValueExpr } from "../expressions/values.ts";
-import { reduceWithExpr } from "../expressions/aggregateReduce.ts";
 import type { AggregateOp } from "../core/QueryPlan.ts";
-import type { JsonObject } from "../core/types.ts";
 
 /**
- * A named reduction descriptor (ARCHITECTURE.md §11). It carries enough structure to be *pushed
- * down* (its `op` and serializable `value` expression) and to run as the in-memory *reference*
- * (`reduce`). The two faces stay in lock-step so a backend's `$group` / `GROUP BY` and the fallback
- * scan produce identical numbers.
+ * A named reduction descriptor (ARCHITECTURE.md §11): its `op` and serializable `value` expression,
+ * which a backend's `$group` / `GROUP BY` and the repository's in-memory reduction over the stored rows
+ * both evaluate — so they produce identical numbers. (It has no `reduce` of its own: reducing hydrated
+ * instances read a `Date` as a non-number and a codec'd field in its runtime form.)
  *
- * Null handling matches SQL/Mongo: non-numeric / missing values are ignored by sum/avg/min/max
- * (avg divides by the count of numeric values), and an empty — or all-null — input reduces to 0.
- * `count` counts rows regardless of value (like `COUNT(*)` / `$sum: 1`).
+ * Null handling is the reference's (`aggregateReduce.ts`), which every push-down holds to: non-numeric
+ * / missing values (text, booleans, null) are ignored by sum/avg/min/max (avg divides by the count of
+ * numeric values), and an empty — or all-null — input reduces to 0. `count` counts rows regardless of
+ * value (like `COUNT(*)` / `$sum: 1`).
  */
+// `T` is the model the `Aggregators<T>` factory checked the field names against.
 export interface AggregateExpr<T> {
   readonly op: AggregateOp;
   /** Value expression to reduce over; `undefined` for `count`. */
   readonly value?: ValueExpr;
-  reduce(rows: readonly T[]): number;
 }
 
 /** Keys of `T` whose value is a number — the only ones numeric aggregates accept. */
@@ -54,10 +54,7 @@ function asValueExpr(input: NumericInput<any> | AnyInput<any>): ValueExpr {
 }
 
 function makeExpr(op: AggregateOp, input?: NumericInput<any> | AnyInput<any>): AggregateExpr<any> {
-  const value = input === undefined ? undefined : asValueExpr(input);
-  // The reduction semantics are defined once in the expression layer (shared with the transport
-  // adapter's server-side push-down), so every path produces identical numbers.
-  return { op, value, reduce: (rows) => reduceWithExpr(op, value, rows as readonly JsonObject[]) };
+  return { op, value: input === undefined ? undefined : asValueExpr(input) };
 }
 
 /** Concrete aggregator factory (typed loosely; the public API re-types them per `T`). */

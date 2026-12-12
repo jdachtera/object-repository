@@ -21,15 +21,15 @@ const w = (expr: Expression, d: typeof PG | typeof MY, cols: ReadonlyMap<string,
 
 describe("nested-path push-down (JSON extraction over _extra)", () => {
   it("equality on an undeclared nested path, type-exact", () => {
-    expect(w(eq("address.city", "NYC"), PG)).toEqual({ sql: `("_extra"::jsonb #> '{address,city}') = ?::jsonb`, params: ['"NYC"'] });
-    expect(w(eq("meta.level", 2), PG)).toEqual({ sql: `("_extra"::jsonb #> '{meta,level}') = ?::jsonb`, params: ["2"] });
-    expect(w(eq("flags.active", true), PG)).toEqual({ sql: `("_extra"::jsonb #> '{flags,active}') = ?::jsonb`, params: ["true"] });
+    expect(w(eq("address.city", "NYC"), PG)).toEqual({ sql: `("_extra"::jsonb -> 'address' -> 'city') = ?::jsonb`, params: ['"NYC"'] });
+    expect(w(eq("meta.level", 2), PG)).toEqual({ sql: `("_extra"::jsonb -> 'meta' -> 'level') = ?::jsonb`, params: ["2"] });
+    expect(w(eq("flags.active", true), PG)).toEqual({ sql: `("_extra"::jsonb -> 'flags' -> 'active') = ?::jsonb`, params: ["true"] });
     expect(w(eq("address.city", "NYC"), MY)).toEqual({ sql: "JSON_EXTRACT(`_extra`, '$.address.city') = CAST(? AS JSON)", params: ['"NYC"'] });
   });
 
   it("$in on an undeclared nested path", () => {
     expect(w(inList("meta.tier", ["gold", "plat"]), PG)).toEqual({
-      sql: `("_extra"::jsonb #> '{meta,tier}') IN (?::jsonb, ?::jsonb)`,
+      sql: `("_extra"::jsonb -> 'meta' -> 'tier') IN (?::jsonb, ?::jsonb)`,
       params: ['"gold"', '"plat"']
     });
     expect(w(inList("meta.tier", ["gold"]), MY)).toEqual({ sql: "JSON_EXTRACT(`_extra`, '$.meta.tier') IN (CAST(? AS JSON))", params: ['"gold"'] });
@@ -37,7 +37,7 @@ describe("nested-path push-down (JSON extraction over _extra)", () => {
 
   it("composes inside AND with a top-level column", () => {
     expect(w(and(gt("age", 20), eq("address.city", "NYC")), PG)).toEqual({
-      sql: `("age" > ? AND ("_extra"::jsonb #> '{address,city}') = ?::jsonb)`,
+      sql: `("age" > ? AND ("_extra"::jsonb -> 'address' -> 'city') = ?::jsonb)`,
       params: [20, '"NYC"']
     });
   });

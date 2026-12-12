@@ -19,8 +19,8 @@
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.ts";
-import { isModelProbing, isSchemaAware } from "../core/Backend.ts";
-import { UniqueConstraintError, uniqueKey } from "../backends/util/unique.ts";
+import { isModelProbing, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
+import { UniqueConstraintError, uniqueKey, uniqueScope, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
@@ -387,9 +387,10 @@ async function reregister(
  * Refuse a unique index the data already violates, before any store tries to build it. Each store
  * fails differently on its own — a driver error naming its own index, an IndexedDB upgrade that has to
  * be undone, or (the in-memory reference) nothing at all — so the same migration would stop on one
- * store and quietly succeed on another. A key with a null or absent part isn't enforced, as in SQL.
- * The model is registered as it stands at this step first: read under another build's layout, a
- * columnar store wouldn't return the field at all.
+ * store and quietly succeed on another. A key with a null or absent part isn't enforced, as in SQL, nor
+ * is one on a row a partial index's `where` leaves out (as the reference reads it). The model is
+ * registered as it stands at this step first: read under another build's layout, a columnar store
+ * wouldn't return the field at all.
  */
 export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & { kind: "addIndex" }, options: ExecuteOptions): Promise<void> {
   if (isModelProbing(backend) && !(await backend.hasModel(op.model))) return;
@@ -397,13 +398,13 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
     const known = [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
     await reregister(backend, op.model, options, false, known);
   }
-  const fields = op.index.fields.map((field) => field.path);
+  const spec: UniqueKeySpec = { fields: op.index.fields.map((field) => field.path), where: uniqueScope(op.index) };
   const seen = new Set<string>();
   for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx)) {
     for (const row of page.rows) {
-      const key = uniqueKey(row, fields);
+      const key = uniqueKey(row, spec);
       if (key === null) continue;
-      if (seen.has(key)) throw new UniqueConstraintError(op.model, fields);
+      if (seen.has(key)) throw new UniqueConstraintError(op.model, spec.fields);
       seen.add(key);
     }
   }
@@ -411,7 +412,12 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
 
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {
   if (!isSchemaAware(backend)) return;
-  await backend.registerModel(model, indexes, fields);
+  try {
+    await backend.registerModel(model, indexes, fields);
+  } catch (error) {
+    // Provisioned, with something for the operator: the application's own registration reports it.
+    if (!isProvisionWarning(error)) throw error;
+  }
 }
 
 function report(options: ExecuteOptions, op: MigrationOp, rows: number): void {

@@ -4,6 +4,7 @@ import type {
   ChangeEvent,
   ChangeListener,
   CountingBackend,
+  FieldSpec,
   IndexSpec,
   InsertMode,
   LeasingBackend,
@@ -14,7 +15,7 @@ import type {
   PersistedChange,
   SchemaAwareBackend,
   Unsubscribe,
-  UpsertingBackend
+  UpsertingBackend, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, SortKey, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, TextMode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
@@ -24,11 +25,14 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment } from "../sql/valueSql.ts";
+import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "../sql/valueSql.ts";
+import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { parse } from "../../expressions/parse.ts";
 import { parseValue } from "../../expressions/values.ts";
-import { asciiLower } from "../../expressions/nodes.ts";
+import { asciiLower, Contains } from "../../expressions/nodes.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "./uniqueError.ts";
+import { inlineParams, sqlLiteral } from "../util/inlineSql.ts";
+import { uniqueScope } from "../util/unique.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
 export type Awaitable<T> = T | Promise<T>;
@@ -85,11 +89,20 @@ export interface SqliteBackendOptions {
 }
 type SqliteParam = string | number | bigint | null | Uint8Array;
 
+/** The clause a native write ends with, so it hands back the rows it wrote, as stored (`emitWritten`). */
+const RETURNING = "RETURNING uuid, data";
+
 const CAPABILITIES: Capabilities = {
   indexes: true,
   ranges: true,
   sortPushdown: true,
   joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
+  // One persist is atomic (BEGIN … COMMIT, or one D1 batch), and runs alone on the connection: every
+  // operation on an interactive driver queues on the backend's lock (`exclusive`), so nothing else
+  // shares its open transaction. There is deliberately no interactive `transaction()`: a user callback
+  // holding that lock across its own `await`s would make all other work wait, deadlocking the callback
+  // the moment it awaits work outside the transaction. `orm.transaction` batches here instead: each
+  // transaction gets a unit of work of its own and commits it as one flush.
   transactions: true,
   changeFeed: true,
   insertOnly: true
@@ -118,23 +131,47 @@ export class SQLiteBackend
   private readonly db: SqliteDatabase;
   private readonly tables = new Set<string>();
   private readonly uniqueIndexes = new Map<string, UniqueIndexInfo>();
+  /** Each registered model's declared fields and their stored-type tags (see `aggregate`). */
+  private readonly fieldTypes = new Map<string, Map<string, string>>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
 
   private readonly ensureSchema: boolean;
+  /** The tail of the queue of operations on the connection (`exclusive`). */
+  private lock: Promise<unknown> = Promise.resolve();
 
   constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {
     this.db = database;
     this.ensureSchema = options.ensureSchema ?? true;
   }
 
-  async registerModel(model: string, indexes: IndexSpec[]): Promise<void> {
-    await this.ensureTable(model);
-    for (const index of indexes) {
-      this.recordUnique(model, index);
-      if (this.ensureSchema) await this.createIndex(model, index);
-    }
+  /**
+   * Run `fn` alone on the connection. An interactive driver (`node:sqlite`, better-sqlite3) is one
+   * connection, and `persist`/`upsert` keep a BEGIN…COMMIT open across `await`s: anything that ran in
+   * that window would join the open transaction — its writes undone by the other call's ROLLBACK, its
+   * reads seeing uncommitted rows, its own BEGIN refused. So every operation that touches the database
+   * queues here, a promise chain, and runs once the one before it has settled. Nothing run under the
+   * lock calls another public method (they would wait on themselves): each takes the lock once, at the
+   * top, and works through the private helpers. A batch-only driver (D1) keeps no transaction open
+   * across an `await`, so it skips the queue.
+   */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.db.batchWrite) return fn();
+    const run = this.lock.then(fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): Promise<void> {
+    if (fields) this.fieldTypes.set(model, new Map(fields.map((field) => [field.name, field.type])));
+    return this.exclusive(async () => {
+      await this.ensureTable(model);
+      for (const index of indexes) {
+        this.recordUnique(model, index);
+        if (this.ensureSchema) await this.createIndex(model, index);
+      }
+    });
   }
 
   /** Remember a unique index's physical name, so a constraint failure maps to `UniqueConstraintError`. */
@@ -143,13 +180,22 @@ export class SQLiteBackend
   }
 
   private async createIndex(model: string, index: IndexSpec): Promise<void> {
-    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. `where`
-    // (partial) is skipped too — a full index stays correct, and SQLite's UNIQUE already treats
-    // NULLs as distinct, which covers the "unique among present values" partial-unique case.
+    // SQLite does compound + direction + unique; TTL/text are Mongo-only and skipped. A unique index's
+    // `where` makes it a native partial index: the key is held only by the rows the predicate matches,
+    // compiled as a query's filter is, so a row is in scope exactly when such a query would return it.
+    // SQLite takes no bound parameter there, so the values are written in as literals; a predicate it
+    // can't index (a subquery, from `any`/`contains`) fails the CREATE, and with it `registerModel`. A
+    // non-unique index's `where` is skipped: a full index serves the same lookups and refuses nothing.
     if (index.text || index.ttlSeconds !== undefined) return;
     const cols = index.fields.map((f) => `${jsonExtract(f.path)}${f.descending ? " DESC" : ""}`).join(", ");
+    let where = "";
+    const scope = index.unique ? uniqueScope(index) : undefined; // a test of a key field's presence is implied
+    if (scope) {
+      const predicate = parse(scope).compile(new SqlVisitor(dataColumn, dataType, true));
+      where = ` WHERE ${inlineParams(predicate.sql, predicate.params, (value) => sqlLiteral("sqlite", value))}`;
+    }
     await this.db.exec(
-      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})`
+      `CREATE ${index.unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${indexName(model, index.name)} ON ${ident(model)} (${cols})${where}`
     );
   }
 
@@ -163,7 +209,11 @@ export class SQLiteBackend
    * registration then issues no DDL, so the reference executor's register-only `createModel` would
    * leave the table missing.
    */
-  async lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+  lowerMigrationOp(op: MigrationOp, _ctx: Context): Promise<{ rows: number } | null> {
+    return this.exclusive(() => this.lowerMigrationOpNow(op));
+  }
+
+  private async lowerMigrationOpNow(op: MigrationOp): Promise<{ rows: number } | null> {
     if (op.kind === "createModel" && !this.ensureSchema) {
       await this.ensureTable(op.model, true);
       for (const index of op.indexes ?? []) {
@@ -186,18 +236,30 @@ export class SQLiteBackend
     return null;
   }
 
-  async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
+  query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
+    return this.exclusive(() => this.queryNow(plan));
+  }
+
+  private async queryNow(plan: QueryPlan): Promise<JsonObject[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
+    // The whole stored record even for a projection (`plan.project`): picking fields out with
+    // `json_object(..., json_extract(...))` turned an absent field into a JSON null and a boolean into
+    // 1/0 (V6), and any form that keeps them as stored parses the blob once per field, which is slower
+    // than reading the blob. The repository reads only the fields a selection names.
     const sql =
-      `SELECT ${selectExpr(plan.project)} AS data FROM ${ident(plan.model)} WHERE ${where.sql}` +
+      `SELECT data FROM ${ident(plan.model)} WHERE ${where.sql}` +
       orderClause(plan.order) +
       pagingClause(plan.paging);
     const rows = await this.db.prepare(sql).all(...coerce(where.params));
     return rows.map((row) => JSON.parse(String((row as { data: unknown }).data)) as JsonObject);
   }
 
-  async queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+  queryUuids(plan: QueryPlan, _ctx: Context): Promise<Uuid[]> {
+    return this.exclusive(() => this.queryUuidsNow(plan));
+  }
+
+  private async queryUuidsNow(plan: QueryPlan): Promise<Uuid[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const sql =
@@ -207,7 +269,11 @@ export class SQLiteBackend
     return (await this.db.prepare(sql).all(...coerce(where.params))).map((row) => String((row as { uuid: unknown }).uuid));
   }
 
-  async count(plan: QueryPlan, _ctx: Context): Promise<number> {
+  count(plan: QueryPlan, _ctx: Context): Promise<number> {
+    return this.exclusive(() => this.countNow(plan));
+  }
+
+  private async countNow(plan: QueryPlan): Promise<number> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const sql = `SELECT COUNT(*) AS n FROM ${ident(plan.model)} WHERE ${where.sql}`;
@@ -215,15 +281,42 @@ export class SQLiteBackend
     return row ? Number(row.n) : 0;
   }
 
-  async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
+  /**
+   * `GROUP BY` push-down. A `sum`/`avg`/`min`/`max` pushes down only over an operand the model's declared
+   * field types prove numeric (`numericOperand`): the reference ignores every value that isn't a number,
+   * and SQLite's MAX of text is the text (`Number()` of it NaN) and its SUM reads '42' as 42 and a boolean
+   * as 1. Any other operand — or a model registered without its fields — reduces in memory over the
+   * stored rows with the reference, `reduceAggregatePlan`.
+   */
+  async aggregate(plan: AggregatePlan, ctx: Context): Promise<AggregateResultRow[]> {
+    const types = this.fieldTypes.get(plan.model);
+    const numeric = plan.aggregates.every(
+      (agg) => agg.op === "count" || agg.op === "countDistinct" || numericOperand(agg.value!, (path) => types?.get(path))
+    );
+    if (!numeric) {
+      const rows = await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx);
+      return reduceAggregatePlan(plan, rows);
+    }
+    return this.exclusive(() => this.aggregateNow(plan));
+  }
+
+  private async aggregateNow(plan: AggregatePlan): Promise<AggregateResultRow[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     // SELECT lists group columns first, then aggregate columns; params bind in that order, then the
     // WHERE params. `GROUP BY` uses ordinal positions so a computed key's params aren't bound twice.
     const groupParams: JsonValue[] = [];
+    // A key over a dotted path into an embedded value has no declared type to decode by, and `json_extract`
+    // gives a boolean as 1/0 and an object or array as JSON text. Its `json_type` is selected and grouped
+    // on beside it, as a class (boolean, object/array, anything else), so the key comes back as the stored
+    // JSON value, `true` stays apart from `1` and an object apart from a string of its JSON text. A stored
+    // null and an absent path stay one group (both NULL in the 'other' class), as in the reference.
+    const typed = plan.groupBy.map((node) => node.type === "field" && node.path.includes("."));
+    const typeCols: string[] = [];
     const groupCols = plan.groupBy.map((node, i) => {
       const sql = parseValue(node).compile(SQL_VALUES);
       groupParams.push(...sql.params);
+      if (typed[i]) typeCols.push(`${jsonTypeClass(dataType((node as { path: string }).path))} AS t${i}`);
       return `${sql.sql} AS g${i}`;
     });
     const aggParams: JsonValue[] = [];
@@ -232,22 +325,31 @@ export class SQLiteBackend
       aggParams.push(...sql.params);
       return `${sql.sql} AS a${i}`;
     });
-    const groupBy = plan.groupBy.length
-      ? ` GROUP BY ${plan.groupBy.map((_, i) => i + 1).join(", ")}`
-      : "";
+    const keyCount = groupCols.length + typeCols.length;
+    const groupBy = keyCount ? ` GROUP BY ${Array.from({ length: keyCount }, (_, i) => i + 1).join(", ")}` : "";
     const sql =
-      `SELECT ${[...groupCols, ...aggCols].join(", ")} FROM ${ident(plan.model)} WHERE ${where.sql}` + groupBy;
+      `SELECT ${[...groupCols, ...typeCols, ...aggCols].join(", ")} FROM ${ident(plan.model)} WHERE ${where.sql}` + groupBy;
     const rows = (await this.db
       .prepare(sql)
       .all(...coerce([...groupParams, ...aggParams, ...where.params]))) as Record<string, unknown>[];
     return rows.map((row) => ({
-      key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
+      key: plan.groupBy.map((_, i) => {
+        const raw = row[`g${i}`] as JsonValue;
+        if (!typed[i]) return raw;
+        const type = row[`t${i}`];
+        if (type === "boolean") return Number(raw) === 1;
+        return type === "json" ? (JSON.parse(String(raw)) as JsonValue) : raw;
+      }),
       values: Object.fromEntries(plan.aggregates.map((agg, i) => [agg.name, Number(row[`a${i}`] ?? 0)]))
     }));
   }
 
   /** Ranking window functions via SQLite `OVER (…)` (3.25+); partition/order over `json_extract` values. */
-  async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
+  window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
+    return this.exclusive(() => this.windowNow(plan));
+  }
+
+  private async windowNow(plan: WindowPlan): Promise<JsonObject[]> {
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     const params: JsonValue[] = [];
@@ -270,19 +372,32 @@ export class SQLiteBackend
     });
   }
 
+  /**
+   * The native writes — `patch`, `patchMany` and `upsert` — announce what they wrote on the change feed,
+   * as `persist()` does: a `saved` event per row, carrying the row as stored after the write (read back
+   * with `RETURNING`, SQLite 3.35+), so live queries re-run and every other repository on this backend
+   * drops its cached results and refreshes its write baseline. Each runs under the lock (`exclusive`),
+   * so its statement never lands inside another call's open transaction, and is announced once the lock
+   * is released: the write has committed by then, and nothing can roll it back.
+   */
   async patch(model: string, uuid: Uuid, ops: Record<string, PatchOp>, _ctx: Context): Promise<void> {
-    await this.ensureTable(model);
     const update = patchDataExpr(ops);
-    await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ?`).run(...update.params, uuid)
-    );
+    const rows = await this.exclusive(async () => {
+      await this.ensureTable(model);
+      return this.mapUnique(() =>
+        this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE uuid = ? ${RETURNING}`).all(...update.params, uuid)
+      );
+    });
+    this.emitWritten(model, rows);
   }
 
-  upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
-    return this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx));
+  async upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context): Promise<void> {
+    // Announced only once the write has committed: a rolled-back upsert wrote nothing.
+    const rows = await this.exclusive(() => this.mapUnique(() => this.upsertRaw(model, where, set, setOnInsert, ctx)));
+    this.emitWritten(model, rows);
   }
 
-  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<void> {
+  private async upsertRaw(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context): Promise<unknown[]> {
     await this.ensureTable(model);
     const w = compile(where);
     const readThenWrite = async () => {
@@ -291,24 +406,23 @@ export class SQLiteBackend
         .all(...coerce(w.params)))[0] as { uuid: string } | undefined;
       if (found) {
         const { expr, params } = setFieldsExpr(set);
-        await this.db.prepare(`UPDATE ${ident(model)} SET data = ${expr} WHERE uuid = ?`).run(...params, found.uuid);
-      } else {
-        const doc = { ...setOnInsert, ...set };
-        await this.db.prepare(`INSERT INTO ${ident(model)} (uuid, data) VALUES (?, ?)`).run(String(doc.uuid), JSON.stringify(doc));
+        return this.db.prepare(`UPDATE ${ident(model)} SET data = ${expr} WHERE uuid = ? ${RETURNING}`).all(...params, found.uuid);
       }
+      const doc = { ...setOnInsert, ...set };
+      return this.db.prepare(`INSERT INTO ${ident(model)} (uuid, data) VALUES (?, ?) ${RETURNING}`).all(String(doc.uuid), JSON.stringify(doc));
     };
     if (this.db.batchWrite) {
       // A batch-only driver (D1) has no interactive transaction — read then write, not atomic against
       // a concurrent writer. Make the key `unique` so the store rejects a racing duplicate insert.
-      await readThenWrite();
-      return;
+      return readThenWrite();
     }
     // `BEGIN IMMEDIATE` takes the write lock up front, so the read-then-write is atomic against other
     // writers (SQLite serializes writers) — no insert/update race.
     await this.db.exec("BEGIN IMMEDIATE");
     try {
-      await readThenWrite();
+      const rows = await readThenWrite();
       await this.db.exec("COMMIT");
+      return rows;
     } catch (error) {
       await this.db.exec("ROLLBACK");
       throw error;
@@ -316,14 +430,26 @@ export class SQLiteBackend
   }
 
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
-    await this.ensureTable(model);
     const update = patchDataExpr(ops);
     const w = compile(where);
-    // SET params bind before WHERE params (they appear first in the statement).
-    const result = await this.mapUnique(() =>
-      this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql}`).run(...update.params, ...coerce(w.params))
-    );
-    return changedRows(result);
+    // SET params bind before WHERE params (they appear first in the statement). `RETURNING` yields one
+    // row per row the UPDATE wrote — the count SQLite reports as changes, a matched row rewritten to an
+    // identical value included, so a conditional patch whose guard held still counts.
+    const rows = await this.exclusive(async () => {
+      await this.ensureTable(model);
+      return this.mapUnique(() =>
+        this.db.prepare(`UPDATE ${ident(model)} SET data = ${update.expr} WHERE ${w.sql} ${RETURNING}`).all(...update.params, ...coerce(w.params))
+      );
+    });
+    this.emitWritten(model, rows);
+    return rows.length;
+  }
+
+  /** A `saved` event for each row a native write returned (`RETURNING uuid, data`). */
+  private emitWritten(model: string, rows: unknown[]): void {
+    for (const row of rows as { uuid: unknown; data: unknown }[]) {
+      this.emit({ model, uuid: String(row.uuid), kind: "saved", record: JSON.parse(String(row.data)) as JsonObject });
+    }
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
@@ -348,8 +474,6 @@ export class SQLiteBackend
         change.record.uuid = generateUuid();
       }
     }
-    for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
-
     const writes: SqliteWrite[] = [];
     for (const change of queued) {
       // "fail" is a bare INSERT (a duplicate uuid raises and aborts the whole batch); "ignore" is a
@@ -364,7 +488,12 @@ export class SQLiteBackend
     for (const change of removed) {
       writes.push({ sql: `DELETE FROM ${ident(change.model)} WHERE uuid = ?`, params: [String(change.record.uuid)] });
     }
-    const counts = await this.mapUnique(() => this.runAtomic(writes));
+    // The queue was taken above, synchronously, so a save made after this call goes to the next persist.
+    // The writes themselves wait their turn on the connection (`exclusive`) and are announced after it.
+    const counts = await this.exclusive(async () => {
+      for (const model of new Set([...queued, ...removed].map((c) => c.model))) await this.ensureTable(model);
+      return this.mapUnique(() => this.runAtomic(writes));
+    });
     // Writes are ordered saves-then-removes, so counts[i] lines up with queued[i]. A driver that
     // reports no counts (a fake batch) is treated as "everything written".
     const saved = queued.filter((change, i) => change.insert !== "ignore" || counts[i] === undefined || counts[i]! > 0);
@@ -415,11 +544,28 @@ export class SQLiteBackend
     this.removeQueue = [];
   }
 
+  takePending(): PendingQueue {
+    const taken = { saves: this.saveQueue, removes: this.removeQueue };
+    this.saveQueue = [];
+    this.removeQueue = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { saves, removes } = taken as unknown as Record<"saves" | "removes", never[]>;
+    this.saveQueue = [...saves, ...this.saveQueue];
+    this.removeQueue = [...removes, ...this.removeQueue];
+  }
+
   /**
    * One conditional upsert: the claim lands only if the row is absent, expired, or already ours. A
    * single statement is atomic on its own, so this holds on a batch-only driver (D1) as well.
    */
-  async acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
+  acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
+    return this.exclusive(() => this.acquireLeaseNow(model, key, owner, now, ttlMs));
+  }
+
+  private async acquireLeaseNow(model: string, key: string, owner: string, now: number, ttlMs: number): Promise<boolean> {
     await this.ensureTable(model);
     const table = ident(model);
     const data = JSON.stringify({ uuid: key, owner, expiresAt: now + ttlMs });
@@ -435,10 +581,12 @@ export class SQLiteBackend
     return rows[0]?.owner === owner;
   }
 
-  async releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
-    await this.ensureTable(model);
-    const table = ident(model);
-    await this.db.prepare(`DELETE FROM ${table} WHERE uuid = ? AND json_extract(data, '$.owner') = ?`).run(key, owner);
+  releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
+    return this.exclusive(async () => {
+      await this.ensureTable(model);
+      const table = ident(model);
+      await this.db.prepare(`DELETE FROM ${table} WHERE uuid = ? AND json_extract(data, '$.owner') = ?`).run(key, owner);
+    });
   }
 
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {
@@ -489,7 +637,10 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     private readonly column: (property: string) => string = dataColumn,
     // Parallel to `column`, but yields a `json_type(...)` expression — used by `exists` to tell an
     // absent path (NULL type) apart from a present null value (`'null'` type).
-    private readonly typeColumn: (property: string) => string = dataType
+    private readonly typeColumn: (property: string) => string = dataType,
+    // A partial index's predicate: SQLite refuses a subquery there, so an IN list is written out, a
+    // placeholder per value (inlined as literals by `createIndex`), not bound as one `json_each` list.
+    private readonly inlineLists = false
   ) {}
 
   all(): Sql {
@@ -497,16 +648,27 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   compare(property: string, comparator: Comparator, value: JsonValue): Sql {
     const col = this.column(property);
-    // `!=` also matches a missing field (NULL), like the in-memory reference and Mongo `$ne`; a bare
-    // `col <> ?` drops those rows under SQL 3-valued logic. (Ordering comparators exclude NULL, which
-    // matches the reference too — see `relate`.)
-    if (comparator === "!=") return { sql: `(${col} ${SQL_OP[comparator]} ? OR ${col} IS NULL)`, params: [value] };
-    return { sql: `${col} ${SQL_OP[comparator]} ?`, params: [value] };
+    const type = this.typeColumn(property);
+    // A null comparand, as the reference compares it: equal only to a stored null (never to an absent
+    // field), and unordered, so `<=`/`>=` hold only where `=` does.
+    if (value === null) {
+      if (comparator === "!=") return { sql: `${type} IS NOT 'null'`, params: [] };
+      return comparator === "<" || comparator === ">" ? { sql: "0=1", params: [] } : { sql: `${type} = 'null'`, params: [] };
+    }
+    // The reference compares type-exactly; SQLite orders every TEXT after every number and reads a JSON
+    // boolean as 1/0, so a field whose stored type isn't fixed (a `scalar()`, a dotted path into an
+    // `embedded()`) is held to the comparand's JSON type.
+    const guard = typeGuard(type, value);
+    // `!=` holds for a missing field, a value of another type, or another value of the same type.
+    if (comparator === "!=") {
+      if (guard) return { sql: `NOT COALESCE(${guard} AND ${col} = ?, 0)`, params: [value] };
+      return { sql: `(${col} <> ? OR ${col} IS NULL)`, params: [value] };
+    }
+    const test = `${col} ${SQL_OP[comparator]} ?`;
+    return { sql: guard ? `(${guard} AND ${test})` : test, params: [value] };
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): Sql {
-    const l = left.compile(SQL_VALUES);
-    const r = right.compile(SQL_VALUES);
-    return { sql: `(${l.sql} ${SQL_OP[comparator]} ${r.sql})`, params: [...l.params, ...r.params] };
+    return compareValues(comparator, left, right);
   }
   any(property: string, predicate: Expression): Sql {
     const sub = predicate.compile(new SqlVisitor(elementColumn, elementType));
@@ -517,14 +679,55 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   }
   in(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "0=1", params: [] };
-    return { sql: `${this.column(property)} IN (${values.map(() => "?").join(", ")})`, params: [...values] };
+    // `json_each` yields SQL NULL for a JSON null member, which `IN` never matches; the reference treats
+    // null as an ordinary member, so it is split out and tested against the stored JSON type instead.
+    const present = values.filter((value) => value !== null);
+    const hasNull = present.length < values.length;
+    const nullTest = `${this.typeColumn(property)} = 'null'`;
+    if (present.length === 0) return { sql: nullTest, params: [] };
+    const list = this.typedIn(property, present);
+    return hasNull ? { sql: `(${list.sql} OR ${nullTest})`, params: list.params } : list;
   }
   nin(property: string, values: JsonValue[]): Sql {
     if (values.length === 0) return { sql: "1=1", params: [] }; // nothing excluded → matches all
+    const present = values.filter((value) => value !== null);
+    const type = this.typeColumn(property);
+    // A list holding null: a stored null is excluded and an absent path is kept (undefined is not null),
+    // and the NULL left in `NOT IN` by the null member is gone because it was split out.
+    if (present.length === 0) return { sql: `${type} IS NOT 'null'`, params: [] };
+    // Not a member: a missing field, a stored null (unless null is in the list), or a value no member
+    // of its JSON type equals.
+    const list = this.typedIn(property, present);
+    const outside = `NOT COALESCE(${list.sql}, 0)`;
+    return present.length < values.length ? { sql: `(${outside} AND ${type} IS NOT 'null')`, params: list.params } : { sql: outside, params: list.params };
+  }
+  /**
+   * `col IN list` over null-free members, each member matched only by a value of its own JSON type: SQLite
+   * reads a JSON boolean as 1/0, so `true` would match a stored 1, and an untyped field holds any type.
+   */
+  private typedIn(property: string, values: JsonValue[]): Sql {
+    const type = this.typeColumn(property);
+    const groups = new Map<string, JsonValue[]>();
+    for (const value of values) {
+      const guard = typeGuard(type, value) ?? "";
+      const members = groups.get(guard);
+      if (members) members.push(value);
+      else groups.set(guard, [value]);
+    }
+    const parts = [...groups].map(([guard, members]) => {
+      const list = this.listTest(property, "IN", members);
+      return guard ? { sql: `(${guard} AND ${list.sql})`, params: list.params } : list;
+    });
+    return parts.length === 1 ? parts[0]! : { sql: `(${parts.map((part) => part.sql).join(" OR ")})`, params: parts.flatMap((part) => part.params) };
+  }
+  /** `col IN list` / `col NOT IN list` over null-free members; `NOT IN` keeps a missing field, as the reference does. */
+  private listTest(property: string, op: "IN" | "NOT IN", values: JsonValue[]): Sql {
+    const col = this.column(property);
+    const list = this.inlineLists ? placeholderList(values) : valueList();
+    const params = this.inlineLists ? [...new Set(values)] : [jsonList(values)];
     // `NOT IN` is NULL (excluded) when the column is NULL; OR-ing `IS NULL` makes a missing field
     // match, as the in-memory reference does (`undefined` is not in the list).
-    const col = this.column(property);
-    return { sql: `(${col} IS NULL OR ${col} NOT IN (${values.map(() => "?").join(", ")}))`, params: [...values] };
+    return { sql: op === "IN" ? `${col} IN ${list}` : `(${col} IS NULL OR ${col} NOT IN ${list})`, params };
   }
   contains(property: string, value: JsonValue): Sql {
     return {
@@ -533,7 +736,14 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     };
   }
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): Sql {
-    return { sql: `${this.column(property)} BETWEEN ? AND ?`, params: [lowerEnd, upperEnd] };
+    // Both ends of one JSON type, which the value must have too (see `compare`); otherwise nothing is
+    // between them, as in the reference.
+    const guard = typeGuard(this.typeColumn(property), lowerEnd);
+    if (lowerEnd === null || upperEnd === null || typeof lowerEnd !== typeof upperEnd) {
+      return lowerEnd === null && upperEnd === null ? { sql: `${this.typeColumn(property)} = 'null'`, params: [] } : { sql: "0=1", params: [] };
+    }
+    const test = `${this.column(property)} BETWEEN ? AND ?`;
+    return { sql: guard ? `(${guard} AND ${test})` : test, params: [lowerEnd, upperEnd] };
   }
   exists(property: string, shouldExist: boolean): Sql {
     // `json_type` is NULL only when the path is absent; a stored null yields `'null'`, so this
@@ -556,6 +766,11 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean): Sql {
     const col = this.column(property);
     if (value === "") return { sql: `typeof(${col}) = 'text'`, params: [] }; // empty matches any string
+    // Only a string matches, as in the reference: `instr` would read a number as its text.
+    const match = this.textMatch(col, value, mode, caseInsensitive);
+    return { sql: `(${this.typeColumn(property)} = 'text' AND ${match.sql})`, params: match.params };
+  }
+  private textMatch(col: string, value: string, mode: TextMode, caseInsensitive: boolean): Sql {
     // For case-insensitive, lower BOTH sides: stock SQLite `lower()` is ASCII-only, so it matches the
     // `asciiLower`-folded needle and the in-memory reference. The needle is a bound value (no LIKE
     // wildcards to escape) used with `instr`/`substr` — exact, literal substring matching.
@@ -574,11 +789,21 @@ class SqlVisitor implements ExpressionVisitor<Sql> {
     return combine(expressions, "AND", this);
   }
   or(expressions: readonly Expression[]): Sql {
+    // A disjunction of `contains` over one array — what a filter across a to-many relation becomes, one
+    // per matching target (Repository.preprocessWhere) — is one membership test against a bound list:
+    // a term and a parameter each would pass the bound-parameter limit and SQLite's expression depth
+    // (1,000) with as many targets.
+    const first = expressions[0];
+    if (expressions.length > 1 && first instanceof Contains && expressions.every((e) => e instanceof Contains && e.property === first.property)) {
+      const values = expressions.map((e) => (e as Contains).value);
+      return { sql: `EXISTS (SELECT 1 FROM json_each(${this.column(first.property)}) WHERE value IN ${valueList()})`, params: [jsonList(values)] };
+    }
     return combine(expressions, "OR", this);
   }
   not(expression: Expression): Sql {
+    // Two-valued, as the reference negates: an inner test that is NULL (an absent field) counts as false.
     const inner = expression.compile(this);
-    return { sql: `NOT (${inner.sql})`, params: inner.params };
+    return { sql: `NOT COALESCE((${inner.sql}), 0)`, params: inner.params };
   }
 }
 
@@ -591,12 +816,33 @@ function combine(expressions: readonly Expression[], joiner: "AND" | "OR", visit
   };
 }
 
+/**
+ * The right side of an IN list bound as one parameter: the list as JSON, read back by `json_each`, which
+ * yields each element as `json_extract` yields a stored value (an integer, a real or text; a boolean as
+ * 1/0, an object or array as its JSON text), so membership is as type-exact as a placeholder per value.
+ * One parameter however long the list: SQLite refuses a statement with more than 32,766, and D1 one with
+ * more than 100. (A null member never reaches the list: `in`/`nin` split it out and test `json_type` instead.)
+ */
+function valueList(): string {
+  return "(SELECT value FROM json_each(?))";
+}
+
+/** An IN list with a placeholder per distinct value, for where no subquery may stand (a partial index). */
+function placeholderList(values: readonly JsonValue[]): string {
+  return `(${[...new Set(values)].map(() => "?").join(", ")})`;
+}
+
+/** An IN list as the JSON array `valueList` binds, each value once (membership is a set: `1` and `"1"` stay two). */
+function jsonList(values: readonly JsonValue[]): string {
+  return JSON.stringify([...new Set(values)]);
+}
+
 function compile(where: QueryPlan["where"]): Sql {
   return parse(where).compile(new SqlVisitor());
 }
 
 const AGG_FN: Record<Exclude<AggregateStage["op"], "count" | "countDistinct">, string> = {
-  sum: "SUM",
+  sum: "TOTAL",
   avg: "AVG",
   min: "MIN",
   max: "MAX"
@@ -624,36 +870,56 @@ function aggregateSql(agg: AggregateStage): Sql {
  */
 /**
  * SQL building a new JSON array for `push`/`addToSet`/`pull`. `current` is the `json_extract` of the
- * field; the new values bind as a JSON-array param (`?`). Ordering is preserved; scalar elements.
+ * field; the new values bind as a JSON-array param (`?`). Ordering is preserved.
+ *
+ * `json_each` hands an element back as a plain SQL value: an object or array as its JSON text, `true`
+ * and `false` as 1 and 0. `elementSql` turns each back into JSON by its `type`, or the rebuilt array
+ * would hold objects as strings and booleans as numbers. Membership (`addToSet`, `pull`) compares
+ * `elementKey`, the element's JSON text, which is the reference's `sameValue` (`JSON.stringify`
+ * equality): `true` is not `1`, and a `null` element is matched (a bare `NOT IN` with a NULL never is).
  * The result is wrapped in `json(...)`: a bare subquery result is TEXT, so `json_set` would store the
  * array as a JSON *string* instead of a nested array (the subtype is lost across the subquery).
  */
 function arrayOpSql(kind: "push" | "addToSet" | "pull", current: string): string {
   const existing = `COALESCE(${current}, json('[]'))`;
-  if (kind === "pull") {
-    return (
-      `json((SELECT json_group_array(value) FROM (SELECT key AS k, value FROM json_each(${existing}) ` +
-      `WHERE value NOT IN (SELECT value FROM json_each(?))) ORDER BY k))`
-    );
-  }
+  const elementKey =
+    "CASE type WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' WHEN 'null' THEN 'null' " +
+    "WHEN 'text' THEN json_quote(value) ELSE CAST(value AS TEXT) END";
+  const elementSql =
+    "CASE t WHEN 'true' THEN json('true') WHEN 'false' THEN json('false') " +
+    "WHEN 'object' THEN json(value) WHEN 'array' THEN json(value) ELSE value END";
+  const rows = (source: string, s: number) => `SELECT ${s} AS s, key AS k, value, type AS t, ${elementKey} AS e FROM json_each(${source})`;
+  const keys = (source: string) => `SELECT ${elementKey} FROM json_each(${source})`;
+  const rebuild = (union: string) => `json((SELECT json_group_array(${elementSql}) FROM (${union}) ORDER BY s, k))`;
+  if (kind === "pull") return rebuild(`SELECT * FROM (${rows(existing, 0)}) WHERE e NOT IN (${keys("?")})`);
   const newRows =
     kind === "addToSet"
-      ? `SELECT 1 AS s, key AS k, value FROM json_each(?) WHERE value NOT IN (SELECT value FROM json_each(${existing}))`
-      : `SELECT 1 AS s, key AS k, value FROM json_each(?)`;
-  return (
-    `json((SELECT json_group_array(value) FROM (` +
-    `SELECT 0 AS s, key AS k, value FROM json_each(${existing}) UNION ALL ${newRows}) ORDER BY s, k))`
-  );
+      ? `SELECT * FROM (${rows("?", 1)}) WHERE e NOT IN (${keys(existing)})`
+      : rows("?", 1);
+  return rebuild(`${rows(existing, 0)} UNION ALL ${newRows}`);
 }
 
-/** Build `json_set(data, '$.f', ?, …)` applying a flat field→value map (objects as `json(?)`). */
+/**
+ * A stored value as a `json_set` argument. An object, an array or a boolean binds as its JSON text read
+ * through `json(?)`, so `json_set` keeps its JSON type: the record then holds what `persist()`'s
+ * `JSON.stringify` writes, `true` and not `1`. (A boolean can't be bound at all — node:sqlite and
+ * better-sqlite3 refuse it — and the 1/0 a filter binds would be stored as the number `1.0`.) A string,
+ * a number or null binds as itself.
+ */
+function jsonSetArg(value: JsonValue): { sql: string; param: SqliteParam } {
+  return typeof value === "boolean" || (value !== null && typeof value === "object")
+    ? { sql: "json(?)", param: JSON.stringify(value) }
+    : { sql: "?", param: value };
+}
+
+/** Build `json_set(data, '$.f', ?, …)` applying a flat field→value map (see `jsonSetArg`). */
 function setFieldsExpr(fields: JsonObject): { expr: string; params: SqliteParam[] } {
   const params: SqliteParam[] = [];
   let expr = "data";
   for (const [field, value] of Object.entries(fields)) {
-    const isObject = value !== null && typeof value === "object";
-    expr = `json_set(${expr}, '$.${path(field)}', ${isObject ? "json(?)" : "?"})`;
-    params.push(isObject ? JSON.stringify(value) : (value as SqliteParam));
+    const arg = jsonSetArg(value);
+    expr = `json_set(${expr}, '$.${path(field)}', ${arg.sql})`;
+    params.push(arg.param);
   }
   return { expr, params };
 }
@@ -662,15 +928,17 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
   const params: SqliteParam[] = [];
   let expr = "data";
   for (const [fieldName, op] of Object.entries(ops)) {
-    const jsonPath = `'$.${path(fieldName)}'`;
+    const jsonPath = `'${memberPath(fieldName)}'`;
+    const current = `json_extract(data, ${jsonPath})`;
     if (op.kind === "unset") {
       expr = `json_remove(${expr}, ${jsonPath})`;
       continue;
     }
     let valueSql: string;
     if (op.kind === "set") {
-      valueSql = op.value !== null && typeof op.value === "object" ? "json(?)" : "?";
-      params.push(op.value !== null && typeof op.value === "object" ? JSON.stringify(op.value) : (op.value as SqliteParam));
+      const arg = jsonSetArg(op.value);
+      valueSql = arg.sql;
+      params.push(arg.param);
     } else if (op.kind === "setExpr") {
       // The compiled value expression reads `json_extract(data, …)` of the original `data` column,
       // so every computed field sees the pre-update row (snapshot semantics).
@@ -679,16 +947,36 @@ function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: Sq
       params.push(...coerce(value.params));
     } else if (op.kind === "push" || op.kind === "addToSet" || op.kind === "pull") {
       // Rebuild the array with a subquery over `json_each` of the *original* column (snapshot), so
-      // ordering is preserved; scalar elements (the common case — tokens/ids/roles).
-      valueSql = arrayOpSql(op.kind, jsonExtract(fieldName));
-      params.push(JSON.stringify(op.values));
+      // ordering is preserved. `addToSet` adds a value given twice once, as the reference does.
+      valueSql = arrayOpSql(op.kind, current);
+      const values =
+        op.kind === "addToSet" ? [...new Map(op.values.map((v) => [JSON.stringify(v), v])).values()] : op.values;
+      params.push(JSON.stringify(values));
     } else {
-      valueSql = `COALESCE(${jsonExtract(fieldName)}, 0) ${op.kind === "inc" ? "+" : "*"} ?`;
+      valueSql = `COALESCE(${current}, 0) ${op.kind === "inc" ? "+" : "*"} ?`;
       params.push(op.by);
     }
     expr = `json_set(${expr}, ${jsonPath}, ${valueSql})`;
   }
   return { expr, params };
+}
+
+/**
+ * A date part's operand as epoch ms. SQLite's arithmetic reads text by its numeric prefix — "2020-01-01"
+ * as 2020 — where the reference reads it with `Number()`, which gives NaN and so no date. Text counts
+ * as `Number()` reads it: trimmed of whitespace, empty as 0, otherwise only when the whole of it is a
+ * number, taken here as a JSON number with an optional leading "+" (so ".5", "5." and hex, which
+ * `Number()` also reads, are no date on SQLite).
+ */
+function epochOperand(inner: Sql): Sql {
+  const x = `(${inner.sql})`;
+  const t = `trim(${x}, ' ' || char(9, 10, 11, 12, 13, 160, 65279))`;
+  const u = `(CASE WHEN substr(${t}, 1, 1) = '+' AND substr(${t}, 2, 1) <> '-' THEN substr(${t}, 2) ELSE ${t} END)`;
+  const sql =
+    `(CASE WHEN typeof(${x}) <> 'text' THEN ${x} WHEN ${t} = '' THEN 0 ` +
+    `WHEN json_valid(${u}) AND json_type(${u}) IN ('integer', 'real') THEN ${u} + 0 END)`;
+  const uses = sql.split(x).length - 1;
+  return { sql, params: Array.from({ length: uses }, () => inner.params).flat() };
 }
 
 /** Compiles value expressions to SQL arithmetic (ARCHITECTURE.md §11). The arithmetic / concat /
@@ -704,30 +992,27 @@ const SQL_VALUES: ValueVisitor<Sql> = {
   datepart: (part, operand, timezone) => {
     if (timezone) throw new Error(`SQLite can't extract a date part in timezone "${timezone}" — strftime has no IANA support. Use a UTC date part, or Postgres/MySQL/Mongo/in-memory.`);
     const inner = operand.compile(SQL_VALUES);
-    // Stored value is epoch ms → `/1000` to seconds for `unixepoch`; `dayOfWeek` (%w is 0–6, Sun=0)
+    // Stored value is epoch ms → `/1000.0` to seconds for `unixepoch`; `dayOfWeek` (%w is 0–6, Sun=0)
     // is shifted to 1–7 to match Mongo / the in-memory reference.
-    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${inner.sql}) / 1000, 'unixepoch') AS INTEGER)`;
-    return { sql: part === "dayOfWeek" ? `(${extracted} + 1)` : extracted, params: inner.params };
+    const ms = epochOperand(inner);
+    const extracted = `CAST(strftime('${SQL_DATE_FMT[part]}', (${ms.sql}) / 1000.0, 'unixepoch') AS INTEGER)`;
+    return { sql: part === "dayOfWeek" ? `(${extracted} + 1)` : extracted, params: ms.params };
   },
   datestring: (format, operand, timezone) => {
     if (timezone) throw new Error(`SQLite can't format a date in timezone "${timezone}" — strftime has no IANA support.`);
-    const inner = operand.compile(SQL_VALUES);
+    const ms = epochOperand(operand.compile(SQL_VALUES));
     // The format is a bound param appearing before the operand's params in the SQL text.
-    return { sql: `strftime(?, (${inner.sql}) / 1000, 'unixepoch')`, params: [format, ...inner.params] };
+    return { sql: `strftime(?, (${ms.sql}) / 1000.0, 'unixepoch')`, params: [format, ...ms.params] };
   },
-  vcompare: (op, left, right) => {
-    const l = left.compile(SQL_VALUES);
-    const r = right.compile(SQL_VALUES);
-    return { sql: `(${l.sql} ${SQL_OP[op]} ${r.sql})`, params: [...l.params, ...r.params] };
-  },
+  vcompare: (op, left, right) => compareValues(op, left, right),
   vand: (operands) => boolCombine(operands, "AND", "1"),
   vor: (operands) => boolCombine(operands, "OR", "0"),
   vnot: (operand) => {
-    const inner = operand.compile(SQL_VALUES);
+    const inner = truth(operand);
     return { sql: `(NOT ${inner.sql})`, params: inner.params };
   },
   cond: (test, then, otherwise) => {
-    const parts = [test, then, otherwise].map((expr) => expr.compile(SQL_VALUES));
+    const parts = [truth(test), then.compile(SQL_VALUES), otherwise.compile(SQL_VALUES)];
     return {
       sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
       params: parts.flatMap((part) => part.params)
@@ -737,7 +1022,7 @@ const SQL_VALUES: ValueVisitor<Sql> = {
     const params: JsonValue[] = [];
     const whens = branches
       .map((branch) => {
-        const when = branch.when.compile(SQL_VALUES);
+        const when = truth(branch.when);
         const then = branch.then.compile(SQL_VALUES);
         params.push(...when.params, ...then.params);
         return `WHEN ${when.sql} THEN ${then.sql}`;
@@ -749,10 +1034,51 @@ const SQL_VALUES: ValueVisitor<Sql> = {
   }
 };
 
+/**
+ * Compare two value expressions as the reference does (`compareJson`): two-valued, with a missing field
+ * read as null — `json_extract` gives SQL NULL for an absent path and a JSON null alike. The rule is the
+ * shared one (`compareFragment`), so the columnar Postgres/MySQL compiler makes the same comparison.
+ */
+function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Sql {
+  return compareFragment(op, left.compile(SQL_VALUES), nullability(left.serialize()), right.compile(SQL_VALUES), nullability(right.serialize()));
+}
+
 /** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
+/**
+ * A value as the reference reads it for `cond`/`switch`/`vand`/`vor`/`vnot` (`truthy`): false, null, 0 and
+ * a missing value are false; anything else is true, every string included (SQLite would read 'abc' as 0
+ * in a boolean context). A JSON boolean reads back as 1/0. Two-valued: a NULL is false, never unknown.
+ */
+function truth(expr: ValueExpr): Sql {
+  const value = expr.compile(SQL_VALUES);
+  // A comparison or a combination of tests is 0/1 already, never NULL (`compareValues`, and the operands
+  // here are read through `truth`).
+  const type = expr.serialize().type;
+  if (type === "vcompare" || type === "vand" || type === "vor" || type === "vnot") return value;
+  // Read once: any TEXT is unequal to the integer 0, so every string is true; NULL is false.
+  return { sql: `COALESCE((${value.sql}) <> 0, 0)`, params: value.params };
+}
+
+/**
+ * The test that a stored value (`type`: its `json_type`) has the JSON type of `value`: a number either
+ * integer or real, a boolean true or false. `null` for a null, array or object comparand.
+ */
+function typeGuard(type: string, value: JsonValue): string | null {
+  switch (typeof value) {
+    case "number":
+      return `${type} IN ('integer', 'real')`;
+    case "string":
+      return `${type} = 'text'`;
+    case "boolean":
+      return `${type} IN ('true', 'false')`;
+    default:
+      return null;
+  }
+}
+
 function boolCombine(operands: readonly ValueExpr[], joiner: "AND" | "OR", empty: string): Sql {
   if (operands.length === 0) return { sql: empty, params: [] };
-  const parts = operands.map((operand) => operand.compile(SQL_VALUES));
+  const parts = operands.map((operand) => truth(operand));
   return { sql: `(${parts.map((part) => part.sql).join(` ${joiner} `)})`, params: parts.flatMap((part) => part.params) };
 }
 
@@ -766,17 +1092,14 @@ const SQL_DATE_FMT: Record<DatePart, string> = {
   second: "%S"
 };
 
-/** The SELECT expression: the whole `data` blob, or a `json_object` of just the projected fields. */
-function selectExpr(project: string[] | undefined): string {
-  if (!project) return "data";
-  const fields = ["uuid", ...project.filter((field) => field !== "uuid")];
-  const pairs = fields.map((field) => `'${path(field)}', ${dataColumn(field)}`);
-  return `json_object(${pairs.join(", ")})`;
-}
-
 /** Top-level column: the `uuid` primary key directly, else a `json_extract` of the data blob. */
 function dataColumn(property: string): string {
   return property === "uuid" ? "uuid" : jsonExtract(property);
+}
+
+/** A `json_type` expression folded to a group-key class: 'boolean', 'json' (object or array) or 'other'. */
+function jsonTypeClass(type: string): string {
+  return `CASE ${type} WHEN 'true' THEN 'boolean' WHEN 'false' THEN 'boolean' WHEN 'object' THEN 'json' WHEN 'array' THEN 'json' ELSE 'other' END`;
 }
 
 /** Top-level `json_type` of a property — NULL when the path is absent (presence test for `exists`). */
@@ -789,9 +1112,13 @@ function elementColumn(property: string): string {
   return property === "value" ? "value" : `json_extract(value, '$.${path(property)}')`;
 }
 
-/** `json_type` of a json_each element (or a field of an object element) — the element-context peer of `dataType`. */
+/**
+ * `json_type` of a json_each element (or a field of an object element) — the element-context peer of
+ * `dataType`. The element's own type is json_each's `type` column: `value` holds a string element as
+ * bare SQL text, which `json_type(value)` refuses as malformed JSON.
+ */
 function elementType(property: string): string {
-  return property === "value" ? "json_type(value)" : `json_type(value, '$.${path(property)}')`;
+  return property === "value" ? "type" : `json_type(value, '$.${path(property)}')`;
 }
 
 function jsonExtract(property: string): string {
@@ -844,6 +1171,15 @@ function ident(name: string): string {
     throw new Error(`Invalid SQL identifier: ${JSON.stringify(name)}`);
   }
   return `"${name}"`;
+}
+
+/**
+ * The JSON path of a patch target. A patch key names a top-level property, literally: the reference
+ * (`applyPatch`) writes `record["meta.on"]`, so a dotted key is one quoted member, not a nested path.
+ */
+function memberPath(property: string): string {
+  const checked = path(property);
+  return checked.includes(".") ? `$."${checked}"` : `$.${checked}`;
 }
 
 function path(property: string): string {

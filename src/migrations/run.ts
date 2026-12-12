@@ -10,7 +10,7 @@
  * `applyContracts` defaults to **false**, so a bare `migrate()` in a deploy script can only ever add.
  * Contracts whose gate has cleared are reported as `releasable` and wait for someone to say so.
  */
-import type { Backend, FieldSpec } from "../core/Backend.ts";
+import type { Backend, FieldSpec, TransactionalBackend } from "../core/Backend.ts";
 import { isMigrationLowering, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
@@ -76,6 +76,7 @@ export async function runMigrations(
 ): Promise<MigrationReport> {
   assertUniqueNames(migrations);
   const store = migrationTarget(backend);
+  assertCanDiscard(store, "migrate()");
   const ctx = options.ctx ?? SYSTEM_CONTEXT;
   const now = options.now ?? Date.now;
   const journal = options.journal ?? new BackendJournal(store, ctx);
@@ -83,6 +84,23 @@ export async function runMigrations(
   const models = { ...(options.models ?? {}) }; // followed as ops run; the caller's copy is untouched
   return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
     applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, registered, built: new Set() })
+  );
+}
+
+/** Whether a phase runs inside one of the store's own transactions (else it is flushed page by page). */
+function phasesAreTransactional(store: Backend): store is Backend & TransactionalBackend {
+  return isTransactional(store) && store.capabilities.transactions && store.capabilities.transactionalDdl !== false;
+}
+
+/**
+ * Refuse a store that runs phases page by page but can't drop its queue (`Backend.discardPending`): a
+ * page that failed half-queued would be committed by the next persist anyone issues — the lease
+ * release's, or the application's — and applied again by the rerun.
+ */
+function assertCanDiscard(store: Backend, what: string): void {
+  if (phasesAreTransactional(store) || typeof store.discardPending === "function") return;
+  throw new Error(
+    `${what} needs a store that can drop queued writes (\`discardPending\`) when it has no interactive \`transaction()\`: without it, a page that failed half-written would be committed by the next persist. Implement discardPending on the backend.`
   );
 }
 
@@ -229,6 +247,7 @@ export async function rollbackMigrations(
 ): Promise<MigrationReport> {
   assertUniqueNames(migrations);
   const store = migrationTarget(backend);
+  assertCanDiscard(store, "rollback()");
   const ctx = options.ctx ?? SYSTEM_CONTEXT;
   const now = options.now ?? Date.now;
   const journal = options.journal ?? new BackendJournal(store, ctx);
@@ -467,7 +486,7 @@ async function runPhase(
 
   // MySQL commits on DDL — the phase's own, or a re-registration's — taking whatever is queued with it
   // and running the rest outside any transaction. There, journal page by page like any other store.
-  if (isTransactional(backend) && backend.capabilities.transactions && backend.capabilities.transactionalDdl !== false) {
+  if (phasesAreTransactional(backend)) {
     // What this phase registers, and how it moves the run's layouts, count only once it commits. Each
     // phase commits on its own, so an earlier phase's registration stands even when a later one fails,
     // and must still be restored when the run ends.

@@ -7,9 +7,10 @@ import type {
   IndexSpec,
   InsertMode,
   PersistResult,
+  PersistedChange,
   RawQueryable,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import { isCounting, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
 import { substituteNode } from "../../repository/mirror.ts";
@@ -19,11 +20,12 @@ import type { QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, inList } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** Thrown when a write is denied by the access policy. */
-export class PolicyError extends Error {
+export class PolicyError extends ObjectRepositoryError {
   constructor(message: string) {
-    super(message);
+    super(message, "FORBIDDEN");
     this.name = "PolicyError";
   }
 }
@@ -51,6 +53,20 @@ export interface AccessPolicy {
   read?(model: string, ctx: Context): Expression | null;
   /** Return false (or throw) to deny a write of `record` to `model`. */
   write?(model: string, record: JsonObject, ctx: Context): boolean;
+  /**
+   * Top-level fields of `model` the context may not see (a password hash, another user's email);
+   * `null` or `[]` hides nothing. A hidden field is removed from every record the context reads —
+   * query results and the change feed — and the context can't use it to find records: a filter or
+   * sort that names it is refused, since the result would reveal its value. Nor can the context write
+   * it: a save that sets it is refused, and a save without it keeps the stored value (a client that
+   * never saw the field doesn't erase it by writing the rest of the record back).
+   *
+   * Hiding covers the model's own top-level fields: a copy embedded in another model's records
+   * (`storage: "embed"`) is part of that record, so hide it there too. Not applied to `raw()`, which
+   * the caller scopes itself. A field hidden from a client should be optional on the client's model
+   * (or not declared there): a client that requires it or fills a default can't send the record back.
+   */
+  hide?(model: string, ctx: Context): readonly string[] | null;
 }
 
 /**
@@ -107,6 +123,47 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   /**
+   * The fields `ctx` may not see on `model`, as the store names them: a hidden field's legacy copy in
+   * an open compatibility window is hidden with it.
+   */
+  hiddenFields(model: string, ctx: Context): ReadonlySet<string> | null {
+    return this.hidden(model, ctx);
+  }
+
+  private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
+    const names = this.policy.hide?.(model, ctx);
+    if (!names || names.length === 0) return null;
+    const hidden = new Set(names);
+    for (const [canonical, legacy] of this.mirrors.get(model) ?? []) {
+      if (hidden.has(canonical) || hidden.has(legacy)) {
+        hidden.add(canonical);
+        hidden.add(legacy);
+      }
+    }
+    hidden.delete("uuid");
+    return hidden;
+  }
+
+  /** `record` without the hidden fields (the same object when none of them is in it). */
+  private strip(record: JsonObject, hidden: ReadonlySet<string> | null): JsonObject {
+    if (!hidden || !Object.keys(record).some((key) => hidden.has(key))) return record;
+    const copy: JsonObject = {};
+    for (const [key, value] of Object.entries(record)) if (!hidden.has(key)) copy[key] = value;
+    return copy;
+  }
+
+  /** Refuse a plan that filters or sorts by a hidden field: its result would tell the field's value. */
+  private refuseHiddenReads(plan: QueryPlan, hidden: ReadonlySet<string> | null): void {
+    if (!hidden) return;
+    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order)]) {
+      const head = path.split(".")[0]!;
+      if (hidden.has(head)) {
+        throw new PolicyError(`Reading "${plan.model}" by "${head}" is denied for the current context.`);
+      }
+    }
+  }
+
+  /**
    * The context's read filter for `model`, naming fields as the store holds them. A policy written
    * against the canonical half of an open compatibility window would otherwise test the stale copy:
    * after an older build hands a record to someone else, the previous owner could still read it and
@@ -153,16 +210,21 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return this.inner.raw(query, ctx);
   }
 
-  query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {
-    return this.inner.query(this.rewrite(plan, ctx), ctx);
+  async query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {
+    const hidden = this.hidden(plan.model, ctx);
+    this.refuseHiddenReads(plan, hidden);
+    const rows = await this.inner.query(this.rewrite(plan, ctx), ctx);
+    return hidden ? rows.map((row) => this.strip(row, hidden)) : rows;
   }
 
-  queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
+  async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
+    this.refuseHiddenReads(plan, this.hidden(plan.model, ctx));
     return this.inner.queryUuids(this.rewrite(plan, ctx), ctx);
   }
 
   // Count push-down survives the policy: rewrite first, then count natively if the inner store can.
   async count(plan: QueryPlan, ctx: Context): Promise<number> {
+    this.refuseHiddenReads(plan, this.hidden(plan.model, ctx));
     const rewritten = this.rewrite(plan, ctx);
     if (isCounting(this.inner)) return this.inner.count(rewritten, ctx);
     return (await this.inner.query(rewritten, ctx)).length;
@@ -179,6 +241,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (uuid !== undefined && uuid !== null && typeof uuid !== "string") {
       throw new PolicyError(`Write to "${model}" denied: a record's uuid must be a string.`);
     }
+    const hidden = this.hidden(model, ctx);
+    const written = hidden && Object.keys(record).find((key) => hidden.has(key));
+    if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
     this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
   }
@@ -205,15 +270,43 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.pending;
     this.pending = [];
-    await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
+    const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
     for (const change of pending) {
-      if (change.kind === "save") this.inner.save(change.model, change.record, change.ctx, change.dirty, change.insert);
-      else this.inner.remove(change.model, change.record, change.ctx);
+      if (change.kind === "save") {
+        const record = this.keepHidden(change, stored);
+        // A later save of the same record in this batch keeps what this one wrote, not the stored row.
+        if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
+        this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
+      } else {
+        if (typeof change.record.uuid === "string") stored.delete(`${change.model}\0${change.record.uuid}`);
+        this.inner.remove(change.model, change.record, change.ctx);
+      }
     }
-    return this.inner.persist(ctx);
+    const result = await this.inner.persist(ctx);
+    // The saves were written with their hidden values put back: hand the caller what it may see.
+    const strip = (change: PersistedChange): PersistedChange => {
+      const hidden = this.hidden(change.model, ctx);
+      return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
+    };
+    return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
   }
 
-  private async authorizeExisting(pending: PendingWrite[]): Promise<void> {
+  /**
+   * A save as it reaches the store: the fields hidden from its context (which `save` made sure it
+   * doesn't set) take their stored values, so writing back a record read without them keeps them.
+   */
+  private keepHidden(change: PendingWrite, stored: Map<string, JsonObject>): JsonObject {
+    const hidden = this.hidden(change.model, change.ctx);
+    const row = hidden && typeof change.record.uuid === "string" ? stored.get(`${change.model}\0${change.record.uuid}`) : undefined;
+    if (!hidden || !row) return change.record;
+    const record = { ...change.record };
+    for (const name of hidden) if (row[name] !== undefined) record[name] = row[name]!;
+    return record;
+  }
+
+  /** Authorize the writes against the rows they replace; returns those rows, keyed `model\0uuid`. */
+  private async authorizeExisting(pending: PendingWrite[]): Promise<Map<string, JsonObject>> {
+    const rows = new Map<string, JsonObject>();
     // One lookup per (model, context): the rows these uuids name, as the store holds them.
     const groups = new Map<string, PendingWrite[]>();
     for (const change of pending) {
@@ -229,6 +322,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       const uuids = [...new Set(changes.map((change) => String(change.record.uuid)))];
       const byUuid = { model, where: inList("uuid", uuids).serialize(), order: [], paging: { start: 0 } };
       const stored = await this.inner.query(byUuid, ctx);
+      for (const row of stored) rows.set(`${model}\0${String(row.uuid)}`, row);
       if (!stored.length) continue; // none exist yet: all inserts, checked as sent
       const visible = new Set((await this.inner.query(this.rewrite(byUuid, ctx), ctx)).map((row) => String(row.uuid)));
       for (const row of stored) {
@@ -239,6 +333,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         this.authorizeWrite(model, row, ctx); // and the row being replaced must be writable, too
       }
     }
+    return rows;
   }
 
   /** Contexts are compared by identity object; the same context queued twice shares one lookup. */
@@ -257,9 +352,29 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     this.inner.discardPending?.();
   }
 
+  /**
+   * The writes queued here, already checked as sent (they aren't checked again when put back). Writes
+   * reach the inner backend only from `persist`, which queues and flushes them in one step.
+   */
+  takePending(): PendingQueue {
+    const taken = this.pending;
+    this.pending = [];
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    this.pending = [...(taken as unknown as PendingWrite[]), ...this.pending];
+  }
+
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     return this.inner.changes((event) => {
       const filter = this.readFilter(event.model, ctx);
+      const hidden = this.hidden(event.model, ctx);
+      if (hidden && event.kind === "saved" && event.record) {
+        const visible = event.record;
+        if (filter && !filter.match(visible)) return;
+        return listener({ ...event, record: this.strip(visible, hidden) });
+      }
       if (!filter) return listener(event); // model fully readable → every event passes
       // A `saved` event carries the record, so match it against the read filter. A `removed` event
       // carries only model+uuid — with a read policy in force we can't prove the deleted record was
@@ -280,4 +395,23 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
     }
   }
+}
+
+/**
+ * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element
+ * predicate (whose paths are relative to the element, under the `any`'s own property).
+ */
+function namedPaths(node: unknown): string[] {
+  const paths: string[] = [];
+  const walk = (value: unknown, inElement: boolean): void => {
+    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
+    if (typeof value !== "object" || value === null) return;
+    const source = value as Record<string, unknown>;
+    for (const [key, child] of Object.entries(source)) {
+      if (!inElement && (key === "property" || key === "path" || key === "field") && typeof child === "string") paths.push(child);
+      else walk(child, inElement || (source.type === "any" && key === "predicate"));
+    }
+  };
+  walk(node, false);
+  return paths;
 }

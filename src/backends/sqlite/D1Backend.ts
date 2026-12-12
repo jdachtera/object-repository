@@ -27,6 +27,10 @@ export interface D1PreparedStatement {
  * Because D1 has no interactive transaction, `persist()` still commits atomically (one `batch`), but
  * `upsert()`'s read-then-write is not atomic against a concurrent writer — make the upsert key
  * `unique` so the store rejects a racing duplicate insert.
+ *
+ * D1 documents a limit of 100 bound parameters a statement. An IN list — a filter's, or the uuid list a
+ * relation load or `getMany` builds — binds as a single JSON parameter however long it is, within D1's
+ * documented 2 MB for one string value (some 50,000 uuids).
  */
 export class D1Backend extends SQLiteBackend {
   constructor(d1: D1Database, options?: SqliteBackendOptions) {

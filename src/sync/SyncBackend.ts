@@ -5,7 +5,7 @@ import type {
   IndexSpec,
   PersistResult,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
 import { isCounting, isReservedModel, isSchemaAware } from "../core/Backend.ts";
 import type { CountingBackend, MigrationTargeting } from "../core/Backend.ts";
@@ -18,11 +18,12 @@ import {
   VERSION_FIELD
 } from "../core/types.ts";
 import type { QueryPlan } from "../core/QueryPlan.ts";
-import type { ConflictPolicy, SyncChange, SyncCursor, SyncTarget } from "../core/SyncTarget.ts";
+import type { ConflictPolicy, SyncChange, SyncCursor, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { eq, neq, and, all, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { HybridLogicalClock } from "./hlc.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
 const OUTBOX_MODEL = "_outbox";
@@ -33,12 +34,12 @@ function isLocalOnly(model: string): boolean {
 }
 
 /** Thrown when the server declines to sync with this client's schema version. */
-export class SyncSchemaError extends Error {
+export class SyncSchemaError extends ObjectRepositoryError {
   constructor(
     readonly code: SchemaRefusalCode,
     message: string
   ) {
-    super(message);
+    super(message, code);
     this.name = "SyncSchemaError";
   }
 }
@@ -47,12 +48,21 @@ export class SyncSchemaError extends Error {
 export const lastWriteWins: ConflictPolicy = (local, remote) =>
   remote.version > local.version ? remote : local;
 
+/** Changes per push request: under `SyncTargetAdapter`'s default `maxPush` (1,000). */
+const PUSH_CHUNK = 500;
+
 export interface SyncBackendOptions {
   local: Backend;
   remote: SyncTarget;
   /** Stable replica id, mixed into HLC timestamps to break ties deterministically. */
   nodeId?: string;
   conflict?: ConflictPolicy;
+  /**
+   * Called for each change the server refused (`SyncPushResult.rejected`). The change is already
+   * dropped from the outbox and the record set to the server's version (or removed, where the server
+   * has none this client may see); this is where to tell the user their edit didn't go through.
+   */
+  onRejected?: (rejection: SyncRejection) => void;
   /**
    * Enable **field-level** sync: concurrent edits to *different* fields of the same record both
    * survive (per-field last-write-wins), instead of the whole higher-versioned record clobbering the
@@ -92,12 +102,19 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   private readonly local: Backend;
   private readonly remote: SyncTarget;
+  private readonly onRejected: ((rejection: SyncRejection) => void) | undefined;
   private readonly conflict: ConflictPolicy;
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
   private readonly schema: SchemaAdvertisement | undefined;
   /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
+  /**
+   * The cached field versions of every record saved since the last flush, as they were before its first
+   * such save — so a discarded or failed write doesn't leave versions behind for edits that never
+   * landed (they would outrank a peer's real edit of those fields).
+   */
+  private unflushed = new Map<string, Record<string, string> | undefined>();
 
   private cursor: SyncCursor | null = null;
   /** The handshake is a per-session check, not a per-reconcile one. */
@@ -107,6 +124,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.local = options.local;
     this.remote = options.remote;
     this.conflict = options.conflict ?? lastWriteWins;
+    this.onRejected = options.onRejected;
     this.hlc = new HybridLogicalClock(options.nodeId ?? generateUuid().slice(0, 8));
     this.fieldLevel = options.fieldLevel ?? false;
     this.schema = options.schema;
@@ -156,6 +174,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.fieldLevel) {
       const key = `${model}\0${uuid}`;
       const prior = this.fieldVersions.get(key);
+      if (!this.unflushed.has(key)) this.unflushed.set(key, prior);
       // No prior versions cached → treat as an insert and version every present field. With a prior,
       // bump only the changed fields (`dirty`; undefined = a no-op save = nothing changed), carrying
       // the rest forward — so a stale value never re-clobbers a concurrent edit to another field.
@@ -196,8 +215,49 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.local.save(OUTBOX_MODEL, { uuid: generateUuid(), change } as unknown as JsonObject, ctx);
   }
 
-  persist(ctx: Context): Promise<PersistResult> {
-    return this.local.persist(ctx);
+  async persist(ctx: Context): Promise<PersistResult> {
+    const unflushed = this.unflushed;
+    this.unflushed = new Map();
+    try {
+      return await this.local.persist(ctx);
+    } catch (error) {
+      this.restoreFieldVersions(unflushed); // the local store dropped the batch
+      throw error;
+    }
+  }
+
+  /**
+   * Drop the queued writes — the stamped records and their outbox entries both sit in the local
+   * store's queue — so a rolled-back transaction neither lands locally nor replicates.
+   */
+  discardPending(): void {
+    this.local.discardPending?.();
+    this.restoreFieldVersions(this.unflushed);
+    this.unflushed = new Map();
+  }
+
+  /** The local queue (stamped records and their outbox entries), as is: nothing is stamped again. */
+  takePending(): PendingQueue | undefined {
+    const local = this.local.takePending?.();
+    if (local === undefined) return undefined;
+    const taken = { local, unflushed: this.unflushed };
+    this.unflushed = new Map();
+    return taken as unknown as PendingQueue;
+  }
+
+  restorePending(taken: PendingQueue): void {
+    const { local, unflushed } = taken as unknown as { local: PendingQueue; unflushed: Map<string, Record<string, string> | undefined> };
+    this.local.restorePending?.(local);
+    // The versions from before those writes are the earlier ones.
+    for (const [key, prior] of this.unflushed) if (!unflushed.has(key)) unflushed.set(key, prior);
+    this.unflushed = unflushed;
+  }
+
+  private restoreFieldVersions(unflushed: Map<string, Record<string, string> | undefined>): void {
+    for (const [key, prior] of unflushed) {
+      if (prior) this.fieldVersions.set(key, prior);
+      else this.fieldVersions.delete(key);
+    }
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
@@ -235,8 +295,17 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.schemaChecked = true;
   }
 
+  /** Pull pages until the remote says nothing more follows (a server caps each pull). */
   private async pull(ctx: Context): Promise<void> {
-    const { changes, cursor } = await this.remote.pull(this.cursor, ctx);
+    for (;;) {
+      const before = this.cursor;
+      const more = await this.pullPage(ctx);
+      if (!more || this.cursor === before) return;
+    }
+  }
+
+  private async pullPage(ctx: Context): Promise<boolean> {
+    const { changes, cursor, hasMore } = await this.remote.pull(this.cursor, ctx);
     // Load every incoming change's current local record up front — one `uuid IN (…)` per model
     // instead of a query per change. Local writes here only queue (they persist after the loop), so
     // every `applyIncoming` sees the same pre-pull state whether read one-by-one or in a batch.
@@ -249,6 +318,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     this.cursor = cursor;
     if (applied > 0) await this.local.persist(ctx);
+    return hasMore === true;
   }
 
   /** Batch-load the current local record for every incoming change, keyed by `model\0uuid`. */
@@ -280,19 +350,67 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     );
     if (entries.length === 0) return;
 
-    const batch = entries.map((entry) => entry.change as unknown as SyncChange);
-    const { conflicts } = await this.remote.push(batch, ctx);
+    // In chunks a server takes (it caps one push), each dropped from the outbox once the server has it.
+    for (let i = 0; i < entries.length; i += PUSH_CHUNK) {
+      const chunk = entries.slice(i, i + PUSH_CHUNK);
+      const { conflicts, rejected } = await this.remote.push(chunk.map((entry) => entry.change as unknown as SyncChange), ctx);
 
-    // The remote rejected some in favour of a newer version — adopt it locally. (Conflicts are few,
-    // so resolving each one's local record individually is fine.)
-    for (const conflict of conflicts) {
-      await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
+      // The remote rejected some in favour of a newer version — adopt it locally. (Conflicts are few,
+      // so resolving each one's local record individually is fine.)
+      for (const conflict of conflicts) {
+        await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
+      }
+      for (const rejection of rejected ?? []) await this.adoptRejected(rejection, ctx);
+      // Drop the pushed entries (acknowledged or superseded — either way resolved).
+      for (const entry of chunk) {
+        this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
+      }
+      await this.local.persist(ctx);
     }
-    // Drop the pushed entries (acknowledged or superseded — either way resolved).
-    for (const entry of entries) {
-      this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
+  }
+
+  /**
+   * A change the server refused: the server's version replaces the local one whatever the clocks say
+   * (the local edit will never be accepted), or the local copy goes where the server has none this
+   * client may see. Then `onRejected` hears of it.
+   */
+  private async adoptRejected(rejection: SyncRejection, ctx: Context): Promise<void> {
+    if (rejection.code === "VERSION_AHEAD") {
+      // This replica's clock ran ahead of the server's. The edit is fine; its stamp isn't. Start the clock
+      // from real time again and queue the record as it stands here under a new stamp — refused again
+      // only while the device clock is still wrong, and never dropped.
+      this.hlc.reset();
+      const local = await this.localRecord(rejection.model, rejection.uuid, ctx);
+      if (local && local[TOMBSTONE_FIELD] === true) this.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      else if (local) {
+        const record: JsonObject = {};
+        for (const [key, value] of Object.entries(local)) if (!RESERVED.has(key)) record[key] = value;
+        this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+        this.save(rejection.model, record, ctx);
+      }
+      try {
+        this.onRejected?.(rejection);
+      } catch {
+        // a notification hook must not stop the sync
+      }
+      return;
     }
-    await this.local.persist(ctx);
+    const current = rejection.current;
+    if (current?.record) {
+      this.local.save(rejection.model, current.record, ctx);
+      if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
+    } else if (current === null && rejection.uuid) {
+      // The server has nothing for it this client may see: its copy goes too.
+      this.local.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+    } else if (current) {
+      this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+    }
+    try {
+      this.onRejected?.(rejection);
+    } catch {
+      // a notification hook must not stop the sync
+    }
   }
 
   /** Apply a remote change locally if the conflict policy says it wins. Returns whether it applied.

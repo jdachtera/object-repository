@@ -19,6 +19,7 @@ import { set, unset, inc, mul, push, addToSet, pull, type PatchSpec, type PatchS
 // `parseMongoFilter` lives in the expression layer (core-reachable, no Mongo-driver dependency); this
 // facade re-exports it so `object-repository/compat/mongo` stays a one-stop surface for a Mongo-syntax migration.
 import { parseMongoFilter, isOperatorObject, type MongoFilter } from "../expressions/mongoFilter.ts";
+import { compareText } from "../expressions/nodes.ts";
 
 export { parseMongoFilter };
 export type { MongoFilter };
@@ -264,8 +265,11 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
         const inserted = await insertUpsert(filter, update);
         return options.returnDocument === "before" ? null : inserted;
       }
+      // The instance is the record's one cached instance, which the patch brings up to date: the "before"
+      // document is a copy taken first.
+      const snapshot = { ...before };
       const after = await repo.patch(uuidOf(before), typedUpdate(update));
-      return options.returnDocument === "before" ? before : after;
+      return options.returnDocument === "before" ? snapshot : after;
     },
     async replaceOne(filter, replacement, options = {}) {
       const doc = await findFirst(filter);
@@ -408,6 +412,7 @@ function compareUnknown(a: unknown, b: unknown): number {
   if (a === b) return 0;
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
+  if (typeof a === "string" && typeof b === "string") return compareText(a, b); // by code point, as Mongo sorts
   return (a as number | string) < (b as number | string) ? -1 : 1;
 }
 

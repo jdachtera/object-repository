@@ -43,6 +43,9 @@ export async function replyToFrame(adapter: BackendAdapter, data: string, ctx: C
   } catch {
     return null;
   }
+  // The client's heartbeat (`WebSocketTransport`'s `heartbeatMs`): answered at once, so it can tell a
+  // live connection from one a proxy or a sleeping laptop has silently dropped.
+  if (message?.type === "ping") return JSON.stringify({ type: "pong" });
   if (message?.type !== "request" || !message.op) return null;
   // `adapter.handle` turns backend errors into error responses, so this only throws for a
   // structurally invalid `op`; callers contain that.

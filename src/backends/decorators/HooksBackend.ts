@@ -8,7 +8,7 @@ import type {
   InsertMode,
   PersistResult,
   SchemaAwareBackend,
-  Unsubscribe
+  Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
@@ -50,7 +50,12 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     private readonly hooks: Hooks
   ) {
     this.capabilities = inner.capabilities;
+    // The fields an access policy beneath hides (`PolicyBackend.hiddenFields`), for a `BackendAdapter` above.
+    const hidden = (inner as { hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null }).hiddenFields;
+    if (typeof hidden === "function") this.hiddenFields = (model, ctx) => hidden.call(inner, model, ctx);
   }
+
+  hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null;
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);
@@ -95,6 +100,15 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   /** Forward transaction rollback to the inner queue — without this, a rolled-back write would commit. */
   discardPending(): void {
     this.inner.discardPending?.();
+  }
+
+  /** The inner queue, as is: hooks don't run again when it is put back. */
+  takePending(): PendingQueue | undefined {
+    return this.inner.takePending?.();
+  }
+
+  restorePending(taken: PendingQueue): void {
+    this.inner.restorePending?.(taken);
   }
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {

@@ -7,8 +7,9 @@
  */
 import { describe, it, expect } from "vitest";
 import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";
-import { postgresDialect as PG, mysqlDialect as MY } from "./sql/dialect.js";
-import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul } from "../expressions/index.js";
+import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName, legacyIndexName } from "./sql/dialect.js";
+import { lowerToSql } from "./sql/lower.js";
+import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul, cond, cmp } from "../expressions/index.js";
 import type { AggregatePlan } from "../core/QueryPlan.js";
 
 const w = (expr: { serialize: () => import("../core/QueryPlan.js").ExpressionNode }, d: typeof PG | typeof MY) =>
@@ -34,7 +35,7 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(w(between("age", 18, 65), PG)).toEqual({ sql: `"age" BETWEEN ? AND ?`, params: [18, 65] });
     expect(w(and(gt("age", 18), eq("city", "eu")), PG)).toEqual({ sql: `("age" > ? AND "city" = ?)`, params: [18, "eu"] });
     expect(w(or(eq("a", "x"), eq("b", "y")), PG)!.sql).toBe(`("a" = ? OR "b" = ?)`);
-    expect(w(not(gt("age", 5)), PG)!.sql).toBe(`NOT ("age" > ?)`);
+    expect(w(not(gt("age", 5)), PG)!.sql).toBe(`NOT COALESCE(("age" > ?), FALSE)`);
   });
 
   it("computed expr filter (price * qty > 100) — numeric literals inline, operands null-coerced", () => {
@@ -55,6 +56,42 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(w(exists("x"), MY)).toBeNull();
   });
 
+  it("sum/avg stay exact: a non-integer number's values come back, an integer AVG is SUM over COUNT", () => {
+    const columns = new Map([["region", "text"], ["price", "float"], ["qty", "integer"], ["day", "date"]]);
+    const plan: AggregatePlan = {
+      model: "Sale",
+      where: { type: "all" },
+      groupBy: [],
+      aggregates: [
+        { name: "total", op: "sum", value: { type: "field", path: "price" } },
+        { name: "mean", op: "avg", value: { type: "field", path: "price" } },
+        { name: "units", op: "sum", value: { type: "field", path: "qty" } },
+        { name: "perLine", op: "avg", value: { type: "field", path: "qty" } },
+        { name: "lineTotal", op: "sum", value: mul(field("price"), field("qty")).serialize() },
+        { name: "padded", op: "sum", value: { type: "coalesce", operands: [{ type: "field", path: "price" }, { type: "lit", value: null }, { type: "lit", value: 0 }] } },
+        { name: "late", op: "avg", value: { type: "field", path: "day" } },
+        { name: "top", op: "max", value: { type: "field", path: "price" } },
+        { name: "hits", op: "sum", value: cond(cmp(field("qty"), ">", 0), 1, 0).serialize() },
+        { name: "share", op: "avg", value: cond(cmp(field("qty"), ">", 0), field("price"), 0).serialize() }
+      ]
+    };
+    const pg = compileAggregate(plan, PG, columns)!;
+    expect(pg.columns).toBe(
+      `array_agg("price") AS a0, array_agg("price") AS a1, COALESCE(SUM("qty"), 0) AS a2, SUM("qty") AS a3, COUNT("qty") AS c3, ` +
+        `array_agg((COALESCE("price", 0) * COALESCE("qty", 0))) AS a4, array_agg(COALESCE("price", NULL, 0)) AS a5, SUM("day") AS a6, COUNT("day") AS c6, ` +
+        `COALESCE(MAX("price"), 0) AS a7, COALESCE(SUM(CASE WHEN COALESCE(("qty" > 0), FALSE) THEN 1 ELSE 0 END), 0) AS a8, ` +
+        `array_agg(CASE WHEN COALESCE(("qty" > 0), FALSE) THEN "price" ELSE 0 END) AS a9`
+    );
+    // A cond over integer literals sums exactly in SQL; one with a float branch comes back as values.
+    expect(pg.finish).toEqual(["values", "values", undefined, "ratio", "values", "values", "ratio", undefined, undefined, "values"]);
+    expect(compileAggregate(plan, MY, columns)!.columns).toContain("JSON_ARRAYAGG(`price`) AS a0");
+    // A reduction over a value that isn't a number declines the push-down (the reference ignores it, SQL doesn't).
+    expect(compileAggregate({ ...plan, aggregates: [{ name: "label", op: "sum", value: { type: "field", path: "region" } }] }, PG, columns)).toBeNull();
+    // Without the column types no field is known to be a number: sum/avg/min/max don't push down.
+    expect(compileAggregate(plan, PG)).toBeNull();
+    expect(compileAggregate({ ...plan, aggregates: [{ name: "n", op: "count" }] }, PG)!.finish).toBeUndefined();
+  });
+
   it("aggregate compiles to GROUP BY with COALESCE'd reductions over columns", () => {
     const plan: AggregatePlan = {
       model: "Sale",
@@ -65,7 +102,8 @@ describe("SQL dialect compilation (columnar)", () => {
         { name: "total", op: "sum", value: { type: "field", path: "amount" } }
       ]
     };
-    expect(compileAggregate(plan, PG)).toEqual({
+    // An integer SUM is exact, so it stays a native reduction (a float one comes back as values, above).
+    expect(compileAggregate(plan, PG, new Map([["region", "text"], ["amount", "integer"]]))).toEqual({
       columns: `"region" AS g0, COUNT(*) AS a0, COALESCE(SUM("amount"), 0) AS a1`,
       groupBy: ` GROUP BY "region"`,
       params: [],
@@ -96,14 +134,35 @@ describe("SQL dialect compilation (columnar)", () => {
         { type: "vnot" as const, operand: { type: "vor" as const, operands: [] } }
       ]
     };
-    expect(compileValue(vand, PG)).toEqual({ sql: `(("a" > 1) AND (NOT FALSE))`, params: [] });
+    // `"a" > 1` is NULL for a null "a", which NOT would keep NULL: the comparison is coalesced to false.
+    expect(compileValue(vand, PG)).toEqual({ sql: `(COALESCE(("a" > 1), FALSE) AND (NOT FALSE))`, params: [] });
 
     const sw = {
       type: "switch" as const,
       branches: [{ when: { type: "vcompare" as const, op: "=" as const, left: { type: "field" as const, path: "t" }, right: { type: "lit" as const, value: "a" } }, then: { type: "lit" as const, value: 1 } }],
       otherwise: { type: "lit" as const, value: 0 }
     };
-    expect(compileValue(sw, PG)).toEqual({ sql: `CASE WHEN ("t" = ?) THEN 1 ELSE 0 END`, params: ["a"] });
+    expect(compileValue(sw, PG)).toEqual({ sql: `CASE WHEN COALESCE(("t" = ?), FALSE) THEN 1 ELSE 0 END`, params: ["a"] });
+  });
+
+  it("mod binds an operand's params once per place the dialect's truncation names it", () => {
+    // `a % (t = 'x' ? 8 : 3)`: the divisor carries a bound string, and Postgres's truncation repeats
+    // its argument (a corrected CAST, since pg-mem has no trunc()).
+    const divisor = {
+      type: "cond" as const,
+      test: { type: "vcompare" as const, op: "=" as const, left: { type: "field" as const, path: "t" }, right: { type: "lit" as const, value: "x" } },
+      then: { type: "lit" as const, value: 8 },
+      otherwise: { type: "lit" as const, value: 3 }
+    };
+    const modulo = { type: "arith" as const, op: "%" as const, operands: [{ type: "field" as const, path: "a" }, divisor] };
+    for (const d of [PG, MY]) {
+      const out = compileValue(modulo, d)!;
+      expect(out.sql.split("?").length - 1).toBe(out.params.length);
+      expect(new Set(out.params)).toEqual(new Set(["x"]));
+    }
+    expect(compileValue(modulo, PG)!.sql).not.toContain("trunc(");
+    expect(compileValue(modulo, PG)!.params).toHaveLength(2 + 7); // WHEN and A's divisor, then 7 in the truncation
+    expect(compileValue(modulo, MY)!.params).toHaveLength(3); // WHEN, A's divisor, truncate(x, 0)
   });
 
   it("returns null for value ops it can't emit (date parts), so the backend scans", () => {
@@ -123,7 +182,12 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(PG.columnType("integer")).toBe("bigint");
     expect(PG.columnType("boolean")).toBe("boolean");
     expect(PG.columnType("date")).toBe("bigint");
-    expect(MY.columnType("text")).toBe("text"); // real TEXT column — no varchar(255) truncation
+    // Every text-backed column orders by code point, whatever the database's collation (wordpress-1 …).
+    for (const tag of ["uuid", "text", "json", "array", "embedded", "scalar", "someCustomTag"]) {
+      expect(PG.columnType(tag)).toBe(`text COLLATE "C"`);
+    }
+    expect(MY.columnType("text")).toBe("longtext"); // not TEXT, which stops at 65,535 bytes (wordpress-4 …)
+    expect(MY.columnType("uuid")).toBe("varchar(255)"); // a caller-chosen key of up to 255 chars (nextcloud-1)
     expect(MY.columnType("boolean")).toBe("tinyint(1)");
 
     const create = PG.createTable("Song", [
@@ -131,7 +195,7 @@ describe("SQL dialect compilation (columnar)", () => {
       { name: "plays", type: "integer" }
     ]);
     expect(create).toBe(
-      `CREATE TABLE IF NOT EXISTS "Song" ("uuid" text PRIMARY KEY, "title" text, "plays" bigint, "_extra" text)`
+      `CREATE TABLE IF NOT EXISTS "Song" ("uuid" text COLLATE "C" PRIMARY KEY, "title" text COLLATE "C", "plays" bigint, "_extra" text COLLATE "C")`
     );
     expect(PG.upsert("Song", ["uuid", "title", "_extra"])).toBe(
       `INSERT INTO "Song" ("uuid", "title", "_extra") VALUES ($1, $2, $3) ON CONFLICT (uuid) DO UPDATE SET "title" = excluded."title", "_extra" = excluded."_extra"`
@@ -148,16 +212,33 @@ describe("SQL dialect compilation (columnar)", () => {
       { name: "title", type: "text" },
       { name: "plays", type: "integer" }
     ]);
-    expect(myCreate).toContain("`uuid` varchar(64) PRIMARY KEY"); // uuid PK stays varchar (indexable), not TEXT
-    expect(myCreate).toContain("`title` text"); // real TEXT column, no truncation
+    expect(myCreate).toBe(
+      "CREATE TABLE IF NOT EXISTS `Song` (`uuid` varchar(255) PRIMARY KEY, `title` longtext, `plays` bigint, `_extra` longtext) COLLATE=utf8mb4_0900_bin"
+    ); // uuid PK stays varchar (indexable); NO PAD binary collation (wordpress-3)
     // Without column types, columns index whole; with them, a TEXT-backed column gets a (255) prefix.
     expect(MY.createIndex("Song", "by_title", ["title"], false)).toBe("CREATE INDEX `by_title` ON `Song` (`title`)");
     expect(MY.createIndex("Song", "by_title", ["title"], false, new Map([["title", "text"]]))).toBe(
       "CREATE INDEX `by_title` ON `Song` (`title`(255))"
     );
-    // a compound index prefixes only the TEXT column, not the numeric one
+    // A unique index keys a TEXT column on a hash of its whole value too, after the columns (discourse-2);
+    // the numeric column indexes whole.
+    const hash = (column: string) => `(CAST(UNHEX(SHA2(\`${column}\`, 256)) AS BINARY(32)))`;
     expect(MY.createIndex("Song", "ti_pl", ["title", "plays"], true, new Map([["title", "text"], ["plays", "integer"]]))).toBe(
-      "CREATE UNIQUE INDEX `ti_pl` ON `Song` (`title`(255), `plays`)"
+      `CREATE UNIQUE INDEX \`ti_pl\` ON \`Song\` (\`title\`(255), \`plays\`, ${hash("title")})`
+    );
+    // Several TEXT columns share InnoDB's 3072-byte key: their prefixes shrink to fit, evenly.
+    const texts = new Map([["a", "text"], ["b", "json"], ["c", "text"], ["d", "text"]]);
+    expect(MY.createIndex("Song", "abcd", ["a", "b", "c", "d"], false, texts)).toBe("CREATE INDEX `abcd` ON `Song` (`a`(192), `b`(192), `c`(192), `d`(192))");
+    expect(MY.createIndex("Song", "abc", ["uuid", "a", "c"], true, texts)).toBe(
+      `CREATE UNIQUE INDEX \`abc\` ON \`Song\` (\`uuid\`, \`a\`(248), \`c\`(248), ${hash("a")}, ${hash("c")})`
+    );
+    // A JSON key part (a relation in the overflow) is a hash of its JSON text, NULL for a JSON null.
+    const term = "JSON_EXTRACT(`_extra`, '$.term')";
+    expect(MY.createIndex("Song", "rel", [{ column: "_extra", path: ["term"] }, "plays"], true, new Map([["plays", "integer"]]))).toBe(
+      `CREATE UNIQUE INDEX \`rel\` ON \`Song\` (\`plays\`, (CAST(UNHEX(SHA2(CASE WHEN JSON_TYPE(${term}) <> 'NULL' THEN CAST(${term} AS CHAR CHARACTER SET utf8mb4) END, 256)) AS BINARY(32))))`
+    );
+    expect(PG.createIndex("Song", "rel", [{ column: "_extra", path: ["meta", "term"] }, "plays"], true)).toBe(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "rel" ON "Song" ((CASE WHEN ("_extra"::jsonb -> 'meta' ->> 'term') IS NOT NULL THEN ("_extra"::jsonb -> 'meta' -> 'term') END), "plays")`
     );
     expect(MY.upsertMany("Song", ["uuid", "title"], 2)).toBe(
       "INSERT INTO `Song` (`uuid`, `title`) VALUES (?, ?), (?, ?) ON DUPLICATE KEY UPDATE `title` = VALUES(`title`)"
@@ -167,6 +248,29 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(PG.upsertMany("Song", ["uuid", "title"], 2)).toBe(
       `INSERT INTO "Song" ("uuid", "title") VALUES ($1, $2), ($3, $4) ON CONFLICT (uuid) DO UPDATE SET "title" = excluded."title"`
     );
+  });
+
+  it("an index name longer than the engine keeps ends in a hash of the whole name, within the limit", () => {
+    const declared = "index_issue_relations_on_issue_from_id_and_issue_to_id"; // Redmine's (redmine-3)
+    expect(physicalIndexName("rm_relations", "by_from")).toBe("rm_relations_by_from"); // unchanged within the limit
+    expect(physicalIndexName("rm", "songId-userId")).toBe("rm_songId_userId");
+    const pg = physicalIndexName("rm_issue_relations", declared, PG.maxIdentifierLength);
+    const my = physicalIndexName("rm_issue_relations", declared, MY.maxIdentifierLength);
+    expect([pg.length, my.length]).toEqual([63, 64]);
+    expect(pg).toMatch(/^rm_issue_relations_index_issue_relations_on_issue_from_[0-9a-f]{8}$/);
+    expect(physicalIndexName("rm_issue_relations", declared, 63)).toBe(pg); // stable
+    // Two names that share their first 63 characters stay two indexes.
+    expect(physicalIndexName("rm_issue_relations", `${declared}_and_type`, 63)).not.toBe(pg);
+    // A name of exactly 64 characters was built on MySQL, and still is under that name.
+    expect(physicalIndexName("m", "x".repeat(62), MY.maxIdentifierLength)).toBe(`m_${"x".repeat(62)}`);
+    // Postgres cut such a name to its first 63 characters before: the name an earlier release's index has.
+    expect(legacyIndexName("rm_issue_relations", declared, PG)).toBe(`rm_issue_relations_${declared}`.slice(0, 63));
+    expect(legacyIndexName("rm_issue_relations", declared, MY)).toBeNull(); // MySQL refused it: none was built
+    expect(legacyIndexName("rm", "short", PG)).toBeNull();
+    // Migration lowering names it the same way, so a migration's dropIndex finds what provisioning built.
+    const drop = (dialect: typeof PG) => lowerToSql({ kind: "dropIndex", model: "rm_issue_relations", index: declared }, dialect, new Set())![0]!.sql;
+    expect(drop(PG)).toBe(`DROP INDEX IF EXISTS "${pg}"`);
+    expect(drop(MY)).toBe(`DROP INDEX \`${my}\` ON \`rm_issue_relations\``);
   });
 
   it("upsertMany's optional updateColumns restricts the DO UPDATE / ON DUPLICATE KEY set (dirty-field tracking)", () => {

@@ -63,6 +63,8 @@ export type {
   Unsubscribe
 } from "./Backend.ts";
 export {
+  ProvisionWarning,
+  isProvisionWarning,
   isSchemaAware,
   isCounting,
   isAggregating,
@@ -78,12 +80,16 @@ export {
   migrationTarget
 } from "./Backend.ts";
 
+export { ObjectRepositoryError, RemoteError, isObjectRepositoryError } from "./errors.ts";
+
 export type {
   SyncTarget,
   SyncCursor,
   SyncChange,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
+  SyncRejection,
   ConflictPolicy
 } from "./SyncTarget.ts";
 

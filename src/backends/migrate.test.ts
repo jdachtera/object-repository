@@ -249,7 +249,7 @@ describe("migrations — MySQL DDL statement stream (capturing fake)", () => {
         m.addColumn("Song", "title", "text");
         m.renameColumn("Song", "title", "name");
         m.alterColumnType("Song", "plays", "float");
-        m.createIndex("Song", "by_name", ["name"], true, { name: "text" }); // TEXT column → (255) prefix
+        m.createIndex("Song", "by_name", ["name"], true, { name: "text" }); // TEXT column → (255) prefix, and unique: a hash
         m.dropIndex("Song", "by_name");
         m.dropColumn("Song", "name");
         m.dropTable("Song");
@@ -262,11 +262,11 @@ describe("migrations — MySQL DDL statement stream (capturing fake)", () => {
 
     const ddl = exec.log.filter((s) => !/_object_repository_migrations/.test(s));
     expect(ddl).toEqual([
-      "CREATE TABLE IF NOT EXISTS `Song` (`uuid` varchar(64) PRIMARY KEY, `plays` bigint, `_extra` longtext) COLLATE=utf8mb4_bin",
-      "ALTER TABLE `Song` ADD COLUMN `title` text",
+      "CREATE TABLE IF NOT EXISTS `Song` (`uuid` varchar(255) PRIMARY KEY, `plays` bigint, `_extra` longtext) COLLATE=utf8mb4_0900_bin",
+      "ALTER TABLE `Song` ADD COLUMN `title` longtext",
       "ALTER TABLE `Song` RENAME COLUMN `title` TO `name`",
       "ALTER TABLE `Song` MODIFY COLUMN `plays` double",
-      "CREATE UNIQUE INDEX `by_name` ON `Song` (`name`(255))",
+      "CREATE UNIQUE INDEX `by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))",
       "DROP INDEX `by_name` ON `Song`",
       "ALTER TABLE `Song` DROP COLUMN `name`",
       "DROP TABLE IF EXISTS `Song`",
@@ -275,7 +275,7 @@ describe("migrations — MySQL DDL statement stream (capturing fake)", () => {
 
     // The tracking table is created first and the migration recorded (positional `?`, MySQL types).
     expect(exec.log[0]).toBe(
-      "CREATE TABLE IF NOT EXISTS `_object_repository_migrations` (`name` varchar(64) PRIMARY KEY, `applied_at` bigint)"
+      "CREATE TABLE IF NOT EXISTS `_object_repository_migrations` (`name` varchar(255) PRIMARY KEY, `applied_at` bigint)"
     );
     expect(exec.log.at(-1)).toBe("INSERT INTO `_object_repository_migrations` (`name`, `applied_at`) VALUES (?, ?)");
   });

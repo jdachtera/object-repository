@@ -84,9 +84,9 @@ describe("date-part value ops run identically across backends (§11)", () => {
     }
   });
 
-  it("Mongo compiles YEAR(ts) via $toDate", () => {
+  it("Mongo compiles YEAR(ts) via $toDate over a $convert to long (the driver stores a small epoch ms as an int)", () => {
     expect(compileMongoFilter(in2024.serialize())).toEqual({
-      $expr: { $eq: [{ $year: { $toDate: "$ts" } }, { $literal: 2024 }] }
+      $expr: { $eq: [{ $year: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$ts" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$ts" } }, ""] }, 0, { $trim: { input: "$ts" } }] }, "$ts"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } } }, { $literal: 2024 }] }
     });
   });
 
@@ -102,7 +102,7 @@ describe("date-part value ops run identically across backends (§11)", () => {
 
   it("Mongo compiles dateToString via $dateToString over $toDate", () => {
     expect(compileMongoFilter(eq(dateToString(field("ts"), "%Y-%m"), "x").serialize())).toEqual({
-      $expr: { $eq: [{ $dateToString: { format: "%Y-%m", date: { $toDate: "$ts" } } }, { $literal: "x" }] }
+      $expr: { $eq: [{ $dateToString: { format: "%Y-%m", date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$ts" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$ts" } }, ""] }, 0, { $trim: { input: "$ts" } }] }, "$ts"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } } } }, { $literal: "x" }] }
     });
   });
 });

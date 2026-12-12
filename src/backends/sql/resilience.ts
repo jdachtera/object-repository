@@ -1,5 +1,5 @@
 /**
- * Connection resilience for the SQL executor (PRODUCTION_ROADMAP.md "Connection resilience"): a
+ * Connection resilience for the SQL executor: a
  * timeout on every driver call plus retry-with-backoff for transient failures — wrapped at the
  * `SqlExecutor` seam, which is the only layer that can retry *safely*.
  *
@@ -12,11 +12,12 @@
  *    (they're covered by retrying the transaction as a whole).
  */
 import type { SqlExecutor } from "./SqlBackend.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** Thrown when a driver call exceeds `timeoutMs`. Retryable by default (the read may just be slow). */
-export class TimeoutError extends Error {
+export class TimeoutError extends ObjectRepositoryError {
   constructor(timeoutMs: number) {
-    super(`Database operation timed out after ${timeoutMs}ms.`);
+    super(`Database operation timed out after ${timeoutMs}ms.`, "TIMEOUT");
     this.name = "TimeoutError";
   }
 }

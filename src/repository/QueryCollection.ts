@@ -1,4 +1,4 @@
-import type { QueryPlan, AggregatePlan, AggregateResultRow, WindowPlan, WindowFn, WindowFnKind, ExpressionNode } from "../core/QueryPlan.ts";
+import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import { all, and, or, eq, gt, lt } from "../expressions/builders.ts";
@@ -12,6 +12,37 @@ import type { Where } from "./where.ts";
 
 /** Above this many rows, an in-memory aggregate is flagged (the "no silent O(n)" rule, §11). */
 const IN_MEMORY_AGGREGATE_WARN_THRESHOLD = 50_000;
+
+/** Flag an aggregate or window computed in memory over more rows than the threshold. */
+export function warnIfUnbounded(model: string, rowCount: number): void {
+  if (rowCount > IN_MEMORY_AGGREGATE_WARN_THRESHOLD) {
+    // eslint-disable-next-line no-console
+    console.warn(`[orm] aggregating ${rowCount} rows in memory on "${model}"; consider a backend that pushes the aggregate down.`);
+  }
+}
+
+/** One group of an aggregate as the repository returns it: the decoded key values and the reductions. */
+export interface GroupedRow {
+  /** The group-key values, parallel to the plan's `groupBy` (see `groupBy` for their form). */
+  key: unknown[];
+  values: Record<string, number>;
+}
+
+/**
+ * The type of a `groupBy` key over a field of type `V`: the field's value as an instance holds it,
+ * except over a relation, whose key is the related record's uuid — `string` for a to-one (`| null`
+ * where it is unset), `string[]` for a to-many. A relation is told from its instance type, which has
+ * a `uuid: string` (as every model's does).
+ */
+export type GroupKey<V> = V extends Date
+  ? V
+  : V extends ReadonlyArray<infer E>
+    ? E extends { uuid: string }
+      ? string[]
+      : V
+    : V extends { uuid: string }
+      ? string
+      : V;
 
 /** Per-read options that stay off the serializable `QueryPlan` (a Repository-execution concern). */
 export interface ReadOptions {
@@ -27,8 +58,11 @@ export interface Queryable<T> {
   runCount(plan: QueryPlan, options?: ReadOptions): Promise<number>;
   /** Fetch rows projecting/loading only what `selection` references (projection-driven). */
   runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions): Promise<unknown[]>;
-  /** Push a grouped aggregate down to the backend; `null` if it can't (caller reduces in memory). */
-  runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<AggregateResultRow[] | null>;
+  /**
+   * Run a grouped aggregate: pushed down where the backend can, else reduced over the stored rows —
+   * the same numbers either way — with each key decoded as `groupBy` describes.
+   */
+  runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]>;
   /** Push a ranking window down to the backend (rows + window columns); `null` if it can't. */
   runWindow(plan: WindowPlan, options?: ReadOptions): Promise<unknown[] | null>;
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
@@ -230,10 +264,10 @@ export class QueryCollection<T> {
 
   // --- advanced query stages (ARCHITECTURE.md §11) -------------------------------------------
   //
-  // These run the reference (in-memory) semantics over the filtered set. `select` is row-shaped so
+  // These have the reference (in-memory) semantics over the filtered set. `select` is row-shaped so
   // it honours order + paging; `count`/`aggregate`/`groupBy`/`distinct` operate on the whole
-  // filtered set (paging applies to listings, not aggregates). Push-down to capable backends is the
-  // future optimization — the result is identical either way.
+  // filtered set (paging applies to listings, not aggregates). Each pushes down to a capable backend
+  // — the result is identical either way.
 
   /**
    * Project rows through a nestable selection object (typed). Respects order + paging.
@@ -272,58 +306,65 @@ export class QueryCollection<T> {
 
   /**
    * Compute named aggregates over the filtered set: `aggregate(a => ({ n: a.count(), avg: a.avg("age") }))`.
-   * Pushed down to a capable backend (`$group` / `GROUP BY`); otherwise reduced in memory — identical
-   * result either way (ARCHITECTURE.md §11).
+   * Pushed down to a capable backend (`$group` / `GROUP BY`); otherwise reduced in memory over the
+   * stored rows — identical result either way (ARCHITECTURE.md §11). Values reduce in their stored
+   * form, as the store holds them: `max(field("createdAt"))` of a `date()` is epoch ms, a codec'd field
+   * sums its stored values. A computed (virtual) field can't be reduced (no store holds it).
    */
   async aggregate<A extends Record<string, AggregateExpr<T>>>(
     build: (aggregators: Aggregators<T>) => A
   ): Promise<{ [K in keyof A]: number }> {
     const spec = build(AGGREGATORS as Aggregators<T>);
-    const pushed = await this.source.runAggregate(this.aggregatePlan([], spec), this.opts());
-    // A global aggregate yields one row; an empty store yields no rows → reference zeros over [].
-    if (pushed) return pushed.length ? pickValues(spec, pushed[0]!.values) : applyAggregates(spec, []);
-
-    const rows = await this.fetchAll();
-    this.warnIfUnbounded(rows.length);
-    return applyAggregates(spec, rows);
+    // A global aggregate is one row; a store with no rows may return none → zeros.
+    const [row] = await this.source.runAggregate(this.aggregatePlan([], spec), this.opts());
+    return pickValues(spec, row?.values ?? {});
   }
 
   /**
    * Group rows by a field and compute named aggregates per group. Pushed down to a capable backend,
-   * else grouped + reduced in memory (the reference semantics) — same result (ARCHITECTURE.md §11).
+   * else grouped + reduced in memory over the stored rows (the reference semantics) — the same result,
+   * keys included (ARCHITECTURE.md §11).
+   *
+   * The key is the field's value as an instance holds it (`T[K]`) on every engine: a `date()` key is a
+   * `Date`, a `boolean()` a boolean, an `integer()` a number, a codec'd field its decoded value, an
+   * absent value `null`. A key over a relation is the related record's **uuid** — a string for a
+   * to-one (`null` where it is unset), the array of uuids for a to-many — not a loaded instance: load
+   * the records you need with `getMany(keys)`. (`GroupKey` types it.)
    */
   async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T>>>(
     key: K,
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: T[K] } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: GroupKey<T[K]> } & { [N in keyof A]: number }>> {
     const groups = await this.groupByKeys([field(String(key))], build);
-    return groups.map(({ key: keyValues, values }) => ({ key: keyValues[0] as T[K], ...values }));
+    return groups.map(({ key: keyValues, values }) => ({ key: keyValues[0] as GroupKey<T[K]>, ...values }));
   }
 
   /**
    * Group by a computed value expression — `groupByExpr(year(field("createdAt")), a => ({ n: a.count() }))`
-   * for time buckets. Same push-down / in-memory-reference contract as `groupBy`; the key is whatever
-   * the expression evaluates to.
+   * for time buckets. Same push-down / in-memory-reference contract as `groupBy`. The key is the JSON
+   * value the expression yields over the stored record (a date reads as epoch ms), of the expression's
+   * result type on every engine: a comparison or `allOf` a boolean, arithmetic or a date part a number.
+   * A bare `field(…)` key is decoded as `groupBy`'s is (so a `date()` field gives a `Date`).
    */
   async groupByExpr<A extends Record<string, AggregateExpr<T>>>(
     keyExpr: ValueExpr,
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: JsonValue | Date } & { [N in keyof A]: number }>> {
     const groups = await this.groupByKeys([keyExpr], build);
-    return groups.map(({ key, values }) => ({ key: key[0] ?? null, ...values }));
+    return groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue | Date, ...values }));
   }
 
   /**
    * Group by several keys at once (fields or value expressions) — `groupByMany([field("provider"),
    * field("plan")], …)` or `[year(field("ts")), month(field("ts"))]` for month buckets. The `key` of
-   * each group is the array of key values, parallel to the inputs.
+   * each group is the array of key values, parallel to the inputs, each as `groupByExpr` gives it.
    */
   async groupByMany<A extends Record<string, AggregateExpr<T>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue[] } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: Array<JsonValue | Date> } & { [N in keyof A]: number }>> {
     const groups = await this.groupByKeys(keys, build);
-    return groups.map(({ key, values }) => ({ key, ...values }));
+    return groups.map(({ key, values }) => ({ key: key as Array<JsonValue | Date>, ...values }));
   }
 
   /**
@@ -358,34 +399,18 @@ export class QueryCollection<T> {
     if (pushed) return pushed as Array<T & { [N in keyof W]: number }>;
 
     const rows = await this.fetchAll();
-    this.warnIfUnbounded(rows.length);
+    warnIfUnbounded(this.source.modelName, rows.length);
     return computeWindow(plan, rows as unknown as JsonObject[]) as unknown as Array<T & { [N in keyof W]: number }>;
   }
 
-  /** Shared engine for all the group-by variants: push down if possible, else group in memory. */
+  /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
   private async groupByKeys<A extends Record<string, AggregateExpr<T>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue[]; values: { [N in keyof A]: number } }>> {
+  ): Promise<Array<{ key: unknown[]; values: { [N in keyof A]: number } }>> {
     const spec = build(AGGREGATORS as Aggregators<T>);
-
-    const pushed = await this.source.runAggregate(this.aggregatePlan(keys, spec), this.opts());
-    if (pushed) return pushed.map((row) => ({ key: row.key, values: pickValues(spec, row.values) }));
-
-    const rows = await this.fetchAll();
-    this.warnIfUnbounded(rows.length);
-
-    // Bucket by the evaluated key tuple, hashed so object/scalar keys dedupe the same way the
-    // backends' GROUP BY / $group do.
-    const buckets = new Map<string, { key: JsonValue[]; rows: T[] }>();
-    for (const row of rows) {
-      const key = keys.map((keyExpr) => keyExpr.evaluate(row as JsonObject));
-      const hash = JSON.stringify(key.map((value) => value ?? null));
-      const bucket = buckets.get(hash) ?? { key, rows: [] };
-      bucket.rows.push(row);
-      buckets.set(hash, bucket);
-    }
-    return [...buckets.values()].map(({ key, rows: bucket }) => ({ key, values: applyAggregates(spec, bucket) }));
+    const rows = await this.source.runAggregate(this.aggregatePlan(keys, spec), this.opts());
+    return rows.map((row) => ({ key: row.key, values: pickValues(spec, row.values) }));
   }
 
   /** Build the push-down plan from this collection's filter + group keys + an aggregate spec. */
@@ -402,7 +427,7 @@ export class QueryCollection<T> {
     };
   }
 
-  /** Fetch the full filtered set (filter + order, no paging) for aggregate-style operations. */
+  /** Fetch the full filtered set (filter + order, no paging) for `distinct` and an in-memory window. */
   private fetchAll(): Promise<T[]> {
     return this.source.runQuery({
       model: this.source.modelName,
@@ -410,16 +435,6 @@ export class QueryCollection<T> {
       order: [...this.order],
       paging: { start: 0 }
     }, this.opts());
-  }
-
-  private warnIfUnbounded(rowCount: number): void {
-    if (rowCount > IN_MEMORY_AGGREGATE_WARN_THRESHOLD) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `[orm] aggregating ${rowCount} rows in memory on "${this.source.modelName}"; ` +
-          `consider a backend that pushes the aggregate down.`
-      );
-    }
   }
 }
 
@@ -437,18 +452,6 @@ function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Ex
     return or(strict, and(eq(key.property, bound), build(i + 1)));
   };
   return build(0);
-}
-
-/** Reduce a spec over rows in memory (the reference path / fallback). */
-function applyAggregates<T, A extends Record<string, AggregateExpr<T>>>(
-  spec: A,
-  rows: readonly T[]
-): { [K in keyof A]: number } {
-  const result = {} as { [K in keyof A]: number };
-  for (const [name, expr] of Object.entries(spec) as Array<[keyof A, AggregateExpr<T>]>) {
-    result[name] = expr.reduce(rows);
-  }
-  return result;
 }
 
 /** Shape a pushed-down result row's values into the typed `{ name: number }` the spec promises. */

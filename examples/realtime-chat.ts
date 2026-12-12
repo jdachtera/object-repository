@@ -23,7 +23,8 @@ import {
   SYSTEM_CONTEXT,
   type ChangeEvent
 } from "../dist/index.js";
-import { BackendAdapter, attachWebSocketServer, RemoteBackend, WebSocketTransport } from "../dist/transport/index.js";
+import { RemoteBackend, WebSocketTransport } from "../dist/transport/index.js";
+import { BackendAdapter, attachWebSocketServer } from "../dist/transport/server.js";
 
 const ctx = SYSTEM_CONTEXT;
 
@@ -67,8 +68,10 @@ async function post(sender: Client, others: Client[], body: string) {
 async function main() {
   // ── Server: an in-memory store behind a WebSocket BackendAdapter ──────────────────────────────
   const serverStore = new InMemoryBackend();
+  const serverOrm = new RepositoryManager({ backend: serverStore });
+  defineChat(serverOrm); // the server validates every client write against its own models
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  attachWebSocketServer(wss, new BackendAdapter(serverStore));
+  attachWebSocketServer(wss, new BackendAdapter({ backend: serverStore, models: serverOrm }));
   await new Promise<void>((resolve) => wss.on("listening", resolve));
   const url = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`;
 

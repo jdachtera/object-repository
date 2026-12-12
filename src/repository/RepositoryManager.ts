@@ -1,5 +1,5 @@
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
-import { isJournalSource, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
+import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { downOps } from "../migrations/ops.ts";
@@ -10,27 +10,52 @@ import { commandClient, isChangeDeliverable, type CommandClient, type CommandMap
 import type { Transport } from "../core/Transport.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
-import { SYSTEM_CONTEXT } from "../core/types.ts";
+import { RESERVED_RECORD_FIELDS, SYSTEM_CONTEXT } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
-import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionState } from "./Repository.ts";
+import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
+import { PendingWrites } from "./pendingWrites.ts";
+import { UnitOfWork } from "./unitOfWork.ts";
+import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
+import { foldMistypedFilter } from "./storedForm.ts";
 
-/** The `createdAt` / `updatedAt` properties added by `timestamps: true` (typed as `Date`). */
-export interface TimestampProperties {
-  createdAt: ScalarProperty<Date, number>;
-  updatedAt: ScalarProperty<Date, number>;
-}
+/**
+ * The `createdAt` / `updatedAt` properties added by `timestamps` (typed as `Date`), under their
+ * configured names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }` types
+ * `created_at` and `updated_at`.
+ *
+ * A type alias, not an interface: an interface has no implicit index signature, so `P &` an interface
+ * is no `PropertyMap`, and `Model<typeof repo>` (which infers through `Repository<P extends
+ * PropertyMap>`) came out `never` for every repository defined with `timestamps` or `softDelete`.
+ */
+export type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = {
+  // A name only known as `string` adds no key: the type can't say which one the runtime uses.
+  [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>;
+};
+
+/** `define()`'s `timestamps`: `true` for `createdAt`/`updatedAt`, or the names to store them under. */
+export type TimestampsOption<C extends string = "createdAt", U extends string = "updatedAt"> = true | { createdAt?: C; updatedAt?: U };
 
 /** The default column name the soft-delete marker is stored under. */
 export const SOFT_DELETE_FIELD = "deletedAt";
 
-/** The nullable `deletedAt` marker property added by `softDelete: true` (typed as `Date | null`). */
-export interface SoftDeleteProperties {
-  deletedAt: ScalarProperty<Date | null, number | null>;
-}
+/**
+ * The nullable marker property added by `softDelete` (typed as `Date | null`), under its configured
+ * name: `deletedAt` for `softDelete: true`, `deleted_at` for `softDelete: { field: "deleted_at" }`. A
+ * name only known as `string` adds no key (the type can't say which one the runtime uses).
+ */
+export type SoftDeleteProperties<F extends string = typeof SOFT_DELETE_FIELD> = string extends F
+  ? {}
+  : { [K in F]: ScalarProperty<Date | null, number | null> };
+
+/**
+ * `P` plus the properties `define()` injects, as the runtime adds them: a property the model declares
+ * itself under an injected name is kept, not replaced (`withTimestamps`, `withSoftDelete`).
+ */
+type WithInjected<P extends PropertyMap, I> = P & Omit<I, keyof P>;
 
 export interface RepositoryManagerOptions {
   /** Backend shared by every repository this manager defines (defaults to in-memory). */
@@ -45,7 +70,15 @@ export interface RepositoryManagerOptions {
   /**
    * Called when a schema-aware backend fails to provision a model (table/index DDL). `define()` is
    * synchronous, so the failure cannot be thrown there; it is reported here (default: `console.error`)
-   * and also rejects `ready()`. Indexes (and unique-constraint mapping) are NOT retried lazily.
+   * and also rejects `ready()`. Whether the backend tries again is its own: the SQL backends provision
+   * the model again on its next operation, and MongoBackend builds its indexes again on its next write
+   * (each fails until provisioning succeeds); SQLite only creates a missing table again, and indexes (and
+   * unique-constraint mapping) are otherwise NOT retried.
+   *
+   * It also receives a `ProvisionWarning`: the model is provisioned and its writes go on, but the store
+   * holds something the operator should act on — on Mongo, an index an earlier deploy or release left
+   * (a TTL index the model no longer declares, a unique index built with an older filter), with the
+   * `dropIndex` to run. A warning does not reject `ready()`.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
@@ -53,6 +86,21 @@ export interface RepositoryManagerOptions {
    * migration operation applies immediately, the behaviour that predates the gate.
    */
   schema?: SchemaVersioning;
+  /**
+   * Read `get()` and `list()` through to the store rather than serving the repositories' caches.
+   *
+   * The caches (the identity map's instances and the query-result cache) are kept fresh by the
+   * backend's change feed, which reports this process's writes only. Over a store other processes write
+   * to as well (Postgres, MySQL and Mongo: `capabilities.sharedStore`), a cached `list()` or `get()`
+   * would keep serving rows another instance of the app has since changed. So there the default is to
+   * read through: every `list()` and `get()` asks the store, and the records it returns update the
+   * cached instances in place (object identity stays; a field edited here and not yet saved keeps the
+   * edit). Records reached through a relation are still served from the identity map once loaded.
+   *
+   * `false` keeps the caches on such a store (one process only, or staleness you accept); `true` reads
+   * through on any store. Default: `backend.capabilities.sharedStore`.
+   */
+  readThrough?: boolean;
 }
 
 export interface DefineConfig<P extends PropertyMap> {
@@ -61,15 +109,17 @@ export interface DefineConfig<P extends PropertyMap> {
   /**
    * Auto-manage `createdAt` / `updatedAt` (`date()` fields, added to the model type). `createdAt`
    * is set once on first save; `updatedAt` is set on every save and `patch`. Fields you declare
-   * yourself with those names are respected (not overwritten with a default property).
+   * yourself with those names are respected (not overwritten with a default property). Pass the names
+   * to store them under another (`{ createdAt: "created_at", updatedAt: "updated_at" }`, an existing
+   * table's columns); the model type names them the same.
    */
-  timestamps?: boolean;
+  timestamps?: boolean | { createdAt?: string; updatedAt?: string };
   /**
    * Soft-delete: `remove()` stamps a nullable `deletedAt` marker instead of deleting the row, and every
    * read excludes soft-deleted rows by default (use `.includeDeleted()` to include them, `restore()` to
    * bring one back, or `remove(instance, { hard: true })` to truly delete). Pass `{ field }` to rename
-   * the marker column. A soft-deleted row keeps occupying any `unique` value (restore or hard-delete to
-   * reuse it).
+   * the marker column (the model type names it the same: `{ field: "deleted_at" }` types `deleted_at`).
+   * A soft-deleted row keeps occupying any `unique` value (restore or hard-delete to reuse it).
    */
   softDelete?: boolean | { field?: string };
   /** Model-level indexes (compound, unique, TTL, text, partial) beyond the per-scalar `index`/`unique` hints. */
@@ -94,11 +144,16 @@ export interface IndexDecl {
   fields: Array<string | IndexField>;
   unique?: boolean;
   sparse?: boolean;
-  /** Mongo TTL — expire documents `ttlSeconds` after the field's date value. */
+  /** Mongo TTL — expire documents `ttlSeconds` after the date in the index's one `date()` field. */
   ttlSeconds?: number;
   /** Mongo text index over the fields. */
   text?: boolean;
-  /** Partial-index predicate (Mongo `partialFilterExpression`). */
+  /**
+   * Partial-index predicate. With `unique`, the key is held only by the records it matches: `{ fields:
+   * ["slug"], unique: true, where: eq("status", "published") }` keeps published slugs unique and lets
+   * drafts share one. Every backend enforces it so, or refuses the index (`ready()` rejects) where its
+   * engine can't express the predicate — see `IndexSpec.where`.
+   */
   where?: Expression;
 }
 
@@ -129,6 +184,16 @@ export class RepositoryManager {
   >();
   /** Shared with every repository so an immediately-persisting write can refuse to escape a transaction. */
   private readonly txState: TransactionState = { mode: "none" };
+  /**
+   * Transactions open on this manager. They can end in any order (two requests' transactions
+   * interleave), so the mode goes back to "none" when the last one ends — not when the most recent
+   * one's predecessor did.
+   */
+  private openTransactions = 0;
+  /** Writes the outer repositories queued on the backend and haven't flushed, so a failed flush can drop them. */
+  private readonly pending = new PendingWrites();
+  /** Whether the repositories read `get()`/`list()` through to the store (see the `readThrough` option). */
+  private readonly readThrough: boolean;
   /** Which compatibility windows the store says have closed — read once a model declares one. */
   private readonly windows = new WindowState();
   private windowsLoaded = false;
@@ -149,6 +214,7 @@ export class RepositoryManager {
       options.onProvisionError ?? ((model, error) => console.error(`[object-repository] provisioning "${model}" failed`, error));
     this.backend = options.backend ?? new InMemoryBackend();
     this.ctx = options.context ?? SYSTEM_CONTEXT;
+    this.readThrough = options.readThrough ?? this.backend.capabilities.sharedStore === true;
     this.generateId = options.generateId;
     this.schema = options.schema;
     // Behind a RemoteBackend, the journal read a window-declaring `define()` starts goes out before the
@@ -185,17 +251,31 @@ export class RepositoryManager {
   }
 
   /** Define a model and get back a repository typed by its property map. */
-  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true; softDelete: true | { field?: string } }): Repository<P & TimestampProperties & SoftDeleteProperties>;
-  define<P extends PropertyMap>(config: DefineConfig<P> & { softDelete: true | { field?: string } }): Repository<P & SoftDeleteProperties>;
-  define<P extends PropertyMap>(config: DefineConfig<P> & { timestamps: true }): Repository<P & TimestampProperties>;
+  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD, C extends string = "createdAt", U extends string = "updatedAt">(
+    config: DefineConfig<P> & { timestamps: TimestampsOption<C, U>; softDelete: true | { field?: F } }
+  ): Repository<WithInjected<P, TimestampProperties<C, U> & SoftDeleteProperties<F>>>;
+  define<P extends PropertyMap, F extends string = typeof SOFT_DELETE_FIELD>(
+    config: DefineConfig<P> & { softDelete: true | { field?: F } }
+  ): Repository<WithInjected<P, SoftDeleteProperties<F>>>;
+  define<P extends PropertyMap, C extends string = "createdAt", U extends string = "updatedAt">(
+    config: DefineConfig<P> & { timestamps: TimestampsOption<C, U> }
+  ): Repository<WithInjected<P, TimestampProperties<C, U>>>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P>;
   define<P extends PropertyMap>(config: DefineConfig<P>): Repository<P> {
     const softDelete = config.softDelete
       ? { field: (typeof config.softDelete === "object" ? config.softDelete.field : undefined) ?? SOFT_DELETE_FIELD }
       : null;
-    let properties = config.timestamps ? withTimestamps(config.properties) : config.properties;
+    const timestamps = timestampFields(config.name, config.timestamps);
+    if (timestamps) {
+      for (const name of [timestamps.createdAt, timestamps.updatedAt]) {
+        // Stamped on every save: under the soft-delete marker's name it would hide every record.
+        if (softDelete?.field === name) throw new Error(`define("${config.name}"): timestamps can't use "${name}", the soft-delete marker's name.`);
+      }
+    }
+    let properties = timestamps ? withTimestamps(config.properties, timestamps) : config.properties;
     if (softDelete) properties = withSoftDelete(properties, softDelete.field);
     const typed = properties as P;
+    assertNoReservedNames(config.name, typed);
     assertMirrorsAreSound(config.name, typed);
     const repository = new Repository<P>(
       config.name,
@@ -203,17 +283,18 @@ export class RepositoryManager {
       this.backend,
       this.ctx,
       (model) => this.registry.get(model),
-      config.timestamps ? TIMESTAMP_FIELDS : null,
+      timestamps,
       softDelete,
       this.generateId,
-      { state: this.txState, scoped: false },
-      this.windows
+      { state: this.txState, scoped: false, pending: this.pending },
+      this.windows,
+      this.readThrough
     );
     // Registered by name so relations resolve their target regardless of definition order.
     this.registry.set(config.name, repository);
     this.defs.set(config.name, {
       properties: typed,
-      timestamps: config.timestamps ? TIMESTAMP_FIELDS : null,
+      timestamps,
       softDelete,
       indexes: config.indexes
     });
@@ -244,9 +325,12 @@ export class RepositoryManager {
    *
    *   await orm.transaction(async () => { accounts.save(from); accounts.save(to); });
    *
-   * On a backend with real transactions (Postgres / MySQL / SQLite), `fn` also receives a `tx`
-   * **scope** whose repositories are **interactive**: a write you `persist()` through a `tx`
-   * repository is visible to a later read through the same `tx` repository, before commit —
+   * `fn` also receives a `tx` **scope**: its repositories (`tx.repository(name)`) write into this
+   * transaction alone, whatever else runs concurrently on the same backend.
+   *
+   * On a backend with interactive transactions (Postgres / MySQL), the `tx` repositories read and write
+   * on the transaction's own connection: a write you `persist()` through one is visible to a later read
+   * through the same scope, before commit, and `patch`/`upsert` run inside the transaction —
    *
    *   await orm.transaction(async (tx) => {
    *     const accounts = tx.repository<typeof accounts>("Account");
@@ -255,62 +339,161 @@ export class RepositoryManager {
    *     await accounts.persist();                   // now visible to the next tx read
    *   });
    *
-   * Writes made through the *outer* repositories inside `fn` are folded into the same transaction, so
-   * mixing the two still commits atomically. If `fn` throws, nothing is persisted, the DB transaction
-   * rolls back, and queued writes are discarded — but instances you mutated in memory are not reverted
-   * (re-fetch after a failure). On a backend without transactions (in-memory, IndexedDB) this degrades
-   * to write-batching: `fn` runs, then its queued writes flush once; the `tx` scope still works but
-   * offers no uncommitted-read isolation.
+   * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
+   * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
+   * returns. There a `tx` repository's `persist()` writes nothing yet (and a query doesn't see the
+   * transaction's own writes); `patch`/`patchWhere`/`upsert`/`create`, which can't be held, are refused.
+   * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
+   * failure elsewhere — see `MongoBackend.persist`.)
+   *
+   * If `fn` throws, nothing it wrote is stored: the DB transaction rolls back, or the unit of work is
+   * dropped. Instances you mutated in memory are not reverted (re-fetch after a failure). Once it
+   * commits, the outer repositories' cached instances take the committed values (except fields edited
+   * and not yet saved here).
+   *
+   * The transaction covers the code running inside `fn`, followed through every `await` (an
+   * `AsyncLocalStorage` context), and nothing else. Writes made through the *outer* repositories inside
+   * `fn` join it as if made through `tx` (an outer `persist()` there writes nothing until the transaction
+   * ends, on a batching backend), but reads through them see only committed data, and
+   * `patch`/`patchWhere`/`upsert`/`create` on them are refused there: use the `tx` repositories for those. Code outside `fn` is untouched: a concurrent request's writes are
+   * neither committed nor discarded with the transaction, and its `patch()`/`upsert()` run as usual.
+   * Where the runtime has no `AsyncLocalStorage` (a browser), the transaction can't tell its own code
+   * from a concurrent caller's, and falls back to covering the whole manager while it is open: outer
+   * writes go to the backend's shared queue and commit with the transaction, a throw discards that
+   * queue, and every outer `patch()`/`upsert()`/`create()` is refused meanwhile.
+   *
+   * A batching backend must be able to drop its queue (`Backend.discardPending`), or the rolled-back
+   * writes would be committed by the next `persist()`; a backend without it is refused.
    */
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
     // So no write inside `fn` has to wait for the journal to be read, and saves held until it was are
-    // committed with the transaction.
+    // committed before the transaction, as their persist() would have.
     await this.windows.release();
     await this.windows.ready;
-    const prevMode = this.txState.mode;
-    if (isTransactional(this.backend)) {
-      return this.backend.transaction(async (txBackend) => {
-        const scope = this.scopeOver(txBackend);
-        this.txState.mode = "interactive";
-        try {
-          return await fn(scope.scope);
-        } finally {
-          this.txState.mode = prevMode;
-          scope.dispose();
-        }
-      }, this.ctx);
+    // Without AsyncLocalStorage the transaction's own code can't be told from a concurrent caller's: the
+    // outer repositories write to the backend's queue as before, and a throw discards that queue.
+    const scoped = txContext.available;
+    // A backend that has transaction() but declares `transactions: false` (a SQL executor with no
+    // transaction hook) can't isolate or roll back: it takes the write-batching path below.
+    if (isTransactional(this.backend) && this.backend.capabilities.transactions) {
+      let pending: PendingWrites | undefined;
+      try {
+        return await this.backend.transaction(async (txBackend) => {
+          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending: new PendingWrites() };
+          const scope = this.scopeOver(closedAfter(txBackend, active), active.pending);
+          pending = active.pending;
+          this.enterTransaction("interactive");
+          try {
+            return await txContext.run(active, () => fn(scope.scope));
+          } finally {
+            this.close(active);
+            scope.dispose();
+          }
+        }, this.ctx);
+      } catch (error) {
+        // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
+        // left alone.
+        if (pending) PendingWrites.drop(pending.take());
+        throw error;
+      }
     }
-    const scope = this.scopeOver(this.backend);
-    this.txState.mode = "batching";
+    if (typeof this.backend.discardPending !== "function") {
+      throw new Error(
+        "transaction() needs a backend that can drop queued writes (`discardPending`) when it has no interactive `transaction()`: without it, a rolled-back transaction's writes would be committed by the next persist(). Implement discardPending on the backend (and forward it through any decorator)."
+      );
+    }
+    const unit = new UnitOfWork(this.backend);
+    const active: ActiveTransaction = { owner: this.txState, mode: "batching", backend: unit.view, pending: new PendingWrites() };
+    const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
+    this.enterTransaction("batching");
     let result: T;
     try {
-      result = await fn(scope.scope);
+      result = await txContext.run(active, () => fn(scope.scope));
     } catch (error) {
-      this.backend.discardPending?.();
+      // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
+      // the instances they carried.
+      PendingWrites.drop(active.pending.take());
+      if (!scoped) {
+        // Without the async context, writes made through the outer repositories inside `fn` are on the
+        // backend's queue: discard it, and stop serving the instances it carried.
+        this.backend.discardPending();
+        PendingWrites.drop(this.pending.take());
+      }
       throw error;
     } finally {
-      this.txState.mode = prevMode;
+      this.close(active);
       scope.dispose();
     }
-    await this.backend.persist(this.ctx);
+    const taken = active.pending.take();
+    if (!scoped) {
+      // Without the async context, the writes the outer repositories made inside `fn` are on the
+      // backend's queue, and commit with the transaction.
+      for (const [holder, uuids] of this.pending.take()) {
+        const into = taken.get(holder);
+        if (into) uuids.forEach((uuid) => into.add(uuid));
+        else taken.set(holder, uuids);
+      }
+    }
+    // Commit. Writes other callers queued and haven't persisted are taken off the queue as they are
+    // (nothing runs again: see `Backend.takePending`), so the flush carries the transaction's writes
+    // alone, and put back in the same synchronous turn as the flush starts: it takes the queue in its
+    // first step. A backend that can't do that flushes them with the transaction's.
+    const others = scoped ? this.backend.takePending?.() : undefined;
+    let flushing: Promise<unknown>;
+    try {
+      try {
+        unit.replay();
+        flushing = this.backend.persist(this.ctx);
+      } catch (error) {
+        // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
+        // whole, so drop what was queued already.
+        this.backend.discardPending();
+        throw error;
+      } finally {
+        if (others !== undefined) this.backend.restorePending?.(others);
+      }
+      await flushing;
+    } catch (error) {
+      PendingWrites.drop(taken);
+      throw error;
+    }
     return result;
   }
 
   /**
-   * Build a transaction scope over `backend` — a fresh set of repositories (one per defined model)
-   * bound to it, resolving relations amongst themselves. Over a tx-scoped backend these are the
-   * interactive repositories `fn` reads and writes through. `dispose()` unsubscribes them from the
-   * change feed once the transaction ends (they're single-use).
+   * The transaction's callback has returned or thrown: code it started that runs on (a timer, a
+   * fire-and-forget write) is no longer inside it, and its own backend refuses further use.
    */
-  private scopeOver(backend: Backend): { scope: TransactionScope; dispose: () => void } {
+  private close(active: ActiveTransaction): void {
+    active.closed = true;
+    this.leaveTransaction();
+  }
+
+  private enterTransaction(mode: TransactionMode): void {
+    this.openTransactions++;
+    this.txState.mode = mode;
+  }
+
+  private leaveTransaction(): void {
+    if (--this.openTransactions === 0) this.txState.mode = "none";
+  }
+
+  /**
+   * Build a transaction scope over `backend` — a fresh set of repositories (one per defined model)
+   * bound to it, resolving relations amongst themselves: over a tx-scoped backend the interactive
+   * repositories `fn` reads and writes through, over a unit of work the batching ones. `dispose()`
+   * unsubscribes them from the change feed once the transaction ends (they're single-use).
+   */
+  private scopeOver(backend: Backend, pending: PendingWrites): { scope: TransactionScope; dispose: () => void } {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const registry = new Map<string, Repository<any>>();
     const resolve = (model: string) => registry.get(model);
+    // The scope's repositories write through their own queue (the tx connection's, or the unit's).
     for (const [name, def] of this.defs) {
       registry.set(
         name,
-        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true }, this.windows)
+        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true, pending }, this.windows, this.readThrough)
       );
     }
     const scope: TransactionScope = {
@@ -383,11 +566,20 @@ export class RepositoryManager {
   private async migrating<T>(what: string, body: () => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`${what} while ${this.txState.migrating} is already running on this manager.`);
     if (this.txState.mode !== "none") throw new Error(`${what} can't run inside a transaction.`);
+    // Models defined just before the run may still be provisioning; their DDL racing the run's writes
+    // deadlocks on MySQL. A failed provisioning is reported through onProvisionError and ready().
+    await Promise.allSettled(this.provisioning);
     // Writes the application queued and hasn't persisted yet go out first, as it asked, under the shape
     // it wrote them for. Left queued, the runner's first flush would commit them with its own writes,
     // and a failed run's discard would drop them.
     await this.windows.release();
-    await this.backend.persist(this.ctx);
+    const taken = this.pending.take();
+    try {
+      await this.backend.persist(this.ctx);
+    } catch (error) {
+      PendingWrites.drop(taken);
+      throw error;
+    }
     this.txState.migrating = what;
     try {
       return await body();
@@ -483,7 +675,7 @@ export class RepositoryManager {
     if (!def || !isSchemaAware(this.backend)) return;
     // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
     // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
-    // Only table creation is retried lazily by the backend; indexes and unique-constraint mapping are not.
+    // Whether the backend retries lazily is its own (see `onProvisionError`).
     let provisioned: Promise<void>;
     try {
       provisioned = Promise.resolve(
@@ -496,6 +688,11 @@ export class RepositoryManager {
     } catch (error) {
       provisioned = Promise.reject(error);
     }
+    // A warning means the model is provisioned and its writes go on: report it, don't fail ready() with it.
+    provisioned = provisioned.catch((error: unknown) => {
+      if (!isProvisionWarning(error)) throw error;
+      this.onProvisionError(model, error);
+    });
     this.provisioning.push(provisioned);
     provisioned.catch((error) => this.onProvisionError(model, error));
   }
@@ -605,8 +802,22 @@ export class RepositoryManager {
 }
 
 /** Add default `date()` timestamp properties, but never clobber ones the caller declared. */
-function withTimestamps(properties: PropertyMap): PropertyMap {
-  return { [TIMESTAMP_FIELDS.createdAt]: date(), [TIMESTAMP_FIELDS.updatedAt]: date(), ...properties };
+/** The field names `timestamps` asks for, or `null` without it. */
+function timestampFields(model: string, option: DefineConfig<PropertyMap>["timestamps"]): TimestampFields | null {
+  if (!option) return null;
+  if (option === true) return TIMESTAMP_FIELDS;
+  const fields = { createdAt: option.createdAt ?? TIMESTAMP_FIELDS.createdAt, updatedAt: option.updatedAt ?? TIMESTAMP_FIELDS.updatedAt };
+  for (const name of [fields.createdAt, fields.updatedAt]) {
+    if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error(`define("${model}"): timestamps field name ${JSON.stringify(name)} must be a plain field name (letters, digits and _).`);
+    }
+  }
+  if (fields.createdAt === fields.updatedAt) throw new Error(`define("${model}"): timestamps' createdAt and updatedAt can't share the name "${fields.createdAt}".`);
+  return fields;
+}
+
+function withTimestamps(properties: PropertyMap, fields: TimestampFields): PropertyMap {
+  return { [fields.createdAt]: date(), [fields.updatedAt]: date(), ...properties };
 }
 
 /** Add the nullable soft-delete marker property, unless the caller already declared one by that name. */
@@ -655,6 +866,40 @@ function declaresWindow(properties: PropertyMap): boolean {
  * Each of these is a case where mirroring would appear to work and then quietly produce wrong data,
  * so they're refused at definition time rather than discovered in production.
  */
+/**
+ * Property names a store keeps for itself, compared without case (MySQL column names ignore it), with
+ * what holds them. A property by one of these names collided with the store's own: the columnar SQL
+ * stores listed the column twice and provisioning failed, while the reference, SQLite, IndexedDB and
+ * Mongo silently made a `uuid` property the record identity (and Mongo dropped `_id`, and `__ttl`, on
+ * read).
+ */
+const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
+  ["uuid", "the record identity, which every store keys records by (set it with createInstance({ uuid }))"],
+  ["_extra", "the SQL stores' overflow column for fields without a column of their own (OVERFLOW_COLUMN)"],
+  ["_id", "Mongo's document key"],
+  ["__ttl", "the Mongo backend's BSON date copies of a model's TTL fields, which it strips from every read"],
+  ...[...RESERVED_RECORD_FIELDS].map((name): [string, string] => [name.toLowerCase(), "the sync layer's bookkeeping on every stored record"])
+]);
+
+/**
+ * Refuse a property a store can't hold under its name, the same way on every engine, when the model is
+ * defined: a reserved name (`RESERVED_PROPERTY_NAMES`), a name with a `.` (every filter, sort and index
+ * reads it as a path into a subdocument), or one starting with `$` (Mongo reads it as an operator).
+ */
+function assertNoReservedNames(model: string, properties: PropertyMap): void {
+  for (const name of Object.keys(properties)) {
+    const reserved = RESERVED_PROPERTY_NAMES.get(name.toLowerCase());
+    const why = reserved
+      ? `"${name}" is reserved for ${reserved}`
+      : name.includes(".")
+        ? `a "." in a property name reads as a path into a subdocument`
+        : name.startsWith("$")
+          ? `a property name can't start with "$" (Mongo reads it as an operator)`
+          : null;
+    if (why) throw new Error(`"${model}.${name}": ${why}. Declare the field under another name.`);
+  }
+}
+
 function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
   const scalars = new Set(
     Object.keys(properties).filter((name) => (properties[name] as AnyProperty).kind === "scalar")
@@ -714,7 +959,8 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       sparse: decl.sparse,
       ttlSeconds: decl.ttlSeconds,
       text: decl.text,
-      where: decl.where?.serialize()
+      // A mistyped comparison in the predicate gets the reference's answer, as in a filter.
+      where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
   }
   return specs;

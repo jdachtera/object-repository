@@ -29,7 +29,8 @@ import {
   type WireResponse
 } from "../dist/index.js";
 import { SQLiteBackend } from "../dist/backends/sqlite/index.js";
-import { BackendAdapter, createRequestListener, RemoteBackend, HttpTransport } from "../dist/transport/index.js";
+import { RemoteBackend, HttpTransport } from "../dist/transport/index.js";
+import { BackendAdapter, createRequestListener } from "../dist/transport/server.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -86,7 +87,7 @@ async function main() {
   }
   await seedRepo.persist();
 
-  const server: Server = createServer(createRequestListener(new BackendAdapter(serverStore)));
+  const server: Server = createServer(createRequestListener(new BackendAdapter({ backend: serverStore, models: serverManager, maxRows: Infinity /* the naive pull below fetches every row on purpose */ })));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 

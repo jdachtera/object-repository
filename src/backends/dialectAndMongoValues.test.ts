@@ -32,7 +32,10 @@ describe("SQL dialect statement builders", () => {
       " LIMIT 18446744073709551615 OFFSET 5",
       " LIMIT 10 OFFSET 5"
     ]);
-    expect(pg.truncate("x")).toBe("trunc(x)");
+    // CAST rounds; the CASE steps it back toward zero (pg-mem has no trunc()).
+    expect(pg.truncate("x")).toBe(
+      "(CAST(x AS bigint) - CASE WHEN x >= 0 AND CAST(x AS bigint) > x THEN 1 WHEN x < 0 AND CAST(x AS bigint) < x THEN -1 ELSE 0 END)"
+    );
     expect(my.truncate("x")).toBe("truncate(x, 0)");
     expect([pg.nullsOrder(true), pg.nullsOrder(false)]).toEqual([" NULLS LAST", " NULLS FIRST"]);
     expect([my.nullsOrder(true), my.nullsOrder(false)]).toEqual(["", ""]);
@@ -57,7 +60,11 @@ describe("SQL dialect statement builders", () => {
       for (const q of [d.columnsQuery("T"), d.indexesQuery("T"), d.columnTypesQuery("T")]) expect(q.params).toEqual(["T"]);
     }
     expect(pg.indexesQuery("T").sql).toContain("pg_indexes");
-    expect(my.columnsQuery("T").sql).toContain("DATABASE()");
+    // Only where an unqualified name is created: a same-named table in another schema (Supabase's
+    // auth.users) or database is not the model's.
+    expect(pg.indexesQuery("T").sql).toContain("schemaname = current_schema()");
+    for (const q of [pg.columnsQuery("T"), pg.columnTypesQuery("T")]) expect(q.sql).toContain("table_schema = current_schema()");
+    for (const q of [my.columnsQuery("T"), my.indexesQuery("T"), my.columnTypesQuery("T")]) expect(q.sql).toContain("table_schema = DATABASE()");
   });
 });
 
@@ -80,17 +87,29 @@ describe("Mongo value-expression compilation", () => {
   });
 
   it("passes a timezone through to date operators and $dateToString", () => {
-    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: "$t" }, timezone: "Europe/Berlin" } });
+    expect(compile(month(field("t"), "Europe/Berlin"))).toEqual({ $month: { date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$t" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$t" } }, ""] }, 0, { $trim: { input: "$t" } }] }, "$t"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "Europe/Berlin" } });
     expect(compile(dateToString(field("t"), "%Y", "UTC"))).toEqual({
-      $dateToString: { format: "%Y", date: { $toDate: "$t" }, timezone: "UTC" }
+      $dateToString: { format: "%Y", date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$t" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$t" } }, ""] }, 0, { $trim: { input: "$t" } }] }, "$t"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "UTC" }
     });
   });
 
   it("compiles boolean combinators, cond and switch", () => {
-    expect(compile(cmp(field("a"), ">", 1))).toEqual({ $gt: ["$a", { $literal: 1 }] });
+    // An ordering holds only between present values: a field that may be null or missing is guarded.
+    const gtA = { $and: [{ $gt: ["$a", null] }, { $gt: ["$a", { $literal: 1 }] }] };
+    expect(compile(cmp(field("a"), ">", 1))).toEqual(gtA);
     expect(compile(allOf(cmp(field("a"), ">", 1), cmp(field("b"), "<", 2)))).toEqual({
-      $and: [{ $gt: ["$a", { $literal: 1 }] }, { $lt: ["$b", { $literal: 2 }] }]
+      $and: [gtA, { $and: [{ $gt: ["$b", null] }, { $lt: ["$b", { $literal: 2 }] }] }]
     });
+    // Equality against a value needs no guard; two sides that may both be null read missing as null.
+    expect(compile(cmp(field("a"), "=", 1))).toEqual({ $eq: ["$a", { $literal: 1 }] });
+    expect(compile(cmp(field("a"), "!=", field("b")))).toEqual({ $ne: [{ $ifNull: ["$a", null] }, { $ifNull: ["$b", null] }] });
+    expect(compile(cmp(field("a"), "<=", field("b")))).toEqual({
+      $or: [
+        { $eq: [{ $ifNull: ["$a", null] }, { $ifNull: ["$b", null] }] },
+        { $and: [{ $gt: ["$a", null] }, { $gt: ["$b", null] }, { $lte: ["$a", "$b"] }] }
+      ]
+    });
+    expect(compile(cmp(field("a"), ">=", 1))).toEqual({ $and: [{ $gt: ["$a", null] }, { $gte: ["$a", { $literal: 1 }] }] });
     expect(compile(anyOf(1, 2))).toEqual({ $or: [{ $literal: 1 }, { $literal: 2 }] });
     expect(compile(negate(1))).toEqual({ $not: [{ $literal: 1 }] });
     expect(compile(cond(1, 2, 3))).toEqual({ $cond: [{ $literal: 1 }, { $literal: 2 }, { $literal: 3 }] });

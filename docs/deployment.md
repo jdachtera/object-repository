@@ -1,0 +1,111 @@
+# Deploying a server
+
+A server that clients reach over the network: who the caller is, what they may do, what they may
+send, and how the schema changes under them. Every option is in the API reference (`pnpm docs:api`).
+
+## The stack
+
+```ts
+import { createServer } from "node:http";
+import { RepositoryManager, eq } from "object-repository";
+import { PostgresBackend } from "object-repository/postgres";
+import { PolicyBackend, observe } from "object-repository/decorators";
+import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
+
+const store = new PostgresBackend(pool, { timeoutMs: 5_000, retries: 3 }, { onScan: logScan });
+
+// 1. Authorization: what each caller may read and write (rows and fields).
+const secured = new PolicyBackend(store, {
+  read: (model, ctx) => eq("tenant", ctx.identity!.tenant),
+  write: (model, record, ctx) => record.tenant === ctx.identity?.tenant,
+  hide: (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["passwordHash", "email"] : null)
+});
+
+// 2. The server's own model definitions: what clients' writes are checked against.
+const orm = new RepositoryManager({ backend: secured, schema: { schemaVersion: 7 } });
+defineModels(orm);
+await orm.ready();
+
+// 3. The wire: only these models, validated writes, bounded results, errors logged.
+const adapter = new BackendAdapter({
+  backend: observe(secured, { slowThresholdMs: 200, onSlowQuery: logSlow }),
+  models: orm,
+  expose: ["Post", "Comment", "User"],
+  maxRows: 10_000,
+  onError: (error, request) => log.error({ error, method: request.method })
+});
+
+// 4. Authentication: the context every request runs under.
+createServer(createRequestListener(adapter, { context: authenticate, maxBodyBytes: 1 << 20 })).listen(8080);
+```
+
+## Authentication
+
+`createRequestListener` and `attachWebSocketServer` take a `context(request)` function: read the
+session cookie or bearer token, verify it, and return `{ identity }`. **Without one, every request runs
+as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
+refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
+resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
+
+On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
+`headers: async () => ({ authorization: `Bearer ${await token()}` })`.
+
+## Authorization
+
+Everything a client can do goes through the backend the adapter serves, so wrap it in a `PolicyBackend`:
+
+- `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed.
+- `write(model, record, ctx)` judges each save and removal, against the record sent **and** the stored
+  record it would replace, so a client can't take over a record by naming its uuid.
+- `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
+  feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
+  is saved back. Hide a field in every model that embeds it, too.
+- Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
+  through the backend they're given, so pass them the secured one.
+- `orm.raw()` is not covered by any policy: don't expose it to callers.
+
+Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (see [sync.md](sync.md)).
+
+## What clients may send
+
+With `models`, the adapter checks every record a client persists against the server's definitions
+(types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
+rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth: a client build can be
+old, modified or hostile. `expose` keeps internal models off the wire. `maxRows` refuses a result
+larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
+`page()` or `limit`. `maxBodyBytes` bounds a request body.
+
+## Errors
+
+A refusal reaches the client with its code and details, as a typed error (`ValidationError`,
+`UniqueConstraintError`, `PolicyError`; others as `RemoteError` with the code). Anything else — a
+driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
+command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
+log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.
+
+## Schema changes
+
+1. Run migrations before serving: `await orm.migrate(migrations)` in a deploy step, not per request.
+   A compare-and-set lease keeps two replicas from migrating at once; a crashed run resumes.
+2. Declare `schema: { schemaVersion, minSupportedSchemaVersion }` on the server and on clients. The
+   handshake refuses a client older than the floor (`SCHEMA_TOO_OLD`) or newer than the server
+   (`SCHEMA_TOO_NEW`); every later request is checked too.
+3. Roll out in two steps: an expand release (new fields, renames with a compatibility window), then,
+   once every client is past it, raise `minSupportedSchemaVersion` and run with `applyContracts` to
+   drop what the old clients needed. `orm.plan()` shows what a run would do without doing it.
+
+See [MIGRATIONS.md](MIGRATIONS.md).
+
+## Operations
+
+- **Connections.** Give the SQL backends a pool, and `resilientExecutor` options (`timeoutMs`,
+  `retries`) so a stalled statement fails instead of hanging a request. Reads and whole transactions
+  are retried; single writes only time out.
+- **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
+  operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
+  ones to index or rewrite.
+- **Clients.** Both transports reopen a dropped change feed with backoff; `onReconnect` is where a
+  client refetches what changed while it was down (missed changes aren't replayed).
+- **Several server processes.** Caches read through to Postgres, MySQL and Mongo by default, so a
+  write by one process is seen by the others. A `BackendSyncTarget` assigns its change sequence in one
+  process: run one sync hub, or see [sync.md](sync.md).

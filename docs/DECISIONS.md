@@ -1,0 +1,114 @@
+# Design decisions
+
+Each entry gives the decision, the reason, and what it means for users. Behaviour changes are in
+[UPGRADING.md](UPGRADING.md). Section numbers are cited from the code and other docs; keep them.
+
+## 1. Transaction scope
+
+A transaction covers the code running inside the `orm.transaction(fn)` callback, tracked with
+`AsyncLocalStorage`, not the whole manager.
+
+- Reason: scoping to the manager let a rollback discard writes other requests had queued, and refused
+  their immediate writes while a transaction was open.
+- For users: writes through the outer repositories inside the callback join the transaction; writes
+  from elsewhere are untouched. Where `AsyncLocalStorage` is unavailable (IndexedDB in a browser), the
+  scope falls back to the whole manager.
+
+## 2. `patch()` and the identity map
+
+`patch()` applies the committed values to the cached instance in place, keeping unsaved local edits,
+instead of evicting it.
+
+- Reason: every other committed write updates cached instances in place.
+- For users: an instance held before a `patch()` shows the patched values afterwards.
+
+## 3. Caches over a shared database
+
+On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
+object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching. `readThrough` on the
+manager overrides the default either way.
+
+- Reason: other processes write to a shared database, so a cache there serves stale reads.
+- For users: a second process's writes are seen. Caching on shared engines may return later as an
+  opt-in driven by a cross-process feed (LISTEN/NOTIFY, change streams).
+
+## 4. The reference is the spec for values
+
+The in-memory reference defines every query's answer. Where an engine's native semantics differ (SQL's
+three-valued logic included), the engine is changed to match, and each change is noted in UPGRADING.
+
+- **Arrays and objects have no order.** An ordering comparison (`lt`, `lte`, `gt`, `gte`, `between`)
+  with an array or object on either side matches nothing, like a comparison across types.
+- **`null` equals only a stored `null` and is never ordered.** `eq`/`inList` with `null` match a
+  stored `null`; `neq(x, null)` matches every row; an ordering comparison with `null` matches only a
+  stored `null`. Test absent fields with `isNull`/`isNotNull`.
+- **`not(...)` keeps rows where the field is absent.**
+
+For users: a query returns the same rows on every engine.
+
+## 5. Mongo
+
+- **Dotted paths through arrays.** A dotted path whose prefix is a declared `array()` field is
+  refused, with an error pointing to `any()`. Reason: Mongo matches such paths per element, the other
+  engines don't. For `embedded()` values with no declared shape, the difference is documented in
+  QUERY_SURFACE.
+- **Unique index over a field that holds arrays** is refused, at registration and when an array value
+  is written. Reason: Mongo indexes each element, so uniqueness would mean something else.
+- **Changed index definitions.** Only a unique index that can't be built blocks writes. Other index
+  failures go to `onProvisionError`, and a `ttlSeconds` change is applied in place with `collMod`.
+
+## 6. Timestamp names
+
+`timestamps` accepts field names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`.
+For users: a model can match an existing schema's column names.
+
+## 6a. Unique values moved within one persist
+
+A persist's saves are written in the order they were queued, each checked against the records as the
+earlier saves left them, and its removals after all of them. A swap of two records' unique values in
+one persist is refused on every engine, the reference included.
+
+- Reason: every store checks a unique index as each write lands. Accepting swaps would mean writing in
+  two passes everywhere, and Mongo without a replica set has no transaction to hold both passes.
+- For users: to swap, persist twice through a temporary value.
+
+## 6b. The server surface
+
+- **The server validates what clients write.** `BackendAdapter` and `SyncTargetAdapter` take the
+  server's `RepositoryManager` as `models` and check each record as a local `save` would. Undeclared
+  plain fields are kept, so two builds can share a store during a rolling deploy; fields that name a
+  store's internals are refused. Fields hidden from the writer are neither required nor defaulted.
+- **Oversized results are refused, not truncated.** `maxRows` (default 10,000) answers
+  `TOO_MANY_ROWS`, because a silently truncated `list()` looks complete. Counts and uuid lists aren't
+  capped, and `count` is a wire method so counting never moves rows.
+- **Field-level hiding is part of the access policy** (`AccessPolicy.hide`). It applies to reads, the
+  change feed, persist results and sync. Filtering or sorting on a hidden field is refused (it would
+  reveal the value), and so is writing one; a save without the field keeps its stored value.
+  Top-level fields only.
+- **Sync uses the same policy, checked against the stored record.** A push is judged by the record it
+  replaces, so a client can't take over a record by its uuid. The server stamps pushed records with
+  their change's uuid and version. Versions are client-chosen HLC timestamps, but the server refuses a
+  malformed one, or one more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, with
+  `VERSION_AHEAD`, since last-write-wins would let it outrank every later write.
+- **Positional constructors stay, deprecated**, with their old behaviour; the options forms are the
+  restrictive ones.
+
+## 6c. Atomic patches on Postgres and MySQL
+
+`patch`/`patchWhere` lock the matching rows (`SELECT … FOR UPDATE`, in uuid order so overlapping
+patches can't deadlock) and apply the ops in JS with the reference's `applyPatch`, in one transaction.
+
+- Reason: one code path gives the reference's exact semantics for every op (arrays, `_extra` fields,
+  value expressions), where compiling each op to `UPDATE … SET x = x + ?` would not.
+- For users: concurrent increments all count and an optimistic lock lets one writer through, at the
+  cost of one round trip more than a compiled `UPDATE`.
+
+## 7. What to build next
+
+Joins and recursive queries come after the common features. The order is in
+[PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
+
+## 8. DynamoDB
+
+Deferred until a user needs it. Before building, the prototype runs against a real AWS account and the
+open questions in [CLOUD_DATABASES.md §6](CLOUD_DATABASES.md#6-dynamodb) are answered.

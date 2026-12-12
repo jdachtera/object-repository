@@ -1,6 +1,6 @@
 /**
- * A versioned, runnable migration flow for the columnar SQL backends (ARCHITECTURE.md §3;
- * PRODUCTION_ROADMAP.md "Full migrations").
+ * The deprecated SQL-only migration flow for the columnar SQL backends (ARCHITECTURE.md §3). The
+ * portable runner in src/migrations replaces it and adopts the names it recorded.
  *
  * A `Migration` names an ordered schema change; its `up` (and optional `down`) receive a
  * `SchemaBuilder` that records dialect-specific DDL — create/drop table, add/drop/rename/retype
@@ -16,13 +16,29 @@ import type { FieldSpec } from "../../core/Backend.ts";
 import type { SqlDialect } from "./dialect.ts";
 import type { SqlExecutor } from "./SqlBackend.ts";
 
-/** The tracking table that records which migrations have been applied. */
+/**
+ * The tracking table that records which migrations have been applied.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export const MIGRATIONS_TABLE = "_object_repository_migrations";
+
+let warned = false;
+/** One warning per process when an application calls the deprecated flow. */
+export function warnLegacyMigrations(): void {
+  if (warned) return;
+  warned = true;
+  console.warn(
+    "[object-repository] SqlBackend.migrate()/rollback() are deprecated: run the same migrations with orm.migrate() " +
+      "(object-repository/migrations), which adopts what this flow applied. See docs/UPGRADING.md."
+  );
+}
 
 /**
  * Records schema operations as dialect SQL. Field-type arguments are the ORM's stored-type tags
  * (`text` / `integer` / `boolean` / `date` / …), mapped to native column types by the dialect — the
  * same vocabulary `define` uses, so a migration never hard-codes engine types.
+ *
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
  */
 export interface SchemaBuilder {
   /** Create a model's columnar table (uuid PK, one column per field, `_extra` overflow), if absent. */
@@ -47,7 +63,10 @@ export interface SchemaBuilder {
   sql(statement: string, params?: unknown[]): void;
 }
 
-/** One ordered schema change. `name` is unique; array position is the order. */
+/**
+ * One ordered schema change. `name` is unique; array position is the order.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export interface Migration {
   name: string;
   up(builder: SchemaBuilder): void | Promise<void>;
@@ -55,19 +74,28 @@ export interface Migration {
   down?(builder: SchemaBuilder): void | Promise<void>;
 }
 
-/** What a migrate/rollback run did. `skipped` were already applied (migrate) or had no `down` (rollback). */
+/**
+ * What a migrate/rollback run did. `skipped` were already applied (migrate) or had no `down` (rollback).
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export interface MigrationReport {
   applied: string[];
   skipped: string[];
 }
 
-/** Optional capability: apply/rollback a versioned migration set. Implemented by the SQL backends. */
+/**
+ * Optional capability: apply/rollback a versioned migration set. Implemented by the SQL backends.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export interface MigratableBackend {
   migrate(migrations: Migration[]): Promise<MigrationReport>;
   rollback(migrations: Migration[], count: number): Promise<MigrationReport>;
 }
 
-/** Narrow a backend to the migratable interface. */
+/**
+ * Narrow a backend to the migratable interface.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export function isMigratable(backend: object): backend is MigratableBackend {
   return (
     typeof (backend as Partial<MigratableBackend>).migrate === "function" &&
@@ -121,7 +149,7 @@ class Recorder implements SchemaBuilder {
 }
 
 /** `CREATE TABLE _object_repository_migrations (name <id> PRIMARY KEY, applied_at <bigint>)` for this dialect.
- *  The name PK uses the bounded identifier type (`text` on Postgres, `varchar(64)` on MySQL) — MySQL
+ *  The name PK uses the bounded identifier type (`text` on Postgres, `varchar(255)` on MySQL) — MySQL
  *  can't index an unbounded TEXT column without a key length, so a short-identifier column is correct. */
 function trackingDdl(dialect: SqlDialect): string {
   return `CREATE TABLE IF NOT EXISTS ${dialect.ref(MIGRATIONS_TABLE)} (${dialect.column("name")} ${dialect.columnType(
@@ -159,7 +187,10 @@ async function runAtomically(exec: SqlExecutor, statements: Statement[], track: 
   else await work(exec);
 }
 
-/** Apply every not-yet-applied migration in order. Idempotent: a second call is a no-op. */
+/**
+ * Apply every not-yet-applied migration in order. Idempotent: a second call is a no-op.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export async function runMigrations(
   exec: SqlExecutor,
   dialect: SqlDialect,
@@ -186,7 +217,10 @@ export async function runMigrations(
   return { applied, skipped };
 }
 
-/** Revert the `count` most-recently-applied migrations (in reverse order) that declare a `down`. */
+/**
+ * Revert the `count` most-recently-applied migrations (in reverse order) that declare a `down`.
+ * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
+ */
 export async function rollbackMigrations(
   exec: SqlExecutor,
   dialect: SqlDialect,

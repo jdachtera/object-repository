@@ -1,0 +1,195 @@
+/**
+ * Run one scenario on every engine and hold each to the in-memory reference.
+ *
+ * For fixtures that port a real application's schema (src/fixtures/*): a scenario defines its models
+ * on a fresh store, writes, queries, and returns what the application would see. `onEveryEngine` runs
+ * it once on the reference to get the expected result, then on each engine, and asserts they agree.
+ *
+ *   const engines = useEngines("wp_");                 // a table prefix (and Mongo database) of its own
+ *   onEveryEngine(engines, "a post's terms, through the join model", async (backend) => { ... });
+ *
+ * The live engines (Postgres, MySQL, Mongo) are held exclusively for the file and emptied of the
+ * fixture's tables before each case, so a fixture must name every model with its prefix. They skip
+ * when no server is reachable, unless REQUIRE_LIVE_DBS is set (as in CI), where that fails instead.
+ */
+import { afterAll, beforeAll, expect, it } from "vitest";
+import "fake-indexeddb/auto";
+import pg from "pg";
+import { newDb } from "pg-mem";
+import { createPool, type Pool as MySqlPool } from "mysql2/promise";
+import { MongoClient, type Db } from "mongodb";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
+import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
+import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
+import { MongoBackend } from "../backends/mongo/MongoBackend.js";
+import type { Backend } from "../core/Backend.js";
+import { exclusiveLiveDbs, requireLiveDb } from "./liveDb.testutil.js";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+
+const PG_URL = process.env.PG_URL ?? "postgres://test:test@127.0.0.1:5432/test";
+const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://test:test@127.0.0.1:3306/test";
+const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
+
+/** The library's own bookkeeping tables, emptied with the fixture's. */
+const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state", "_object_repository_migrations"];
+
+export interface Engine {
+  name: string;
+  /** A fresh, empty store, or `null` where this engine isn't reachable (the case skips). */
+  open(): Promise<Backend | null>;
+}
+
+export interface Engines {
+  prefix: string;
+  /** Every engine under test, the reference excluded. */
+  list: Engine[];
+  /** The reference: what every engine is held to. */
+  reference(): Backend;
+  /**
+   * Run `fn` with the engine named `name` to itself: concurrent tests in a file queue here, one at a time
+   * per engine, so one never empties the tables another is using.
+   */
+  exclusive<T>(name: string, fn: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Register the engines for this test file. `prefix` must start every model name the fixture defines
+ * (e.g. "wp_"): it is what gets dropped between cases, and names the fixture's Mongo database.
+ */
+export function useEngines(prefix: string): Engines {
+  if (!/^[a-z][a-z0-9_]*$/.test(prefix)) throw new Error(`useEngines: prefix "${prefix}" must be lowercase letters, digits and underscores`);
+  let release: () => Promise<void> = async () => {};
+  let pgPool: pg.Pool | undefined;
+  let myPool: MySqlPool | undefined;
+  let mongo: MongoClient | undefined;
+  let mongoDb: Db | undefined;
+  let idb = 0;
+
+  beforeAll(async () => {
+    release = await exclusiveLiveDbs(PG_URL, MYSQL_URL);
+    try {
+      const pool = new pg.Pool({ connectionString: PG_URL, connectionTimeoutMillis: 2000 });
+      await pool.query("SELECT 1");
+      pgPool = pool;
+    } catch (error) {
+      requireLiveDb(error);
+    }
+    try {
+      const pool = createPool({ uri: MYSQL_URL, connectTimeout: 2000 });
+      await pool.query("SELECT 1");
+      myPool = pool;
+    } catch (error) {
+      requireLiveDb(error);
+    }
+    try {
+      const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
+      await client.connect();
+      mongo = client;
+      mongoDb = client.db(`fixture_${prefix.replace(/_+$/, "")}`);
+    } catch (error) {
+      requireLiveDb(error);
+    }
+  }, 700_000);
+
+  afterAll(async () => {
+    await pgPool?.end().catch(() => {});
+    await myPool?.end().catch(() => {});
+    await mongo?.close().catch(() => {});
+    await release();
+  });
+
+  const pgTables = async (pool: pg.Pool): Promise<string[]> =>
+    (await pool.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")).rows
+      .map((row: { tablename: string }) => row.tablename)
+      .filter((name: string) => name.startsWith(prefix) || RESERVED.includes(name));
+  const myTables = async (pool: MySqlPool): Promise<string[]> => {
+    const [rows] = (await pool.query("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE()")) as unknown as [
+      Array<{ name: string }>
+    ];
+    return rows.map((row) => row.name).filter((name) => name.startsWith(prefix) || RESERVED.includes(name));
+  };
+
+  const queues = new Map<string, Promise<unknown>>();
+  const exclusive = <T,>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (queues.get(name) ?? Promise.resolve()).then(fn, fn);
+    queues.set(name, run.catch(() => {}));
+    return run;
+  };
+
+  return {
+    prefix,
+    exclusive,
+    reference: () => new InMemoryBackend(),
+    list: [
+      { name: "SQLite", open: async () => new SQLiteBackend(new DatabaseSync(":memory:")) },
+      { name: "IndexedDB", open: async () => new IndexedDBBackend({ name: `${prefix}${idb++}` }) },
+      { name: "Postgres (pg-mem)", open: async () => new PostgresBackend(new (newDb().adapters.createPg().Pool)()) },
+      {
+        name: "Postgres",
+        open: async () => {
+          if (!pgPool) return null;
+          const tables = await pgTables(pgPool);
+          if (tables.length) await pgPool.query(`DROP TABLE IF EXISTS ${tables.map((t) => `"${t}"`).join(", ")} CASCADE`);
+          return new PostgresBackend(pgPool);
+        }
+      },
+      {
+        name: "MySQL",
+        open: async () => {
+          if (!myPool) return null;
+          const tables = await myTables(myPool);
+          if (tables.length) await myPool.query(`DROP TABLE IF EXISTS ${tables.map((t) => `\`${t}\``).join(", ")}`);
+          return new MySqlBackend(myPool);
+        }
+      },
+      {
+        name: "Mongo",
+        open: async () => {
+          if (!mongoDb) return null;
+          await mongoDb.dropDatabase();
+          return new MongoBackend(mongoDb as never);
+        }
+      }
+    ]
+  };
+}
+
+/**
+ * One test per engine: `scenario` runs on the reference and on that engine, and what it returns must
+ * be equal. Return plain data in a deterministic order (sort rows; the order of a query without an
+ * explicit sort is not part of the contract). A scenario that throws on the reference fails as such;
+ * one that throws only on an engine fails that engine's test with the error.
+ */
+export function onEveryEngine(
+  engines: Engines,
+  title: string,
+  scenario: (backend: Backend) => Promise<unknown>,
+  timeout = 120_000,
+  /** Engines (by name) skipped for this scenario, each with the reason — a test engine's own bug. */
+  skip: Record<string, string> = {}
+): void {
+  // The reference's answer, computed once and shared by every engine's test.
+  let reference: Promise<unknown> | undefined;
+  const expected = () => (reference ??= scenario(engines.reference()));
+  for (const engine of engines.list) {
+    // The engines run at the same time (their waits on the live servers overlap); one engine runs one
+    // scenario at a time, since each opens a fresh store over the same tables (`Engines.exclusive`).
+    it.concurrent(`${title} [${engine.name}]`, async (context) => {
+      if (skip[engine.name]) return context.skip(skip[engine.name]);
+      await engines.exclusive(engine.name, async () => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        try {
+          const want = await expected();
+          const actual = await scenario(backend);
+          context.expect(actual).toEqual(want);
+        } finally {
+          (backend as Partial<{ close(): void }>).close?.();
+        }
+      });
+    }, timeout);
+  }
+}

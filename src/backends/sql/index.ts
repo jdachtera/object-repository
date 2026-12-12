@@ -5,7 +5,7 @@
  * database never pulls the other's preset into the bundle.
  */
 export { SqlBackend } from "./SqlBackend.ts";
-export type { SqlExecutor, SqlRawQuery, SqlBackendOptions } from "./SqlBackend.ts";
+export type { SqlExecutor, SqlRawQuery, SqlBackendOptions, ScanEvent } from "./SqlBackend.ts";
 export { postgresDialect, mysqlDialect } from "./dialect.ts";
 export type { SqlDialect } from "./dialect.ts";
 export { resilientExecutor, TimeoutError } from "./resilience.ts";

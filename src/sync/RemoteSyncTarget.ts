@@ -1,10 +1,12 @@
 import type { Context } from "../core/types.ts";
+import { remoteError } from "../transport/remoteErrors.ts";
 import { isSchemaRefusal, type SchemaAdvertisement, type SchemaCompatibility } from "../core/schema.ts";
 import type { Transport, WireRequest, WireResponse } from "../core/Transport.ts";
 import { SyncSchemaError } from "./SyncBackend.ts";
 import type {
   SyncChange,
   SyncCursor,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
   SyncTarget
@@ -26,8 +28,9 @@ export class RemoteSyncTarget implements SyncTarget {
 
   constructor(private readonly transport: Transport) {}
 
-  async pull(cursor: SyncCursor | null, ctx: Context): Promise<SyncPullResult> {
-    return expect(await this.send({ method: "pull", params: { cursor } }, ctx), "Sync pull failed.") as SyncPullResult;
+  async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
+    const params = options?.limit !== undefined ? { cursor, limit: options.limit } : { cursor };
+    return expect(await this.send({ method: "pull", params }, ctx), "Sync pull failed.") as SyncPullResult;
   }
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
@@ -63,5 +66,5 @@ function expect(response: WireResponse, fallback: string): unknown {
   if (response.ok) return response.result;
   const code = response.error?.code;
   if (isSchemaRefusal(code)) throw new SyncSchemaError(code, response.error?.message ?? code);
-  throw new Error(response.error?.message ?? fallback);
+  throw remoteError(response.error, fallback);
 }

@@ -6,6 +6,18 @@ on:
   schedule:
     - cron: "43 3 * * *" # nightly: the soak job
   workflow_dispatch:
+  # The release workflow runs this whole suite on the tagged commit before it publishes.
+  workflow_call:
+
+# A new push to a branch or PR cancels its run still in progress. A tag's run (the release gate) and
+# the nightly run are never cancelled.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
+
+# Read-only by default: no job here writes to the repository or publishes anything.
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -49,12 +61,17 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Each test file gets a MySQL database of its own (src/testing/isolateLiveDbs.testutil.ts), so the
+      # live-database files run in parallel: let the test user create them.
+      - run: docker exec ${{ job.services.mysql.id }} mysql -uroot -proot -e "GRANT ALL PRIVILEGES ON \`zt\_%\`.* TO 'test'@'%'"
       # Known-vulnerable dependencies fail the build (production dependencies; dev tooling is audited
-      # weekly by the scheduled job below).
+      # nightly by the scheduled job below).
       - run: pnpm audit --prod --audit-level high
       - run: pnpm run typecheck
-      # The full suite, live engines included — the pre-commit hook excludes them, so this is the only
-      # place they gate anything.
+      # The fixtures hold type-level regression tests (mastodon-9, wordpress-13/14) that only a typecheck catches.
+      - run: pnpm run typecheck:fixtures
+      # The full suite, live engines included. Locally the pre-push hook runs them only when a server is
+      # reachable, so this is where they always gate.
       # The github-actions reporter turns each failing test into a check annotation, readable through the
       # API, where the job log is buried under the service containers' shutdown output.
       - run: |
@@ -67,6 +84,11 @@ jobs:
           { grep -aE "ERROR|Unhandled|FAIL |Error:|Counterexample|seed:" vitest.log | head -40; echo ---; tail -n 40 vitest.log; } > summary.txt || true
           echo "::error title=vitest output::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' summary.txt | cut -c1-60000)"
       - run: pnpm run build
+      # The package as a consumer installs it: every export resolves (types under node16 and bundler
+      # resolution) and loads, and publint finds nothing wrong with package.json.
+      - run: node scripts/check-package.mjs
+      - run: pnpm dlx publint@0.3.12
+      - run: pnpm run docs:api
 
   # Deeper, slower checks than every push needs: every dependency audited, and the property-based
   # migration suites run far longer than their per-push default, against the same real engines.

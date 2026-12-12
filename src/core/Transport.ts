@@ -22,7 +22,11 @@ export interface Transport {
    * Open a server→client stream for the change feed. Transports without push semantics
    * (plain HTTP) leave this undefined; WebSocket/SSE transports implement it.
    */
-  subscribe?(op: WireRequest, onEvent: (event: unknown) => void, ctx: Context): WireUnsubscribe;
+  /**
+   * Open a change feed. `onEnd`, when given, is called once if the feed is refused or ends on its own
+   * (not when the subscriber unsubscribes), so the subscriber can stop counting on it.
+   */
+  subscribe?(op: WireRequest, onEvent: (event: unknown) => void, ctx: Context, onEnd?: () => void): WireUnsubscribe;
 }
 
 /** The backend methods that travel over the wire, tagged for dispatch on the server adapter. */
@@ -30,6 +34,7 @@ export type WireMethod =
   | "handshake"
   | "query"
   | "queryUuids"
+  | "count"
   | "aggregate"
   | "save"
   | "remove"
@@ -67,6 +72,11 @@ export interface WireResponse {
 export interface WireError {
   code: string;
   message: string;
+  /**
+   * Structured detail a client rebuilds a typed error from: `{ issues }` for `VALIDATION_FAILED`,
+   * `{ model, fields }` for `UNIQUE_CONSTRAINT`. Absent for other codes.
+   */
+  details?: Record<string, unknown>;
 }
 
 export type WireUnsubscribe = () => void;

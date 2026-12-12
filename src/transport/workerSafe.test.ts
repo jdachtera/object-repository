@@ -13,26 +13,36 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const VALUE_IMPORT = /^(?:import|export)\s+(?!type\b)[^;]*?\bfrom\s+"([^"]+)"/gm;
 
-function runtimeImports(entry: string): Map<string, string[]> {
+const ANY_IMPORT = /^(?:import|export)\s+(?:type\s+)?[^;]*?\bfrom\s+"([^"]+)"/gm;
+
+/** The import graph from `entry`: value imports only, or with `types` every import a declaration keeps. */
+function runtimeImports(entry: string, types = false): Map<string, string[]> {
   const graph = new Map<string, string[]>();
   const queue = [entry];
   while (queue.length) {
     const file = queue.pop()!;
     if (graph.has(file)) continue;
-    const specifiers = [...readFileSync(file, "utf8").matchAll(VALUE_IMPORT)].map((m) => m[1]!);
+    const specifiers = [...readFileSync(file, "utf8").matchAll(types ? ANY_IMPORT : VALUE_IMPORT)].map((m) => m[1]!);
     graph.set(file, specifiers);
     for (const spec of specifiers) if (spec.startsWith(".")) queue.push(resolve(dirname(file), spec));
   }
   return graph;
 }
 
-describe("transport entry is Workers-safe", () => {
-  it("imports nothing Node-only at runtime", () => {
-    const graph = runtimeImports(resolve(here, "index.ts"));
+describe("transport entries are Workers-safe", () => {
+  // The client runs in Workers as a RemoteBackend; the server entry's DurableObjectSocketHost does too.
+  it.each(["index.ts", "server.ts"])("%s imports nothing Node-only at runtime", (entry) => {
+    const graph = runtimeImports(resolve(here, entry));
     const offenders = [...graph].flatMap(([file, specs]) =>
       specs.filter((spec) => !spec.startsWith(".")).map((spec) => `${file.slice(here.length)} -> ${spec}`)
     );
-    expect(graph.size).toBeGreaterThan(10); // the walk really followed the graph
+    expect(graph.size).toBeGreaterThan(5); // the walk really followed the graph
+    expect(offenders).toEqual([]);
+  });
+
+  it("the client entry's types name nothing from node:", () => {
+    const graph = runtimeImports(resolve(here, "index.ts"), true);
+    const offenders = [...graph].flatMap(([file, specs]) => specs.filter((spec) => spec.startsWith("node:")).map((spec) => `${file.slice(here.length)} -> ${spec}`));
     expect(offenders).toEqual([]);
   });
 });

@@ -147,7 +147,7 @@ async function main() {
       const { MongoClient } = await import("mongodb");
       const client = new MongoClient(process.env.MONGO_URL);
       await client.connect();
-      const { MongoBackend } = await import("../dist/index.js");
+      const { MongoBackend } = await import("../dist/backends/mongo/index.js");
       passes.push({
         label: "MongoDB (live)",
         make: () => new MongoBackend(client.db(`demo_${Date.now()}`) as never),

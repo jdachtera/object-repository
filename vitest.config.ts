@@ -4,6 +4,12 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    // Each file's own Postgres schema and MySQL database, so the live-database files run in parallel.
+    setupFiles: ["src/testing/isolateLiveDbs.testutil.ts"],
+    // `onEveryEngine` runs a scenario's seven engines as concurrent tests.
+    maxConcurrency: 7,
+    // Live-database tests that change schemas can pass 5 s on a loaded machine without anything being wrong.
+    testTimeout: 30_000,
     coverage: {
       provider: "v8",
       reporter: ["text", "html"],

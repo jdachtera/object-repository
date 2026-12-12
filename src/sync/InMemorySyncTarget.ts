@@ -2,6 +2,7 @@ import type { Context } from "../core/types.ts";
 import type {
   SyncChange,
   SyncCursor,
+  SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
   SyncTarget
@@ -15,9 +16,11 @@ import type {
 export class InMemorySyncTarget implements SyncTarget {
   private readonly log: SyncChange[] = [];
 
-  async pull(cursor: SyncCursor | null, _ctx: Context): Promise<SyncPullResult> {
+  async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
     const from = cursor ? Number(cursor) : 0;
-    return { changes: this.log.slice(from), cursor: String(this.log.length) };
+    const limit = options?.limit;
+    const to = limit !== undefined && limit > 0 ? Math.min(this.log.length, from + limit) : this.log.length;
+    return { changes: this.log.slice(from, to), cursor: String(to), ...(to < this.log.length ? { hasMore: true } : {}) };
   }
 
   async push(changes: SyncChange[], _ctx: Context): Promise<SyncPushResult> {
@@ -32,7 +35,7 @@ export class InMemorySyncTarget implements SyncTarget {
         acknowledged.push(change.uuid);
         continue;
       }
-      const current = this.latest(change.model, change.uuid);
+      const current = this.latestChange(change.model, change.uuid);
       if (!current || change.version > current.version) {
         this.log.push(change);
         acknowledged.push(change.uuid);
@@ -44,8 +47,12 @@ export class InMemorySyncTarget implements SyncTarget {
     return { acknowledged, conflicts };
   }
 
+  async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
+    return this.latestChange(model, uuid) ?? null;
+  }
+
   /** The most recent logged change for a record, if any. */
-  private latest(model: string, uuid: string): SyncChange | undefined {
+  private latestChange(model: string, uuid: string): SyncChange | undefined {
     let result: SyncChange | undefined;
     for (const change of this.log) {
       if (change.model === model && change.uuid === uuid) {
