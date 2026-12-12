@@ -87,6 +87,11 @@
       "import": "./dist/transport/index.js",
       "default": "./dist/transport/index.js"
     },
+    "./transport/server": {
+      "types": "./dist/transport/server.d.ts",
+      "import": "./dist/transport/server.js",
+      "default": "./dist/transport/server.js"
+    },
     "./compat/mongo": {
       "types": "./dist/compat/mongo.d.ts",
       "import": "./dist/compat/mongo.js",

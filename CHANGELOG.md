@@ -62,6 +62,14 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
 
 ### Changed
 
+- The server half of the transport moved to a new entry, `object-repository/transport/server`
+  (`BackendAdapter`, `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer`,
+  `DurableObjectSocketHost`). `object-repository/transport` keeps the client and the commands, and a
+  browser app no longer needs `@types/node` to type-check it.
+- Deprecated: `SqlBackend.migrate()` / `rollback()` and the SQL-only migration exports of
+  `object-repository/sql`, in favour of `orm.migrate()`, which adopts what they applied. They warn once
+  per process and go in the next major.
+- `migrate()` and `rollback()` wait for models still being provisioned before they start.
 - Transactions are scoped by `AsyncLocalStorage` to the code inside the `orm.transaction` callback.
   Each batching transaction has its own unit of work (isolated, atomic, dropped on a throw); writes
   from outside the callback are never pulled in or refused.

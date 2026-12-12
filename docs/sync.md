@@ -26,8 +26,7 @@ Four pieces, all shipped:
 import { RepositoryManager, text, eq } from "object-repository";
 import { SQLiteBackend } from "object-repository/sqlite";               // or object-repository/postgres, object-repository/mongo …
 import { BackendSyncTarget } from "object-repository/sync";
-import { SyncTargetAdapter } from "object-repository/transport";
-import { createRequestListener } from "object-repository/transport";
+import { SyncTargetAdapter, createRequestListener } from "object-repository/transport/server";
 import { createServer } from "node:http";
 
 // The changelog is persisted in whatever backend you inject — here a SQLite file.

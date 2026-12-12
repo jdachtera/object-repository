@@ -14,6 +14,7 @@
     "./migrations": "./src/migrations/index.ts",
     "./sync": "./src/sync/index.ts",
     "./transport": "./src/transport/index.ts",
+    "./transport/server": "./src/transport/server.ts",
     "./compat/mongo": "./src/compat/mongo.ts",
     "./embedded": "./src/embedded.ts"
   },

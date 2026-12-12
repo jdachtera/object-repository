@@ -23,7 +23,8 @@ import {
   SYSTEM_CONTEXT,
   type ChangeEvent
 } from "../dist/index.js";
-import { BackendAdapter, attachWebSocketServer, RemoteBackend, WebSocketTransport } from "../dist/transport/index.js";
+import { RemoteBackend, WebSocketTransport } from "../dist/transport/index.js";
+import { BackendAdapter, attachWebSocketServer } from "../dist/transport/server.js";
 
 const ctx = SYSTEM_CONTEXT;
 

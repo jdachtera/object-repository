@@ -299,10 +299,13 @@ import { MongoBackend } from "object-repository/mongo";                  // docu
 import { PolicyBackend, observe } from "object-repository/decorators";   // authorization + observability wrappers
 import { SyncBackend, InMemorySyncTarget } from "object-repository/sync"; // offline-first replication
 import {
-  RemoteBackend, BackendAdapter,                          // transport client/server
-  InProcessTransport, HttpTransport, WebSocketTransport,
-  DurableObjectSocketHost                                 // WS server inside a Cloudflare Durable Object
+  RemoteBackend,                                          // transport client
+  InProcessTransport, HttpTransport, WebSocketTransport
 } from "object-repository/transport";
+import {
+  BackendAdapter, createRequestListener, attachWebSocketServer, // transport server
+  DurableObjectSocketHost                                 // WS server inside a Cloudflare Durable Object
+} from "object-repository/transport/server";
 
 // Trace every operation without losing push-down (the wrapper mirrors the inner's capabilities):
 new RepositoryManager({
@@ -587,7 +590,8 @@ code at all; each store lives behind its own subpath:
 | `object-repository/decorators`   | `PolicyBackend`, `observe`, `multiWriteBackend`, `copyBackend`, … |
 | `object-repository/migrations`   | portable version-gated migrations, `formatPlan`, the operation IR |
 | `object-repository/sync`         | `SyncBackend`, `InMemorySyncTarget`                   |
-| `object-repository/transport`    | `RemoteBackend`, HTTP/WS/in-process transports, `DurableObjectSocketHost` ([docs](docs/durable-object-host.md)) |
+| `object-repository/transport`    | the client: `RemoteBackend`, HTTP/WS/in-process transports, commands |
+| `object-repository/transport/server` | `BackendAdapter`, `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer`, `DurableObjectSocketHost` ([docs](docs/durable-object-host.md)) |
 | `object-repository/compat/mongo` | the Mongo query-language facade (`mongoCollection`)   |
 
 `object-repository/postgres` never drags in the MySQL preset (or vice versa), `object-repository/mongo` never pulls the SQL

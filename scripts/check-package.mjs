@@ -7,8 +7,9 @@
  *
  * Run after `pnpm build`: `node scripts/check-package.mjs`.
  *
- * `@types/node` is installed: the `transport` entry's declarations name `node:http` (its server half),
- * so a browser-only consumer type-checking its dependencies needs `skipLibCheck` (see the roadmap).
+ * `@types/node` is installed for the server entries. The entries a browser app imports are then
+ * type-checked again without it (`types: []`, the DOM lib), so a `node:` type leaking into one of them
+ * fails here instead of in a consumer's build.
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
@@ -17,6 +18,8 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+/** What a browser app imports: these must not need `@types/node` to type-check. */
+const BROWSER_SUBPATHS = [".", "./indexeddb", "./decorators", "./sync", "./transport", "./embedded"];
 const subpaths = Object.keys(pkg.exports).filter((key) => key !== "./package.json");
 const work = mkdtempSync(join(tmpdir(), "package-check-"));
 const run = (cmd, args, cwd) => execFileSync(cmd, args, { cwd, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
@@ -40,6 +43,16 @@ try {
     run(join(work, "node_modules", ".bin", "tsc"), ["-p", "tsconfig.json"], work);
     console.log(`types resolve (${moduleResolution}): ${specifiers.length} subpaths`);
   }
+
+  // The browser-facing entries type-check with no Node types at all.
+  const browserSpecifiers = BROWSER_SUBPATHS.map((subpath) => (subpath === "." ? pkg.name : `${pkg.name}/${subpath.slice(2)}`));
+  writeFileSync(join(work, "browser.ts"), browserSpecifiers.map((specifier, i) => `import * as b${i} from "${specifier}";\nvoid b${i};`).join("\n") + "\n");
+  writeFileSync(
+    join(work, "tsconfig.browser.json"),
+    JSON.stringify({ compilerOptions: { strict: true, noEmit: true, module: "esnext", moduleResolution: "bundler", target: "es2022", lib: ["es2022", "dom"], skipLibCheck: false, types: [] }, files: ["browser.ts"] })
+  );
+  run(join(work, "node_modules", ".bin", "tsc"), ["-p", "tsconfig.browser.json"], work);
+  console.log(`types resolve without @types/node: ${browserSpecifiers.join(", ")}`);
 
   // And every subpath loads at run time.
   writeFileSync(join(work, "load.mjs"), specifiers.map((specifier) => `await import("${specifier}");`).join("\n") + "\nconsole.log('loads');\n");

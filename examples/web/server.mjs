@@ -25,7 +25,7 @@ import { MongoBackend } from "../../dist/backends/mongo/index.js";
 import { PostgresBackend } from "../../dist/backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../../dist/backends/sql/MySqlBackend.js";
 import { InMemorySyncTarget } from "../../dist/sync/index.js";
-import { BackendAdapter, createRequestListener, attachWebSocketServer } from "../../dist/transport/index.js";
+import { BackendAdapter, createRequestListener, attachWebSocketServer } from "../../dist/transport/server.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ctx = SYSTEM_CONTEXT;

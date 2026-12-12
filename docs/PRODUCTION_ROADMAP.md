@@ -85,9 +85,9 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
 - [ ] **Client-side lazy migration (M).** A client cannot migrate its own local store on open, or
       rewrite outbox entries queued in an older shape (the capability reserves `applySchemaOps` as a
       batch so this stays additive).
-- [ ] **Retire the legacy SQL migrations (S).** `orm.migrate(migrations)` with a `SchemaBuilder`
-      (`object-repository/sql`) predates the portable runner; two exported `Migration` types now
-      exist. Deprecate the SQL-only one with a migration guide, then remove it in a major.
+- [ ] **Remove the legacy SQL migrations (S).** `SqlBackend.migrate()` / `rollback()` and the
+      SQL-only `Migration` exports of `object-repository/sql` are deprecated (they warn once, and
+      [UPGRADING.md](UPGRADING.md) has the move to `orm.migrate()`). Remove them in the next major.
 
 ### Queries and storage
 
@@ -118,9 +118,6 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
       `vX.Y.Z` tag to npm with provenance and to JSR; it needs an `NPM_TOKEN` secret and the JSR
       package linked to the repository. Cut the CHANGELOG's Unreleased section into a version (this
       branch's changes are breaking in places: a major) and push the tag.
-- [ ] **Server-only types out of the browser entry (S).** `object-repository/transport` declares the
-      HTTP and WebSocket servers too, whose types name `node:http`: a browser app type-checking its
-      dependencies (`skipLibCheck: false`) needs `@types/node`. A `transport/server` entry would fix it.
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 

@@ -29,7 +29,8 @@ import {
   type WireResponse
 } from "../dist/index.js";
 import { SQLiteBackend } from "../dist/backends/sqlite/index.js";
-import { BackendAdapter, createRequestListener, RemoteBackend, HttpTransport } from "../dist/transport/index.js";
+import { RemoteBackend, HttpTransport } from "../dist/transport/index.js";
+import { BackendAdapter, createRequestListener } from "../dist/transport/server.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 

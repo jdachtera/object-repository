@@ -1,12 +1,12 @@
 # WebSocket transport inside a Cloudflare Durable Object
 
-`DurableObjectSocketHost` (from `object-repository/transport`) is the server side of
+`DurableObjectSocketHost` (from `object-repository/transport/server`) is the server side of
 `WebSocketTransport` for a Durable Object that uses the WebSocket hibernation API. It speaks the
 same frames as `attachWebSocketServer` (both use `src/transport/ws/frames.ts`), so a client cannot
 tell which host it is talking to.
 
 ```ts
-import { BackendAdapter, DurableObjectSocketHost } from "object-repository/transport";
+import { BackendAdapter, DurableObjectSocketHost } from "object-repository/transport/server";
 
 export class Room {
   private readonly host: DurableObjectSocketHost<WebSocket>;
@@ -62,7 +62,7 @@ it every socket receives every published event.
 
 ## Runtime surface
 
-The `object-repository/transport` entry imports nothing Node-only at runtime
+The `object-repository/transport` and `object-repository/transport/server` entries import nothing Node-only at runtime
 (`src/transport/workerSafe.test.ts` walks the import graph to keep it that way). `upgrade()` needs
 the Workers `WebSocketPair` and a `Response` that accepts status 101 and `webSocket`. Outside
 workerd, inject `options.WebSocketPair` or call `accept(serverSocket, ctx)` yourself.

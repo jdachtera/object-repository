@@ -636,6 +636,24 @@ engine now follows it. Each of these changes what an engine returns.
 - **MySQL migration phases are journalled page by page.** MySQL commits implicitly on DDL, so a phase
   is no longer wrapped in one transaction there. It records its progress as it goes and resumes after
   an interruption. Postgres still runs each phase as one transaction.
+- **`SqlBackend.migrate()` and `rollback()` are deprecated**, with the `Migration`, `SchemaBuilder`,
+  `runMigrations`, `rollbackMigrations`, `isMigratable` and `MIGRATIONS_TABLE` exports of
+  `object-repository/sql`. They still work and warn once per process; the next major removes them. Move
+  to the portable runner: pass the same migrations to `orm.migrate()` (and `orm.rollback()`), typed with
+  `Migration` from `object-repository/migrations`. Its builder keeps the old method names, and its
+  first run adopts the names the old flow recorded, so nothing is applied twice:
+
+  ```ts
+  // before
+  import type { Migration } from "object-repository/sql";
+  await postgresBackend.migrate(migrations);
+  // after
+  import type { Migration } from "object-repository/migrations";
+  await orm.migrate(migrations);
+  ```
+
+  Deploy it to every process that migrates the store at once (see
+  [Upgrading an existing database](MIGRATIONS.md#upgrading-an-existing-database)).
 - **`observe()` doesn't time `migrate()`.** The runner works on the innermost store, so a migration
   through `observe(backend)` emits no `migrate`/`rollback` metrics. Time the `orm.migrate()` call
   itself.
@@ -663,6 +681,22 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### The transport (`BackendAdapter`, `RemoteBackend`)
 
+- **The server half moved to `object-repository/transport/server`.** `BackendAdapter`,
+  `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer` and `DurableObjectSocketHost`
+  (and their option types) are no longer exported from `object-repository/transport`, which now holds
+  the client (`RemoteBackend`, the transports) and the commands both sides share. Change the server's
+  imports:
+
+  ```ts
+  // before
+  import { BackendAdapter, createRequestListener } from "object-repository/transport";
+  // after
+  import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
+  ```
+
+  A browser app importing `object-repository/transport` no longer needs `@types/node` to type-check it
+  (`createRequestListener` named `node:http` in its declarations). A test that runs both halves in one
+  process with `InProcessTransport` imports from both entries.
 - **The change feeds reconnect.** `HttpTransport` reopens an SSE feed that ends (after 500 ms, doubling
   to 30 s) and calls `onEnd` only when the server refuses the feed; `WebSocketTransport` reconnects a
   dropped connection the same way and pings it every 25 s (`heartbeatMs`), dropping one that stops

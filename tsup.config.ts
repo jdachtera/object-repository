@@ -20,6 +20,7 @@ export default defineConfig({
     "src/migrations/index.ts",
     "src/sync/index.ts",
     "src/transport/index.ts",
+    "src/transport/server.ts",
     "src/compat/mongo.ts",
     "src/embedded.ts"
   ],

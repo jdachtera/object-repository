@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { RepositoryManager, eq } from "object-repository";
 import { PostgresBackend } from "object-repository/postgres";
 import { PolicyBackend, observe } from "object-repository/decorators";
-import { BackendAdapter, createRequestListener } from "object-repository/transport";
+import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
 
 const store = new PostgresBackend(pool, { timeoutMs: 5_000, retries: 3 }, { onScan: logScan });
 

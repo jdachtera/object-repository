@@ -55,7 +55,7 @@ import {
   type IndexKey,
   type SqlDialect
 } from "./dialect.ts";
-import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE } from "./migrate.ts";
+import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE, warnLegacyMigrations } from "./migrate.ts";
 import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
@@ -862,13 +862,20 @@ export class SqlBackend
    * raw backfills), each recorded in a `_object_repository_migrations` table so re-runs are no-ops. Run this at
    * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
    * so define models against the post-migration shape.
+   *
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in the next major (docs/UPGRADING.md).
    */
   async migrate(migrations: Migration[]): Promise<MigrationReport> {
+    warnLegacyMigrations();
     return runMigrations(this.exec, await this.alterDialect(), migrations, () => Date.now());
   }
 
-  /** Revert the `count` most-recently-applied migrations that declare a `down` (default 1). */
+  /**
+   * Revert the `count` most-recently-applied migrations that declare a `down` (default 1).
+   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in the next major (docs/UPGRADING.md).
+   */
   async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
+    warnLegacyMigrations();
     return rollbackMigrations(this.exec, await this.alterDialect(), migrations, count);
   }
 
