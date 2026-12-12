@@ -60,6 +60,18 @@ This settles SQL-5, L5, V2, SQL-8, V5, SQL-12, V3, SQL-4, L9 and V7. Within it:
 
 `timestamps` accepts field names: `timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`.
 
+## 6a. Unique values moved within one persist (MIG-2) — built
+
+Every store checks a unique index as each write lands, and none can take a value a later write of the
+same persist gives up: a swap of two records' values is refused by SQLite, IndexedDB, Postgres, MySQL and
+Mongo alike. The reference checked only the batch's end state and accepted it. Decided: the reference
+refuses it too, rather than every store writing in two passes (a large change, and Mongo without a
+replica set has no transaction to hold the passes in). The rule all engines now share: a persist's saves
+are written in the order they were queued, each against the records as the saves before it left them,
+and its removals after all of them. The SQL store keeps that order (runs of the same changed columns
+rather than one group per column set; MySQL's batch `UPDATE` ordered by the queue). To swap, persist
+twice through a temporary value.
+
 ## 7. What to build next
 
 After sections 1–3: atomic `inc` and guarded patches on Postgres and MySQL, then compiling what can be

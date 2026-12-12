@@ -6,19 +6,15 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-10 bugs: 9 medium, 1 low. 3 are new in the fix release, 7 were already there. One more was known before the review and is listed [at the end](#known-before-the-review).
+6 bugs: 5 medium, 1 low. 1 is new in the fix release, 5 were already there. One more was known before the review and is listed [at the end](#known-before-the-review).
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
 | [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
 | [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
-| [SQL-3](#sql-3) | medium | yes | MySQL | MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate |
-| [SQL-6](#sql-6) | medium | yes | MySQL | MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1' |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
-| [MIG-2](#mig-2) | medium | no | MySQL | copyField (and any set-based rewrite) into a field under a unique index fails with a unique violation on MySQL when values move between rows, though the end state is unique |
-| [MIG-1](#mig-1) | medium | no | MySQL | A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL (found once by the crash-injection property test) |
 | [DOCS-5](#docs-5) | low | yes |  | Fixture bug files in seven apps still title passing regression tests with the bug they used to show |
 
 ## Medium
@@ -53,38 +49,6 @@ The C7 decision is that an upsert's insert seeds only uuid and declared top-leve
 The filter compiler maps uuid to _id and encodes ids for reference fields. The value-expression compiler does neither. With objectIdIdentity, field('uuid') reads a nonexistent '$uuid', and field('owner') reads an ObjectId that is compared with a hex-string literal. eq(field(...), id) and cmp(...) therefore never match, and groupByExpr/sort keys computed from them are wrong.
 
 **Fix:** Make MONGO_VALUES a factory over (identity, refs) in MongoBackend.ts and thread it through compileMongoFilter.expr, groupId, aggregateAccumulator, pipelineUpdate and the sort compile. field('uuid') maps to '$'+identity.field. For objectId identity, wrap the uuid and reference fields in {$toString:...} so they compare with the hex-string literals. Then keep keyOf from decoding the group keys a second time.
-
-
-### SQL-3
-
-**MySQL renameField rebuilds functional key parts from information_schema with half-done unescaping: a quote breaks the DDL, a backslash or non-ASCII literal silently changes a partial index's predicate**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:364`; `src/backends/sql/SqlBackend.ts:315-345`
-- Repro: [`open-bugs/repros/sql/v-mysql-rename-partial-literal.test.ts`](open-bugs/repros/sql/v-mysql-rename-partial-literal.test.ts) (all 3 cases fail on MySQL)
-
-mysqlIndexes() reads STATISTICS.EXPRESSION and only replaces `\'` with `'`. The catalog text is escaped twice: the literal is MySQL-escaped and then the whole expression is escaped again (`'it\'s'` is stored as `\'it\\\'s\'`). Non-ASCII text also comes back as mojibake through mysql2: `'é'` reads as `'Ã©'`. withoutFunctionalDependents() puts the expression back verbatim when a rename rebuilds a dependent index. A partial unique index is all functional `CASE WHEN <predicate> THEN col END` parts (the fix release), so its predicate literal is rebuilt wrong.
-
-**Fix:** SqlBackend.withoutFunctionalDependents(): rebuild dependent indexes from the IndexSpec in this.indexes, recomputing partialIndexWhere/mysqlIndexColumns with the column renamed, instead of re-emitting catalog text. If the catalog must be used, read CAST(expression AS BINARY), decode it as UTF-8, and unescape \\ and \' in a single pass in mysqlIndexes(). keepingIndexes() has the same exposure.
-
-
-
-### SQL-6
-
-**MySQL retypeField integer→text of a field keyed by a partial unique index keeps the bigint functional key part: non-numeric values are refused and '1.0' collides with '1'**
-
-- Area: SQL (Postgres, MySQL)
-- Engines: MySQL
-- New in the fix release: yes
-- Where: `src/backends/sql/SqlBackend.ts:273`; `src/backends/sql/SqlBackend.ts:262-306`
-- Repro: [`open-bugs/repros/sql/v-mysql-retype-partial.test.ts`](open-bugs/repros/sql/v-mysql-retype-partial.test.ts) (fails on MySQL only)
-
-keepingIndexes rebuilds only indexes with a part where `part.name === op.field`. A MySQL partial unique index (the fix release) has only functional parts (`name` null), so it is not rebuilt. After `MODIFY code longtext` its hidden key column is still bigint. The fix release's keepingIndexes and its CASE parts were merged without covering this combination.
-
-**Fix:** SqlBackend.keepingIndexes(): also treat an index as covering when any part.expr reads the column (`part.expr?.includes(this.dialect.column(op.field))`). Rebuild such an index from its IndexSpec (partialIndexWhere plus the MySQL partial key parts for the new type, hashing a TEXT part), not from the catalog text.
-
 
 
 ### L6
@@ -138,34 +102,6 @@ The reference answers. UPGRADING says a NUL comparand "now answers on Postgres i
 
 **Fix:** Refuse U+0000 in a uuid in createInstance and save. Then treat 'uuid' and reference relationToOne/relationToMany paths as NUL-free in storedForm.ts foldNulComparand. Extend the NUL fold to expr/vcompare literals ('=' becomes false, '!=' true, orderings by NUL-free prefix) in preprocessWhere and the aggregate plan walk. For get/getMany, return null or empty for a NUL uuid before reaching the backend. For a NUL literal that is not compared (concat), refuse it with a clear error.
 
-
-### MIG-2
-
-**copyField into a field under a unique index fails on MySQL when values move between rows**
-
-- Area: Migrations
-- Engines: MySQL (real)
-- New in the fix release: no (found while committing an unrelated change; replays at the commit before it)
-- Where: the MySQL migration step that rewrites a field with one `UPDATE` (copyField here). MySQL checks a unique index row by row during an `UPDATE`, not at the end of the statement as Postgres and SQLite do, so a row that takes a value another row is about to give up collides.
-- Repro: [`open-bugs/repros/migrations/mysql-copyfield-unique.counterexample.txt`](open-bugs/repros/migrations/mysql-copyfield-unique.counterexample.txt): replay with `PROPERTY_SEED=-412033056` in `src/migrations/property.test.ts`.
-
-Rows `r00 {c: "42"}` and `r01 {c: 0, g: "42"}`, a unique index on `g`, then `copyField c→g` with overwrite: the reference ends with g = "42" and "0", which is unique. MySQL refuses with a unique violation, because it writes r00's "42" while r01 still holds "42".
-
-**Fix:** on MySQL, run such a rewrite in two passes inside the step: first set the target to NULL (or a value no unique index can hold) for every row it rewrites, then write the new values; or order the `UPDATE` so no intermediate state collides, which isn't possible in general (a swap). Check every set-based migration step that writes an indexed field (copy, transform, retype).
-
-### MIG-1
-
-**A migration interrupted around an addIndex and run again can fail with "Duplicate key name" on MySQL**
-
-- Area: Migrations
-- Engines: MySQL (real)
-- New in the fix release: no (found while committing an unrelated change; the same test passed on the runs before and after)
-- Where: `src/migrations/crash.test.ts` ("MySQL (real) ends exactly where an uninterrupted run does"); MySQL commits each DDL statement at once, so the runner journals its progress page by page (`runPhase`), and the index's `CREATE UNIQUE INDEX` can land before the crash without the journal knowing
-- Repro: the property test's shrunk counterexample and seed, in [`open-bugs/repros/migrations/mysql-crash-addindex.counterexample.txt`](open-bugs/repros/migrations/mysql-crash-addindex.counterexample.txt). Replay it with `fc.assert(..., { seed, path, endOnFailure: true })` in `crash.test.ts`.
-
-The failure: `index "i_h" could not be created on "Prop": Duplicate key name 'Prop_i_h'` (`CREATE UNIQUE INDEX \`Prop_i_h\` ON \`Prop\` (\`h\`)`), after a crash injected inside a run whose intents add, rename and drop indexes and transform records. The rerun creates an index the interrupted run had already created.
-
-**Fix:** make MySQL's `addIndex` idempotent on rerun: before `CREATE INDEX`, look the name up in `information_schema.statistics`, and if an index of that name is there with the same columns and uniqueness, treat the step as done (a different definition still fails). Then replay the counterexample to confirm no other step has the same window.
 
 ## Low
 

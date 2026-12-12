@@ -1,5 +1,9 @@
-// SQL-6: MySQL retypeField integer -> text of the key of a partial unique index keeps the bigint functional
-// key part, so a non-numeric key is refused. Every engine is compared with the reference (InMemory).
+/**
+ * MySQL's retypeField rebuilds an index whose key parts are expressions over the retyped column — every
+ * part of a partial unique index is one. Rebuilt from the index's declaration, the key is typed for the
+ * new type; the catalog's text of it kept the old bigint key, so text was refused and "1.0" collided with "1"
+ * (SQL-6). Every engine is compared with the reference.
+ */
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";
@@ -7,7 +11,7 @@ import { eq } from "../expressions/builders.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 
-const engines = useEngines("zzsqve_");
+const engines = useEngines("mrbi_");
 
 async function outcome(write: () => Promise<unknown>): Promise<string> {
   try {
@@ -23,7 +27,7 @@ describe("migrations over a partial unique index", () => {
   onEveryEngine(engines, "retype an integer key of a partial unique index to text", async (backend: Backend) => {
     const before = new RepositoryManager({ backend });
     const old = before.define({
-      name: "zzsqve_codes",
+      name: "mrbi_codes",
       properties: { code: integer(), status: text() },
       indexes: [{ name: "live_code", fields: ["code"], unique: true, where: eq("status", "live") }]
     });
@@ -32,13 +36,13 @@ describe("migrations over a partial unique index", () => {
     await old.persist();
     const orm = new RepositoryManager({ backend });
     const codes = orm.define({
-      name: "zzsqve_codes",
+      name: "mrbi_codes",
       properties: { code: text(), status: text() },
       indexes: [{ name: "live_code", fields: ["code"], unique: true, where: eq("status", "live") }]
     });
     let migrated = "ok";
     try {
-      await orm.migrate([{ name: "zzsqve_codes_text", up: (m) => m.retypeField("zzsqve_codes", "code", "integer", "text") }]);
+      await orm.migrate([{ name: "mrbi_codes_text", up: (m) => m.retypeField("mrbi_codes", "code", "integer", "text") }]);
     } catch (error) {
       migrated = "failed";
     }

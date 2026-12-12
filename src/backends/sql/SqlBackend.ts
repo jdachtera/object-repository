@@ -41,6 +41,7 @@ import {
   fieldTypeOfColumn,
   legacyIndexName,
   mysqlHash,
+  mysqlIndexColumns,
   mysqlPrefixLength,
   mysqlWholeBytes,
   MYSQL_HASH_BYTES,
@@ -282,12 +283,20 @@ export class SqlBackend
     const alter = this.dialect.finalize(this.dialect.alterColumnType(op.model, op.field, type));
     if (!statements.some((statement) => statement.sql === alter)) return statements;
     const indexes = await this.mysqlIndexes(op.model);
-    const covering = [...indexes].filter(([, index]) => index.parts.some((part) => part.name === op.field));
+    const field = this.dialect.column(op.field);
+    // An index covers the column if a part is the column, or an expression over it — every part of a
+    // partial unique index is one (`CASE WHEN <where> THEN <part> END`), keyed by the column's type (SQL-6).
+    const covering = [...indexes].filter(([, index]) => index.parts.some((part) => part.name === op.field || part.expr?.includes(field)));
     if (!covering.length) return statements;
     const types = this.columnTypes(op.model);
     types.set(op.field, op.to);
-    const field = this.dialect.column(op.field);
-    const columns = (index: MySqlIndex) => {
+    const present = await this.liveColumns(op.model);
+    const columns = (name: string, index: MySqlIndex) => {
+      // An expression part reading the column is rebuilt from the index's declaration, keyed for the
+      // new type as provisioning would key it; the catalog's text of it would keep the old type.
+      if (index.parts.some((part) => part.expr !== null && keyReads(part.expr, field))) {
+        return this.declaredKeyParts(op.model, name, types, present) ?? refuseRebuild(op.model, name, `retype "${op.field}"`);
+      }
       const text = MYSQL_PREFIXED_TYPES.has(op.to);
       const hash = text && index.unique && !index.parts.some((part) => part.expr?.includes(`sha2(${field},256)`));
       // The bytes the other parts take decide how long a prefix the retyped column gets.
@@ -311,7 +320,7 @@ export class SqlBackend
       [
         ...covering.map(([name]) => `DROP INDEX ${this.dialect.column(name)}`),
         `MODIFY COLUMN ${this.dialect.column(op.field)} ${type}`,
-        ...covering.map(([name, index]) => `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${columns(index)})`)
+        ...covering.map(([name, index]) => `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${columns(name, index)})`)
       ].join(", ");
     return statements.map((statement) => (statement.sql === alter ? { sql: this.dialect.finalize(sql), params: [] } : statement));
   }
@@ -340,10 +349,23 @@ export class SqlBackend
       op.kind === "dropField"
         ? `DROP COLUMN ${quoted}`
         : `RENAME COLUMN ${quoted} TO ${this.dialect.column(op.to)}`;
+    const present = new Set(await this.liveColumns(op.model));
+    if (op.kind === "renameField") {
+      present.delete(op.from);
+      present.add(op.to);
+    }
+    const types = new Map(this.columnTypes(op.model));
+    if (op.kind === "renameField" && !types.has(op.to)) types.set(op.to, types.get(op.from) ?? op.type);
+    types.delete(column);
     const rebuilt =
       op.kind === "dropField"
         ? []
         : dependents.map(([name, index]) => {
+            // From the index's declaration, renamed: the catalog's text of an expression is escaped twice
+            // and keeps a non-ASCII literal only as mojibake (SQL-3).
+            const declared = this.declaredKeyParts(op.model, name, types, present, { from: op.from, to: op.to });
+            if (declared !== null) return `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${declared})`;
+            if (index.parts.some((part) => part.expr !== null && /[^\x00-\x7f]/.test(part.expr))) refuseRebuild(op.model, name, `rename "${op.from}"`);
             const renamed = this.dialect.column(op.to);
             const parts = index.parts.map((part) => {
               const sql =
@@ -372,14 +394,39 @@ export class SqlBackend
       const index = indexes.get(name) ?? { unique: Number(row.nonUnique) === 0, parts: [] };
       index.parts.push({
         name: row.col === null || row.col === undefined ? null : String(row.col),
-        // The catalog escapes a quote inside an expression (`_utf8mb4\'$.term\'`); DDL takes it plain.
-        expr: row.expr === null || row.expr === undefined ? null : String(row.expr).replace(/\\'/g, "'"),
+        // The catalog escapes the expression's text once more (`_utf8mb4\'it\\\'s\'` for `'it\'s'`):
+        // undo that one level, every escape in a single pass.
+        expr: row.expr === null || row.expr === undefined ? null : String(row.expr).replace(/\\(.)/gs, "$1"),
         sub: row.sub === null || row.sub === undefined ? null : Number(row.sub),
         desc: row.coll === "D"
       });
       indexes.set(name, index);
     }
     return indexes;
+  }
+
+  /**
+   * A MySQL index's key parts as provisioning builds them, from the declaration of the index of that
+   * physical name — with `rename` applied to its fields and predicate, and keyed by `types`. `null` when
+   * no declared index of the model has that name (or it has no keys over these columns).
+   */
+  private declaredKeyParts(
+    model: string,
+    physical: string,
+    types: ReadonlyMap<string, string>,
+    present: ReadonlySet<string>,
+    rename?: { from: string; to: string }
+  ): string | null {
+    const spec = (this.indexes.get(model) ?? []).find((index) => physicalIndexName(model, index.name, this.dialect.maxIdentifierLength) === physical);
+    if (!spec || spec.text || spec.ttlSeconds !== undefined) return null;
+    const index = rename ? renameInIndex(spec, rename.from, rename.to) : spec;
+    // A declaration that names a column the table doesn't have isn't this index's (it has drifted from
+    // what was built): building it would key the index on a path that is always NULL.
+    const heads = [...index.fields.map((field) => field.path), ...(index.where !== undefined ? fieldPathsOf(index.where) : [])].map((path) => path.split(".")[0]!);
+    if (!heads.every((head) => head === "uuid" || (types.has(head) && present.has(head)))) return null;
+    const keys = indexKeys(index, types, present);
+    if (typeof keys === "string") return null;
+    return mysqlIndexColumns(keys, types, !!index.unique, partialIndexWhere(model, index, this.dialect, types));
   }
 
   private async runStatements(op: MigrationOp, statements: Statement[], exec: SqlExecutor): Promise<number> {
@@ -432,12 +479,16 @@ export class SqlBackend
     return physical.get(op.from) === kind && physical.get(op.to) === kind;
   }
 
-  /** The names of a table's indexes, or `null` where there's no catalog to ask (pg-mem has no `pg_indexes`). */
-  private async indexNames(model: string): Promise<Set<string> | null> {
+  /**
+   * The names of a table's indexes, or `null` where there's no catalog to ask (pg-mem has no
+   * `pg_indexes`) — or, with `rethrow`, the error asking failed with.
+   */
+  private async indexNames(model: string, rethrow = false): Promise<Set<string> | null> {
     try {
       const probe = this.dialect.indexesQuery(model);
       return new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.name)));
-    } catch {
+    } catch (error) {
+      if (rethrow) throw error;
       return null;
     }
   }
@@ -647,6 +698,12 @@ export class SqlBackend
             op.model,
             fields.map((field) => (field.name === op.from ? { name: op.to, type: field.type } : field))
           );
+        }
+        {
+          // The indexes over it follow it too: a later rebuild from their declarations
+          // (`declaredKeyParts`) must name the column as it is now called.
+          const indexes = this.indexes.get(op.model);
+          if (indexes) this.indexes.set(op.model, indexes.map((index) => renameInIndex(index, op.from, op.to)));
         }
         break;
       case "retypeField":
@@ -889,8 +946,24 @@ export class SqlBackend
       existing = new Set(locked.map((row) => String(row.uuid)));
     }
 
-    const inserts = [...byUuid.values()].filter((change) => !existing.has(String(change.record.uuid)));
-    if (inserts.length) {
+    // In the order the chunk was queued: runs of inserts and of updates, one statement each (MIG-2).
+    const ordered = [...byUuid.values()];
+    for (let start = 0; start < ordered.length; ) {
+      const inserting = !existing.has(String(ordered[start]!.record.uuid));
+      let end = start + 1;
+      while (end < ordered.length && !existing.has(String(ordered[end]!.record.uuid)) === inserting) end++;
+      const run = ordered.slice(start, end);
+      start = end;
+      if (inserting) await this.insertMySqlRun(exec, model, columns, run, existing);
+      // A row another writer inserted since the read is updated instead (`insertMySqlRun` adds it to `existing`).
+      const updates = run.filter((change) => existing.has(String(change.record.uuid)));
+      if (updates.length) await this.updateMySqlRun(exec, model, columns, updateColumns, updates);
+    }
+  }
+
+  /** Insert a run of new rows in one statement; a uuid another writer inserted meanwhile joins `existing`. */
+  private async insertMySqlRun(exec: SqlExecutor, model: string, columns: string[], inserts: PersistedChange[], existing: Set<string>): Promise<void> {
+    {
       const insert = (changes: PersistedChange[]) =>
         exec.run(
           `INSERT INTO ${this.dialect.ref(model)} (${columns.map((c) => this.dialect.column(c)).join(", ")}) VALUES ${changes
@@ -915,8 +988,17 @@ export class SqlBackend
       }
     }
 
+  }
+
+  /** Update a run of existing rows in one statement, in the order they were queued. */
+  private async updateMySqlRun(
+    exec: SqlExecutor,
+    model: string,
+    columns: string[],
+    updateColumns: string[] | undefined,
+    updates: PersistedChange[]
+  ): Promise<void> {
     const setColumns = updateColumns ?? columns.filter((column) => column !== "uuid");
-    const updates = [...byUuid.values()].filter((change) => existing.has(String(change.record.uuid)));
     if (!setColumns.length || !updates.length) return;
     // One statement for the whole chunk, keyed by uuid: `col = CASE uuid WHEN ? THEN ? … END`.
     const rows = updates.map((change) => ({ uuid: String(change.record.uuid), values: this.encodeRow(model, change.record) }));
@@ -929,11 +1011,11 @@ export class SqlBackend
       });
       return `${this.dialect.column(column)} = CASE \`uuid\` ${cases.join(" ")} END`;
     });
-    params.push(...rows.map((row) => row.uuid));
-    await exec.run(
-      `UPDATE ${this.dialect.ref(model)} SET ${sets.join(", ")} WHERE \`uuid\` IN (${rows.map(() => "?").join(", ")})`,
-      params
-    );
+    params.push(...rows.map((row) => row.uuid), ...rows.map((row) => row.uuid));
+    // MySQL checks a unique index row by row, in the order the UPDATE visits the rows — the primary
+    // key's unless told otherwise: the queue's order instead.
+    const marks = rows.map(() => "?").join(", ");
+    await exec.run(`UPDATE ${this.dialect.ref(model)} SET ${sets.join(", ")} WHERE \`uuid\` IN (${marks}) ORDER BY FIELD(\`uuid\`, ${marks})`, params);
   }
 
   /**
@@ -1061,20 +1143,19 @@ export class SqlBackend
     changes: PersistedChange[]
   ): { updateColumns: string[] | undefined; items: PersistedChange[] }[] {
     const scalarNames = new Set(this.fields(model).map((f) => f.name));
-    const buckets = new Map<string, { updateColumns: string[] | undefined; items: PersistedChange[] }>();
+    // Runs of consecutive changes, not one bucket per column set: the batch is written in the order it
+    // was queued, which a unique index sees — a save may take a value an earlier one gave up (MIG-2).
+    const runs: { signature: string; updateColumns: string[] | undefined; items: PersistedChange[] }[] = [];
     for (const change of changes) {
       const columns = change.dirty
         ? [...new Set(change.dirty.map((f) => (scalarNames.has(f) ? f : OVERFLOW_COLUMN)))].sort()
         : undefined;
       const signature = columns ? columns.join(",") : "*";
-      let bucket = buckets.get(signature);
-      if (!bucket) {
-        bucket = { updateColumns: columns, items: [] };
-        buckets.set(signature, bucket);
-      }
-      bucket.items.push(change);
+      const last = runs[runs.length - 1];
+      if (last?.signature === signature) last.items.push(change);
+      else runs.push({ signature, updateColumns: columns, items: [change] });
     }
-    return [...buckets.values()];
+    return runs.map(({ updateColumns, items }) => ({ updateColumns, items }));
   }
 
   /**
@@ -1262,7 +1343,10 @@ export class SqlBackend
             await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
             continue;
           }
-          if ((await this.indexNames(model))?.has(name)) break;
+          // MySQL has no `IF NOT EXISTS` for an index: one an earlier run (or another process) built is
+          // "Duplicate key name". Whether it is there decides — and a failure to ask is the failure to
+          // report (a lost connection, say), not the duplicate it would hide (MIG-1).
+          if ((await this.indexNames(model, this.dialect.name === "mysql"))?.has(name)) break;
           throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
         }
       }
@@ -1498,6 +1582,67 @@ function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physica
     keys.push(source);
   }
   return keys;
+}
+
+/** An index spec with field `from` (and paths under it) read as `to`, in its key and its predicate. */
+function renameInIndex(index: IndexSpec, from: string, to: string): IndexSpec {
+  const renamed = (path: string) => (path === from ? to : path.startsWith(`${from}.`) ? to + path.slice(from.length) : path);
+  const walk = (node: unknown, inElement: boolean): unknown => {
+    if (Array.isArray(node)) return node.map((item) => walk(item, inElement));
+    if (typeof node !== "object" || node === null) return node;
+    const source = node as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.entries(source).map(([key, value]) => {
+        if (!inElement && (key === "property" || key === "path") && typeof value === "string") return [key, renamed(value)];
+        // `any(items, pred)`: the predicate names fields of each element, not of this model.
+        return [key, walk(value, inElement || (source.type === "any" && key === "predicate"))];
+      })
+    );
+  };
+  return {
+    ...index,
+    fields: index.fields.map((field) => ({ ...field, path: renamed(field.path) })),
+    ...(index.where !== undefined ? { where: walk(index.where, false) as IndexSpec["where"] } : {})
+  };
+}
+
+/**
+ * Whether a MySQL expression key part keys on `column` — so retyping it changes the key's type. A
+ * partial index's part (`case when <where> then <key> end`) keys on what follows `then`: a column in the
+ * predicate only is compared, not keyed. A unique index's hash of a whole TEXT column (`sha2(col,256)`)
+ * stays as it is, as before.
+ */
+function keyReads(expr: string, column: string): boolean {
+  // A partial part, hashed or not (`cast(unhex(sha2((case when … then col end),256)) as …)`): what
+  // follows the last `then` is the key.
+  const partial = /case when .* then (.*?) end/is.exec(expr);
+  if (partial) return partial[1]!.includes(column);
+  return expr.includes(column) && !expr.includes(`sha2(${column},256)`);
+}
+
+/** The field paths a predicate names (its `property` / `path` keys, outside an `any` element predicate). */
+function fieldPathsOf(node: unknown): string[] {
+  const paths: string[] = [];
+  const walk = (value: unknown, inElement: boolean): void => {
+    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
+    if (typeof value !== "object" || value === null) return;
+    const source = value as Record<string, unknown>;
+    for (const [key, child] of Object.entries(source)) {
+      if (!inElement && (key === "property" || key === "path") && typeof child === "string") paths.push(child);
+      else walk(child, inElement || (source.type === "any" && key === "predicate"));
+    }
+  };
+  walk(node, false);
+  return paths;
+}
+
+/** A MySQL index whose expression parts can only be rebuilt from its declaration, which isn't registered. */
+function refuseRebuild(model: string, index: string, change: string): never {
+  throw new Error(
+    `Can't ${change} on "${model}" on MySQL: the index "${index}" has key parts over it that have to be rebuilt, and only its declaration ` +
+      `says what they are — MySQL's catalog keeps such an expression in a form that can't be read back exactly. Define the model ` +
+      `with its indexes on this RepositoryManager before running the migration.`
+  );
 }
 
 /** A statement that changes rows rather than the schema — one a transaction can hold, even on MySQL. */

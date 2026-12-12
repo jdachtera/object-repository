@@ -526,6 +526,18 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 
 ### Unique indexes
 
+- **A persist that moves a unique value between its records is refused when a store would refuse it, on
+  every engine.** A persist's saves are now written in the order they were queued, each held to the
+  unique indexes against the records as the saves before it left them, and its removals come after all of
+  them. So swapping two records' values in one persist, shifting values in the wrong order, or reusing a
+  value a removal in the same persist frees, throws `UniqueConstraintError`. Every store already refused
+  these; the in-memory backend accepted them, so code tested against it may now see the error. To swap,
+  persist through a temporary value (`a.k = tmp`, persist, `b.k = 1`, `a.k = 2`, persist). A save that
+  takes a value an earlier save of the same persist gave up still works. The SQL store keeps the queue's
+  order when it batches writes; on MySQL a batch `UPDATE` is ordered by it.
+- **A migration `copyField` into a uniquely indexed field that would move a value between records is
+  refused on every engine**, for the same reason: the reference used to accept it.
+
 - **Partial unique indexes hold their key only on matching rows, on every engine.** An index declared as
   `indexes: [{ fields, unique: true, where }]` now refuses a duplicate only among the records its `where`
   matches. Before, the reference, SQLite, IndexedDB, Postgres and MySQL enforced it over every record, so
@@ -720,6 +732,19 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   to rule out pg-mem, which keeps a placeholder per value.
 
 ### MySQL
+
+- **A migration that renames or retypes a column keyed by an expression rebuilds that index from its
+  declaration.** Every part of a partial unique index is such an expression (`CASE WHEN <where> THEN
+  <part> END`). A rename used to rebuild it from MySQL's catalog text, which broke the DDL on a quote in
+  the predicate and silently changed a predicate with a backslash or non-ASCII literal; a retype from
+  integer to text kept the old bigint key, so text values were refused and "1.0" collided with "1". The
+  index is now built as provisioning builds it, from the model's declared index. A migration run by a
+  `RepositoryManager` that doesn't declare the model rebuilds from the catalog as before when the
+  expression is ASCII, and otherwise refuses, naming the index: define the model with its indexes first.
+- **A crash at the moment provisioning checks for an index it found already built reports the crash.**
+  MySQL has no `CREATE INDEX IF NOT EXISTS`, so provisioning reads "Duplicate key name" as "another run
+  built it" after asking the catalog. When asking failed too (a lost connection), the duplicate error was
+  reported; now the catalog query's own error is.
 
 - **`div()` over integers is a double.** It was a DECIMAL with four more digits of scale, so a group key
   of `div(field("n"), 3)` was `0.3333` and a sum over it lost precision. It now equals the reference

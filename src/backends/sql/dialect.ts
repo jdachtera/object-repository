@@ -312,7 +312,7 @@ function mysqlJsonText(key: { column: string; path: readonly string[] }): string
  * otherwise. `columnTypes` maps a column to its stored-type tag; `uuid` and the numeric columns index
  * whole. Without it (no schema info) every column indexes whole.
  */
-function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, unique: boolean, where?: string): string {
+export function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, unique: boolean, where?: string): string {
   if (where !== undefined) return mysqlPartialKeyParts(keys, columnTypes, where);
   const prefixed = (column: string) => columnTypes !== undefined && MYSQL_PREFIXED_TYPES.has(columnTypes.get(column) ?? "");
   const hashes: string[] = [];

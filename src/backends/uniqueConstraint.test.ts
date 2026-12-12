@@ -80,37 +80,47 @@ describe("unique constraints (reference backend)", () => {
     expect((error as UniqueConstraintError).model).toBe("Slot");
   });
 
-  it("lets a batch free a value (remove) and reuse it (save) in the same unit", async () => {
+  it("refuses a save reusing a value a removal in the same persist frees — stores remove after saving (MIG-2)", async () => {
     const users = userOrm();
     const ann = users.createInstance({ email: "shared@x.io", name: "Ann" });
     users.save(ann);
     await users.persist();
 
-    // remove Ann and, in the same batch, create Bo with Ann's now-freed email
     users.remove(ann);
     users.save(users.createInstance({ email: "shared@x.io", name: "Bo" }));
+    await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
+    expect((await users.all().list()).map((u) => u.name)).toEqual(["Ann"]);
+
+    // In two persists it works: the removal first, then the reuse.
+    users.remove((await users.all().list())[0]!);
+    await users.persist();
+    users.save(users.createInstance({ email: "shared@x.io", name: "Bo" }));
     await expect(users.persist()).resolves.toBeDefined();
-    const rows = await users.all().list();
-    expect(rows.map((u) => u.name)).toEqual(["Bo"]);
   });
 
-  it("lets two records swap their unique values in a single batch", async () => {
+  it("refuses two records swapping their unique values in one persist, as every store does (MIG-2)", async () => {
     const users = userOrm();
     const ann = users.createInstance({ email: "a@x.io", name: "Ann" });
     const bo = users.createInstance({ email: "b@x.io", name: "Bo" });
     users.save(ann).save(bo);
     await users.persist();
 
-    // swap the emails in one unit of work — neither is a conflict (each vacates the other's target),
-    // and the two-pass index update must not corrupt on the crossover
     ann.email = "b@x.io";
     bo.email = "a@x.io";
     users.save(ann).save(bo);
+    await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
+
+    // Through a temporary value, in two persists, the swap goes through and the index stays in sync.
+    const [a, b] = await Promise.all([users.get(ann.uuid), users.get(bo.uuid)]);
+    a!.email = "tmp@x.io";
+    users.save(a!);
+    await users.persist();
+    b!.email = "a@x.io";
+    a!.email = "b@x.io";
+    users.save(b!).save(a!);
     await expect(users.persist()).resolves.toBeDefined();
     const byName = Object.fromEntries((await users.all().list()).map((u) => [u.name, u.email]));
     expect(byName).toEqual({ Ann: "b@x.io", Bo: "a@x.io" });
-
-    // …and it stays enforced afterward: a third record can't take either now-occupied value
     users.save(users.createInstance({ email: "a@x.io", name: "Cy" }));
     await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
   });

@@ -119,9 +119,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     // Enforce unique constraints *before* mutating the store, so a violation leaves it untouched.
     this.checkUnique(saved, removed);
 
-    // Update the unique index in two passes so a value *swap* between two records in one batch is
-    // handled: drop every touched record's OLD key first (read from the store before it's mutated),
-    // then add the saved records' NEW keys after.
+    // Update the unique index in two passes: drop every touched record's OLD key first (read from the
+    // store before it's mutated), then add the saved records' NEW keys after.
     for (const change of [...saved, ...removed]) this.removeFromUniqueIndex(change.model, String(change.record.uuid));
 
     for (const change of saved) {
@@ -216,7 +215,14 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
    * SQL unique index), nor is one on a record outside its partial index's `where`; a save whose uuid
    * matches an existing record updates it (no self-conflict).
    */
-  private checkUnique(saved: PersistedChange[], removed: PersistedChange[]): void {
+  /**
+   * Hold a batch to its unique indexes as every store does: its saves are written in the order they were
+   * queued, each against the records as they stand after the saves before it, and its removals only after
+   * all of them. So a save may take a value an earlier save of the batch gave up, but not one a later
+   * save gives up (a swap of two records' values, or a removal freeing one for a save, is refused): a
+   * store's unique index checks each write as it lands (MIG-2).
+   */
+  private checkUnique(saved: PersistedChange[], _removed: PersistedChange[]): void {
     const byModel = new Map<string, PersistedChange[]>();
     for (const change of saved) {
       const list = byModel.get(change.model);
@@ -227,26 +233,27 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       const keySets = this.uniqueKeys.get(model);
       if (!keySets || keySets.length === 0) continue;
       const index = this.uniqueIndex.get(model)!;
-      // Records this batch rewrites or removes are freeing their old value, so an existing index entry
-      // owned by one of them isn't a real conflict.
-      const freed = new Set(changes.map((c) => String(c.record.uuid)));
-      for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
+      const store = this.modelStore(model);
       keySets.forEach((spec, ki) => {
         const stored = index.get(ki)!; // key → uuid for records already in the store
-        const seen = new Map<string, Uuid>(); // key → uuid within this batch
+        const owners = new Map<string, Uuid | null>(); // key → uuid as the batch has left it (null: given up)
+        const holding = new Map<Uuid, string | null>(); // uuid → the key it holds as the batch has left it
+        const ownerOf = (key: string) => (owners.has(key) ? owners.get(key)! : stored.get(key));
+        const keyOf = (uuid: Uuid): string | null => {
+          if (holding.has(uuid)) return holding.get(uuid)!;
+          const before = store.get(uuid);
+          return before ? uniqueKey(before, spec) : null;
+        };
         for (const change of changes) {
-          const key = uniqueKey(change.record, spec);
-          if (key === null) continue;
           const uuid = String(change.record.uuid);
-          const owner = stored.get(key);
-          if (owner !== undefined && owner !== uuid && !freed.has(owner)) {
-            throw new UniqueConstraintError(model, spec.fields);
-          }
-          const batchOwner = seen.get(key);
-          if (batchOwner !== undefined && batchOwner !== uuid) {
-            throw new UniqueConstraintError(model, spec.fields);
-          }
-          seen.set(key, uuid);
+          const old = keyOf(uuid);
+          if (old !== null) owners.set(old, null);
+          const key = uniqueKey(change.record, spec);
+          holding.set(uuid, key);
+          if (key === null) continue;
+          const owner = ownerOf(key);
+          if (owner !== undefined && owner !== null && owner !== uuid) throw new UniqueConstraintError(model, spec.fields);
+          owners.set(key, uuid);
         }
       });
     }
