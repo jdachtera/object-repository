@@ -120,6 +120,12 @@ export interface MongoIdentity {
   decode(stored: unknown): string;
   /** Per-model foreign-key fields whose stored values are ids, mapped like the key on read/write/filter. */
   references?: Record<string, readonly string[]>;
+  /**
+   * Set by `objectIdIdentity`: the key and reference fields hold `ObjectId`s, whose string is the model's
+   * id — so a value expression reads them through `$toString`, and a computed write into a reference
+   * field stores `$toObjectId` of it.
+   */
+  objectId?: boolean;
 }
 
 const UUID_IDENTITY: MongoIdentity = {
@@ -138,7 +144,7 @@ export function objectIdIdentity(
   ObjectId: new (hex: string) => unknown,
   references?: Record<string, readonly string[]>
 ): MongoIdentity {
-  return { field: "_id", encode: (id) => new ObjectId(id), decode: (stored) => String(stored), references };
+  return { field: "_id", encode: (id) => new ObjectId(id), decode: (stored) => String(stored), references, objectId: true };
 }
 
 /** Map a stored document to an ORM record: extract `uuid` from the key, decode FK ids, drop `_id`. */
@@ -720,13 +726,26 @@ export class MongoBackend
     return (await this.query(plan, ctx)).map((doc) => String(doc.uuid));
   }
 
+  /** The fields a computed write stores as `ObjectId`s: `model`'s reference fields under `objectIdIdentity`. */
+  private idFieldsFor(model: string): ReadonlySet<string> {
+    const identity = this.identityFor(model);
+    return identity.objectId ? new Set(identity.references?.[model] ?? []) : new Set();
+  }
+
+  /** The value-expression compiler for `model`'s identity and reference fields. */
+  private valuesFor(model: string): ValueVisitor<MongoExpr> {
+    const identity = this.identityFor(model);
+    return mongoValues(identity, new Set(identity.references?.[model] ?? []));
+  }
+
   count(plan: QueryPlan, _ctx: Context): Promise<number> {
     return this.db.collection(plan.model).countDocuments(this.filter(plan.model, plan.where));
   }
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
-    const group: Record<string, unknown> = { _id: groupId(plan.groupBy) };
-    for (const agg of plan.aggregates) group[agg.name] = aggregateAccumulator(agg);
+    const values = this.valuesFor(plan.model);
+    const group: Record<string, unknown> = { _id: groupId(plan.groupBy, values) };
+    for (const agg of plan.aggregates) group[agg.name] = aggregateAccumulator(agg, values);
     const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
     return docs.map((doc) => ({
@@ -757,7 +776,7 @@ export class MongoBackend
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model));
+    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model), this.valuesFor(model), this.idFieldsFor(model));
     await collection.updateOne(key, update);
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
@@ -856,7 +875,7 @@ export class MongoBackend
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
     const filter = this.filter(model, where);
-    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model));
+    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model), this.valuesFor(model), this.idFieldsFor(model));
     const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
@@ -908,7 +927,26 @@ export class MongoBackend
     const [found] = await collection.find(filter, { limit: 1, projection: { [field]: 1 } }).toArray();
     const result = (await collection.updateOne(filter, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
     // An insert reports the new document's `_id` (the driver's `upsertedId`).
-    if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
+    if (result?.upsertedId != null) {
+      // The server seeds the inserted document from the filter's equalities too — `contains(tags, "x")`
+      // as `tags: "x"`, `isNull(nick)` as `nick: null`, a dotted path or an undeclared field — where the
+      // reference seeds only what the record is created with (`setOnInsert`, M4). Clear those: the
+      // fields the filter names that the upsert didn't write, each only while it still holds what the
+      // server put there, so a write that landed since is kept.
+      const ours = new Set([...Object.keys(mappedSet), ...Object.keys(mappedInsert), ...Object.keys(unsetCopies), field, "_id"].map((path) => path.split(".")[0]!));
+      const named = filterHeads(filter).filter((head) => !ours.has(head));
+      if (named.length) {
+        const [inserted] = await collection.find({ _id: result.upsertedId }, { limit: 1 }).toArray();
+        for (const head of named) {
+          if (!inserted || !(head in inserted)) continue;
+          await collection.updateOne(
+            { _id: result.upsertedId, $expr: { $eq: ["$" + head, { $literal: inserted[head] }] } },
+            { $unset: { [head]: "" } }
+          );
+        }
+      }
+      await this.emitWritten(model, { _id: result.upsertedId });
+    }
     else if (found) await this.emitWritten(model, { [field]: found[field] });
   }
 
@@ -1320,7 +1358,12 @@ function isOperatorObject(value: unknown): value is Record<string, unknown> {
 class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   constructor(
     private readonly identity: MongoIdentity = UUID_IDENTITY,
-    private readonly refs: ReadonlySet<string> = new Set()
+    private readonly refs: ReadonlySet<string> = new Set(),
+    /**
+     * Whether the filter is a query's top level, where `$expr` may appear. An `$elemMatch` body (`any`)
+     * and a `partialFilterExpression` refuse it: there an array comparand keeps the plain `$eq`.
+     */
+    private readonly topLevel: boolean = true
   ) {}
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
@@ -1354,6 +1397,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // never. Mongo's `$lte: null` matches a missing field too.
     if (value === null) return comparator === "<=" || comparator === ">=" ? storedNull : { [prop]: { $in: [] } };
     const v = this.val(property, value);
+    // An array: whole-value equality, which `$eq` alone isn't (M5).
+    if (Array.isArray(v) && this.topLevel && comparator === "=") return wholeEq(prop, v);
+    if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [wholeEq(prop, v)] };
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
     if (comparator === "=") return { [prop]: { $eq: v } };
@@ -1361,12 +1407,12 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
-    return { $expr: compareValues(comparator, left, right) };
+    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs)) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
-    const compiled = predicate.compile(new MongoVisitor());
+    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
     if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
@@ -1381,12 +1427,19 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
+    if (this.topLevel && values.some((value) => Array.isArray(value))) {
+      // An array member is matched whole (`wholeEq`): `$in` would also take a stored array holding it (M5).
+      const scalars = values.filter((value) => !Array.isArray(value));
+      const arrays = values.filter((value) => Array.isArray(value)).map((value) => wholeEq(prop, this.val(property, value) as unknown[]));
+      return { $or: [...(scalars.length ? [this.in(property, scalars)] : []), ...arrays] };
+    }
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
     if (rest.length === values.length) return { [prop]: { $in: rest } };
     return rest.length ? { $or: [{ [prop]: { $in: rest } }, { [prop]: { $type: "null" } }] } : { [prop]: { $type: "null" } };
   }
   nin(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
+    if (this.topLevel && values.some((value) => Array.isArray(value))) return { $nor: [this.in(property, values)] };
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
     if (rest.length === values.length) return { [prop]: { $nin: rest } };
     return rest.length ? { $and: [{ [prop]: { $nin: rest } }, { [prop]: { $not: { $type: "null" } } }] } : { [prop]: { $not: { $type: "null" } } };
@@ -1394,7 +1447,13 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   contains(property: string, value: JsonValue): MongoFilter {
     // Equality against an array field matches documents whose array contains the value. `$eq`, for
     // the same reason as `compare`: an object value is data, not an operator.
-    return { [this.prop(property)]: { $eq: this.val(property, value) } };
+    const prop = this.prop(property);
+    const v = this.val(property, value);
+    if (!Array.isArray(v) || !this.topLevel) return { [prop]: { $eq: v } };
+    // An array value is an element, never the whole field (`$eq` takes `xs` equal to it too, M5): `$eq`
+    // narrows (and can use an index), `$in` over the array keeps an element equal to it whole.
+    const field = "$" + prop;
+    return { $and: [{ [prop]: { $eq: v } }, { $expr: { $and: [{ $isArray: field }, { $in: [{ $literal: v }, field] }] } }] };
   }
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): MongoFilter {
     return { [this.prop(property)]: { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) } };
@@ -1457,7 +1516,7 @@ class PartialFilterVisitor extends MongoVisitor {
     refs: ReadonlySet<string>,
     private readonly refuse: (what: string) => never
   ) {
-    super(identity, refs);
+    super(identity, refs, false);
   }
   override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
     if (comparator === "!=") return this.refuse(`neq("${property}", …)`);
@@ -1539,10 +1598,15 @@ const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pu
  * update — by `after`, a second update of the same documents. A computed patch compiles its array ops
  * into the pipeline's `$set` too, so it stays one atomic write.
  */
-function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[] = []): { update: object; after?: object[] } {
+function compileMongoUpdate(
+  ops: Record<string, PatchOp>,
+  ttl: readonly string[] = [],
+  values: ValueVisitor<MongoExpr> = MONGO_VALUES,
+  idFields: ReadonlySet<string> = new Set()
+): { update: object; after?: object[] } {
   const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
   const computed = Object.values(ops).some((op) => op.kind === "setExpr");
-  if (computed) return { update: touched.length ? [...pipelineUpdate(ops), ttlStage(touched)] : pipelineUpdate(ops) };
+  if (computed) return { update: touched.length ? [...pipelineUpdate(ops, values, idFields), ttlStage(touched)] : pipelineUpdate(ops, values, idFields) };
   if (!touched.length) return { update: classicUpdate(ops) };
   const direct = touched.every((path) =>
     Object.entries(ops).every(([field, op]) => !overlaps(field, path) || (field === path && (op.kind === "set" || op.kind === "unset")))
@@ -1557,7 +1621,7 @@ function compileMongoUpdate(ops: Record<string, PatchOp>, ttl: readonly string[]
     }
     return { update };
   }
-  if (!Object.values(ops).some((op) => ARRAY_OPS.has(op.kind))) return { update: [...pipelineUpdate(ops), ttlStage(touched)] };
+  if (!Object.values(ops).some((op) => ARRAY_OPS.has(op.kind))) return { update: [...pipelineUpdate(ops, values, idFields), ttlStage(touched)] };
   return { update: classicUpdate(ops), after: [ttlStage(touched)] };
 }
 
@@ -1595,13 +1659,33 @@ function classicUpdate(ops: Record<string, PatchOp>): Record<string, Record<stri
   return update;
 }
 
+/** The top-level fields a filter's conditions name (outside its operators), as the server seeds an upsert from. */
+function filterHeads(filter: MongoFilter): string[] {
+  const heads = new Set<string>();
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (typeof node !== "object" || node === null) return;
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === "$and" || key === "$or") walk(value);
+      else if (!key.startsWith("$")) heads.add(key.split(".")[0]!);
+    }
+  };
+  walk(filter);
+  return [...heads];
+}
+
+/** A computed id (a hex string, under `objectIdIdentity`) as the `ObjectId` a reference field holds; null stays null. */
+function asObjectId(value: MongoExpr): MongoExpr {
+  return { $let: { vars: { v: value }, in: { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] } } };
+}
+
 /** The field's pre-update value where it is an array, else [] (the reference's `asArray`). */
 function asArrayExpr(field: string): object {
   return { $cond: [{ $isArray: `$${field}` }, `$${field}`, []] };
 }
 
 /** Patch ops as the stages of a pipeline update, every value evaluated against the document as it was. */
-function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
+function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<MongoExpr>, idFields: ReadonlySet<string> = new Set()): object[] {
   const setStage: Record<string, unknown> = {};
   const unsetFields: string[] = [];
   for (const [field, op] of Object.entries(ops)) {
@@ -1610,7 +1694,7 @@ function pipelineUpdate(ops: Record<string, PatchOp>): object[] {
         setStage[field] = { $literal: op.value };
         break;
       case "setExpr":
-        setStage[field] = parseValue(op.value).compile(MONGO_VALUES);
+        setStage[field] = idFields.has(field) ? asObjectId(parseValue(op.value).compile(values)) : parseValue(op.value).compile(values);
         break;
       case "inc":
         setStage[field] = { $add: [{ $ifNull: [`$${field}`, 0] }, op.by] };
@@ -1657,10 +1741,10 @@ const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDist
 };
 
 /** The `_id` of a `$group`: `null` for a global aggregate, the key expr for one key, else a sub-doc. */
-function groupId(groupBy: ValueNode[]): unknown {
+function groupId(groupBy: ValueNode[], values: ValueVisitor<MongoExpr>): unknown {
   if (groupBy.length === 0) return null;
-  if (groupBy.length === 1) return parseValue(groupBy[0]!).compile(MONGO_VALUES);
-  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, parseValue(node).compile(MONGO_VALUES)]));
+  if (groupBy.length === 1) return parseValue(groupBy[0]!).compile(values);
+  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, parseValue(node).compile(values)]));
 }
 
 /** Recover the group-key values (parallel to `groupBy`) from a `$group` document's `_id`. */
@@ -1681,9 +1765,9 @@ const BSON_NUMBERS = ["double", "int", "long", "decimal"];
  * outranks every number, so `$max` returned it, and `Number()` of it NaN). `$sum`/`$avg` already skip
  * non-numbers, a boolean included; the guard costs them nothing.
  */
-function aggregateAccumulator(agg: AggregateStage): Record<string, unknown> {
+function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExpr>): Record<string, unknown> {
   if (agg.op === "count") return { $sum: 1 };
-  const value = parseValue(agg.value!).compile(MONGO_VALUES);
+  const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
   if (agg.op === "countDistinct") return { $addToSet: value };
   return { [AGG_ACCUMULATOR[agg.op]]: { $cond: [{ $in: [{ $type: value }, BSON_NUMBERS] }, value, null] } };
@@ -1718,11 +1802,11 @@ type MongoExpr = unknown;
  * present values (`$gt: [v, null]` is false for null and for missing); and `<=`/`>=` also hold when both
  * sides are null. A side that can't be null (`nullability`, shared with the SQL compilers) is left bare.
  */
-function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): MongoExpr {
+function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values: ValueVisitor<MongoExpr> = MONGO_VALUES): MongoExpr {
   const leftCan = nullability(left.serialize());
   const rightCan = nullability(right.serialize());
-  const l = left.compile(MONGO_VALUES);
-  const r = right.compile(MONGO_VALUES);
+  const l = left.compile(values);
+  const r = right.compile(values);
   const orNull = (value: MongoExpr) => ({ $ifNull: [value, null] });
   const bothNullable = leftCan !== "never" && rightCan !== "never";
   if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? [orNull(l), orNull(r)] : [l, r] };
@@ -1744,8 +1828,8 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Mongo
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
-function toMongoDate(operand: ValueExpr): MongoExpr {
-  const value = operand.compile(MONGO_VALUES);
+function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
+  const value = operand.compile(values);
   // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
   const trimmed = { $trim: { input: value } };
   const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
@@ -1753,61 +1837,82 @@ function toMongoDate(operand: ValueExpr): MongoExpr {
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
-/** Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11). */
-const MONGO_VALUES: ValueVisitor<MongoExpr> = {
-  field: (path) => {
-    // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
-    if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
-      throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
-    }
-    return `$${path}`;
-  },
-  lit: (value) => ({ $literal: value }),
-  arith: (op, operands) => {
-    // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
-    // returns null if any operand is null, diverging from in-memory.
-    const parts = operands.map((operand) => ({ $ifNull: [operand.compile(MONGO_VALUES), 0] }));
-    if ((op === "/" || op === "%") && parts.length === 2) {
-      // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
-      // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
-      return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
-    }
-    return { [ARITH_MONGO[op]]: parts };
-  },
-  neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(MONGO_VALUES), 0] }, -1] }),
-  concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(MONGO_VALUES), ""] })) }),
-  coalesce: (operands) => {
-    // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
-    const compiled = operands.map((operand) => operand.compile(MONGO_VALUES));
-    return compiled.reduceRight((rest, head) => ({ $ifNull: [head, rest] }));
-  },
-  datepart: (part, operand, timezone) => {
-    // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
-    // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
-    // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-    const date = toMongoDate(operand);
-    return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
-  },
-  datestring: (format, operand, timezone) => ({
-    $dateToString: { format, date: toMongoDate(operand), ...(timezone ? { timezone } : {}) }
-  }),
-  vcompare: (op, left, right) => compareValues(op, left, right),
-  vand: (operands) => ({ $and: operands.map((operand) => operand.compile(MONGO_VALUES)) }),
-  vor: (operands) => ({ $or: operands.map((operand) => operand.compile(MONGO_VALUES)) }),
-  vnot: (operand) => ({ $not: [operand.compile(MONGO_VALUES)] }),
-  cond: (test, then, otherwise) => ({
-    $cond: [test.compile(MONGO_VALUES), then.compile(MONGO_VALUES), otherwise.compile(MONGO_VALUES)]
-  }),
-  switch: (branches, otherwise) => ({
-    $switch: {
-      branches: branches.map((branch) => ({
-        case: branch.when.compile(MONGO_VALUES),
-        then: branch.then.compile(MONGO_VALUES)
-      })),
-      default: otherwise.compile(MONGO_VALUES)
-    }
-  })
-};
+/**
+ * Whole-value equality with an array: `$eq` matches a stored array equal to it and also one holding it as
+ * an element (`[[1, 2], 3]` for `[1, 2]`), where the reference compares the whole value. `$eq` narrows (and
+ * can use an index); the `$expr` keeps only the whole match.
+ */
+function wholeEq(prop: string, value: unknown[]): MongoFilter {
+  return { $and: [{ [prop]: { $eq: value } }, { $expr: { $eq: ["$" + prop, { $literal: value }] } }] };
+}
+
+/**
+ * Compiles value expressions to MongoDB aggregation expressions (ARCHITECTURE.md §11), for a model with
+ * `identity` and the reference fields `refs`. `field("uuid")` reads the identity's key field, and under
+ * `objectIdIdentity` the key and the reference fields read as their strings, so they compare with the
+ * model's ids (M9).
+ */
+function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<string> = new Set()): ValueVisitor<MongoExpr> {
+  const stringIds = identity.objectId === true;
+  const values: ValueVisitor<MongoExpr> = {
+    field: (path) => {
+      // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
+      if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+        throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+      }
+      if (path === "uuid") return stringIds ? { $toString: `$${identity.field}` } : `$${identity.field}`;
+      return stringIds && refs.has(path) ? { $toString: `$${path}` } : `$${path}`;
+    },
+    lit: (value) => ({ $literal: value }),
+    arith: (op, operands) => {
+      // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
+      // returns null if any operand is null, diverging from in-memory.
+      const parts = operands.map((operand) => ({ $ifNull: [operand.compile(values), 0] }));
+      if ((op === "/" || op === "%") && parts.length === 2) {
+        // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
+        // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
+        return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
+      }
+      return { [ARITH_MONGO[op]]: parts };
+    },
+    neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(values), 0] }, -1] }),
+    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(values), ""] })) }),
+    coalesce: (operands) => {
+      // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
+      const compiled = operands.map((operand) => operand.compile(values));
+      return compiled.reduceRight((rest, head) => ({ $ifNull: [head, rest] }));
+    },
+    datepart: (part, operand, timezone) => {
+      // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
+      // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
+      // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
+      const date = toMongoDate(operand, values);
+      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
+    },
+    datestring: (format, operand, timezone) => ({
+      $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
+    }),
+    vcompare: (op, left, right) => compareValues(op, left, right, values),
+    vand: (operands) => ({ $and: operands.map((operand) => operand.compile(values)) }),
+    vor: (operands) => ({ $or: operands.map((operand) => operand.compile(values)) }),
+    vnot: (operand) => ({ $not: [operand.compile(values)] }),
+    cond: (test, then, otherwise) => ({
+      $cond: [test.compile(values), then.compile(values), otherwise.compile(values)]
+    }),
+    switch: (branches, otherwise) => ({
+      $switch: {
+        branches: branches.map((branch) => ({
+          case: branch.when.compile(values),
+          then: branch.then.compile(values)
+        })),
+        default: otherwise.compile(values)
+      }
+    })
+  };
+  return values;
+}
+
+const MONGO_VALUES = mongoValues();
 
 const MONGO_DATE_OP: Record<DatePart, string> = {
   year: "$year",

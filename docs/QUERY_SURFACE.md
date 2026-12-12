@@ -78,8 +78,9 @@ check in `preprocessWhere` (benefits native queries and the Mongo facade; scalar
 their equality still pushes down). `$in`/`$nin` on an `array()` field mean the `or` of the member
 `eq`s: a scalar member is membership, an array member the whole array. Array-value exact match is closed
 too: `eq(field, [...])` compares arrays (and subdocuments) exactly, in order and type-exactly, on every
-engine (`jsonEqual`). Residual: on Mongo `$eq` with an array also matches a stored array holding that
-array as an element (nested arrays only).
+engine (`jsonEqual`). On Mongo, where `$eq` with an array also matches a stored array holding that array
+as an element, an `$expr` beside it keeps only the whole match; `contains` with an array value matches an
+element equal to it, never the whole field.
 
 ### 3. Nested *filters* into a subdocument — CLOSED via `embedded()` ✅
 A field declared `json()` is stored as an opaque string, so a dotted path can't traverse into it. The

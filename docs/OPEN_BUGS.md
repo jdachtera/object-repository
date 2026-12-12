@@ -6,12 +6,12 @@ These were found by an independent review of the fix release in this branch (the
 
 **Repros.** Most entries name a test under [`open-bugs/repros/`](open-bugs/repros/). Each asserts the correct behaviour, so it fails today. Its imports are relative to a directory one level under `src/`: copy it to, say, `src/openBugs/` and run it with `pnpm exec vitest run <file>`. The live-database cases need `PG_URL`, `MYSQL_URL` and `MONGO_URL`, and some Mongo cases need `MONGO_RS_URL` (a replica set; TTL cases want `ttlMonitorSleepSecs=1`). When a bug is fixed, move its repro into the test suite and delete its entry here.
 
-6 bugs: 5 medium, 1 low. 1 is new in the fix release, 5 were already there. One more was known before the review and is listed [at the end](#known-before-the-review).
+6 bugs: 5 medium, 1 low. 1 is new in the fix release, 5 were already there.
 
 | ID | Severity | New | Engines | Bug |
 |---|---|---|---|---|
-| [M4](#m4) | medium | no | Mongo | C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null |
-| [M9](#m9) | medium | no | Mongo | Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match |
+| [M13](#m13) | medium | no | Mongo | An upsert whose filter names a dotted path under a unique index fails with a duplicate key: the server seeds the path before the library can clear it |
+| [M14](#m14) | medium | no | Mongo | Under a custom `MongoIdentity` (not `objectIdIdentity`) whose stored key isn't the model's id, value expressions over `uuid` read the stored key |
 | [L6](#l6) | medium | no | IndexedDB | IndexedDB doesn't enforce a unique index whose value isn't an IndexedDB key (a boolean, or an array holding a boolean, null or object) |
 | [R7](#r7) | medium | no | RemoteBackend over HttpTransport | RemoteBackend's own-write reporting only covers transports with no subscribe(): over HttpTransport, list() never sees the client's writes (server with no feed) or sees them late (SSE) |
 | [V4](#v4) | medium | no | Postgres, SQLite | C44 incomplete: NUL in a uuid, a relation comparand or a value-expression literal still reaches Postgres; SQLite truncates it in a concat key |
@@ -21,35 +21,29 @@ These were found by an independent review of the fix release in this branch (the
 
 
 
-### M4
+### M13
 
-**C7 incomplete on Mongo: an upsert matched by contains() on an array() field stores a bare scalar in the array field, and isNull() seeds an explicit null**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:641-674 (updateOne with upsert: Mongo seeds the filter's equality fields)`; `src/backends/mongo/MongoBackend.ts:1091-1095 (contains compiles to {f:{$eq:v}})`; `src/backends/mongo/MongoBackend.ts:1102-1106 (isNull compiles to {f:null})`; `src/repository/Repository.ts:826-857 (upsertSeed only walks compare/in)`; `docs/UPGRADING.md:178-182`
-- Repro: [`open-bugs/repros/mongo/V_M4_upsertSeed.test.ts`](open-bugs/repros/mongo/V_M4_upsertSeed.test.ts)
-
-The C7 decision is that an upsert's insert seeds only uuid and declared top-level scalars, the same on every engine. The Repository builds that seed and sends the whole record as $setOnInsert. Mongo's server still seeds any equality in the filter that $setOnInsert does not override. Two shapes on declared top-level fields fall outside UPGRADING's documented exceptions (dotted paths and undeclared fields): (1) contains('tags','x') compiles to {tags:{$eq:'x'}}, and with tags absent from the insert half the server inserts tags:'x', a string in an array<string>() field, which reads back as a string; (2) isNull('nick') compiles to {nick:null}, so the server inserts an explicit nick:null and exists('nick') then matches.
-
-**Fix:** In MongoBackend.upsert, collect the top-level paths the compiled filter's equality leaves would seed (compare '=', isNull, contains, single $in) that are not in mappedInsert or mappedSet. When result.upsertedId is set, $unset them in a follow-up updateOne({_id:upsertedId}) before emitWritten. Or compile those leaves under $expr only for the upsert filter, so the server does not seed from them. Fix the UPGRADING wording.
-
-
-### M9
-
-**Under objectIdIdentity, value-expression comparisons on uuid or reference fields never match**
+**An upsert whose filter names a dotted path under a unique index fails with a duplicate key on Mongo**
 
 - Area: Mongo
 - Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts:1418 (MONGO_VALUES.field: path => '$'+path, no identity/reference mapping)`; `src/backends/mongo/MongoBackend.ts:1067-1070 (expr)`
-- Repro: [`open-bugs/repros/mongo/V_M9_objectIdExpr.test.ts`](open-bugs/repros/mongo/V_M9_objectIdExpr.test.ts)
+- New in the fix release: no (found reviewing the M4 fix)
+- Where: `src/backends/mongo/MongoBackend.ts` upsert: the server seeds the inserted document from the filter's equalities, and the library clears the ones it didn't write only after the insert (M4)
+- Repro: a unique index on `meta.k`, an existing `{ name: "x", meta: { k: "v" } }`, then `upsert(and(eq("name", "a"), eq("meta.k", "v")), { set: { n: 1 } })`. The reference inserts `{ name: "a", n: 1 }`; Mongo fails with E11000, because the seeded `meta.k: "v"` collides before it is cleared.
 
-The filter compiler maps uuid to _id and encodes ids for reference fields. The value-expression compiler does neither. With objectIdIdentity, field('uuid') reads a nonexistent '$uuid', and field('owner') reads an ObjectId that is compared with a hex-string literal. eq(field(...), id) and cmp(...) therefore never match, and groupByExpr/sort keys computed from them are wrong.
+**Fix:** keep the server from seeding: compile the upsert filter's equalities on paths the insert half doesn't write under `$expr` (or an `$and` of `$expr`) for the upsert only, so the server has nothing to seed from, and drop the clear.
 
-**Fix:** Make MONGO_VALUES a factory over (identity, refs) in MongoBackend.ts and thread it through compileMongoFilter.expr, groupId, aggregateAccumulator, pipelineUpdate and the sort compile. field('uuid') maps to '$'+identity.field. For objectId identity, wrap the uuid and reference fields in {$toString:...} so they compare with the hex-string literals. Then keep keyOf from decoding the group keys a second time.
+### M14
 
+**Under a custom `MongoIdentity` whose stored key isn't the model's id, value expressions over `uuid` read the stored key**
+
+- Area: Mongo
+- Engines: Mongo
+- New in the fix release: no (found reviewing the M9 fix)
+- Where: `src/backends/mongo/MongoBackend.ts` `mongoValues`: only `objectIdIdentity` (`objectId: true`) is mapped, through `$toString`; a custom identity's `encode`/`decode` are JavaScript, which no aggregation expression can run
+- Repro: `{ field: "key", encode: (id) => "k:" + id, decode: (s) => s.slice(2) }`: `eq(field("uuid"), "a1")` matches nothing, and `groupByExpr(field("uuid"))` gives `"k:a1"`, where the reference gives a match and `"a1"`.
+
+**Fix:** let a custom identity give its mapping as aggregation expressions (an optional `toModelExpr(stored)` / `toStoredExpr(id)` on `MongoIdentity`), or refuse a value expression over `uuid` or a reference field under an identity that has neither.
 
 ### L6
 
@@ -117,21 +111,3 @@ The reference answers. UPGRADING says a NUL comparand "now answers on Postgres i
 The headers of all ten bugs.test.ts files now say the cases are regression tests, and the mastodon, redmine and wordpress cases are retitled to the behaviour they assert. The other seven files still title plain `it` cases with the bug as current behaviour, many prefixed `BUG`. Examples: `it("discourse-4: Notification.read — update_all(read: true) as patchWhere throws on SQLite [SQLite]")`, `it("ghost-5 BUG: patching a boolean (email_disabled on suppression) throws [SQLite]")`, `it("BUG: MySQL throws 'Data too long' for an 80 KB product description")` (magento), `it("BUG zammad-7: SQLite patchWhere({ seen: true }) throws …")`. Each passes because the behaviour named does not happen. A reader of the test report sees claims that are the opposite of what is asserted. The remaining `it.fails` (osticket's Postgres cache case, zammad-12, zammad-13) are correctly titled as bugs.
 
 **Fix:** Retitle each passing case in those seven files to the behaviour it asserts (e.g. 'zammad-7: SQLite patchWhere({ seen: true }) writes the boolean'), and drop the `BUG` prefix from them.
-
-## Known before the review
-
-The review reproduced these again but didn't count them, because they were already recorded.
-
-### M5
-
-**Mongo: `$eq` with an array also matches a stored array that holds that array as an element**
-
-- Area: Mongo
-- Engines: Mongo
-- New in the fix release: no
-- Where: `src/backends/mongo/MongoBackend.ts` (MongoVisitor.compare)
-- Repro: [`open-bugs/repros/mongo/V_M5_nestedArrayEq.test.ts`](open-bugs/repros/mongo/V_M5_nestedArrayEq.test.ts)
-
-`eq(xs, [1, 2])` matches both `[1, 2]` and `[[1, 2], 3]` on Mongo; the reference matches only the first. The same holds for `neq`, `inList`, `notInList` and `contains` over nested arrays. Documented as a residual in [QUERY_SURFACE.md](QUERY_SURFACE.md).
-
-**Fix:** add an `$expr` whole-value equality beside the `$eq` in `MongoVisitor.compare` when the comparand is an array.

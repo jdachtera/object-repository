@@ -275,8 +275,14 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
 - **Mongo: an upsert keyed on a relation, a dotted path or an undeclared field.** A declared relation
   (`upsert(eq("owner", id), …)`) is no longer seeded on Mongo: the new record now names every declared
   field explicitly, so it holds `owner: null` as on the other engines. Put the relation in `setOnInsert`
-  (as an instance) to keep such an upsert idempotent. Dotted paths and undeclared fields are still seeded
-  by Mongo's server alone.
+  (as an instance) to keep such an upsert idempotent.
+- **Mongo: an upsert's insert holds only what the record is created with.** Mongo's server seeds an
+  inserted document from the filter's equalities too: `contains(tags, "x")` stored the string `"x"` in an
+  `array()` field, `isNull(nick)` an explicit null, and a dotted path or an undeclared field its value.
+  These are now cleared right after the insert, as no other engine seeds them: each field the filter
+  names that the upsert didn't write, and only while it still holds the seeded value, so a write that
+  lands in between is kept. For a moment another reader can see them. To have such a field set on
+  insert, put it in `setOnInsert`.
 - **Native upsert (SQLite, D1, Mongo) builds the inserted record like `createInstance`.** It keeps a
   `uuid` and `createdAt` given in `setOnInsert`, fills property defaults, and starts relations empty. Rows
   these engines inserted earlier have a generated uuid and lack defaulted fields. An upsert by the same
@@ -831,6 +837,17 @@ ignore until you use it. Everything under **Behaviour changes** affects code tha
   instead of in SQL, with the same result.
 
 ### Mongo
+
+- **Equality with an array comparand is whole-value equality.** `eq`, `neq`, `inList` and `notInList`
+  with an array matched a stored array holding it as an element too (`[[1, 2], 3]` for `[1, 2]`), and
+  `contains(xs, [1, 2])` matched `xs` equal to `[1, 2]` itself. Each now gives the reference's answer: an
+  `$expr` beside the `$eq` keeps only the whole match, and `contains` takes an element only.
+- **Under `objectIdIdentity`, value expressions read the key and reference fields as ids.**
+  `field("uuid")` reads `_id`, and the key and the mapped reference fields read as their hex strings, so
+  `eq(field("owner"), id)`, a group key or a computed patch over them gives the reference's answer; they
+  read a missing `uuid` field and an `ObjectId` before. A computed patch that writes an id into a reference
+  field stores it as an `ObjectId`, as a plain write does. This applies to `objectIdIdentity`, which now
+  marks itself with `objectId: true`; another custom `MongoIdentity` is read as stored.
 
 - **A date part over a value `Number()` can't read gives null.** Date parts and `dateToString` converted
   with `$toLong`, which failed the whole aggregate, `$expr` filter or computed patch over one document
