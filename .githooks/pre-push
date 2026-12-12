@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#
+# Test gate before a push: block it if the test suite fails or coverage falls below the thresholds in
+# vitest.config.ts. Bypass with `git push --no-verify` when you genuinely need to. (Commits only
+# type-check — see pre-commit — so work in progress can be committed without waiting for the suite.)
+#
+# The live-DB integration tests (Mongo, Postgres, MySQL) run only when a server is reachable (set
+# PG_URL / MYSQL_URL / MONGO_URL); otherwise they skip. CI runs them against real engines on every push.
+set -e
+
+if [ ! -d node_modules ]; then
+  echo "pre-push: node_modules missing — run 'pnpm install' first (test gate skipped)." >&2
+  exit 0
+fi
+
+echo "pre-push: type-checking…"
+pnpm exec tsc --noEmit
+pnpm exec tsc --noEmit -p tsconfig.fixtures.json
+
+echo "pre-push: checking tests + coverage thresholds…"
+pnpm exec vitest run --coverage --coverage.reporter=text --exclude '**/mongoIntegration.test.ts' --exclude '**/sqlIntegration.test.ts'

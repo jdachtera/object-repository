@@ -21,6 +21,9 @@ pnpm demo:web      # interactive web demos hub on http://localhost:8080
 pnpm demo:web:verify # headless-Chromium check of the web demos (Playwright)
 ```
 
+`pnpm install` sets up the git hooks: a commit type-checks, a push runs the whole suite with the
+coverage gate (and the Postgres/MySQL/Mongo suites when `PG_URL`/`MYSQL_URL`/`MONGO_URL` reach a server).
+
 See [`examples/`](./examples) for runnable demos:
 
 - **`multi-backend`** — one model + one block of query/write code against in-memory, SQLite, and

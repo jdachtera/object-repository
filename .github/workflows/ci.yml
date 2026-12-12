@@ -58,8 +58,8 @@ jobs:
       - run: pnpm run typecheck
       # The fixtures hold type-level regression tests (mastodon-9, wordpress-13/14) that only a typecheck catches.
       - run: pnpm run typecheck:fixtures
-      # The full suite, live engines included — the pre-commit hook excludes them, so this is the only
-      # place they gate anything.
+      # The full suite, live engines included. Locally the pre-push hook runs them only when a server is
+      # reachable, so this is where they always gate.
       # The github-actions reporter turns each failing test into a check annotation, readable through the
       # API, where the job log is buried under the service containers' shutdown output.
       - run: |
