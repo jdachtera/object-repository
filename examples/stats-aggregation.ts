@@ -87,7 +87,7 @@ async function main() {
   }
   await seedRepo.persist();
 
-  const server: Server = createServer(createRequestListener(new BackendAdapter(serverStore)));
+  const server: Server = createServer(createRequestListener(new BackendAdapter({ backend: serverStore, models: serverManager, maxRows: Infinity /* the naive pull below fetches every row on purpose */ })));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
