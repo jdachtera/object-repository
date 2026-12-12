@@ -75,6 +75,24 @@ export interface SyncPushResult {
   acknowledged: Uuid[];
   /** Changes the server rejected as conflicts, for the client's merge policy to resolve. */
   conflicts: SyncChange[];
+  /**
+   * Changes the server refused outright (a write its access policy denies, a record its model refuses,
+   * a version stamped too far ahead of its clock). The rest of the push went through. Retrying a refused
+   * change would be refused again, so the client drops it from its outbox and takes the server's version
+   * of the record (`current`), or drops its own copy where the server has none it may see.
+   */
+  rejected?: SyncRejection[];
+}
+
+/** One change a server refused (see `SyncPushResult.rejected`). */
+export interface SyncRejection {
+  model: string;
+  uuid: Uuid;
+  /** Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, … */
+  code: string;
+  message: string;
+  /** The server's current change for the record, as the client may see it; absent where it has none. */
+  current?: SyncChange;
 }
 
 /**

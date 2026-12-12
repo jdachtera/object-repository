@@ -17,6 +17,9 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
   [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
 - `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo,
   `get()` and `list()` read through to the store by default and update cached instances in place.
+- Sync refusals are per change (`SyncPushResult.rejected`, `SyncBackendOptions.onRejected`): the rest
+  of a push goes through, and the client takes the server's version of a refused record. The server
+  refuses versions that aren't HLC timestamps or run ahead of its clock (`maxClockSkewMs`).
 - `ObjectRepositoryError` (with `code`) is the base of every library error; `RemoteError` and
   `isObjectRepositoryError`. Typed errors cross the wire (`WireError.details`) and are rebuilt by
   `RemoteBackend` / `RemoteSyncTarget`. `BackendAdapterOptions.onError` sees internal errors;

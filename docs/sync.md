@@ -104,11 +104,16 @@ fields of one record both survive) — it must be uniform across the deployment.
   that stops matching the read filter (its owner changed) stays on the clients that had it.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes;
-  `SyncBackend` pushes its outbox 500 at a time. A refused push fails the whole `reconcile`, and the
-  outbox keeps the change: there is no per-change rejection or discard yet, so one change the policy
-  refuses (a record transferred away while a device edited it offline) blocks that device's sync.
-- **Versions are the client's.** The server stamps a pushed record with its change's `version`, but
-  the version itself is chosen by the client's clock: a client can push a version that outranks every
-  later one for a record it may write. Server-assigned versions are not built.
+  `SyncBackend` pushes its outbox 500 at a time.
+- **Refusals are per change.** A change the policy or the model refuses comes back in the push
+  result's `rejected` (with the server's current version of the record, as the client may see it);
+  the rest of the push goes through. `SyncBackend` drops the refused change from its outbox, takes the
+  server's version (or drops its copy where the server has none it may see), and calls `onRejected`,
+  so one refused edit — a record handed to someone else while a device edited it offline — never
+  blocks the device's sync.
+- **Versions are bounded.** A version is the client's HLC timestamp, which last-write-wins trusts. The
+  server refuses (`VERSION_AHEAD`) one that isn't a well-formed HLC timestamp or is more than
+  `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions included. `maxClockSkewMs:
+  null` accepts any version string, for a target with a scheme of its own.
 - **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
   Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).

@@ -18,7 +18,7 @@ import {
   VERSION_FIELD
 } from "../core/types.ts";
 import type { QueryPlan } from "../core/QueryPlan.ts";
-import type { ConflictPolicy, SyncChange, SyncCursor, SyncTarget } from "../core/SyncTarget.ts";
+import type { ConflictPolicy, SyncChange, SyncCursor, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { eq, neq, and, all, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
@@ -56,6 +56,12 @@ export interface SyncBackendOptions {
   /** Stable replica id, mixed into HLC timestamps to break ties deterministically. */
   nodeId?: string;
   conflict?: ConflictPolicy;
+  /**
+   * Called for each change the server refused (`SyncPushResult.rejected`). The change is already
+   * dropped from the outbox and the record set to the server's version (or removed, where the server
+   * has none this client may see); this is where to tell the user their edit didn't go through.
+   */
+  onRejected?: (rejection: SyncRejection) => void;
   /**
    * Enable **field-level** sync: concurrent edits to *different* fields of the same record both
    * survive (per-field last-write-wins), instead of the whole higher-versioned record clobbering the
@@ -95,6 +101,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   private readonly local: Backend;
   private readonly remote: SyncTarget;
+  private readonly onRejected: ((rejection: SyncRejection) => void) | undefined;
   private readonly conflict: ConflictPolicy;
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
@@ -116,6 +123,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.local = options.local;
     this.remote = options.remote;
     this.conflict = options.conflict ?? lastWriteWins;
+    this.onRejected = options.onRejected;
     this.hlc = new HybridLogicalClock(options.nodeId ?? generateUuid().slice(0, 8));
     this.fieldLevel = options.fieldLevel ?? false;
     this.schema = options.schema;
@@ -344,18 +352,40 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // In chunks a server takes (it caps one push), each dropped from the outbox once the server has it.
     for (let i = 0; i < entries.length; i += PUSH_CHUNK) {
       const chunk = entries.slice(i, i + PUSH_CHUNK);
-      const { conflicts } = await this.remote.push(chunk.map((entry) => entry.change as unknown as SyncChange), ctx);
+      const { conflicts, rejected } = await this.remote.push(chunk.map((entry) => entry.change as unknown as SyncChange), ctx);
 
       // The remote rejected some in favour of a newer version — adopt it locally. (Conflicts are few,
       // so resolving each one's local record individually is fine.)
       for (const conflict of conflicts) {
         await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx);
       }
+      for (const rejection of rejected ?? []) this.adoptRejected(rejection, ctx);
       // Drop the pushed entries (acknowledged or superseded — either way resolved).
       for (const entry of chunk) {
         this.local.remove(OUTBOX_MODEL, { uuid: String(entry.uuid) }, ctx);
       }
       await this.local.persist(ctx);
+    }
+  }
+
+  /**
+   * A change the server refused: the server's version replaces the local one whatever the clocks say
+   * (the local edit will never be accepted), or the local copy goes where the server has none this
+   * client may see. Then `onRejected` hears of it.
+   */
+  private adoptRejected(rejection: SyncRejection, ctx: Context): void {
+    const current = rejection.current;
+    if (current?.record) {
+      this.local.save(rejection.model, current.record, ctx);
+      if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
+    } else if (rejection.uuid) {
+      this.local.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
+    }
+    try {
+      this.onRejected?.(rejection);
+    } catch {
+      // a notification hook must not stop the sync
     }
   }
 

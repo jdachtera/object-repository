@@ -60,3 +60,13 @@ function parse(timestamp: string): { physical: number; counter: number } {
 function pad(value: number, width: number): string {
   return value.toString().padStart(width, "0");
 }
+
+/**
+ * The physical time (ms) of a well-formed HLC timestamp, or `null` for anything else — a version a
+ * server can't place in time and so can't bound (see `SyncTargetAdapterOptions.maxClockSkewMs`).
+ */
+export function hlcPhysicalTime(timestamp: unknown): number | null {
+  if (typeof timestamp !== "string" || !/^\d{15}:\d{6}:[^:]+$/.test(timestamp)) return null;
+  const physical = Number(timestamp.slice(0, PHYSICAL_WIDTH));
+  return Number.isSafeInteger(physical) ? physical : null;
+}

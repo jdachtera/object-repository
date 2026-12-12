@@ -76,10 +76,6 @@ is left is guidance.
       over a transport they fall back to read-then-write or to the reference on the client. Add them, with capability negotiation in the handshake.
 - [ ] **A WHATWG `fetch` handler (S).** Today the HTTP server is a Node request listener; Workers,
       Deno, Bun and edge runtimes need `(Request) => Promise<Response>`.
-- [ ] **Sync refusals and versions (M).** A change the server refuses fails the whole `reconcile` and
-      stays in the outbox, blocking that device's sync; it needs a per-change rejection the client can
-      resolve or discard. Versions are client-chosen HLC stamps, so a writer can push one that outranks
-      later changes; the server should assign or bound them.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
       (several processes need a shared sequence), and the changelog is never compacted.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for

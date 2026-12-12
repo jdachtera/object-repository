@@ -41,8 +41,20 @@ function serve(target: SyncTarget = new InMemorySyncTarget(), extra: { maxChange
   return { target, adapter, remote: new RemoteSyncTarget(new InProcessTransport(adapter)) };
 }
 
+/** A well-formed HLC timestamp ordered like `label` ("v1" < "v9" < "v10" by their digits). */
+function hlc(label: string): string {
+  const n = Number(label.replace(/\D/g, "") || 0);
+  return `${String(1_700_000_000_000 + n).padStart(15, "0")}:000000:test`;
+}
+
 function change(uuid: string, record: JsonObject, version: string): SyncChange {
-  return { model: "Note", uuid, kind: "saved", record: { uuid, ...record }, version };
+  return { model: "Note", uuid, kind: "saved", record: { uuid, ...record }, version: hlc(version) };
+}
+
+/** A push's refusals, by code (the rest of the push went through). */
+function refusals(response: WireResponse): string[] {
+  if (!response.ok) throw new Error(`push failed: ${response.error?.code}`);
+  return ((response.result as { rejected?: { code: string }[] }).rejected ?? []).map((r) => r.code);
 }
 
 async function push(adapter: SyncTargetAdapter, changes: unknown[], ctx: Context): Promise<WireResponse> {
@@ -82,19 +94,19 @@ describe("SyncTargetAdapter options form: pushes", () => {
     const { target, adapter } = serve();
     expect((await push(adapter, [change("a1", { owner: "alice", text: "mine" }, "v1")], alice)).ok).toBe(true);
     const takeover = await push(adapter, [change("a1", { owner: "bob", text: "now mine" }, "v9")], bob);
-    expect(takeover).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
-    const removal = await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: "v9" }], bob);
-    expect(removal).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
+    expect(refusals(takeover)).toEqual(["FORBIDDEN"]);
+    const removal = await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: hlc("v9") }], bob);
+    expect(refusals(removal)).toEqual(["FORBIDDEN"]);
     expect((await target.latest!("Note", "a1", alice))!.record).toMatchObject({ owner: "alice", text: "mine" });
   });
 
   it("refuses a record that fails the write rule or the model", async () => {
     const { adapter } = serve();
-    expect(await push(adapter, [change("x", { owner: "alice" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
-    expect(await push(adapter, [change("x", { owner: "bob", n: "seven" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
-    expect(await push(adapter, [change("x", { owner: "bob", _extra: "{}" }, "v1")], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
-    expect(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), model: "Secret" }], bob)).toMatchObject({ ok: false, error: { code: "FORBIDDEN" } });
-    expect(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), uuid: ["x"] }], bob)).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
+    expect(refusals(await push(adapter, [change("x", { owner: "alice" }, "v1")], bob))).toEqual(["FORBIDDEN"]);
+    expect(refusals(await push(adapter, [change("x", { owner: "bob", n: "seven" }, "v1")], bob))).toEqual(["VALIDATION_FAILED"]);
+    expect(refusals(await push(adapter, [change("x", { owner: "bob", _extra: "{}" }, "v1")], bob))).toEqual(["VALIDATION_FAILED"]);
+    expect(refusals(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), model: "Secret" }], bob))).toEqual(["FORBIDDEN"]);
+    expect(refusals(await push(adapter, [{ ...change("x", { owner: "bob" }, "v1"), uuid: ["x"] }], bob))).toEqual(["VALIDATION_FAILED"]);
   });
 
   it("refuses setting a hidden field, and keeps its stored value when a change leaves it out", async () => {
@@ -102,10 +114,7 @@ describe("SyncTargetAdapter options form: pushes", () => {
     const admin: Context = { identity: { id: "admin" } };
     // admin's policy: write requires owner === admin, so seed directly on the target
     await target.push([change("a1", { owner: "alice", text: "t", secret: "s" }, "v1")], admin);
-    expect(await push(adapter, [change("a1", { owner: "alice", text: "t", secret: "mine" }, "v2")], alice)).toMatchObject({
-      ok: false,
-      error: { code: "FORBIDDEN" }
-    });
+    expect(refusals(await push(adapter, [change("a1", { owner: "alice", text: "t", secret: "mine" }, "v2")], alice))).toEqual(["FORBIDDEN"]);
     expect((await push(adapter, [change("a1", { owner: "alice", text: "edited" }, "v3")], alice)).ok).toBe(true);
     expect((await target.latest!("Note", "a1", admin))!.record).toMatchObject({ text: "edited", secret: "s" });
   });
@@ -120,8 +129,8 @@ describe("SyncTargetAdapter options form: pushes", () => {
   it("stores a removal's record as its tombstone only", async () => {
     const { target, adapter } = serve();
     await push(adapter, [change("a1", { owner: "alice", text: "t" }, "v1")], alice);
-    await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: "v2", record: { owner: "alice", text: "smuggled" } }], alice);
-    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", _version: "v2", _deleted: true });
+    await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: hlc("v2"), record: { owner: "alice", text: "smuggled" } }], alice);
+    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", _version: hlc("v2"), _deleted: true });
   });
 
   it("caps a push", async () => {
@@ -180,9 +189,9 @@ describe("SyncTargetAdapter options form: what a push can't smuggle in", () => {
 
   it("the stored record carries the change's uuid and version, whatever the record said", async () => {
     const { target, adapter } = serve();
-    const pushed = { model: "Note", uuid: "a1", kind: "saved", version: "0001", record: { owner: "alice", _version: "￿", _fieldVersions: { secret: "￿" } } };
+    const pushed = { model: "Note", uuid: "a1", kind: "saved", version: hlc("0001"), record: { owner: "alice", _version: "￿", _fieldVersions: { secret: "￿" } } };
     expect((await push(adapter, [pushed], alice)).ok).toBe(true);
-    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", owner: "alice", _version: "0001" });
+    expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", owner: "alice", _version: hlc("0001") });
   });
 
   it("a hidden field with a default or required on the server doesn't block a push from a context it's hidden from", async () => {
@@ -211,5 +220,45 @@ describe("SyncTargetAdapter options form: what a push can't smuggle in", () => {
     const other = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "B" });
     await other.reconcile(alice);
     expect(await other.query(allNotes, alice)).toHaveLength(1200);
+  });
+});
+
+describe("SyncTargetAdapter options form: refusals are per change", () => {
+  it("a refused change doesn't hold up the rest of the push", async () => {
+    const { target, adapter } = serve();
+    const response = await push(adapter, [change("a1", { owner: "alice", text: "ok" }, "v1"), change("b1", { owner: "bob" }, "v1")], alice);
+    expect(refusals(response)).toEqual(["FORBIDDEN"]);
+    expect((await target.latest!("Note", "a1", alice))!.record).toMatchObject({ text: "ok" });
+    expect(await target.latest!("Note", "b1", alice)).toBeNull();
+  });
+
+  it("refuses a version the server can't place in time, or one far ahead of its clock", async () => {
+    const { adapter } = serve();
+    const ahead = `${String(Date.now() + 3_600_000).padStart(15, "0")}:000000:x`;
+    const bogus = { ...change("a1", { owner: "alice" }, "v1"), version: "\uffff" };
+    const response = await push(adapter, [{ ...change("a2", { owner: "alice" }, "v1"), version: ahead }, bogus], alice);
+    expect(refusals(response)).toEqual(["VERSION_AHEAD", "VERSION_AHEAD"]);
+    const fieldStamp = { ...change("a3", { owner: "alice" }, "v1"), fieldVersions: { owner: ahead } };
+    expect(refusals(await push(adapter, [fieldStamp], alice))).toEqual(["VERSION_AHEAD"]);
+  });
+
+  it("a client drops a refused change, takes the server's version, and hears of it", async () => {
+    const target = new InMemorySyncTarget();
+    const { remote } = serve(target);
+    await target.push([change("a1", { owner: "alice", text: "server", secret: "s" }, "v1")], alice);
+    const heard: string[] = [];
+    const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A", onRejected: (r) => heard.push(`${r.uuid}:${r.code}`) });
+    await device.reconcile(alice);
+    // edits that the server will refuse: a hidden field, and a record handed to someone else
+    device.save("Note", { uuid: "a1", owner: "alice", text: "mine", secret: "x" }, alice);
+    device.save("Note", { uuid: "n9", owner: "bob", text: "for bob" }, alice);
+    device.save("Note", { uuid: "n1", owner: "alice", text: "fine" }, alice);
+    await device.persist(alice);
+    await device.reconcile(alice);
+    expect(heard.sort()).toEqual(["a1:FORBIDDEN", "n9:FORBIDDEN"]);
+    const rows = (await device.query(allNotes, alice)).map((r) => [r.uuid, r.text]).sort();
+    expect(rows).toEqual([["a1", "server"], ["n1", "fine"]]);
+    await device.reconcile(alice); // nothing left in the outbox to refuse again
+    expect(heard).toHaveLength(2);
   });
 });

@@ -2,7 +2,8 @@ import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
 import { FIELD_VERSIONS_FIELD, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
-import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncTarget } from "../core/SyncTarget.ts";
+import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
+import { hlcPhysicalTime } from "../sync/hlc.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
@@ -38,6 +39,14 @@ export interface SyncTargetAdapterOptions {
   maxChanges?: number;
   /** The most changes one push may carry (default 1,000). */
   maxPush?: number;
+  /**
+   * How far ahead of the server's clock a pushed version may be, in ms (default 5 minutes). A version
+   * is a client's HLC timestamp, and last-write-wins trusts it: a version stamped years ahead would
+   * outrank every later write to the record. So a version that isn't a well-formed HLC timestamp, or is
+   * further ahead than this, is refused (`VERSION_AHEAD`). `null` accepts any version string (a target
+   * with a version scheme of its own).
+   */
+  maxClockSkewMs?: number | null;
   /** The server's declared schema versions (see `BackendAdapter`). */
   schema?: SchemaVersioning;
   /** The server's schema fingerprint, used when either end declares no version. */
@@ -45,6 +54,7 @@ export interface SyncTargetAdapterOptions {
 }
 
 const DEFAULT_MAX_CHANGES = 1_000;
+const DEFAULT_MAX_SKEW_MS = 5 * 60 * 1000;
 
 function isOptions(value: SyncTarget | SyncTargetAdapterOptions): value is SyncTargetAdapterOptions {
   return typeof (value as SyncTarget).pull !== "function" && "target" in value;
@@ -67,6 +77,7 @@ export class SyncTargetAdapter implements TransportAdapter {
   private readonly maxPush?: number;
   /** Built with the options form: models, exposure, policy and limits apply. */
   private readonly scoped: boolean = false;
+  private readonly maxClockSkewMs: number | null = null;
 
   constructor(options: SyncTargetAdapterOptions);
   /**
@@ -97,6 +108,7 @@ export class SyncTargetAdapter implements TransportAdapter {
     this.policy = options.policy;
     this.maxChanges = positive("maxChanges", options.maxChanges ?? DEFAULT_MAX_CHANGES);
     this.maxPush = positive("maxPush", options.maxPush ?? DEFAULT_MAX_CHANGES);
+    this.maxClockSkewMs = options.maxClockSkewMs === undefined ? DEFAULT_MAX_SKEW_MS : options.maxClockSkewMs;
   }
 
   private advertisement(): SchemaAdvertisement {
@@ -134,9 +146,11 @@ export class SyncTargetAdapter implements TransportAdapter {
           if (this.maxPush !== undefined && list.length > this.maxPush) {
             return fail("TOO_MANY_CHANGES", `A push may carry at most ${this.maxPush} changes; push the rest separately.`);
           }
-          const checked = this.isScoped() ? await this.checkPush(list, ctx) : list;
-          const result = await this.target.push(checked, ctx);
-          return { ok: true, result: this.isScoped() ? this.scopeConflicts(result, ctx) : result };
+          if (!this.isScoped()) return { ok: true, result: await this.target.push(list, ctx) };
+          const { accepted, rejected } = await this.checkPush(list, ctx);
+          const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
+          const scoped = this.scopeConflicts(result, ctx);
+          return { ok: true, result: rejected.length ? { ...scoped, rejected: [...(scoped.rejected ?? []), ...rejected] } : scoped };
         }
         case "handshake": {
           const client = (request.params ?? {}) as SchemaAdvertisement;
@@ -220,15 +234,36 @@ export class SyncTargetAdapter implements TransportAdapter {
    * server's model, the access policy against both the record and the one it replaces, and no hidden
    * field set. A record without its hidden fields takes them from the stored record.
    */
-  private async checkPush(changes: SyncChange[], ctx: Context): Promise<SyncChange[]> {
-    const checked: SyncChange[] = [];
+  private async checkPush(changes: SyncChange[], ctx: Context): Promise<{ accepted: SyncChange[]; rejected: SyncRejection[] }> {
+    const accepted: SyncChange[] = [];
+    const rejected: SyncRejection[] = [];
     for (const change of changes) {
+      try {
+        accepted.push(await this.checkChange(change, ctx));
+      } catch (error) {
+        if (!(error instanceof ValidationError || error instanceof PolicyError)) throw error;
+        const model = typeof change?.model === "string" ? change.model : "";
+        const uuid = typeof change?.uuid === "string" ? change.uuid : "";
+        // What the client should hold instead: the server's own version, as the client may see it.
+        const stored = this.modelAllowed(model) && uuid && this.target.latest ? await this.target.latest(model, uuid, ctx) : null;
+        const current = stored ? this.visibleChange(stored, ctx) : null;
+        rejected.push({ model, uuid, code: error.code, message: error.message, ...(current ? { current } : {}) });
+      }
+    }
+    return { accepted, rejected };
+  }
+
+  /** Check one pushed change (see `checkPush`); throws `ValidationError` or `PolicyError` to refuse it. */
+  private async checkChange(change: SyncChange, ctx: Context): Promise<SyncChange> {
+    {
       if (typeof change !== "object" || change === null) throw new ValidationError([{ message: "A change must be an object." }]);
       const { model, uuid, kind } = change;
       if (!this.modelAllowed(model)) throw new PolicyError(`Model "${String(model)}" is not exposed.`);
       if (typeof uuid !== "string" || !uuid || uuid.includes("\u0000")) throw new ValidationError([{ message: "A change's uuid must be a non-empty string." }]);
       if (kind !== "saved" && kind !== "removed") throw new ValidationError([{ message: `A change's kind must be "saved" or "removed".` }]);
       if (typeof change.version !== "string") throw new ValidationError([{ message: "A change's version must be a string." }]);
+      this.checkVersion(change.version);
+      for (const stamp of Object.values(change.fieldVersions ?? {})) this.checkVersion(stamp);
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
@@ -278,9 +313,26 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       // A removal's record is only its tombstone: built here, so a client can't slip data in with it.
       const tombstone: JsonObject = { uuid, [VERSION_FIELD]: change.version, [TOMBSTONE_FIELD]: true };
-      checked.push({ ...change, record: kind === "saved" ? record : tombstone });
+      return { ...change, record: kind === "saved" ? record : tombstone };
     }
-    return checked;
+  }
+
+  /** Refuse a version the server can't place in time, or one too far ahead of its clock. */
+  private checkVersion(version: string): void {
+    if (this.maxClockSkewMs === null) return;
+    const physical = hlcPhysicalTime(version);
+    if (physical === null) throw new VersionAheadError(`A change's version must be an HLC timestamp, not ${JSON.stringify(version)}.`);
+    if (physical > Date.now() + this.maxClockSkewMs) {
+      throw new VersionAheadError(`A change's version (${version}) is ahead of the server's clock by more than ${this.maxClockSkewMs}ms.`);
+    }
+  }
+}
+
+/** A pushed version the server won't take (see `SyncTargetAdapterOptions.maxClockSkewMs`). */
+class VersionAheadError extends ValidationError {
+  readonly code = "VERSION_AHEAD";
+  constructor(message: string) {
+    super([{ message }]);
   }
 }
 
