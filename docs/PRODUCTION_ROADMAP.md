@@ -67,10 +67,9 @@ is left is guidance.
 
 ### Transport and sync
 
-- [ ] **Change-feed reconnect and resume (M).** A dropped WebSocket reconnects only when the next
-      request opens a new socket, and the changes made in between are never delivered: there is no
-      heartbeat, no reconnect with backoff and no resume from the last seen change. `HttpTransport`
-      has no timeout, custom headers (auth) or retry options.
+- [ ] **Change-feed resume (M).** Both transports reconnect a dropped feed (with backoff and, on
+      WebSocket, a heartbeat) and call `onReconnect`, but the changes made while it was down are not
+      replayed: that needs a server-side change log a client can resume from by cursor.
 - [ ] **Wire protocol completeness (M).** `patch`, `upsert` and windowed queries are not wire
       operations (the protocol has `query`, `queryUuids`, `count`, `aggregate`, `persist`, `command`), so
       over a transport they fall back to read-then-write or to the reference on the client. Add them, with capability negotiation in the handshake.

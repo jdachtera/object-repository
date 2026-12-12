@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import { SCHEMA_HEADER, type Transport, type WireRequest, type WireResponse, type WireUnsubscribe } from "../../core/Transport.ts";
+import { ObjectRepositoryError, RemoteError } from "../../core/errors.ts";
 
 export interface HttpTransportOptions {
   /** Fetch implementation (defaults to the global). */
@@ -8,7 +9,31 @@ export interface HttpTransportOptions {
   rpcPath?: string;
   /** Path for the SSE change feed (default `/changes`). */
   changesPath?: string;
+  /**
+   * Headers sent with every request and with the change feed: a fixed set, or a function called each
+   * time (for a token that is refreshed): `headers: async () => ({ authorization: `Bearer ${await token()}` })`.
+   */
+  headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
+  /** Give up on a request after this many ms (default: no timeout); it fails with code `TIMEOUT`. */
+  timeoutMs?: number;
+  /**
+   * Retry a request that only reads (`query`, `queryUuids`, `count`, `aggregate`, `handshake`,
+   * `migrationState`, `pull`) this many times (default 2) when the network fails or the server answers
+   * 502/503/504, after 200 ms, then 400 ms, … A write (`persist`, `command`, `push`) is never retried:
+   * it may have been applied.
+   */
+  retries?: number;
+  /**
+   * Reopen the change feed when it ends (default on): after `initialDelayMs` (default 500), doubling up
+   * to `maxDelayMs` (default 30,000). A feed the server refuses (a stale client's schema) isn't retried.
+   */
+  reconnect?: false | { initialDelayMs?: number; maxDelayMs?: number };
+  /** Called each time the change feed is back after a drop; changes made meanwhile are not replayed. */
+  onReconnect?: () => void;
 }
+
+/** Requests that only read: safe to send again when the first attempt's fate is unknown. */
+const IDEMPOTENT = new Set(["query", "queryUuids", "count", "aggregate", "handshake", "migrationState", "pull"]);
 
 /**
  * HTTP client transport (ARCHITECTURE.md §10). Request/response ops go over `POST /rpc`; the
@@ -23,7 +48,7 @@ export class HttpTransport implements Transport {
 
   constructor(
     private readonly baseUrl: string,
-    options: HttpTransportOptions = {}
+    private readonly options: HttpTransportOptions = {}
   ) {
     // Bind to `globalThis`: the browser's `fetch` throws "Illegal invocation" if called as a method
     // of any other object (which `this.fetchImpl(...)` would be). A caller-supplied fetch is used as-is.
@@ -32,32 +57,97 @@ export class HttpTransport implements Transport {
     this.changesPath = options.changesPath ?? "/changes";
   }
 
+  private async headers(): Promise<Record<string, string>> {
+    const headers = this.options.headers;
+    return typeof headers === "function" ? await headers() : (headers ?? {});
+  }
+
   async request(op: WireRequest, _ctx: Context): Promise<WireResponse> {
-    const response = await this.fetchImpl(this.baseUrl + this.rpcPath, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(op)
-    });
-    return (await response.json()) as WireResponse;
+    const retries = IDEMPOTENT.has(op.method) ? Math.max(0, this.options.retries ?? 2) : 0;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await this.send(op);
+        if (attempt < retries && (response.status === 502 || response.status === 503 || response.status === 504)) {
+          await delay(200 * 2 ** attempt);
+          continue;
+        }
+        return await wireResponse(response);
+      } catch (error) {
+        if (error instanceof ObjectRepositoryError || attempt >= retries) throw error;
+        await delay(200 * 2 ** attempt); // the network failed: the server may never have seen it
+      }
+    }
+  }
+
+  /** One attempt, with the configured headers and timeout. */
+  private async send(op: WireRequest): Promise<Response> {
+    const timeoutMs = this.options.timeoutMs;
+    const controller = timeoutMs ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      return await this.fetchImpl(this.baseUrl + this.rpcPath, {
+        method: "POST",
+        headers: { ...(await this.headers()), "content-type": "application/json" },
+        body: JSON.stringify(op),
+        ...(controller ? { signal: controller.signal } : {})
+      });
+    } catch (error) {
+      if (controller?.signal.aborted) throw new RemoteError("TIMEOUT", `TIMEOUT: no answer to ${op.method} within ${timeoutMs}ms`);
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   subscribe(op: WireRequest, onEvent: (event: unknown) => void, _ctx: Context, onEnd?: () => void): WireUnsubscribe {
     const controller = new AbortController();
-    void this.stream(controller.signal, onEvent, op.schema).then(() => {
-      if (!controller.signal.aborted) onEnd?.(); // refused, not served, or ended — not unsubscribed
-    });
+    const reconnect = this.options.reconnect;
+    void (async () => {
+      let delayMs = 0;
+      let opened = false;
+      for (;;) {
+        const outcome = await this.stream(controller.signal, onEvent, op.schema, () => {
+          if (opened) {
+            try {
+              this.options.onReconnect?.();
+            } catch {
+              // the app's callback must not stop the feed
+            }
+          }
+          opened = true;
+          delayMs = 0;
+        });
+        if (controller.signal.aborted) return;
+        // Refused by the server (a stale client) or reconnecting turned off: the feed has ended.
+        if (outcome === "refused" || reconnect === false) return onEnd?.();
+        const initial = reconnect?.initialDelayMs ?? 500;
+        delayMs = delayMs ? Math.min(delayMs * 2, reconnect?.maxDelayMs ?? 30_000) : initial;
+        await delay(delayMs, controller.signal);
+        if (controller.signal.aborted) return;
+      }
+    })();
     return () => controller.abort();
   }
 
-  private async stream(signal: AbortSignal, onEvent: (event: unknown) => void, schema: WireRequest["schema"]): Promise<void> {
+  /**
+   * Read the SSE feed until it ends. `"refused"` when the server answers it with an error status (it
+   * won't serve this client), `"ended"` when the connection dropped or the stream finished.
+   */
+  private async stream(
+    signal: AbortSignal,
+    onEvent: (event: unknown) => void,
+    schema: WireRequest["schema"],
+    onOpen: () => void
+  ): Promise<"refused" | "ended"> {
     try {
       const response = await this.fetchImpl(this.baseUrl + this.changesPath, {
-        headers: { accept: "text/event-stream", ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}) },
+        headers: { ...(await this.headers()), accept: "text/event-stream", ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}) },
         signal
       });
-      if (!response.ok) return; // refused (a stale client) or unavailable: no events to deliver
+      if (!response.ok) return response.status >= 500 ? "ended" : "refused";
       const body = response.body;
-      if (!body) return;
+      if (!body) return "refused";
+      onOpen();
 
       const reader = body.getReader();
       const decoder = new TextDecoder();
@@ -77,7 +167,34 @@ export class HttpTransport implements Transport {
         }
       }
     } catch {
-      // Aborted by the caller or the connection closed — nothing to do.
+      // Aborted by the caller, or the connection dropped.
     }
+    return "ended";
   }
+}
+
+/**
+ * The server's answer as a `WireResponse`. A reply that isn't one — a proxy's or a gateway's error
+ * page, an auth layer's 401 — becomes an error with the HTTP status as its code (`HTTP_401`), rather
+ * than a JSON parse failure.
+ */
+async function wireResponse(response: Response): Promise<WireResponse> {
+  const text = await response.text();
+  try {
+    const parsed = JSON.parse(text) as WireResponse;
+    if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") return parsed;
+  } catch {
+    // not JSON: below
+  }
+  return { ok: false, error: { code: `HTTP_${response.status}`, message: response.statusText || text.slice(0, 200) || "Unexpected response" } };
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }

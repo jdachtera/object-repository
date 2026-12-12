@@ -336,7 +336,14 @@ const secured = new PolicyBackend(new InMemoryBackend(), {
 // serves its (secured) store; every write a client sends is validated against those models:
 const serverOrm = new RepositoryManager({ backend: secured });   // define() the models on it
 createServer(createRequestListener(new BackendAdapter({ backend: secured, models: serverOrm })));
-const remote = new RemoteBackend(new HttpTransport("http://localhost:3000"), capabilities);
+const remote = new RemoteBackend(
+  new HttpTransport("http://localhost:3000", {
+    headers: async () => ({ authorization: `Bearer ${await token()}` }), // per request and on the feed
+    timeoutMs: 10_000,                       // reads retry on 502/503/504 or a network failure; writes never
+    onReconnect: () => refetchVisible()      // the change feed reopens itself; refetch what changed meanwhile
+  }),
+  capabilities
+);
 new RepositoryManager({ backend: remote });
 
 // Offline-first sync between replicas:

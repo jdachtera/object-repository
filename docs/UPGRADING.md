@@ -663,6 +663,16 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### The transport (`BackendAdapter`, `RemoteBackend`)
 
+- **The change feeds reconnect.** `HttpTransport` reopens an SSE feed that ends (after 500 ms, doubling
+  to 30 s) and calls `onEnd` only when the server refuses the feed; `WebSocketTransport` reconnects a
+  dropped connection the same way and pings it every 25 s (`heartbeatMs`), dropping one that stops
+  answering. Changes made while a feed was down are not replayed: use `onReconnect` to refetch. Turn
+  either off with `reconnect: false`. Servers of this release answer the ping; an older one ignores
+  it, so set `heartbeatMs: 0` against one.
+- **`HttpTransport` retries reads** (`query`, `queryUuids`, `count`, `aggregate`, `handshake`,
+  `migrationState`, `pull`) twice on a network failure or a 502/503/504 (`retries`), never a write,
+  and answers a non-JSON response (a gateway's error page, an auth layer's 401) with an `HTTP_<status>`
+  error instead of throwing a JSON parse error. New: `headers` and `timeoutMs`.
 - **Errors keep their type across the wire.** Every library error now extends `ObjectRepositoryError`
   (still an `Error`) and has a `code`. A server answers a unique violation with `UNIQUE_CONSTRAINT`
   and its model and fields (it was `BACKEND_ERROR: An internal error occurred.`), and `RemoteBackend`
