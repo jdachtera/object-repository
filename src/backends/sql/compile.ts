@@ -228,7 +228,11 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     return { sql: `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`, params: [JSON.stringify(value)] };
   }
   if (!TOP.test(property)) return null;
-  if (columns?.get(property) === "scalar") {
+  // An array or subdocument column holds JSON text; ordering it would order the text, where the
+  // reference orders no array or object at all.
+  const kind = columns?.get(property);
+  if ((kind === "array" || kind === "embedded") && op !== "=" && op !== "!=") return null;
+  if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
     // `"5"` stay apart, as in the reference. A range would order the JSON text (by the quote, `10`

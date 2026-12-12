@@ -37,6 +37,14 @@ describe("removeWhere()", () => {
     expect(await m.items.removeWhere(eq("tag", "nothing"))).toBe(0);
   });
 
+  it("counts only its own removals, not removes queued earlier", async () => {
+    const m = define(new RepositoryManager());
+    await seed(m);
+    m.items.remove((await m.items.get("i5"))!); // queued, not persisted
+    expect(await m.items.removeWhere(eq("n", 4))).toBe(1);
+    expect((await m.items.all().list()).map((i) => i.uuid).sort()).toEqual(["i0", "i1", "i2", "i3"]);
+  });
+
   onEveryEngine(engines, "removes what matches, through relation filters, and soft-deletes on a soft-delete model", async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
     const m = define(orm);

@@ -831,7 +831,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const uuid of uuids) this.backend.remove(this.modelName, { uuid }, this.ctx);
     const result = await this.flush();
     this.cache.invalidateResults();
-    return result.removed.filter((change) => change.model === this.modelName).length || uuids.length;
+    // Only this call's removals: the flush also carries removes queued earlier and not yet persisted.
+    const ours = new Set(uuids.map(String));
+    return result.removed.filter((change) => change.model === this.modelName && ours.has(String(change.record.uuid))).length;
   }
 
   /**
@@ -1384,6 +1386,29 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * comparand has the wrong JSON type for its field is folded to the reference's answer first
    * (`foldComparand`), so no engine gets to coerce it.
    */
+  /**
+   * A `null` comparand on a `nullable()` field, as `isNull`: such a field reads absent as null (the SQL
+   * stores keep both as NULL), so `eq(f, null)` has to find both on every engine, not only a stored
+   * JSON null. `neq` is `isNotNull`; an `inList`/`notInList` holding null adds or removes the null case.
+   */
+  private nullTest(node: ExpressionNode): ExpressionNode | null {
+    if (!("property" in node)) return null;
+    const property = this.properties[node.property] as AnyProperty | undefined;
+    if (property?.kind !== "scalar" || !property.nullable) return null;
+    const isNullNode: ExpressionNode = { type: "isNull", property: node.property, negated: false };
+    const notNullNode: ExpressionNode = { type: "isNull", property: node.property, negated: true };
+    if (node.type === "compare" && node.value === null) {
+      if (node.comparator === "=") return isNullNode;
+      if (node.comparator === "!=") return { type: "all" };
+    }
+    if ((node.type === "in" || node.type === "nin") && node.values.includes(null)) {
+      const rest = node.values.filter((value) => value !== null);
+      if (node.type === "in") return rest.length ? { type: "or", expressions: [{ ...node, values: rest }, isNullNode] } : isNullNode;
+      return rest.length ? { type: "and", expressions: [{ ...node, values: rest }, notNullNode] } : notNullNode;
+    }
+    return null;
+  }
+
   private async preprocessWhere(
     node: ExpressionNode
   ): Promise<{ node: ExpressionNode; rewritten: boolean }> {
@@ -1392,6 +1417,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     if ("property" in node) this.guardArrayPath(node.property);
     if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
+    const nullable = this.nullTest(node);
+    if (nullable) return { node: nullable, rewritten: true };
     switch (node.type) {
       case "nin": {
         const membership = this.arrayMembership(node);
@@ -2086,7 +2113,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (!baseline) return undefined;
     const dirty: string[] = [];
     for (const key of new Set([...Object.keys(baseline), ...Object.keys(record)])) {
-      if (key !== "uuid" && !sameValue(baseline[key], record[key])) dirty.push(key);
+      // null and absent are one stored state (a SQL store reads a NULL column back as absent), so a
+      // nullable field read as absent and held as null hasn't changed.
+      if (key !== "uuid" && !sameValue(baseline[key] ?? null, record[key] ?? null)) dirty.push(key);
     }
     return dirty.length ? dirty : undefined;
   }

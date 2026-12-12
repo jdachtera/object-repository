@@ -6,7 +6,8 @@
 import { describe, it, expect, expectTypeOf } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, float, boolean, date, json, nullable } from "./factories.js";
-import { isNull, isNotNull, eq } from "../expressions/builders.js";
+import { isNull, isNotNull, eq, inList, notInList } from "../expressions/builders.js";
+import type { Expression } from "../expressions/Expression.js";
 import { set } from "../repository/patch.js";
 import { ValidationError } from "./schema.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -94,5 +95,45 @@ describe("nullable() fields", () => {
     const afterPatch = (await define(new RepositoryManager({ backend })).all().sort("title").list()).map((t) => [t.uuid, t.assignee, t.points]);
     const byAssignee = (await fresh.all().filter(eq("assignee", "bob")).list()).map((t) => t.uuid);
     return { read, noAssignee, withAssignee, afterPatch, byAssignee };
+  });
+});
+
+describe("nullable() fields: review regressions", () => {
+  onEveryEngine(engines, "eq/neq/inList with null on a nullable field agree on every engine", async (backend: Backend) => {
+    const orm = new RepositoryManager({ backend });
+    const tasks = define(orm);
+    await orm.ready();
+    tasks.save(tasks.createInstance({ uuid: "a", title: "a", assignee: "ada" })).save(tasks.createInstance({ uuid: "b", title: "b" }));
+    await tasks.persist();
+    const ids = async (where: Expression) =>
+      (await tasks.all().filter(where).sort("title").list()).map((t) => t.uuid);
+    return {
+      eqNull: await ids(eq("assignee", null)),
+      inWithNull: await ids(inList("assignee", ["ada", null])),
+      ninWithNull: await ids(notInList("assignee", [null]))
+    };
+  });
+
+  it("a nullable field loaded as absent (a NULL column) isn't dirty: a save of another field doesn't write it back", async () => {
+    // Two managers over one store; the store reads a null back as absent, as the SQL stores do.
+    const { InMemoryBackend } = await import("../backends/memory/InMemoryBackend.js");
+    const store = new InMemoryBackend();
+    const a = define(new RepositoryManager({ backend: store }));
+    const b = define(new RepositoryManager({ backend: store }));
+    store.save("nul_task", { uuid: "r", title: "t0" }, { identity: undefined } as never); // no assignee key at all
+    await store.persist({} as never);
+    const mine = (await a.get("r"))!;
+    expect(mine.assignee).toBeNull();
+    const theirs = (await b.get("r"))!;
+    theirs.assignee = "bob";
+    b.save(theirs);
+    await b.persist();
+    mine.title = "t1";
+    const saves: (readonly string[] | undefined)[] = [];
+    const save = store.save.bind(store);
+    store.save = (model, record, c, dirty, insert) => (saves.push(dirty), save(model, record, c, dirty, insert));
+    a.save(mine);
+    await a.persist();
+    expect(saves[0]).toEqual(["title"]);
   });
 });
