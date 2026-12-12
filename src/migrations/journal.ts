@@ -20,6 +20,7 @@ import { isLeasing, isModelProbing, isSchemaAware } from "../core/Backend.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import type { MigrationOp, Phase } from "./types.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** Reserved model holding one row per `(migration, phase)`. */
 export const MIGRATION_LOG_MODEL = "_object_repository_migration_log";
@@ -294,10 +295,9 @@ export const LOCK_LEASE_MS = 5 * 60_000;
 export const LOCK_RENEW_MS = 60_000;
 
 /** The runner's lease was taken by another runner: it must stop before it does anything else. */
-export class MigrationLockedError extends Error {
+export class MigrationLockedError extends ObjectRepositoryError {
   constructor(message: string) {
-    super(message);
-    this.name = "MigrationLockedError";
+    super(message, "MIGRATION_LOCKED");
   }
 }
 

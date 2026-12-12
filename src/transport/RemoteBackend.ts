@@ -1,3 +1,4 @@
+import { remoteError } from "./remoteErrors.ts";
 import type { SchemaVersioning } from "../core/types.ts";
 import type { JournalRow } from "../migrations/journal.ts";
 import { isSchemaRefusal, type SchemaAdvertisement, type SchemaRefusalCode } from "../core/schema.ts";
@@ -13,6 +14,7 @@ import type {
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { AggregatePlan, AggregateResultRow, QueryPlan } from "../core/QueryPlan.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
@@ -318,13 +320,12 @@ function sorted(value: unknown): unknown {
  * catches them all; thrown as itself when the shapes disagree with no versions to interpret them by,
  * or when a version is invalid.
  */
-export class SchemaMismatchError extends Error {
+export class SchemaMismatchError extends ObjectRepositoryError {
   constructor(
     message: string,
     readonly code: SchemaRefusalCode = "SCHEMA_MISMATCH"
   ) {
-    super(message);
-    this.name = "SchemaMismatchError";
+    super(message, code);
   }
 }
 
@@ -358,7 +359,7 @@ function expect(response: WireResponse): unknown {
       if (error.code === "SCHEMA_TOO_NEW") throw new SchemaTooNewError(error.message);
       throw new SchemaMismatchError(error.message, error.code);
     }
-    throw new Error(error ? `${error.code}: ${error.message}` : "Remote backend request failed");
+    throw remoteError(error, "Remote backend request failed");
   }
   return response.result;
 }

@@ -4,6 +4,7 @@ import type { JsonObject, JsonValue } from "../../core/types.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { parse } from "../../expressions/parse.ts";
 import { getPath } from "../../expressions/path.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /**
  * Thrown when a write would duplicate a `unique` field's value. Raised by the in-memory reference and
@@ -11,13 +12,12 @@ import { getPath } from "../../expressions/path.ts";
  * driver-agnostic error on every backend, instead of a raw DB index error (or, on MySQL, a silently
  * absorbed upsert).
  */
-export class UniqueConstraintError extends Error {
+export class UniqueConstraintError extends ObjectRepositoryError {
   constructor(
     readonly model: string,
     readonly fields: string[]
   ) {
-    super(`Unique constraint violated on "${model}" (${fields.join(", ")}).`);
-    this.name = "UniqueConstraintError";
+    super(`Unique constraint violated on "${model}" (${fields.join(", ")}).`, "UNIQUE_CONSTRAINT");
   }
 }
 

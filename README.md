@@ -348,6 +348,14 @@ await device.reconcile(ctx);
 The query language and model code are identical across all of these — embedded, client/server,
 and offline-sync are backend swaps, not rewrites.
 
+Errors keep their type across the wire. Every error the library throws is an `ObjectRepositoryError`
+with a stable `code`; a server answers a refusal with it, and `RemoteBackend` rebuilds the typed error,
+so `catch (e) { if (e instanceof UniqueConstraintError) … }` works in-process and remote alike
+(`ValidationError`, `UniqueConstraintError`, `PolicyError`; any other code is a `RemoteError`). An
+internal error reaches the client as `BACKEND_ERROR: An internal error occurred.` and the adapter's
+`onError` hook, so the server can log it. On Postgres/MySQL, `onScan` reports each query answered by
+reading rows and filtering them in memory.
+
 `BackendAdapter` checks each record a client persists the way a local `save` would build it — types,
 `required`, defaults, relation shapes, no computed or reserved fields — and refuses the write with
 `VALIDATION_FAILED` otherwise. It exposes only the models `models` defines (`expose` narrows that

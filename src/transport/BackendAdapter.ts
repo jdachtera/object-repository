@@ -16,6 +16,7 @@ import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transp
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
+import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
 import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
 
@@ -55,6 +56,12 @@ export interface BackendAdapterOptions {
   fingerprint?: string;
   /** The server's declared schema versions (see the positional constructor's `schema`). */
   schema?: SchemaVersioning;
+  /**
+   * Called with every error a request fails with that the client is told only "An internal error
+   * occurred" about (a store or driver error, a bug), so the server can log it. Refusals the client is
+   * told about in full (validation, unique keys, the access policy, schema checks) don't come here.
+   */
+  onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 }
 
 const DEFAULT_MAX_ROWS = 10_000;
@@ -83,6 +90,7 @@ export class BackendAdapter implements TransportAdapter {
   private readonly maxRows?: number;
   /** The server's models, when writes are validated against them (the options form). */
   private readonly models?: ModelSource;
+  private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 
   constructor(options: BackendAdapterOptions);
   /**
@@ -130,6 +138,7 @@ export class BackendAdapter implements TransportAdapter {
       this.commands = options.commands;
       this.schema = options.schema;
       this.models = options.models ?? undefined;
+      this.onError = options.onError;
       const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
       if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
       this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
@@ -265,7 +274,7 @@ export class BackendAdapter implements TransportAdapter {
           try {
             checked = saves.map((change) => (this.models ? this.checkSave(change, ctx) : change));
           } catch (error) {
-            if (error instanceof ValidationError) return err("VALIDATION_FAILED", error.message);
+            if (error instanceof ValidationError) return errorResponse(error);
             throw error;
           }
           try {
@@ -288,7 +297,7 @@ export class BackendAdapter implements TransportAdapter {
       }
     } catch (error) {
       if (error instanceof InvalidRequest) return err("INVALID_REQUEST", error.message);
-      return safeError("BACKEND_ERROR", error);
+      return this.failure("BACKEND_ERROR", error, request, ctx);
     }
   }
 
@@ -296,6 +305,19 @@ export class BackendAdapter implements TransportAdapter {
   private clampedUuids(plan: QueryPlan): QueryPlan {
     this.clamp(plan); // validates the paging
     return plan;
+  }
+
+  /** A failed request's answer (see `safeError`), reporting an internal error to `onError`. */
+  private failure(code: string, error: unknown, request: WireRequest, ctx: Context): WireResponse {
+    return safeError(code, error, (internal) => this.report(internal, request, ctx));
+  }
+
+  private report(error: unknown, request: WireRequest, ctx: Context): void {
+    try {
+      this.onError?.(error, request, ctx);
+    } catch {
+      // a logging hook must not change the answer
+    }
   }
 
   /**
@@ -344,7 +366,7 @@ export class BackendAdapter implements TransportAdapter {
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
       if (error instanceof CommandError) return err(error.code, error.message);
-      return safeError("COMMAND_ERROR", error);
+      return safeError("COMMAND_ERROR", error, (internal) => this.report(internal, { method: "command", params: params as never }, ctx));
     } finally {
       unsubscribe();
     }
@@ -401,9 +423,27 @@ function err(code: string, message: string): WireResponse {
  * failures, constraint messages naming columns — is collapsed to a generic message so it can't reveal
  * schema or infrastructure. The full error should be logged server-side by the caller.
  */
-function safeError(code: string, error: unknown): WireResponse {
-  if (error instanceof ValidationError) return err(code, error.message);
-  // A refusal by the access policy is the client's answer, not an internal failure.
-  if (error instanceof PolicyError) return err("FORBIDDEN", error.message);
+function safeError(code: string, error: unknown, report?: (error: unknown) => void): WireResponse {
+  // The client's own answers — its input refused, a unique key taken, the access policy — go back in
+  // full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
+  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError) {
+    return errorResponse(error);
+  }
+  report?.(error);
   return err(code, "An internal error occurred.");
+}
+
+/** A refusal the client is told about in full: its code, message, and what rebuilds the typed error. */
+export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError): WireResponse {
+  if (error instanceof ValidationError) {
+    const issues = error.issues.map((issue) => ({
+      message: issue.message,
+      ...(issue.path ? { path: issue.path.map((segment) => (typeof segment === "object" ? segment.key : segment)) } : {})
+    }));
+    return { ok: false, error: { code: error.code, message: error.message, details: { issues } } };
+  }
+  if (error instanceof UniqueConstraintError) {
+    return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, fields: error.fields } } };
+  }
+  return { ok: false, error: { code: error.code, message: error.message } };
 }

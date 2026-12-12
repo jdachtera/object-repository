@@ -72,6 +72,11 @@ export interface WireResponse {
 export interface WireError {
   code: string;
   message: string;
+  /**
+   * Structured detail a client rebuilds a typed error from: `{ issues }` for `VALIDATION_FAILED`,
+   * `{ model, fields }` for `UNIQUE_CONSTRAINT`. Absent for other codes.
+   */
+  details?: Record<string, unknown>;
 }
 
 export type WireUnsubscribe = () => void;

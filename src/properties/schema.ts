@@ -1,4 +1,5 @@
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /**
  * Validation built on the Standard Schema spec (ARCHITECTURE.md §5).
@@ -10,10 +11,9 @@ import type { StandardSchemaV1 } from "../core/standardSchema.ts";
  */
 
 /** Thrown when a value fails validation; carries the structured issues from the validator. */
-export class ValidationError extends Error {
+export class ValidationError extends ObjectRepositoryError {
   constructor(readonly issues: ReadonlyArray<StandardSchemaV1.Issue>) {
-    super(issues.map((issue) => issue.message).join("; ") || "Validation failed");
-    this.name = "ValidationError";
+    super(issues.map((issue) => issue.message).join("; ") || "Validation failed", "VALIDATION_FAILED");
   }
 }
 

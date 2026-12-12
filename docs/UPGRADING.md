@@ -663,6 +663,12 @@ engine now follows it. Each of these changes what an engine returns.
 
 ### The transport (`BackendAdapter`, `RemoteBackend`)
 
+- **Errors keep their type across the wire.** Every library error now extends `ObjectRepositoryError`
+  (still an `Error`) and has a `code`. A server answers a unique violation with `UNIQUE_CONSTRAINT`
+  and its model and fields (it was `BACKEND_ERROR: An internal error occurred.`), and `RemoteBackend`
+  throws a `UniqueConstraintError`, `ValidationError` or `PolicyError` where it threw a plain `Error`;
+  other codes throw a `RemoteError` whose message is `CODE: message`, as before. `RemoteSyncTarget`
+  errors now lead with the code too. Code that matched the old message text still matches it.
 - **`new SyncTargetAdapter({ target, models, policy, … })` replaces the positional constructor**,
   which still works and is deprecated. The options form validates pushed records against `models`,
   applies an `AccessPolicy` to pulls and pushes (it needs the target's new `latest()`; both built-in

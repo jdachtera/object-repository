@@ -16,15 +16,15 @@
  */
 import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** A value that has no exact representation under the target type. */
-export class CoercionError extends Error {
+export class CoercionError extends ObjectRepositoryError {
   constructor(
     readonly value: JsonValue,
     readonly to: StoredType
   ) {
-    super(`Cannot convert ${JSON.stringify(value)} to ${to} without losing or inventing information.`);
-    this.name = "CoercionError";
+    super(`Cannot convert ${JSON.stringify(value)} to ${to} without losing or inventing information.`, "COERCION_FAILED");
   }
 }
 

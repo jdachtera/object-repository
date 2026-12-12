@@ -1,4 +1,5 @@
 import type { Context } from "../core/types.ts";
+import { remoteError } from "../transport/remoteErrors.ts";
 import { isSchemaRefusal, type SchemaAdvertisement, type SchemaCompatibility } from "../core/schema.ts";
 import type { Transport, WireRequest, WireResponse } from "../core/Transport.ts";
 import { SyncSchemaError } from "./SyncBackend.ts";
@@ -65,5 +66,5 @@ function expect(response: WireResponse, fallback: string): unknown {
   if (response.ok) return response.result;
   const code = response.error?.code;
   if (isSchemaRefusal(code)) throw new SyncSchemaError(code, response.error?.message ?? code);
-  throw new Error(response.error?.message ?? fallback);
+  throw remoteError(response.error, fallback);
 }

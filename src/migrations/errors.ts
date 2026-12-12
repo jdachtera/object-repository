@@ -4,6 +4,7 @@
  * instead of matching on a message.
  */
 import type { MigrationBlocker, MigrationOp } from "./types.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /**
  * No backend in the stack can perform this operation, and the portable reference can't either (a raw
@@ -13,22 +14,20 @@ import type { MigrationBlocker, MigrationOp } from "./types.ts";
  * the failure mode the portable IR exists to eliminate, and a report field most callers never read
  * would reintroduce it.
  */
-export class MigrationNotSupportedError extends Error {
+export class MigrationNotSupportedError extends ObjectRepositoryError {
   constructor(
     readonly op: MigrationOp,
     readonly backend: string
   ) {
     const target = "model" in op ? ` on "${op.model}"` : "";
-    super(`Migration operation "${op.kind}"${target} is not supported by ${backend}.`);
-    this.name = "MigrationNotSupportedError";
+    super(`Migration operation "${op.kind}"${target} is not supported by ${backend}.`, "MIGRATION_NOT_SUPPORTED");
   }
 }
 
 /** The run was refused before touching the store. `blockers` says what must be resolved first. */
-export class MigrationBlockedError extends Error {
+export class MigrationBlockedError extends ObjectRepositoryError {
   constructor(readonly blockers: MigrationBlocker[]) {
-    super(`Migration blocked:\n${blockers.map((b) => `  [${b.code}] ${b.message}`).join("\n")}`);
-    this.name = "MigrationBlockedError";
+    super(`Migration blocked:\n${blockers.map((b) => `  [${b.code}] ${b.message}`).join("\n")}`, "MIGRATION_BLOCKED");
   }
 }
 
@@ -39,24 +38,22 @@ export class MigrationBlockedError extends Error {
  * model's columns, the record lands entirely in the JSON overflow while the typed columns keep their
  * pre-migration values — so a get-by-uuid reads correctly and a filtered query does not.
  */
-export class SchemaUnknownError extends Error {
+export class SchemaUnknownError extends ObjectRepositoryError {
   constructor(readonly model: string) {
     super(
       `No field schema for model "${model}". Pass it via \`options.models\`, or run the migration through a RepositoryManager that defines it.`
-    );
-    this.name = "SchemaUnknownError";
+    , "SCHEMA_UNKNOWN");
   }
 }
 
 /** The declared schema versions are inconsistent, or older than what the store already records. */
-export class SchemaVersionError extends Error {
+export class SchemaVersionError extends ObjectRepositoryError {
   constructor(
     readonly schemaVersion: number,
     readonly minSupported: number,
     message: string
   ) {
-    super(message);
-    this.name = "SchemaVersionError";
+    super(message, "SCHEMA_VERSION");
   }
 }
 
@@ -67,7 +64,7 @@ export class SchemaVersionError extends Error {
  * all, some or none of them. Inspect them, then re-run with `interruptedPage: "reapply"` (none were
  * written) or `"skip"` (all were).
  */
-export class MigrationInterruptedError extends Error {
+export class MigrationInterruptedError extends ObjectRepositoryError {
   constructor(
     readonly migration: string,
     readonly op: MigrationOp,
@@ -80,7 +77,6 @@ export class MigrationInterruptedError extends Error {
       `Migration "${migration}" was interrupted while writing ${op.kind}${model}, which is not safe to apply twice. ` +
         `Records from ${from} through ${JSON.stringify(through)} may or may not have been rewritten. ` +
         `Check them, then re-run with interruptedPage: "reapply" or "skip".`
-    );
-    this.name = "MigrationInterruptedError";
+    , "MIGRATION_INTERRUPTED");
   }
 }

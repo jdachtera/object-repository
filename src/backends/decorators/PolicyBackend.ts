@@ -20,12 +20,12 @@ import type { QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, inList } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** Thrown when a write is denied by the access policy. */
-export class PolicyError extends Error {
+export class PolicyError extends ObjectRepositoryError {
   constructor(message: string) {
-    super(message);
-    this.name = "PolicyError";
+    super(message, "FORBIDDEN");
   }
 }
 

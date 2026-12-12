@@ -33,6 +33,7 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
 const ALL_RECORDS: ExpressionNode = all().serialize();
@@ -277,14 +278,13 @@ function appliedBefore(error: unknown): number | undefined {
  * A persist failed, and putting back what it had already written failed too, so the store may hold part
  * of it. `cause` is the write's error, `restoreError` the restore's.
  */
-export class MongoRestoreError extends Error {
+export class MongoRestoreError extends ObjectRepositoryError {
   readonly restoreError: unknown;
   constructor(cause: unknown, restoreError: unknown) {
     super(
       `A persist failed (${errorMessage(cause)}), and putting back what it had already written failed too (${errorMessage(restoreError)}): ` +
         "the store may hold part of that persist."
-    );
-    this.name = "MongoRestoreError";
+    , "MONGO_RESTORE_FAILED");
     (this as { cause?: unknown }).cause = cause;
     this.restoreError = restoreError;
   }

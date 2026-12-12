@@ -47,7 +47,8 @@ The details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the gui
   write against the server's models, exposes only those, refuses oversized results), `RemoteBackend` with a
   change feed, offline-first `SyncBackend` (HLC, tombstones, durable outbox, optional field-level
   merge), a durable `BackendSyncTarget`, `DurableObjectSocketHost`, row-level `PolicyBackend`,
-  field-level hiding (`AccessPolicy.hide`), sync scoped by the same policy (`SyncTargetAdapter`), `HooksBackend`, `observe()`, the command plane with middleware, `liveQuery` with predicate-scoped
+  field-level hiding (`AccessPolicy.hide`), sync scoped by the same policy (`SyncTargetAdapter`), `HooksBackend`, `observe()` (windowing included), typed errors across the wire
+  (`ObjectRepositoryError`), a scan signal on the SQL backends (`onScan`), the command plane with middleware, `liveQuery` with predicate-scoped
   invalidation.
 - **Moving data.** `copyBackend` (paged bulk copy between any two stores), `multiWriteBackend`
   (dual writes for a cutover), `defineFactory` for seed data.
@@ -63,17 +64,6 @@ is left is guidance.
 
 - [ ] **A deployment and security guide (S).** How to put authentication, `PolicyBackend`, the
       adapter's `models`/`expose`/`maxRows`, and migrations together for a public endpoint.
-
-### Errors and diagnostics
-
-- [ ] **Typed errors across the wire (S–M).** `UniqueConstraintError`, `ValidationError` and the
-      migration errors arrive on the client as plain errors with a code; give the library a common
-      base error class and rebuild the typed error on the client. No `onError` hook on the server.
-- [ ] **Say when a query falls back to a scan (S).** A query whose condition can't be compiled reads
-      the whole table without a sign. Add a logger hook (or an `OperationEvent.plan` on `observe()`)
-      that reports a scan fallback and what caused it.
-- [ ] **`observe()` coverage (S).** It mirrors the inner backend's capabilities except windowing, so
-      wrapping a backend in it turns `windowed()` push-down into the in-memory fallback.
 
 ### Transport and sync
 

@@ -129,6 +129,25 @@ export interface SqlBackendOptions {
    * DB index alone, which raises the driver's own error.
    */
   uniquePreCheck?: boolean;
+  /**
+   * Called each time a query is answered by reading rows and filtering, ordering or paging them in
+   * memory, because the filter or the sort can't be compiled whole (a `LIKE` with `_` in the pattern, a
+   * case-insensitive match, a sort by an undeclared field). `narrowed` says whether the compilable part
+   * of the filter still narrowed the read; `rows` is how many rows were read. Log it, or count it, to find
+   * the queries that read more than they return. Not called for a query that compiles whole.
+   */
+  onScan?: (event: ScanEvent) => void;
+}
+
+/** A query answered in memory over rows read from the store (see `SqlBackendOptions.onScan`). */
+export interface ScanEvent {
+  model: string;
+  /** The filter as given; what part of it couldn't be compiled is what made this a scan. */
+  where: ExpressionNode;
+  /** Whether the compilable part of the filter narrowed the read (else the whole table was read). */
+  narrowed: boolean;
+  /** Rows read from the store. */
+  rows: number;
 }
 
 export class SqlBackend
@@ -164,6 +183,7 @@ export class SqlBackend
   /** Models whose layout this backend changed (registration or DDL) — what a transaction scope hands back. */
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
+  private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
@@ -178,6 +198,7 @@ export class SqlBackend
     this.dialect = dialect;
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
+    this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
       ranges: true,
@@ -750,6 +771,13 @@ export class SqlBackend
     const rows = narrowed
       ? await this.exec.run(dialect.finalize(`SELECT * FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`), coerce(narrowed.params))
       : await this.exec.run(`SELECT * FROM ${this.dialect.ref(model)}`, []);
+    if (this.onScan) {
+      try {
+        this.onScan({ model, where, narrowed: narrowed !== null, rows: rows.length });
+      } catch {
+        // a diagnostics hook must not fail the query
+      }
+    }
     return rows.map((r) => this.decodeRow(model, r));
   }
 
@@ -1159,7 +1187,7 @@ export class SqlBackend
    * when the transaction commits — a rolled-back write must not move the outer caches.
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
-    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck });
+    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck, onScan: this.onScan });
     scoped.collationAnswer = this.collationAnswer;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));

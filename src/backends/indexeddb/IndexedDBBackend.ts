@@ -23,6 +23,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeyValue, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
 
 const CAPABILITIES: Capabilities = {
   indexes: true,
@@ -45,15 +46,14 @@ function nameList(list: DOMStringList): string[] {
  * holds the database open at the previous version. IndexedDB fires `blocked` and then simply waits, so
  * without this the open request never settles and every awaiting read/write hangs forever.
  */
-export class SchemaUpgradeBlockedError extends Error {
+export class SchemaUpgradeBlockedError extends ObjectRepositoryError {
   constructor(
     readonly database: string,
     readonly version: number | undefined
   ) {
     super(
       `Upgrading IndexedDB database "${database}"${version === undefined ? "" : ` to version ${version}`} is blocked by another open connection. Close other tabs using this database and retry.`
-    );
-    this.name = "SchemaUpgradeBlockedError";
+    , "SCHEMA_UPGRADE_BLOCKED");
   }
 }
 

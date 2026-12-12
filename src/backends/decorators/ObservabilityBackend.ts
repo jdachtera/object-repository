@@ -16,6 +16,7 @@
 import type {
   MigrationTargeting,
   AggregatingBackend,
+  WindowingBackend,
   Backend,
   CountingBackend,
   IndexSpec,
@@ -29,6 +30,7 @@ import type {
   UpsertingBackend
 } from "../../core/Backend.ts";
 import {
+  isWindowing,
   isAggregating,
   isCounting,
   isMultiPatching,
@@ -40,7 +42,7 @@ import {
 } from "../../core/Backend.ts";
 import { isMigratable, type MigratableBackend, type Migration } from "../sql/migrate.ts";
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
-import type { AggregatePlan, ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
+import type { AggregatePlan, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 
 /** The backend operation an `OperationEvent` describes. */
 export type Operation =
@@ -48,6 +50,7 @@ export type Operation =
   | "queryUuids"
   | "count"
   | "aggregate"
+  | "window"
   | "persist"
   | "patch"
   | "patchMany"
@@ -116,7 +119,7 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
 
   // Core surface — always present.
   const wrapped: Backend & Partial<
-    CountingBackend & AggregatingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & TransactionalBackend & MigratableBackend & SchemaAwareBackend
+    CountingBackend & AggregatingBackend & WindowingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & TransactionalBackend & MigratableBackend & SchemaAwareBackend
   > = {
     capabilities: backend.capabilities,
     query: (plan, ctx) => timed("query", plan.model, len, () => backend.query(plan, ctx)),
@@ -151,6 +154,10 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   if (isAggregating(backend)) {
     const inner = backend;
     wrapped.aggregate = (plan: AggregatePlan, ctx: Context) => timed("aggregate", plan.model, len, () => inner.aggregate(plan, ctx));
+  }
+  if (isWindowing(backend)) {
+    const inner = backend;
+    wrapped.window = (plan: WindowPlan, ctx: Context) => timed("window", plan.model, (rows: JsonObject[] | null) => rows?.length ?? 0, () => inner.window(plan, ctx));
   }
   if (isPatching(backend)) {
     const inner = backend;

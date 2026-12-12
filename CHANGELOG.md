@@ -17,6 +17,10 @@ Every behaviour change below, with the SQL or steps to run on an existing deploy
   [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
 - `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo,
   `get()` and `list()` read through to the store by default and update cached instances in place.
+- `ObjectRepositoryError` (with `code`) is the base of every library error; `RemoteError` and
+  `isObjectRepositoryError`. Typed errors cross the wire (`WireError.details`) and are rebuilt by
+  `RemoteBackend` / `RemoteSyncTarget`. `BackendAdapterOptions.onError` sees internal errors;
+  `SqlBackendOptions.onScan` reports queries answered in memory.
 - `repo.removeWhere(filter, { hard })`: remove every matching record in one persist (soft-delete models
   stamp the marker unless `hard`).
 - `nullable(property)`: a scalar field that takes `null`, typed `T | null` and read back as `null` on

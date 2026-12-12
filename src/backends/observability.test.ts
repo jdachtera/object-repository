@@ -201,3 +201,18 @@ describe("observe: end to end + preserved push-down", () => {
     expect(events.every((e) => e.ok)).toBe(true);
   });
 });
+
+describe("observe: windowing", () => {
+  it("forwards window() push-down and reports it", async () => {
+    const { SQLiteBackend } = await import("./sqlite/SQLiteBackend.js");
+    const { isWindowing } = await import("../core/Backend.js");
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+    const seen: string[] = [];
+    const obs = observe(new SQLiteBackend(new DatabaseSync(":memory:")), { onOperation: (event) => seen.push(event.operation) });
+    if (!isWindowing(obs)) throw new Error("observe() lost window()");
+    obs.save("W", { uuid: "a", g: "x", n: 1 }, {} as never);
+    await obs.persist({} as never);
+    await obs.window({ model: "W", where: { type: "all" }, partitionBy: [{ type: "field", path: "g" }], order: [{ property: "n", descending: false }], functions: [{ name: "r", kind: "rank" }] } as never, {} as never);
+    expect(seen).toContain("window");
+  });
+});

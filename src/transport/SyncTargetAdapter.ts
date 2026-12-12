@@ -6,7 +6,7 @@ import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncTarget
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
-import type { ModelSource } from "./BackendAdapter.ts";
+import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { validateWireRecord } from "./validateWrite.ts";
 
 /**
@@ -149,8 +149,7 @@ export class SyncTargetAdapter implements TransportAdapter {
           return fail("UNSUPPORTED_METHOD", `SyncTargetAdapter handles pull/push/handshake, not "${request.method}".`);
       }
     } catch (error) {
-      if (error instanceof ValidationError) return fail("VALIDATION_FAILED", error.message);
-      if (error instanceof PolicyError) return fail("FORBIDDEN", error.message);
+      if (error instanceof ValidationError || error instanceof PolicyError) return errorResponse(error);
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
       // The positional form kept its old behaviour of forwarding the message.
       if (!this.isScoped()) return fail("SYNC_ERROR", String((error as Error)?.message ?? error));

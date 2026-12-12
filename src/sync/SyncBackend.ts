@@ -23,6 +23,7 @@ import { generateUuid } from "../core/uuid.ts";
 import { eq, neq, and, all, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { HybridLogicalClock } from "./hlc.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
 const OUTBOX_MODEL = "_outbox";
@@ -33,13 +34,12 @@ function isLocalOnly(model: string): boolean {
 }
 
 /** Thrown when the server declines to sync with this client's schema version. */
-export class SyncSchemaError extends Error {
+export class SyncSchemaError extends ObjectRepositoryError {
   constructor(
     readonly code: SchemaRefusalCode,
     message: string
   ) {
-    super(message);
-    this.name = "SyncSchemaError";
+    super(message, code);
   }
 }
 
