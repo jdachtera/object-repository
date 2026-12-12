@@ -42,6 +42,7 @@ export type {
   PersistResult,
   PersistedChange,
   InsertMode,
+  PendingQueue,
   IndexSpec,
   IndexField,
   FieldSpec,

@@ -5,13 +5,24 @@ updates:
     schedule:
       interval: weekly
     groups:
-      # One pull request for the dev tooling, one for the database drivers the tests run against.
+      # One pull request for the dev tooling's minor and patch updates, one for the database drivers'.
+      # A major update comes in a pull request of its own, so one breaking upgrade can't hold up (or
+      # hide among) the rest.
       dev-tooling:
         dependency-type: development
+        update-types: ["minor", "patch"]
         patterns: ["*"]
         exclude-patterns: ["pg", "pg-mem", "mysql2", "mongodb", "mongodb-memory-server", "fake-indexeddb", "ws"]
       drivers:
+        update-types: ["minor", "patch"]
         patterns: ["pg", "pg-mem", "mysql2", "mongodb", "mongodb-memory-server", "fake-indexeddb", "ws"]
+    ignore:
+      # TypeScript 7 ships no compiler API, which tsup's declaration build and TypeDoc need.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      # The types follow the oldest Node release CI runs, not the newest Node.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
