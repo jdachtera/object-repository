@@ -363,8 +363,8 @@ ESM with `"sideEffects": false`. The core entry contains no driver code, and no 
 | `object-repository/decorators` | `PolicyBackend`, `observe`, `multiWriteBackend`, `copyBackend`, … |
 | `object-repository/migrations` | migration types, `formatPlan`, the operation IR |
 | `object-repository/sync` | `SyncBackend`, `InMemorySyncTarget` |
-| `object-repository/transport` | client: `RemoteBackend`, HTTP / WebSocket / in-process transports, commands |
-| `object-repository/transport/server` | `BackendAdapter`, `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer`, `DurableObjectSocketHost` |
+| `object-repository/transport` | client: `RemoteBackend`, HTTP / WebSocket / stream (NDJSON) / in-process transports, commands |
+| `object-repository/transport/server` | `BackendAdapter`, `SyncTargetAdapter`, `createRequestListener`, `attachWebSocketServer`, `attachStreamServer`, `DurableObjectSocketHost` |
 | `object-repository/compat/mongo` | `mongoCollection` |
 | `object-repository/embedded` | core plus `SQLiteBackend` in one entry |
 

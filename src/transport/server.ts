@@ -11,6 +11,8 @@ export { createRequestListener } from "./http/createRequestListener.ts";
 export type { HttpServerOptions } from "./http/createRequestListener.ts";
 export { attachWebSocketServer } from "./ws/attachWebSocketServer.ts";
 export type { WebSocketServerOptions, UpgradeRequest } from "./ws/attachWebSocketServer.ts";
+export { attachStreamServer } from "./stream/attachStreamServer.ts";
+export type { StreamServerOptions, StreamServerLike, StreamHello } from "./stream/attachStreamServer.ts";
 export { DurableObjectSocketHost } from "./ws/DurableObjectSocketHost.ts";
 export type {
   DurableObjectSocketHostOptions,

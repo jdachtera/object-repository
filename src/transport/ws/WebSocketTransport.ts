@@ -2,19 +2,23 @@ import type { Context } from "../../core/types.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
 
 /** Minimal browser-style WebSocket surface, so the transport works with the global or `ws`. */
-interface WebSocketLike {
+export interface WebSocketLike {
   readonly readyState: number;
   send(data: string): void;
   close(): void;
   addEventListener(type: string, listener: (event: { data?: unknown }) => void): void;
 }
-type WebSocketCtor = new (url: string) => WebSocketLike;
+export type WebSocketCtor = new (url: string) => WebSocketLike;
 
 const OPEN = 1;
 
 export interface WebSocketTransportOptions {
   /** WebSocket constructor (defaults to the global; inject `ws` in Node tests). */
   WebSocket?: WebSocketCtor;
+  /** Make the socket yourself (to pass headers, or a proxy or undici dispatcher); used instead of `WebSocket`. */
+  connect?: (url: string) => WebSocketLike | Promise<WebSocketLike>;
+  /** Called each time a connection closes (or is dropped by the heartbeat). */
+  onClose?: () => void;
   /**
    * Reopen the change feed when the connection drops (default on): after `initialDelayMs` (default
    * 500), doubling up to `maxDelayMs` (default 30,000), until it is back or the feed is closed. `false`
@@ -137,6 +141,11 @@ export class WebSocketTransport implements Transport {
     }
     this.stopHeartbeat();
     this.failAllPending("WebSocket connection closed");
+    try {
+      this.options.onClose?.();
+    } catch {
+      // the app's callback must not stop the reconnect
+    }
     if (this.listeners.size > 0 && !this.closed) {
       this.lostFeed = true;
       this.scheduleReconnect();
@@ -198,34 +207,73 @@ export class WebSocketTransport implements Transport {
     if (this.socket && this.socket.readyState === OPEN) return Promise.resolve(this.socket);
     if (this.connecting) return this.connecting;
 
-    const Ctor = this.options.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
-    if (!Ctor) throw new Error("No WebSocket implementation available; pass options.WebSocket.");
+    let made: WebSocketLike | Promise<WebSocketLike>;
+    if (this.options.connect) {
+      try {
+        made = this.options.connect(this.url);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    } else {
+      const Ctor = this.options.WebSocket ?? (globalThis as { WebSocket?: WebSocketCtor }).WebSocket;
+      if (!Ctor) throw new Error("No WebSocket implementation available; pass options.WebSocket or options.connect.");
+      made = new Ctor(this.url);
+    }
+    // A socket in hand is wired up at once, before any of its events can fire; a factory's promise
+    // when it resolves.
+    const connecting: Promise<WebSocketLike> =
+      typeof (made as Promise<WebSocketLike>).then === "function"
+        ? (made as Promise<WebSocketLike>).then(
+            (socket) => new Promise<WebSocketLike>((resolve, reject) => this.attach(socket, resolve, reject)),
+            (error: unknown) => {
+              if (this.connecting === connecting) this.connecting = null;
+              this.failAllPending("WebSocket connection failed");
+              throw error;
+            }
+          )
+        : new Promise<WebSocketLike>((resolve, reject) => this.attach(made as WebSocketLike, resolve, reject));
+    this.connecting = connecting;
+    return connecting;
+  }
 
-    this.connecting = new Promise<WebSocketLike>((resolve, reject) => {
-      const socket = new Ctor(this.url);
-      socket.addEventListener("open", () => {
-        this.socket = socket;
-        this.reconnectDelay = 0;
-        this.startHeartbeat(socket);
-        if (this.listeners.size > 0) this.sendSubscribe(socket);
-        if (this.lostFeed && this.listeners.size > 0) {
-          this.lostFeed = false;
-          try {
-            this.options.onReconnect?.();
-          } catch {
-            // the app's callback must not break the connection
-          }
+  /** Wire a new socket up; `resolve` once it is open (it may already be, from a `connect` factory). */
+  private attach(socket: WebSocketLike, resolve: (socket: WebSocketLike) => void, reject: (error: Error) => void): void {
+    let settled = false;
+    const opened = () => {
+      if (settled) return;
+      settled = true;
+      this.socket = socket;
+      this.reconnectDelay = 0;
+      this.startHeartbeat(socket);
+      if (this.listeners.size > 0) this.sendSubscribe(socket);
+      if (this.lostFeed && this.listeners.size > 0) {
+        this.lostFeed = false;
+        try {
+          this.options.onReconnect?.();
+        } catch {
+          // the app's callback must not break the connection
         }
-        resolve(socket);
-      });
-      socket.addEventListener("error", () => {
+      }
+      resolve(socket);
+    };
+    socket.addEventListener("open", opened);
+    socket.addEventListener("error", () => {
+      if (!settled) {
+        settled = true;
+        this.connecting = null;
         reject(new Error("WebSocket connection failed"));
-        this.failAllPending("WebSocket connection error");
-      });
-      socket.addEventListener("message", (event) => this.handleMessage(String(event.data ?? "")));
-      socket.addEventListener("close", () => this.lost(socket));
+      }
+      this.failAllPending("WebSocket connection error");
     });
-    return this.connecting;
+    socket.addEventListener("message", (event) => this.handleMessage(String(event.data ?? "")));
+    socket.addEventListener("close", () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error("WebSocket connection closed"));
+      }
+      this.lost(socket);
+    });
+    if (socket.readyState === OPEN) opened();
   }
 
   private handleMessage(data: string): void {

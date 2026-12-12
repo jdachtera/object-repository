@@ -25,6 +25,9 @@ A major release: some changes break existing code. What to change or run on an e
 - Transports: `HttpTransport` `headers`, `timeoutMs`, `retries`; change feeds reconnect (`reconnect`,
   `onReconnect`); `WebSocketTransport` `heartbeatMs`; `onEnd` on `Transport.subscribe`;
   `RemoteBackend.count()` on the server; `DurableObjectSocketHost`.
+- `StreamTransport` and `attachStreamServer`: the transport over any byte stream (a TCP or Unix
+  socket, a child process's stdio) as newline-delimited JSON. `WebSocketTransport` `connect` (make the
+  socket yourself, e.g. to send headers) and `onClose`.
 - `ObjectRepositoryError` (with `code`), `RemoteError`, `isObjectRepositoryError`; typed errors cross
   the wire. `BackendAdapterOptions.onError`, `SqlBackendOptions.onScan`.
 - Native, atomic `patch` / `patchWhere` on every engine (row locks on Postgres and MySQL).
