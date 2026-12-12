@@ -126,12 +126,12 @@
     "check:package": "pnpm build && node scripts/check-package.mjs && pnpm dlx publint@0.3.12"
   },
   "devDependencies": {
-    "@stryker-mutator/core": "^9.6.1",
-    "@stryker-mutator/vitest-runner": "^9.6.1",
-    "@types/node": "^22.20.5",
+    "@stryker-mutator/core": "^10.1.1",
+    "@stryker-mutator/vitest-runner": "^10.1.1",
+    "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
-    "@vitest/coverage-v8": "4.1.11",
+    "@vitest/coverage-v8": "5.1.2",
     "fake-indexeddb": "^6.2.5",
     "fast-check": "^4.10.2",
     "mongodb": "^7.7.0",
@@ -140,13 +140,13 @@
     "pg": "^8.23.1",
     "pg-mem": "^3.0.14",
     "playwright-core": "^1.63.0",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.13.1",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
     "ws": "^8.22.0",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
