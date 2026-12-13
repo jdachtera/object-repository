@@ -287,7 +287,5 @@ describe("the IN list the SQL compiler binds", () => {
     });
     expect(compileWhere(inList("n", long).serialize(), mysqlDialect, columns)!.params).toHaveLength(1001);
     expect(compileWhere(inList("n", long.slice(1)).serialize(), postgresDialect, columns)!.params).toHaveLength(1000);
-    // pg-mem (the dialect without collations) binds every value: its `= ANY` over an index finds nothing.
-    expect(postgresDialect.collation!.withoutCollation().anyOf).toBeUndefined();
   });
 });

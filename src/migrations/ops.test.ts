@@ -1,5 +1,5 @@
 /**
- * The op IR: classification, phase decomposition, the legacy aliases, and drift hashing. All pure —
+ * The op IR: classification, phase decomposition, recording, and drift hashing. All pure —
  * no store is involved.
  */
 import { describe, it, expect } from "vitest";
@@ -46,11 +46,6 @@ describe("classification", () => {
   for (const [label, op, expected] of cases) {
     it(`${label} is ${expected}`, () => expect(classify(op)).toBe(expected));
   }
-
-  it("applies a retype whose original type is unstated, rather than withholding it", () => {
-    // The legacy `alterColumnType` alias can't say what the column was, so there is nothing to judge.
-    expect(classify({ kind: "retypeField", model: "M", field: "a", to: "integer" })).toBe("expand");
-  });
 
   it("treats an unrecognised op as destructive", () => {
     // Withholding something harmless is recoverable; running something destructive is not.
@@ -100,45 +95,6 @@ describe("renameField decomposition", () => {
   });
 });
 
-describe("the legacy builder aliases", () => {
-  it("record the same portable ops as their modern spellings", () => {
-    const legacy = record((m) => {
-      m.createTable("User", [{ name: "name", type: "text" }]);
-      m.addColumn("User", "age", "integer");
-      m.dropColumn("User", "old");
-      m.alterColumnType("User", "age", "float");
-      m.createIndex("User", "by_name", ["name"], true);
-      m.dropTable("Stale");
-    });
-
-    expect(legacy).toEqual([
-      { kind: "createModel", model: "User", fields: [{ name: "name", type: "text" }] },
-      { kind: "addField", model: "User", field: "age", type: "integer" },
-      { kind: "dropField", model: "User", field: "old" },
-      // No `from`: the legacy alias never knew the original type, so the widening check can't run
-      // and it simply applies.
-      { kind: "retypeField", model: "User", field: "age", to: "float" },
-      // Named exactly as given: raw SQL may name it later.
-      { kind: "addIndex", model: "User", index: { name: "by_name", fields: [{ path: "name" }], unique: true }, exactName: true },
-      { kind: "dropModel", model: "Stale" }
-    ]);
-  });
-
-  it("keeps the original builder's uuid column type indexable: text, not the LONGTEXT fallback", () => {
-    expect(record((m) => m.addColumn("Order", "userId", "uuid"))).toEqual([{ kind: "addField", model: "Order", field: "userId", type: "text" }]);
-  });
-
-  it("keeps MySQL's index column types, which have nowhere to live on IndexSpec", () => {
-    const [op] = record((m) => m.createIndex("User", "by_email", ["email"], false, { email: "text" }));
-    expect(op).toMatchObject({ kind: "addIndex", columnTypes: { email: "text" } });
-  });
-
-  it("falls back to an opaque type for an unrecognised legacy type tag", () => {
-    const [op] = record((m) => m.addColumn("User", "blob", "varchar(255)"));
-    expect(op).toMatchObject({ kind: "addField", type: "scalar" });
-  });
-});
-
 describe("the recorder covers every op kind", () => {
   it("records each portable spelling verbatim", () => {
     const ops = record((m) => {
@@ -178,11 +134,6 @@ describe("the recorder covers every op kind", () => {
     expect(copy).toMatchObject({ overwrite: false });
   });
 
-  it("maps renameColumn onto the portable rename with an opaque type", () => {
-    expect(record((m) => m.renameColumn("M", "a", "b"))).toEqual([
-      { kind: "renameField", model: "M", from: "a", to: "b", type: "scalar" }
-    ]);
-  });
 });
 
 describe("phaseOps / downOps", () => {

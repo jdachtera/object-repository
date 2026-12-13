@@ -502,9 +502,9 @@ describe("Postgres (real engine)", () => {
     await pool.query(`DROP TABLE IF EXISTS "mig_pg", "_object_repository_migration_log", "_object_repository_schema_state"`);
     const orm = new RepositoryManager({ backend: new PostgresBackend(pool) });
     const migrations = [
-      { name: "m1_create", up: (m: MigrationBuilder) => m.createTable("mig_pg", [{ name: "n", type: "integer" }]) },
-      { name: "m2_addcol", up: (m: MigrationBuilder) => m.addColumn("mig_pg", "label", "text") },
-      { name: "m3_rename", up: (m: MigrationBuilder) => m.renameColumn("mig_pg", "label", "tag") }
+      { name: "m1_create", up: (m: MigrationBuilder) => m.createModel("mig_pg", [{ name: "n", type: "integer" }]) },
+      { name: "m2_addcol", up: (m: MigrationBuilder) => m.addField("mig_pg", "label", "text") },
+      { name: "m3_rename", up: (m: MigrationBuilder) => m.renameField("mig_pg", "label", "tag", "text") }
     ];
     expect((await orm.migrate(migrations)).applied).toEqual(["m1_create", "m2_addcol", "m3_rename"]);
     await orm.raw({ sql: `INSERT INTO "mig_pg" ("uuid", "n", "tag", "_extra") VALUES ($1, $2, $3, $4)`, params: ["r1", 5, "hi", null] });
@@ -656,7 +656,7 @@ describe("MySQL (real engine)", () => {
   beforeAll(async () => {
     try {
       pool = createPool(MYSQL_URL);
-      for (const t of ["int_person_my", "nested_m", "uniq_my", "upsert_my", "mig_my", "types_my", "_object_repository_migrations", "emb_my", "win_my", "cd_my", "dirty_my", "null_my", "longtext_my", "idxtext_my", "prechk_my", "float_my"]) await pool.query(`DROP TABLE IF EXISTS \`${t}\``);
+      for (const t of ["int_person_my", "nested_m", "uniq_my", "upsert_my", "mig_my", "types_my", "emb_my", "win_my", "cd_my", "dirty_my", "null_my", "longtext_my", "idxtext_my", "prechk_my", "float_my"]) await pool.query(`DROP TABLE IF EXISTS \`${t}\``);
     } catch (error) {
       requireLiveDb(error);
       pool = undefined;
@@ -1322,9 +1322,9 @@ describe("MySQL (real engine)", () => {
     await pool.query("DROP TABLE IF EXISTS `mig_my`, `_object_repository_migration_log`, `_object_repository_schema_state`");
     const orm = new RepositoryManager({ backend: new MySqlBackend(pool) });
     const migrations = [
-      { name: "m1_create", up: (m: MigrationBuilder) => m.createTable("mig_my", [{ name: "n", type: "integer" }]) },
-      { name: "m2_addcol", up: (m: MigrationBuilder) => m.addColumn("mig_my", "label", "text") },
-      { name: "m3_rename", up: (m: MigrationBuilder) => m.renameColumn("mig_my", "label", "tag") }
+      { name: "m1_create", up: (m: MigrationBuilder) => m.createModel("mig_my", [{ name: "n", type: "integer" }]) },
+      { name: "m2_addcol", up: (m: MigrationBuilder) => m.addField("mig_my", "label", "text") },
+      { name: "m3_rename", up: (m: MigrationBuilder) => m.renameField("mig_my", "label", "tag", "text") }
     ];
     const report = await orm.migrate(migrations);
     expect(report.applied).toEqual(["m1_create", "m2_addcol", "m3_rename"]);
@@ -1341,7 +1341,7 @@ describe("MySQL (real engine)", () => {
     await pool.query("DROP TABLE IF EXISTS `mig_long_my`, `_object_repository_migration_log`, `_object_repository_schema_state`");
     const orm = new RepositoryManager({ backend: new MySqlBackend(pool) });
     const name = `0042_${"a_rather_descriptive_migration_name_".repeat(3)}`; // well past varchar(64)
-    const migrations = [{ name, up: (m: MigrationBuilder) => m.createTable("mig_long_my", [{ name: "n", type: "integer" }]) }];
+    const migrations = [{ name, up: (m: MigrationBuilder) => m.createModel("mig_long_my", [{ name: "n", type: "integer" }]) }];
     expect((await orm.migrate(migrations)).applied).toEqual([name]);
     expect((await orm.migrate(migrations)).skipped).toEqual([name]);
   });

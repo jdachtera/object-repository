@@ -866,8 +866,7 @@ function indexKeyPath(index: IndexSpec): string | string[] {
  * Whether IndexedDB enforces the index's uniqueness itself. Not for a partial unique index (one with a
  * `where` that does more than test a key field's presence, `uniqueScope`): IndexedDB has no partial
  * index, and a native unique one would refuse the records the predicate leaves out. That one is built
- * non-unique, and `persist` checks its key (`checkUniqueInJs`). An index built unique by an earlier
- * release is rebuilt non-unique on the next open, since its signature differs.
+ * non-unique, and `persist` checks its key (`checkUniqueInJs`).
  */
 function nativeUnique(index: IndexSpec): boolean {
   return !!index.unique && uniqueScope(index) === undefined;

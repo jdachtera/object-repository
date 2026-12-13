@@ -1,13 +1,12 @@
 /**
- * MongoBackend over indexes an earlier deploy or release left in the database (live `mongod`).
+ * MongoBackend over indexes an earlier deploy left in the database (live `mongod`).
  *
  * - A TTL index over `__ttl.<field>` that the model no longer declares (taken out of define(), or its
  *   field renamed) keeps deleting documents by that copy. Registration keeps the copy in step, reports
  *   the index through onProvisionError with the dropIndex to run, and lets writes go on; a migration's
  *   dropIndex and renameField take the copy away.
- * - A unique index a previous release built under the same name with another partial filter (the bare
- *   `where`, or none at all) doesn't make ready() reject or writes fail. It is kept, still enforcing
- *   uniqueness, and reported with the dropIndex that rebuilds it as declared.
+ * - A unique index already there under the same name with another definition fails closed: ready()
+ *   rejects and writes fail.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { MongoClient, type Db } from "mongodb";
@@ -114,52 +113,7 @@ describe("MongoBackend: a TTL index the model no longer declares", () => {
   });
 });
 
-describe("MongoBackend: a unique index the previous release built", () => {
-  it("keeps a unique `where` index built with the bare filter: ready() resolves, writes go on, uniqueness holds", async (ctx) => {
-    if (!db) return ctx.skip();
-    // What the previous release built: partialFilterExpression = the compiled `where`, no key filter.
-    await db.collection("zzuq_posts").createIndex({ slug: 1 }, { name: "pub_slug", unique: true, partialFilterExpression: { status: { $eq: "publish" } } });
-    await db.collection("zzuq_posts").insertOne({ uuid: "a", slug: "hello", status: "publish" });
-    const errors: unknown[] = [];
-    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
-    const posts = orm.define({
-      name: "zzuq_posts",
-      properties: { slug: text(), status: text() },
-      indexes: [{ name: "pub_slug", fields: ["slug"], unique: true, where: eq("status", "publish") }]
-    });
-    await expect(orm.ready()).resolves.toBeUndefined();
-    expect(messages(errors)).toEqual([expect.stringMatching(/unique index "pub_slug" on "zzuq_posts".*db\.zzuq_posts\.dropIndex\("pub_slug"\)/s)]);
-
-    posts.save(posts.createInstance({ uuid: "d", slug: "draft-1", status: "draft" }));
-    await posts.persist();
-    posts.save(posts.createInstance({ uuid: "dup", slug: "hello", status: "publish" }));
-    await expect(posts.persist()).rejects.toThrow();
-    expect(Object.keys(await raw(db, "zzuq_posts")).sort()).toEqual(["a", "d"]);
-  });
-
-  it("keeps a plain unique index built before the key filter existed", async (ctx) => {
-    if (!db) return ctx.skip();
-    await db.collection("zzuq_users").createIndex({ email: 1 }, { name: "email_u", unique: true });
-    const errors: unknown[] = [];
-    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => errors.push(error) });
-    const users = orm.define({ name: "zzuq_users", properties: { email: text() }, indexes: [{ name: "email_u", fields: ["email"], unique: true }] });
-    await expect(orm.ready()).resolves.toBeUndefined();
-    expect(messages(errors)).toEqual([expect.stringMatching(/db\.zzuq_users\.dropIndex\("email_u"\)/)]);
-    users.save(users.createInstance({ uuid: "u1", email: "a@x" }));
-    await users.persist();
-    users.save(users.createInstance({ uuid: "u2", email: "a@x" }));
-    await expect(users.persist()).rejects.toThrow();
-
-    // Dropped as reported, the next registration builds it as declared, and nothing more is reported.
-    await db.collection("zzuq_users").dropIndex("email_u");
-    const later: unknown[] = [];
-    const next = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: (_model, error) => later.push(error) });
-    next.define({ name: "zzuq_users", properties: { email: text() }, indexes: [{ name: "email_u", fields: ["email"], unique: true }] });
-    await next.ready();
-    expect(later).toEqual([]);
-    expect((await db.collection("zzuq_users").listIndexes().toArray()).find((ix) => ix.name === "email_u")!.partialFilterExpression).toBeDefined();
-  });
-
+describe("MongoBackend: a unique index of the same name already there", () => {
   it("still fails closed on a unique index of that name over other fields", async (ctx) => {
     if (!db) return ctx.skip();
     await db.collection("zzuq_other").createIndex({ handle: 1 }, { name: "email_u", unique: true });

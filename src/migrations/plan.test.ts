@@ -232,18 +232,4 @@ describe("plan refuses whatever run refuses", () => {
     });
     expect(released.steps.filter((step) => step.status === "pending").map((step) => step.op.kind)).toEqual(["renameField"]);
   });
-
-  it("sees legacy history as adopted without writing it", async () => {
-    const backend = await seeded();
-    const withLegacy = Object.assign(backend, { legacyMigrationNames: async () => ["0001_old"] });
-    const plan = await planMigrations(withLegacy, [
-      { name: "0001_old", up: (m) => m.dropField("User", "name") }
-    ], { models });
-    expect(plan.steps.every((step) => step.status === "applied")).toBe(true);
-    const log = await backend.query(
-      { model: "_object_repository_migration_log", where: { type: "all" }, order: [], paging: { start: 0 } },
-      ctx
-    );
-    expect(log).toEqual([]);
-  });
 });

@@ -160,7 +160,7 @@ async function applyAll(
   const { now, journal } = options;
   const state = await resolveVersions(journal, options);
 
-  const rows = indexRows(await adoptLegacyHistory(backend, journal, now));
+  const rows = indexRows(await journal.load());
   const { decisions, blockers } = await evaluateMigrations(
     migrations,
     rows,
@@ -266,10 +266,7 @@ export async function rollbackMigrations(
  * would revert an *older* migration instead, underneath a newer one that may depend on it.
  */
 async function rollbackAll(backend: Backend, migrations: Migration[], count: number, options: Running): Promise<MigrationReport> {
-  const { journal } = options;
-  // A store upgraded from the SQL-only mechanism may have its history only in the legacy table: adopt
-  // it first, as a run does, or a rollback before the first run would find nothing and do nothing.
-  const rows = await adoptLegacyHistory(backend, journal, options.now);
+  const rows = await options.journal.load();
   const report: MigrationReport = { applied: [], skipped: [], expanded: [], contracted: [], deferred: [], releasable: [] };
   const byName = new Map(migrations.map((migration) => [migration.name, migration]));
   const position = new Map(migrations.map((migration, index) => [migration.name, index]));
@@ -284,7 +281,7 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
 
   const blockers: MigrationBlocker[] = [];
   for (const target of targets) {
-    const refusal = rollbackRefusal(target, byName.get(target.name), rows, options);
+    const refusal = rollbackRefusal(target, byName.get(target.name), rows);
     if (refusal) blockers.push({ code: "ROLLBACK_REFUSED", migration: target.name, message: refusal });
   }
   if (blockers.length) throw new MigrationBlockedError(blockers);
@@ -316,17 +313,11 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
 function rollbackRefusal(
   expand: JournalRow,
   migration: Migration | undefined,
-  rows: JournalRow[],
-  options: RunnerOptions
+  rows: JournalRow[]
 ): string | null {
   const name = JSON.stringify(expand.name);
   if (!migration) return `${name} is the most recently applied migration but is not declared, so its \`down\` is unknown.`;
   if (!migration.down) return `${name} declares no \`down\`.`;
-  if (!expand.opsHash && !expand.ops.length && !options.rollbackAdopted) {
-    // Adopted from an earlier tracking table: no record of what it did, nor of when relative to its
-    // neighbours. Its `down` may undo far more than intended (dropping the table it created).
-    return `${name} was adopted from the legacy tracking table, so what it did isn't recorded. Pass \`rollbackAdopted: true\` to run its \`down\` anyway.`;
-  }
   const contract = rows.find((row) => row.name === expand.name && row.phase === "contract");
   if (contract?.status === "pending" && contract.ops.length) {
     // Mid-window, the legacy field is the authoritative copy: a `down` reversing the rename would
@@ -339,70 +330,6 @@ function rollbackRefusal(
     return `${name} destroyed data its \`down\` can't restore.`;
   }
   return null;
-}
-
-/**
- * Adopt an earlier mechanism's history into the journal, once, before anything is planned.
- *
- * A database migrated under the original SQL-only tracking table has a populated
- * `_object_repository_migrations` the portable journal has never seen. Left alone, the first run under
- * the new mechanism would consider every historical migration pending and re-apply it — against live
- * data. Each adopted name is recorded as **both** phases applied, because it ran under pre-gate
- * semantics where `up()` executed in full, and with an empty hash so it is exempt from drift checks
- * (there is no record of what its ops were).
- */
-async function adoptLegacyHistory(
-  backend: Backend,
-  journal: MigrationJournal,
-  now: () => number
-): Promise<JournalRow[]> {
-  const { rows, adopted } = await readHistory(backend, journal, now);
-  if (adopted) for (const entry of rows) await journal.write(entry);
-  return rows;
-}
-
-/**
- * The journal's rows, or — for a store that has none yet — the rows adopting its legacy history
- * would write. Reads only, so `plan()` sees exactly what a run would.
- */
-export async function readHistory(
-  backend: Backend,
-  journal: MigrationJournal,
-  now: () => number
-): Promise<{ rows: JournalRow[]; adopted: boolean }> {
-  const existing = await journal.load();
-  if (existing.length > 0) return { rows: existing, adopted: false };
-
-  const lowering = backend as Partial<{ legacyMigrationNames(): Promise<string[]> }>;
-  if (typeof lowering.legacyMigrationNames !== "function") return { rows: existing, adopted: false };
-
-  let names: string[];
-  try {
-    names = await lowering.legacyMigrationNames();
-  } catch {
-    return { rows: existing, adopted: false }; // no legacy table, or it isn't readable — a greenfield store, then
-  }
-  if (!names.length) return { rows: existing, adopted: false };
-
-  // Stamped in the legacy table's own order, one millisecond apart, so the history keeps its sequence:
-  // a single shared stamp would leave "most recent" to chance.
-  const adopted: JournalRow[] = [];
-  const base = now();
-  names.forEach((name, index) => {
-    for (const phase of ["expand", "contract"] as const) {
-      adopted.push({
-        name,
-        phase,
-        status: "applied",
-        version: 0, // predates gating
-        ops: [],
-        opsHash: "", // unknown, so never reported as drift
-        cursor: null,
-        appliedAt: base - names.length + index
-      });
-    }
-  });
-  return { rows: adopted, adopted: true };
 }
 
 /** The runner's options once resolved, plus the lease it holds. */

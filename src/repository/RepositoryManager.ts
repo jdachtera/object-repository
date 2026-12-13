@@ -701,8 +701,8 @@ export class RepositoryManager {
    * Revert exactly the `count` most recently applied migrations (default 1), newest first.
    *
    * Refuses the whole rollback, before anything runs, if one of them can't be reverted safely: no
-   * `down`, a compatibility window still open, data destroyed that `down` cannot restore, or history
-   * adopted from the legacy table (unless `rollbackAdopted`). See docs/MIGRATIONS.md.
+   * `down`, a compatibility window still open, or data destroyed that `down` cannot restore. See
+   * docs/MIGRATIONS.md.
    */
   async rollback(migrations: Migration[], count = 1, options: MigrateOptions = {}): Promise<MigrationReport> {
     return this.migrating("rollback()", () => this.rollbackNow(migrations, count, options));

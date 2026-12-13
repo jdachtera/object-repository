@@ -92,7 +92,7 @@ export interface OpResult {
  */
 export function reappliesSafely(op: MigrationOp): boolean {
   if (op.kind === "transform") return false;
-  if (op.kind === "retypeField") return !(op.to === "json" && op.from !== undefined && op.from !== "json");
+  if (op.kind === "retypeField") return !(op.to === "json" && op.from !== "json");
   return true;
 }
 

@@ -448,12 +448,12 @@ describe("MongoBackend (round-trip against an in-memory Mongo evaluator)", () =>
     });
   });
 
-  it("keeps a unique index a database already has under the same name with other options", async () => {
+  it("fails closed on a unique index a database already has under the same name with other options", async () => {
     const db = new FakeDb();
     const collection = db.collection("Doc") as FakeCollection;
     collection.createIndex = async () => Promise.reject(Object.assign(new Error("Index already exists with different options"), { code: 85 }));
     const backend = new MongoBackend(db);
-    await expect(backend.registerModel("Doc", [{ name: "email", fields: [{ path: "email" }], unique: true }])).resolves.toBeUndefined();
+    await expect(backend.registerModel("Doc", [{ name: "email", fields: [{ path: "email" }], unique: true }])).rejects.toThrow("different options");
     collection.createIndex = async () => Promise.reject(Object.assign(new Error("disk full"), { code: 14031 }));
     await expect(backend.registerModel("Doc", [{ name: "email2", fields: [{ path: "email" }], unique: true }])).rejects.toThrow("disk full");
   });

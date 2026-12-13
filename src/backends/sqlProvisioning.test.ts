@@ -115,7 +115,7 @@ onEveryEngine(engines, "an index name longer than the engine keeps is built, and
     indexes: [
       // Redmine's: `prv_issue_relations_` + this is 74 characters, past MySQL's 64 and Postgres's 63.
       { name: "index_issue_relations_on_issue_from_id_and_issue_to_id", fields: ["issue_from_id", "issue_to_id"], unique: true },
-      // The same first 63 characters, Postgres's whole name for both before.
+      // The same first 63 characters as the one above.
       { name: "index_issue_relations_on_issue_from_id_and_relation_type", fields: ["issue_from_id", "relation_type"], unique: true }
     ]
   });
@@ -162,38 +162,6 @@ for (const name of ["Postgres", "MySQL"]) {
     expect(await indexes()).toEqual([]);
   });
 }
-
-it("live Postgres keeps using an index an earlier release built under its first 63 characters", async (context) => {
-  const backend = await open("Postgres", () => context.skip());
-  const declared = "index_issue_relations_on_issue_from_id_and_issue_to_id";
-  const legacy = `prv_legacy_${declared}`.slice(0, 63);
-  const v1 = new RepositoryManager({ backend });
-  v1.define({ name: "prv_legacy", properties: { from: integer(), to: integer() } });
-  await v1.ready();
-  await raw(backend, `CREATE UNIQUE INDEX "${legacy}" ON "prv_legacy" ("from", "to")`);
-  const orm = new RepositoryManager({ backend });
-  const rows = orm.define({
-    name: "prv_legacy",
-    properties: { from: integer(), to: integer() },
-    indexes: [{ name: declared, fields: ["from", "to"], unique: true }]
-  });
-  await orm.ready();
-  const indexes = async () =>
-    (await raw(backend, "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'prv_legacy' AND indexname <> 'prv_legacy_pkey'")).map((row) =>
-      String(row.name)
-    );
-  expect(await indexes()).toEqual([legacy]); // not built a second time under the new name
-  rows.save(rows.createInstance({ uuid: "1", from: 1, to: 2 }));
-  await rows.persist();
-  expect(
-    await outcome(async () => {
-      rows.save(rows.createInstance({ uuid: "2", from: 1, to: 2 }));
-      await rows.persist();
-    })
-  ).toBe("refused");
-  await orm.migrate([{ name: "prv_legacy_drop", up: (m) => m.dropIndex("prv_legacy", declared) }]);
-  expect(await indexes()).toEqual([]);
-});
 
 // ─── failures are reported ───────────────────────────────────────────────────────────────────────
 

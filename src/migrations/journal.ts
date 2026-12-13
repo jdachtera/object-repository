@@ -12,8 +12,7 @@
  * disagree, and nothing to garbage-collect when the gate moves.
  *
  * `BackendJournal` writes reserved models through the plain `Backend` seam, so it works on every store
- * including the schemaless ones; on SQL the reserved models are ordinary columnar tables. The upgrade
- * path for an already-deployed SQL tracking table is `legacyMigrationNames` plus the runner's adoption.
+ * including the schemaless ones; on SQL the reserved models are ordinary columnar tables.
  */
 import type { Backend } from "../core/Backend.ts";
 import { isLeasing, isModelProbing, isSchemaAware } from "../core/Backend.ts";
@@ -40,7 +39,7 @@ export interface JournalRow {
   name: string;
   phase: Phase;
   status: "applied" | "pending";
-  /** The migration's declared `schemaVersion`; `0` marks a row that predates gating. */
+  /** The migration's declared `schemaVersion`; `0` for an ungated one. */
   version: number;
   /** The ops still owed — populated only on a pending contract row. */
   ops: MigrationOp[];

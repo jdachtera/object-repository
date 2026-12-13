@@ -44,7 +44,6 @@ import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_
 import {
   encodeValue,
   fieldTypeOfColumn,
-  legacyIndexName,
   mysqlHash,
   mysqlIndexColumns,
   mysqlPrefixLength,
@@ -148,9 +147,6 @@ export interface ScanEvent {
   /** Rows read from the store. */
   rows: number;
 }
-
-/** The tracking table of the SQL-only migration flow 2.x shipped; the portable runner adopts what it recorded. */
-const LEGACY_MIGRATIONS_TABLE = "_object_repository_migrations";
 
 export class SqlBackend
   implements
@@ -540,32 +536,19 @@ export class SqlBackend
       .filter((field) => field.name !== "uuid" && field.name !== OVERFLOW_COLUMN);
   }
 
-  /** Whether `name` is the physical name of a declared index of the model other than `declared`. */
-  private isOtherIndexName(model: string, declared: string, name: string): boolean {
-    return (this.indexes.get(model) ?? []).some(
-      (other) => other.name !== declared && physicalIndexName(model, other.name, this.dialect.maxIdentifierLength) === name
-    );
-  }
-
   /**
    * Drop a model's index by its declared name. Provisioning names it `<model>_<name>` (shortened with a
-   * hash where that is too long; an earlier release left a long one under Postgres's 63-character cut);
-   * an index made by the deprecated SQL-only migration builder carries the bare name. Look up which this
-   * table actually has, so neither a legacy index is missed nor another table's same-named index dropped.
+   * hash where that is too long), so another table's same-named index is never dropped.
    */
   private async dropIndexNamed(model: string, declared: string): Promise<{ rows: number }> {
     const physical = physicalIndexName(model, declared, this.dialect.maxIdentifierLength);
-    const names = await this.indexNames(model);
-    // A legacy name that is another declared index's whole physical name is that index's, not this one's.
-    const legacy = legacyIndexName(model, declared, this.dialect);
-    const legacyName = legacy !== null && this.isOtherIndexName(model, declared, legacy) ? null : legacy;
     // No index catalog to ask (an in-process stand-in): drop the provisioned name if it exists.
-    const target = names ? ([physical, legacyName, declared].find((name) => name !== null && names.has(name)) ?? null) : physical;
-    if (target !== null) {
+    const names = await this.indexNames(model);
+    if (!names || names.has(physical)) {
       try {
-        await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, target)), []);
+        await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, physical)), []);
       } catch (error) {
-        if (!alreadyInTargetState({ kind: "dropIndex", model, index: target }, error)) throw error;
+        if (!alreadyInTargetState({ kind: "dropIndex", model, index: physical }, error)) throw error;
       }
     }
     const fields = this.indexes.get(model);
@@ -604,25 +587,6 @@ export class SqlBackend
       this.dialect.finalize(`DELETE FROM ${this.dialect.ref(model)} WHERE ${uuid} = ? AND ${ownerCol} = ?`),
       [key, owner]
     );
-  }
-
-  /**
-   * Migration names recorded in the deprecated SQL-only tracking table.
-   *
-   * A database migrated by that flow has a populated `_object_repository_migrations` that the portable
-   * journal knows nothing about. Without adopting those names, the portable runner would consider
-   * every one of those migrations pending and re-apply it against live data.
-   */
-  async legacyMigrationNames(): Promise<string[]> {
-    const probe = this.dialect.columnsQuery(LEGACY_MIGRATIONS_TABLE);
-    const columns = await this.exec.run(probe.sql, probe.params);
-    if (columns.length === 0) return [];
-    const rows = await this.exec.run(
-      // In the order they were applied: adoption keeps that order, which is what `rollback` walks.
-      `SELECT ${this.dialect.column("name")} AS name FROM ${this.dialect.ref(LEGACY_MIGRATIONS_TABLE)} ORDER BY ${this.dialect.column("applied_at")}, ${this.dialect.column("name")}`,
-      []
-    );
-    return rows.map((row) => String(row.name));
   }
 
   /**
@@ -1372,7 +1336,6 @@ export class SqlBackend
     }
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];
-    let existing: Promise<Set<string> | null> | undefined;
     for (const index of indexes) {
       if (index.text || index.ttlSeconds !== undefined) continue; // TTL and text indexes are Mongo's
       const keys = indexKeys(index, types, present);
@@ -1393,17 +1356,6 @@ export class SqlBackend
       // A partial unique index's predicate, values inlined. One with no SQL form throws here — outside the
       // catch below — rather than build a full unique index that refuses the rows it leaves out.
       const where = partialIndexWhere(model, index, this.dialect, types);
-      const legacy = legacyIndexName(model, index.name, this.dialect);
-      // (Nor where `legacy` is another declared index's whole physical name: that index is built under it.)
-      if (legacy !== null && !this.isOtherIndexName(model, index.name, legacy) && indexes.filter((other) => legacyIndexName(model, other.name, this.dialect) === legacy).length === 1) {
-        // Postgres cuts an over-long index name to its first 63 characters; an index under that name is
-        // this one, built by an earlier release that didn't shorten names itself. Building it again under
-        // the new name would lock the table for a second copy. (Not where another index was cut to the
-        // same name: whose it is is unclear, and the second was never built.)
-        existing ??= this.indexNames(model);
-        const names = await existing;
-        if (names?.has(legacy) && !names.has(name)) continue;
-      }
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
       const create = this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
       // Two processes building the same index at once: Postgres can fail the second

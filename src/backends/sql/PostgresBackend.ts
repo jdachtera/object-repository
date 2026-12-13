@@ -12,9 +12,8 @@
  * reference as the fallback for ops the compiler doesn't yet emit.
  *
  * Text-backed columns are created `COLLATE "C"`, so text sorts and range-compares by code point, as on
- * every other backend, whatever the database's default collation. A table created by an earlier
- * release keeps its columns' collation until it is altered (see the upgrade notes). Tables are looked
- * up in `current_schema()`, where an unqualified `CREATE TABLE` puts them.
+ * every other backend, whatever the database's default collation. Tables are looked up in
+ * `current_schema()`, where an unqualified `CREATE TABLE` puts them.
  */
 import { SqlBackend, type SqlBackendOptions, type SqlExecutor } from "./SqlBackend.ts";
 import { postgresDialect } from "./dialect.ts";

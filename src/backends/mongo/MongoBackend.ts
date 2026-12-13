@@ -91,8 +91,8 @@ export interface MongoCollection {
   dropIndex?(name: string): Promise<unknown>;
   /**
    * The indexes the collection has (the driver's `listIndexes`). Registration reads them to find what an
-   * earlier deploy or release left — a TTL index the model no longer declares, a unique index built with
-   * an older filter. Without it those go unnoticed.
+   * earlier deploy left — a TTL index the model no longer declares, an index redefined under the same
+   * name. Without it those go unnoticed.
    */
   listIndexes?(): MongoCursor;
 }
@@ -231,7 +231,6 @@ interface ListedIndex {
   name?: string;
   key?: Record<string, unknown>;
   unique?: boolean;
-  sparse?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
 }
@@ -463,7 +462,7 @@ export class MongoBackend
     } finally {
       this.registering.delete(model);
     }
-    // Provisioned, and its writes go on; what an earlier deploy or release left is the operator's to drop.
+    // Provisioned, and its writes go on; what an earlier deploy left is the operator's to drop.
     const notices = this.provisionNotices.get(model);
     if (notices?.length) throw new ProvisionWarning(model, notices.join("\n"));
   }
@@ -558,22 +557,6 @@ export class MongoBackend
   }
 
   /**
-   * Whether `found`, the index of `index`'s name already there, is the unique index an earlier release
-   * built for it: the same key, unique, with the filter that release gave it — the bare `where` (without
-   * the key filter), or for a plain unique index none at all. It enforces the same uniqueness,
-   * only stricter about a missing or null key, so it is kept rather than fail every write.
-   */
-  private earlierUnique(model: string, index: IndexSpec, keys: Record<string, unknown>, found: ListedIndex | undefined): boolean {
-    if (!found || !index.unique || index.text || index.ttlSeconds !== undefined) return false;
-    if (found.unique !== true || Boolean(found.sparse) !== Boolean(index.sparse) || !sameValue(found.key, keys)) return false;
-    const filter = found.partialFilterExpression;
-    if (!index.where) return filter === undefined;
-    if (filter === undefined) return false;
-    const identity = this.identityFor(model);
-    return sameValue(filter, this.filter(model, index.where)) || sameValue(filter, compilePartialFilter(index.where, identity, model, index.name));
-  }
-
-  /**
    * Build the indexes for a model. Awaited rather than fire-and-forget: a `createIndex` that fails —
    * a unique index over already-duplicate data, most often — would otherwise surface as an unhandled
    * rejection with nothing tying it back to the model. Every index is checked before any is built,
@@ -592,14 +575,9 @@ export class MongoBackend
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
-      planned.map(({ index, keys, options, keyFilter }) =>
+      planned.map(({ index, keys, options }) =>
         collection.createIndex(keys, options).catch(async (error: unknown) => {
           const code = (error as { code?: number }).code;
-          // A unique index an earlier release built under the same name with another filter: the bare
-          // `where` without the key filter, or none at all. Mongo refuses
-          // to build it again with other options — IndexOptionsConflict (85) or, for another partial
-          // filter, IndexKeySpecsConflict (86). Keep the one there: it still enforces the uniqueness, only
-          // stricter about a missing or null key until it is rebuilt, which the operator is told how to do.
           // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
           // expireAfterSeconds in place, for a unique index as for a plain one.
           if (code === 85 && index.ttlSeconds !== undefined && typeof this.db.command === "function") {
@@ -619,24 +597,6 @@ export class MongoBackend
               }
             }
           }
-          if ((code === 85 || code === 86) && index.unique) {
-            if (typeof collection.listIndexes !== "function") {
-              if (code === 85 && keyFilter) return undefined; // can't look: the shape this always kept
-            } else {
-              existing ??= this.listIndexes(model);
-              const found = (await existing).find((candidate) => candidate.name === index.name);
-              if (this.earlierUnique(model, index, keys, found)) {
-                notices.push(
-                  `The unique index "${index.name}" on "${model}" was built by an earlier release with ` +
-                    (found!.partialFilterExpression ? `the partial filter ${JSON.stringify(found!.partialFilterExpression)}` : "no partial filter") +
-                    `. It is kept and still enforces uniqueness, but it also refuses a second record whose key is missing or null` +
-                    `${index.where ? " within its where" : ""}, which the declared index allows. To rebuild it as declared, drop it ` +
-                    `(db.${model}.dropIndex("${index.name}")) and register the model again, or run a migration that drops and adds the index.`
-                );
-                return undefined;
-              }
-            }
-          }
           // An index without a constraint (a plain or TTL index) whose definition changed under the same
           // name: Mongo won't build it again. Nothing it holds back is a write's correctness, so writes go
           // on, and the operator is told how to rebuild it (`ProvisionWarning`). Failing closed here
@@ -644,12 +604,9 @@ export class MongoBackend
           if ((code === 85 || code === 86) && !index.unique) {
             existing ??= this.listIndexes(model);
             const found = (await existing).find((candidate) => candidate.name === index.name);
-            const path = index.fields[0]!.path;
             notices.push(
               `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
-                (code === 86 && index.ttlSeconds !== undefined
-                  ? ` — the one an earlier release built over "${path}" itself, whose epoch-ms numbers Mongo's TTL monitor never expires, most likely`
-                  : ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})`) +
+                ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})` +
                 `. Writes go on; the old index stays until it is dropped: db.${model}.dropIndex("${index.name}"), then register the model again.`
             );
             return undefined;
@@ -660,15 +617,12 @@ export class MongoBackend
     );
   }
 
-  /**
-   * One index as `createIndex` takes it, or the reason this backend refuses it. `keyFilter` is set when
-   * the partial filter includes the non-null key filter a unique index gets (see below).
-   */
+  /** One index as `createIndex` takes it, or the reason this backend refuses it. */
   private planIndex(
     model: string,
     index: IndexSpec,
     types: ReadonlyMap<string, string>
-  ): { keys: Record<string, unknown>; options: Record<string, unknown>; keyFilter: boolean } {
+  ): { keys: Record<string, unknown>; options: Record<string, unknown> } {
     const identity = this.identityFor(model);
     if (index.ttlSeconds !== undefined) {
       const type = index.fields.length === 1 ? types.get(index.fields[0]!.path) : undefined;
@@ -707,7 +661,7 @@ export class MongoBackend
     if (where && keyed) options.partialFilterExpression = { $and: [where, present] };
     else if (where) options.partialFilterExpression = where;
     else if (present) options.partialFilterExpression = present;
-    return { keys, options, keyFilter: present !== undefined && (!where || keyed) };
+    return { keys, options };
   }
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {

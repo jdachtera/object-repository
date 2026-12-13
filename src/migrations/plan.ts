@@ -9,7 +9,7 @@ import { isMigrationLowering, migrationTarget } from "../core/Backend.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { BackendJournal, indexRows, rowId } from "./journal.ts";
 import { evaluateMigrations } from "./evaluate.ts";
-import { assertUniqueNames, checkVersions, readHistory, type RunnerOptions } from "./run.ts";
+import { assertUniqueNames, checkVersions, type RunnerOptions } from "./run.ts";
 import type {
   DeferredContract,
   Migration,
@@ -31,7 +31,7 @@ export async function planMigrations(
   const stored = await journal.readSchemaState();
   const versions = checkVersions(stored, options);
   const minSupported = versions.minSupportedSchemaVersion;
-  const { rows } = await readHistory(backend, journal, options.now ?? Date.now);
+  const rows = await journal.load();
 
   // The very evaluation a run performs, so a clean plan is a run that won't be refused.
   const evaluation = await evaluateMigrations(migrations, indexRows(rows), minSupported, options.applyContracts ?? false);

@@ -115,9 +115,7 @@ export function lowerToSql(
       // executor then registers the model with the index, and provisioning keys a unique one on the
       // field's JSON value (a non-unique one is left out).
       if (!paths.every((path) => path === "uuid" || present.has(path))) return null;
-      const types = op.columnTypes ? new Map(Object.entries(op.columnTypes)) : columnTypes;
-      const name = op.exactName ? op.index.name : physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength);
-      return [createIndex(op.model, name, op.index, paths, types)];
+      return [createIndex(op.model, physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength), op.index, paths, columnTypes)];
     }
 
     case "dropIndex":
@@ -174,7 +172,6 @@ function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect:
   const table = dialect.ref(op.model);
   const column = dialect.column(op.field);
 
-  if (op.from === undefined) return [alter(op.to)]; // no `from` (the older op form): a bare ALTER, values untouched
   if (op.from === op.to) return [];
   if (op.from === "integer" && op.to === "float") return [alter("float")];
 

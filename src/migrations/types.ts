@@ -72,27 +72,11 @@ export type MigrationOp =
       fromType?: StoredType;
     }
   | { kind: "renameField"; model: string; from: string; to: string; type: StoredType }
-  // `from` is optional because the legacy `alterColumnType` alias cannot state it — it only ever knew
-  // the target type. Without it the widening check can't run, so such a retype keeps the legacy
-  // behaviour of simply applying; the modern `retypeField` requires `from` and is checked.
-  | { kind: "retypeField"; model: string; field: string; from?: StoredType; to: StoredType }
+  | { kind: "retypeField"; model: string; field: string; from: StoredType; to: StoredType }
   // `phase` is the author's claim about what the transform does. Absent means `contract`: a transform
   // can delete a record or overwrite a value, and nothing short of running it can tell which it does.
   | { kind: "transform"; model: string; transform: string; fields: string[]; where?: ExpressionNode; phase?: Phase }
-  // `columnTypes` rides alongside rather than inside `IndexSpec`: it exists only so MySQL can add a
-  // key-length prefix to a TEXT-backed column, which no other store has an opinion about.
-  | {
-      kind: "addIndex";
-      model: string;
-      index: IndexSpec;
-      columnTypes?: Record<string, string>;
-      /**
-       * Create the index under `index.name` exactly, rather than scoped to its table as provisioning
-       * names it. Set by the legacy `createIndex` alias, whose raw-SQL callers name the index in later
-       * statements (`DROP INDEX by_email`).
-       */
-      exactName?: true;
-    }
+  | { kind: "addIndex"; model: string; index: IndexSpec }
   | { kind: "dropIndex"; model: string; index: string }
   | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase };
 
@@ -138,18 +122,6 @@ export interface MigrationBuilder {
   transform(model: string, transformId: string, fields: string[], where?: Expression, options?: { phase?: Phase }): void;
   /** Engine-specific escape hatch. Runs where it can, throws elsewhere. Defaults to the expand phase. */
   sql(statement: string, params?: JsonValue[], options?: { phase?: Phase }): void;
-
-  // --- retained aliases ----------------------------------------------------------------------
-  // Kept so migrations written against the SQL-only builder compile, and an ungated one emits the
-  // same DDL that builder did.
-  createTable(model: string, fields: FieldSpec[]): void;
-  dropTable(model: string): void;
-  addColumn(model: string, name: string, type: string): void;
-  dropColumn(model: string, name: string): void;
-  renameColumn(model: string, from: string, to: string): void;
-  alterColumnType(model: string, name: string, type: string): void;
-  createIndex(model: string, name: string, columns: string[], unique?: boolean, columnTypes?: Record<string, string>): void;
-  dropIndex(model: string, name: string): void;
 }
 
 /** One ordered schema change. `name` is unique; array position is the order. */
@@ -174,11 +146,6 @@ export interface MigrateOptions {
    * expands, so a deploy never destroys data unless the operator asks for it.
    */
   applyContracts?: boolean;
-  /**
-   * Let `rollback()` run the `down` of a migration adopted from the legacy tracking table, whose
-   * effect isn't recorded. Off by default: its `down` may undo far more than the operator expects.
-   */
-  rollbackAdopted?: boolean;
   /**
    * Skip the migration lease that stops two replicas migrating at once. Only for a caller that
    * already guarantees a single runner (a dedicated deploy step); leaving it on is the safe default.
