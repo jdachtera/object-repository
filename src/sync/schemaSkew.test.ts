@@ -1,9 +1,9 @@
 /**
  * Schema skew on the sync path.
  *
- * This is the failure that used to be silent: a client months out of date pulled records in a shape it
- * could not interpret and pushed records the server no longer understood, and nothing anywhere said
- * so. Sync writes land below the Repository, so there is no validation to catch it either.
+ * Without a check, a client months out of date would pull records in a shape it cannot interpret and
+ * push records the server no longer understands, silently. Sync writes land below the Repository, so
+ * no validation catches it either.
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";

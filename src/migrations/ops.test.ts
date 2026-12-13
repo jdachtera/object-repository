@@ -116,9 +116,9 @@ describe("the legacy builder aliases", () => {
       { kind: "addField", model: "User", field: "age", type: "integer" },
       { kind: "dropField", model: "User", field: "old" },
       // No `from`: the legacy alias never knew the original type, so the widening check can't run
-      // and it keeps its historical behaviour of simply applying.
+      // and it simply applies.
       { kind: "retypeField", model: "User", field: "age", to: "float" },
-      // Named exactly as given, as the original builder did: raw SQL may name it later.
+      // Named exactly as given: raw SQL may name it later.
       { kind: "addIndex", model: "User", index: { name: "by_name", fields: [{ path: "name" }], unique: true }, exactName: true },
       { kind: "dropModel", model: "Stale" }
     ]);

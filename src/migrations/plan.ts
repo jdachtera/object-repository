@@ -1,6 +1,5 @@
 /**
- * The dry run: what `migrate` would do, and — the question that actually matters before a deploy —
- * what `applyContracts` would destroy right now.
+ * The dry run: what `migrate` would do, and what `applyContracts` would destroy right now.
  *
  * Reads the journal and the declared migrations, executes nothing, and writes nothing. Safe to run
  * against production, and cheap enough to belong in CI as the "what does this deploy touch?" gate.

@@ -2,7 +2,7 @@
  * A RemoteBackend reports its own writes from the persist reply, before `persist()` resolves, whether its
  * change feed is open, refused or not served — over HttpTransport, `subscribe` returns a handle either way,
  * and an SSE feed delivers on its own channel after `persist()` has resolved. The feed's echo of the same
- * write is skipped, so a listener sees it once; another client's write still comes through (R7).
+ * write is skipped, so a listener sees it once; another client's write still comes through.
  */
 import { describe, it, expect } from "vitest";
 import { createServer, type Server, type RequestListener } from "node:http";

@@ -1,9 +1,9 @@
 /**
  * A SyncBackend rolls back what a transaction queued through it.
  *
- * It had no `discardPending`, so `orm.transaction` had no way to drop the writes its callback queued
- * through the outer repositories: they — and their outbox entries — sat in the local store's queue
- * until the next `persist()`, which stored them and replicated them to every peer.
+ * `orm.transaction` drops the writes its callback queued through the outer repositories with
+ * `discardPending`. Without it they, and their outbox entries, would sit in the local store's queue
+ * until the next `persist()`, which would store them and replicate them to every peer.
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";

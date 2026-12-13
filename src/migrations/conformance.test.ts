@@ -2,17 +2,14 @@
  * Cross-backend conformance: every backend must produce **the same record set** as the in-memory
  * reference for every migration operation.
  *
- * This is the test that makes the portability claim real. A backend may realize an operation natively
- * (SQL turns a rename into metadata-only DDL) or fall back to the shared row-rewriting executor —
- * either way the observable outcome has to be identical, or the abstraction is a lie. It is also the
- * regression net for the failure that motivated this whole subsystem: a migration that quietly did
- * nothing at all on a store with no DDL.
+ * A backend may realize an operation natively (SQL turns a rename into metadata-only DDL) or fall back
+ * to the shared row-rewriting executor; either way the observable outcome must be identical. This also
+ * catches a migration that quietly does nothing on a store with no DDL.
  *
  * The real engines — PostgreSQL, MySQL and `mongod` — run whenever one is reachable (`PG_URL`,
  * `MYSQL_URL`, `MONGO_URL`, defaulting to the same local addresses the integration suites use) and skip
  * otherwise. They matter more than the in-process stand-ins: pg-mem accepts things a real server
- * rejects (a NUL byte in text, for one), which is how a migration journal that could never be written
- * on PostgreSQL passed every test here.
+ * rejects (a NUL byte in text, for one).
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";

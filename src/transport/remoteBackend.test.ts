@@ -61,7 +61,7 @@ describe("RemoteBackend", () => {
 
   it("over a transport without push, reports its own writes on changes() so the caches see them", async () => {
     // The Repository's query cache is invalidated by change events only. With no upstream feed, the
-    // client's own persist used to report nothing, and a list() after it kept serving the old result.
+    // client's own persist must report its writes, or a list() after it serves the old result.
     const inner = new InMemoryBackend();
     const adapter = new BackendAdapter(inner);
     const requestOnly: Transport = { request: (op, requestCtx) => adapter.handle(op, requestCtx) };

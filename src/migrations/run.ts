@@ -44,7 +44,7 @@ export { MigrationLockedError };
 export interface RunnerOptions extends MigrateOptions {
   /** Identifies this runner in the lease row. Defaults to a fresh id per call. */
   lockOwner?: string;
-  /** The build's declared schema version. `0` means ungated — today's behaviour. */
+  /** The build's declared schema version. `0` means ungated. */
   schemaVersion?: number;
   /** Supplied for tests; defaults to the wall clock. */
   now?: () => number;
@@ -66,8 +66,7 @@ export { gateOpen } from "./evaluate.ts";
  * Apply every migration that hasn't run yet.
  *
  * Expands apply immediately. A contract applies only when its gate has cleared *and* the caller passed
- * `applyContracts`. Everything withheld comes back in the report — never silently skipped, which is
- * the failure this whole mechanism exists to prevent.
+ * `applyContracts`. Everything withheld comes back in the report, never silently skipped.
  */
 export async function runMigrations(
   backend: Backend,

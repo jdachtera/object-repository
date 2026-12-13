@@ -8,9 +8,8 @@
  * DDL. One reference executor written against `Backend.query`/`save`/`persist` defines what each op
  * means, on every store; a backend may lower an op natively (SQL turns a rename into an O(1)
  * `ALTER TABLE ... RENAME COLUMN` instead of rewriting every row). A backend therefore changes a
- * migration's *cost*, never its effect on the record set. This is the same law the query planner
- * lives by, and it is what stops a rename silently no-op'ing on a schemaless store the way SQL-only
- * migrations do.
+ * migration's *cost*, never its effect on the record set. The query planner follows the same rule,
+ * and it is what stops a rename silently doing nothing on a schemaless store.
  *
  * **Destructive changes are withheld.** Every op is classified `expand` (adds capability; nothing
  * pre-existing is disturbed) or `contract` (destroys the old shape). Expand ops apply immediately.
@@ -141,8 +140,8 @@ export interface MigrationBuilder {
   sql(statement: string, params?: JsonValue[], options?: { phase?: Phase }): void;
 
   // --- retained aliases ----------------------------------------------------------------------
-  // Every migration written against the original SQL-only builder keeps compiling, and an ungated
-  // one still emits byte-identical DDL.
+  // Kept so migrations written against the SQL-only builder compile, and an ungated one emits the
+  // same DDL that builder did.
   createTable(model: string, fields: FieldSpec[]): void;
   dropTable(model: string): void;
   addColumn(model: string, name: string, type: string): void;
@@ -158,7 +157,7 @@ export interface Migration {
   name: string;
   /**
    * The schema version this migration belongs to. **Optional**: absent means ungated — every op
-   * applies immediately, exactly as before this mechanism existed. Present means its contract ops are
+   * applies immediately. Present means its contract ops are
    * withheld until `minSupportedSchemaVersion >= schemaVersion`.
    */
   schemaVersion?: number;
@@ -172,7 +171,7 @@ export interface Migration {
 export interface MigrateOptions {
   /**
    * Release contracts whose gate has cleared. **Defaults to false** — a bare `migrate()` only ever
-   * expands, so a deploy can never destroy data without the operator saying so in as many words.
+   * expands, so a deploy never destroys data unless the operator asks for it.
    */
   applyContracts?: boolean;
   /**
@@ -213,8 +212,7 @@ export interface MigrationProgress {
 }
 
 /**
- * What a run did. A superset of the original shape: `applied` and `skipped` keep their exact meanings
- * (migration names), with the phase detail alongside.
+ * What a run did: `applied` and `skipped` list migration names; the other fields give the phase detail.
  */
 export interface MigrationReport {
   applied: string[];
@@ -223,7 +221,7 @@ export interface MigrationReport {
   expanded: string[];
   /** Migrations whose contract phase ran in this call. */
   contracted: string[];
-  /** Contracts still withheld by the gate. Never silently empty — this is the whole point. */
+  /** Contracts still withheld by the gate: reported here, never skipped silently. */
   deferred: DeferredContract[];
   /** Contracts the gate now permits, which `applyContracts` would run. Empty once they have run. */
   releasable: DeferredContract[];

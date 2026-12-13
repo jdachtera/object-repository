@@ -68,10 +68,10 @@ export interface SyncBackendOptions {
    * survive (per-field last-write-wins), instead of the whole higher-versioned record clobbering the
    * other. Opt-in and deployment-wide — every replica AND the server must run field-level, because a
    * field-level change carries a `_fieldVersions` map the server must not reject as a whole-record
-   * conflict; a mixed peer degrades safely to whole-record LWW. Default off preserves today's
-   * behavior exactly. (MVP: full-record payloads + a session-scoped field-version cache; a cold
-   * SyncBackend stamps a pre-existing record's present fields on its first edit — the durable outbox
-   * still replays already-stamped changes, so nothing is lost.)
+   * conflict; a mixed peer degrades safely to whole-record LWW. Default off. Changes carry full
+   * records and field versions are cached per session: a cold SyncBackend stamps a pre-existing
+   * record's present fields on its first edit, and the durable outbox still replays already-stamped
+   * changes, so nothing is lost.
    */
   fieldLevel?: boolean;
   /**
@@ -93,9 +93,8 @@ export interface SyncBackendOptions {
  * conflict policy) and pushes the outbox. Records are stamped with an HLC version so concurrent
  * edits order deterministically.
  *
- * Limitation (matches §9): the reference local backend hard-deletes, so removals propagate but a
- * remove-vs-concurrent-edit conflict can't be fully arbitrated without tombstones — a documented
- * follow-up.
+ * Removals are stored as versioned tombstones, so a remove-vs-edit conflict is arbitrated by version
+ * like any other.
  */
 export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting {
   readonly capabilities: Capabilities;

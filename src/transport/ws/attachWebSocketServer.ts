@@ -50,7 +50,7 @@ export function attachWebSocketServer(
     socket.on("error", () => socket.close());
 
     // Listen from the start: frames that arrive while an async `context()` is still resolving are
-    // held and answered once it has, rather than silently dropped (which left that client hanging).
+    // held and answered once it has, rather than dropped, which would leave that client hanging.
     let ctx: Context | null = null;
     let closed = false;
     const early: string[] = [];

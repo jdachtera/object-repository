@@ -19,8 +19,7 @@ import { ObjectRepositoryError } from "../core/errors.ts";
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
  * an RPC to a remote `BackendAdapter` through a `Transport`. Because it satisfies the same `Backend`
- * contract, a `Repository`/`RepositoryManager` can't tell it apart from a local store — that is the
- * whole point of the symmetry.
+ * contract, a `Repository`/`RepositoryManager` can't tell it apart from a local store.
  *
  * Writes are buffered locally and flushed in one `persist` request (unit of work over the wire);
  * the change feed rides the transport's subscribe channel so cache invalidation still works.
@@ -51,7 +50,7 @@ export class RemoteBackend implements Backend {
    * schema versions. When **both** ends advertise a version, compatibility is judged by range and the
    * fingerprint is advisory: during a compatibility window the two ends' model definitions differ on
    * purpose, so equality would reject exactly the deploy the version gate exists to make safe. Without
-   * versions on both sides, fingerprint equality still rules, unchanged.
+   * versions on both sides, fingerprint equality rules.
    *
    * Throws `SchemaMismatchError` when the shapes disagree with no versions to interpret them,
    * `SchemaTooOldError` when this client is below the server's supported floor (upgrade the client),
@@ -154,7 +153,7 @@ export class RemoteBackend implements Backend {
     // This client's own write is reported from the reply, before `persist` resolves — the
     // `Backend.changes` contract — whether or not a feed is open: a feed can be refused or not served
     // (HttpTransport's subscribe returns a handle either way), and an open one delivers on another
-    // channel, usually after `persist` has resolved (R7). Each event is reported once: one the feed
+    // channel, usually after `persist` has resolved. Each event is reported once: one the feed
     // already delivered while the persist was in flight is not reported again, and one it will deliver
     // later is skipped when it arrives (`echoes`).
     const events: ChangeEvent[] = [

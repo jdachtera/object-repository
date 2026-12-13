@@ -120,7 +120,7 @@ export class BackendAdapter implements TransportAdapter {
     /**
      * Optional cap on how many rows one `query`/`queryUuids` may return. A remote client can otherwise
      * ask for an unbounded window (`paging.end` omitted) and dump a whole model in one request; when set
-     * this clamps the returned window to `start + maxPageSize`. Unset = unbounded (backward-compatible).
+     * this clamps the returned window to `start + maxPageSize`. Unset = unbounded.
      */
     maxPageSize?: number,
     /**

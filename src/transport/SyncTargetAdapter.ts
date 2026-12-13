@@ -169,7 +169,7 @@ export class SyncTargetAdapter implements TransportAdapter {
     } catch (error) {
       if (error instanceof ValidationError || error instanceof PolicyError) return errorResponse(error);
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
-      // The positional form kept its old behaviour of forwarding the message.
+      // The positional form forwards the message.
       if (!this.isScoped()) return fail("SYNC_ERROR", String((error as Error)?.message ?? error));
       try {
         this.onError?.(error, request, ctx);

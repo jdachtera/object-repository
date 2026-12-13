@@ -2,8 +2,7 @@
  * The op IR: recording, classification, phase decomposition and fusion. Pure functions — nothing here
  * touches a store.
  *
- * `OpRecorder` replaces the original builder's eager "render DDL immediately" funnel: it collects
- * portable `MigrationOp` objects instead, which is what lets the same migration run on a SQL table, a
+ * `OpRecorder` collects portable `MigrationOp` objects rather than rendering DDL, which is what lets the same migration run on a SQL table, a
  * Mongo collection and an IndexedDB object store, and lets a plan be printed without executing it.
  */
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
@@ -111,7 +110,7 @@ const STORED_TYPES: ReadonlySet<string> = new Set<StoredType>([
 
 /** Narrow a caller-supplied type tag, tolerating the legacy aliases' loose `string`. */
 function asStoredType(type: string): StoredType {
-  // `uuid` was the original builder's name for a key column: text, which an index can cover (MySQL
+  // `uuid` is the legacy builder's name for a key column: text, which an index can cover (MySQL
   // prefixes it), where the `scalar` fallback is a LONGTEXT it can't.
   if (type === "uuid") return "text";
   return (STORED_TYPES.has(type) ? type : "scalar") as StoredType;
@@ -165,8 +164,8 @@ export function classify(op: MigrationOp): Phase {
     case "transform":
       return op.phase ?? "contract";
     case "retypeField":
-      // An unstated `from` (the legacy alias) can't be judged, so it keeps its historical behaviour
-      // of simply applying rather than being withheld as destructive.
+      // An unstated `from` (the legacy alias) can't be judged, so it applies rather than being
+      // withheld as destructive.
       return op.from === undefined || isWidening(op.from, op.to) ? "expand" : "contract";
     case "addIndex":
       return op.index.unique ? "contract" : "expand";
