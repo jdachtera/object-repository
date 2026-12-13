@@ -16,7 +16,7 @@ import { MongoClient, type Db } from "mongodb";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { boolean, embedded, integer, relationToOne, text } from "../properties/factories.js";
 import { and, eq, exists, inList, isNull, neq } from "../expressions/builders.js";
-import { useEngines, type Engine } from "../testing/engines.testutil.js";
+import { useEngines, mongoFixtureDb, type Engine } from "../testing/engines.testutil.js";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
@@ -60,7 +60,7 @@ beforeAll(async () => {
     const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
     await client.connect();
     mongo = client;
-    mongoDb = client.db("fixture_pu"); // the harness's database for this prefix
+    mongoDb = client.db(mongoFixtureDb("pu_")); // the harness's database for this prefix
   } catch (error) {
     requireLiveDb(error);
   }
@@ -486,7 +486,7 @@ describe("a migration's addIndex of a partial unique index", () => {
   }
 });
 
-describe("IndexedDB: an index an earlier release built unique", () => {
+describe("IndexedDB: a unique index redefined as partial", () => {
   it("is rebuilt non-unique on the next open, and the key checked by the backend from then on", async () => {
     const { IndexedDBBackend } = await import("./indexeddb/IndexedDBBackend.js");
     const name = `pu_upgrade_${Date.now()}`;

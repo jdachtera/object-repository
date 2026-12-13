@@ -34,7 +34,7 @@ const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://test:test@127.0.0.1:3306/tes
 const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
 
 /** The library's own bookkeeping tables, emptied with the fixture's. */
-const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state", "_object_repository_migrations"];
+const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state"];
 
 export interface Engine {
   name: string;
@@ -59,6 +59,14 @@ export interface Engines {
  * Register the engines for this test file. `prefix` must start every model name the fixture defines
  * (e.g. "wp_"): it is what gets dropped between cases, and names the fixture's Mongo database.
  */
+/**
+ * The Mongo database `useEngines(prefix)` works in. One per worker: files sharing a prefix (a fixture's
+ * app and bugs tests) run at once in different workers, and each clears its database between cases.
+ */
+export function mongoFixtureDb(prefix: string): string {
+  return `fixture_${prefix.replace(/_+$/, "")}_${process.env.VITEST_POOL_ID ?? "0"}`;
+}
+
 export function useEngines(prefix: string): Engines {
   if (!/^[a-z][a-z0-9_]*$/.test(prefix)) throw new Error(`useEngines: prefix "${prefix}" must be lowercase letters, digits and underscores`);
   let release: () => Promise<void> = async () => {};
@@ -88,7 +96,7 @@ export function useEngines(prefix: string): Engines {
       const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
       await client.connect();
       mongo = client;
-      mongoDb = client.db(`fixture_${prefix.replace(/_+$/, "")}`);
+      mongoDb = client.db(mongoFixtureDb(prefix));
     } catch (error) {
       requireLiveDb(error);
     }
