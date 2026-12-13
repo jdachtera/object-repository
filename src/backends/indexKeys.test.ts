@@ -2,11 +2,10 @@
  * Filters on an indexed field whose comparand IndexedDB can't use as a key, held to the in-memory
  * reference on every engine (src/testing/engines.testutil.ts).
  *
- * IndexedDB pushed an `eq`/range/`between` on any indexed field down to an `IDBKeyRange` over its index.
- * A boolean, null or object is not an IndexedDB key: the range factory threw a DataError (`list()` and
- * `count()` of `eq("seen", false)` on a `boolean({ index: true })` failed), and the index holds no record
- * with such a value anyway. `between` with its ends the wrong way round threw the same way, where the
- * reference matches nothing. The push-down now declines — the query scans, `count()` counts in memory.
+ * A boolean, null or object is not an IndexedDB key: `IDBKeyRange` throws a DataError for it (as for
+ * `eq("seen", false)` on a `boolean({ index: true })`), and the index holds no record with such a value
+ * anyway. `between` with its ends the wrong way round throws the same way, where the reference matches
+ * nothing. For these the push-down declines: the query scans, and `count()` counts in memory.
  */
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

@@ -39,13 +39,13 @@ const allOf = (model: string): QueryPlan => ({ model, where: { type: "all" }, or
 describe("observe: capability preservation", () => {
   it("does not add capabilities the in-memory backend lacks", () => {
     const obs = observe(new InMemoryBackend());
-    expect(isSchemaAware(obs)).toBe(true); // in-memory is now schema-aware (unique enforcement)
+    expect(isSchemaAware(obs)).toBe(true); // in-memory is schema-aware (unique enforcement)
     expect(isCounting(obs)).toBe(false);
     expect(isAggregating(obs)).toBe(false);
     expect(isTransactional(obs)).toBe(false); // no `transaction` method (the capabilities flag is separate)
     expect(isMigratable(obs)).toBe(false);
     expect(isRawQueryable(obs)).toBe(false);
-    expect(isPatching(obs)).toBe(true); // the in-memory store patches natively (atomically) now
+    expect(isPatching(obs)).toBe(true); // the in-memory store patches natively (atomically)
   });
 
   it("preserves the SQL backend's capabilities so push-down is not lost", () => {

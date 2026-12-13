@@ -1,12 +1,11 @@
 /**
- * Regression: a decorator must forward the whole `SchemaAwareBackend` contract, and must not claim a
- * capability its inner backend lacks.
+ * A decorator must forward the whole `SchemaAwareBackend` contract, and must not claim a capability its
+ * inner backend lacks.
  *
- * Dropping `registerModel`'s `fields` argument left a SQL store behind the decorator provisioning a
- * `(uuid, _extra)` table with no typed columns and no indexes — the same class of bug `rawQuery.test.ts`
- * pins for `PolicyBackend`. Declaring `migrate` unconditionally (and throwing inside) made
- * `isMigratable()` answer for the decorator rather than for the stack, turning a checkable boolean
- * into a runtime failure.
+ * Without `registerModel`'s `fields` argument, a SQL store behind the decorator provisions a
+ * `(uuid, _extra)` table with no typed columns and no indexes (`rawQuery.test.ts` checks the same for
+ * `PolicyBackend`). Declaring `migrate` unconditionally (and throwing inside) would make `isMigratable()`
+ * answer for the decorator rather than for the stack, turning a checkable boolean into a runtime failure.
  */
 import { describe, it, expect } from "vitest";
 import { HooksBackend } from "./decorators/HooksBackend.js";

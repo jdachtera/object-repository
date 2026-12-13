@@ -2,7 +2,7 @@
  * Under `objectIdIdentity`, value expressions read the key and the reference fields as the model's ids
  * (hex strings): `field("uuid")` reads `_id`, not a `uuid` field no document has, and `field("owner")`
  * an ObjectId read as its string — so comparisons with an id, group keys and computed patches over them
- * give the reference's answers (M9). Live Mongo only: skipped without MONGO_URL unless REQUIRE_LIVE_DBS.
+ * give the reference's answers. Live Mongo only: skipped without MONGO_URL unless REQUIRE_LIVE_DBS.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MongoClient, ObjectId, type Db } from "mongodb";

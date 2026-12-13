@@ -1,8 +1,8 @@
 /**
- * L4 (verified): SQLite/D1 compile date parts and dateToString as `strftime(fmt, (x) / 1000, 'unixepoch')`.
- * The integer division truncates toward zero, so a pre-1970 instant with a non-zero millisecond part
+ * Date parts and dateToString of a pre-1970 instant with a non-zero millisecond part on SQLite/D1. As
+ * `strftime(fmt, (x) / 1000, 'unixepoch')` the integer division truncates toward zero, so such an instant
  * lands one second late: 1969-12-31T23:59:59.999Z reads as 1970-01-01 00:00:00. Asserts the reference's
- * answer. Fails today: SQLite and D1. IndexedDB passes.
+ * answer.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

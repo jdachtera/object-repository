@@ -1,9 +1,9 @@
 /**
  * Compile-only tests for the columnar Postgres / MySQL dialects — they assert the exact SQL the
  * compiler emits (no database needed), the way the Mongo tests assert `compileMongoFilter`. This is
- * the primary regression net for MySQL (which has no in-process engine to run against here) and the
- * fine-grained check for Postgres alongside the pg-mem behavioral test. Fields are real columns now,
- * so filters/values are plain column references — no JSON extraction or casts.
+ * the main check for MySQL (which has no in-process engine to run against here) and the fine-grained
+ * check for Postgres alongside the pg-mem behavioral test. Fields are real columns, so filters/values are
+ * plain column references — no JSON extraction or casts.
  */
 import { describe, it, expect } from "vitest";
 import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";

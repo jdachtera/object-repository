@@ -3,12 +3,11 @@
  * engine (src/testing/engines.testutil.ts).
  *
  * `Repository.upsert` documents the merge: an insert creates `{ ...setOnInsert, ...set }` (set wins), an
- * update applies `set` alone. MongoBackend sent such a field under both `$set` and `$setOnInsert`, and
- * the server refuses any update naming one path under two operators ("Updating the path 'hits' would
- * create a conflict at 'hits'") — before it looks for a match, so the update path failed too. The
- * Repository makes such an overlap itself with `timestamps`: a `set` of `createdAt` (an import keeping
- * the original date) met the `createdAt` it adds to the insert half. `$setOnInsert` now leaves out every
- * field `$set` writes, compared by stored name.
+ * update applies `set` alone. Mongo refuses any update naming one path under two operators ("Updating
+ * the path 'hits' would create a conflict at 'hits'"), before it looks for a match, so MongoBackend's
+ * `$setOnInsert` leaves out every field `$set` writes, compared by stored name. The Repository makes such
+ * an overlap itself with `timestamps`: a `set` of `createdAt` (an import keeping the original date) meets
+ * the `createdAt` it adds to the insert half.
  */
 import { expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

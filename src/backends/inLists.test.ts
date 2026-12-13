@@ -1,15 +1,15 @@
 /**
  * IN lists, held to the in-memory reference on every engine (src/testing/engines.testutil.ts).
  *
- * - Length. Every value was bound as its own placeholder, so a list past the engine's bound-parameter
- *   limit failed: SQLite refuses more than 32,766 ("too many SQL variables"), Postgres reads the count in
- *   16 bits (65,536 wraps to 0), and D1 refuses more than 100. The library builds such lists itself —
- *   `getMany`, relation loads, a filter across a relation — as long as the rows they match. SQLite and
- *   D1 now bind a list as one JSON parameter (`json_each`), and Postgres a list over 1,000 values as one
- *   array (`= ANY`). A filter across a to-many relation — an OR of one `contains` per matching target —
- *   is one membership test on SQLite too (its expression depth stops at 1,000).
- * - Repeats. A repeated value is bound once: pg-mem returned a row once per repeat of its value in an
- *   IN list over an indexed column.
+ * - Length. The library builds long lists itself (`getMany`, relation loads, a filter across a relation),
+ *   as long as the rows they match. One placeholder per value would pass the engine's bound-parameter
+ *   limit: SQLite refuses more than 32,766 ("too many SQL variables"), Postgres reads the count in 16 bits
+ *   (65,536 wraps to 0), and D1 refuses more than 100. So SQLite and D1 bind a list as one JSON parameter
+ *   (`json_each`), and Postgres a list over 1,000 values as one array (`= ANY`). A filter across a to-many
+ *   relation (an OR of one `contains` per matching target) is one membership test on SQLite too (its
+ *   expression depth stops at 1,000).
+ * - Repeats. A repeated value is bound once: pg-mem returns a row once per repeat of its value in an IN
+ *   list over an indexed column.
  */
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

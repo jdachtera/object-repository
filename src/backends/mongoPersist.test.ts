@@ -1,5 +1,5 @@
 /**
- * Regression: a dirty hint naming a *removed* field must not produce an empty `$set`.
+ * A dirty hint naming a *removed* field must not produce an empty `$set`.
  *
  * `persist` translates a dirty hint (§12) into `$set`/`$unset`. When the caller deletes a key and
  * names it in `dirty`, the "still present in the record" filter leaves nothing to set — and Mongo

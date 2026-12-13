@@ -5,10 +5,9 @@
  * Sort keys are lexicographic: the first occurrence of a key orders the rows, and a later one can never
  * change that order (the reference compares key by key; SQL's ORDER BY does the same). `page()` always
  * appends `uuid` ascending as its tiebreaker, so a sort that already holds `uuid` descending — Ghost's
- * `created_at DESC, id DESC` member list — names it twice. MongoBackend built its sort document with
- * `Object.fromEntries`, where a repeated key keeps its first position but takes its LAST direction: Mongo
- * sorted `uuid` ascending while the keyset cursor sought `uuid <` the last one, so pages repeated rows and
- * never returned others. It now keeps each stored field's first occurrence.
+ * `created_at DESC, id DESC` member list — names it twice. MongoBackend keeps each stored field's first
+ * occurrence in its sort document; taking the last direction would sort `uuid` ascending while the keyset
+ * cursor seeks `uuid <` the last one, so pages would repeat rows and never return others.
  */
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

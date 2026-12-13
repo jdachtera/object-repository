@@ -1,5 +1,6 @@
-// SQL-15: on pg-mem a custom dialect spread from postgresDialect is replaced by the stock collation-free one
-// for every ALTER, migration statement and read whose filter holds an IN list over 1,000 values.
+// On pg-mem a custom dialect spread from postgresDialect keeps its overrides, rather than giving way to the
+// stock collation-free one, for every ALTER, migration statement and read whose filter holds an IN list
+// over 1,000 values.
 import { expect, it } from "vitest";
 import { newDb } from "pg-mem";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

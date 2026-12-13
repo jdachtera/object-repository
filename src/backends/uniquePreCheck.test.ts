@@ -62,8 +62,8 @@ describe("pre-write unique check (SQL, opt-in) on pg-mem", () => {
     expect(await users.all().count()).toBe(2);
   });
 
-  // Compound-key enforcement is verified on real Postgres in sqlIntegration.test.ts — pg-mem has an
-  // internal btree bug on the compound pre-check SELECT (it works on a real engine).
+  // Compound-key enforcement is checked on real Postgres in sqlIntegration.test.ts: pg-mem has an
+  // internal btree bug on the compound pre-check SELECT.
 
   it("emits a pre-check SELECT when enabled, and none when disabled", async () => {
     const seen: string[] = [];

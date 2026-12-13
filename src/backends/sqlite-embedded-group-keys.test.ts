@@ -1,8 +1,7 @@
 /**
- * L8 (verified): a group key over a dotted path into an embedded() field is pushed down on SQLite/D1
- * (`pushableGroupKey` treats an undeclared path as pushable) and returned as json_extract gives it: a
- * boolean as 1/0, an object as its JSON text. Asserts the reference's keys. Fails today: SQLite and D1.
- * IndexedDB passes.
+ * A group key over a dotted path into an embedded() field, pushed down on SQLite/D1 (`pushableGroupKey`
+ * treats an undeclared path as pushable), must not come back as json_extract gives it: a boolean as 1/0,
+ * an object as its JSON text. Asserts the reference's keys.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";
@@ -75,5 +74,5 @@ describe("L8: group keys over embedded dotted paths", () => {
   }
 });
 
-// V12: the same keys on every engine, the live ones included.
+// The same keys on every engine, the live ones included.
 onEveryEngine(useEngines("zlv8x_"), "V12 groupByExpr over embedded dotted paths", (backend) => scenario(backend, "zlv8x_emb"));

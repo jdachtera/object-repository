@@ -2,10 +2,9 @@
  * A boolean written by a set-based write — `patch`, a conditional `patch`, `patchWhere`, `upsert` — held
  * to the in-memory reference on every engine (src/testing/engines.testutil.ts).
  *
- * SQLite's native writes bound the boolean as a statement parameter, which node:sqlite (and
- * better-sqlite3) refuse: "Provided value cannot be bound to SQLite parameter 1". They now pass it to
- * `json_set` as JSON (`json('false')`), so the record holds a JSON boolean, as `save()` writes it — not
- * the `1.0` a bound 1 would leave, which would read back as a number.
+ * SQLite's native writes pass the boolean to `json_set` as JSON (`json('false')`), so the record holds a
+ * JSON boolean, as `save()` writes it. node:sqlite and better-sqlite3 refuse a boolean bound as a
+ * statement parameter, and a bound 1 would leave `1.0`, which reads back as a number.
  */
 import { expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

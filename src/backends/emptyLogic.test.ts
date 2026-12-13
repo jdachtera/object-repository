@@ -4,11 +4,11 @@
  *
  * An empty `and()` matches every record and an empty `or()` none (the reference's `every`/`some`; SQL's
  * `1=1`/`0=1`). Mongo refuses `{ $and: [] }` and `{ $or: [] }` ("$or argument must be a non-empty array"),
- * which MongoBackend sent as written. The library builds an empty `or()` itself: a filter through a
- * `relationToMany` (`eq("tags.slug", x)`) becomes an `or()` of one `contains` per matching target, none
- * when no target matches — Ghost's `tag:podcast` before the tag exists. Mongo now gets `{}` for an empty
- * `and()` and `{ _id: { $in: [] } }` (which its planner answers without reading a document) for an empty
- * `or()`, and `any()` over a predicate that holds for every element asks for a non-empty array.
+ * so it gets `{}` for an empty `and()` and `{ _id: { $in: [] } }` (which its planner answers without
+ * reading a document) for an empty `or()`, and `any()` over a predicate that holds for every element asks
+ * for a non-empty array. The library builds an empty `or()` itself: a filter through a `relationToMany`
+ * (`eq("tags.slug", x)`) becomes an `or()` of one `contains` per matching target, none when no target
+ * matches (Ghost's `tag:podcast` before the tag exists).
  */
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

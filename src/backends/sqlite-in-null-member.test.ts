@@ -1,8 +1,7 @@
 /**
- * L3 (verified): SQLite/D1 `in`/`nin` with a null list member. `json_each` yields SQL NULL for a JSON
- * null, so `col NOT IN (…, NULL)` is NULL for every present value and `col IN (NULL)` never holds. The
- * reference treats null as an ordinary member. Each case asserts the engine equals the reference.
- * Fails today: SQLite and D1. IndexedDB passes.
+ * SQLite/D1 `in`/`nin` with a null list member. `json_each` yields SQL NULL for a JSON null, so a plain
+ * `col NOT IN (…, NULL)` is NULL for every present value and `col IN (NULL)` never holds. The reference
+ * treats null as an ordinary member. Each case asserts the engine equals the reference.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

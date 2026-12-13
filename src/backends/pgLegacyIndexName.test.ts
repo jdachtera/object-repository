@@ -1,6 +1,6 @@
-// SQL-2: Postgres provisioning takes index A to be "already built under its legacy 63-character name"
-// when A's first 63 characters are another declared index's whole physical name (B). A's unique index is
-// never built on a fresh database, and dropIndex(A) drops B. Model "zzsqli_m" + "_" = 9 characters, so
+// Postgres provisioning must not take index A to be "already built under its legacy 63-character name"
+// when A's first 63 characters are another declared index's whole physical name (B): A's unique index is
+// built on a fresh database, and dropIndex(A) leaves B alone. Model "zzsqli_m" + "_" = 9 characters, so
 // B = 54 characters gives a 63-character physical name.
 import { afterAll, beforeAll, expect, it } from "vitest";
 import pg from "pg";

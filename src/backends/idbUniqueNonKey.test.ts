@@ -1,7 +1,7 @@
 /**
  * A unique index holds for every value, also one IndexedDB can't use as a key — a boolean, or an array
  * holding a boolean, null or object — which IndexedDB leaves out of its index altogether. Such a key is
- * checked in the write transaction, in the batch's order, as every store writes it (L6). Every engine is
+ * checked in the write transaction, in the batch's order, as every store writes it. Every engine is
  * compared with the reference.
  */
 import { describe } from "vitest";

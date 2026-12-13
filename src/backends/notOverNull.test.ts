@@ -1,6 +1,5 @@
 // Negation and boolean values over an absent field are two-valued, as in the reference: not(), negate,
-// allOf/anyOf (SQL-5), a cond with a non-boolean test (SQL-12), and a group key with a bound text literal
-// (SQL-10). Every engine is compared with the reference (InMemory); the "sum of cond with float branch"
+// allOf/anyOf, a cond with a non-boolean test, and a group key with a bound text literal. Every engine is compared with the reference (InMemory); the "sum of cond with float branch"
 // probes are controls.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

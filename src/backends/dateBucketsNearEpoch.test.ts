@@ -5,8 +5,8 @@
  * A `date()` is stored as epoch ms. The Node driver writes a whole number that fits in 32 bits as a BSON
  * int32 — every date from 1969-12-07T03:28:36.352Z to 1970-01-25T20:31:23.647Z — and anything else as a
  * double. Mongo's `$toDate` takes a double or a long but refuses an int ("Unsupported conversion from int
- * to date in $convert with no onError value"), so one such record failed the whole aggregate, filter or
- * computed patch that bucketed it. MongoBackend now converts with `$toLong` before `$toDate`.
+ * to date in $convert with no onError value"), so MongoBackend converts with `$toLong` before `$toDate`;
+ * otherwise one such record fails the whole aggregate, filter or computed patch that buckets it.
  */
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";

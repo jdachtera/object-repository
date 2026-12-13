@@ -424,7 +424,7 @@ describe("Postgres (real engine)", () => {
     seen.length = 0;
 
     const refs = async (r: typeof orders) => (await r.all().filter(eq("customer.country", "DE")).sort("ref").list()).map((o) => o.ref);
-    expect(await refs(orders)).toEqual(await refs(ref)); // matches the in-memory reference (was a crash before)
+    expect(await refs(orders)).toEqual(await refs(ref)); // matches the in-memory reference
     expect(await refs(orders)).toEqual(["o1"]);
     expect(seen.some((s) => s.includes(`"_extra"::jsonb -> 'customer'`))).toBe(true); // the relation ref filter pushed down to _extra
   });
@@ -496,8 +496,8 @@ describe("Postgres (real engine)", () => {
   });
 
   it("migrates, journals, and is a no-op on re-run — against a real server", async () => {
-    // pg-mem accepts a NUL byte in text; PostgreSQL rejects it. A journal id containing one was written
-    // by every test here and could never be written in production, so this has to run on the real engine.
+    // pg-mem accepts a NUL byte in text; PostgreSQL rejects it. A journal id holding one passes on
+    // pg-mem but can't be written in production, so this has to run on the real engine.
     if (!pool) return;
     await pool.query(`DROP TABLE IF EXISTS "mig_pg", "_object_repository_migration_log", "_object_repository_schema_state"`);
     const orm = new RepositoryManager({ backend: new PostgresBackend(pool) });
@@ -567,7 +567,7 @@ describe("Postgres (real engine)", () => {
     backend.save("dedupe_pg", { uuid: "u1", email: "a@x" }, ctx);
     backend.save("dedupe_pg", { uuid: "u2", email: "a@x" }, ctx);
     await backend.persist(ctx);
-    // Over duplicates: the index can't be built, and registration says so (it was swallowed before).
+    // Over duplicates: the index can't be built, and registration says so.
     await expect(backend.registerModel("dedupe_pg", [byEmail], models.dedupe_pg.fields)).rejects.toThrow(/index "email" could not be created/);
 
     await runMigrations(
@@ -1281,9 +1281,9 @@ describe("MySQL (real engine)", () => {
     expect((await items.get(r.uuid))!.name).toBe("y");
   });
 
-  // `INSERT … ON DUPLICATE KEY UPDATE` fires on *every* unique key, so persisting a new record whose
-  // unique field collided with a different row used to overwrite that row. New uuids are now plainly
-  // inserted and existing ones updated by uuid, so the collision is an error — as on Postgres.
+  // `INSERT … ON DUPLICATE KEY UPDATE` fires on *every* unique key, so it would let a new record whose
+  // unique field collides with a different row overwrite that row. New uuids are plainly inserted and
+  // existing ones updated by uuid, so the collision is an error, as on Postgres.
   it("creates the UNIQUE index, and a secondary-key collision is refused — never another row rewritten", async () => {
     if (!pool) return;
     const orm = new RepositoryManager({ backend: new MySqlBackend(pool) });
@@ -1312,7 +1312,7 @@ describe("MySQL (real engine)", () => {
     await orm.transaction(async () => users.save(users.createInstance({ email: "a@x.io" })));
 
     users.save(users.createInstance({ email: "a@x.io" })); // a *different* row, same email
-    await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError); // no longer absorbed
+    await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError); // not absorbed
     expect(await users.all().count()).toBe(1);
   });
 
@@ -1331,8 +1331,8 @@ describe("MySQL (real engine)", () => {
     // the renamed column exists and accepts data
     await orm.raw({ sql: "INSERT INTO `mig_my` (`uuid`, `n`, `tag`, `_extra`) VALUES (?, ?, ?, ?)", params: ["r1", 5, "hi", null] });
     expect(await orm.raw<{ tag: string }>({ sql: "SELECT `tag` FROM `mig_my`" })).toEqual([{ tag: "hi" }]);
-    // re-running the same set is a no-op. (It must be the same bodies: an applied migration whose
-    // body changed is refused as CHECKSUM_DRIFT, so an empty stand-in no longer works here.)
+    // re-running the same set is a no-op (with the same bodies: an applied migration whose body
+    // changed is refused as CHECKSUM_DRIFT).
     expect((await orm.migrate(migrations)).applied).toEqual([]);
   });
 

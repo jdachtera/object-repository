@@ -1,12 +1,11 @@
 /**
  * Declared indexes, held to the in-memory reference on every engine (src/testing/engines.testutil.ts).
  *
- * - Writes made right after `define()` wait for the model's indexes. MongoBackend sent them alongside
- *   the `createIndex` calls `define()` starts: duplicates written first were accepted, the unique build
- *   then failed on them, and every later duplicate was accepted too. The SQL backends already gate every
- *   write on the model's provisioning.
- * - A unique index with `where: isNotNull(x)` builds and enforces. Mongo compiled the predicate with the
- *   query compiler (`$ne: null`), which a partial index refuses, so the index was never built.
+ * - Writes made right after `define()` wait for the model's indexes. On Mongo, duplicates written beside
+ *   the `createIndex` calls `define()` starts would be accepted, fail the unique build, and leave every
+ *   later duplicate accepted too. The SQL backends gate every write on the model's provisioning.
+ * - A unique index with `where: isNotNull(x)` builds and enforces. On Mongo the predicate can't use the
+ *   query compiler's `$ne: null`, which a partial index refuses.
  * - A unique index over an `array()` field compares the whole array, in order, on every engine that can
  *   build one; Mongo can't (its array index is per element) and refuses it at `define()`.
  * - `ttlSeconds` is accepted everywhere and changes no result: only Mongo expires documents, out of band.

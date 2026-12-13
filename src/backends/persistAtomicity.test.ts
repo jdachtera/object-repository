@@ -2,11 +2,10 @@
  * A persist that fails leaves nothing persisted — held to the in-memory reference on every engine
  * (src/testing/engines.testutil.ts), through `orm.transaction` and through a plain multi-record persist.
  *
- * MongoBackend flushed one ordered `bulkWrite` per collection with nothing to undo them: when a unique
- * index refused a write, every write queued before it had already landed (earlier collections, and
- * earlier records of the same collection), and `orm.transaction` re-threw over a half-written unit. It now
- * runs a multi-record flush in a multi-document transaction where the deployment supports one (a replica
- * set or a sharded cluster), and elsewhere puts back what the flush wrote when it fails.
+ * MongoBackend runs a multi-record flush in a multi-document transaction where the deployment supports one
+ * (a replica set or a sharded cluster), and elsewhere puts back what the flush wrote when it fails, so a
+ * unique-index refusal never leaves earlier writes landed (earlier collections, or earlier records of the
+ * same collection).
  *
  * pg-mem is left out: it doesn't roll back a failed transaction at all (the osTicket fixture's README), a
  * limitation of the test engine that live Postgres doesn't share.

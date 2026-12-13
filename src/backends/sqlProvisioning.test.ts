@@ -3,11 +3,11 @@
  * `provision`), held to the in-memory reference on every engine where the outcome is portable.
  *
  * - A unique index over a field with no column — a to-one relation, kept in the `_extra` overflow — is
- *   keyed on the field's JSON value. It was skipped without a word, so duplicates were accepted.
- * - An index name longer than the engine keeps is shortened with a hash. MySQL refused it (and the
- *   error was swallowed); Postgres cut it to 63 characters, so two such names were one index.
+ *   keyed on the field's JSON value.
+ * - An index name longer than the engine keeps is shortened with a hash: MySQL refuses it, and Postgres
+ *   cuts it to 63 characters, which can make two such names one index.
  * - A failed `CREATE INDEX` or `ADD COLUMN` rejects `registerModel`, so `onProvisionError` hears of it
- *   and `ready()` rejects. Both were swallowed (`.catch(() => {})`). Only "already there" is fine.
+ *   and `ready()` rejects. Only "already there" is fine.
  * - A failed provisioning is not kept: the model's next operation provisions it again.
  */
 import { expect, it, onTestFinished } from "vitest";

@@ -2,13 +2,10 @@
  * A partial unique index — `indexes: [{ fields, unique: true, where }]` — holds its key only on the rows
  * its predicate matches, on every engine.
  *
- * Only Mongo honoured `where` (as a `partialFilterExpression`). The reference and the SQL and Mongo
- * pre-checks built each key from the fields alone; SQLite, Postgres and MySQL built a full unique index,
- * and IndexedDB a native unique one. So two drafts sharing a slug were refused where only published slugs
- * were meant to be unique, and a post holding a 'notice' custom field could hold no other. Now SQLite and
- * Postgres build a native partial index, MySQL keys each part on `CASE WHEN <predicate> THEN part END`,
- * IndexedDB checks the key inside the write transaction, and the reference and both pre-checks test the
- * predicate. A predicate an engine can't express is refused when the model is provisioned, never widened
+ * So two drafts may share a slug where only published slugs are unique. Mongo uses a
+ * `partialFilterExpression`, SQLite and Postgres build a native partial index, MySQL keys each part on
+ * `CASE WHEN <predicate> THEN part END`, IndexedDB checks the key inside the write transaction, and the
+ * reference and both pre-checks test the predicate. A predicate an engine can't express is refused when the model is provisioned, never widened
  * to a full unique index.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -340,7 +337,7 @@ describe("a partial unique index holds its key only where its predicate matches"
 
 describe("a predicate an engine can't express is refused, not widened to a full unique index", () => {
   // The columnar SQL stores can't tell a stored null from a missing field, so `exists` doesn't compile
-  // there. Building the index without its predicate is what the bug did; it is refused instead.
+  // there. The index is refused rather than built without its predicate.
   for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
     it(`[${name}]`, async (context) => {
       const backend = await engine(name).open();

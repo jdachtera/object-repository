@@ -2,11 +2,11 @@
  * MongoBackend over indexes an earlier deploy or release left in the database (live `mongod`).
  *
  * - A TTL index over `__ttl.<field>` that the model no longer declares (taken out of define(), or its
- *   field renamed) used to keep deleting documents by a copy no write kept in step any more. Registration
- *   now keeps that copy in step, reports the index through onProvisionError with the dropIndex to run,
- *   and lets writes go on; a migration's dropIndex and renameField take the copy away.
- * - A unique index the previous release built under the same name with another partial filter (the bare
- *   `where`, or none at all) made ready() reject and every write fail. It is kept, still enforcing
+ *   field renamed) keeps deleting documents by that copy. Registration keeps the copy in step, reports
+ *   the index through onProvisionError with the dropIndex to run, and lets writes go on; a migration's
+ *   dropIndex and renameField take the copy away.
+ * - A unique index a previous release built under the same name with another partial filter (the bare
+ *   `where`, or none at all) doesn't make ready() reject or writes fail. It is kept, still enforcing
  *   uniqueness, and reported with the dropIndex that rebuilds it as declared.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";

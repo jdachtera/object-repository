@@ -2,9 +2,8 @@
  * MongoBackend against a real `mongod`: what it builds, refuses and keeps in step, read back with the
  * driver itself. The cross-engine contracts live in indexProvisioning.test.ts and persistAtomicity.test.ts.
  *
- * - TTL: a `date()` is stored as epoch-ms, which Mongo's TTL monitor never expires by, so a `ttlSeconds`
- *   index never removed anything. Every write now keeps a BSON date copy of the field (`__ttl.<field>`)
- *   and the TTL index is built over the copy.
+ * - TTL: a `date()` is stored as epoch-ms, which Mongo's TTL monitor never expires by, so every write
+ *   keeps a BSON date copy of the field (`__ttl.<field>`) and the TTL index is built over the copy.
  * - Partial indexes compile to the grammar a `partialFilterExpression` takes, and refuse the rest by name.
  * - A failed index build fails the model's writes with its cause, and is tried again by the next write.
  * - A failed persist puts back exactly what it overwrote.

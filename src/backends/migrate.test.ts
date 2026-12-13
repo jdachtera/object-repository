@@ -73,7 +73,7 @@ describe("migrations — lifecycle (pg-mem)", () => {
 
     const report = await orm.migrate([
       // Re-declared with its original body: an already-applied migration is skipped, but changing one
-      // after the fact is now a CHECKSUM_DRIFT blocker, so it can't be stubbed out to `() => {}`.
+      // after the fact is a CHECKSUM_DRIFT blocker, so it can't be stubbed out to `() => {}`.
       { name: "init", up: (m) => m.createTable("people", [{ name: "years", type: "integer" }]) },
       { name: "rename_years", up: (m) => m.renameColumn("people", "years", "age") },
       { name: "widen_age", up: (m) => m.alterColumnType("people", "age", "float") },
@@ -199,8 +199,8 @@ describe("adopting an already-deployed database's history", () => {
 
 describe("migrations — errors and non-SQL backends", () => {
   it("runs on a backend with no DDL at all, rewriting records instead", async () => {
-    // This used to throw "does not support migrations". A store without DDL still holds data that
-    // needs changing, and silently doing nothing there was the bug this replaces.
+    // A store without DDL still holds data that needs changing, so a migration neither throws nor
+    // silently does nothing there.
     const backend = new InMemoryBackend();
     const orm = new RepositoryManager({ backend });
     const users = orm.define({ name: "User", properties: { name: text() } });

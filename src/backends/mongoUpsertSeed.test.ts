@@ -1,10 +1,10 @@
 /**
  * An upsert's insert holds what the record is created with — the repository's seed of the match's
  * equalities on declared top-level scalars, then `setOnInsert` and `set` — on every engine. Mongo's server
- * also seeds the filter's other equalities: `contains(tags, "x")` stored the string "x" in an `array()`
- * field, `isNull(nick)` an explicit null, a dotted path or an undeclared field their value (M4), and a
- * seeded path under a unique index could collide with an existing record (M13). The filter is sent so
- * the server seeds nothing. Every engine is compared with the reference.
+ * would also seed the filter's other equalities: `contains(tags, "x")` would store the string "x" in an
+ * `array()` field, `isNull(nick)` an explicit null, a dotted path or an undeclared field their value, and a
+ * seeded path under a unique index could collide with an existing record. The filter is sent so the
+ * server seeds nothing. Every engine is compared with the reference.
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
@@ -77,7 +77,7 @@ describe("an upsert's insert holds only what the record is created with", () => 
 
 describe("concurrent upserts on a unique key [Mongo]", () => {
   // The server retries a duplicate key between two concurrent upserts only for a plain equality filter;
-  // a filter of paths the insert writes is sent as it is, so none of them is refused (M13 review).
+  // a filter of paths the insert writes is sent as it is, so none of them is refused.
   it("eight upserts of one key at once leave one record and refuse none", async (context) => {
     const mongo = engines.list.find((engine) => engine.name === "Mongo")!;
     const backend = await mongo.open();

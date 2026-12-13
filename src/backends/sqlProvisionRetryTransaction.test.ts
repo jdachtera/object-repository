@@ -1,10 +1,10 @@
 /**
  * A model whose provisioning failed is provisioned again by its next operation (the retry). A
  * transaction must never be that operation's connection: on MySQL any DDL commits implicitly, so the
- * writes the transaction made before it would survive its rollback (SQL-1). transaction() retries
+ * writes the transaction made before it would survive its rollback. transaction() retries
  * every failed model on the pool before BEGIN, and its scope refuses a model that still fails with
  * that failure instead of provisioning it. And a failing model the transaction never touches does not
- * fail it, even while that model's retry is in flight (SQL-7).
+ * fail it, even while that model's retry is in flight.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import pg from "pg";
