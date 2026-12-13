@@ -38,10 +38,9 @@ export class RemoteSyncTarget implements SyncTarget {
   }
 
   /**
-   * Ask the server whether this client's schema is still serveable. Only a server too old to know the
-   * method (`UNSUPPORTED_METHOD`) is reported as unchecked — an upgraded client must still be able to
-   * sync with a server that has not been redeployed yet. Any other failure (an authorization error, a
-   * gateway's 401) is an error, not a pass: failing open here would be remembered for the session.
+   * Ask the server whether this client's schema is still serveable. A failure other than a schema
+   * refusal (an authorization error, a gateway's 401) is an error, not a pass: failing open here would
+   * be remembered for the session.
    */
   async handshake(client: SchemaAdvertisement, ctx: Context): Promise<SchemaCompatibility> {
     this.advertisement = { ...client };
@@ -52,7 +51,6 @@ export class RemoteSyncTarget implements SyncTarget {
     }
     const code = response.error?.code;
     if (isSchemaRefusal(code)) return { compatible: false, code, message: response.error?.message ?? code };
-    if (code === "UNSUPPORTED_METHOD") return { compatible: true, basis: "unchecked" };
     throw new Error(`Schema handshake failed: ${code ?? "error"}: ${response.error?.message ?? ""}`);
   }
 

@@ -2,7 +2,8 @@
  * MySQL's renameField rebuilds an index whose key parts are expressions over the renamed column — every
  * part of a partial unique index is one (`CASE WHEN <where> THEN <part> END`). They are built from the
  * index's declaration: MySQL's catalog text of them is escaped twice and keeps a non-ASCII literal only
- * as mojibake, so a quote broke the DDL and a backslash or non-ASCII literal changed the predicate (SQL-3).
+ * as mojibake, so rebuilt from it a quote breaks the DDL and a backslash or non-ASCII literal changes the
+ * predicate.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";

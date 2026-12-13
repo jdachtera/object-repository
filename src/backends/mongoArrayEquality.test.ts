@@ -2,7 +2,7 @@
  * Equality with an array comparand is whole-value equality on every engine, as on the reference. Mongo's
  * `$eq` with an array also matches a stored array holding it as an element (`[[1, 2], 3]` for `[1, 2]`);
  * it is paired with an `$expr` that keeps only the whole match, in `eq`, `neq`, `inList` and `notInList`,
- * and `contains` with an array value matches an element equal to it, never the whole field (M5).
+ * and `contains` with an array value matches an element equal to it, never the whole field.
  */
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

@@ -28,7 +28,7 @@ import { ObjectRepositoryError } from "../../core/errors.ts";
 const CAPABILITIES: Capabilities = {
   indexes: true,
   ranges: true,
-  sortPushdown: false, // ordering/paging are applied in memory after fetch for now
+  sortPushdown: false, // ordering/paging are applied in memory after fetch
   joins: false,
   transactions: true,
   changeFeed: true
@@ -68,7 +68,7 @@ export interface IndexedDBBackendOptions {
 }
 
 /**
- * A compiling backend over IndexedDB (ARCHITECTURE.md §3, roadmap step 7).
+ * A compiling backend over IndexedDB (ARCHITECTURE.md §3).
  *
  * This is the other end of the capability spectrum from the in-memory backend: it compiles a
  * filter into an `IDBKeyRange` over a primary key or secondary index (push-down), fetches the
@@ -94,8 +94,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
    */
   private readonly unbuildable = new Set<string>();
   private openingPromise: Promise<IDBDatabase> | null = null;
-  /** Index names per object store in the currently-open database (see `snapshotIndexes`). */
-  /** Per store, each present index's name → its definition signature (see `indexSignature`). */
+  /** Per store in the open database, each present index's name → its definition signature (see `snapshotIndexes`, `indexSignature`). */
   private presentIndexes = new Map<string, Map<string, string>>();
 
   private saveQueue: PersistedChange[] = [];
@@ -262,7 +261,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
    * Enforce in JS the unique keys IndexedDB can't: a partial unique index's (IndexedDB has no partial index,
    * so it is built non-unique, `nativeUnique`), and a full unique index's for a record whose key isn't a
    * valid IndexedDB key — a boolean, or an array holding one, a null or an object — which IndexedDB leaves
-   * out of the index altogether (L6). Checked inside the batch's own readwrite transaction, which IndexedDB
+   * out of the index altogether. Checked inside the batch's own readwrite transaction, which IndexedDB
    * serializes against every other writer of these stores, so nothing can claim the key in between.
    *
    * As every store writes a batch (and the reference checks it): its saves in the order they were queued,
@@ -867,8 +866,7 @@ function indexKeyPath(index: IndexSpec): string | string[] {
  * Whether IndexedDB enforces the index's uniqueness itself. Not for a partial unique index (one with a
  * `where` that does more than test a key field's presence, `uniqueScope`): IndexedDB has no partial
  * index, and a native unique one would refuse the records the predicate leaves out. That one is built
- * non-unique, and `persist` checks its key (`checkUniqueInJs`). An index built unique by an earlier
- * release is rebuilt non-unique on the next open, since its signature differs.
+ * non-unique, and `persist` checks its key (`checkUniqueInJs`).
  */
 function nativeUnique(index: IndexSpec): boolean {
   return !!index.unique && uniqueScope(index) === undefined;

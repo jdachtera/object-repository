@@ -39,7 +39,7 @@ async function withUnixServer<T>(
 describe("Stream transport over Unix socket", () => {
   it("runs the full typed ORM (request/response) over a net Unix socket", async () => {
     const inner = new InMemoryBackend();
-    await withUnixServer(new BackendAdapter(inner), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
       const sock = net.connect(sockPath);
       const transport = new StreamTransport(sock);
       try {
@@ -79,7 +79,7 @@ describe("Stream transport over Unix socket", () => {
     };
 
     await withUnixServer(
-      new BackendAdapter(inner, undefined, commands),
+      new BackendAdapter({ backend: inner, models: null, commands }),
       async (sockPath) => {
         const sock = net.connect(sockPath);
         let gotHello: Record<string, unknown> | null = null;
@@ -114,7 +114,7 @@ describe("Stream transport over Unix socket", () => {
 
   it("delivers the live change event feed over the stream", async () => {
     const inner = new InMemoryBackend();
-    await withUnixServer(new BackendAdapter(inner), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
       const transport = new StreamTransport(() => net.connect(sockPath));
       const events: Array<{ uuid: string; model: string; kind: string }> = [];
       const unsub = transport.subscribe({ method: "changes", params: {} }, (e) => events.push(e as (typeof events)[number]), ctx);
@@ -147,7 +147,7 @@ describe("Stream transport over Unix socket", () => {
       }),
     };
 
-    await withUnixServer(new BackendAdapter(inner, undefined, commands), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null, commands }), async (sockPath) => {
       const transport = new StreamTransport(net.connect(sockPath));
       try {
         const order: string[] = [];
@@ -172,7 +172,7 @@ describe("Stream transport over Unix socket", () => {
 
   it("rejects an oversized frame (> 8 MiB) with an error frame and closes the socket", async () => {
     const inner = new InMemoryBackend();
-    await withUnixServer(new BackendAdapter(inner), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
       const raw = net.connect(sockPath);
       await new Promise<void>((resolve) => raw.on("connect", resolve));
 
@@ -197,7 +197,7 @@ describe("Stream transport over Unix socket", () => {
 
   it("rejects a malformed bad frame with an error frame and keeps serving valid requests", async () => {
     const inner = new InMemoryBackend();
-    await withUnixServer(new BackendAdapter(inner), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
       const raw = net.connect(sockPath);
       await new Promise<void>((resolve) => raw.on("connect", resolve));
 
@@ -228,7 +228,7 @@ describe("Stream transport over Unix socket", () => {
   it("discards a partial trailing line at EOF cleanly on both server and client", async () => {
     const inner = new InMemoryBackend();
     let serverSawError = false;
-    await withUnixServer(new BackendAdapter(inner), async (sockPath) => {
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
       const raw = net.connect(sockPath);
       await new Promise<void>((resolve) => raw.on("connect", resolve));
       raw.on("error", () => {

@@ -5,9 +5,9 @@
  * of a blob — and traverse the AST differently (a nullable node-recursion that can decline push-down,
  * vs a total visitor), so their field access, literals, and date functions rightly differ. But the
  * *operator* rules — how arithmetic coerces null operands, the divide-by-zero guard, concat's null
- * substitution — are exactly the parity contract the cross-backend tests pin, and a divergence here is
- * the class of bug the review found. These assemblers take operands that each backend already compiled
- * to `{ sql, params }` fragments and combine them, so that rule lives in one place.
+ * substitution — are exactly the parity contract the cross-backend tests pin. These assemblers take
+ * operands that each backend already compiled to `{ sql, params }` fragments and combine them, so that
+ * rule lives in one place.
  */
 import type { JsonValue } from "../../core/types.ts";
 import type { ArithOp, Comparator, ValueNode } from "../../core/QueryPlan.ts";
@@ -185,7 +185,7 @@ function notFragment(a: SqlFragment): SqlFragment {
  *  - `<` and `>` hold only between two present values;
  *  - `<=` and `>=` hold when the sides are equal — both null included — or ordered.
  * Bare SQL is three-valued: `x = NULL` is NULL, which a WHERE or a CASE takes as false and `NOT` keeps
- * NULL, so `cmp(x, "=", null)` never held and `x != 5` missed a null `x`. Here the comparison is the bare
+ * NULL, so `cmp(x, "=", null)` would never hold and `x != 5` would miss a null `x`. Here the comparison is the bare
  * one when both sides are present, and `COALESCE`s to what it is with a null side. Each side's
  * `Nullability` keeps out a test that can't hold — and a `? IS NULL` over a bound string, a parameter
  * Postgres can't type. (Operands of different types still compare as the engine compares them.)

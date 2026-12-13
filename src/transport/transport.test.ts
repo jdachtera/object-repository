@@ -11,7 +11,7 @@ const ctx = SYSTEM_CONTEXT;
 
 function wire(): { remote: RemoteBackend; inner: InMemoryBackend } {
   const inner = new InMemoryBackend();
-  const transport = new InProcessTransport(new BackendAdapter(inner));
+  const transport = new InProcessTransport(new BackendAdapter({ backend: inner, models: null }));
   return { remote: new RemoteBackend(transport, inner.capabilities), inner };
 }
 
@@ -56,7 +56,7 @@ describe("RemoteBackend over InProcessTransport", () => {
 
   it("surfaces backend errors as rejected requests", async () => {
     const inner = new InMemoryBackend();
-    const adapter = new BackendAdapter(inner);
+    const adapter = new BackendAdapter({ backend: inner, models: null });
     const transport = new InProcessTransport(adapter);
     const remote = new RemoteBackend(transport, inner.capabilities);
     // An unsupported wire method comes back as a rejection, not a silent failure.

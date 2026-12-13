@@ -5,8 +5,7 @@
  * same code you'd get from `object-repository` + `object-repository/sqlite`, pre-bundled into one graph so an embedded build stays
  * minimal (those other backends are never pulled in, not just tree-shaken away).
  *
- * Grow this file's exports as embedded consumers need more of the library (e.g. `patch`/`upsert` are
- * already exported via the repository layer; add another backend here the same way if one is needed).
+ * Add exports here as embedded consumers need more of the library.
  */
 export * from "./core/index.ts";
 export * from "./properties/index.ts";

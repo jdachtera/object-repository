@@ -404,7 +404,7 @@ const REGRESSIONS: Scenario[] = [
     mode: "gated",
     late: [{ uuid: "w00", e: 911.3604573597045 }, { uuid: "w01" }]
   },
-  // MIG-1: an index whose CREATE committed on MySQL before the crash, built again on the rerun
+  // An index whose CREATE committed on MySQL before the crash, built again on the rerun
   {
     initial: [{ name: "h", type: "float" }, { name: "d", type: "json" }, { name: "e", type: "scalar" }, { name: "b", type: "integer" }, { name: "a", type: "array" }],
     rows: [{ uuid: "r00", b: 1 }, { uuid: "r01", b: -1 }, { uuid: "r02" }],

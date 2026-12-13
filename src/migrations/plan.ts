@@ -1,6 +1,5 @@
 /**
- * The dry run: what `migrate` would do, and — the question that actually matters before a deploy —
- * what `applyContracts` would destroy right now.
+ * The dry run: what `migrate` would do, and what `applyContracts` would destroy right now.
  *
  * Reads the journal and the declared migrations, executes nothing, and writes nothing. Safe to run
  * against production, and cheap enough to belong in CI as the "what does this deploy touch?" gate.
@@ -10,7 +9,7 @@ import { isMigrationLowering, migrationTarget } from "../core/Backend.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { BackendJournal, indexRows, rowId } from "./journal.ts";
 import { evaluateMigrations } from "./evaluate.ts";
-import { assertUniqueNames, checkVersions, readHistory, type RunnerOptions } from "./run.ts";
+import { assertUniqueNames, checkVersions, type RunnerOptions } from "./run.ts";
 import type {
   DeferredContract,
   Migration,
@@ -32,7 +31,7 @@ export async function planMigrations(
   const stored = await journal.readSchemaState();
   const versions = checkVersions(stored, options);
   const minSupported = versions.minSupportedSchemaVersion;
-  const { rows } = await readHistory(backend, journal, options.now ?? Date.now);
+  const rows = await journal.load();
 
   // The very evaluation a run performs, so a clean plan is a run that won't be refused.
   const evaluation = await evaluateMigrations(migrations, indexRows(rows), minSupported, options.applyContracts ?? false);

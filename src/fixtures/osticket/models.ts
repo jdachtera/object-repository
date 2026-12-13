@@ -5,7 +5,7 @@
  * `ost_` (the engine harness drops the tables with that prefix between cases), which is also osTicket's
  * own default TABLE_PREFIX.
  *
- * Modeling decisions (each one is a data point for the README's pattern table):
+ * Modeling decisions:
  * - osTicket's `int(11) unsigned auto_increment` keys stay real `integer()` columns (`ticket_id`, `id`,
  *   `topic_id`, …): the application filters, joins, orders and pages by them. The ORM's own `uuid` is a
  *   deterministic natural key (`"t:12"`, `"12:3"` for a form answer), so writes are idempotent and a
@@ -140,9 +140,8 @@ export const lacksBit = (path: string, bit: number, width: number): Expression =
 
 /**
  * The arithmetic form: bit B = 2^k is set iff `flags % 2B >= B` (exact for non-negative integers). Shorter
- * and usable inside value expressions (`cond`, `setExpr`, aggregates), and it agrees on six engines — but
- * `%` compiles to `trunc()` on the Postgres dialect, which pg-mem does not implement (bugs.test.ts), so the
- * engine-wide cases use the enumeration above.
+ * and usable inside value expressions (`cond`, `setExpr`, aggregates); the engine-wide cases use the
+ * enumeration above.
  */
 export const hasBitValue = (path: string, bit: number): ValueExpr => cmp(mod(field(path), bit * 2), ">=", bit);
 export const hasBitMod = (path: string, bit: number): Expression => compare(mod(field(path), bit * 2), ">=", bit);

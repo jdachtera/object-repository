@@ -1,8 +1,8 @@
 /**
  * Ranking window functions (`rowNumber`/`rank`/`denseRank`) over a partition — the portable
  * `$setWindowFields` / SQL `OVER (PARTITION BY … ORDER BY …)`. Verified identical on the in-memory
- * reference and pushed down to SQLite/columnar SQL. Closes the "rank within a partition" gap
- * (leaderboard rank, is-this-the-first-payment, top-N-per-group).
+ * reference and pushed down to SQLite/columnar SQL (leaderboard rank, is-this-the-first-payment,
+ * top-N-per-group).
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

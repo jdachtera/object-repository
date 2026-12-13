@@ -1,15 +1,11 @@
 /**
- * A transaction covers the code running inside its callback, not the whole manager (R1, R2).
+ * A transaction covers the code running inside its callback, not the whole manager.
  *
- * Before the fix, the transaction's state belonged to the manager. On a server where one manager
- * handles many requests, one request's open transaction made every other request's `patch()`,
- * `upsert()` and `create()` throw, and a transaction that threw discarded the backend's whole write
- * queue: writes another request had queued and not yet persisted, and writes the same caller queued
- * before the transaction began. Nothing reported it: the other request's `persist()` then resolved as if
- * its writes were stored. On Postgres and MySQL the earlier queue was moved into the transaction at
- * BEGIN and rolled back with it.
+ * On a server where one manager handles many requests, one request's open transaction must not make
+ * another request's `patch()`, `upsert()` or `create()` throw, and a transaction that throws must not
+ * discard writes queued outside it (by another request, or by the same caller before it began).
  *
- * Now the callback runs in an async context (`AsyncLocalStorage`). Writes made through the outer
+ * The callback runs in an async context (`AsyncLocalStorage`). Writes made through the outer
  * repositories inside it join the transaction; writes from anywhere else are left alone; a commit on a
  * write-batching backend flushes the transaction's writes alone. Run on every engine.
  */

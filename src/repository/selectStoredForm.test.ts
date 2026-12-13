@@ -1,7 +1,7 @@
 /**
  * `select()` answers as a filter does. SQLite projects a record as it holds it: an absent field stays
- * absent, not 1970-01-01 or null, and a boolean stays a boolean (V6). A computed field compares a
- * `date()` with epoch ms, and two dates by time, as the same comparison in a filter does (SEL-1).
+ * absent, not 1970-01-01 or null, and a boolean stays a boolean. A computed field compares a `date()`
+ * with epoch ms, and two dates by time, as the same comparison in a filter does.
  * Every engine is compared with the reference.
  */
 import { describe, expect, it } from "vitest";

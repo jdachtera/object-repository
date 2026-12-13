@@ -1,5 +1,5 @@
-// SQL-11: a fractional or huge number compared with an integer() column is bound as text and Postgres (and
-// pg-mem) fail to parse it as bigint, inline and through the = ANY path for long lists. Compared with InMemory.
+// A fractional or huge number compared with an integer() column, inline and through the = ANY path for
+// long lists; bound as text, Postgres (and pg-mem) would fail to parse it as bigint. Compared with InMemory.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, float, relationToOne, scalar, date } from "../properties/factories.js";

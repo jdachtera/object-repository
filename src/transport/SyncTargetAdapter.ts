@@ -11,8 +11,8 @@ import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { validateWireRecord } from "./validateWrite.ts";
 
 /**
- * How a `SyncTargetAdapter` serves a sync target. Prefer it to the positional constructor: it scopes
- * what each client pulls and pushes, validates pushed records, and pages pulls.
+ * How a `SyncTargetAdapter` serves a sync target: it scopes what each client pulls and pushes,
+ * validates pushed records, and pages pulls.
  */
 export interface SyncTargetAdapterOptions {
   target: SyncTarget;
@@ -58,10 +58,6 @@ export interface SyncTargetAdapterOptions {
 const DEFAULT_MAX_CHANGES = 1_000;
 const DEFAULT_MAX_SKEW_MS = 5 * 60 * 1000;
 
-function isOptions(value: SyncTarget | SyncTargetAdapterOptions): value is SyncTargetAdapterOptions {
-  return typeof (value as SyncTarget).pull !== "function" && "target" in value;
-}
-
 /**
  * Server-side bridge that exposes a `SyncTarget` over a transport (the sync counterpart of
  * `BackendAdapter`). It handles the `pull`/`push` wire methods and nothing else, so it can be served by
@@ -77,26 +73,10 @@ export class SyncTargetAdapter implements TransportAdapter {
   private readonly policy?: AccessPolicy;
   private readonly maxChanges?: number;
   private readonly maxPush?: number;
-  /** Built with the options form: models, exposure, policy and limits apply. */
-  private readonly scoped: boolean = false;
   private readonly maxClockSkewMs: number | null = null;
   private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 
-  constructor(options: SyncTargetAdapterOptions);
-  /**
-   * @deprecated Pass a `SyncTargetAdapterOptions` object: the positional form syncs every model to
-   * every caller, unpaged and unvalidated.
-   */
-  constructor(target: SyncTarget, schema?: SchemaVersioning, fingerprint?: string);
-  constructor(targetOrOptions: SyncTarget | SyncTargetAdapterOptions, schema?: SchemaVersioning, fingerprint?: string) {
-    if (!isOptions(targetOrOptions)) {
-      this.target = targetOrOptions;
-      this.schema = schema;
-      this.fingerprint = fingerprint;
-      return;
-    }
-    const options = targetOrOptions;
-    this.scoped = true;
+  constructor(options: SyncTargetAdapterOptions) {
     if (options.models === undefined) {
       throw new Error("SyncTargetAdapter: pass `models` (the server's RepositoryManager), or `models: null` to sync without validation.");
     }
@@ -141,7 +121,7 @@ export class SyncTargetAdapter implements TransportAdapter {
           const asked = typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : undefined;
           const cap = this.maxChanges === undefined ? asked : Math.min(asked ?? this.maxChanges, this.maxChanges);
           const result = await this.target.pull(cursor ?? null, ctx, cap === undefined ? undefined : { limit: cap });
-          return { ok: true, result: this.isScoped() ? this.scopePull(result, ctx) : result };
+          return { ok: true, result: this.scopePull(result, ctx) };
         }
         case "push": {
           const { changes } = (request.params ?? {}) as { changes?: unknown };
@@ -150,7 +130,6 @@ export class SyncTargetAdapter implements TransportAdapter {
           if (this.maxPush !== undefined && list.length > this.maxPush) {
             return fail("TOO_MANY_CHANGES", `A push may carry at most ${this.maxPush} changes; push the rest separately.`);
           }
-          if (!this.isScoped()) return { ok: true, result: await this.target.push(list, ctx) };
           const { accepted, rejected } = await this.checkPush(list, ctx);
           const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
           const scoped = this.scopeConflicts(result, ctx);
@@ -169,8 +148,6 @@ export class SyncTargetAdapter implements TransportAdapter {
     } catch (error) {
       if (error instanceof ValidationError || error instanceof PolicyError) return errorResponse(error);
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
-      // The positional form kept its old behaviour of forwarding the message.
-      if (!this.isScoped()) return fail("SYNC_ERROR", String((error as Error)?.message ?? error));
       try {
         this.onError?.(error, request, ctx);
       } catch {
@@ -180,10 +157,6 @@ export class SyncTargetAdapter implements TransportAdapter {
     }
   }
 
-  /** The options form: models, exposure, policy and limits apply. */
-  private isScoped(): boolean {
-    return this.scoped;
-  }
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
     const names = this.policy?.hide?.(model, ctx);

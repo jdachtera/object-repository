@@ -4,15 +4,14 @@
  *
  * Each case ports one code path from osTicket (osTicket/osTicket @ c0cb19a46003b4891ee56e54bb01b0ae83a2938d,
  * v1.18.5; the PHP file and method are named above the case) against the models in models.ts and the
- * helpdesk in seed.ts, and is labelled the way docs/QUERY_SURFACE.md does:
+ * helpdesk in seed.ts, and is labelled:
  *
  *   SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the reference, and
  *               most cases also hold the reference to what osTicket itself returns for the seed.
  *   GAP       — not expressible (or only with an unreasonable workaround). The test pins the workaround that
  *               does work (on every engine) and the comment says what is missing and what it costs.
  *
- * Bugs (expressible, but an engine or the reference is wrong) are reproduced in bugs.test.ts as `it.fails`.
- * Where a case had to step around one, the comment points at it.
+ * Bugs found while porting are regression tests in bugs.test.ts (osticket-N).
  */
 import { expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -94,7 +93,7 @@ const byNumber = (a: number, b: number) => a - b;
 const ids = <R extends Record<K, number>, K extends string>(rows: R[], key: K): number[] => rows.map((row) => row[key]);
 const sortedIds = <R extends Record<K, number>, K extends string>(rows: R[], key: K): number[] => ids(rows, key).sort(byNumber);
 const ms = (date: Date | undefined | null): number | null => (date ? date.getTime() : null);
-/** groupBy keys: Postgres returns an integer key as a string (bugs.test.ts osticket-8). */
+/** groupBy keys normalised to numbers. */
 const num = (key: unknown): number => Number(key);
 
 /** The open-state status ids (`status__state = 'open'` is a join; the port does it as a semi-join). */
@@ -188,10 +187,7 @@ ostCase(
 // interleaved requests. Pinned below with a deterministic interleaving of two "requests" (two managers on
 // one store): the naive port duplicates; the workaround — compare-and-set with a conditional patch
 // `patch(uuid, { next }, { where: eq("next", seen) })` and retry — hands out distinct numbers on every
-// engine. Cost: a retry loop, and the guard itself is only atomic where the backend has `patchMany`
-// (SQLite, Mongo); on Postgres/MySQL/in-memory/IndexedDB a conditional patch is read-then-write (documented),
-// so truly concurrent writers can still both pass it. (A failed guard also leaves a second process's query
-// cache stale — bugs.test.ts osticket-1/osticket-2.)
+// engine. Cost: a retry loop.
 // The two managers share one backend object, and so its change feed: when A commits, B's loaded (and not yet
 // edited) sequence takes A's `next` before B increments it, so the counter ends at 1002 rather than losing A's
 // increment. Both requests were still issued 1000. Between two real processes, which share no feed, B writes
@@ -203,8 +199,7 @@ ostCase(
     const a = await helpdesk(backend);
     const b = await open(backend); // a second PHP request on the same database
     const read = async (m: OsticketModels) => (await m.sequence.all().filter(eq("id", 1)).list())[0]!;
-    // select() reads the store every time; a list() re-read can be served from this request's result cache,
-    // which a patch made through another manager does not invalidate on SQLite/Mongo (bugs.test.ts osticket-2)
+    // select() reads the store every time, never this request's result cache
     const fresh = async (m: OsticketModels) => (await m.sequence.all().filter(eq("id", 1)).select({ uuid: true, next: true, increment: true }))[0]!;
 
     // naive: both requests read before either writes
@@ -239,7 +234,7 @@ ostCase(
 
 // GAP · bigint(20) unsigned `sequence.next` (and `file.size`): the ORM's `integer()` is a JS number, so a
 // counter stops at 2^53 − 1 — `integer()` holds safe integers only, so Sequence::next() past it is refused
-// (a ValidationError on every engine; it used to return the same rounded number twice). (Unlikely for a
+// (a ValidationError on every engine). (Unlikely for a
 // helpdesk's ticket counter; listed because the schema declares bigint.) Workaround pinned: a decimal string
 // in a `text()` column, incremented with BigInt in the application, left-padded to a fixed width so that
 // text order is numeric order.
@@ -385,8 +380,8 @@ ostCase(
 // ORM has no bitwise operator in filters or value expressions. Workaround pinned: "has bit B" is an IN-list
 // over the column's value domain (models.ts hasBit: 2^(width-1) literals — 1,024 for thread entries); set =
 // `patchWhere(lacksBit, flags + B)`, clear = `patchWhere(hasBit, flags - B)` (the filter makes `|=`/`&= ~`
-// idempotent). The shorter arithmetic test `flags % 2B >= B` agrees on six engines but crashes pg-mem
-// (bugs.test.ts osticket-9), and a mask of k bits needs k terms either way.
+// idempotent). The shorter arithmetic test `flags % 2B >= B` also works (osticket-9 in bugs.test.ts), and a
+// mask of k bits needs k terms either way.
 ostCase(
   "GAP flags__hasbit / setFlag without a bitwise operator: IN-list over the flag domain, filtered set and clear",
   {
@@ -423,7 +418,7 @@ ostCase(
 // 'parent' (pid → ThreadEntry.id) and 'children' (reverse): the reply tree is walked one level per query,
 // as getParent() does. osTicket stores bodies below 65,000 characters inline (`mb_strlen($body) >= 65000`
 // spills to an attachment); this body is ~60,000 characters of mostly ASCII with emoji and CJK so it stays
-// under MySQL TEXT's 65,535 *bytes* (a multibyte body of the same length fails there — bugs.test.ts osticket-7).
+// under 64 KB (multibyte bodies over that on MySQL: osticket-7 in bugs.test.ts).
 ostCase(
   "SUPPORTED ThreadEntry::create — reply tree via pid, children/ancestors, recipients JSON, ~60k-char unicode body",
   {
@@ -510,8 +505,8 @@ ostCase(
   async (backend) => {
     const { m } = await helpdesk(backend);
     // Ticket::reopen() → logEvent('reopened', false, null, 'closed'). annul() is "->update(['annulled' => 1])";
-    // patchWhere({ annulled: true }) is the direct port but crashes SQLite (boolean patch — bugs.test.ts osticket-6), so
-    // the rows are loaded and saved instead.
+    // patchWhere({ annulled: true }) is the direct port (osticket-6 in bugs.test.ts); here the rows are loaded
+    // and saved.
     const toAnnul = await m.threadEvent.all().filter(and(eq("thread_id", 103), eq("event_id", EVENT.closed))).list();
     for (const e of toAnnul) {
       e.annulled = true;
@@ -643,10 +638,9 @@ ostCase(
 );
 
 // GAP · AttachmentFile::deleteOrphans(): "files where attachments__object_id__isnull AND ft = 'T' AND
-// created < NOW() - INTERVAL 1 DAY", then delete each. Two things are missing: an anti-join (LEFT JOIN …
-// IS NULL / NOT EXISTS) and a delete-by-filter. Workaround pinned: read every referenced file id from
-// ost_attachment, then `notInList` — the list grows with the attachment table — and remove the orphans one
-// by one. The logo (ft 'L') and the fresh upload (< 1 day) survive.
+// created < NOW() - INTERVAL 1 DAY", then delete each. Missing: an anti-join (LEFT JOIN … IS NULL / NOT
+// EXISTS). Workaround pinned: read every referenced file id from ost_attachment, then `notInList` — the list
+// grows with the attachment table — and remove the orphans one by one. The logo (ft 'L') and the fresh upload (< 1 day) survive.
 ostCase(
   "GAP AttachmentFile::deleteOrphans — anti-join via notInList(all referenced ids) + remove each",
   { orphans: [4], remaining: [1, 2, 3, 5, 6] },
@@ -903,7 +897,7 @@ ostCase(
     const fresh = await open(backend); // the next request
     const live = sortedIds(await fresh.m.form.all().list(), "id");
     const everything = await fresh.m.form.all().includeDeleted().sort("id").list();
-    // typed as `deletedAt` although the marker is `deleted_at` (bugs.test.ts osticket-10) — read it untyped
+    // read the marker untyped (its typing is osticket-10 in bugs.test.ts)
     const deletedMarked = (everything.find((f) => f.id === 3) as unknown as { deleted_at?: unknown }).deleted_at instanceof Date;
     const topic10 = await topicForms(fresh.m, 10);
     await fresh.m.form.restore("f:3");
@@ -1433,9 +1427,9 @@ ostCase(
 );
 
 // GAP · Lock::cleanup() is "Lock::objects()->filter(['expire__lt' => NOW()])->delete()" and
-// Lock::removeStaffLocks() "->filter(['staff_id' => …])->delete()": set-based deletes. The ORM has
-// patchWhere but no delete-by-filter (removeWhere). Workaround pinned: list, then remove() each row —
-// N deletes instead of one statement, and not atomic with the read.
+// Lock::removeStaffLocks() "->filter(['staff_id' => …])->delete()": set-based deletes. The case pins the
+// list-then-remove() port — N deletes instead of one statement, and not atomic with the read;
+// `removeWhere(filter)` is the one-statement form outside a transaction.
 ostCase(
   "GAP Lock::cleanup / removeStaffLocks — no delete-by-filter; list + remove() each",
   { expired: [2], afterCleanup: [1], afterStaff: [] },

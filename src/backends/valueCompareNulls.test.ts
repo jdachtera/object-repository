@@ -4,14 +4,13 @@
  *
  * The reference compares two-valued (`compareJson`), reading a missing field as null: `=` holds for
  * null = null and `!=` for 5 != null, an ordering never holds with a null side, and `<=`/`>=` hold when
- * the sides are equal, two nulls included. The compiled comparisons were the engine's own:
+ * the sides are equal, two nulls included. Every compiler builds that rule (SQL: `compareFragment`, shared
+ * by SQLite and the columnar compiler; Mongo: `compareValues`) rather than the engine's own:
  * - Mongo's aggregation operators order by BSON type, missing and null below every number, so
- *   `lte(field("qty"), field("min_qty"))` matched a null `qty`; and `$eq` tells missing from null, so
- *   `cmp(field("x"), "=", null)` missed a record without `x`.
+ *   `lte(field("qty"), field("min_qty"))` would match a null `qty`; and `$eq` tells missing from null, so
+ *   `cmp(field("x"), "=", null)` would miss a record without `x`.
  * - SQL is three-valued: `x = NULL` and `x <> 5` with a null `x` are NULL, which WHERE and CASE take as
- *   false — on SQLite's filters and patches, and on the Postgres/MySQL filters and aggregates.
- * Every compiler now builds the reference's rule (SQL: `compareFragment`, shared by SQLite and the
- * columnar compiler; Mongo: `compareValues`).
+ *   false.
  */
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

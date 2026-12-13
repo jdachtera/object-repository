@@ -68,7 +68,7 @@ jobs:
       # nightly by the scheduled job below).
       - run: pnpm audit --prod --audit-level high
       - run: pnpm run typecheck
-      # The fixtures hold type-level regression tests (mastodon-9, wordpress-13/14) that only a typecheck catches.
+      # The fixtures hold type-level regression tests that only a type-check catches.
       - run: pnpm run typecheck:fixtures
       # The full suite, live engines included. Locally the pre-push hook runs them only when a server is
       # reachable, so this is where they always gate.

@@ -40,8 +40,8 @@ function isComposite(value: JsonValue | undefined): boolean {
  * the same scalar of the same type (`===`); an array only to an array of the same length whose elements
  * are equal in order; an object only to one with the same keys, in the same order, holding equal values.
  * That is SQLite's comparison of the JSON text, Mongo's `$eq` on an array or subdocument, and what the
- * columnar SQL engines get from this function on their scan path. `===` alone compared arrays by
- * identity, so `eq(arrayField, [3])` never matched on the reference while SQLite and Mongo found the row.
+ * columnar SQL engines get from this function on their scan path. Plain `===` would compare arrays by
+ * identity, so `eq(arrayField, [3])` would never match.
  */
 export function jsonEqual(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
   if (left === right) return true;

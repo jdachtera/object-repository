@@ -1,7 +1,6 @@
 /**
- * Bugs found porting Magento 2's data layer (see README.md "Findings"). Each is a minimal reproduction, now a
- * regression test: it asserts the correct behaviour as a plain `it` (the bugs are fixed). Every case failed for
- * the stated reason before the fix (the failure is quoted in its comment).
+ * Bugs found porting Magento 2's data layer, kept as regression tests: each case asserts the correct behaviour.
+ * The numbered sections are the ids other fixtures cite as magento-N.
  *
  * Engine-specific cases open that engine directly (`engines.list.find(e => e.name === …)`); the in-memory
  * reference is `engines.reference()`.
@@ -35,18 +34,12 @@ async function boot<M>(backend: Backend, define: (orm: RepositoryManager) => M) 
 const catalog = (orm: RepositoryManager) => ({ ...defineStore(orm), ...defineEav(orm), ...defineCatalog(orm) });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 1. Postgres orders and compares text by the database's linguistic collation
+// 1. Postgres orders and compares text in code-point order
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("Postgres text order/comparison follows code-point order, not the database collation (en_US.utf8)", () => {
-  // Magento: Catalog/Model/ResourceModel/Category::getCategoryWithChildren — `path LIKE '%/3' OR path LIKE '%/3/%'
-  // ORDER BY path` — relies on byte order of the materialized path to get parents before their subtrees, and the
-  // admin product grid sorts by SKU. The reference (JS `<`), SQLite, MySQL (the backend forces utf8mb4_bin), Mongo,
-  // IndexedDB and pg-mem all order by code point; real Postgres emits a bare ORDER BY "path" and the test
-  // database's collation is en_US.utf8, which ignores '/' and '-' at the first level and sorts case-insensitively.
-  // Plain-`it` failure: expected [ '1/2/3', '1/2/3/4', '1/2/3/41', '1/2/3/4/11' ] to deeply equal
-  // [ '1/2/3', '1/2/3/4', '1/2/3/4/11', '1/2/3/41' ]  (and the SKU order / `lt` result set likewise).
-  // Suspected cause: src/backends/sql/SqlBackend.ts orderClause() and compile.ts compileCompare() emit no
-  // COLLATE "C" for Postgres text columns (dialect.ts creates them as plain `text`).
+  // Magento: Category::getCategoryWithChildren — `path LIKE '%/3' OR path LIKE '%/3/%' ORDER BY path` — relies on
+  // byte order of the materialized path to get parents before their subtrees, and the admin product grid sorts by
+  // SKU. Every engine must order (and range-compare) by code point, whatever the database collation.
   const scenario = async (backend: Backend) => {
     const { m } = await boot(backend, catalog);
     for (const [entity_id, path] of [
@@ -93,21 +86,13 @@ describe("Postgres text order/comparison follows code-point order, not the datab
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 2. SUM/AVG over float() fields differ across engines
+// 2. SUM/AVG over float() fields agree across engines
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("sum/avg of float() money agree between the reference and SQLite/Mongo", () => {
   // Magento: Sales/Model/ResourceModel/Report/Order/Createdat::_aggregateByField — SUM(base_grand_total …) per
-  // day/store/status; the dashboard lifetime sales; any totals report. Three ordinary order totals (10.10, 20.20,
-  // 30.30): the reference adds left to right (60.599999999999994), as Postgres/MySQL/IndexedDB do, but SQLite's
-  // sum() uses Kahan–Babuška–Neumaier summation (3.43+) and Mongo's $sum a double-double accumulator, both
-  // returning 60.6. (avg goes through the same accumulators: in the probe for this port, eight totals averaged
-  // 7.750000000000001 on the reference and 7.75 on SQLite/Mongo; for these three the averages happen to agree.)
-  // Plain-`it` failure on SQLite and on Mongo:
-  //   expected { sum: 60.6, avg: 20.2 } to deeply equal { sum: 60.599999999999994, avg: 20.2 }
-  // The library promises "identical result either way" for pushed-down aggregates (README, ARCHITECTURE §11).
-  // Root cause is the missing decimal type (GAP); the visible defect is the cross-engine disagreement.
-  // Suspected cause: src/repository/QueryCollection.ts aggregate() trusts the pushed-down SUM; the reference's
-  // reduce (src/expressions/aggregateReduce.ts) sums naively.
+  // day/store/status. Three order totals (10.10, 20.20, 30.30) must sum the same everywhere: every engine sums
+  // with compensation, as SQLite's sum() does (60.6, not 60.599999999999994). The root problem — no decimal
+  // type — is a GAP in app.test.ts.
   const scenario = async (backend: Backend) => {
     const { m } = await boot(backend, (orm) => ({ ...defineStore(orm), ...defineInventory(orm), ...defineSales(orm) }));
     [10.1, 20.2, 30.3].forEach((base_grand_total, i) =>
@@ -117,10 +102,8 @@ describe("sum/avg of float() money agree between the reference and SQLite/Mongo"
     return m.order.all().filter(eq("status", "complete")).aggregate((a) => ({ sum: a.sum("base_grand_total"), avg: a.avg("base_grand_total") }));
   };
 
-  // Fixed by summing with compensation on the reference (aggregateReduce.ts compensatedSum), as SQLite and
-  // Mongo do; Postgres and MySQL now sum each group's values the same way.
   it("reference (compensated sum; it was a naive left-to-right sum)", async () => {
-    expect((await scenario(engines.reference())).sum).toBe(60.6); // was 10.1 + 20.2 + 30.3 = 60.599999999999994
+    expect((await scenario(engines.reference())).sum).toBe(60.6); // a naive left-to-right sum gives 60.599999999999994
   });
   it("SQLite sum/avg agree with the reference", async (ctx) => {
     expect(await scenario(await open("SQLite", () => ctx.skip()))).toEqual(await scenario(engines.reference()));
@@ -131,15 +114,11 @@ describe("sum/avg of float() money agree between the reference and SQLite/Mongo"
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 3. MySQL text() is TEXT: 65,535 bytes
+// 3. MySQL text() holds more than 65,535 bytes
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("MySQL stores text() values over 65,535 bytes", () => {
   // Magento: catalog_product_entity_text.value is MEDIUMTEXT (Page Builder product descriptions routinely exceed
-  // 64 KB), cms_page.content MEDIUMTEXT, sales_order_item.product_options LONGTEXT. The dialect maps text() to
-  // MySQL TEXT and its comment/README claim "no length cap → never truncates long strings" / "no more varchar(255)
-  // truncation". Every other engine stores the 80,000-byte value. Plain-`it` failure on MySQL:
-  //   Error: Data too long for column 'value' at row 1
-  // Suspected cause: src/backends/sql/dialect.ts MYSQL_TYPES.text = "text" (should be MEDIUMTEXT/LONGTEXT).
+  // 64 KB), sales_order_item.product_options LONGTEXT. An 80,000-byte value must be stored.
   const scenario = async (backend: Backend) => {
     const { m } = await boot(backend, catalog);
     const description = "<p>Größe XL — 日本語の説明 🧳</p>".repeat(2_000); // ≈ 80 KB of UTF-8
@@ -157,17 +136,12 @@ describe("MySQL stores text() values over 65,535 bytes", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 4. A failed insert leaves a phantom instance in the identity map
+// 4. A failed insert leaves no instance in the identity map
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("get(uuid) returns null for an instance whose insert failed", () => {
-  // Magento: UrlRewrite DbStorage::doReplace / insertMultiple catches the duplicate-key error, then looks rewrites up
-  // again (findUrlConflicted); Customer save catches AlreadyExistsException and re-reads. After `save(new)` +
-  // `persist()` rejects on a unique key, `get(uuid)` must say the record does not exist. It returns the never-stored
-  // instance (createInstance put it in the identity cache and nothing evicts it) — on every engine, the reference
-  // included; a second manager over the same store correctly finds nothing. `create()` evicts on failure
-  // (Repository.evictPendingCreates), `save()` does not. Plain-`it` failure on the reference:
-  //   expected { uuid: 'ur:99', … } to be null
-  // Suspected cause: src/repository/Repository.ts persist() only evicts `pendingCreates`; createInstance() caches.
+  // Magento: UrlRewrite DbStorage::doReplace catches the duplicate-key error, then looks rewrites up again;
+  // Customer save catches AlreadyExistsException and re-reads. After `save(new)` + `persist()` rejects on a unique
+  // key, `get(uuid)` must say the record does not exist.
   it("after a unique violation, get(uuid) returns null for the record the store refused", async () => {
     const backend = engines.reference();
     const { m } = await boot(backend, defineUrlRewrite);
@@ -182,23 +156,13 @@ describe("get(uuid) returns null for an instance whose insert failed", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 5. persist() inside orm.transaction() escapes the rollback on write-batching engines
+// 5. persist() inside orm.transaction() is rolled back on write-batching engines
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("a persist() inside orm.transaction() is rolled back on in-memory / IndexedDB / SQLite / Mongo", () => {
-  // Magento: QuoteManagement::submitQuote places the order (orderManagement->place persists the order and its
-  // items, then the payment and inventory observers run) inside one DB transaction; an exception later rolls the
-  // order back. The README's interactive example persists mid-callback ("now visible to the next read in this tx;
-  // atomic on commit") and RepositoryManager.transaction's JSDoc says "If fn throws, nothing is persisted". On
-  // Postgres/MySQL that holds. On a write-batching backend the tx-scoped repository's persist() flushes straight to
-  // the store and survives the throw — although patch()/upsert()/create() are refused there precisely because they
-  // "commit immediately and won't roll back". SQLite is affected too even though its capabilities say
-  // `transactions: true` and the docs list it with Postgres/MySQL as a real-transaction engine: SQLiteBackend has
-  // no transaction() method, so the manager runs it as write-batching (patch() inside it throws as well).
-  // IndexedDB and Mongo behave like the reference (write-batching). (pg-mem, too, keeps the row — its emulated
-  // ROLLBACK doesn't undo the write — so it is left out of the control.)
-  // Plain-`it` failure on the reference, SQLite, IndexedDB and Mongo: expected 1 to be +0 (the order is still there).
-  // Suspected cause: src/repository/Repository.ts persist() does not check txState.mode === "batching" (unlike
-  // assertImmediateWriteAllowed); src/backends/sqlite/SQLiteBackend.ts lacks transaction().
+  // Magento: QuoteManagement::submitQuote places the order (persisting it and its items) inside one DB
+  // transaction; an exception later rolls the order back. A tx-scoped `persist()` mid-callback must not survive
+  // the callback's throw on the reference, SQLite, IndexedDB or Mongo. (pg-mem's emulated ROLLBACK doesn't undo
+  // the write, so it is left out of the control.)
   const scenario = async (backend: Backend) => {
     const { orm, m } = await boot(backend, (orm) => ({ ...defineStore(orm), ...defineInventory(orm), ...defineSales(orm) }));
     await orm
@@ -228,16 +192,12 @@ describe("a persist() inside orm.transaction() is rolled back on in-memory / Ind
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 6. Pushed-down groupBy returns raw driver values as keys
+// 6. Pushed-down groupBy keys are decoded to the property's type
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("SQL groupBy keys are decoded: Postgres integer keys come back as numbers, MySQL booleans as true/false", () => {
-  // Magento: Category::getProductCount for the admin tree (COUNT … GROUP BY category_id), the report's GROUP BY
-  // store_id, Reports' GROUP BY is_active/customer_group. `groupBy("category_id")` is typed `key: number`; real
-  // Postgres returns the BIGINT column as the driver's string ("4"), MySQL returns a boolean() TINYINT(1) key as
-  // 1/0. Rows themselves are decoded (decodeValue) — only aggregate keys are not. Plain-`it` failure on Postgres:
-  //   expected [ [ '3', 1 ], [ '4', 2 ] ] to deeply equal [ [ 3, 1 ], [ 4, 2 ] ]
-  // and on MySQL: expected [ [ 0, 1 ], [ 1, 2 ] ] to deeply equal [ [ false, 1 ], [ true, 2 ] ].
-  // Suspected cause: src/backends/sql/SqlBackend.ts aggregate(): `key: plan.groupBy.map((_, i) => row[`g${i}`])`.
+  // Magento: Category::getProductCount (COUNT … GROUP BY category_id), the report's GROUP BY store_id.
+  // `groupBy("category_id")` is typed `key: number`; Postgres drivers return BIGINT as a string and MySQL a
+  // TINYINT(1) boolean as 1/0, so keys must be decoded.
   const counts = async (backend: Backend) => {
     const { m } = await boot(backend, catalog);
     for (const [category_id, product_id] of [
@@ -272,15 +232,12 @@ describe("SQL groupBy keys are decoded: Postgres integer keys come back as numbe
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 7. Mongo: a field-vs-field comparison treats a missing value as smaller than any number
+// 7. Mongo: a field-vs-field comparison with a missing operand doesn't match
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("Mongo computed comparison (field vs field) skips rows whose operand is missing", () => {
-  // Magento: CatalogInventory Stock::updateSetOutOfStock — `is_in_stock = 0 WHERE qty <= min_qty` (both columns;
-  // qty is nullable). The reference (and SQL: NULL <= x is unknown) treats a missing operand as unordered → no
-  // match. Mongo compiles `lte(field("qty"), field("min_qty"))` to `$expr: { $lte: ["$qty", "$min_qty"] }`, and in
-  // BSON order a missing/null value sorts before numbers, so the NULL-qty item is flagged out of stock.
-  // Plain-`it` failure on Mongo: expected [ 'si:1', 'si:2' ] to deeply equal [ 'si:1' ]
-  // Suspected cause: src/backends/mongo/MongoBackend.ts expr() (and MONGO_VALUES.vcompare) emit no null guard.
+  // Magento: CatalogInventory Stock::updateSetOutOfStock — `is_in_stock = 0 WHERE qty <= min_qty` (qty is
+  // nullable). A missing operand is unordered, as in SQL, so the NULL-qty item must not be flagged (Mongo's BSON
+  // order puts null below numbers).
   const scenario = async (backend: Backend) => {
     const { m } = await boot(backend, defineInventory);
     m.stockItem.save(m.stockItem.createInstance({ uuid: "si:1", item_id: 1, product_id: 30, qty: 0, min_qty: 0, is_in_stock: 1 }));
@@ -298,18 +255,12 @@ describe("Mongo computed comparison (field vs field) skips rows whose operand is
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 8. scalar() values are stored JSON-encoded in SQL columns, so filters on them never match
+// 8. Filters on scalar() values match on the columnar SQL engines
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("filters on a scalar() property match on Postgres / MySQL / pg-mem", () => {
-  // Magento: customer_visitor.visitor_id / catalog_product_frontend_action.action_id are BIGINT UNSIGNED. The
-  // factories' own doc suggests `scalar()` for "a BigInt stored as text". On the columnar SQL engines the value is
-  // written JSON-encoded ('"00000000000000000001"', dialect.ts encodeValue case "scalar") but a filter binds the
-  // plain string, so `eq`/`gte` compare against the quoted text: the lookup by id finds nothing. The reference,
-  // SQLite, IndexedDB and Mongo find the row. Plain-`it` failure on Postgres:
-  //   expected { exact: [], atLeast: [ '18446744073709551615' ] } to deeply equal
-  //   { exact: [ '9007199254740993' ], atLeast: [ '18446744073709551615', '9007199254740993' ] }
-  // Suspected cause: src/backends/sql/compile.ts compileCompare() pushes down a compare on a "scalar" column
-  // without encoding the operand the way encodeValue() encoded the stored value.
+  // Magento: customer_visitor.visitor_id is BIGINT UNSIGNED, and `scalar()` is the documented way to store "a
+  // BigInt as text". On the columnar SQL engines the stored value is JSON-encoded, so a filter must compare the
+  // encoded operand.
   const bigint: StandardSchemaV1<unknown, bigint> = {
     "~standard": { version: 1, vendor: "mg-fixture", validate: (v) => (typeof v === "bigint" ? { value: v } : { issues: [{ message: "bigint" }] }) }
   };
@@ -344,17 +295,11 @@ describe("filters on a scalar() property match on Postgres / MySQL / pg-mem", ()
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 9. SQLite native patch/upsert cannot bind a boolean
+// 9. SQLite native patch/upsert binds a boolean
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("SQLite patch/patchWhere/upsert setting a boolean() field writes it", () => {
   // Magento: `UPDATE quote SET is_active = 0` when the cart converts (QuoteManagement::submitQuote),
-  // `is_in_stock = 0` (Stock::updateSetOutOfStock), `UPDATE store SET is_active = …`. With those columns declared
-  // boolean(), SQLite's native patchMany/upsert bind the JS boolean as a statement parameter, which node:sqlite
-  // rejects; every other engine applies the write. Plain-`it` failure on SQLite:
-  //   TypeError: Provided value cannot be bound to SQLite parameter 1.
-  // Suspected cause: src/backends/sqlite/SQLiteBackend.ts patchDataExpr() / setFieldsExpr() push `op.value`
-  // unconverted (filters go through coerce(), which maps booleans; and storing 1/0 via json_set would also lose the
-  // JSON boolean type — `json('true')` is needed).
+  // `is_in_stock = 0` (Stock::updateSetOutOfStock). SQLite's native patchMany/upsert must store a JSON boolean.
   const scenario = async (backend: Backend, write: "patchWhere" | "upsert") => {
     const { m } = await boot(backend, (orm) => ({ ...defineStore(orm), ...defineInventory(orm), ...defineSales(orm) }));
     m.quote.save(m.quote.createInstance({ uuid: "q:1", entity_id: 1, store_id: 1, is_active: true }));
@@ -376,16 +321,11 @@ describe("SQLite patch/patchWhere/upsert setting a boolean() field writes it", (
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 10. pg-mem: a to-one relation filter compiles to SQL pg-mem cannot parse
+// 10. pg-mem: a to-one relation filter compiles to SQL pg-mem parses
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("(pg-mem) cross-relation filter on a to-one reference resolves", () => {
-  // Magento: Reports' bestsellers / "items of complete orders" — sales_order_item JOIN sales_order ON status. The
-  // relation rewrite produces `IN` over the to-one reference, which PostgresBackend pushes down as
-  // ("_extra"::jsonb #> '{order}') IN ('"o:1"'::jsonb, …). Real Postgres runs it; pg-mem — one of the harness's
-  // engines and the library's own Postgres test double — fails to parse `#>`. Low severity (an emulator gap), but the
-  // query crashes instead of falling back to the scan path the backend has for everything else it can't compile.
-  // Plain-`it` failure on pg-mem: Error: 💔 Your query failed to parse. … Unexpected op_compare token: ">".
-  // Suspected cause: src/backends/sql/dialect.ts postgresDialect.jsonExtract (`#>`) used for relation references.
+  // Magento: Reports' "items of complete orders" — sales_order_item JOIN sales_order ON status. The relation
+  // rewrite produces `IN` over the to-one reference, whose JSON path must compile to SQL pg-mem can parse.
   const scenario = async (backend: Backend) => {
     const { m } = await boot(backend, (orm) => ({ ...defineStore(orm), ...defineInventory(orm), ...defineSales(orm) }));
     const order = m.order.createInstance({ uuid: "o:1", entity_id: 1, increment_id: "000000001", store_id: 1, status: "complete" });

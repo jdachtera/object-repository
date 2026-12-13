@@ -1,9 +1,8 @@
 /**
  * Core contracts for the composable backend architecture.
  *
- * These are the stable seams every layer implements (ARCHITECTURE.md). They are
- * runtime-free type declarations on purpose — the concrete stores, decorators, transports,
- * and sync engine are built against them in later roadmap steps.
+ * These are the stable seams every layer implements (ARCHITECTURE.md): runtime-free type
+ * declarations that the concrete stores, decorators, transports and sync engine are built against.
  */
 export type {
   SchemaVersioning,

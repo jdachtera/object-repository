@@ -30,7 +30,7 @@ const allNotes: QueryPlan = { model: "Note", where: all().serialize(), order: []
 /** A server store + the full transport bridge over it; `remote` is what a client's SyncBackend uses. */
 function server(store: Backend = new InMemoryBackend()) {
   const target = new BackendSyncTarget(store);
-  const transport = new InProcessTransport(new SyncTargetAdapter(target));
+  const transport = new InProcessTransport(new SyncTargetAdapter({ target, models: null }));
   return { store, target, remote: new RemoteSyncTarget(transport) };
 }
 
@@ -180,18 +180,25 @@ describe("durable sync stack (SyncBackend ⇄ transport ⇄ BackendSyncTarget)",
   });
 
   it("SyncTargetAdapter rejects non-sync methods and surfaces target errors", async () => {
-    const adapter = new SyncTargetAdapter(new BackendSyncTarget(new InMemoryBackend()));
+    const adapter = new SyncTargetAdapter({ target: new BackendSyncTarget(new InMemoryBackend()), models: null });
     const bad = await adapter.handle({ method: "query", params: {} } as never, ctx);
     expect(bad.ok).toBe(false);
     expect(bad.error?.code).toBe("UNSUPPORTED_METHOD");
 
+    const seen: unknown[] = [];
     const throwing = new SyncTargetAdapter({
-      pull: () => Promise.reject(new Error("target down")),
-      push: () => Promise.resolve({ acknowledged: [], conflicts: [] })
+      target: {
+        pull: () => Promise.reject(new Error("target down")),
+        push: () => Promise.resolve({ acknowledged: [], conflicts: [] })
+      },
+      models: null,
+      onError: (error) => seen.push(error)
     });
     const err = await throwing.handle({ method: "pull", params: { cursor: null } }, ctx);
     expect(err.ok).toBe(false);
-    expect(err.error).toEqual({ code: "SYNC_ERROR", message: "target down" });
+    // The store's message stays on the server (it can name hosts or tables); onError gets the error.
+    expect(err.error).toEqual({ code: "SYNC_ERROR", message: "An internal error occurred." });
+    expect(seen.map((e) => (e as Error).message)).toEqual(["target down"]);
   });
 
   it("RemoteSyncTarget throws on a non-ok transport response", async () => {
@@ -204,7 +211,7 @@ describe("durable sync stack (SyncBackend ⇄ transport ⇄ BackendSyncTarget)",
 
   it("works over a real HTTP server (createRequestListener + HttpTransport)", async () => {
     const target = new BackendSyncTarget(new InMemoryBackend());
-    const httpServer: Server = createServer(createRequestListener(new SyncTargetAdapter(target)));
+    const httpServer: Server = createServer(createRequestListener(new SyncTargetAdapter({ target, models: null })));
     await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
     const port = (httpServer.address() as AddressInfo).port;
     try {

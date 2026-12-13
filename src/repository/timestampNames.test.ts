@@ -1,5 +1,5 @@
 /**
- * `timestamps` takes the names to store the two dates under (C47's leftover; DECISIONS.md §6): an
+ * `timestamps` takes the names to store the two dates under (DECISIONS.md §6): an
  * existing table's `created_at`/`updated_at` columns, as Ghost and most SQL applications name them. The
  * model type names them the same. Run on every engine.
  */

@@ -1,7 +1,6 @@
 /**
  * A range comparison against an `array()` field matches nothing, as in the reference (arrays have no
- * order). The columnar SQL backend used to push it down as a comparison of the column's JSON text, which
- * a partially pushed-down filter now reaches more often.
+ * order). The columnar SQL backend must not push it down as a comparison of the column's JSON text.
  */
 import { it, expect } from "vitest";
 import { newDb } from "pg-mem";

@@ -1,8 +1,8 @@
 /**
  * The reference is the spec for values (DECISIONS.md §4). Comparisons written as value expressions fold
- * a mistyped comparand as plain filters do (V2), a partial unique index's predicate does too (V3), SQLite
- * holds an untyped path and a text match to the comparand's JSON type (V5), and a null comparand is equal
- * only to a stored null and unordered (V7). Every engine is compared with the reference.
+ * a mistyped comparand as plain filters do, a partial unique index's predicate does too, SQLite holds an
+ * untyped path and a text match to the comparand's JSON type, and a null comparand is equal only to a
+ * stored null and unordered. Every engine is compared with the reference.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

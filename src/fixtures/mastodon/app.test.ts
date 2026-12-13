@@ -4,15 +4,14 @@
  *
  * Each case ports one code path of Mastodon (mastodon/mastodon @ 230877f62396a1fdc0b0f71fa6fd56a0f56e1ef8;
  * the Ruby file and method are named above the case) against the models in models.ts, the write paths
- * in services.ts and the instance in seed.ts, and is labelled the way docs/QUERY_SURFACE.md does:
+ * in services.ts and the instance in seed.ts, and is labelled:
  *
  *   SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the reference, and
  *               the reference is also held to the answer Mastodon itself gives for the seed.
  *   GAP       — not expressible (or only with an unreasonable workaround). The test pins the workaround
  *               that does work on every engine; the comment says what is missing and what it costs.
  *
- * Bugs (expressible, but an engine or the reference is wrong) are reproduced in bugs.test.ts with
- * `it.fails`; where a case here steps around one, the comment names it (mastodon-N).
+ * Bugs found while porting are regression tests in bugs.test.ts (mastodon-N).
  */
 import { expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -175,12 +174,12 @@ onEveryEngine(engines, "SUPPORTED PostStatusService + callbacks: conversations, 
 // GAP — 64-bit snowflake ids. lib/mastodon/snowflake.rb `id_at`: (ms << 16) + sequence. Every id minted
 // since 1970-01-04 is above 2^53 (today's are ~1.2e17), and the library has no 64-bit integer type:
 // `integer()` is a JS number (two statuses minted in the same millisecond would collapse to one value),
-// so its validator refuses an unsafe integer on every engine and a snowflake can't go in at all. The workaround the port uses everywhere: a 19-digit zero-padded
-// decimal string (`sid`), whose string order is numeric order on every engine — so `sort("id", true)`,
+// so its validator refuses an unsafe integer on every engine and a snowflake can't go in at all. The
+// workaround the port uses everywhere: a 19-digit zero-padded decimal string (`sid`), whose string order is
+// numeric order on every engine — so `sort("id", true)`,
 // `lt("id", max_id)` and keyset `page()` push down unchanged. Cost: 19-byte keys, the app pads every
 // comparand, and id arithmetic (`id_at`, `id + rand(100)` on a collision) happens in BigInt in the app.
-// (The documented BigInt route, `scalar()` with a text codec, can't be filtered on Postgres/MySQL —
-// bugs.test.ts mastodon-6.)
+// (The other route, `scalar()` with a BigInt text codec, is covered by mastodon-6 in bugs.test.ts.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 onEveryEngine(engines, "GAP 64-bit snowflake ids: integer() loses them; padded text sorts, ranges and pages like bigint", async (backend) => {
@@ -391,9 +390,8 @@ onEveryEngine(engines, "SUPPORTED profile fields (jsonb), long Unicode note, als
 //     on_duplicate: "key = account_stats.key + 1, last_status_at = GREATEST(account_stats.last_status_at, ?)")
 // `upsert` can't increment (its `set` is an assignment; the insert seeds only from set/setOnInsert) and
 // `patch` can't insert, so services.ts#updateAccountCount does get-or-create + `patch({ key: inc(1),
-// last_status_at: cond(...) })`. On the SQL engines and Mongo the patch is one atomic UPDATE; on the
-// in-memory store and IndexedDB `patch` is read-modify-write (documented), so two concurrent increments
-// lose one — pinned on the reference below. Mastodon bumps these counters on every post, follow and
+// last_status_at: cond(...) })`: two statements, with a race between the get and the create. The patch itself
+// is atomic on every engine (the next case). Mastodon bumps these counters on every post, follow and
 // favourite, from many Sidekiq threads at once.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1119,8 +1117,8 @@ onEveryEngine(engines, "GAP grouped notifications: one per group_key walked in t
 // ids])` — equality on a `bigint[]` column, which is also part of `index_unique_conversations`; then
 // `status_ids << id` / `status_ids.delete(id)` (destroy when empty), `last_status_id = status_ids.last`,
 // optimistic locking (`lock_version`, `rescue StaleObjectError; retry`), paged by `last_status_id`.
-// Missing: whole-array equality (eq on an array field disagrees across engines — bugs.test.ts
-// mastodon-3) and a unique index over an array (Mongo indexes it per element — mastodon-2). Workaround:
+// Missing: a unique index over a whole array on every engine (Mongo refuses one — mastodon-2; whole-array
+// `eq` is mastodon-3). Workaround:
 // a `participant_key` text column (the sorted ids joined) for the lookup and the unique key; the array
 // is kept for display. `push`/`pull` patch ops and a conditional `patch(…, { where: eq("lock_version",
 // v) })` do the rest.
@@ -1160,8 +1158,7 @@ onEveryEngine(engines, "GAP AccountConversation add/remove_status: array-equalit
         { where: eq("lock_version", conv.lock_version) }
       );
       if (updated) {
-        // `unread` is a boolean: a patch carrying one throws on SQLite (bugs.test.ts mastodon-5), so the
-        // flag is written with a save() of the re-read row instead of inside the CAS.
+        // The `unread` flag is written with a save() of the re-read row, outside the CAS.
         updated.unread = status.account_id !== recipient.id;
         m.accountConversations.save(updated);
         await m.accountConversations.persist();
@@ -1228,7 +1225,7 @@ onEveryEngine(engines, "GAP Tag.find_or_create_by_names + Tag.search_for: lower(
   });
   // mastodonart is reviewed as not listable
   const [art] = await m.tags.all().filter(eq("name_lower", "mastodonart")).list();
-  // (a boolean patch throws on SQLite — mastodon-5 — so the review is a save of the row)
+  // (the review is a save of the row)
   art!.listable = false;
   m.tags.save(art!);
   await m.tags.persist();
@@ -1281,8 +1278,7 @@ onEveryEngine(engines, "SUPPORTED Tag.recently_used + TagServersMeasure: snowfla
   const [tag] = await m.tags.all().filter(eq("name_lower", "mastodon")).list();
   const taggedIds = (await m.statusesTags.all().filter(eq("tag_id", tag!.id)).list()).map((row) => row.status_id);
   const inWindow = await m.statuses.all().filter(and(inList("id", taggedIds), between("id", snowflakeAt(T0), snowflakeAt(T0 + DAY)))).list();
-  // `joins(:account)`: the semi-join list is deduplicated first — pg-mem returns a row per repeated IN
-  // value (bugs.test.ts mastodon-7)
+  // `joins(:account)`: the semi-join list is deduplicated first
   const authors = [...new Set(inWindow.map((row) => row.account_id))];
   const servers = await m.accounts.all().filter(inList("id", authors)).aggregate((a) => ({ servers: a.countDistinct("domain"), accounts: a.count() }));
   const result = { recentlyUsed, suggestions, inWindow: inWindow.length, servers };
@@ -1364,8 +1360,8 @@ onEveryEngine(engines, "SUPPORTED AccountStatusesCleanupPolicy#statuses_to_delet
 // (`MediaAttachment.where(id: added).update_all(status_id: @status.id)` and the removed ones detached),
 // re-orders `ordered_media_attachment_ids`, and silences mentions that were dropped
 // (`@status.mentions.where.not(account_id: currently_mentioned).update_all(silent: true)`) so they stop
-// showing in the recipient's mentions. `patchWhere` does the two `update_all`s; the boolean one throws on
-// SQLite (bugs.test.ts mastodon-5), so the port saves those rows one by one.
+// showing in the recipient's mentions. `patchWhere` re-points the media; the port saves the
+// silenced mentions one by one.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 onEveryEngine(engines, "SUPPORTED status edit: edited_at, media swap via patchWhere, ordered ids, mentions silenced on removal", async (backend) => {
@@ -1416,7 +1412,7 @@ onEveryEngine(engines, "SUPPORTED status edit: edited_at, media swap via patchWh
 // SUPPORTED — what remote content looks like: ActivityPub::Activity::Create stores whatever another server
 // sends (StatusLengthValidator only checks local posts). Mixed scripts, RTL, combining marks, emoji ZWJ
 // sequences and astral-plane characters in `text`/`spoiler_text`, a ~60 KB body, and a substring search
-// over it (`includesText`). (Above 64 KB, MySQL's TEXT column rejects it — bugs.test.ts mastodon-8.)
+// over it (`includesText`). (Over 64 KB on MySQL: mastodon-8 in bugs.test.ts.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 onEveryEngine(engines, "SUPPORTED remote status with long Unicode text (≈60 KB), spoiler, substring search", async (backend) => {

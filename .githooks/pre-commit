@@ -10,8 +10,7 @@ if [ ! -d node_modules ]; then
 fi
 
 echo "pre-commit: type-checking…"
-# vitest transpiles with esbuild (which does NOT type-check), so without this a type error can
-# reach a commit even with every test green — it has, twice.
+# vitest transpiles without type-checking, so a type error can pass every test.
 pnpm exec tsc --noEmit
 # The fixtures hold type-level regression tests that only a typecheck catches (CI runs this too).
 pnpm exec tsc --noEmit -p tsconfig.fixtures.json

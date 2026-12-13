@@ -1,8 +1,8 @@
 /**
  * MySQL's retypeField rebuilds an index whose key parts are expressions over the retyped column — every
  * part of a partial unique index is one. Rebuilt from the index's declaration, the key is typed for the
- * new type; the catalog's text of it kept the old bigint key, so text was refused and "1.0" collided with "1"
- * (SQL-6). Every engine is compared with the reference.
+ * new type; the catalog's text of it keeps the old bigint key, which would refuse text and collide "1.0"
+ * with "1". Every engine is compared with the reference.
  */
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

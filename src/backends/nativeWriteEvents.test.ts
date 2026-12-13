@@ -4,9 +4,8 @@
  * stored, so a live query re-runs and any other manager on the same backend stops serving its cache.
  *
  * SQLite's and Mongo's native `patch`, `patchMany` (`patchWhere`, a conditional `patch`) and `upsert`
- * wrote without one — only their `persist()` emitted, and the engines without native writes fall back to
- * it — so after a patch a live query kept its old rows and a second manager its cached `list()`. They
- * now emit the record each wrote, read back after the write (SQLite `RETURNING`, Mongo by key).
+ * emit the record each wrote, read back after the write (SQLite `RETURNING`, Mongo by key); the engines
+ * without native writes emit through `persist()`.
  */
 import { expect, vi } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

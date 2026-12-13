@@ -1,13 +1,13 @@
 /**
  * Compile-only tests for the columnar Postgres / MySQL dialects — they assert the exact SQL the
  * compiler emits (no database needed), the way the Mongo tests assert `compileMongoFilter`. This is
- * the primary regression net for MySQL (which has no in-process engine to run against here) and the
- * fine-grained check for Postgres alongside the pg-mem behavioral test. Fields are real columns now,
- * so filters/values are plain column references — no JSON extraction or casts.
+ * the main check for MySQL (which has no in-process engine to run against here) and the fine-grained
+ * check for Postgres alongside the pg-mem behavioral test. Fields are real columns, so filters/values are
+ * plain column references — no JSON extraction or casts.
  */
 import { describe, it, expect } from "vitest";
 import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";
-import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName, legacyIndexName } from "./sql/dialect.js";
+import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName } from "./sql/dialect.js";
 import { lowerToSql } from "./sql/lower.js";
 import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul, cond, cmp } from "../expressions/index.js";
 import type { AggregatePlan } from "../core/QueryPlan.js";
@@ -263,10 +263,6 @@ describe("SQL dialect compilation (columnar)", () => {
     expect(physicalIndexName("rm_issue_relations", `${declared}_and_type`, 63)).not.toBe(pg);
     // A name of exactly 64 characters was built on MySQL, and still is under that name.
     expect(physicalIndexName("m", "x".repeat(62), MY.maxIdentifierLength)).toBe(`m_${"x".repeat(62)}`);
-    // Postgres cut such a name to its first 63 characters before: the name an earlier release's index has.
-    expect(legacyIndexName("rm_issue_relations", declared, PG)).toBe(`rm_issue_relations_${declared}`.slice(0, 63));
-    expect(legacyIndexName("rm_issue_relations", declared, MY)).toBeNull(); // MySQL refused it: none was built
-    expect(legacyIndexName("rm", "short", PG)).toBeNull();
     // Migration lowering names it the same way, so a migration's dropIndex finds what provisioning built.
     const drop = (dialect: typeof PG) => lowerToSql({ kind: "dropIndex", model: "rm_issue_relations", index: declared }, dialect, new Set())![0]!.sql;
     expect(drop(PG)).toBe(`DROP INDEX IF EXISTS "${pg}"`);

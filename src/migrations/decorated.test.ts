@@ -7,10 +7,8 @@
  * therefore unwraps every decorator (`migrationTarget`) and migrates the store underneath.
  */
 import { describe, it, expect } from "vitest";
-import { newDb } from "pg-mem";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
-import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { observe } from "../backends/decorators/ObservabilityBackend.js";
@@ -21,7 +19,6 @@ import { migrationTarget, type Backend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT, type Context, type JsonObject } from "../core/types.js";
 import { eq } from "../expressions/index.js";
 import { runMigrations } from "./run.js";
-import { planMigrations } from "./plan.js";
 import { MIGRATION_LOG_MODEL } from "./journal.js";
 import { everything } from "./paging.js";
 import type { Migration } from "./types.js";
@@ -77,19 +74,6 @@ describe("through PolicyBackend", () => {
       }
     });
     await expect(runMigrations(policy, [tier], { models })).resolves.toMatchObject({ applied: ["0040_tier"] });
-  });
-
-  it("adopts the legacy SQL tracking table beneath it instead of re-running history", async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const pool = new Pool();
-    await pool.query(`CREATE TABLE "_object_repository_migrations" ("name" text PRIMARY KEY, "applied_at" bigint)`);
-    await pool.query(`INSERT INTO "_object_repository_migrations" VALUES ('0001_old', 1)`);
-    const policy = new PolicyBackend(new PostgresBackend(pool), {});
-
-    const history: Migration = { name: "0001_old", up: (m) => m.sql("THIS IS NOT SQL") };
-    const plan = await planMigrations(policy, [history], { models });
-    expect(plan.steps.filter((step) => step.status === "pending")).toEqual([]);
-    await expect(runMigrations(policy, [history], { models })).resolves.toMatchObject({ skipped: ["0001_old"] });
   });
 });
 

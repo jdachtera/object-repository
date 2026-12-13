@@ -8,9 +8,8 @@ import { compareText } from "../../expressions/nodes.ts";
  * Reference query execution for scan-only backends (in-memory, localStorage, ...): filter by
  * evaluating the expression in memory, then order, then page (ARCHITECTURE.md §3).
  *
- * Crucially this applies ordering and paging — never silently dropped — and it runs
- * `parse(plan.where)` — so a plan that arrived serialized over a transport executes here without
- * any special-casing.
+ * It runs `parse(plan.where)`, so a plan that arrived serialized over a transport executes here
+ * without any special-casing.
  */
 export function scan(records: JsonObject[], plan: QueryPlan): JsonObject[] {
   const matcher = parse(plan.where);

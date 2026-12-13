@@ -193,7 +193,7 @@ describe("PolicyBackend authorizes the stored row, not just the record a client 
   it("refuses a non-string uuid at the transport, before it reaches any store", async () => {
     const { BackendAdapter } = await import("../transport/BackendAdapter.js");
     const { inner, backend } = await seededStore();
-    const adapter = new BackendAdapter(backend);
+    const adapter = new BackendAdapter({ backend, models: null });
     const response = await adapter.handle(
       { method: "persist", params: { saves: [], removes: [{ model: "Note", record: { uuid: ["n1"], owner: "bob" } }] } } as never,
       ctxFor("bob")
@@ -207,7 +207,7 @@ describe("PolicyBackend authorizes the stored row, not just the record a client 
     const { InProcessTransport } = await import("../transport/InProcessTransport.js");
     const { RemoteBackend } = await import("../transport/RemoteBackend.js");
     const { inner, backend } = await seededStore();
-    const asBob = new InProcessTransport(new BackendAdapter(backend)); // the caller's context reaches the adapter
+    const asBob = new InProcessTransport(new BackendAdapter({ backend, models: null })); // the caller's context reaches the adapter
     const remote = new RemoteBackend(asBob, inner.capabilities);
     remote.save("Note", { uuid: "n1", owner: "bob", text: "mine now" }, ctxFor("bob"));
     await expect(remote.persist(ctxFor("bob"))).rejects.toThrow();

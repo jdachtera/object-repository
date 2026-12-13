@@ -3,8 +3,8 @@
  * can't bind it: a uuid (refused with NUL when a record is created or saved, so `get` and an equality on
  * it are answered without the store), a relation, and a literal in a value expression compared with a
  * NUL-free field (folded as a plain comparison is). A NUL literal a value expression uses otherwise
- * (`concat(field, "\0")`) is refused, on every engine alike: SQLite cut a key at it, Postgres can't
- * bind it (V4).
+ * (`concat(field, "\0")`) is refused, on every engine alike: SQLite cuts a key at it, Postgres can't
+ * bind it.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";

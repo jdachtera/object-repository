@@ -1,11 +1,11 @@
 /**
- * Regression: a build must not delete stored fields it doesn't declare.
+ * A build must not delete stored fields it doesn't declare.
  *
  * `serialize()` encodes an instance from the declared property map, and the stores replace whole
- * records — so before undeclared fields were carried forward from the write baseline (§12), a manager
- * with a narrower property map silently dropped every field it didn't know about on each
- * read-modify-write. Two builds over one store is the steady state during a rolling deploy and the
- * whole premise of an expand/contract migration window, so this has to hold on every backend.
+ * records, so undeclared fields are carried forward from the write baseline; otherwise a manager with a
+ * narrower property map would drop them on each read-modify-write. Two builds over one store is the
+ * steady state during a rolling deploy and an expand/contract migration window, so this has to hold on
+ * every backend.
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";

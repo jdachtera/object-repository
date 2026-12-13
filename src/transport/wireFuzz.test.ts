@@ -44,7 +44,7 @@ async function world() {
   const row = { version: 0, opsHash: "", cursor: null, appliedAt: 1 };
   await journal.write({ ...row, name: "0001_applied", phase: "expand", status: "applied", ops: [sql, { kind: "dropField", model: "Note", field: "old" }] });
   await journal.write({ ...row, name: "0002_pending", phase: "contract", status: "pending", ops: [sql] });
-  return { inner, adapter: new BackendAdapter(new PolicyBackend(inner, ownerPolicy)) };
+  return { inner, adapter: new BackendAdapter({ backend: new PolicyBackend(inner, ownerPolicy), models: null }) };
 }
 
 // --- hostile input --------------------------------------------------------------------------------

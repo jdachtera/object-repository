@@ -1,12 +1,11 @@
 /**
  * A computed field in `select()` reads the fields it needs, on every engine.
  *
- * `select()` fetches only the fields a selection references. The walk that collects the fields a value
- * expression reads covered field/lit/arith/concat/coalesce/neg nodes only, so the fields under a
- * comparison, `allOf`/`anyOf`/`negate`, `cond`, `switchExpr` or a date part were never fetched, and
- * the expression ran against a row without them: a field read null, a `cond` took its `otherwise`, a
- * year was 1970 — the same wrong value on every engine, the reference included. The walk now covers
- * every value-node type (and the compiler makes it cover any added later).
+ * `select()` fetches only the fields a selection references, so the walk that collects the fields a
+ * value expression reads must cover every value-node type (the compiler makes it cover any added
+ * later). A field it misses under a comparison, `allOf`/`anyOf`/`negate`, `cond`, `switchExpr` or a date
+ * part would read null: a `cond` takes its `otherwise`, a year is 1970, the same wrong value on every
+ * engine, the reference included.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

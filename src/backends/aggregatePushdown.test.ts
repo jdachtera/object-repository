@@ -3,13 +3,11 @@
  * (src/testing/engines.testutil.ts).
  *
  * - Non-numeric operands. `sum`/`avg`/`min`/`max` ignore every value that isn't a number (the reference,
- *   aggregateReduce.ts), so over text they give 0. Pushed down they didn't: MAX/MIN of text returned the
- *   text (`Number()` of it NaN) on SQLite, MySQL, pg-mem and Mongo, MySQL's SUM read '42' as 42, and live
- *   Postgres refused the query (COALESCE(text, integer), SUM(text)). The SQL backends now push one down
- *   only over an operand the declared field types prove numeric, and Mongo sees only numbers (`$type`).
- * - A group key over a to-one relation. The relation lives in the `_extra` JSON on Postgres and MySQL,
- *   but the GROUP BY named a column `post` that doesn't exist, and the query failed. It is now the
- *   relation's uuid, read from `_extra`, as SQLite and Mongo already gave.
+ *   aggregateReduce.ts), so over text they give 0. The SQL backends push one down only over an operand
+ *   the declared field types prove numeric, and Mongo sees only numbers (`$type`): an engine's own MAX/MIN
+ *   of text returns the text, MySQL's SUM reads '42' as 42, and Postgres refuses SUM(text).
+ * - A group key over a to-one relation. The relation lives in the `_extra` JSON on Postgres and MySQL, so
+ *   the key is the relation's uuid read from `_extra`, as on SQLite and Mongo; there is no `post` column.
  */
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -64,7 +62,7 @@ onEveryEngine(engines, "sum/avg/min/max ignore text, booleans and comparisons, g
     mixed: a.min(coalesce(field("value"), field("num")))
   }));
   const global = await values.all().aggregate((a) => ({ v: a.max(field("value")), s: a.sum(field("value")), n: a.count() }));
-  // The key is read with Number(): an integer group key comes back as a string on Postgres (a separate bug).
+  // The key is read with Number(): an integer group key comes back as a string on Postgres.
   return { groups: groups.map(({ key, ...rest }) => [Number(key), rest]).sort(), global };
 });
 
@@ -180,7 +178,7 @@ async function comments(backend: Backend) {
 const described = (key: unknown) => (key !== null && typeof key === "object" ? `object ${(key as { uuid: string }).uuid}` : `${typeof key} ${String(key)}`);
 
 // The key a group over a relation carries is settled outside the backends (the reference keys by the
-// related object today); every engine that pushes the group down keys it by the related uuid.
+// related object); every engine that pushes the group down keys it by the related uuid.
 for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL", "Mongo"]) {
   it(`groupBy over a relationToOne pushes down and keys by the related uuid [${name}]`, async (context) => {
     const backend = await engines.list.find((engine) => engine.name === name)!.open();

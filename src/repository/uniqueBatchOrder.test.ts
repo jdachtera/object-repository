@@ -2,8 +2,8 @@
  * A persist is held to its unique indexes as every store writes it: saves in the order they were queued,
  * each against the records as the saves before it left them, and removals after all of them. So a save
  * may take a value an earlier save gave up, but a swap, a shift in the wrong order, or a removal freeing a
- * value for a save in the same persist is refused — by the reference too, which used to check only the
- * batch's end state (MIG-2). Every engine is compared with the reference, and the reference's answers are
+ * value for a save in the same persist is refused, by the reference too, not only checked against the
+ * batch's end state. Every engine is compared with the reference, and the reference's answers are
  * pinned.
  */
 import { describe, expect, it } from "vitest";

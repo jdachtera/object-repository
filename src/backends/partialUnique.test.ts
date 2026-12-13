@@ -2,13 +2,10 @@
  * A partial unique index — `indexes: [{ fields, unique: true, where }]` — holds its key only on the rows
  * its predicate matches, on every engine.
  *
- * Only Mongo honoured `where` (as a `partialFilterExpression`). The reference and the SQL and Mongo
- * pre-checks built each key from the fields alone; SQLite, Postgres and MySQL built a full unique index,
- * and IndexedDB a native unique one. So two drafts sharing a slug were refused where only published slugs
- * were meant to be unique, and a post holding a 'notice' custom field could hold no other. Now SQLite and
- * Postgres build a native partial index, MySQL keys each part on `CASE WHEN <predicate> THEN part END`,
- * IndexedDB checks the key inside the write transaction, and the reference and both pre-checks test the
- * predicate. A predicate an engine can't express is refused when the model is provisioned, never widened
+ * So two drafts may share a slug where only published slugs are unique. Mongo uses a
+ * `partialFilterExpression`, SQLite and Postgres build a native partial index, MySQL keys each part on
+ * `CASE WHEN <predicate> THEN part END`, IndexedDB checks the key inside the write transaction, and the
+ * reference and both pre-checks test the predicate. A predicate an engine can't express is refused when the model is provisioned, never widened
  * to a full unique index.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -19,14 +16,14 @@ import { MongoClient, type Db } from "mongodb";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { boolean, embedded, integer, relationToOne, text } from "../properties/factories.js";
 import { and, eq, exists, inList, isNull, neq } from "../expressions/builders.js";
-import { useEngines, type Engine } from "../testing/engines.testutil.js";
+import { useEngines, mongoFixtureDb, type Engine } from "../testing/engines.testutil.js";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
 import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { MySqlBackend } from "./sql/MySqlBackend.js";
 import { MongoBackend } from "./mongo/MongoBackend.js";
-import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySets, uniqueKeySpecs } from "./util/unique.js";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpecs } from "./util/unique.js";
 import type { Backend, IndexSpec } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
@@ -63,7 +60,7 @@ beforeAll(async () => {
     const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
     await client.connect();
     mongo = client;
-    mongoDb = client.db("fixture_pu"); // the harness's database for this prefix
+    mongoDb = client.db(mongoFixtureDb("pu_")); // the harness's database for this prefix
   } catch (error) {
     requireLiveDb(error);
   }
@@ -340,7 +337,7 @@ describe("a partial unique index holds its key only where its predicate matches"
 
 describe("a predicate an engine can't express is refused, not widened to a full unique index", () => {
   // The columnar SQL stores can't tell a stored null from a missing field, so `exists` doesn't compile
-  // there. Building the index without its predicate is what the bug did; it is refused instead.
+  // there. The index is refused rather than built without its predicate.
   for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
     it(`[${name}]`, async (context) => {
       const backend = await engine(name).open();
@@ -421,7 +418,6 @@ describe("the reference's unique-key toolkit", () => {
     expect(uniqueKey({ k: "x", status: "live" }, spec!)).toBe('["x"]');
     expect(uniqueKey({ k: "x", status: "draft" }, spec!)).toBeNull();
     expect(uniqueKey({ k: "x", status: "draft" }, ["k"])).toBe('["x"]'); // a bare field list has no predicate
-    expect(uniqueKeySets([index(live)])).toEqual([["k"]]);
   });
 
   it("sameBatchConflict ignores rows outside the predicate", () => {
@@ -490,7 +486,7 @@ describe("a migration's addIndex of a partial unique index", () => {
   }
 });
 
-describe("IndexedDB: an index an earlier release built unique", () => {
+describe("IndexedDB: a unique index redefined as partial", () => {
   it("is rebuilt non-unique on the next open, and the key checked by the backend from then on", async () => {
     const { IndexedDBBackend } = await import("./indexeddb/IndexedDBBackend.js");
     const name = `pu_upgrade_${Date.now()}`;

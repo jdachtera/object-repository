@@ -1,12 +1,12 @@
 /**
  * The MySQL dialect held to the in-memory reference on every engine (src/testing/engines.testutil.ts).
  *
- * - Long text. `text()` is LONGTEXT: TEXT stops at 65,535 bytes, so a longer value (as few as 21,846
- *   CJK characters) was refused with "Data too long".
+ * - Long text. `text()` is LONGTEXT: TEXT stops at 65,535 bytes, so it would refuse a longer value (as
+ *   few as 21,846 CJK characters) with "Data too long".
  * - Trailing spaces. Tables are `utf8mb4_0900_bin`, binary and NO PAD: under `utf8mb4_bin` (PAD SPACE)
- *   'blue' = 'blue ' held in `=`, IN, NOT IN, unique keys, GROUP BY and the uuid key.
+ *   'blue' = 'blue ' holds in `=`, IN, NOT IN, unique keys, GROUP BY and the uuid key.
  * - Unique text. A unique index keys a TEXT-backed column on a hash of its whole value as well as on its
- *   (255) prefix, which alone refused two values sharing their first 255 characters.
+ *   (255) prefix, which alone would refuse two values sharing their first 255 characters.
  * - Long uuids. The uuid key is `varchar(255)`, not `varchar(64)`.
  *
  * The cases on every engine run on the reference too; those that need live MySQL skip without it.

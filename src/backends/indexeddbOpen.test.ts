@@ -1,15 +1,11 @@
 /**
- * Regression: the IndexedDB open/upgrade path.
- *
- * Three independent traps, all on the way to a usable database:
- *  - `hasAllStores` compared store *names* only, so an index declared for an already-created store
- *    never triggered a version bump and was never built — every query that would have used it
- *    silently degraded to a full scan.
- *  - `registerModel` was first-registration-wins, but `save`/`remove` register with an empty index
- *    list to guarantee the store exists. A write landing before `define()` therefore froze the model
- *    at zero indexes.
- *  - `open()` registered no `onblocked`, so an upgrade held up by another connection never settled
- *    and every awaiting caller hung forever.
+ * The IndexedDB open/upgrade path. Three independent traps, all on the way to a usable database:
+ *  - An index declared for an already-created store must trigger a version bump and be built; comparing
+ *    store *names* only would leave every query that could use it on a full scan.
+ *  - `save`/`remove` register with an empty index list to guarantee the store exists, so a write landing
+ *    before `define()` must not freeze the model at zero indexes.
+ *  - `open()` handles `onblocked`, so an upgrade held up by another connection settles instead of
+ *    leaving every awaiting caller hung.
  */
 import { describe, it, expect } from "vitest";
 import { IndexedDBBackend, SchemaUpgradeBlockedError } from "./indexeddb/IndexedDBBackend.js";

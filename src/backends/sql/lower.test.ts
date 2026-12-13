@@ -114,7 +114,7 @@ describe("declining", () => {
     const absent = new Set(["uuid"]);
     expect(lowerToSql({ kind: "dropField", model: "User", field: "customer" }, postgresDialect, absent)).toBeNull();
     expect(lowerToSql({ kind: "renameField", model: "User", from: "a", to: "b", type: "text" }, postgresDialect, absent)).toBeNull();
-    expect(lowerToSql({ kind: "retypeField", model: "User", field: "a", to: "text" }, postgresDialect, absent)).toBeNull();
+    expect(lowerToSql({ kind: "retypeField", model: "User", field: "a", from: "integer", to: "text" }, postgresDialect, absent)).toBeNull();
     expect(
       lowerToSql({ kind: "copyField", model: "User", from: "a", to: "b", type: "text", overwrite: false }, postgresDialect, absent)
     ).toBeNull();
@@ -145,32 +145,17 @@ describe("declining", () => {
 });
 
 describe("lowering to MySQL", () => {
-  it("uses backticks and carries index column types for the key-length prefix", () => {
+  it("uses backticks and the column types for a unique index's key-length prefix", () => {
     const [statement] = lowerToSql(
-      {
-        kind: "addIndex",
-        model: "Song",
-        index: { name: "by_name", fields: [{ path: "name" }], unique: true },
-        columnTypes: { name: "text" }
-      },
-      mysqlDialect,
-      present
-    )!;
-    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))");
-  });
-
-  it("keeps the exact name of an index made by the legacy createIndex alias", () => {
-    const [statement] = lowerToSql(
-      { kind: "addIndex", model: "Song", index: { name: "by_name", fields: [{ path: "name" }] }, exactName: true },
+      { kind: "addIndex", model: "Song", index: { name: "by_name", fields: [{ path: "name" }], unique: true } },
       mysqlDialect,
       present,
       new Map([["name", "text"]])
     )!;
-    // As the original builder named it: a later raw `DROP INDEX by_name ON Song` still finds it.
-    expect(statement!.sql).toBe("CREATE INDEX `by_name` ON `Song` (`name`(255))");
+    expect(statement!.sql).toBe("CREATE UNIQUE INDEX `Song_by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))");
   });
 
-  it("prefixes an index over a TEXT column from the live column types when the op carries none", () => {
+  it("prefixes an index over a TEXT column from the live column types", () => {
     const [statement] = lowerToSql(
       { kind: "addIndex", model: "Song", index: { name: "by_name", fields: [{ path: "name" }] } },
       mysqlDialect,
@@ -211,7 +196,7 @@ describe("changesColumns", () => {
       { kind: "addField", model: "M", field: "a", type: "text" },
       { kind: "dropField", model: "M", field: "a" },
       { kind: "renameField", model: "M", from: "a", to: "b", type: "text" },
-      { kind: "retypeField", model: "M", field: "a", to: "text" },
+      { kind: "retypeField", model: "M", field: "a", from: "integer", to: "text" },
       { kind: "createModel", model: "M", fields: [] },
       { kind: "dropModel", model: "M" }
     ];

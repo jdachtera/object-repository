@@ -2,9 +2,8 @@
  * Several processes provisioning the same model at once on Postgres all succeed. Postgres can fail a
  * `CREATE INDEX IF NOT EXISTS` (as it can a `CREATE TABLE IF NOT EXISTS`) on its own catalog's unique
  * index when another session is creating the same one; the index is there once that session commits,
- * so the failed build waits for it rather than report the model unprovisioned. Seen once in a full live
- * run, when the fixtures' engines started running concurrently. The window is narrow: this test exercises
- * the concurrent path but doesn't reliably hit it.
+ * so the failed build waits for it rather than report the model unprovisioned. The window is narrow: this
+ * test exercises the concurrent path but doesn't reliably hit it.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 import pg from "pg";

@@ -2,8 +2,7 @@
  * The op IR: recording, classification, phase decomposition and fusion. Pure functions — nothing here
  * touches a store.
  *
- * `OpRecorder` replaces the original builder's eager "render DDL immediately" funnel: it collects
- * portable `MigrationOp` objects instead, which is what lets the same migration run on a SQL table, a
+ * `OpRecorder` collects portable `MigrationOp` objects rather than rendering DDL, which is what lets the same migration run on a SQL table, a
  * Mongo collection and an IndexedDB object store, and lets a plan be printed without executing it.
  */
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
@@ -64,57 +63,6 @@ export class OpRecorder implements MigrationBuilder {
   sql(statement: string, params: JsonValue[] = [], options?: { phase?: Phase }): void {
     this.ops.push({ kind: "rawSql", dialect: "*", statement, params, phase: options?.phase ?? "expand" });
   }
-
-  // --- retained aliases ----------------------------------------------------------------------
-
-  createTable(model: string, fields: FieldSpec[]): void {
-    this.createModel(model, fields);
-  }
-  dropTable(model: string): void {
-    this.dropModel(model);
-  }
-  addColumn(model: string, name: string, type: string): void {
-    this.addField(model, name, asStoredType(type));
-  }
-  dropColumn(model: string, name: string): void {
-    this.dropField(model, name);
-  }
-  renameColumn(model: string, from: string, to: string): void {
-    this.renameField(model, from, to, "scalar");
-  }
-  alterColumnType(model: string, name: string, type: string): void {
-    // No `from`: this alias never knew the original type, and claiming one would either fabricate a
-    // widening check or fail every legacy migration that used it.
-    this.ops.push({ kind: "retypeField", model, field: name, to: asStoredType(type) });
-  }
-  createIndex(model: string, name: string, columns: string[], unique = false, columnTypes?: Record<string, string>): void {
-    this.ops.push({
-      kind: "addIndex",
-      model,
-      index: { name, fields: columns.map((path) => ({ path })), ...(unique ? { unique: true } : {}) },
-      ...(columnTypes ? { columnTypes } : {}),
-      exactName: true
-    });
-  }
-}
-
-const STORED_TYPES: ReadonlySet<string> = new Set<StoredType>([
-  "text",
-  "integer",
-  "float",
-  "boolean",
-  "date",
-  "json",
-  "array",
-  "scalar"
-]);
-
-/** Narrow a caller-supplied type tag, tolerating the legacy aliases' loose `string`. */
-function asStoredType(type: string): StoredType {
-  // `uuid` was the original builder's name for a key column: text, which an index can cover (MySQL
-  // prefixes it), where the `scalar` fallback is a LONGTEXT it can't.
-  if (type === "uuid") return "text";
-  return (STORED_TYPES.has(type) ? type : "scalar") as StoredType;
 }
 
 /**
@@ -165,9 +113,7 @@ export function classify(op: MigrationOp): Phase {
     case "transform":
       return op.phase ?? "contract";
     case "retypeField":
-      // An unstated `from` (the legacy alias) can't be judged, so it keeps its historical behaviour
-      // of simply applying rather than being withheld as destructive.
-      return op.from === undefined || isWidening(op.from, op.to) ? "expand" : "contract";
+      return isWidening(op.from, op.to) ? "expand" : "contract";
     case "addIndex":
       return op.index.unique ? "contract" : "expand";
     case "dropField":
@@ -253,7 +199,7 @@ function desugar(ops: MigrationOp[]): PhasedOps {
 export function narrowingRetypes(migration: string, ops: MigrationOp[]): MigrationBlocker[] {
   const blockers: MigrationBlocker[] = [];
   for (const op of ops) {
-    if (op.kind !== "retypeField" || op.from === undefined || isWidening(op.from, op.to)) continue;
+    if (op.kind !== "retypeField" || isWidening(op.from, op.to)) continue;
     blockers.push({
       code: "NARROWING_RETYPE",
       migration,

@@ -66,7 +66,7 @@ describe("select() comparing two date() fields", () => {
   const againstMs = async (b: Backend) => {
     const { items } = await seed(b);
     const ms = day(10).getTime();
-    // i1 and i2 only: an absent date reads as 1970 in SQLite's select() (V6, tracked separately).
+    // i1 and i2 only: the rows that hold both dates (an absent date is covered by selectStoredForm.test.ts).
     return items.all().filter(inList("uuid", ["i1", "i2"])).sort("uuid").select({ lt: cmp(field("day"), "<", ms), eq: cmp(field("day"), "=", day(15).getTime()) } as any);
   };
   it("compares a date() field with epoch milliseconds, as a filter does [reference]", async () =>

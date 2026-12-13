@@ -518,7 +518,7 @@ describe("after a window closes", () => {
     define(server);
     await server.migrate([rename], { applyContracts: true });
 
-    const inner = new InProcessTransport(new BackendAdapter(store, undefined, undefined, undefined, undefined, schema));
+    const inner = new InProcessTransport(new BackendAdapter({ backend: store, models: null, schema }));
     // A real network: the journal read takes a while, so a save right after the handshake races it.
     const slow = {
       request: async (op: Parameters<typeof inner.request>[0], c: Parameters<typeof inner.request>[1]) => {

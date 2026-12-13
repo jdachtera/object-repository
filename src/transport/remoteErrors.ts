@@ -31,7 +31,7 @@ export function remoteError(error: WireError | undefined, fallback: string): Obj
     case "FORBIDDEN":
       return new PolicyError(error.message);
     default:
-      // The code leads the message, as it always did, so a log line or a regex on it still finds it.
+      // The code leads the message, so a log line or a regex on it still finds it.
       return new RemoteError(error.code, `${error.code}: ${error.message}`);
   }
 }

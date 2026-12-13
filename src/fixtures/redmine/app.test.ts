@@ -8,8 +8,7 @@
  * - GAP — not expressible (or only with a workaround). The test pins the workaround that DOES work (so the
  *   fixture still exercises the library), and the comment says what is missing and what it costs.
  *
- * Bugs found while porting live in bugs.test.ts (as `it.fails`). Where the natural port hit one of them,
- * the comment here names it (redmine-N) and the case uses the formulation that works.
+ * Bugs found while porting are regression tests in bugs.test.ts (redmine-N).
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -46,7 +45,7 @@ async function site(backend: Backend): Promise<{ orm: RepositoryManager; m: Redm
   const orm = new RepositoryManager({ backend });
   const m = defineRedmineModels(orm);
   // Wait for the stores to finish building their indexes before the first write, so a failed build shows
-  // up here. (Writes wait for it anyway; on Mongo they didn't before redmine-4 was fixed.)
+  // up here. (Writes wait for it anyway.)
   await orm.ready();
   await seedRedmine(m);
   return { orm, m };
@@ -240,8 +239,8 @@ describe("redmine", () => {
   // without nested-set update, then one `update_all` closing the gap with `lft > :lft` CASEs), and the
   // dependents: relations_from/relations_to `delete_all`, journals (+ details), time entries, watchers and
   // custom values (`:as => :customized, :dependent => :delete_all` — a polymorphic delete).
-  // GAP: there is no delete-by-filter (`removeWhere`): every `delete_all` is a query + one `remove()` per
-  // row, so deleting an issue with N journals costs N removes (batched in one persist).
+  // Every `delete_all` is ported as a query + one `remove()` per row, so deleting an issue with N journals
+  // costs N removes (batched in one persist); `removeWhere` would be one statement each.
   onEveryEngine(engines, "Issue#destroy: subtree removal, gap close, and polymorphic dependents", async (backend) => {
     const { m, orm } = await site(backend);
     const issue = (await m.issues.get("3"))!; // [4,7], child 4
@@ -291,9 +290,8 @@ describe("redmine", () => {
   // SUPPORTED — ProjectNestedSet#add_to_nested_set (siblings ordered by NAME: target_lft = siblings with
   // `name < :name` → maximum(:rgt) + 1) and #move_in_nested_set on rename (moving right: a 3-way CASE …
   // BETWEEN update → `switchExpr` over `allOf(cmp(>=), cmp(<=))` ranges).
-  // The sibling names here all start with a capital and differ in the first letter: on live Postgres
-  // `lt("name", …)` follows the database collation, and Redmine's own fixture name "eCookbook" sorts
-  // differently there (BUG redmine-6).
+  // The sibling names here all start with a capital and differ in the first letter (a lower-case name such
+  // as Redmine's own "eCookbook" is redmine-6 in bugs.test.ts).
   onEveryEngine(engines, "project nested set: add a subproject by name order, then rename-move it (move_in_nested_set)", async (backend) => {
     const { m } = await site(backend);
     const targetLft = async (parentId: number, name: string, selfId?: number): Promise<number> => {
@@ -459,8 +457,7 @@ describe("redmine", () => {
   // estimated_hours (`sum(:estimated_hours).to_f` — NULLs ignored), completed_percent / closed_percent
   // (issues_progress weighted by total_estimated_hours with estimated_average for unestimated issues),
   // and Version#spent_hours (`TimeEntry.joins(:issue).where(issues.fixed_version_id = ?).sum(:hours)` →
-  // a semi-join). Group keys are coerced with Number(): on Postgres they come back as strings (BUG
-  // wordpress-6 / redmine-2).
+  // a semi-join). Group keys are coerced with Number().
   onEveryEngine(engines, "Version progress: load_counts, estimated_hours, completed_percent, spent_hours", async (backend) => {
     const { m } = await site(backend);
     const versionId = 2;
@@ -499,9 +496,7 @@ describe("redmine", () => {
   // SUPPORTED — Issue.count_and_group_by (ReportsController#issue_report: by_tracker / by_priority /
   // by_subproject): `Issue.visible(project, with_subprojects).joins(:status).group(:status_id, :is_closed,
   // <fk>).count`, each row stringified. No join: group by (status_id, fk) and look `is_closed` up from the
-  // statuses (the join's other side is a 6-row table). Redmine stringifies the keys itself, which also
-  // hides the Postgres string keys (BUG wordpress-6); `is_closed` is not grouped on directly because a
-  // boolean group key is 1 on SQLite/MySQL (BUG redmine-2).
+  // statuses (the join's other side is a 6-row table). Redmine stringifies the keys itself.
   onEveryEngine(engines, "Issue.count_and_group_by (issue report by tracker / priority / subproject, with is_closed)", async (backend) => {
     const { m } = await site(backend);
     const projectIds = await subtreeProjectIds(m, 1);
@@ -543,14 +538,14 @@ describe("redmine", () => {
   // Parent attributes, time tracking — Issue#recalculate_attributes_for, #spent_hours, TimeReport
   // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-  // SUPPORTED (natural port hits BUG redmine-1) — Issue#recalculate_attributes_for(parent) with
+  // SUPPORTED — Issue#recalculate_attributes_for(parent) with
   // parent_issue_dates/priority/done_ratio = "derived":
   //   start_date = children.minimum(:start_date); due_date = children.maximum(:due_date)
   //   priority  = children.open.joins(:priority).maximum("enumerations.position") → find_by_position
   //   done_ratio = Σ(total_estimated_hours × ratio) / (average × n), closed children count as 100
-  // `aggregate(a => a.min(field("start_date")))` is the direct port, but the reference and IndexedDB
-  // reduce it to 0 (BUG redmine-1) — and an empty minimum is 0 (1970-01-01), not nil (GAP below). The
-  // port therefore uses ORDER BY … LIMIT 1 over non-null values, which agrees everywhere.
+  // `aggregate(a => a.min(field("start_date")))` is the direct port (redmine-1 in bugs.test.ts), but an
+  // empty minimum is 0 (1970-01-01), not nil (GAP below). The port therefore uses ORDER BY … LIMIT 1 over
+  // non-null values.
   onEveryEngine(engines, "Issue#recalculate_attributes_for: derived dates, priority and done ratio", async (backend) => {
     const { m } = await site(backend);
     const parentId = 1;
@@ -607,7 +602,7 @@ describe("redmine", () => {
   // issues parent ON parent.root_id = … AND parent.lft <= … AND parent.rgt >= … GROUP BY parent.id → one
   // subtree semi-join per parent), TimeEntry#other_hours_with_same_user_and_day (the max-hours-per-day
   // validation) and the project total with subprojects. Hours are float; the seed uses binary fractions
-  // (0.25, 0.75, 1.5…) — sums of decimal fractions like 0.1 h differ across engines (BUG wordpress-11).
+  // (0.25, 0.75, 1.5…), so the float sums are exact.
   onEveryEngine(engines, "time tracking: spent_hours, total_spent_hours over subtrees, hours per user per day", async (backend) => {
     const { m } = await site(backend);
     const page = [1, 2, 3, 4, 5];
@@ -637,9 +632,7 @@ describe("redmine", () => {
   // SUPPORTED — Redmine::Helpers::TimeReport#load_hours: `group(criteria + %w(tyear tmonth tweek spent_on))
   // .sum(:hours)`, then rows labelled year = tyear, month = "tyear-tmonth", week = "cwyear-tweek" (the
   // ISO year of spent_on — 2025-12-31 is week 1 of 2026), day = spent_on. Group keys are coerced with
-  // Number() (Postgres returns them as strings, BUG redmine-2). The day is grouped as
-  // `dateToString(spent_on, "%Y-%m-%d")`: grouping by the `date()` field itself gives a Date on the
-  // reference but a number/string elsewhere (BUG redmine-2).
+  // Number(). The day is grouped as `dateToString(spent_on, "%Y-%m-%d")`, the label Redmine shows.
   onEveryEngine(engines, "TimeReport: group by user × activity × tyear/tmonth/tweek/day, sum(hours)", async (backend) => {
     const { m } = await site(backend);
     const projectIds = await subtreeProjectIds(m, 1);
@@ -1069,9 +1062,8 @@ describe("redmine", () => {
     const scope = and(priorities, isNull("project_id"), isNull("parent_id"));
     const names = async () => (await m.enumerations.all().filter(scope).sort("position").list()).map((e) => `${e.position}:${e.name}`);
     const defaultBefore = (await m.enumerations.all().filter(and(priorities, eq("is_default", true))).list())[0]!.name;
-    // check_default for High. The direct port, `patchWhere(priorities, { is_default: false })`, throws on
-    // SQLite ("Provided value cannot be bound to SQLite parameter 1" — a boolean `set` is bound raw: BUG
-    // magento-9), so the rows are loaded and saved instead (read-modify-write, one write per priority).
+    // check_default for High. The direct port is `patchWhere(priorities, { is_default: false })` (redmine-8 in
+    // bugs.test.ts); here the rows are loaded and saved (read-modify-write, one write per priority).
     for (const e of await m.enumerations.all().filter(and(priorities, eq("is_default", true))).list()) m.enumerations.save({ ...e, is_default: false });
     const high = (await m.enumerations.get("6"))!;
     m.enumerations.save({ ...high, is_default: true });
@@ -1387,9 +1379,8 @@ describe("redmine", () => {
 
   // SUPPORTED — Redmine is used in every script: subjects and descriptions with Cyrillic, CJK, emoji (an
   // astral code point), combining marks and RTL text round-trip, compare by exact equality, and prefix-match
-  // (`startsWith` → LIKE 'x%' push-down). A ~50 KB (UTF-8) description (a pasted stack trace) round-trips; over
-  // 64 KB, MySQL refuses it (`text()` is TEXT there; Redmine makes issues.description / journals.notes
-  // 16 MB MEDIUMTEXT/LONGTEXT on MySQL — BUG redmine-5).
+  // (`startsWith` → LIKE 'x%' push-down). A ~50 KB (UTF-8) description (a pasted stack trace) round-trips
+  // (over 64 KB on MySQL: redmine-5 in bugs.test.ts).
   onEveryEngine(engines, "Unicode subjects and a 50 KB description round-trip; equality and prefix match", async (backend) => {
     const { m } = await site(backend);
     const subjects: Array<[number, string]> = [
@@ -1448,11 +1439,9 @@ describe("redmine", () => {
 // Engine-specific GAP pins (plain `it`, not onEveryEngine: the engines legitimately differ)
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 describe("redmine GAP pins on specific engines", () => {
-  // GAP — concurrent optimistic locking. `patch(…, { where })` is one atomic UPDATE … WHERE only on
-  // backends with `patchMany` (SQLite, Mongo); on the reference, IndexedDB, Postgres and MySQL it is
-  // read-then-write (documented in the README). Two users submitting the same issue form at once both
-  // pass the `lock_version = 0` guard there, and the second silently overwrites the first — exactly the
-  // lost update Redmine's StaleObjectError exists to prevent. Pinned on the deterministic engines.
+  // SUPPORTED — concurrent optimistic locking. `patch(…, { where })` is one atomic guarded write, so of two
+  // users submitting the same issue form at once exactly one passes the `lock_version = 0` guard — the lost
+  // update Redmine's StaleObjectError exists to prevent. Pinned on the deterministic engines.
   it("SUPPORTED (was a GAP) concurrent lock_version guard: exactly one writer wins on the reference and SQLite", async () => {
     const race = async (backend: Backend) => {
       const { m } = await site(backend);
@@ -1469,9 +1458,8 @@ describe("redmine GAP pins on specific engines", () => {
   });
 
   // GAP — the natural port of Issue#save's set-based nested-set update inside a transaction:
-  // `tx.repository("rm_issues").patchWhere(…)` is refused on write-batching engines (reference, SQLite —
-  // which has real transactions but no `SQLiteBackend.transaction`, see magento-5 —, IndexedDB, Mongo),
-  // and works on Postgres (a real interactive transaction).
+  // `tx.repository("rm_issues").patchWhere(…)` is refused on write-batching engines (reference, SQLite,
+  // IndexedDB, Mongo), and works on Postgres (a real interactive transaction).
   it("GAP patchWhere inside orm.transaction: refused on the reference, committed on Postgres", async () => {
     const natural = async (backend: Backend) => {
       const { orm } = await site(backend);

@@ -1,9 +1,7 @@
 /**
- * Bugs found while porting osTicket (see README.md § Findings). Each is a minimal reproduction, now a regression
- * test written as a plain `it` (the bugs are fixed). Each was run once as a plain `it` and failed for the
- * reason stated in its comment.
+ * Bugs found while porting osTicket, kept as regression tests: each case asserts the correct behaviour.
  *
- * Engine-specific bugs target the engine directly (`engines.list.find(e => e.name === …)!.open()`) and
+ * Engine-specific cases target the engine directly (`engines.list.find(e => e.name === …)!.open()`) and
  * compare with the in-memory reference where that is the point.
  */
 import { expect, it } from "vitest";
@@ -44,22 +42,13 @@ async function request(backend: Backend): Promise<{ orm: RepositoryManager; m: O
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-1 · high · every engine shared by more than one process (shown on live Postgres)
+// osticket-1 · every engine shared by more than one process (shown on live Postgres)
 //
-// Two app servers (or two Node workers) on one database: worker B lists the open-tickets queue, worker A
-// closes ticket #1, worker B lists the queue again — and is served its cached result: ticket #1 still
-// "open", `get("t:1")` still status 1, while `count()` on the very same query (which is not cached) says 4.
-// Each Repository keeps a query-result cache and an identity map that are invalidated only by the
-// in-process change feed, so writes by another process are never seen, and nothing in the public API
-// bypasses or expires them (only `select()`/`count()` happen to go to the store). For osTicket this breaks
-// every cross-request invariant: ticket locks (acquireLock reads the lock row), Sequence::next's
-// compare-and-set retry (the re-read never changes, so it loops), queue listings, SLA cron.
-// Should: return what the store holds (re-query, or bound the cache to a unit of work).
-// Cause: src/repository/Repository.ts runQuery() (`this.cache.getResult(hash)`), get()
-// (`this.cache.getInstance(uuid)`), invalidation only in the `backend.changes(...)` listener (constructor).
-// Confirmed as a plain `it`: count() was 4, but get() returned status 1 and list() [1, 2, 4, 5, 6].
-// Fixed: over a store other processes write to (`capabilities.sharedStore`: Postgres, MySQL, Mongo),
-// `get()` and `list()` read through to it by default (`RepositoryManagerOptions.readThrough`).
+// Two app servers on one database: worker B lists the open-tickets queue, worker A closes ticket #1, and
+// worker B's next `list()` and `get("t:1")` must see it closed. Over a store other processes write to
+// (`capabilities.sharedStore`: Postgres, MySQL, Mongo), `get()` and `list()` read through to it by default
+// (`RepositoryManagerOptions.readThrough`). osTicket's ticket locks, Sequence::next's compare-and-set retry,
+// queue listings and the SLA cron all depend on it.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("a second process's list()/get() see a ticket another process closed (Postgres)", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
@@ -87,18 +76,11 @@ it("a second process's list()/get() see a ticket another process closed (Postgre
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-2 · high · SQLite, Mongo
+// osticket-2 · SQLite, Mongo
 //
-// The native `patch` / `patchWhere` / `upsert` paths of SQLiteBackend and MongoBackend write without
-// emitting a change event, unlike their `persist()` (and unlike every engine without native patch, where
-// the fallback goes through persist). So a liveQuery never re-runs after a patch, and any other manager on
-// the same backend keeps its cached result. osTicket context: a live queue badge (SavedQueue::counts as a
-// liveQuery) misses markOverdue/assign done with patch; Sequence::next's compare-and-set retry loop in a
-// second request re-reads the stale counter forever (app.test.ts reads with select() to avoid it).
-// Should: emit "saved" for each patched record (or the repository should notify after a native patch).
-// Cause: src/backends/sqlite/SQLiteBackend.ts patch()/patchMany()/upsert(), src/backends/mongo/MongoBackend.ts
-// patch()/patchMany()/upsert() — no this.emit(); Repository.patch() only clears its own result cache.
-// Confirmed as a plain `it`: SQLite live snapshot stayed [] (expected [2, 5]); Mongo second manager read 0.
+// The native `patch` / `patchWhere` / `upsert` paths emit change events like `persist()` does, so a
+// liveQuery re-runs and another manager on the same backend sees the write. osTicket context: a live queue
+// badge (SavedQueue::counts as a liveQuery) after markOverdue/assign done with patch.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("liveQuery re-runs after patch/patchWhere (SQLite)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
@@ -128,18 +110,10 @@ it("a patch through one manager is visible to another manager's list() (Mongo)",
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-3 · high · Mongo
+// osticket-3 · Mongo
 //
 // Ticket::create as one `orm.transaction`: the ticket, its thread and an attachment link that violates
-// UNIQUE KEY `file-type` (object_id, file_id, type). The transaction throws — but on Mongo the ticket and
-// thread are already committed (the flush is an unordered bulkWrite, so every write that doesn't fail is
-// applied). The reference, SQLite, IndexedDB, MySQL and Postgres store nothing. The README promises
-// "everything the callback queues commits together … or rolls back and re-throws — nothing is persisted".
-// Should: all-or-nothing (check unique keys before writing, as the reference does, or use a session
-// transaction), or refuse `transaction()` on a non-transactional Mongo.
-// Cause: src/backends/mongo/MongoBackend.ts persist() (unordered bulkWrite; capabilities.transactions = false)
-// reached through RepositoryManager.transaction()'s write-batching fallback.
-// Confirmed as a plain `it`: the ticket count was 1 (expected 0).
+// UNIQUE KEY `file-type` (object_id, file_id, type). The transaction throws and nothing may be stored.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("orm.transaction on Mongo rolls back the ticket when a later write in the unit hits a unique key", async (context) => {
   const backend = await engine("Mongo", () => context.skip());
@@ -164,19 +138,11 @@ it("orm.transaction on Mongo rolls back the ticket when a later write in the uni
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-4 · medium · SQLite, MySQL, Mongo, pg-mem (NaN), Postgres (throws)
+// osticket-4 · SQLite, MySQL, Mongo, pg-mem, Postgres
 //
-// DynamicForm::getCrossTabQuery() pivots the EAV answers with MAX(IF(field.id = X, coalesce(value_id,
-// value), NULL)) — the first thing a port tries is `groupBy("entry_id", a => ({ subject: a.max(cond(
-// field_id = 20, value, null)) }))`. The aggregators accept any value expression, and the documented
-// reference semantics ignore non-numeric values (aggregateReduce.ts: "non-numeric / missing values are
-// ignored by sum/avg/min/max"), so the reference returns 0. Pushed down, SQL's MAX returns the string,
-// which `Number()` turns into NaN on SQLite/MySQL/pg-mem/Mongo; live Postgres refuses the query
-// ("COALESCE types text and integer cannot be matched").
-// Should: one result everywhere — reject a non-numeric operand, or ignore it in the push-down too.
-// Cause: src/backends/sql/compile.ts compileAggregate (`COALESCE(MAX(<expr>), 0)`), SqlBackend.aggregate /
-// SQLiteBackend.aggregate / MongoBackend.aggregate (`Number(row.aN)`).
-// Confirmed as a plain `it`: SQLite returned NaN (expected 0); Postgres threw the COALESCE error.
+// DynamicForm::getCrossTabQuery() pivots the EAV answers with MAX(IF(field.id = X, value, NULL)); the first
+// port anyone tries is `a.max(cond(field_id = 20, value, null))`. Non-numeric values are ignored by
+// sum/avg/min/max, so the answer is 0 on every engine, as on the reference (not NaN, not an error).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function textMax(backend: Backend) {
   const { m } = await helpdesk(backend);
@@ -200,19 +166,11 @@ it("max() over a text-valued expression resolves on Postgres", async (context) =
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-5 · medium · Mongo vs every other engine
+// osticket-5 · Mongo vs every other engine
 //
-// updateDynamicDataView() is "INSERT INTO ticket__cdata SET subject = ?, ticket_id = ? ON DUPLICATE KEY
-// UPDATE subject = ?". Ported as `upsert(eq("ticket_id", id), { set: { subject } })` (the key only in the
-// match), the engines disagree: Mongo seeds the inserted row with the match's equality fields (its
-// native upsert does), so the second upsert updates that row; the reference, SQLite, IndexedDB, Postgres
-// and MySQL insert a row *without* ticket_id, which the same upsert can never match again — every
-// answer edit adds another orphan cdata row. Should: one semantics everywhere (seeding the equality
-// fields, as Mongo and SQL's ON DUPLICATE KEY do, is the one that makes repeated upserts idempotent).
-// Cause: src/repository/Repository.ts upsert() — the insert is built from setOnInsert + set only (both
-// the read-then-write branch and `encodedInsert` for native upserts), while MongoBackend.upsert's
-// updateOne({ upsert: true }) adds the filter's equality fields.
-// Confirmed as a plain `it`: the reference had 2 rows [[null, "nine"], [null, "nine again"]], Mongo 1.
+// updateDynamicDataView() is "INSERT INTO ticket__cdata … ON DUPLICATE KEY UPDATE subject = ?". Ported as
+// `upsert(eq("ticket_id", id), { set: { subject } })` (the key only in the match), every engine must
+// produce the same rows, so repeated upserts stay idempotent.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function cdataUpserts(backend: Backend) {
   const { m } = await request(backend);
@@ -226,13 +184,10 @@ it("upsert without the key in setOnInsert — Mongo and the reference agree on t
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-6 · medium · SQLite
+// osticket-6 · SQLite
 //
-// ThreadEvents::annul() is "->update(['annulled' => 1])"; markOverdue/clearOverdue and markAnswered flip
-// `isoverdue`/`isanswered`. Ported as patchWhere/patch with a boolean value, SQLite throws "Provided value
-// cannot be bound to SQLite parameter 1" (every other engine stores it). Should: bind booleans as 0/1 (or
-// JSON true/false) like save() does. Cause: src/backends/sqlite/SQLiteBackend.ts patchDataExpr() binds
-// op.value unconverted. Confirmed as a plain `it`: TypeError "Provided value cannot be bound …".
+// ThreadEvents::annul() is "->update(['annulled' => 1])"; markOverdue and markAnswered flip
+// `isoverdue`/`isanswered`. `patch`/`patchWhere` with a boolean value must work on SQLite.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("patchWhere({ annulled: true }) writes the boolean on SQLite (ThreadEvents::annul)", async (context) => {
   const backend = await engine("SQLite", () => context.skip());
@@ -241,15 +196,10 @@ it("patchWhere({ annulled: true }) writes the boolean on SQLite (ThreadEvents::a
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-7 · high · MySQL
+// osticket-7 · MySQL
 //
-// ThreadEntry::create() keeps a body inline while `mb_strlen($body) < 65000` *characters* and spills longer
-// ones to an attachment. `text()` maps to MySQL TEXT, which holds 65,535 *bytes*: a 25,000-character
-// Chinese/Japanese message (75,000 bytes in utf8mb4) — well under osTicket's own threshold — is refused
-// with "Data too long for column 'body'". Every other engine stores it. Should: a column that holds what
-// the other engines hold (LONGTEXT), or honour text({ length }). Cause: src/backends/sql/dialect.ts
-// MYSQL_TYPES.text = "text" (the comment there says "no length cap").
-// Confirmed as a plain `it`: "Data too long for column 'body' at row 1".
+// ThreadEntry::create() keeps a body inline while `mb_strlen($body) < 65000` characters. A 25,000-character
+// Chinese/Japanese message (75,000 bytes in utf8mb4) must be stored.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("a 25,000-character CJK thread entry body is stored by MySQL", async (context) => {
   const backend = await engine("MySQL", () => context.skip());
@@ -261,23 +211,16 @@ it("a 25,000-character CJK thread entry body is stored by MySQL", async (context
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-8 · medium · Postgres (integer keys → strings), SQLite and MySQL (boolean keys → 0/1)
+// osticket-8 · Postgres (integer keys), SQLite and MySQL (boolean keys)
 //
 // The dashboard's ticket_stats group thread events by event_id; the queue counts group tickets by
-// dept_id / isanswered. groupBy() returns the raw driver value as the key: live Postgres returns a
-// bigint column as the string "1" (typed number), SQLite and MySQL return a boolean() key as 0/1 (typed
-// boolean), so `stats.find(s => s.key === EVENT.created)` misses. app.test.ts coerces with Number().
-// Should: decode group keys through the column's codec as query rows are. Cause:
-// src/backends/sql/SqlBackend.ts aggregate() and src/backends/sqlite/SQLiteBackend.ts aggregate()
-// (`key: plan.groupBy.map((_, i) => row[`g${i}`])`, no decodeValue).
-// Confirmed as plain `it`s: Postgres keys were ["1", …]; SQLite keys were [0, 1].
+// dept_id / isanswered. Group keys must come back in the column's type.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("groupBy over an integer column returns number keys on Postgres", async (context) => {
   const backend = await engine("Postgres", () => context.skip());
   const { m } = await helpdesk(backend);
   const stats = await m.threadEvent.all().filter(eq("thread_type", OBJ.TICKET)).groupBy("event_id", (a) => ({ n: a.count() }));
-  // The seed holds 7 ticket "created" events on every engine, the reference included (the 6 first pinned
-  // here was a miscount the string key hid: the lookup missed before it could compare).
+  // The seed holds 7 ticket "created" events on every engine, the reference included.
   expect(stats.find((s) => s.key === EVENT.created)?.n).toBe(7);
 });
 it("groupBy over a boolean column returns false/true keys on SQLite", async (context) => {
@@ -288,15 +231,10 @@ it("groupBy over a boolean column returns false/true keys on SQLite", async (con
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-9 · low · pg-mem
+// osticket-9 · pg-mem
 //
-// `flags__hasbit` (no bitwise operator) is naturally ported as `flags % 2B >= B` (models.ts hasBitMod).
-// It agrees on the reference, SQLite, IndexedDB, Postgres, MySQL and Mongo, but on pg-mem every `%`
-// value expression fails: the Postgres dialect emits `trunc(x * 1.0 / y)` and pg-mem has no
-// trunc(float). The engine-wide cases therefore use an IN-list over the flag domain instead.
-// Should: a formula pg-mem can run (e.g. `x - y * floor(x / y)` with an integer cast, or `%` on integer
-// columns), or decline to push down there. Cause: src/backends/sql/valueSql.ts (mod formula) +
-// postgresDialect.truncate. Confirmed as a plain `it`: "function trunc(float) does not exist".
+// `flags__hasbit` (no bitwise operator) is naturally ported as `flags % 2B >= B` (models.ts hasBitMod). The
+// `%` value expression must run on pg-mem too. (The engine-wide cases use an IN-list over the flag domain.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("a mod() filter (flags__hasbit FLAG_HIDDEN) answers on pg-mem", async (context) => {
   const backend = await engine("Postgres (pg-mem)", () => context.skip());
@@ -305,14 +243,10 @@ it("a mod() filter (flags__hasbit FLAG_HIDDEN) answers on pg-mem", async (contex
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// osticket-10 · low (types) · all engines
+// osticket-10 · types, all engines
 //
-// DynamicForm is soft-deleted; with `softDelete: { field: "deleted_at" }` (osTicket-style snake_case
-// columns) the marker is stored and read back as `deleted_at`, but the model type still declares
-// `deletedAt` (always undefined at runtime) and has no `deleted_at`, so the application must read the
-// marker through a cast. Should: type the marker under its configured name. Cause:
-// src/repository/RepositoryManager.ts define() overloads (`SoftDeleteProperties` hard-codes deletedAt).
-// Confirmed as a plain `it`: `deletedAt` was undefined.
+// DynamicForm is soft-deleted; with `softDelete: { field: "deleted_at" }` the marker must be typed, stored
+// and read under its configured name.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("softDelete { field: 'deleted_at' } is typed and stored as deleted_at", async () => {
   const { m } = await helpdesk(engines.reference());

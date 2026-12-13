@@ -7,7 +7,7 @@
  * the cost, never the effect. Because it needs only `query`/`save`/`persist`, it works on every store,
  * including the schemaless ones where a SQL-shaped migration would silently do nothing at all.
  *
- * Three invariants, each closing a verified trap:
+ * Three invariants:
  *
  *  1. **Every `save` carries an explicit `dirty` array.** Without one, `MongoBackend.persist` writes
  *     `$set: <whole record>` and an absent key simply keeps its stored value — so a save-based
@@ -50,8 +50,7 @@ export interface ExecuteOptions {
   heartbeat?: () => Promise<void>;
   /**
    * Called before anything of a page is written: the runner proves it still holds its lease. Renewing
-   * only after a write let a runner that stalled past its lease — computing a page, say — write that
-   * page over its successor's work before finding out.
+   * only after the write would let a runner that stalled past its lease write over its successor's work.
    */
   holdLease?: () => Promise<void>;
   /**
@@ -93,7 +92,7 @@ export interface OpResult {
  */
 export function reappliesSafely(op: MigrationOp): boolean {
   if (op.kind === "transform") return false;
-  if (op.kind === "retypeField") return !(op.to === "json" && op.from !== undefined && op.from !== "json");
+  if (op.kind === "retypeField") return !(op.to === "json" && op.from !== "json");
   return true;
 }
 
@@ -320,13 +319,12 @@ async function flushPage(backend: Backend, options: ExecuteOptions, cursor: stri
   await options.heartbeat?.();
 }
 
-/** Register a model's layout with a schema-aware backend, refusing to guess when it isn't known. */
 /**
  * The field an op reads or writes, with the type it holds at that point of the migration. The run's
  * layout is the application's — the shape after the whole migration — so mid-way it can name a field's
  * later type, or not name a field a later step renames away (whose column the catalog then reads back
- * as plain text). Registered that way, an array written by a copy reached the store unencoded, and a
- * rename read an array back as text and wrapped it in another array.
+ * as plain text). Registered that way, an array written by a copy would reach the store unencoded, and
+ * a rename would read an array back as text and wrap it in another array.
  */
 function fieldsWritten(op: MigrationOp): FieldSpec[] {
   switch (op.kind) {
@@ -343,6 +341,7 @@ function fieldsWritten(op: MigrationOp): FieldSpec[] {
   }
 }
 
+/** Register a model's layout with a schema-aware backend, refusing to guess when it isn't known. */
 async function reregister(
   backend: Backend,
   model: string,

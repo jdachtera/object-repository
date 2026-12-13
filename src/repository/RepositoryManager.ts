@@ -29,7 +29,7 @@ import { foldMistypedFilter } from "./storedForm.ts";
  *
  * A type alias, not an interface: an interface has no implicit index signature, so `P &` an interface
  * is no `PropertyMap`, and `Model<typeof repo>` (which infers through `Repository<P extends
- * PropertyMap>`) came out `never` for every repository defined with `timestamps` or `softDelete`.
+ * PropertyMap>`) would come out `never` for every repository defined with `timestamps` or `softDelete`.
  */
 export type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = {
   // A name only known as `string` adds no key: the type can't say which one the runtime uses.
@@ -82,8 +82,8 @@ export interface RepositoryManagerOptions {
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**
-   * The schema versions this build declares (ARCHITECTURE.md §13). Omitting it means ungated — every
-   * migration operation applies immediately, the behaviour that predates the gate.
+   * The schema versions this build declares (ARCHITECTURE.md §13). Omitting it means ungated: every
+   * migration operation applies immediately.
    */
   schema?: SchemaVersioning;
   /**
@@ -372,7 +372,7 @@ export class RepositoryManager {
     await this.windows.release();
     await this.windows.ready;
     // Without AsyncLocalStorage the transaction's own code can't be told from a concurrent caller's: the
-    // outer repositories write to the backend's queue as before, and a throw discards that queue.
+    // outer repositories write to the backend's shared queue, and a throw discards that queue.
     const scoped = txContext.available;
     // A backend that has transaction() but declares `transactions: false` (a SQL executor with no
     // transaction hook) can't isolate or roll back: it takes the write-batching path below.
@@ -701,8 +701,8 @@ export class RepositoryManager {
    * Revert exactly the `count` most recently applied migrations (default 1), newest first.
    *
    * Refuses the whole rollback, before anything runs, if one of them can't be reverted safely: no
-   * `down`, a compatibility window still open, data destroyed that `down` cannot restore, or history
-   * adopted from the legacy table (unless `rollbackAdopted`). See docs/MIGRATIONS.md.
+   * `down`, a compatibility window still open, or data destroyed that `down` cannot restore. See
+   * docs/MIGRATIONS.md.
    */
   async rollback(migrations: Migration[], count = 1, options: MigrateOptions = {}): Promise<MigrationReport> {
     return this.migrating("rollback()", () => this.rollbackNow(migrations, count, options));
@@ -801,7 +801,6 @@ export class RepositoryManager {
   }
 }
 
-/** Add default `date()` timestamp properties, but never clobber ones the caller declared. */
 /** The field names `timestamps` asks for, or `null` without it. */
 function timestampFields(model: string, option: DefineConfig<PropertyMap>["timestamps"]): TimestampFields | null {
   if (!option) return null;
@@ -816,6 +815,7 @@ function timestampFields(model: string, option: DefineConfig<PropertyMap>["times
   return fields;
 }
 
+/** Add default `date()` timestamp properties, but never clobber ones the caller declared. */
 function withTimestamps(properties: PropertyMap, fields: TimestampFields): PropertyMap {
   return { [fields.createdAt]: date(), [fields.updatedAt]: date(), ...properties };
 }
@@ -861,17 +861,11 @@ function declaresWindow(properties: PropertyMap): boolean {
 }
 
 /**
- * Reject compatibility-window declarations that can't hold.
- *
- * Each of these is a case where mirroring would appear to work and then quietly produce wrong data,
- * so they're refused at definition time rather than discovered in production.
- */
-/**
  * Property names a store keeps for itself, compared without case (MySQL column names ignore it), with
- * what holds them. A property by one of these names collided with the store's own: the columnar SQL
- * stores listed the column twice and provisioning failed, while the reference, SQLite, IndexedDB and
- * Mongo silently made a `uuid` property the record identity (and Mongo dropped `_id`, and `__ttl`, on
- * read).
+ * what holds them. A property by one of these names would collide with the store's own: the columnar
+ * SQL stores would list the column twice and fail provisioning, while the reference, SQLite, IndexedDB
+ * and Mongo would silently make a `uuid` property the record identity (and Mongo drops `_id`, and
+ * `__ttl`, on read).
  */
 const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
   ["uuid", "the record identity, which every store keys records by (set it with createInstance({ uuid }))"],
@@ -900,6 +894,10 @@ function assertNoReservedNames(model: string, properties: PropertyMap): void {
   }
 }
 
+/**
+ * Reject compatibility-window declarations that can't hold: each is a case where mirroring would
+ * appear to work and then quietly produce wrong data, so it is refused at definition time.
+ */
 function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
   const scalars = new Set(
     Object.keys(properties).filter((name) => (properties[name] as AnyProperty).kind === "scalar")

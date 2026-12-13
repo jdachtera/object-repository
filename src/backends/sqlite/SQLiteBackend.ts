@@ -96,7 +96,7 @@ const CAPABILITIES: Capabilities = {
   indexes: true,
   ranges: true,
   sortPushdown: true,
-  joins: false, // relations decompose-and-stitch above the backend; JOIN push-down is future
+  joins: false, // relations decompose-and-stitch above the backend; no JOIN push-down
   // One persist is atomic (BEGIN … COMMIT, or one D1 batch), and runs alone on the connection: every
   // operation on an interactive driver queues on the backend's lock (`exclusive`), so nothing else
   // shares its open transaction. There is deliberately no interactive `transaction()`: a user callback
@@ -244,8 +244,8 @@ export class SQLiteBackend
     await this.ensureTable(plan.model);
     const where = compile(plan.where);
     // The whole stored record even for a projection (`plan.project`): picking fields out with
-    // `json_object(..., json_extract(...))` turned an absent field into a JSON null and a boolean into
-    // 1/0 (V6), and any form that keeps them as stored parses the blob once per field, which is slower
+    // `json_object(..., json_extract(...))` would turn an absent field into a JSON null and a boolean into
+    // 1/0, and any form that keeps them as stored parses the blob once per field, which is slower
     // than reading the blob. The repository reads only the fields a selection names.
     const sql =
       `SELECT data FROM ${ident(plan.model)} WHERE ${where.sql}` +
@@ -864,11 +864,6 @@ function aggregateSql(agg: AggregateStage): Sql {
 }
 
 /**
- * Build the `SET data = ...` expression for a patch (shared by `patch` and `patchMany`). One atomic
- * nested `json_set`/`json_remove`; inc/mul reference `json_extract(data, ...)` — the pre-update value
- * — so the arithmetic happens DB-side, and `json_remove` drops a key (a no-op if already absent).
- */
-/**
  * SQL building a new JSON array for `push`/`addToSet`/`pull`. `current` is the `json_extract` of the
  * field; the new values bind as a JSON-array param (`?`). Ordering is preserved.
  *
@@ -924,6 +919,11 @@ function setFieldsExpr(fields: JsonObject): { expr: string; params: SqliteParam[
   return { expr, params };
 }
 
+/**
+ * Build the `SET data = ...` expression for a patch (shared by `patch` and `patchMany`). One atomic
+ * nested `json_set`/`json_remove`; inc/mul reference `json_extract(data, ...)` — the pre-update value
+ * — so the arithmetic happens DB-side, and `json_remove` drops a key (a no-op if already absent).
+ */
 function patchDataExpr(ops: Record<string, PatchOp>): { expr: string; params: SqliteParam[] } {
   const params: SqliteParam[] = [];
   let expr = "data";
@@ -1043,7 +1043,6 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr): Sql {
   return compareFragment(op, left.compile(SQL_VALUES), nullability(left.serialize()), right.compile(SQL_VALUES), nullability(right.serialize()));
 }
 
-/** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
 /**
  * A value as the reference reads it for `cond`/`switch`/`vand`/`vor`/`vnot` (`truthy`): false, null, 0 and
  * a missing value are false; anything else is true, every string included (SQLite would read 'abc' as 0
@@ -1076,6 +1075,7 @@ function typeGuard(type: string, value: JsonValue): string | null {
   }
 }
 
+/** Join boolean operands with AND/OR; an empty set is the identity (`1` = true / `0` = false). */
 function boolCombine(operands: readonly ValueExpr[], joiner: "AND" | "OR", empty: string): Sql {
   if (operands.length === 0) return { sql: empty, params: [] };
   const parts = operands.map((operand) => truth(operand));
@@ -1157,7 +1157,6 @@ function coerce(params: JsonValue[]): SqliteParam[] {
   });
 }
 
-/** Identifiers (model names) are developer-controlled, but validate to keep SQL injection-free. */
 /**
  * An index's physical name. Developer-supplied names may contain characters that aren't valid in a
  * bare identifier (a compound index named "songId-userId"); those fold to `_` before quoting.
@@ -1166,6 +1165,7 @@ function indexName(model: string, name: string): string {
   return ident(`${model}_${name}_idx`.replace(/[^A-Za-z0-9_]/g, "_"));
 }
 
+/** Identifiers (model names) are developer-controlled, but validate to keep SQL injection-free. */
 function ident(name: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
     throw new Error(`Invalid SQL identifier: ${JSON.stringify(name)}`);

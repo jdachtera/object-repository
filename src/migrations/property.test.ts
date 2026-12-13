@@ -213,8 +213,8 @@ const REGRESSIONS: Scenario[] = ([
     rows: [{ uuid: "r0", g: 0 }],
     intents: [I("rename", 0, 0), I("copy", 1782889749, 642242670), I("drop", 517760001, 0)]
   },
-  // MIG-2: a copy into a uniquely indexed field that moves a value between rows: refused by every store,
-  // which checks each write as it lands — and now by the reference too
+  // a copy into a uniquely indexed field that moves a value between rows: refused by every store,
+  // which checks each write as it lands, and by the reference
   {
     initial: [{ name: "f", type: "scalar" }, { name: "c", type: "scalar" }, { name: "a", type: "array" }, { name: "g", type: "text" }],
     rows: [{ uuid: "r00", c: "42" }, { uuid: "r01", c: 0, g: "42" }, { uuid: "r02" }],

@@ -3,12 +3,11 @@
  * compensated (Kahan–Babuška–Neumaier) sum — what SQLite ≥ 3.43 `SUM`/`AVG` compute, and Mongo's
  * double-double `$sum` on all but near-tie inputs.
  *
- * The reference added left to right: 0.1 + 0.2 + 0.3 was 0.6000000000000001 there (and on IndexedDB,
- * Postgres and MySQL) but 0.6 on SQLite and Mongo, and a plain sum depends on row order too. The reference
- * now compensates. Postgres and MySQL `SUM` add naively in scan order, so over a non-integer value they
- * return each group's values (`array_agg` / `JSON_ARRAYAGG`) and the backend sums them with the
+ * A plain left-to-right sum gives 0.6000000000000001 for 0.1 + 0.2 + 0.3 (0.6 on SQLite and Mongo) and
+ * depends on row order. Postgres and MySQL `SUM` add naively in scan order, so over a non-integer value
+ * they return each group's values (`array_agg` / `JSON_ARRAYAGG`) and the backend sums them with the
  * reference; an integer `SUM` stays in SQL (it is exact), and an integer `AVG` divides that exact sum by
- * the count (MySQL's own `AVG` returned 1.6667 for 5/3).
+ * the count (MySQL's own `AVG` returns 1.6667 for 5/3).
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

@@ -63,7 +63,7 @@ describe("without versions, the fingerprint still rules", () => {
   });
 
   it("falls back to the fingerprint when only one end declares a version", () => {
-    // One-sided versions can't be compared as a range, so this stays as strict as it was before.
+    // One-sided versions can't be compared as a range, so fingerprint equality decides.
     expect(checkSchemaCompatibility({ fingerprint: "abc", schemaVersion: 7 }, { fingerprint: "xyz" })).toMatchObject({
       code: "SCHEMA_MISMATCH"
     });

@@ -15,7 +15,7 @@ import { generateUuid } from "../core/uuid.js";
 const ctx = SYSTEM_CONTEXT;
 
 async function startServer(backend: InMemoryBackend): Promise<{ server: Server; url: string }> {
-  const server = createServer(createRequestListener(new BackendAdapter(backend)));
+  const server = createServer(createRequestListener(new BackendAdapter({ backend, models: null })));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   return { server, url: `http://127.0.0.1:${port}` };
@@ -87,7 +87,7 @@ describe("HTTP transport", () => {
   it("calls the headers function fresh on each RPC and SSE request", async () => {
     const inner = new InMemoryBackend();
     const seenAuth: string[] = [];
-    const listener = createRequestListener(new BackendAdapter(inner), {
+    const listener = createRequestListener(new BackendAdapter({ backend: inner, models: null }), {
       context: (req) => {
         if (typeof req.headers.authorization === "string") seenAuth.push(req.headers.authorization);
         return ctx;

@@ -142,7 +142,7 @@ export async function evaluateMigrations(
     if (expandRow?.status === "pending") {
       // An expand that was interrupted part-way. Finish exactly the ops it started — the gate or
       // `applyContracts` may have moved since, and re-deciding would re-run ops it already did.
-      if (expandRow.opsHash && expandRow.opsHash !== bodyHash) {
+      if (expandRow.opsHash !== bodyHash) {
         blockers.push({
           code: "CHECKSUM_DRIFT",
           migration: migration.name,
@@ -167,7 +167,7 @@ export async function evaluateMigrations(
         });
         continue;
       }
-      const drifted = Boolean(expandRow.opsHash) && expandRow.opsHash !== bodyHash;
+      const drifted = expandRow.opsHash !== bodyHash;
       if (drifted) {
         blockers.push({
           code: "CHECKSUM_DRIFT",

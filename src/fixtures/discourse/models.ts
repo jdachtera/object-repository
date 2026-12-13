@@ -6,7 +6,7 @@
  * post_reply,post_action,topic_user,user_action,notification,tag,topic_tag,post_custom_field,
  * topic_custom_field,bookmark,topic_embed}.rb.
  *
- * Modeling decisions (see README.md for the full pattern table):
+ * Modeling decisions:
  *
  * - Every Discourse table has an integer (or bigint) `id` primary key. It is kept as an `integer()` column —
  *   Discourse orders by it (`ORDER BY id`, `notifications.id > seen_notification_id`), and ordering the
@@ -24,12 +24,10 @@
  *   (GAP), and `topic_embeds`' `lower(embed_url)` index becomes `embed_url_lower`.
  * - Partial unique indexes (`post_custom_fields (post_id) UNIQUE WHERE name = 'notice'`,
  *   `post_actions (user_id, post_action_type_id, post_id, targets_topic) UNIQUE WHERE deleted_at IS NULL
- *   AND disagreed_at IS NULL AND deferred_at IS NULL`) are NOT declared: the library enforces a partial
- *   unique index as a full one on every engine but Mongo (BUG discourse-1 in bugs.test.ts, now fixed: the key
- *   is held only where `where` matches, on every engine), which would refuse a second custom field on any
- *   post and a re-flag after a rejected flag. The application checks them before inserting instead; they
- *   could now be declared. `topics.external_id UNIQUE WHERE external_id IS NOT NULL` is declared as
- *   a plain unique index: NULLs are distinct on every engine, which is exactly that predicate.
+ *   AND disagreed_at IS NULL AND deferred_at IS NULL`) are NOT declared; the application checks them before
+ *   inserting (not race-safe). The library supports partial unique indexes (`IndexDecl.where`, see
+ *   discourse-1 in bugs.test.ts), so they could be declared. `topics.external_id UNIQUE WHERE external_id IS
+ *   NOT NULL` is declared as a plain unique index: NULLs are distinct on every engine, which is that predicate.
  * - `notifications.data` is a JSON string in Discourse that it queries with `data::jsonb ->> 'key'`
  *   (and indexes by expression); it is `embedded()` here so the dotted path is queryable.
  * - `user_options.theme_ids` (`integer[]`) is a native `array()`.
@@ -228,7 +226,7 @@ export function defineDiscourseModels(orm: RepositoryManager) {
       deferred_at: date(),
       created_at: date()
     },
-    // idx_unique_actions / idx_unique_flags are partial unique indexes: not declared (BUG discourse-1).
+    // idx_unique_actions / idx_unique_flags are partial unique indexes: not declared (checked by the app).
     indexes: [
       { name: "post_id", fields: ["post_id"] },
       { name: "user_type", fields: ["user_id", "post_action_type_id"] }
@@ -323,7 +321,7 @@ export function defineDiscourseModels(orm: RepositoryManager) {
   const postCustomFields = orm.define({
     name: "dc_post_custom_fields",
     properties: { id: integer({ unique: true }), post_id: integer(), name: text(), value: text(), created_at: date() },
-    // the four `(post_id) UNIQUE WHERE name = '…'` partial indexes: not declared (BUG discourse-1).
+    // the four `(post_id) UNIQUE WHERE name = '…'` partial indexes: not declared (checked by the app).
     indexes: [{ name: "post_name", fields: ["post_id", "name"] }]
   });
 

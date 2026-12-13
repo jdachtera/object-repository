@@ -98,17 +98,6 @@ export function uniqueKeySpecs(indexes: IndexSpec[]): UniqueKeySpec[] {
   });
 }
 
-/**
- * The field-sets of the unique keys `uniqueKeySpecs` returns, without their predicates.
- *
- * @deprecated A partial index's key is held only by the records its `where` matches, which a bare field
- * list can't say: enforced from this alone, a partial unique index refuses valid records. Use
- * `uniqueKeySpecs`, and pass each spec to `uniqueKey` / `sameBatchConflict`.
- */
-export function uniqueKeySets(indexes: IndexSpec[]): string[][] {
-  return uniqueKeySpecs(indexes).map((spec) => spec.fields);
-}
-
 /** Parsed predicates, per AST node: a key is tested on every write, the AST never changes. */
 const matchers = new WeakMap<ExpressionNode, Expression>();
 

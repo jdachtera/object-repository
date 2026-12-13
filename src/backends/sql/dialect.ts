@@ -84,11 +84,11 @@ export interface SqlDialect {
    * `probe` is a catalog query that returns a row where the server has collations; where it returns
    * none, the backend builds its ALTER TABLE statements, migrations and long-IN-list reads from this
    * dialect with every `COLLATE "…"` removed from `columnType` and no `anyOf`, so a custom dialect's
-   * overrides still apply (`withoutCollation()` is kept for compatibility; the backend no longer calls it).
+   * overrides still apply.
    * That is pg-mem: it refuses `COLLATE` in `ADD COLUMN` and `ALTER COLUMN … TYPE` (it accepts and ignores
    * it in `CREATE TABLE`), and its text order is already the reference's.
    */
-  readonly collation?: { readonly probe: string; withoutCollation(): SqlDialect };
+  readonly collation?: { readonly probe: string };
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
@@ -104,7 +104,6 @@ export interface SqlDialect {
   ref(model: string): string;
   /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
   createTable(model: string, fields: FieldSpec[]): string;
-  /**
   /**
    * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
    * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
@@ -187,9 +186,7 @@ export interface SqlDialect {
  * accents fold and punctuation is skipped, so "apple" < "Banana" and "featured" < "feature-request".
  *
  * It belongs on the column, not in each query: a plain btree index still serves the sort, and pg-mem
- * can't parse an expression-level COLLATE. A table created before keeps its collation (`CREATE TABLE IF
- * NOT EXISTS` leaves it alone, and provisioning never alters an existing column); the upgrade notes
- * give the `ALTER TABLE … ALTER COLUMN … TYPE text COLLATE "C"` that moves one.
+ * can't parse an expression-level COLLATE.
  */
 const PG_TEXT = 'text COLLATE "C"';
 
@@ -206,11 +203,6 @@ const PG_TYPES: Record<string, string> = {
   scalar: PG_TEXT
 };
 
-/** The same types without the collation, for an engine that has none (`SqlDialect.collation`). */
-const PG_PLAIN_TYPES: Record<string, string> = Object.fromEntries(
-  Object.entries(PG_TYPES).map(([tag, type]) => [tag, type === PG_TEXT ? "text" : type])
-);
-
 /**
  * Whether the server keeps a collation catalog. Asked of `information_schema` so that it answers on
  * every engine instead of failing on some: real Postgres lists `pg_catalog.pg_collation`, pg-mem lists
@@ -224,7 +216,7 @@ const PG_COLLATION_PROBE =
  * `floor()` or `%`). CAST rounds to one of the two neighbouring integers — half away from zero for
  * numeric, half to even for double precision, `Math.round` on pg-mem — and the CASE steps it back
  * toward zero. Same result as `trunc()` for |q| < 2^63; past that the CAST overflows ("bigint out of
- * range"), where `trunc()` gave a remainder already wrong: the quotient had no fraction bits left.
+ * range"), where `trunc()` would give a wrong remainder anyway: the quotient has no fraction bits left.
  */
 function pgTruncate(q: string): string {
   const cast = `CAST(${q} AS bigint)`;
@@ -373,9 +365,8 @@ function pgArrayLiteral(values: readonly (string | number)[]): string {
 }
 
 /**
- * The Postgres dialect over a column-type table: `PG_TYPES` (text columns `COLLATE "C"`), or
- * `PG_PLAIN_TYPES` for an engine without collations, which `collation` hands out. `arrays` gives it
- * `anyOf`, which the engine without collations (pg-mem) can't run.
+ * The Postgres dialect over a column-type table (`PG_TYPES`: text columns `COLLATE "C"`). `arrays` gives
+ * it `anyOf`, which an engine without collations (pg-mem) can't run; the backend drops it there.
  */
 function postgres(types: Record<string, string>, collation?: SqlDialect["collation"], arrays = false): SqlDialect {
   const dialect: SqlDialect = {
@@ -452,16 +443,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
   return dialect;
 }
 
-let postgresWithoutCollation: SqlDialect | undefined;
-
-export const postgresDialect: SqlDialect = postgres(
-  PG_TYPES,
-  {
-    probe: PG_COLLATION_PROBE,
-    withoutCollation: () => (postgresWithoutCollation ??= postgres(PG_PLAIN_TYPES))
-  },
-  true
-);
+export const postgresDialect: SqlDialect = postgres(PG_TYPES, { probe: PG_COLLATION_PROBE }, true);
 
 export const mysqlDialect: SqlDialect = {
   name: "mysql",
@@ -531,22 +513,12 @@ export const mysqlDialect: SqlDialect = {
  *
  * A name longer than the engine keeps (`limit`, the dialect's `maxIdentifierLength`) is cut and ends in
  * a hash of the whole name: MySQL refuses a name over 64 characters, and Postgres cuts one to 63 bytes,
- * so two names sharing their first 63 characters were one index there, the second skipped by `IF NOT
- * EXISTS`. A name within the limit is unchanged. (Before, Postgres kept such an index under its first 63
- * characters: `legacyIndexName`.)
+ * so two names sharing their first 63 characters would be one index there, the second skipped by `IF NOT
+ * EXISTS`. A name within the limit is unchanged.
  */
 export function physicalIndexName(model: string, name: string, limit = 63): string {
   const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
   return full.length <= limit ? full : `${full.slice(0, limit - 9)}_${fnv1a(full)}`;
-}
-
-/**
- * The name Postgres gave an index whose full name is longer than it keeps, before `physicalIndexName`
- * shortened such names itself: the first 63 characters. `null` where the name fits (it is unchanged).
- */
-export function legacyIndexName(model: string, name: string, dialect: SqlDialect): string | null {
-  const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
-  return dialect.name === "postgres" && full.length > dialect.maxIdentifierLength ? full.slice(0, dialect.maxIdentifierLength) : null;
 }
 
 /** 32-bit FNV-1a, as 8 hex digits. */

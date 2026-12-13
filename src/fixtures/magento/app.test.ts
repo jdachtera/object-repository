@@ -2,14 +2,13 @@
  * Magento 2 on object-repository — the application's own data-layer operations, replayed on every engine.
  *
  * Each case is taken from Magento's query code (magento/magento2 @ 20994ef879ae2c4e4c99c2b78f3eac3fd741d3ea;
- * the file is cited above the case) and labelled the way docs/QUERY_SURFACE.md does:
+ * the file is cited above the case) and labelled:
  *
  *   SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the in-memory reference.
  *   GAP       — not expressible (or only with an unreasonable workaround). The test pins the workaround that
  *               does work (still on every engine where it can) and says what is missing.
  *
- * Bugs (expressible, but some engine or the reference is wrong) are reproduced in bugs.test.ts. Where a
- * SUPPORTED case had to avoid a buggy corner to stay green, the comment points at the bug.
+ * Bugs found while porting are regression tests in bugs.test.ts.
  */
 import { describe, it, expect } from "vitest";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.js";
@@ -520,7 +519,7 @@ describe("Category tree (materialized path)", () => {
   // SUPPORTED — Category::getChildren (path LIKE 'p/%' [AND level <= L+1]), getAllChildren, getParentIds (explode
   // path), Category/Tree::loadBreadcrumbsArray (entity_id IN (path ids) ORDER BY LENGTH(path) → by level),
   // Category::getCategoryWithChildren (path LIKE '%/{id}' OR path LIKE '%/{id}/%'). Magento orders that last one
-  // BY path; here it is ordered by level, position — ORDER BY path disagrees on Postgres (bugs.test.ts).
+  // BY path; here it is ordered by level, position (ORDER BY path is bug 1 in bugs.test.ts).
   onEveryEngine(engines, "SUPPORTED subtree (LIKE 'path/%'), direct children (level), ancestors/breadcrumbs (IN path ids)", async (backend) => {
     const { m } = await boot(backend, catalogModels);
     await seedTree(m);
@@ -637,7 +636,7 @@ describe("Category tree (materialized path)", () => {
   });
 
   // GAP — Category::deleteChildren (+ the FK ON DELETE CASCADE from catalog_category_product, url_rewrite cleanup
-  // by observers): `path LIKE 'p/%'` → delete. Missing: a delete-by-filter (removeWhere) and FK cascades; every row
+  // by observers): `path LIKE 'p/%'` → delete. Missing: FK cascades. Inside the transaction every row
   // is loaded and removed one by one, and the product links must be found and removed by hand.
   onEveryEngine(engines, "GAP delete subtree: no delete-by-filter / FK cascade → list + remove each, incl. product links", async (backend) => {
     const { orm, m } = await boot(backend, catalogModels);
@@ -746,7 +745,7 @@ describe("Category tree (materialized path)", () => {
     await m.categoryProduct.persist();
     const counts = await m.categoryProduct.all().groupBy("category_id", (a) => ({ n: a.count() }));
     const { distinctProducts } = await m.categoryProduct.all().aggregate((a) => ({ distinctProducts: a.countDistinct("product_id") }));
-    // Number(): real Postgres hands the integer group key back as a string (bugs.test.ts) — the typed key lies
+    // Number(): group keys normalised to numbers
     const result = { counts: counts.map((g) => [Number(g.key), g.n]).sort((a, b) => a[0]! - b[0]!), distinctProducts };
     expect(result).toEqual({ counts: [[3, 1], [4, 3], [5, 1], [9, 1]], distinctProducts: 4 });
     return result;
@@ -790,9 +789,8 @@ const stockSnapshot = async (m: ReturnType<typeof inventoryModels>) =>
 describe("Inventory (cataloginventory_stock_item)", () => {
   // SUPPORTED — CatalogInventory/Model/ResourceModel/Stock::correctItemsQty: one
   // UPDATE … SET qty = CASE product_id WHEN 30 THEN qty-2 WHEN 31 THEN qty-0.5 … ELSE qty END
-  // WHERE product_id IN (…) AND website_id = ? → patchWhere with a switchExpr. (On Postgres/MySQL, in-memory and
-  // IndexedDB patchWhere is a read-modify-write, not one UPDATE — see the concurrency GAP.) 10.1 − 0.3 shows the float artifact a
-  // decimal(12,4) column would not have (decimal GAP below); it is the same on every engine.
+  // WHERE product_id IN (…) AND website_id = ? → patchWhere with a switchExpr. 10.1 − 0.3 shows the float
+  // artifact a decimal(12,4) column would not have (decimal GAP below); it is the same on every engine.
   onEveryEngine(engines, "SUPPORTED correctItemsQty: CASE product_id WHEN … THEN qty - n ELSE qty END for one website", async (backend) => {
     const { m } = await boot(backend, inventoryModels);
     await seedStock(m);
@@ -823,8 +821,7 @@ describe("Inventory (cataloginventory_stock_item)", () => {
     const flipped = await m.stockItem.patchWhere(and(eq("is_in_stock", 1), lte(field("qty"), field("min_qty"))), { is_in_stock: 0 });
     const missingQty = (await m.stockItem.all().filter(isNull("qty")).list()).map((s) => s.item_id);
     const zeroed = await m.stockItem.patch("si:2", { qty: inc(-0.5) }, { where: gte("qty", 0.5) });
-    // Only in-stock rows are candidates: a NULL-qty row flagged in stock trips a Mongo bug, and is_in_stock as a
-    // boolean() would crash patchWhere on SQLite (both in bugs.test.ts) — hence Magento's own smallint 0/1.
+    // Only in-stock rows are candidates; is_in_stock is Magento's own smallint 0/1.
     const flippedAtZero = await m.stockItem.patchWhere(and(eq("is_in_stock", 1), lte(field("qty"), field("min_qty"))), { is_in_stock: 0 });
     const result = { ok: ok ?? null, refused, flipped, missingQty, zeroed: zeroed?.qty ?? null, flippedAtZero, stock: await stockSnapshot(m) };
     expect(result).toMatchObject({ ok: 0.5, refused: null, flipped: 0, missingQty: [4], zeroed: 0, flippedAtZero: 1 });
@@ -832,13 +829,10 @@ describe("Inventory (cataloginventory_stock_item)", () => {
     return result;
   });
 
-  // GAP — Magento serializes concurrent checkouts with SELECT … FOR UPDATE (Stock::lockProductsStock) and does
-  // `qty = qty - n` in SQL. The ORM documents patch/inc as read-modify-write on every backend without a native
-  // `patch` — in-memory, IndexedDB, Postgres and MySQL (only SQLite and Mongo have one) — and has no row locking,
-  // so concurrent decrements lose updates. Pinned deterministically on the in-memory reference: five concurrent
-  // `inc(-1)` leave qty at 99, not 95. (A probe on live Postgres lost a timing-dependent 2 of 5; SQLite and Mongo
-  // lost none.) Inside orm.transaction a tx-scoped read-then-save is no better on Postgres/MySQL: there is no
-  // SELECT … FOR UPDATE, so two transactions can both read 10 and both write 9.
+  // SUPPORTED — Magento serializes concurrent checkouts with SELECT … FOR UPDATE (Stock::lockProductsStock) and
+  // does `qty = qty - n` in SQL. `patch(…, { qty: inc(-1) })` is atomic, so five concurrent decrements leave 95.
+  // There is still no row lock: inside orm.transaction a tx-scoped read-then-save can lose an update on
+  // Postgres/MySQL (two transactions both read 10 and both write 9).
   it("SUPPORTED (was a GAP) concurrent inc(-1) ×5 all land (native patch on every engine but pg-mem)", async () => {
     const { m } = await boot(engines.reference(), inventoryModels);
     await seedStock(m);
@@ -1161,8 +1155,8 @@ describe("Customers", () => {
   // is a JS number: it round-trips int unsigned (4294967295) everywhere, but anything above 2^53 is already rounded
   // before the ORM sees it, and nothing rejects an unsafe integer. There is no bigint property type. Workaround
   // (pinned on every engine): the application keeps the id as a zero-padded 20-digit decimal string in a text()
-  // column (string order == numeric order) and converts BigInt ⇄ string itself. The README's own suggestion — a
-  // `scalar()` with a BigInt codec — cannot be filtered on Postgres/MySQL (bugs.test.ts).
+  // column (string order == numeric order) and converts BigInt ⇄ string itself. (A `scalar()` with a BigInt
+  // codec is the alternative; its filters on SQL are bug 8 in bugs.test.ts.)
   onEveryEngine(engines, "GAP bigint unsigned ids → zero-padded string in text() (equality, range, order on 2^64-1)", async (backend) => {
     const { m } = await boot(backend, customerModels);
     const ids = [18446744073709551615n, 9007199254740993n, 4294967295n, 1n, 9007199254740992n];
@@ -1370,7 +1364,7 @@ describe("Sales", () => {
   });
 });
 
-/** Orders for the history / grid / report cases. Amounts are dyadic so float sums are exact (see bugs.test.ts). */
+/** Orders for the history / grid / report cases. Amounts are dyadic so float sums are exact. */
 async function seedOrders(m: SalesModels) {
   await seedStores(m);
   const t = (iso: string) => new Date(iso);
@@ -1457,7 +1451,7 @@ describe("Sales order queries", () => {
   // IFNULL(base_total_canceled,0)) × IFNULL(base_to_global_rate,0)) / SUM(IFNULL(base_total_invoiced,0) × rate).
   // The period is the order date in the store's timezone (getStoreTZOffsetQuery); a zoned dateToString is not
   // available on SQLite (documented), so the SUPPORTED form buckets by UTC date and the zoned one is the GAP below.
-  // Amounts are dyadic on purpose — with ordinary cents the sums disagree across engines (bugs.test.ts).
+  // Amounts are dyadic, so the float sums are exact (no decimal type: see the GAP at the end of this file).
   onEveryEngine(engines, "SUPPORTED sales report: groupByMany(day, store, status) with IFNULL/arith sums, multi-currency rate", async (backend) => {
     const { m } = await boot(backend, salesModels);
     await seedOrders(m);
@@ -1470,7 +1464,7 @@ describe("Sales order queries", () => {
         total_income_amount: a.sum(mul(sub(ifnull("base_grand_total"), ifnull("base_total_canceled")), ifnull("base_to_global_rate"))),
         total_invoiced_amount: a.sum(mul(ifnull("base_total_invoiced"), ifnull("base_to_global_rate")))
       }));
-    // Number(store_id): see the Postgres group-key BUG
+    // Number(store_id): group keys normalised to numbers
     const report = groups
       .map((g) => [g.key[0], Number(g.key[1]), g.key[2], g.orders_count, g.total_income_amount, g.total_invoiced_amount])
       .sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1));
@@ -1541,10 +1535,9 @@ describe("Sales order queries", () => {
     return result;
   });
 
-  // SUPPORTED (BUG on pg-mem) — Reports bestsellers / "items of complete orders" (sales_order_item JOIN
-  // sales_order ON status): the cross-relation filter `eq("order.status", …)` is rewritten to an IN over the related
-  // uuids, also under a groupBy. Holds on every engine but pg-mem, whose parser rejects the `#>` the pushed-down
-  // to-one reference filter compiles to (bugs.test.ts) — so this case loops over the engines itself.
+  // SUPPORTED — Reports bestsellers / "items of complete orders" (sales_order_item JOIN sales_order ON status):
+  // the cross-relation filter `eq("order.status", …)` is rewritten to an IN over the related uuids, also under a
+  // groupBy. This case loops over the engines itself and skips pg-mem (bug 10 in bugs.test.ts).
   it("SUPPORTED cross-relation filter order.status (+ groupBy) agrees with the reference (pg-mem excluded: BUG)", async () => {
     const scenario = async (backend: Backend) => {
       const { m } = await boot(backend, salesModels);
@@ -1573,7 +1566,7 @@ describe("Sales order queries", () => {
 
   // SUPPORTED — long text + Unicode: catalog_product_entity_text.value is MEDIUMTEXT (Page Builder HTML
   // descriptions), sales_order_item.product_options LONGTEXT JSON. ~40 KB of multi-byte text (CJK, emoji, RTL)
-  // round-trips unchanged on every engine. Above 65,535 bytes MySQL rejects it — see bugs.test.ts.
+  // round-trips unchanged on every engine (over 65,535 bytes on MySQL: bug 3 in bugs.test.ts).
   onEveryEngine(engines, "SUPPORTED long Unicode text (40 KB description) and JSON product_options round-trip", async (backend) => {
     const { m } = await boot(backend, (orm) => ({ ...catalogModels(orm), ...defineSales(orm) }));
     const chunk = '<p data-content-type="text">日本語の説明 — Größe XL 🧳 مرحبا</p>\n';

@@ -7,7 +7,7 @@
  * Every model is prefixed `zm_` (the engine harness drops `zm_*` tables between cases). Table names
  * follow Zammad's (`groups_users` → `zm_user_groups` is the one rename, for readability).
  *
- * Modeling decisions — each one is a data point of the benchmark, not a silent gloss:
+ * Modeling decisions:
  *
  * - **Integer ids.** Every Zammad table has an `int4` serial `id`, and every foreign key, polymorphic
  *   `o_id` and lookup reference is an integer. The port keeps an `id: integer({ unique: true })` column
@@ -15,7 +15,7 @@
  *   join table, e.g. `"3:5:full"` for `groups_users`), so a repeated write of the same key is
  *   idempotent. There is no AUTO_INCREMENT: the app allocates ids (`nextId()` in app.test.ts, MAX+1).
  *   Zammad never uses `bigint` columns (checked: no migration declares one), so ids beyond 2^53 do not
- *   arise; see bugs.test.ts zammad-9 for what the documented BigInt-as-text route would do.
+ *   arise (the BigInt-as-text `scalar()` route is covered by zammad-9 in bugs.test.ts).
  * - **Foreign keys stay integer columns** (`group_id`, `state_id`, `owner_id`, …) because Zammad's own
  *   queries are semi-joins on them (`Ticket.where(state_id: Ticket::State.where(...))`) and because
  *   polymorphic references (`tags.o_id`, `histories.o_id`, `online_notifications.o_id`) can't be a
@@ -38,9 +38,8 @@
  * - **Nullable integers / strings** (`organization_id`, `parent_id`, `id_from`, `value_to`, …) are
  *   modeled as *absent*: the field is omitted, `isNull()` matches it on every engine.
  * - **`decimal(6,2)`** (`tickets.time_unit`, `ticket_time_accountings.time_unit`): no decimal type. A
- *   codec-backed decimal would be the natural workaround but aggregates disagree over it (bugs.test.ts
- *   zammad-3), and `float()` sums disagree across engines (zammad-4), so the port stores integer
- *   hundredths (`time_unit_centi`) and formats in the app. GAP.
+ *   codec-backed decimal or a `float()` would be the alternatives; the port stores integer hundredths
+ *   (`time_unit_centi`), exact on every engine, and formats in the app. GAP.
  * - **Serialized `preferences`** (`store :preferences`, YAML/JSON in a text column) → `json()` (opaque,
  *   still substring-searchable — `preferences NOT LIKE '%delivery_message%'`). Zammad's `jsonb` columns
  *   (`online_notifications.meta`, `object_manager_attributes.data_option/screens`) → `embedded()`.
@@ -342,9 +341,8 @@ export function defineTicketing(orm: RepositoryManager) {
       in_reply_to: text(),
       content_type: text({ default: "text/plain" }),
       body: text({ required: true }), // text limit 20.megabytes; Zammad accepts 1,500,000 chars
-      // add_index :ticket_articles, [:internal] — not declared: an index on a boolean made every
-      // equality filter on it throw DataError on IndexedDB (zammad-8, now fixed: IndexedDB scans for a
-      // comparand that isn't a key, so it could be declared again; it can't speed up a query there)
+      // add_index :ticket_articles, [:internal] — not declared: IndexedDB can't key a boolean, so the
+      // index can't speed up a query there (an equality filter on it scans)
       internal: boolean({ default: false }),
       preferences: json<Record<string, unknown>>(), // NULL-able serialized hash
       created_by_id: integer({ index: true }),
@@ -485,7 +483,7 @@ export function defineObjectManager(orm: RepositoryManager) {
       object_lookup_id: integer(),
       type_lookup_id: integer(),
       user_id: integer({ index: true }),
-      seen: boolean({ default: false }), // add_index [:seen] left out: see `internal` above (zammad-8, fixed)
+      seen: boolean({ default: false }), // add_index [:seen] left out: see `internal` above
       meta: embedded<Record<string, unknown>>({ default: () => ({}) }), // jsonb
       created_by_id: integer(),
       updated_by_id: integer(),

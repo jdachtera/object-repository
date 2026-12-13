@@ -1,8 +1,7 @@
 /**
- * L10 (verified): SQLite pushes an integer() sum down as COALESCE(SUM(x), 0), which yields an int64.
- * node:sqlite refuses to read one above Number.MAX_SAFE_INTEGER (ERR_OUT_OF_RANGE), so a group total
- * past 2^53 fails the whole aggregate even though every value is a safe integer (as C19 requires).
- * Asserts the reference's answer. Fails today: SQLite. IndexedDB passes.
+ * An integer() sum whose group total passes 2^53, though every value is a safe integer. Pushed down as
+ * COALESCE(SUM(x), 0) on SQLite it yields an int64, which node:sqlite refuses to read above
+ * Number.MAX_SAFE_INTEGER (ERR_OUT_OF_RANGE), failing the whole aggregate. Asserts the reference's answer.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

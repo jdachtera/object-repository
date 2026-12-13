@@ -36,7 +36,7 @@ class SpyTransport implements Transport {
 }
 
 function remoteOver(serverStore: Backend): { spy: SpyTransport; remote: RemoteBackend; manager: RepositoryManager } {
-  const spy = new SpyTransport(new InProcessTransport(new BackendAdapter(serverStore)));
+  const spy = new SpyTransport(new InProcessTransport(new BackendAdapter({ backend: serverStore, models: null })));
   const remote = new RemoteBackend(spy, serverStore.capabilities);
   return { spy, remote, manager: new RepositoryManager({ backend: remote }) };
 }

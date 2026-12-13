@@ -1,6 +1,6 @@
 // A value-expression comparison (the field() form) with a mistyped literal, or between columns of different
-// stored types, gets the reference's answer (SQL-8): it used to be coerced on Postgres, pg-mem and MySQL, or
-// refused by Postgres, where the reference never matches. Compared with InMemory.
+// stored types, gets the reference's answer: it never matches, rather than being coerced (Postgres, pg-mem,
+// MySQL) or refused (Postgres). Compared with InMemory.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";

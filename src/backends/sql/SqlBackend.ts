@@ -10,7 +10,8 @@
  * identical either way.
  *
  * Capabilities: reads, count, and aggregate push-down, schema-aware table + index creation, and the
- * change feed. Patches and upserts use the repository's read-modify-write fallbacks (documented).
+ * change feed. `patchMany` runs natively under row locks; upserts use the repository's
+ * read-modify-write fallback.
  */
 import type {
   AggregatingBackend,
@@ -43,7 +44,6 @@ import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_
 import {
   encodeValue,
   fieldTypeOfColumn,
-  legacyIndexName,
   mysqlHash,
   mysqlIndexColumns,
   mysqlPrefixLength,
@@ -55,8 +55,6 @@ import {
   type IndexKey,
   type SqlDialect
 } from "./dialect.ts";
-import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE, warnLegacyMigrations } from "./migrate.ts";
-import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 
@@ -158,7 +156,6 @@ export class SqlBackend
     AggregatingBackend,
     RawQueryable<SqlRawQuery>,
     TransactionalBackend,
-    MigratableBackend,
     LeasingBackend,
     PatchingBackend,
     MultiPatchingBackend
@@ -312,7 +309,7 @@ export class SqlBackend
     const indexes = await this.mysqlIndexes(op.model);
     const field = this.dialect.column(op.field);
     // An index covers the column if a part is the column, or an expression over it — every part of a
-    // partial unique index is one (`CASE WHEN <where> THEN <part> END`), keyed by the column's type (SQL-6).
+    // partial unique index is one (`CASE WHEN <where> THEN <part> END`), keyed by the column's type.
     const covering = [...indexes].filter(([, index]) => index.parts.some((part) => part.name === op.field || part.expr?.includes(field)));
     if (!covering.length) return statements;
     const types = this.columnTypes(op.model);
@@ -358,7 +355,7 @@ export class SqlBackend
    * (`mysqlIndexColumns`). So the DROP COLUMN or RENAME COLUMN becomes one ALTER that also drops each
    * index such a part of which reads the column — as Postgres drops an index over a dropped column — and,
    * for a rename, adds it back over the new name. One statement, so a crash can't leave it half done.
-   * (An index over the column with no functional part is MySQL's to adjust, as before.)
+   * (An index over the column with no functional part is left for MySQL to adjust.)
    */
   private async withoutFunctionalDependents(
     op: Extract<MigrationOp, { kind: "dropField" | "renameField" }>,
@@ -389,7 +386,7 @@ export class SqlBackend
         ? []
         : dependents.map(([name, index]) => {
             // From the index's declaration, renamed: the catalog's text of an expression is escaped twice
-            // and keeps a non-ASCII literal only as mojibake (SQL-3).
+            // and keeps a non-ASCII literal only as mojibake.
             const declared = this.declaredKeyParts(op.model, name, types, present, { from: op.from, to: op.to });
             if (declared !== null) return `ADD ${index.unique ? "UNIQUE " : ""}INDEX ${this.dialect.column(name)} (${declared})`;
             if (index.parts.some((part) => part.expr !== null && /[^\x00-\x7f]/.test(part.expr))) refuseRebuild(op.model, name, `rename "${op.from}"`);
@@ -539,32 +536,19 @@ export class SqlBackend
       .filter((field) => field.name !== "uuid" && field.name !== OVERFLOW_COLUMN);
   }
 
-  /** Whether `name` is the physical name of a declared index of the model other than `declared`. */
-  private isOtherIndexName(model: string, declared: string, name: string): boolean {
-    return (this.indexes.get(model) ?? []).some(
-      (other) => other.name !== declared && physicalIndexName(model, other.name, this.dialect.maxIdentifierLength) === name
-    );
-  }
-
   /**
    * Drop a model's index by its declared name. Provisioning names it `<model>_<name>` (shortened with a
-   * hash where that is too long; Postgres kept it under its first 63 characters before); an index made
-   * by the original SQL-only migration builder carries the bare name. Look up which this table actually
-   * has, so neither a legacy index is missed nor another table's same-named index dropped.
+   * hash where that is too long), so another table's same-named index is never dropped.
    */
   private async dropIndexNamed(model: string, declared: string): Promise<{ rows: number }> {
     const physical = physicalIndexName(model, declared, this.dialect.maxIdentifierLength);
-    const names = await this.indexNames(model);
-    // An old name that is another declared index's whole physical name is that index's, not this one's.
-    const legacy = legacyIndexName(model, declared, this.dialect);
-    const legacyName = legacy !== null && this.isOtherIndexName(model, declared, legacy) ? null : legacy;
     // No index catalog to ask (an in-process stand-in): drop the provisioned name if it exists.
-    const target = names ? ([physical, legacyName, declared].find((name) => name !== null && names.has(name)) ?? null) : physical;
-    if (target !== null) {
+    const names = await this.indexNames(model);
+    if (!names || names.has(physical)) {
       try {
-        await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, target)), []);
+        await this.exec.run(this.dialect.finalize(this.dialect.dropIndex(model, physical)), []);
       } catch (error) {
-        if (!alreadyInTargetState({ kind: "dropIndex", model, index: target }, error)) throw error;
+        if (!alreadyInTargetState({ kind: "dropIndex", model, index: physical }, error)) throw error;
       }
     }
     const fields = this.indexes.get(model);
@@ -603,25 +587,6 @@ export class SqlBackend
       this.dialect.finalize(`DELETE FROM ${this.dialect.ref(model)} WHERE ${uuid} = ? AND ${ownerCol} = ?`),
       [key, owner]
     );
-  }
-
-  /**
-   * Migration names recorded in the original SQL-only tracking table.
-   *
-   * An already-deployed database has a populated `_object_repository_migrations` that the portable
-   * journal knows nothing about. Without adopting those names, the first run under the new mechanism
-   * would consider every historical migration pending and re-apply it against live data.
-   */
-  async legacyMigrationNames(): Promise<string[]> {
-    const probe = this.dialect.columnsQuery(MIGRATIONS_TABLE);
-    const columns = await this.exec.run(probe.sql, probe.params);
-    if (columns.length === 0) return [];
-    const rows = await this.exec.run(
-      // In the order they were applied: adoption keeps that order, which is what `rollback` walks.
-      `SELECT ${this.dialect.column("name")} AS name FROM ${this.dialect.ref(MIGRATIONS_TABLE)} ORDER BY ${this.dialect.column("applied_at")}, ${this.dialect.column("name")}`,
-      []
-    );
-    return rows.map((row) => String(row.name));
   }
 
   /**
@@ -857,28 +822,6 @@ export class SqlBackend
     return (await this.exec.run(query.sql, query.params ?? [])) as R[];
   }
 
-  /**
-   * Apply a versioned migration set (create/drop table, add/drop/rename/retype column, index DDL, and
-   * raw backfills), each recorded in a `_object_repository_migrations` table so re-runs are no-ops. Run this at
-   * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
-   * so define models against the post-migration shape.
-   *
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
-   */
-  async migrate(migrations: Migration[]): Promise<MigrationReport> {
-    warnLegacyMigrations();
-    return runMigrations(this.exec, await this.alterDialect(), migrations, () => Date.now());
-  }
-
-  /**
-   * Revert the `count` most-recently-applied migrations that declare a `down` (default 1).
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
-   */
-  async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
-    warnLegacyMigrations();
-    return rollbackMigrations(this.exec, await this.alterDialect(), migrations, count);
-  }
-
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
     this.saveQueue.push({ model, record, dirty });
   }
@@ -1015,8 +958,8 @@ export class SqlBackend
 
   /**
    * MySQL has no upsert keyed on one constraint: `ON DUPLICATE KEY UPDATE` fires on *any* unique key,
-   * so a new record colliding with another row on a secondary unique field silently overwrote that
-   * other row. Split the paths instead: rows whose uuid already exists are updated by uuid, the rest
+   * so a new record colliding with another row on a secondary unique field would silently overwrite
+   * that other row. Split the paths instead: rows whose uuid already exists are updated by uuid, the rest
    * are plainly inserted — and a collision on another unique key is then an error, not a rewrite.
    */
   private async writeMySqlChunk(
@@ -1026,7 +969,7 @@ export class SqlBackend
     updateColumns: string[] | undefined,
     chunk: PersistedChange[]
   ): Promise<void> {
-    // The last write to a uuid within one batch wins, as it did under the upsert.
+    // The last write to a uuid within one batch wins, as under an upsert.
     const byUuid = new Map(chunk.map((change) => [String(change.record.uuid), change]));
     const uuids = [...byUuid.keys()];
     // A plain read, not `FOR UPDATE`: locking rows that don't exist yet takes gap locks, and two writers
@@ -1048,7 +991,7 @@ export class SqlBackend
       existing = new Set(locked.map((row) => String(row.uuid)));
     }
 
-    // In the order the chunk was queued: runs of inserts and of updates, one statement each (MIG-2).
+    // In the order the chunk was queued: runs of inserts and of updates, one statement each.
     const ordered = [...byUuid.values()];
     for (let start = 0; start < ordered.length; ) {
       const inserting = !existing.has(String(ordered[start]!.record.uuid));
@@ -1077,8 +1020,8 @@ export class SqlBackend
         await insert(inserts);
       } catch (error) {
         if (!isPrimaryKeyDuplicate(error)) throw error; // another unique key: the collision it should be
-        // Another writer inserted one of these uuids since the read — the race the old upsert settled
-        // as last-write-wins. Settle it the same way: row by row, an existing uuid is updated instead.
+        // Another writer inserted one of these uuids since the read. Settle it as an upsert would, last
+        // write wins: row by row, an existing uuid is updated instead.
         for (const change of inserts) {
           try {
             await insert([change]);
@@ -1246,7 +1189,7 @@ export class SqlBackend
   ): { updateColumns: string[] | undefined; items: PersistedChange[] }[] {
     const scalarNames = new Set(this.fields(model).map((f) => f.name));
     // Runs of consecutive changes, not one bucket per column set: the batch is written in the order it
-    // was queued, which a unique index sees — a save may take a value an earlier one gave up (MIG-2).
+    // was queued, which a unique index sees — a save may take a value an earlier one gave up.
     const runs: { signature: string; updateColumns: string[] | undefined; items: PersistedChange[] }[] = [];
     for (const change of changes) {
       const columns = change.dirty
@@ -1363,10 +1306,8 @@ export class SqlBackend
    */
   private async provision(model: string): Promise<void> {
     const fields = this.fields(model);
-    // Introspect first: create the table when absent, otherwise run an additive migration — add any
-    // newly-declared column the existing table is missing. Only ever adds columns; dropping/renaming
-    // is a manual, destructive operation. (Introspecting first also avoids a redundant CREATE on an
-    // existing table.)
+    // Introspect first: create the table when absent, otherwise add any declared column the existing
+    // table is missing. Only ever adds columns; dropping/renaming is a migration.
     const columnsQuery = this.dialect.columnsQuery(model);
     const readColumns = async () => new Set((await this.exec.run(columnsQuery.sql, columnsQuery.params)).map((r) => String(r.column_name)));
     let present = await readColumns();
@@ -1395,7 +1336,6 @@ export class SqlBackend
     }
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];
-    let existing: Promise<Set<string> | null> | undefined;
     for (const index of indexes) {
       if (index.text || index.ttlSeconds !== undefined) continue; // TTL and text indexes are Mongo's
       const keys = indexKeys(index, types, present);
@@ -1416,17 +1356,6 @@ export class SqlBackend
       // A partial unique index's predicate, values inlined. One with no SQL form throws here — outside the
       // catch below — rather than build a full unique index that refuses the rows it leaves out.
       const where = partialIndexWhere(model, index, this.dialect, types);
-      const legacy = legacyIndexName(model, index.name, this.dialect);
-      // (Nor where `legacy` is another declared index's whole physical name: that index is built under it.)
-      if (legacy !== null && !this.isOtherIndexName(model, index.name, legacy) && indexes.filter((other) => legacyIndexName(model, other.name, this.dialect) === legacy).length === 1) {
-        // Postgres kept an index whose name was too long under its first 63 characters. One there is
-        // this index, built by an earlier release: building it again under the new name would lock the
-        // table for a second copy. (Not where another index was cut to the same name: whose it is is
-        // unclear, and the second was never built.)
-        existing ??= this.indexNames(model);
-        const names = await existing;
-        if (names?.has(legacy) && !names.has(name)) continue;
-      }
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
       const create = this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
       // Two processes building the same index at once: Postgres can fail the second
@@ -1447,7 +1376,7 @@ export class SqlBackend
           }
           // MySQL has no `IF NOT EXISTS` for an index: one an earlier run (or another process) built is
           // "Duplicate key name". Whether it is there decides — and a failure to ask is the failure to
-          // report (a lost connection, say), not the duplicate it would hide (MIG-1).
+          // report (a lost connection, say), not the duplicate it would hide.
           if ((await this.indexNames(model, this.dialect.name === "mysql"))?.has(name)) break;
           throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
         }
@@ -1604,7 +1533,6 @@ function decodeValue(type: string, value: unknown): JsonValue {
   }
 }
 
-/** Coerce filter params to driver-bindable values (booleans → 1/0, objects → JSON text). */
 /**
  * An aggregate column's value, as `compileAggregate`'s `finish` says: the column itself (0 for an empty
  * group); a group's values summed or averaged with the reference's compensated sum — Postgres hands back
@@ -1624,6 +1552,7 @@ function finishAggregate(op: string, finish: "values" | "ratio" | undefined, row
   return op === "avg" ? sum / nums.length : sum;
 }
 
+/** Coerce filter params to driver-bindable values (booleans → 1/0, objects → JSON text). */
 function coerce(params: JsonValue[]): unknown[] {
   return params.map((value) => {
     if (typeof value === "boolean") return value ? 1 : 0;
@@ -1712,7 +1641,7 @@ function renameInIndex(index: IndexSpec, from: string, to: string): IndexSpec {
  * Whether a MySQL expression key part keys on `column` — so retyping it changes the key's type. A
  * partial index's part (`case when <where> then <key> end`) keys on what follows `then`: a column in the
  * predicate only is compared, not keyed. A unique index's hash of a whole TEXT column (`sha2(col,256)`)
- * stays as it is, as before.
+ * stays as it is.
  */
 function keyReads(expr: string, column: string): boolean {
   // A partial part, hashed or not (`cast(unhex(sha2((case when … then col end),256)) as …)`): what

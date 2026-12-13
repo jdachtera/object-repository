@@ -1,6 +1,5 @@
 /**
- * Cross-backend parity for absent (missing/null) and mixed-type fields — the property test the review
- * asked for. The in-memory reference and every compiled backend must return the *same* rows for a
+ * Cross-backend parity for absent (missing/null) and mixed-type fields. The in-memory reference and every compiled backend must return the *same* rows for a
  * battery of predicates over a fixture that includes rows with a missing field. Absent fields are
  * unordered (excluded from <, <=, >, >=) but still matched by != (Mongo semantics), so all engines agree.
  */

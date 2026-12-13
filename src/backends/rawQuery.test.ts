@@ -80,8 +80,8 @@ describe("orm.raw plumbing", () => {
   });
 
   it("PolicyBackend.registerModel forwards fields, so the columnar table keeps its columns", async () => {
-    // Regression: the decorator used to drop the `fields` arg, so a policy-wrapped SQL model built a
-    // column-less table and any scalar-column filter blew up. Filtering on `age` proves the column exists.
+    // Without `fields`, a policy-wrapped SQL model builds a column-less table and any scalar-column
+    // filter fails. Filtering on `age` proves the column exists.
     const inner = new PostgresBackend(new (newDb().adapters.createPg().Pool)());
     const orm = new RepositoryManager({ backend: new PolicyBackend(inner, {}) });
     const users = orm.define({ name: "policy_users", properties: { name: text(), age: integer() } });

@@ -1,10 +1,8 @@
 /**
- * L11 (verified, narrow): a computed patch whose key is not a declared property takes the native path
- * (`nativePatchable` only checks declared scalars). On SQLite/D1 a comparison result is written through
- * json_set as the integer 1; the reference writes `true`. A dotted key goes further apart: SQLite sets the
- * nested path, the reference writes a top-level property literally named "meta.on". Such keys are outside
- * `PatchSpecFor<T>` (reached here through an untyped repository handle). Asserts the reference's stored
- * row. Fails today: SQLite and D1. IndexedDB passes.
+ * A computed patch whose key is not a declared property takes the native path (`nativePatchable` only
+ * checks declared scalars). It must store what the reference stores: a comparison result as `true`, not
+ * json_set's integer 1, and a dotted key as a top-level property literally named "meta.on", not a nested
+ * path. Such keys are outside `PatchSpecFor<T>` (reached here through an untyped repository handle).
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

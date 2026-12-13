@@ -24,8 +24,7 @@ export type Uuid = string;
  * Ambient request context threaded through every backend operation.
  *
  * Established by a transport adapter from auth material and consumed by the PolicyBackend
- * for authorization (ARCHITECTURE.md §8). Deliberately part of the signatures from day one —
- * retrofitting context threading later is painful.
+ * for authorization (ARCHITECTURE.md §8).
  */
 export interface Context {
   /** Authenticated principal, if any (null for anonymous / system calls). */

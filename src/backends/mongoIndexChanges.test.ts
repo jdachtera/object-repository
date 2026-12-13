@@ -1,17 +1,16 @@
 /**
- * Mongo index changes that don't carry a constraint never stop writes (M3), and a unique index can't
- * meet an array on Mongo (M7).
+ * Mongo index changes that don't carry a constraint never stop writes, and a unique index can't meet an
+ * array on Mongo.
  *
- * M3: every Mongo write waits for the model's index build, and a failed build failed the write. Mongo
- * refuses to build an index again under the same name with another definition (a new `ttlSeconds`, one
- * more key), so an ordinary edit to a plain or TTL index stopped every write to the model until someone
- * dropped the index by hand. Now only a unique index gates writes; another index's conflict is reported
- * (`ProvisionWarning`, with the `dropIndex` to run), and a changed `ttlSeconds` is applied in place.
+ * Every Mongo write waits for the model's index build, and Mongo refuses to build an index again under
+ * the same name with another definition (a new `ttlSeconds`, one more key). So only a unique index gates
+ * writes; another index's conflict is reported (`ProvisionWarning`, with the `dropIndex` to run), and a
+ * changed `ttlSeconds` is applied in place.
  *
- * M7: Mongo indexes an array element by element, so a unique index over a field holding arrays refused
- * two records sharing any one element, where every other store compares the whole value. A declared
- * `array()` field was refused already; an `embedded()` or custom `scalar()` one holding an array now is
- * too, on every write path and at registration.
+ * Mongo indexes an array element by element, so a unique index over a field holding arrays would refuse
+ * two records sharing any one element, where every other store compares the whole value. A unique index
+ * over an `array()` field, or an `embedded()` or custom `scalar()` one holding an array, is refused on
+ * every write path and at registration.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";

@@ -2,9 +2,8 @@
  * MongoBackend against a real `mongod`: what it builds, refuses and keeps in step, read back with the
  * driver itself. The cross-engine contracts live in indexProvisioning.test.ts and persistAtomicity.test.ts.
  *
- * - TTL: a `date()` is stored as epoch-ms, which Mongo's TTL monitor never expires by, so a `ttlSeconds`
- *   index never removed anything. Every write now keeps a BSON date copy of the field (`__ttl.<field>`)
- *   and the TTL index is built over the copy.
+ * - TTL: a `date()` is stored as epoch-ms, which Mongo's TTL monitor never expires by, so every write
+ *   keeps a BSON date copy of the field (`__ttl.<field>`) and the TTL index is built over the copy.
  * - Partial indexes compile to the grammar a `partialFilterExpression` takes, and refuse the rest by name.
  * - A failed index build fails the model's writes with its cause, and is tried again by the next write.
  * - A failed persist puts back exactly what it overwrote.
@@ -149,7 +148,7 @@ describe("MongoBackend TTL indexes", () => {
     expect([after.s1!.seenAt, (after.s1!.__ttl as Record<string, unknown>).seenAt, after.s2!.seenAt]).toEqual([undefined, undefined, undefined]);
   });
 
-  it("refuses a TTL index over anything but one date() field, and names an index an earlier release built over the epoch-ms field", async (ctx) => {
+  it("refuses a TTL index over anything but one date() field, and reports an index of its name already there over another key", async (ctx) => {
     if (!db) return ctx.skip();
     const tries = async (declare: (orm: RepositoryManager) => void) => {
       const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db!)), onProvisionError: () => {} });
@@ -166,7 +165,7 @@ describe("MongoBackend TTL indexes", () => {
     expect(await tries(integerField)).toMatch(/TTL index "ttl" on "ttl_refused".*"expiresAt" is declared integer\(\)\.$/);
     expect(await tries(twoFields)).toMatch(/one date\(\) field\.$/);
 
-    // An earlier release's TTL index, over the epoch-ms field itself.
+    // A TTL index of the same name already there, over the epoch-ms field itself rather than its copy.
     await db.collection("sessions").createIndex({ seenAt: 1 }, { name: "sessions_ttl", expireAfterSeconds: 3600 });
     // A TTL index carries no constraint: it is reported (a ProvisionWarning, with the dropIndex), and
     // writes go on.
@@ -177,7 +176,7 @@ describe("MongoBackend TTL indexes", () => {
     await orm.ready();
     expect(errors).toHaveLength(1);
     expect(isProvisionWarning(errors[0])).toBe(true);
-    expect(String((errors[0] as Error).message)).toMatch(/earlier release built over "seenAt".*db\.sessions\.dropIndex\("sessions_ttl"\)/s);
+    expect(String((errors[0] as Error).message)).toMatch(/another definition \(\{"seenAt":1\}, expireAfterSeconds 3600\).*db\.sessions\.dropIndex\("sessions_ttl"\)/s);
     sessions.save(sessions.createInstance({ seenAt: new Date() }));
     await sessions.persist();
     // Dropped and registered again, it is built over the copy.

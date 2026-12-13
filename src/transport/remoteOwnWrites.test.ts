@@ -2,7 +2,7 @@
  * A RemoteBackend reports its own writes from the persist reply, before `persist()` resolves, whether its
  * change feed is open, refused or not served — over HttpTransport, `subscribe` returns a handle either way,
  * and an SSE feed delivers on its own channel after `persist()` has resolved. The feed's echo of the same
- * write is skipped, so a listener sees it once; another client's write still comes through (R7).
+ * write is skipped, so a listener sees it once; another client's write still comes through.
  */
 import { describe, it, expect } from "vitest";
 import { createServer, type Server, type RequestListener } from "node:http";
@@ -55,7 +55,7 @@ async function ownWrite(url: string, inner: InMemoryBackend) {
 describe("RemoteBackend over HTTP sees its own writes", () => {
   it("with a server that serves no change feed", async () => {
     const inner = new InMemoryBackend();
-    const full = createRequestListener(new BackendAdapter(inner));
+    const full = createRequestListener(new BackendAdapter({ backend: inner, models: null }));
     const { server, url } = await serve((req, res) => {
       if (req.url?.startsWith("/changes")) {
         res.statusCode = 404;
@@ -75,7 +75,7 @@ describe("RemoteBackend over HTTP sees its own writes", () => {
 
   it("with an SSE feed: reported before persist() resolves, its echo skipped, another client's write delivered", async () => {
     const inner = new InMemoryBackend();
-    const { server, url } = await serve(createRequestListener(new BackendAdapter(inner)));
+    const { server, url } = await serve(createRequestListener(new BackendAdapter({ backend: inner, models: null })));
     try {
       expect(await ownWrite(url, inner)).toEqual({ before: 0, immediately: 1, later: 1, seen: ["saved:a", "saved:a"] });
     } finally {
@@ -88,7 +88,7 @@ describe("RemoteBackend over HTTP sees its own writes", () => {
 describe("RemoteBackend with a feed that runs late", () => {
   it("another writer's older event arriving after this client's reply doesn't leave the client on it", async () => {
     const inner = new InMemoryBackend();
-    const base = new InProcessTransport(new BackendAdapter(inner));
+    const base = new InProcessTransport(new BackendAdapter({ backend: inner, models: null }));
     // The feed delivers 30 ms late, as an SSE stream behind the RPC reply can.
     const lagging: Transport = {
       request: (op, ctx) => base.request(op, ctx),

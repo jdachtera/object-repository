@@ -1,5 +1,5 @@
-// SQL-13: MySQL computes div() over integers as DECIMAL with div_precision_increment (4) more digits, so a
-// group key of n / 3 is 0.33333. Compared with InMemory.
+// MySQL computes div() over integers as DECIMAL with div_precision_increment (4) more digits, so a group
+// key of n / 3 would be 0.33333. Compared with InMemory.
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { integer } from "../properties/factories.js";

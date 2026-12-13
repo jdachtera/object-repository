@@ -3,11 +3,10 @@
  * manager over the same backend — brings the outer repository's cached instance up to the committed
  * row, for every field this process hasn't edited. On every engine.
  *
- * The change feed used to move only the dirty-diff baseline. The cached instance kept its old values, so
- * `get()` served them, and the next save of it diffed them as edits against the new baseline: the
- * committed value was silently written back (Ghost's linkSubscription marks a member paid in a
- * transaction; the Admin editor then saves a note on the member it loaded earlier, and the member is
- * free again).
+ * Moving only the dirty-diff baseline is not enough: the cached instance would keep its old values, and
+ * the next save of it would diff them as edits and silently write them back (Ghost's linkSubscription
+ * marks a member paid in a transaction; the Admin editor then saves a note on the member it loaded
+ * earlier, and the member must stay paid).
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

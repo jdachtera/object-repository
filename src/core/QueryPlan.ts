@@ -2,12 +2,9 @@ import type { JsonValue, SortKey, Paging } from "./types.ts";
 
 /**
  * The serialized form of an Expression AST node — the query half of the wire protocol
- * (ARCHITECTURE.md §4). It is produced by `Expression#stringify()` and rehydrated by
- * `Expression.parse()`. Backends either compile this to a native query or evaluate it
- * in memory via the fallback `match()`.
- *
- * This mirrors the legacy `src/Expression/*` shapes; the runtime classes will be ported
- * to TS in roadmap step 3 and implement `compile(visitor)` against these tags.
+ * (ARCHITECTURE.md §4). It is produced by `Expression#serialize()` and rehydrated by
+ * `parse()`. Backends either compile this to a native query or evaluate it in memory via
+ * the fallback `match()`.
  */
 export type ExpressionNode =
   | { type: "all" }

@@ -2,10 +2,9 @@
  * A write the store refuses (or a transaction discards) must not live on in the identity map.
  *
  * `save()` caches the instance before the store has seen it, and every backend drops its whole queue
- * when a flush fails. Before the fix, only `create()`/`queueCreate()` evicted their instance on a
- * failed flush: after a refused `save()` + `persist()`, `get(uuid)` kept returning a record that a query
- * — or a second manager over the same store — could not find, for the life of the repository. That is
- * the path every engine without insert-only writes (Postgres, MySQL, Mongo, IndexedDB) has to take, and
+ * when a flush fails. Every write evicts its instance on a failed flush, not only `create()`/
+ * `queueCreate()`: otherwise, after a refused `save()` + `persist()`, `get(uuid)` would keep returning
+ * a record that a query, or a second manager over the same store, cannot find. That is the path every engine without insert-only writes (Postgres, MySQL, Mongo, IndexedDB) has to take, and
  * the one applications use to "insert, catch the duplicate, look it up again" (Magento's URL rewrites,
  * Mastodon's favourites). Run on every engine.
  */

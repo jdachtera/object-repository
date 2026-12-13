@@ -8,8 +8,7 @@
  * to make safe.
  *
  * So: when both ends advertise a schema version, compatibility is judged by range and the fingerprint
- * becomes advisory. When either end doesn't, the fingerprint is all there is and equality still rules.
- * That keeps the check exactly as strict as it was for anyone not using versions.
+ * becomes advisory. When either end doesn't, the fingerprint is all there is and equality rules.
  */
 import type { SchemaVersioning } from "./types.ts";
 
@@ -98,8 +97,7 @@ export function checkSchemaCompatibility(client: SchemaAdvertisement, server: Sc
     return { compatible: true, basis: "fingerprint" };
   }
 
-  // One side advertises nothing at all — there is nothing to compare, which is the pre-existing
-  // behaviour for a server constructed without a fingerprint.
+  // One side advertises nothing at all (a server constructed without a fingerprint): nothing to compare.
   return { compatible: true, basis: "unchecked" };
 }
 

@@ -2,13 +2,10 @@
  * Whole-array equality — `eq(arrayField, [...])` — is exact, ordered and type-exact on every engine, and
  * `in`/`nin` over an array field mean the `or` of the `eq`s their members stand for.
  *
- * The reference compared with `===`, object identity for an array, so the reference, IndexedDB, pg-mem,
- * Postgres and MySQL (which evaluate such a filter with it) never matched and `neq` matched every row,
- * while SQLite (JSON text equality) and Mongo (`$eq` on an array) found the row. Now every engine finds
- * it: [3] equals [3], not [3, 5], not [5, 3], not ["3"]. A subdocument compares the same way, key by key
- * in order (SQLite's JSON text and Mongo's BSON both keep the order). `inList("tags", ["c"])` was Mongo's
- * membership on Mongo only; a scalar member now means membership everywhere, as `eq(field, scalar)` does,
- * and an array member the whole array.
+ * Arrays compare by value, not identity: [3] equals [3], not [3, 5], not [5, 3], not ["3"]. A
+ * subdocument compares the same way, key by key in order (SQLite's JSON text and Mongo's BSON both keep
+ * the order). In `inList("tags", ["c"])` a scalar member means membership on every engine, as
+ * `eq(field, scalar)` does, and an array member the whole array.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

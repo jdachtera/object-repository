@@ -36,7 +36,7 @@ const commands = {
 
 /** In-process client wired to the command map, under a given request context. */
 function client(ctx?: Context) {
-  const transport = new InProcessTransport(new BackendAdapter(new InMemoryBackend(), undefined, commands));
+  const transport = new InProcessTransport(new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands }));
   return commandClient<typeof commands>(transport, { context: ctx });
 }
 
@@ -70,7 +70,7 @@ describe("typed commands", () => {
   });
 
   it("reports UNSUPPORTED_METHOD when the adapter has no commands", async () => {
-    const transport = new InProcessTransport(new BackendAdapter(new InMemoryBackend()));
+    const transport = new InProcessTransport(new BackendAdapter({ backend: new InMemoryBackend(), models: null }));
     const bare = commandClient<typeof commands>(transport);
     await expect(bare.greet({ name: "x" })).rejects.toMatchObject({ code: "UNSUPPORTED_METHOD" });
   });
@@ -108,7 +108,7 @@ describe("commands integrate with the data system", () => {
         }
       })
     };
-    const transport = new RequestOnlyTransport(new BackendAdapter(server, undefined, cmds));
+    const transport = new RequestOnlyTransport(new BackendAdapter({ backend: server, models: null, commands: cmds }));
 
     // --- client: same model over a RemoteBackend, plus the typed command client ---
     const clientOrm = new RepositoryManager({ backend: new RemoteBackend(transport, server.capabilities) });
@@ -145,7 +145,7 @@ describe("the changes a command reply carries", () => {
         }
       })
     };
-    const adapter = new BackendAdapter(backend, undefined, writes, ["Note"]);
+    const adapter = new BackendAdapter({ backend, models: null, commands: writes, expose: ["Note"] });
     const reply = await adapter.handle({ method: "command", params: { name: "touch", input: undefined } }, { identity: { id: "client" } });
     expect(reply.ok).toBe(true);
     const { changes } = (reply as { result: { changes: Array<{ model: string }> } }).result;

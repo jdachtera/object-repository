@@ -22,7 +22,7 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 
 describe("the change feed judges a subscriber's schema as a request would be judged", () => {
   const versioned = () =>
-    new BackendAdapter(new InMemoryBackend(), undefined, undefined, undefined, undefined, { schemaVersion: 7, minSupportedSchemaVersion: 7 });
+    new BackendAdapter({ backend: new InMemoryBackend(), models: null, schema: { schemaVersion: 7, minSupportedSchemaVersion: 7 } });
 
   it("refuses an SSE subscriber below the floor, and streams to a current one", async () => {
     const server: Server = createServer(createRequestListener(versioned()));
@@ -52,7 +52,7 @@ describe("the change feed judges a subscriber's schema as a request would be jud
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     attachWebSocketServer(
       wss,
-      new BackendAdapter(store, undefined, undefined, undefined, undefined, { schemaVersion: 7, minSupportedSchemaVersion: 7 })
+      new BackendAdapter({ backend: store, models: null, schema: { schemaVersion: 7, minSupportedSchemaVersion: 7 } })
     );
     await new Promise<void>((r) => wss.on("listening", r));
     const url = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`;
@@ -89,7 +89,7 @@ describe("a WebSocket subscriber admitted as version 0", () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     attachWebSocketServer(
       wss,
-      new BackendAdapter(store, undefined, undefined, undefined, undefined, { schemaVersion: 1, minSupportedSchemaVersion: 0 })
+      new BackendAdapter({ backend: store, models: null, schema: { schemaVersion: 1, minSupportedSchemaVersion: 0 } })
     );
     await new Promise<void>((r) => wss.on("listening", r));
     const client = new WsClient(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`);
@@ -114,7 +114,7 @@ describe("a WebSocket subscriber admitted as version 0", () => {
 
 describe("a current client's change feed, end to end", () => {
   const schema = { schemaVersion: 7, minSupportedSchemaVersion: 7 };
-  const serve = () => new BackendAdapter(new InMemoryBackend(), undefined, undefined, undefined, undefined, schema);
+  const serve = () => new BackendAdapter({ backend: new InMemoryBackend(), models: null, schema });
   const receive = async (remote: RemoteBackend, store: InMemoryBackend) => {
     // The documented order: a repository subscribes when it is defined, before the handshake that needs
     // every model defined for its fingerprint.
@@ -189,7 +189,7 @@ describe("a current client's change feed, end to end", () => {
 describe("WebSocket server survives malformed frames (no process crash)", () => {
   it("ignores a garbage frame and still answers the next valid request", async () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    attachWebSocketServer(wss, new BackendAdapter(new InMemoryBackend()));
+    attachWebSocketServer(wss, new BackendAdapter({ backend: new InMemoryBackend(), models: null }));
     await new Promise<void>((r) => wss.on("listening", r));
     const url = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}`;
 
@@ -222,7 +222,7 @@ describe("WebSocket server survives malformed frames (no process crash)", () => 
 describe("HTTP body size cap", () => {
   const start = (maxBodyBytes?: number): Promise<{ server: Server; url: string }> =>
     new Promise((resolve) => {
-      const server = createServer(createRequestListener(new BackendAdapter(new InMemoryBackend()), { maxBodyBytes }));
+      const server = createServer(createRequestListener(new BackendAdapter({ backend: new InMemoryBackend(), models: null }), { maxBodyBytes }));
       server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/rpc` }));
     });
 
@@ -266,7 +266,7 @@ describe("HLC ignores a malformed remote version (no clock poisoning)", () => {
 
 describe("BackendAdapter model guard", () => {
   it("refuses reserved (_-prefixed) models over the wire", async () => {
-    const adapter = new BackendAdapter(new InMemoryBackend());
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     const res = await adapter.handle({ method: "query", params: { plan: { model: "_outbox", where: eq("uuid", "x").serialize(), order: [], paging: { start: 0 } } } }, SYSTEM_CONTEXT);
     expect(res.ok).toBe(false);
     expect(res.ok ? undefined : res.error?.code).toBe("FORBIDDEN_MODEL");
@@ -279,7 +279,7 @@ describe("BackendAdapter model guard", () => {
     pub.save(pub.createInstance({ name: "ok" }));
     await pub.persist();
 
-    const adapter = new BackendAdapter(backend, undefined, undefined, ["Public"]);
+    const adapter = new BackendAdapter({ backend, models: null, expose: ["Public"] });
     const allowed = await adapter.handle({ method: "query", params: { plan: { model: "Public", where: { type: "all" }, order: [], paging: { start: 0 } } } }, SYSTEM_CONTEXT);
     expect(allowed.ok).toBe(true);
 
@@ -291,28 +291,11 @@ describe("BackendAdapter model guard", () => {
     expect(persist.ok ? undefined : persist.error?.code).toBe("FORBIDDEN_MODEL");
   });
 
-  it("clamps an unbounded query to maxPageSize (no whole-model dump)", async () => {
-    const backend = new InMemoryBackend();
-    const orm = new RepositoryManager({ backend });
-    const items = orm.define({ name: "Item", properties: { name: text() } });
-    for (let i = 0; i < 10; i++) items.save(items.createInstance({ name: `n${i}` }));
-    await items.persist();
-
-    const adapter = new BackendAdapter(backend, undefined, undefined, undefined, 3); // maxPageSize = 3
-    // a client asks for everything (no paging.end) — the adapter must cap the returned window
-    const res = await adapter.handle(
-      { method: "query", params: { plan: { model: "Item", where: { type: "all" }, order: [], paging: { start: 0 } } } },
-      SYSTEM_CONTEXT
-    );
-    expect(res.ok).toBe(true);
-    expect((res.ok ? (res.result as unknown[]) : []).length).toBe(3);
-  });
-
   it("maps an internal backend error to an opaque message (no schema/driver leak)", async () => {
     // a backend whose query throws a detailed internal error
     const backend = new InMemoryBackend();
     backend.query = () => Promise.reject(new Error("relation \"secret_users\" does not exist at line 3"));
-    const adapter = new BackendAdapter(backend);
+    const adapter = new BackendAdapter({ backend, models: null });
     const res = await adapter.handle(
       { method: "query", params: { plan: { model: "X", where: { type: "all" }, order: [], paging: { start: 0 } } } },
       SYSTEM_CONTEXT
@@ -327,7 +310,7 @@ describe("WebSocket auth seam receives the upgrade request", () => {
   it("passes the connection request to the context factory (so per-connection auth is possible)", async () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     let seenHeaders: unknown;
-    attachWebSocketServer(wss, new BackendAdapter(new InMemoryBackend()), {
+    attachWebSocketServer(wss, new BackendAdapter({ backend: new InMemoryBackend(), models: null }), {
       context: (req) => {
         seenHeaders = req.headers;
         return SYSTEM_CONTEXT;
@@ -351,7 +334,7 @@ describe("WebSocket auth seam receives the upgrade request", () => {
 describe("network-seam security", () => {
   it("streams change events only for models the adapter exposes (never reserved ones)", async () => {
     const store = new InMemoryBackend();
-    const adapter = new BackendAdapter(store, undefined, undefined, ["Note"]);
+    const adapter = new BackendAdapter({ backend: store, models: null, expose: ["Note"] });
     const seen: string[] = [];
     adapter.subscribe((event) => seen.push(event.model), SYSTEM_CONTEXT);
     store.save("Note", { uuid: "n1" }, SYSTEM_CONTEXT);
@@ -363,7 +346,7 @@ describe("network-seam security", () => {
 
   it("answers 401 when authentication throws, instead of crashing the process", async () => {
     const server: Server = createServer(
-      createRequestListener(new BackendAdapter(new InMemoryBackend()), {
+      createRequestListener(new BackendAdapter({ backend: new InMemoryBackend(), models: null }), {
         context: () => {
           throw new Error("bad token");
         }
@@ -392,7 +375,7 @@ describe("network-seam security", () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     let sockets = 0;
     wss.on("connection", () => sockets++);
-    attachWebSocketServer(wss, new BackendAdapter(new InMemoryBackend()), {
+    attachWebSocketServer(wss, new BackendAdapter({ backend: new InMemoryBackend(), models: null }), {
       context: () => new Promise((resolve) => setTimeout(() => resolve(SYSTEM_CONTEXT), 30))
     });
     await new Promise<void>((r) => wss.on("listening", r));

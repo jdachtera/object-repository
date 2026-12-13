@@ -5,12 +5,12 @@
  * A Vitest setup file: it runs before the test file is imported, so `PG_URL` / `MYSQL_URL` already name
  * the file's own schema and database when the file reads them — at module load, inside a hook, or for a
  * second pool standing in for another process. The library reads and writes `current_schema()` and
- * `DATABASE()` only, its bookkeeping tables (`_object_repository_*`) included, so two files can no longer
- * see each other's tables. Both are dropped when the file ends.
+ * `DATABASE()` only, its bookkeeping tables (`_object_repository_*`) included, so two files can't see
+ * each other's tables. Both are dropped when the file ends.
  *
  * Where a server can't be reached, or won't let the test user create a schema (Postgres) or a database
  * named `zt_…` (MySQL: grant it once, `GRANT ALL ON \`zt\_%\`.* TO 'test'@'%'`), that engine's URL is left
- * as it was and `exclusiveLiveDbs` takes its lock as before. Mongo needs nothing: every file already uses
+ * as it was and `exclusiveLiveDbs` takes its global lock. Mongo needs nothing: every file already uses
  * databases of its own.
  */
 import { afterAll } from "vitest";

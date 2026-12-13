@@ -12,7 +12,7 @@ import type { JsonObject, Uuid } from "../core/types.ts";
  *    through (dirty / field-level change tracking — ARCHITECTURE.md §12).
  *
  * Invalidation is coarse and correct: the owning repository clears results when the backend's
- * change feed reports a write to its model. Incremental result patching is a later optimization.
+ * change feed reports a write to its model.
  */
 export class QueryCache<T> {
   private readonly instances = new Map<Uuid, T>();

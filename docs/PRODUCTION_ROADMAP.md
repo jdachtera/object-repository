@@ -25,11 +25,11 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - Cross-engine consistency: the reference is the spec ([DECISIONS.md](DECISIONS.md) §4), enforced by
   ten application fixtures.
 - Migrations: a portable, version-gated runner ([MIGRATIONS.md](MIGRATIONS.md)).
-- Sync and transport: HTTP and WebSocket, `RemoteBackend`, offline-first `SyncBackend`, row- and
-  field-level policy, `liveQuery`, the command plane.
+- Sync and transport: HTTP, WebSocket and byte-stream (NDJSON) transports, `RemoteBackend`,
+  offline-first `SyncBackend`, row- and field-level policy, `liveQuery`, the command plane.
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
-- Packaging: ESM subpath exports, JSR, generated API reference, a tagged release workflow
-  ([deployment.md](deployment.md)).
+- Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
+  tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
 
 ## Open
 
@@ -60,9 +60,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Client-side lazy migration (M).** A client cannot migrate its own local store on open, or
       rewrite outbox entries queued in an older shape (the capability reserves `applySchemaOps` as a
       batch so this stays additive).
-- [ ] **Remove the legacy SQL migrations (S).** `SqlBackend.migrate()` / `rollback()` and the
-      SQL-only `Migration` exports of `object-repository/sql` are deprecated (they warn once, and
-      [UPGRADING.md](UPGRADING.md) has the move to `orm.migrate()`). Remove them in 4.0.
 
 ### Queries and storage
 
@@ -89,10 +86,12 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **Publish 3.0.0 (S).** The version and CHANGELOG are cut. The release workflow
-      (`.github/workflows/release.yml`) publishes a `vX.Y.Z` tag to npm with provenance and to JSR once
-      npm trusts the workflow (Trusted Publisher: `release.yml`) and the JSR package is linked to the
-      repository; then push `v3.0.0`.
+- [ ] **Publish 3.0.0 (S).** The CHANGELOG is cut, npm trusts `release.yml` and the JSR package is
+      linked. Publish the release candidate first: tag `v3.0.0-rc.1` on `main` (a prerelease goes to
+      npm under `next`). Then set the version to `3.0.0` and tag `v3.0.0`.
+- [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
+      which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores
+      TypeScript majors until then).
 - [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
       (api-extractor or similar) checked in CI so an accidental public change fails the build.
 

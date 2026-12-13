@@ -1,7 +1,7 @@
 /**
  * The typed filter surface (`where`) — the type-safe alternative to `filter(eq(...))`. Runtime tests
  * confirm it produces the same results; the `@ts-expect-error` assertions are compile-time tests that
- * `tsc` enforces — a wrong field name or value type is a build error, matching a zod-typed Mongo app.
+ * `tsc` enforces: a wrong field name or value type is a build error.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

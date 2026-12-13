@@ -1,9 +1,9 @@
 /**
  * A value the store computes natively is held to its field's range as the checked path holds it: a
- * `float()` to a finite number (R5), a `date()` to the `Date` range (R5, V8). SQLite and Mongo computed
- * `mul`/`inc` in the store and stored Infinity or an epoch past ±8.64e15 ms (Invalid Date); every
- * engine now refuses it with ValidationError and writes nothing, as the reference does. And a date
- * bucket over text Number() can't read is null on Mongo, as in the reference, not a failed query (M8).
+ * `float()` to a finite number, a `date()` to the `Date` range. SQLite and Mongo compute `mul`/`inc` in
+ * the store, which could store Infinity or an epoch past ±8.64e15 ms (Invalid Date); every engine
+ * refuses it with ValidationError and writes nothing, as the reference does. And a date bucket over
+ * text Number() can't read is null on Mongo, as in the reference, not a failed query.
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

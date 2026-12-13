@@ -347,8 +347,7 @@ describe("what a resume may apply again", () => {
       { kind: "renameField", model: "M", from: "a", to: "b", type: "text" },
       { kind: "copyField", model: "M", from: "a", to: "b", type: "text", overwrite: false },
       { kind: "retypeField", model: "M", field: "f", from: "integer", to: "float" },
-      { kind: "retypeField", model: "M", field: "f", from: "json", to: "json" },
-      { kind: "retypeField", model: "M", field: "f", to: "json" } // no `from`: values taken as JSON already
+      { kind: "retypeField", model: "M", field: "f", from: "json", to: "json" }
     ];
     const unsafe: MigrationOp[] = [
       { kind: "transform", model: "M", transform: "t", fields: [] },

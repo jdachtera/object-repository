@@ -1,13 +1,6 @@
 /**
- * Bugs found while porting Ghost (see README.md) — minimal reproductions, now regression tests: each asserts
- * the CORRECT behaviour as a plain `it` (the bugs are fixed). Each was run once as a plain `it` before the fix;
- * the comment says what it failed with.
- * Engine-specific bugs open that engine directly; the live engines skip (rather than pass) when unreachable.
- *
- * New here: ghost-1 (Mongo keyset paging over a repeated sort key), ghost-2 (Mongo empty `$or`/`$and`),
- * ghost-3 (a property named `uuid`), ghost-6 (stale identity map after a transaction-scope write). ghost-4,
- * -5, -7, -8, -9 and -10 share a root cause with bugs earlier fixtures reported; they are pinned with the Ghost
- * code path that hits them (ghost-7 adds a facet: comparisons inside aggregate value expressions).
+ * Bugs found while porting Ghost, kept as regression tests: each case asserts the correct behaviour.
+ * Engine-specific cases open that engine directly; the live engines skip when unreachable.
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -52,20 +45,10 @@ async function ghost(backend: Backend) {
 
 describe("ghost bugs", () => {
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-1 · NEW · Mongo: keyset `page()` returns duplicates and drops rows when the query sorts by `uuid`.
-  // Ghost's lists all end in `id DESC` (members browse `created_at DESC, id DESC`; the newsletter audience
-  // `ORDER BY id DESC`; posts `published_at DESC, updated_at DESC, id DESC`) — with ObjectId keys that IS the
-  // creation-order tie-break, so the natural keyset port is `.sort("created_at", true).sort("uuid", true)
-  // .page(...)`. `page()` appends its own `uuid ASC` tie-breaker, so the plan's order holds `uuid` twice, and
-  // MongoBackend's findOptions builds the sort with `Object.fromEntries(...)`: the second `uuid`/`_id` key
-  // overwrites the first's DIRECTION in place, so Mongo sorts `created_at DESC, _id ASC` while the cursor
-  // predicate seeks `_id < last` (DESC). Members imported in the same second (Ghost's importer) are then
-  // paged as [m7,m6,m5] [m1,m2,m3] [m1,m2]: m1/m2 twice, m4 never. `.sort("uuid", true).page()` alone
-  // (the audience order) pages ascending-sorted rows with a descending seek. Every other engine is right.
-  // Also visible without `page()`: `.sort("x").sort("x", true)` sorts DESC on Mongo, ASC everywhere else.
-  // Suspected cause: src/backends/mongo/MongoBackend.ts findOptions (`Object.fromEntries(plan.order.map(...))`).
-  // Confirmed as a plain `it`: received pages [["m7","m6","m5"],["m1","m2","m3"],["m1","m2"]] vs the
-  // reference's [["m7","m6","m5"],["m4","m3","m2"],["m1"]]; idDesc likewise out of order.
+  // ghost-1 · Mongo: keyset `page()` over a sort that ends in `uuid` (Ghost's `created_at DESC, id DESC`, with
+  // ObjectId keys as the creation-order tie-break) pages like the reference. `page()` appends its own `uuid`
+  // tie-breaker, so the sort names `uuid` twice; the first occurrence's direction must win. Members imported in
+  // the same second are the case that exposes it.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-1: keyset page() over `created_at DESC, id DESC` (and `id DESC`) pages members as the reference does [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
@@ -96,17 +79,9 @@ describe("ghost bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-2 · NEW · Mongo: a filter that compiles to an empty `or()`/`and()` throws "$or argument must be a
-  // non-empty array" instead of matching nothing (or everything, for `and()`). The library produces one
-  // itself: a relation-path filter on a `relationToMany` (`eq("tags.slug", x)`, `inList("tags.slug", [...])`)
-  // is rewritten by Repository.preprocessWhere into `or(...uuids.map(contains))` — with zero uuids when no tag
-  // matches. In Ghost that is any `tag:` filter naming a tag that doesn't exist (yet): a theme's
-  // `{{#get "posts" filter="tag:podcast"}}` before the podcast tag is created, the Content API with a stale tag
-  // link — and `patchWhere` through such a filter. The reference, SQLite, IndexedDB, pg-mem, Postgres and MySQL
-  // all return [] / 0. Suspected cause: src/backends/mongo/MongoBackend.ts `or()`/`and()` visitor emit
-  // `{ $or: [] }` / `{ $and: [] }`; src/repository/Repository.ts preprocessWhere (relationToMany branch) builds
-  // an `or()` of zero terms.
-  // Confirmed as a plain `it`: "$or argument must be a non-empty array" (MongoServerError).
+  // ghost-2 · Mongo: a filter that compiles to an empty `or()` matches nothing (and an empty `and()` everything).
+  // A relation-path filter on a `relationToMany` whose target matches nothing produces one: a theme's
+  // `{{#get "posts" filter="tag:podcast"}}` before the podcast tag exists.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-2: `tag:<missing>` through a relationToMany filter (an or()/and() with no terms) matches nothing [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {
@@ -128,19 +103,9 @@ describe("ghost bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-3 · NEW · A property named `uuid` is accepted by `define()`, then behaves differently per engine.
-  // Ghost has its own `uuid` columns — members.uuid (UNIQUE; the key of every unsubscribe / newsletter
-  // preferences link and of email_recipients.member_uuid), posts.uuid, newsletters.uuid, emails.uuid — so
-  // `uuid: text({ unique: true })` is the natural transcription. The library's identity field is `uuid`:
-  // on Postgres / MySQL / pg-mem the table DDL lists the column twice and provisioning fails
-  // (`orm.ready()` rejects: 'column "uuid" specified more than once' / "Duplicate column name 'uuid'" /
-  // 'Column "uuid" already exists'), while the reference, SQLite, IndexedDB and Mongo silently treat the
-  // property AS the identity (Ghost's uuid would overwrite the ObjectId id, or vice versa). It should be
-  // refused when the model is defined, on every engine, with an error naming the reserved field.
-  // Suspected cause: src/repository/RepositoryManager.ts define() (no reserved-name check);
-  // src/backends/sql/dialect.ts columnDefs() emits `uuid` PRIMARY KEY plus every field.
-  // Confirmed as a plain `it`: reference — define() did not throw (the save/get round-trip "worked");
-  // Postgres — "column "uuid" specified more than once" from ready() vs the reference's value.
+  // ghost-3 · `define()` refuses a property named `uuid`, the library's identity field, on every engine. Ghost
+  // has its own `uuid` columns (members.uuid is the unsubscribe-link key), so `uuid: text({ unique: true })` is
+  // the natural transcription; the port renames it `ghost_uuid`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-3: define() refuses a property named `uuid` (the reserved identity name) [reference]", () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
@@ -167,12 +132,8 @@ describe("ghost bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-4 · MySQL: `text()` is a 65,535-byte TEXT column, so a post whose lexical document (or html,
-  // plaintext, mobiledoc, emails.html) exceeds 64 KB is refused: "Data too long for column 'lexical'".
-  // Ghost declares all of them `fieldtype: 'long'` (LONGTEXT, maxlength 1,000,000,000): a long-read article
-  // with embedded cards is routinely over 64 KB of lexical JSON. Same root cause as wordpress-4 /
-  // discourse-7. Suspected cause: src/backends/sql/dialect.ts MYSQL_TYPES.text = "text".
-  // Confirmed as a plain `it`: "Data too long for column 'lexical' at row 1".
+  // ghost-4 · MySQL: `text()` holds more than 64 KB. Ghost's lexical/html/plaintext/mobiledoc columns are
+  // LONGTEXT, and a long article's lexical JSON is routinely over 64 KB.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-4: a 100 KB lexical document is stored (LONGTEXT) [MySQL]", async (ctx) => {
     await agrees("MySQL", () => ctx.skip(), async (backend) => {
@@ -185,12 +146,8 @@ describe("ghost bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-5 · SQLite: `patch()` / `patchWhere()` setting a `boolean()` throws "Provided value cannot be bound
-  // to SQLite parameter 1". Ghost's EmailSuppressedEvent handler is `memberRepository.update({ email_disabled:
-  // true }, { id })` (members-api.js) — every hard bounce / spam complaint; also offers' archive (`active:
-  // false`), `cancel_at_period_end`, posts' `featured`. Same root cause as discourse-4 / magento-9.
-  // Suspected cause: src/backends/sqlite/SQLiteBackend.ts setFieldsExpr / patchDataExpr bind JS booleans.
-  // Confirmed as a plain `it`: "Provided value cannot be bound to SQLite parameter 1."
+  // ghost-5 · SQLite: `patch()` / `patchWhere()` can set a `boolean()`. Ghost's EmailSuppressedEvent handler is
+  // `memberRepository.update({ email_disabled: true }, { id })`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-5: patching a boolean (email_disabled on suppression) writes it [SQLite]", async (ctx) => {
     await agrees("SQLite", () => ctx.skip(), async (backend) => {
@@ -202,19 +159,9 @@ describe("ghost bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-6 · NEW · every engine: after a transaction writes through `tx.repository(...)`, the OUTER
-  // repository keeps serving the pre-transaction instance from its identity map — and saving it silently
-  // reverts the committed write. Ghost's linkSubscription runs in `_Member.transaction` and flips the member
-  // to `paid`; the Admin member editor then saves the member (a note, a label) — on this library through the
-  // outer repository, whose `get()` still returns `status: 'free'`. The save's dirty diff is taken against
-  // the baseline the change feed DID refresh (paid), so `status` counts as changed and `free` is written
-  // back: a paying member loses access. The change-feed handler in Repository updates the baseline and
-  // invalidates cached query results, but leaves the cached instance untouched (only a removal or a
-  // soft-delete evicts it). Expected: `get()` after the commit reflects the committed row (refresh or evict
-  // the cached instance), and an untouched field isn't written back.
-  // Suspected cause: src/repository/Repository.ts constructor's `backend.changes(...)` handler.
-  // Confirmed as a plain `it` (same result on all 7 engines): received { afterCommit: "free", stored:
-  // ["free", "vip"] } vs expected { afterCommit: "paid", stored: ["paid", "vip"] }.
+  // ghost-6 · every engine: after a transaction commits writes made through `tx.repository(...)`, the outer
+  // repository's `get()` returns the committed row, and saving it doesn't write stale fields back.
+  // linkSubscription flips a member to `paid` in a transaction; the Admin editor then saves the member.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "SQLite", "Postgres", "Mongo"]) {
     it(`ghost-6: outer get() returns the committed member and saving it keeps the committed status [${name}]`, async (ctx) => {
@@ -240,17 +187,9 @@ describe("ghost bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-7 · reference + IndexedDB: an aggregate whose value expression COMPARES a `date()` field is
-  // evaluated against hydrated `Date` objects, so `sum(cond(cmp(field("opened_at"), ">", 0), 1, 0))` — the
-  // port of aggregateMemberStatsBatch's `SUM(CASE WHEN email_recipients.opened_at IS NOT NULL THEN 1 ELSE 0
-  // END)` — is 0 for every member (Date vs number is "unordered"), while SQLite, pg-mem, Postgres, MySQL and
-  // Mongo push it down over the stored epoch ms and count correctly. The reference is the one that is wrong
-  // (README: "pushed down … else reduced in memory … identical result"). Every member's email_open_rate
-  // would be written as 0%. Same root cause as redmine-1 / discourse-10 (in-memory reduce over hydrated
-  // instances), new facet: comparisons inside cond/cmp, not just min/max of a date.
-  // Suspected cause: src/repository/QueryCollection.ts groupByKeys/aggregate fallback reduce `fetchAll()`
-  // (decoded instances) instead of stored rows.
-  // Confirmed as a plain `it`: reference/IndexedDB received [["a",2,0],["b",1,0]] vs [["a",2,1],["b",1,1]].
+  // ghost-7 · reference + IndexedDB: an aggregate whose value expression compares a `date()` field counts
+  // correctly. `sum(cond(cmp(field("opened_at"), ">", 0), 1, 0))` ports aggregateMemberStatsBatch's
+  // `SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END)`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["reference", "IndexedDB"]) {
     it(`ghost-7: SUM(CASE WHEN opened_at …) via cond(cmp(date field)) counts the opened rows [${name}]`, async (ctx) => {
@@ -268,14 +207,9 @@ describe("ghost bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-8 · SQLite, Mongo: `upsert(match, { setOnInsert: { uuid } })` inserts under a NEWLY MINTED id
-  // instead of the caller's. Ghost mints every primary key in the application (`ObjectId().toHexString()`)
-  // — Settings.populateDefaults batch-inserts defaults with their ids, StripeCustomerSubscription.upsert,
-  // posts_meta — and other rows then reference that id (paid-subscription events → subscription id). On the
-  // native-upsert path the id is replaced (`encodedInsert.uuid = this.generateId()`), so `get(id)` finds
-  // nothing and every reference dangles. Reference, IndexedDB, pg-mem, Postgres and MySQL keep it. Same root
-  // cause as wordpress-5. Suspected cause: src/repository/Repository.ts upsert (native path).
-  // Confirmed as a plain `it`: received { byId: null, … } vs { byId: "comments_enabled", … }.
+  // ghost-8 · SQLite, Mongo: `upsert(match, { setOnInsert: { uuid } })` keeps the caller's uuid. Ghost mints
+  // every primary key in the application (Settings.populateDefaults, StripeCustomerSubscription.upsert) and
+  // other rows reference it.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   for (const name of ["SQLite", "Mongo"]) {
     it(`ghost-8: a setting upserted with an application-minted ObjectId keeps that id [${name}]`, async (ctx) => {
@@ -289,14 +223,8 @@ describe("ghost bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-9 · live Postgres: text ORDER BY follows the database collation (en_US.utf8 in the official image),
-  // not the reference's code-unit order. Label.orderDefaultOptions is `name ASC`, so the Admin labels
-  // dropdown / members filter lists "Ärzte", "beta", "Import 2024-02", …, "VIP" on Postgres and "Import
-  // 2024-02", "VIP", "beta", …, "Ärzte" everywhere else; a keyset cursor over a name breaks the same way. (Ghost on MySQL
-  // sorts case-insensitively — a separate GAP; the bug is that the engines disagree.) Same root cause as
-  // wordpress-1 / discourse-11. Suspected cause: src/backends/sql/SqlBackend.ts orderClause (no COLLATE "C").
-  // Confirmed as a plain `it`: received ["Ärzte","beta","Import 2024-02","import-legacy","VIP"] vs the
-  // reference's ["Import 2024-02","VIP","beta","import-legacy","Ärzte"].
+  // ghost-9 · live Postgres: text sorts in code-point order, as on the other engines. Label.orderDefaultOptions
+  // is `name ASC`. (Ghost on MySQL sorts case-insensitively — a separate gap.)
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-9: labels ORDER BY name follow code-point order, as on the reference [Postgres]", async (ctx) => {
     await agrees("Postgres", () => ctx.skip(), async (backend) => {
@@ -309,14 +237,9 @@ describe("ghost bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // ghost-10 · Mongo: `orm.transaction` is not atomic. MemberRepository.create runs the member insert, its
-  // label rows and its newsletter subscriptions in one transaction; when the member insert fails on
-  // `members.email` UNIQUE (a double-submitted signup form), Ghost rolls everything back. On Mongo the
-  // members_labels / members_newsletters rows queued in the same transaction are written anyway (per-collection
-  // bulk writes) — orphan pivots pointing at a member that doesn't exist. The reference, SQLite, IndexedDB,
-  // Postgres and MySQL store none (pg-mem doesn't roll back either — a harness limitation other fixtures note).
-  // Same root cause as discourse-8 / osticket-3. Suspected cause: src/backends/mongo/MongoBackend.ts persist.
-  // Confirmed as a plain `it`: received { members: 8, pivots: 2 } vs { members: 8, pivots: 0 }.
+  // ghost-10 · Mongo: `orm.transaction` is all-or-nothing. MemberRepository.create writes the member, its label
+  // rows and its newsletter subscriptions in one transaction; when the member insert fails on `email` UNIQUE,
+  // no pivot rows may remain.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("ghost-10: a failed member signup leaves no label/newsletter rows behind [Mongo]", async (ctx) => {
     await agrees("Mongo", () => ctx.skip(), async (backend) => {

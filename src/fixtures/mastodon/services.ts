@@ -153,8 +153,7 @@ export async function updateAccountCount(world: World, accountId: string, key: A
   const spec: Record<string, unknown> = { [key]: inc(value), updated_at: new Date(at) };
   if (key === "statuses_count" && value > 0 && statusCreatedAt !== undefined) {
     const t = Math.min(statusCreatedAt, at); // `status_created_at = now if nil or in the future`
-    // GREATEST(last_status_at, t) — NULL-safe: coalesce(NULL, 0) < t. (A plain `cmp(field, "=", null)`
-    // test disagrees across engines — bugs.test.ts mastodon-4.)
+    // GREATEST(last_status_at, t) — NULL-safe: coalesce(NULL, 0) < t.
     spec.last_status_at = cond(cmp(coalesce(field("last_status_at"), 0), "<", t), t, field("last_status_at"));
   }
   await stats.patch(accountId, spec as never);

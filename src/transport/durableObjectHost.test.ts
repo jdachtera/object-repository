@@ -179,7 +179,7 @@ const commands = {
 };
 
 function roomOver(backend: Backend, options: DurableObjectSocketHostOptions = {}): FakeRoom {
-  return new FakeRoom(new BackendAdapter(backend, undefined, commands), { context: identityFromUrl, ...options });
+  return new FakeRoom(new BackendAdapter({ backend, models: null, commands }), { context: identityFromUrl, ...options });
 }
 
 function connect(room: FakeRoom, user: string): WebSocketTransport {
@@ -243,14 +243,14 @@ describe("DurableObjectSocketHost", () => {
   });
 
   it("fails loudly outside workerd when no WebSocketPair exists", async () => {
-    const host = new DurableObjectSocketHost(new FakeState(), new BackendAdapter(new InMemoryBackend()));
+    const host = new DurableObjectSocketHost(new FakeState(), new BackendAdapter({ backend: new InMemoryBackend(), models: null }));
     const request = new Request("http://room.test/", { headers: { Upgrade: "websocket" } });
     await expect(host.upgrade(request)).rejects.toThrow(/WebSocketPair/);
   });
 
   it("feeds only subscribers whose schema advertisement the server admits, across hibernation", async () => {
     const inner = new InMemoryBackend();
-    const adapter = new BackendAdapter(inner, undefined, commands, undefined, undefined, { schemaVersion: 3, minSupportedSchemaVersion: 2 });
+    const adapter = new BackendAdapter({ backend: inner, models: null, commands, schema: { schemaVersion: 3, minSupportedSchemaVersion: 2 } });
     const room = new FakeRoom(adapter, { context: identityFromUrl });
     const current = connect(room, "alice");
     const stale = connect(room, "bob");
@@ -417,7 +417,7 @@ describe("DurableObjectSocketHost", () => {
 
   it("accepts with the anonymous context by default", async () => {
     const backend = new InMemoryBackend();
-    const room = new FakeRoom(new BackendAdapter(backend, undefined, commands));
+    const room = new FakeRoom(new BackendAdapter({ backend, models: null, commands }));
     const transport = new WebSocketTransport("http://room.test/", { WebSocket: room.dialer() as never });
     expect(await commandClient<typeof commands>(transport).whoami(undefined)).toBeNull();
   });

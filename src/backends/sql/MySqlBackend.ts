@@ -36,7 +36,7 @@ const exactFloats = (field: { type: string; string(): string | null }, next: () 
   return text === null ? null : Number(text);
 };
 
-/** A mysql2 pool or connection takes per-query options; a bare `{ query }` shim is called as before. */
+/** A mysql2 pool or connection takes per-query options; a bare `{ query }` shim gets `(sql, params)`. */
 function query(target: Pick<MySqlConnection, "query">, sql: string, params: unknown[]): Promise<[Record<string, unknown>[], unknown]> {
   const native = target as { pool?: unknown; connection?: unknown };
   if (typeof native.pool === "object" || typeof native.connection === "object") {

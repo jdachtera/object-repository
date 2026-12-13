@@ -53,7 +53,7 @@ const commands = {
 };
 
 function client(ctx?: Context) {
-  const transport = new InProcessTransport(new BackendAdapter(new InMemoryBackend(), undefined, commands));
+  const transport = new InProcessTransport(new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands }));
   return commandClient<typeof commands>(transport, { context: ctx });
 }
 
@@ -93,7 +93,7 @@ describe("command middleware / authorization", () => {
     const cmds = {
       guarded: command({ use: [trace("a"), trace("b", true), trace("c")], handler: () => "done" })
     };
-    const transport = new InProcessTransport(new BackendAdapter(new InMemoryBackend(), undefined, cmds));
+    const transport = new InProcessTransport(new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands: cmds }));
     await expect(commandClient<typeof cmds>(transport).guarded(undefined)).rejects.toMatchObject({ message: "b denied" });
     expect(calls).toEqual(["a", "b"]); // "c" never ran
   });

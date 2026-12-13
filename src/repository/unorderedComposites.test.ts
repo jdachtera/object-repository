@@ -1,8 +1,7 @@
 /**
- * Arrays and objects have no order (L9). The reference used to order them by their toString — [9] after
- * [10], every object "greater" than every other, so gt(x, x) held — while SQLite compared JSON text and
- * IndexedDB compared element-wise. Now an ordering comparison with an array or object on either side
- * matches nothing, on every engine.
+ * Arrays and objects have no order. Engines disagree on one (SQLite compares JSON text, IndexedDB
+ * element-wise, a toString comparison puts [9] after [10]), so an ordering comparison with an array or
+ * object on either side matches nothing, on every engine.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

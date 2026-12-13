@@ -1,13 +1,12 @@
 /**
  * `patch()` and `patchWhere()` keep the record's one cached instance and bring it up to the patched
- * values (R3).
+ * values.
  *
- * Before the fix they evicted the cached instance before writing, so the write's change event never
- * reached it. Other cached instances still held it through their relations: `posts.get(p).author` kept
- * the old values, and an edit saved through it diffed the patched field as changed and wrote the old
- * value back over the patch. On all seven engines. Now the instance stays in the identity map and takes
- * the committed values through the same three-way merge as any other committed write, which keeps
- * fields edited here and not yet saved.
+ * Evicting it instead would leave other cached instances holding it through their relations
+ * (`posts.get(p).author`) with the old values, and an edit saved through it would write the old value
+ * back over the patch. The instance stays in the identity map and takes the committed values through
+ * the same three-way merge as any other committed write, which keeps fields edited here and not yet
+ * saved. On all seven engines.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.ts";

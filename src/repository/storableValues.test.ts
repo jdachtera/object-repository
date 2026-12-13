@@ -3,15 +3,15 @@
  * some engines and refused (or failed) by others at write time.
  *
  * - `integer()` holds a safe integer. A JS number past 2^53 is already rounded, and the columnar SQL
- *   stores (a `bigint` column) refused one past 2^63 with a raw driver error while the reference, SQLite,
- *   IndexedDB and Mongo stored it. A custom schema or codec doesn't widen that, and neither does a patch
+ *   stores (a `bigint` column) refuse one past 2^63 with a raw driver error while the reference, SQLite,
+ *   IndexedDB and Mongo store it. A custom schema or codec doesn't widen that, and neither does a patch
  *   SQLite or Mongo computes in the store.
- * - `text()` can't hold U+0000 (NUL): Postgres refuses it ("invalid byte sequence"), and its rollback lost
+ * - `text()` can't hold U+0000 (NUL): Postgres refuses it ("invalid byte sequence"), and its rollback loses
  *   the whole persist. A string inside an `array()`/`embedded()` value can't either (Postgres's `jsonb`
- *   extraction refuses it, so a nested filter failed on every row; Mongo refuses NUL in a key). `json()`
+ *   extraction refuses it, so a nested filter fails on every row; Mongo refuses NUL in a key). `json()`
  *   is opaque JSON text, where NUL is escaped: it round-trips everywhere and stays allowed.
  * - A filter whose comparand holds NUL answers like the reference everywhere: Postgres can't even bind it,
- *   so it failed there while every other engine answered.
+ *   so the answer can't come from the store there.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

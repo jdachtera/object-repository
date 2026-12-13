@@ -238,8 +238,7 @@ raised the floor is refused on its next request. A client that advertises no ver
 version 0.
 
 On the sync path, `SyncBackend` handshakes before its first exchange and every pull and push is
-checked again. A refusal throws `SyncSchemaError` with its `code`. Only a server too old to know the
-method (`UNSUPPORTED_METHOD`) reads as unchecked.
+checked again. A refusal throws `SyncSchemaError` with its `code`.
 
 **The server leads.** Deploy it with the new version, and a floor low enough to serve the old clients,
 before any client updates.
@@ -309,17 +308,6 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
 13. **Renaming an indexed field.** On SQLite, IndexedDB and Mongo an index stays on the old field path
     (on SQL it follows the column). Drop the index before the rename and add it on the new name after.
 
-## Upgrading an existing database
-
-Nothing to run. A database migrated with the deprecated `SqlBackend.migrate()` has a populated
-`_object_repository_migrations` table. Its history is adopted into the journal on the first
-`orm.migrate()` or `orm.rollback()`, so those migrations count as applied. Rolling back adopted
-history requires `rollbackAdopted: true` (see [Rollback](#rollback)). The old table is left untouched.
-
-Adoption happens once, while the new journal is empty. **Upgrade every process that migrates the store
-at once**: a migration recorded in the old table (by an older build or a direct
-`sqlBackend.migrate()`) after the first `orm.migrate()` is not seen and would be applied again.
-
 ## Rollback
 
 ```ts
@@ -333,8 +321,6 @@ target is refused when:
 
 - it declares no `down`, or is no longer declared at all;
 - its window is still open (the `down` would overwrite the authoritative legacy values);
-- what it ran destroyed data `down` can't restore: a bare drop (a rename is fine);
-- it was adopted from the legacy tracking table. Pass `{ rollbackAdopted: true }` to run its `down`
-  anyway.
+- what it ran destroyed data `down` can't restore: a bare drop (a rename is fine).
 
 Prefer rolling forward in production. `down` is most useful in development.

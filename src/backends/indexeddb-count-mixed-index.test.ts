@@ -1,9 +1,8 @@
 /**
- * L7 (verified): IndexedDB `count()` trusts a covering index range as the exact answer, while `query()`
- * re-filters what the range returns. IndexedDB orders keys Number < Date < String < Array, so on an
- * indexed field holding several types `count(gt(v, 5))` also counts every string and array, and
- * `count(lt(v, "b"))` every number. Asserts count() equals the reference (and list().length).
- * Fails today: IndexedDB. (SQLite also fails both count and list, which is L5.)
+ * IndexedDB orders keys Number < Date < String < Array, so on an indexed field holding several types a
+ * covering index range for `gt(v, 5)` also spans every string and array, and one for `lt(v, "b")` every
+ * number. `count()` must not take such a range as the exact answer. Asserts count() equals the reference
+ * (and list().length).
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

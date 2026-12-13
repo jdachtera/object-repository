@@ -101,7 +101,7 @@ describe("WebSocketTransport", () => {
   async function start() {
     const backend = new InMemoryBackend();
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    attachWebSocketServer(wss, new BackendAdapter(backend));
+    attachWebSocketServer(wss, new BackendAdapter({ backend, models: null }));
     await new Promise<void>((resolve) => wss.on("listening", resolve));
     return { backend, wss, url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}` };
   }

@@ -1,6 +1,6 @@
 /**
  * The reference `sum`/`avg` add with compensation (Kahan–Babuška–Neumaier), step for step what SQLite's
- * `SUM`/`AVG` compute since 3.43. A plain left-to-right double sum gave 0.6000000000000001 for
+ * `SUM`/`AVG` compute since 3.43. A plain left-to-right double sum gives 0.6000000000000001 for
  * 0.1 + 0.2 + 0.3, and a different answer for the same values in another order.
  */
 import { describe, it, expect } from "vitest";

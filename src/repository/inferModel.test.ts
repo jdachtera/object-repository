@@ -21,8 +21,8 @@ describe("Model<> type extraction (the z.infer of this ORM)", () => {
 });
 
 describe("Model<> of a repository define() adds properties to", () => {
-  // The injected marker types were interfaces, so `P &` one was no PropertyMap and Model<> was `never`;
-  // and the soft-delete marker was typed `deletedAt` whatever `{ field }` named it.
+  // The injected marker types must be type aliases (`P &` an interface is no PropertyMap, making
+  // Model<> `never`), and the soft-delete marker is typed under the name `{ field }` gives it.
   it("is the row type with timestamps, softDelete, and a renamed marker", async () => {
     const orm = new RepositoryManager();
     const stamped = orm.define({ name: "Stamped", timestamps: true, properties: { title: text() } });

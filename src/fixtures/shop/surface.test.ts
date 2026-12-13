@@ -2,9 +2,8 @@
  * Query-surface battery: representative query/update/aggregation shapes a real e-commerce app runs,
  * replayed against this ORM through the Mongo compat facade (a common migration interface) and native
  * builders. Each shape is labelled SUPPORTED (asserts the real result, cross-backend where it matters)
- * or GAP (asserts the exact throw / pins the divergence). The GAP set IS "what's still missing" — kept
- * green so it doubles as a TODO ledger: implement a feature and its GAP test flips red. See
- * docs/QUERY_SURFACE.md for the narrative.
+ * or GAP (asserts the exact throw / pins the divergence): the GAP set is what's still missing, and
+ * implementing a feature turns its GAP test red. See docs/QUERY_SURFACE.md.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../../repository/RepositoryManager.js";
@@ -79,7 +78,7 @@ describe("SUPPORTED · filters", () => {
 
   it("getVipCustomers: scalar-eq against an array field ({ tags: 'vip' }) matches membership", async () => {
     // The app's pervasive segment lookup. A bare scalar against a declared array() field is Mongo's
-    // array-element equality — now rewritten to a membership check (was a documented GAP).
+    // array-element equality, rewritten to a membership check.
     const { models } = fresh();
     const customers = mongoCollection(models.customers);
     await customers.insertMany([
@@ -99,7 +98,7 @@ describe("SUPPORTED · filters", () => {
       { uuid: "u2", paymentMethod: { provider: "paypal", details: { status: "canceled" } } },
       { uuid: "u3" }
     ] as never);
-    // `paymentMethod` is embedded() → these dotted paths traverse (was a GAP with json()).
+    // `paymentMethod` is embedded() → these dotted paths traverse.
     expect((await customers.findOne({ "paymentMethod.customerId": "cus_1" }))!.uuid).toBe("u1");
     expect((await customers.find({ "paymentMethod.details.status": "active" }).toArray()).map((u) => (u as { uuid: string }).uuid)).toEqual(["u1"]);
     expect(await customers.countDocuments({ "paymentMethod.customerId": { $exists: true } })).toBe(1);
@@ -193,7 +192,7 @@ describe("SUPPORTED · aggregation ($match → $group)", () => {
   });
 
   it("pricing funnel / time-series: unique customers per bucket via countDistinct ($size of $addToSet)", async () => {
-    // Previously a GAP (no distinct aggregator → load rows + a JS Set). Now native + push-downable.
+    // A native distinct aggregator, pushed down where the engine can.
     const { models } = fresh();
     const events = models.events;
     for (const e of [
@@ -260,7 +259,7 @@ describe("GAP · filters (throw — not yet expressible)", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// SUPPORTED — updates that were previously GAPs
+// SUPPORTED — update operators beyond plain $set
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 describe("SUPPORTED · writes (previously-GAP update operators)", () => {
   it("retagCustomer: $pullAll removes every listed value from an array field", async () => {
@@ -385,7 +384,7 @@ describe("SUPPORTED · native (pagination / native AST)", () => {
   });
 
   it("firstPurchase: rank a customer's events by time ($setWindowFields $rank) — native windowed()", async () => {
-    // Previously a GAP (no window functions). Now native + push-downable to SQL OVER(...).
+    // Window functions: native, pushed down to SQL OVER(...).
     const { models } = fresh();
     const events = models.events;
     for (const e of [

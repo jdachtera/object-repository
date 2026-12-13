@@ -13,7 +13,7 @@ import type { AggregateOp } from "../core/QueryPlan.ts";
  * A named reduction descriptor (ARCHITECTURE.md §11): its `op` and serializable `value` expression,
  * which a backend's `$group` / `GROUP BY` and the repository's in-memory reduction over the stored rows
  * both evaluate — so they produce identical numbers. (It has no `reduce` of its own: reducing hydrated
- * instances read a `Date` as a non-number and a codec'd field in its runtime form.)
+ * instances would read a `Date` as a non-number and a codec'd field in its runtime form.)
  *
  * Null handling is the reference's (`aggregateReduce.ts`), which every push-down holds to: non-numeric
  * / missing values (text, booleans, null) are ignored by sum/avg/min/max (avg divides by the count of

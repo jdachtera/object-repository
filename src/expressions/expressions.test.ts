@@ -136,9 +136,9 @@ describe("compile (visitor seam)", () => {
 });
 
 describe("Date comparands", () => {
-  // A `date()` field is typed `Date`, and the builders fold a Date to the stored epoch ms at runtime —
-  // but their types took only JSON values, so `lt("when", new Date())` didn't compile. These calls are
-  // the type test (tsc checks this file); the assertions pin the fold.
+  // A `date()` field is typed `Date`, and the builders fold a Date to the stored epoch ms at runtime, so
+  // their types must accept a Date (`lt("when", new Date())`). These calls are the type test (tsc checks
+  // this file); the assertions pin the fold.
   it("type-check, and fold to epoch ms in every builder that takes a literal", () => {
     const d = new Date(Date.UTC(2021, 0, 1));
     const ms = d.getTime();

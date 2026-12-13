@@ -1,9 +1,9 @@
 /**
  * Nextcloud server's core data layer — the file cache, sharing, app/user config, users and groups,
  * background jobs, file locks, mounts and system tags — ported to this ORM. See README.md for the
- * source commit and the pattern → modelling → status table.
+ * source commit.
  *
- * Modelling decisions (each one a data point, not glossed over):
+ * Modelling decisions:
  *
  * - **Numeric primary keys** (`fileid`, `numeric_id`, share `id`, …) are BIGINT AUTO_INCREMENT in
  *   Nextcloud. Here the uuid is the decimal id and an `integer()` column carries the same value, so
@@ -12,8 +12,8 @@
  * - **Composite primary keys** — `appconfig (appid, configkey)`, `preferences (userid, appid,
  *   configkey)`, `group_user (gid, uid)`, `systemtag_object_mapping (objecttype, objectid, systemtagid)`
  *   — become a deterministic uuid derived from the key parts plus a unique index over the columns.
- *   The uuid is the md5 of the parts (`naturalKey`), not a readable `"settings/email"` string,
- *   because MySQL caps the uuid at 64 characters (bug nextcloud-1).
+ *   The uuid is the md5 of the parts (`naturalKey`), not a readable `"settings/email"` string, so it
+ *   has a fixed length however long the parts are.
  * - **Snowflake ids** (`jobs.id`, `job_runs.run_id`, Nextcloud 33+) are 64-bit and exceed 2^53, so
  *   they cannot be `integer()`. The uuid is the decimal string and `run_key` a zero-padded 20-digit
  *   copy that orders and range-compares like the number (GAP: no bigint type).
@@ -43,7 +43,7 @@ import { field } from "../../expressions/values.ts";
 export const md5 = (value: string): string => createHash("md5").update(value).digest("hex");
 export const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex");
 
-/** A composite primary key as a uuid that fits every engine (see bug nextcloud-1 for why not readable). */
+/** A composite primary key as a fixed-length uuid. */
 export const naturalKey = (...parts: Array<string | number>): string => md5(JSON.stringify(parts));
 
 /** `Cache::normalize`: Unicode NFC (`\OC_Util::normalizeUnicode`), then trim slashes. */

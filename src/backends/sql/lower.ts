@@ -25,9 +25,9 @@ export interface Statement {
  * Statements realizing `op`, or `null` to decline.
  *
  * `present` is the live column set for `op`'s model; empty means the table doesn't exist. A field
- * operation naming a column that isn't
- * there refers to something held in the JSON overflow (a relation, or a field the model never declared
- * as a scalar), and emitting DDL against a missing column would simply throw — so those decline.
+ * operation naming a column that isn't there refers to something held in the JSON overflow (a relation,
+ * or a field the model never declared as a scalar), and DDL against a missing column would throw, so
+ * those decline.
  */
 export function lowerToSql(
   op: MigrationOp,
@@ -74,7 +74,7 @@ export function lowerToSql(
       const statements = present.has(op.field) ? [] : [ddl(dialect.addColumn(op.model, op.field, dialect.columnType(op.type)))];
       if (op.fill !== undefined) {
         // Bound exactly as a write would bind it: the stored form under `op.type`, encoded for the
-        // column. Bound raw, an array fill became a Postgres array literal and broke every later read.
+        // column. Bound raw, an array fill would become a Postgres array literal that later reads can't decode.
         const column = dialect.column(op.field);
         statements.push({
           sql: dialect.finalize(`UPDATE ${dialect.ref(op.model)} SET ${column} = ? WHERE ${column} IS NULL`),
@@ -115,9 +115,7 @@ export function lowerToSql(
       // executor then registers the model with the index, and provisioning keys a unique one on the
       // field's JSON value (a non-unique one is left out).
       if (!paths.every((path) => path === "uuid" || present.has(path))) return null;
-      const types = op.columnTypes ? new Map(Object.entries(op.columnTypes)) : columnTypes;
-      const name = op.exactName ? op.index.name : physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength);
-      return [createIndex(op.model, name, op.index, paths, types)];
+      return [createIndex(op.model, physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength), op.index, paths, columnTypes)];
     }
 
     case "dropIndex":
@@ -174,7 +172,6 @@ function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect:
   const table = dialect.ref(op.model);
   const column = dialect.column(op.field);
 
-  if (op.from === undefined) return [alter(op.to)]; // the legacy alias: its historical behaviour
   if (op.from === op.to) return [];
   if (op.from === "integer" && op.to === "float") return [alter("float")];
 

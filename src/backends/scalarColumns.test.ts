@@ -3,10 +3,9 @@
  * engine (src/testing/engines.testutil.ts).
  *
  * Postgres and MySQL keep a `scalar()` value JSON-encoded in a text column (`encodeValue`: the string B
- * as `"B"`, quotes included) but compared a filter's comparand raw: `=` and IN matched nothing, `!=` and
- * NOT IN everything, and a range compared against the leading quote (on MySQL and pg-mem `<` held for
- * every row). `=`/`!=`/IN/NOT IN now compare the comparand's encoding; a range, a sort and a value
- * expression over such a column scan (JSON text orders `10` before `9`, and a string by its quote).
+ * as `"B"`, quotes included), so `=`/`!=`/IN/NOT IN compare the comparand's encoding, and a range, a sort
+ * and a value expression over such a column scan (JSON text orders `10` before `9`, and a string by its
+ * quote).
  */
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";

@@ -27,8 +27,8 @@ type Prettify<T> = { [K in keyof T]: T[K] } & {};
 /**
  * Infers a model's instance type from its property map (ARCHITECTURE.md §5).
  *
- * This is the payoff of the port: `define(props)` can return a typed repository, so query
- * predicates and results are type-checked end to end. Scalars contribute their runtime type;
+ * `define(props)` returns a repository typed by it, so query predicates and results are
+ * type-checked end to end. Scalars contribute their runtime type;
  * a to-one relation is `M | null`; a to-many relation is `M[]`. Every model carries `uuid`.
  */
 export type InferModel<P extends PropertyMap> = Prettify<

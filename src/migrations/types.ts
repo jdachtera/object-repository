@@ -8,9 +8,8 @@
  * DDL. One reference executor written against `Backend.query`/`save`/`persist` defines what each op
  * means, on every store; a backend may lower an op natively (SQL turns a rename into an O(1)
  * `ALTER TABLE ... RENAME COLUMN` instead of rewriting every row). A backend therefore changes a
- * migration's *cost*, never its effect on the record set. This is the same law the query planner
- * lives by, and it is what stops a rename silently no-op'ing on a schemaless store the way SQL-only
- * migrations do.
+ * migration's *cost*, never its effect on the record set. The query planner follows the same rule,
+ * and it is what stops a rename silently doing nothing on a schemaless store.
  *
  * **Destructive changes are withheld.** Every op is classified `expand` (adds capability; nothing
  * pre-existing is disturbed) or `contract` (destroys the old shape). Expand ops apply immediately.
@@ -73,27 +72,11 @@ export type MigrationOp =
       fromType?: StoredType;
     }
   | { kind: "renameField"; model: string; from: string; to: string; type: StoredType }
-  // `from` is optional because the legacy `alterColumnType` alias cannot state it — it only ever knew
-  // the target type. Without it the widening check can't run, so such a retype keeps the legacy
-  // behaviour of simply applying; the modern `retypeField` requires `from` and is checked.
-  | { kind: "retypeField"; model: string; field: string; from?: StoredType; to: StoredType }
+  | { kind: "retypeField"; model: string; field: string; from: StoredType; to: StoredType }
   // `phase` is the author's claim about what the transform does. Absent means `contract`: a transform
   // can delete a record or overwrite a value, and nothing short of running it can tell which it does.
   | { kind: "transform"; model: string; transform: string; fields: string[]; where?: ExpressionNode; phase?: Phase }
-  // `columnTypes` rides alongside rather than inside `IndexSpec`: it exists only so MySQL can add a
-  // key-length prefix to a TEXT-backed column, which no other store has an opinion about.
-  | {
-      kind: "addIndex";
-      model: string;
-      index: IndexSpec;
-      columnTypes?: Record<string, string>;
-      /**
-       * Create the index under `index.name` exactly, rather than scoped to its table as provisioning
-       * names it. Set by the legacy `createIndex` alias, whose raw-SQL callers name the index in later
-       * statements (`DROP INDEX by_email`).
-       */
-      exactName?: true;
-    }
+  | { kind: "addIndex"; model: string; index: IndexSpec }
   | { kind: "dropIndex"; model: string; index: string }
   | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase };
 
@@ -139,18 +122,6 @@ export interface MigrationBuilder {
   transform(model: string, transformId: string, fields: string[], where?: Expression, options?: { phase?: Phase }): void;
   /** Engine-specific escape hatch. Runs where it can, throws elsewhere. Defaults to the expand phase. */
   sql(statement: string, params?: JsonValue[], options?: { phase?: Phase }): void;
-
-  // --- retained aliases ----------------------------------------------------------------------
-  // Every migration written against the original SQL-only builder keeps compiling, and an ungated
-  // one still emits byte-identical DDL.
-  createTable(model: string, fields: FieldSpec[]): void;
-  dropTable(model: string): void;
-  addColumn(model: string, name: string, type: string): void;
-  dropColumn(model: string, name: string): void;
-  renameColumn(model: string, from: string, to: string): void;
-  alterColumnType(model: string, name: string, type: string): void;
-  createIndex(model: string, name: string, columns: string[], unique?: boolean, columnTypes?: Record<string, string>): void;
-  dropIndex(model: string, name: string): void;
 }
 
 /** One ordered schema change. `name` is unique; array position is the order. */
@@ -158,7 +129,7 @@ export interface Migration {
   name: string;
   /**
    * The schema version this migration belongs to. **Optional**: absent means ungated — every op
-   * applies immediately, exactly as before this mechanism existed. Present means its contract ops are
+   * applies immediately. Present means its contract ops are
    * withheld until `minSupportedSchemaVersion >= schemaVersion`.
    */
   schemaVersion?: number;
@@ -172,14 +143,9 @@ export interface Migration {
 export interface MigrateOptions {
   /**
    * Release contracts whose gate has cleared. **Defaults to false** — a bare `migrate()` only ever
-   * expands, so a deploy can never destroy data without the operator saying so in as many words.
+   * expands, so a deploy never destroys data unless the operator asks for it.
    */
   applyContracts?: boolean;
-  /**
-   * Let `rollback()` run the `down` of a migration adopted from the legacy tracking table, whose
-   * effect isn't recorded. Off by default: its `down` may undo far more than the operator expects.
-   */
-  rollbackAdopted?: boolean;
   /**
    * Skip the migration lease that stops two replicas migrating at once. Only for a caller that
    * already guarantees a single runner (a dedicated deploy step); leaving it on is the safe default.
@@ -213,8 +179,7 @@ export interface MigrationProgress {
 }
 
 /**
- * What a run did. A superset of the original shape: `applied` and `skipped` keep their exact meanings
- * (migration names), with the phase detail alongside.
+ * What a run did: `applied` and `skipped` list migration names; the other fields give the phase detail.
  */
 export interface MigrationReport {
   applied: string[];
@@ -223,7 +188,7 @@ export interface MigrationReport {
   expanded: string[];
   /** Migrations whose contract phase ran in this call. */
   contracted: string[];
-  /** Contracts still withheld by the gate. Never silently empty — this is the whole point. */
+  /** Contracts still withheld by the gate: reported here, never skipped silently. */
   deferred: DeferredContract[];
   /** Contracts the gate now permits, which `applyContracts` would run. Empty once they have run. */
   releasable: DeferredContract[];

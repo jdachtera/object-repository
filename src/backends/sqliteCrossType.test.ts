@@ -1,8 +1,8 @@
 /**
- * SQLite compares values of different types the way the reference does (L5): not at all. SQLite orders
- * every TEXT after every number and reads a JSON boolean as 1/0, so on a field whose stored type isn't
- * fixed (a `scalar()`, a dotted path into an `embedded()`), `gte(x, 1)` matched strings and `eq(x, true)`
- * matched a stored 1. Each comparison is now held to its comparand's JSON type.
+ * SQLite compares values of different types the way the reference does: not at all. SQLite orders every
+ * TEXT after every number and reads a JSON boolean as 1/0, so on a field whose stored type isn't fixed
+ * (a `scalar()`, a dotted path into an `embedded()`) each comparison is held to its comparand's JSON
+ * type: `gte(x, 1)` matches no string and `eq(x, true)` no stored 1.
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";

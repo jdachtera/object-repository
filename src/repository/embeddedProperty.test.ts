@@ -1,7 +1,6 @@
 /**
  * `embedded()` — a nested subdocument stored natively (not stringified like `json()`), so its fields
- * are queryable by a dotted path (`eq("subscription.customerId", id)`). The app's pervasive
- * subscription/notification pattern. Verified across InMemory (reference), SQLite (json_extract into
+ * are queryable by a dotted path (`eq("subscription.customerId", id)`). Verified across InMemory (reference), SQLite (json_extract into
  * the blob), and — vs `json()` — that a declared json() column stays opaque.
  */
 import { describe, it, expect } from "vitest";
