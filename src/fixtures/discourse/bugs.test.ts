@@ -1,12 +1,6 @@
 /**
- * Bugs found while porting Discourse — minimal reproductions, now regression tests: each asserts the CORRECT
- * behaviour as a plain `it` (the bugs are fixed). The comment above each case says how it failed before the fix
- * ("Confirmed as a plain `it`: …"). Engine-specific
- * bugs open that engine directly; the live engines skip (rather than pass) when unreachable.
- *
- * discourse-2, -3, -6 and -9 are new. discourse-1, -4, -5, -7, -8, -10 and -11 share a root cause with bugs the
- * wordpress / magento / redmine / osticket fixtures reported; they are pinned here with the Discourse code path
- * that hits them (and discourse-5 adds a new facet: computed group keys).
+ * Bugs found while porting Discourse, kept as regression tests: each case asserts the correct behaviour.
+ * Engine-specific cases open that engine directly; the live engines skip when unreachable.
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -32,19 +26,11 @@ async function refused(write: () => Promise<unknown>): Promise<boolean> {
 
 describe("discourse bugs", () => {
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-1 · A partial unique index (`IndexDecl.where`) is enforced as a FULL unique index on the reference,
-  // SQLite, IndexedDB, pg-mem, Postgres and MySQL — only Mongo honours the predicate. (Same root cause as
-  // wordpress-9.) Backend.ts documents `where` as a Mongo feature the others "skip without loss of correctness",
-  // which is false for a unique index: skipping the predicate makes the constraint stricter, refusing valid data.
-  // Discourse leans on partial unique indexes heavily: post_custom_fields `(post_id) UNIQUE WHERE name = 'notice'`
-  // (and three more like it) — declared as such, a post with a notice can't hold ANY other custom field (the
-  // first `create_singular` / `save_custom_fields` on it fails) — and post_actions' idx_unique_flags /
-  // idx_unique_actions `WHERE deleted_at IS NULL AND disagreed_at IS NULL AND deferred_at IS NULL`, so a user can
-  // never flag a post again after their earlier flag was rejected (disagreed), nor like again once a trashed like
-  // can't be revived. The port leaves these indexes out and checks in the app (not race-safe).
-  // Confirmed as a plain `it`: reference "Unique constraint violated on "dc_post_custom_fields" (post_id).",
-  // SQLite the same, IndexedDB "A mutation operation in the transaction failed because a constraint was not
-  // satisfied", Postgres 'duplicate key value violates unique constraint "dc_post_custom_fields_notice"', MySQL
+  // discourse-1 · A partial unique index (`IndexDecl.where`) must constrain only the rows its predicate matches.
+  // Discourse relies on them: post_custom_fields `(post_id) UNIQUE WHERE name = 'notice'` (a post with a notice
+  // can still hold other custom fields), and post_actions' idx_unique_flags `WHERE deleted_at IS NULL AND
+  // disagreed_at IS NULL AND deferred_at IS NULL` (a user may flag again after an earlier flag was rejected).
+  // ─────────────────────────────────────────────────────────────────────────────────────────────────
   // "Duplicate entry '101' for key 'dc_post_custom_fields.dc_post_custom_fields_notice'", pg-mem "duplicate key
   // value violates unique constraint "dc_post_custom_fields_pkey"" (pg-mem's name for it).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -82,8 +68,7 @@ describe("discourse bugs", () => {
     });
     expect([await fields.all().filter(eq("post_id", 101)).count(), second]).toEqual([2, true]);
   });
-  // The soft-delete flavour: PostActionCreator re-flagging after a rejected flag. Confirmed as a plain `it`:
-  // "Unique constraint violated on "dc_post_actions" (user_id, post_id, targets_topic)."
+  // The soft-delete flavour: PostActionCreator re-flagging after a rejected flag.
   it("discourse-1: re-flagging a post after the earlier flag was rejected (disagreed) is stored [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
     const actions = orm.define({
@@ -107,17 +92,10 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-2 · NEW · MySQL: a unique index over a `text()` column is built on its first 255 characters
-  // (`mysqlIndexColumns` adds a `(255)` key prefix to every TEXT column), so two DIFFERENT values that share
-  // a 255-character prefix collide: the second insert fails with "Duplicate entry". Every other engine compares
-  // the whole value. Discourse: topic_embeds.embed_url is `string(1000)` with `index_topic_embeds_on_embed_url
-  // UNIQUE` — TopicEmbed.import of two blog articles whose URLs differ only after character 255 (long slugs plus
-  // tracking query strings are common) fails on MySQL; the same holds for any long unique text key
-  // (topics.external_id, user_custom_fields "ai-stream-conversation-unique-id" values). A unique prefix index is
-  // not a unique index: MySQL needs a full-length key (VARCHAR(n) for `text({ length })` ≤ 768 chars, or a
-  // unique index over a stored hash column).
-  // Confirmed as a plain `it`: "Duplicate entry 'https://blog.example.com/2026/01/a-very-long-article-slug-a-very'
-  // for key 'dc_topic_embeds.dc_topic_embeds_embed_url'".
+  // discourse-2 · MySQL: a unique index over a `text()` column must compare the whole value, not a 255-character
+  // prefix. topic_embeds.embed_url is `string(1000) UNIQUE`; two article URLs that differ only after character
+  // 255 (long slugs plus tracking query strings) must both import.
+  // ─────────────────────────────────────────────────────────────────────────────────────────────────
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-2: two embed URLs that differ after character 255 are both stored under a unique index [MySQL]", async (context) => {
     const backend = await open("MySQL");
@@ -147,16 +125,8 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-3 · NEW · `eq(arrayField, [3])` — an exact match of a whole `array()` value — gives different
-  // answers on different engines: SQLite and Mongo return the row whose array is exactly [3]; the reference,
-  // IndexedDB, pg-mem, Postgres and MySQL return nothing (the reference's Compare.match is `left === right`, an
-  // object-identity test for arrays, and `neq` matches everything). Repository.preprocessWhere rewrites only a
-  // *scalar* comparand on an array field (to `contains`) and lets an array comparand through. QUERY_SURFACE.md
-  // lists "array-value exact match" as still open, but nothing refuses it, so the same query silently returns
-  // different rows per store. Discourse: Theme#user_selectable_count is `UserOption.where(theme_ids: [id]).count`
-  // (Postgres `theme_ids = '{3}'`) — 0 users on the reference, 1 on SQLite. Expected: one semantics everywhere
-  // (exact array equality, as SQL and Mongo define it) or a loud refusal.
-  // Confirmed as a plain `it`: reference "expected [] to deeply equal [ 2 ]"; Postgres and MySQL the same.
+  // discourse-3 · `eq(arrayField, [3])` is exact whole-array equality on every engine. Theme#user_selectable_count
+  // is `UserOption.where(theme_ids: [id]).count` (Postgres `theme_ids = '{3}'`).
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   const themeOptionsOn = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
@@ -184,13 +154,9 @@ describe("discourse bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-4 · SQLite: `patch`/`patchWhere` setting a `boolean()` throws "Provided value cannot be bound to
-  // SQLite parameter 1" (same root cause as magento-9 / redmine-8 / osticket-6: SQLiteBackend binds the raw JS
-  // boolean). Discourse's commonest writes are boolean update_alls: Notification.read / .mark_posts_read /
-  // .read_types (`update_all(read: true)` — every time a user opens the notification menu or reads a topic),
-  // TopicUser `posted = false` (PostDestroyer), `liked = x.state` (update_post_action_cache). The port does them
-  // as read + save (app.test.ts `updateAllBoolean`).
-  // Confirmed as a plain `it`: "TypeError: Provided value cannot be bound to SQLite parameter 1."
+  // discourse-4 · SQLite: `patch`/`patchWhere` can set a `boolean()`. Discourse's commonest writes are boolean
+  // update_alls: Notification.read / .mark_posts_read (`update_all(read: true)`), TopicUser `posted = false`,
+  // `liked = x.state`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-4: Notification.read — update_all(read: true) as patchWhere writes the boolean [SQLite]", async (context) => {
     const backend = await open("SQLite");
@@ -205,17 +171,9 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-5 · `groupBy`/`groupByMany` keys are the raw stored values on the push-down engines, not the
-  // property's type: a `boolean()` key is 0/1 on SQLite and MySQL, an `integer()` key is a numeric STRING on
-  // Postgres (wordpress-6 / redmine-2 / osticket-8), and — new here — a COMPUTED boolean key (`cmp(field("id"),
-  // ">", seen)`) is 0/1 on SQLite and MySQL while the reference returns true/false. Discourse:
-  // Notification::Feed#counted_rows is exactly `GROUP BY notification_type, high_priority, read, id >
-  // seen_notification_id`; Counts#unseen_low_priority tests `row.unseen && !row.high_priority`, so with raw keys
-  // `!0`/`!1` happen to work but `row.read === false` and `grouped[type]` keyed by "2" vs 2 don't. The port
-  // normalises with Boolean()/Number().
-  // Confirmed as a plain `it`: SQLite and MySQL "expected [ [ 2, +0, +0 ], [ 6, +0, 1 ] ] to deeply equal
-  // [ [ 2, false, false ], …(1) ]"; Postgres "expected [ [ '2', false, false ], …(1) ] to deeply equal
-  // [ [ 2, false, false ], …(1) ]".
+  // discourse-5 · `groupBy`/`groupByMany` keys come back in the property's (or expression's) type on every
+  // engine: booleans as booleans, integers as numbers, including a computed key (`cmp(field("id"), ">", seen)`).
+  // Notification::Feed#counted_rows is `GROUP BY notification_type, high_priority, read, id > seen_notification_id`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   const feedKeys = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
@@ -239,14 +197,8 @@ describe("discourse bugs", () => {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-6 · NEW (pg-mem) · An equality or IN filter on a dotted path into an `embedded()` field crashes on
-  // pg-mem: the Postgres dialect pushes it down as `("data"::jsonb #> '{display_username}') = ?::jsonb`, which
-  // pg-mem cannot parse ("Your query failed to parse"); `gt` on the same path works, live Postgres is fine.
-  // (wordpress-10 reported the same parser failure for relation filters; embedded paths are affected too.)
-  // Discourse: Jobs::UpdateUsername's `WHERE data::jsonb ->> 'display_username' = :old_username`, the bookmark
-  // visibility rule `data::jsonb->>'bookmarkable_type' = …` in Notification::Feed. Low severity — a test-double
-  // engine — but it is one of the harness's engines, so app.test.ts runs that case on every engine but pg-mem.
-  // Confirmed as a plain `it`: "💔 Your query failed to parse. Unexpected op_compare token: ">"" (the `#>`).
+  // discourse-6 · pg-mem: an equality filter on a dotted path into an `embedded()` field must compile to SQL
+  // pg-mem parses. Jobs::UpdateUsername's `WHERE data::jsonb ->> 'display_username' = :old_username`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-6: eq on an embedded dotted path (notifications.data.display_username) finds the row [Postgres (pg-mem)]", async (context) => {
     const backend = await open("Postgres (pg-mem)");
@@ -261,12 +213,8 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-7 · MySQL: `text()` is a MySQL TEXT column (65,535 bytes), so a post of 32,000 CJK characters
-  // (96 KB of UTF-8) is refused with "Data too long for column 'raw'" — within Discourse's own default
-  // max_post_length of 32,000 characters, and `cooked` (the rendered HTML) is longer still. Discourse's posts.raw
-  // and posts.cooked are Postgres `text` (1 GB). Same root cause as wordpress-4 / redmine-5 / osticket-7
-  // (`MYSQL_TYPES.text = "text"` in src/backends/sql/dialect.ts; the comment there says "no length cap").
-  // Confirmed as a plain `it`: "Data too long for column 'raw' at row 1".
+  // discourse-7 · MySQL: `text()` must hold more than 64 KB. A 32,000-character CJK post (96 KB of UTF-8) is within
+  // Discourse's default max_post_length; posts.raw and posts.cooked are Postgres `text`.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-7: a 32,000-character Chinese post (96 KB) is stored [MySQL]", async (context) => {
     const backend = await open("MySQL");
@@ -281,15 +229,9 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-8 · Mongo: `orm.transaction` is not atomic. PostCreator#create builds the topic (and bumps its
-  // counters) and inserts the post in one `Post.transaction`; when the post insert violates UNIQUE (topic_id,
-  // post_number) — the race the DistributedMutex guards — Discourse rolls the topic back. On Mongo the
-  // write-batching fallback flushes one bulkWrite per collection, so the topic's write lands before the posts'
-  // bulkWrite fails: the transaction throws, but the topic counter is already bumped (an orphan/overcounted
-  // topic). Every other engine stores nothing (except pg-mem, which never rolls back a failed statement — an
-  // emulator limitation noted by the osticket fixture). Same root cause as osticket-3 (`MongoBackend.persist`);
-  // the README promises "commits together … or rolls back … nothing is persisted".
-  // Confirmed as a plain `it`: "expected 9 to be 8" (highest_post_number was bumped although the transaction threw).
+  // discourse-8 · Mongo: `orm.transaction` is all-or-nothing. PostCreator bumps the topic's counters and inserts
+  // the post in one `Post.transaction`; when the insert violates UNIQUE (topic_id, post_number), the topic must
+  // be left unchanged.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-8: a PostCreator transaction whose post insert hits UNIQUE (topic_id, post_number) throws and leaves the topic unchanged [Mongo]", async (context) => {
     const backend = await open("Mongo");
@@ -314,16 +256,8 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-9 · NEW · Mongo: date bucketing (`dateToString`, `year`/`month`/… value expressions) throws for a
-  // date within ±24.8 days of 1970-01-01 — "Unsupported conversion from int to date in $convert with no onError
-  // value". A `date()` is stored as epoch milliseconds; a JS number that fits in 32 bits is written by the driver
-  // as BSON int32, and `$toDate` accepts double/long but not int. Later dates are stored as doubles and work, so
-  // the failure appears only when such a row is in the grouped set — and then the whole aggregate fails. Every
-  // other engine buckets them. Discourse: users.date_of_birth — discourse-cakeday's birthday lists group and
-  // filter by month/day of date_of_birth, and anyone born 1969-12-07 … 1970-01-24 breaks the query for everyone.
-  // Expected: store dates as a 64-bit type (Long / BSON Date) or convert with `$toLong` first.
-  // Confirmed as a plain `it`: "Executor error during aggregate command … Unsupported conversion from int to date
-  // in $convert with no onError value".
+  // discourse-9 · Mongo: date bucketing (`dateToString`, `month`, …) works for dates within ±24.8 days of the
+  // epoch, which the driver stores as int32. discourse-cakeday groups users.date_of_birth by month/day.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   const birthdays = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
@@ -347,12 +281,8 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-10 · reference / IndexedDB: an aggregate over a `date()` field reduces hydrated `Date` objects
-  // and drops them as non-numbers → `max(created_at)` is 0 (same root cause as redmine-1). Discourse:
-  // Topic.reset_highest / reset_all_highest! set `last_posted_at = MAX(created_at)` of the live posts after every
-  // post deletion — 1970-01-01 on the reference; SQLite/Postgres/MySQL/Mongo push down and are right. The port
-  // reads the newest post with ORDER BY created_at DESC LIMIT 1 instead.
-  // Confirmed as a plain `it`: "expected +0 to be 1767607200000".
+  // discourse-10 · reference / IndexedDB: `max()` over a `date()` field returns the newest date.
+  // Topic.reset_highest sets `last_posted_at = MAX(created_at)` of the live posts.
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-10: Topic.reset_highest's MAX(created_at) is the newest post's epoch ms [reference]", async () => {
     const orm = new RepositoryManager({ backend: engines.reference() });
@@ -365,13 +295,8 @@ describe("discourse bugs", () => {
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
-  // discourse-11 · live Postgres orders and compares text by the database collation (en_US.utf8), the other
-  // engines by code point (same root cause as wordpress-1 / redmine-6 / magento-1). Discourse sorts tags by name
-  // (Tag.top_tags `ORDER BY sum_topic_count DESC, tag_name ASC`, the tag chooser, /tags), and hyphenated tag
-  // names are the norm: "feature-request" sorts before "featured" everywhere but Postgres, which ignores the
-  // hyphen at the first level. A keyset cursor over tag names would skip or repeat tags there.
-  // Confirmed as a plain `it`: "expected [ 'faq', 'featured', 'feature-request', 'ux' ] to deeply equal
-  // [ 'faq', 'feature-request', 'featured', 'ux' ]".
+  // discourse-11 · live Postgres: text sorts in code-point order, as on the other engines. Tags are sorted by
+  // name (Tag.top_tags, /tags), and "feature-request" must come before "featured".
   // ─────────────────────────────────────────────────────────────────────────────────────────────────
   it("discourse-11: tags ORDER BY name puts 'feature-request' before 'featured' (code-point order) [Postgres]", async (context) => {
     const backend = await open("Postgres");

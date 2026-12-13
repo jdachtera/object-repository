@@ -3,10 +3,9 @@
  * a realism fixture. The slice is the eleven blog tables WordPress's query classes join over (posts,
  * postmeta, users, usermeta, terms, term_taxonomy, term_relationships, termmeta, comments, commentmeta,
  * options) plus one app-level table the port needs (`wp_sequences`, the AUTO_INCREMENT stand-in).
- * `app.test.ts` replays the application's real queries against these models on every engine; see
- * README.md for the pattern → modeling → status table.
+ * `app.test.ts` replays the application's real queries against these models on every engine.
  *
- * Modeling decisions (each one a finding, not silently glossed):
+ * Modeling decisions:
  * - **Ids.** WordPress keys rows by `bigint(20) unsigned AUTO_INCREMENT`. The ORM keys a record by a
  *   string `uuid`, so every row's uuid is its decimal id (`"42"`), and the id is ALSO kept as an
  *   `integer()` column (`ID`, `meta_id`, `term_id`, …) because WordPress orders by it (`ORDER BY meta_id`,
@@ -16,10 +15,9 @@
  * - **Composite primary key.** `term_relationships` is keyed `(object_id, term_taxonomy_id)`: the uuid is
  *   the natural key `"<object_id>:<term_taxonomy_id>"`, so a second link of the same pair is the same
  *   record (idempotent), exactly like the PK.
- * - **Foreign keys** are plain `integer()` columns, as in WordPress (no FK constraints there either). A
- *   `relationToOne` was tried for `term_taxonomy.term_id`: the composite UNIQUE KEY over it is silently not
- *   built on Postgres/MySQL and relation filters crash pg-mem (BUGs in bugs.test.ts), so the relation
- *   (`term`) is kept only for eager loading, beside the `term_id` column that carries the constraint.
+ * - **Foreign keys** are plain `integer()` columns, as in WordPress (no FK constraints there either).
+ *   `term_taxonomy` also has a `term` relation, used only for eager loading, beside the `term_id` column
+ *   that carries the composite UNIQUE KEY.
  * - **`object_id` is polymorphic**: a term relationship points at a post, a link, a nav-menu item or (in
  *   plugins) a user, depending on the taxonomy's object type. A relation names one target model, so it
  *   stays a bare integer and the caller dispatches on the taxonomy.
@@ -259,10 +257,7 @@ export function defineWordPressModels(orm: RepositoryManager) {
 }
 
 export type WordPressModels = ReturnType<typeof defineWordPressModels>;
-/**
- * Not `Model<WordPressModels["posts"]>`: `Model<>` of a repository defined with `softDelete` (or
- * `timestamps`) is `never` (BUG, see bugs.test.ts), so the instance type is read off `get()` instead.
- */
+/** The post instance type, read off `get()` (equivalent to `Model<WordPressModels["posts"]>`). */
 export type Post = NonNullable<Awaited<ReturnType<WordPressModels["posts"]["get"]>>>;
 export type PostMeta = Model<WordPressModels["postmeta"]>;
 export type User = Model<WordPressModels["users"]>;

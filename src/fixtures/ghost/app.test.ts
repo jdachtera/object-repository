@@ -8,8 +8,7 @@
  * - GAP — not expressible (or only with a workaround). The test pins the workaround that DOES work (so the
  *   fixture still exercises the library) and the comment says what is missing and what it costs.
  *
- * Bugs found while porting live in bugs.test.ts (as `it.fails`). Where the natural port hit one, the comment
- * here names it and the case uses the modeling that works on every engine.
+ * Bugs found while porting are regression tests in bugs.test.ts (ghost-N).
  */
 import { expect } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -271,8 +270,7 @@ ghCase(
 
 // SUPPORTED · posts.lexical / html / plaintext are LONGTEXT (maxlength 1,000,000,000). A ~55 KB lexical
 // document full of multi-byte text (umlauts, CJK, Arabic, ZWJ emoji sequences, flags, combining marks)
-// round-trips byte-exact and is searchable. Kept under 64 KB of UTF-8 on purpose: over that, MySQL refuses
-// the row ("Data too long for column 'lexical'") — BUG ghost-4 in bugs.test.ts.
+// round-trips byte-exact and is searchable. (Documents over 64 KB on MySQL: ghost-4 in bugs.test.ts.)
 ghCase(
   "SUPPORTED long Unicode lexical/html/plaintext (< 64 KB) — byte-exact round trip + substring search",
   { underMysqlTextLimit: true, lexicalSame: true, htmlSame: true, plaintextSame: true, found: ["unicode-essay"] },
@@ -458,7 +456,7 @@ ghCase(
 // remaining (secondary) rows. Ghost runs several `UPDATE … WHERE post_id IN (…)` in one transaction; the
 // portable port reads first and queues saves/removes in `orm.transaction` (atomic on commit). The
 // set-based `patchWhere` is the natural port of those UPDATEs but is refused inside `transaction()` on the
-// write-batching engines (reference, IndexedDB, Mongo) — the known GAP (discourse-13), not re-pinned here.
+// write-batching engines (reference, SQLite, IndexedDB, Mongo); the discourse and redmine fixtures pin that.
 ghCase(
   "SUPPORTED reassignByAuthor — ordered posts_authors surgery (primary swap / owner promotion) in one transaction",
   {
@@ -542,8 +540,7 @@ ghCase(
 // tags[0] is the primary tag; `tag:[news,tech]` is a relation-path filter (`inList("tags.slug", …)`) the
 // library rewrites into a semi-join. Not used for the main models because (a) `primary_tag:x` needs "the
 // FIRST element is x", and there is no array-index path (QUERY_SURFACE §4), and (b) the pivot has its own id
-// and payload. (This case filters only on slugs that exist; a target side that matches nothing threw on Mongo
-// until ghost-2 was fixed, and is covered there.)
+// and payload. (This case filters only on slugs that exist; a filter on a missing tag is ghost-2 in bugs.test.ts.)
 ghCase(
   "SUPPORTED relationToMany as ordered m2m — array order survives every engine, tags.slug relation filter, reorder",
   {
@@ -762,8 +759,7 @@ const membersOrder = (g: GhostModels, where: Expression) => g.members.all().filt
 // with/without an ACTIVE newsletter — Finn counts: his archived digest doesn't matter, his premium does),
 // `search=` (Member.searchQuery: name/email LIKE, ASCII case folding), default order created_at DESC, id DESC
 // with three members imported in the same second (the ObjectId breaks the tie), offset paging + total.
-// The port pages with OFFSET, as Ghost does. (Keyset `page()` over this exact order duplicated and dropped
-// members on Mongo until ghost-1 was fixed; that pin covers it.)
+// The port pages with OFFSET, as Ghost does. (Keyset `page()` over this order is ghost-1 in bugs.test.ts.)
 ghCase(
   "SUPPORTED members browse — label/status NQL semi-joins, subscribed:true/false, ci search, created_at DESC + id DESC ties, offset page",
   {
@@ -1020,9 +1016,8 @@ ghCase(
       currentPeriodEnd: new Date(ms(NOW) + 365 * 86_400_000)
     };
     await linkSubscription(orm, g, ID.bob, d, NOW);
-    // Read back through a NEW manager: the outer `g.members` still holds Bob's pre-transaction instance in its
-    // identity map, so `g.members.get(ID.bob)` would say "free" — and saving that instance would undo the
-    // transaction's write (BUG ghost-6 in bugs.test.ts).
+    // Read back through a new manager, i.e. what another process sees (the outer repository is ghost-6 in
+    // bugs.test.ts).
     const reader = async () => (await open(backend)).g;
     const afterLink = { mrr: await getCurrentMrr(g), status: (await (await reader()).members.get(ID.bob))!.status };
     await linkSubscription(orm, g, ID.bob, { ...d, cancelAtPeriodEnd: true }, new Date(ms(NOW) + MINUTE));
@@ -1237,7 +1232,7 @@ ghCase(
 // … = CASE id WHEN … END` — here: the join becomes a semi-join (tracked email ids), each CASE sum a filtered
 // `groupBy` count, the CASE-per-id update one patch per member (NULL rate → `unset()`); the open rate needs
 // ≥ 5 tracked emails. The suppression handler sets `email_disabled: true` —
-// written here with save(); the natural `patch()` of a boolean throws on SQLite (BUG ghost-5).
+// written here with save() (`patch()` of a boolean is ghost-5 in bugs.test.ts).
 ghCase(
   "SUPPORTED email analytics — first-event-wins guarded patches, per-email counts, per-member stats batch (semi-join + conditional sums), suppression",
   {
@@ -1290,9 +1285,8 @@ ghCase(
     const memberIds = [ID.ada, ID.bob, ID.dan, ID.zoe];
     const tracked = await g.emails.all().filter(eq("track_opens", true)).listUuids();
     const counts = new Map((await g.emailRecipients.all().filter(inList("member_id", memberIds)).groupBy("member_id", (a) => ({ email_count: a.count() }))).map((r) => [r.key, r.email_count]));
-    // SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) as `a.sum(cond(cmp(field("opened_at"), ">", 0), 1, 0))`
-    // is right on every pushed-down engine but 0 on the reference and IndexedDB (BUG ghost-7), so the opened
-    // count is a second, filtered groupBy.
+    // SUM(CASE WHEN opened_at IS NOT NULL THEN 1 ELSE 0 END) as a second, filtered groupBy (the one-query
+    // `a.sum(cond(cmp(field("opened_at"), ">", 0), 1, 0))` form is ghost-7 in bugs.test.ts).
     const opened = new Map((await g.emailRecipients.all().filter(and(inList("member_id", memberIds), isNotNull("opened_at"))).groupBy("member_id", (a) => ({ n: a.count() }))).map((r) => [r.key, r.n]));
     const trackedCounts = new Map((await g.emailRecipients.all().filter(and(inList("member_id", memberIds), inList("email_id", tracked))).groupBy("member_id", (a) => ({ n: a.count() }))).map((r) => [r.key, r.n]));
     for (const id of memberIds) {
@@ -1423,11 +1417,11 @@ ghCase(
 
 // GAP · column naming. (1) Ghost has its own `uuid` columns (members.uuid UNIQUE — the key of every
 // unsubscribe/preferences link and `email_recipients.member_uuid`; posts.uuid; newsletters.uuid) and the
-// library's identity field is `uuid`. `define()` refuses a `uuid` property on every engine (BUG ghost-3: it
-// used to break table creation on Postgres/MySQL and silently alias the identity elsewhere); the port renames
-// the column `ghost_uuid`. (2) Ghost's audit columns are snake_case (`created_at`/`updated_at`), but
-// `timestamps: true` only manages camelCase `createdAt`/`updatedAt` (not configurable), so the port declares
-// them as plain `date()`s and the application stamps them on every save and patch.
+// library's identity field is `uuid`. `define()` refuses a `uuid` property (ghost-3), so the port renames the
+// column `ghost_uuid`. (2) Ghost's audit columns are snake_case (`created_at`/`updated_at`); `timestamps: true`
+// manages camelCase `createdAt`/`updatedAt`, which this case checks. The port declares them as plain `date()`s
+// and stamps them on every save and patch (`timestamps: { createdAt: "created_at", updatedAt: "updated_at" }`
+// would now manage them).
 ghCase(
   "GAP column naming — Ghost's own `uuid` column renamed ghost_uuid (unsubscribe link lookup), snake_case timestamps stamped by the app",
   { unsubscribeLookup: "zoe@example.org", recipientJoin: "Zoë Ångström", timestampFields: ["createdAt", "updatedAt"], snakeCaseManaged: false },

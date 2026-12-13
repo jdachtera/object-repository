@@ -5,7 +5,7 @@
  * application author would write to port Magento's hardest structures. Every model is prefixed `mg_`
  * (the engine harness drops the tables with that prefix between cases).
  *
- * Modeling decisions (each is a data point for the README's pattern table, not glossed over):
+ * Modeling decisions:
  * - Magento's integer surrogate keys (`entity_id`, `attribute_id`, …) stay as real `integer()` columns,
  *   because the application filters, joins and orders by them (`ORDER BY e.entity_id DESC`). The ORM's
  *   own `uuid` is set to a deterministic natural key (`"p:12"`, `"12:73:1"` for an EAV value row), so a
@@ -300,8 +300,7 @@ export function defineUrlRewrite(orm: RepositoryManager) {
 
 /**
  * An unsigned 64-bit id (`bigint unsigned`) as the application stores it: a 20-digit zero-padded decimal string
- * in a text() column, so string order == numeric order on every engine. The ORM has no bigint type, and a
- * `scalar()` with a BigInt codec can't be filtered on the SQL engines (see bugs.test.ts).
+ * in a text() column, so string order == numeric order on every engine. The ORM has no bigint type.
  */
 export const visitorKey = (id: bigint): string => {
   if (id < 0n || id > 18446744073709551615n) throw new RangeError("not an unsigned 64-bit id");

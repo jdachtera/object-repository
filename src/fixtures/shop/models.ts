@@ -7,7 +7,7 @@
  * models through the Mongo compat facade and native builders; whatever can't be expressed IS the gap
  * list (docs/QUERY_SURFACE.md).
  *
- * Modeling decisions (each a "surface" data point, not silently glossed):
+ * Modeling decisions:
  * - Document `_id: ObjectId` → the ORM's `uuid` (string). A Mongo deployment would use `objectIdIdentity`.
  * - `createdAt`/`updatedAt` are explicit `date()` fields here; `timestamps: true` is the idiomatic
  *   equivalent where a model has both.
@@ -147,7 +147,7 @@ export function defineShopModels(orm: RepositoryManager) {
   const wishlistItems = orm.define({
     name: "wishlistItems",
     properties: { productId: text({ index: true }), customerId: text({ index: true }) },
-    // hyphenated compound index name — a non-identifier char that once broke SQL provisioning
+    // hyphenated compound index name — a non-identifier char (see provisioning.test.ts)
     indexes: [{ name: "productId-customerId", fields: ["customerId", "productId"], unique: true }]
   });
 

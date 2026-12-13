@@ -6,10 +6,9 @@
  * issues and pull requests (one table, `is_pull`), repo- and org-scoped labels with exclusive scopes, the
  * issue↔label join, milestones with counters and completeness, the wide polymorphic `comment` table, reactions
  * with their seven-column natural key, tracked time with a soft-delete flag, and the activity feed behind the
- * heatmap. `app.test.ts` replays Gitea's own queries against these models on every engine; README.md has the
- * pattern → modeling → status table.
+ * heatmap. `app.test.ts` replays Gitea's own queries against these models on every engine.
  *
- * Modeling decisions (each one a data point):
+ * Modeling decisions:
  * - **Ids.** Every Gitea table is keyed by `ID int64 pk autoincr`. A record's uuid is its decimal id (`"42"`)
  *   and the id is ALSO kept as an `integer()` column `id`, because Gitea orders by it (`issue.id DESC`, `ORDER
  *   BY id`) and a string uuid sorts "10" < "9". Ids are assigned by the caller (`nextId` in services.ts reads
@@ -35,9 +34,8 @@
  *   comment, a comment's `ref_*` columns point at the issue/comment/repo that referenced it, an action carries
  *   `op_type` + `repo_id`/`comment_id`.
  * - **Booleans are not indexed on their own.** Gitea indexes `user.is_active`, `repository.is_private`,
- *   `pull_request.has_merged`, `org_user.is_public`; a single-column boolean index makes every equality on it
- *   threw on IndexedDB (zammad-8, now fixed: such a filter scans there), so those are left out; they could be
- *   declared again, though IndexedDB can't serve a boolean from an index. The compound
+ *   `pull_request.has_merged`, `org_user.is_public`; those single-column boolean indexes are left out
+ *   (IndexedDB can't serve a boolean from an index, so a filter on one scans there). The compound
  *   `issue (repo_id, is_closed, is_pull)` index is kept and works everywhere.
  * - **JSON columns**: `repository.topics` / `pull_request.conflicted_files` (`[]string TEXT JSON`) are `array()`;
  *   `comment.comment_meta_data` (`*CommentMetaData JSON TEXT`, nullable) is an opaque `json()`.

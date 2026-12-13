@@ -17,8 +17,8 @@ describe("shop catalog defines + provisions", () => {
   });
 
   it("all 6 provision on SQLite — real tables + indexes, including the hyphenated compound index", async () => {
-    // Regression: a developer-supplied index name with non-identifier chars (wishlistItems'
-    // "productId-customerId") previously threw `Invalid SQL identifier` during provisioning.
+    // A developer-supplied index name with non-identifier chars (wishlistItems' "productId-customerId")
+    // must provision on the SQL engines.
     const orm = new RepositoryManager({ backend: new SQLiteBackend(new DatabaseSync(":memory:")) });
     const m = defineShopModels(orm);
 

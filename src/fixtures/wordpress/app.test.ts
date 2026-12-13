@@ -6,10 +6,9 @@
  * - SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the reference.
  * - GAP — not expressible (or only with a workaround). The test pins the workaround that DOES work
  *   (so the fixture still exercises the library) and the comment says what is missing and what the
- *   workaround costs. Implement the feature and the workaround can be replaced.
+ *   workaround costs.
  *
- * Bugs found while porting live in bugs.test.ts (as `it.fails`). Where the natural modeling hit one of
- * them, the comment here points at it and the case uses the modeling that works.
+ * Bugs found while porting are regression tests in bugs.test.ts (wordpress-N).
  */
 import { expect } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -117,8 +116,7 @@ wpCase(
 // ON DUPLICATE KEY UPDATE option_name = VALUES(option_name), option_value = …, autoload = …"; update_option()
 // updates by option_name. `upsert` keyed on the unique option_name is the same write; a plain second
 // insert of an existing name is refused by the UNIQUE KEY option_name on every engine.
-// (The uuid of an upserted row is NOT returned here: a uuid given in `setOnInsert` is dropped on SQLite and
-// Mongo — BUG in bugs.test.ts — so this port lets the store mint it.)
+// (This port lets the store mint the uuid of an upserted row; a uuid in `setOnInsert` is wordpress-5.)
 wpCase(
   "SUPPORTED options: add_option/update_option — upsert on the unique option_name",
   {
@@ -154,7 +152,7 @@ wpCase(
 //     AND b.option_name = CONCAT( '_transient_timeout_', SUBSTRING( a.option_name, 12 ) )
 //     AND b.option_value < time()
 // Missing: a self-join (or correlated subquery), string functions in a join key, a text→number cast in a
-// comparison, and a set-based delete (there is `patchWhere` but no `removeWhere`). Workaround pinned below:
+// comparison, and so a set-based delete over that join. Workaround pinned below:
 // read every `_transient_timeout_*` row into the app, cast in JS, then load and `remove()` each expired
 // pair — O(timeouts) rows over the wire instead of one statement. What does work natively: `startsWith`
 // treats `_` literally (WordPress needs `$wpdb->esc_like()` for that), so the decoy is not matched.
@@ -347,7 +345,7 @@ wpCase(
     const daily = byKey(
       await published.groupByMany([year(field("post_date")), month(field("post_date")), dayOfMonth(field("post_date"))], (a) => ({ posts: a.count() }))
     );
-    // Date comparands: the builders fold a Date to the stored epoch ms (bugs.test.ts wordpress-14, fixed).
+    // Date comparands: the builders fold a Date to the stored epoch ms (wordpress-14).
     const february = await published.filter(between("post_date", local("2024-02-01 00:00:00"), local("2024-02-29 23:59:59"))).sort("ID").list();
     const beforeFeb = await published.filter(lt("post_date", local("2024-02-01 00:00:00"))).sort("ID").list();
     const gmtWindow = await published
@@ -702,8 +700,8 @@ wpCase(
 // FROM terms AS t INNER JOIN term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.slug = %s AND
 // tt.taxonomy = %s" — a two-step here (terms by slug → term_taxonomy by term_id IN + taxonomy); the
 // insert then relies on UNIQUE KEY term_id_taxonomy (term_id, taxonomy), a compound unique index that
-// every engine enforces (declared over the integer term_id column — over a relation it is silently not
-// built on Postgres/MySQL, BUG in bugs.test.ts). The same term_id may still appear in another taxonomy.
+// every engine enforces (declared over the integer term_id column; over a relation it is wordpress-8). The
+// same term_id may still appear in another taxonomy.
 wpCase(
   "SUPPORTED wp_insert_term(): term_exists() join + compound UNIQUE (term_id, taxonomy)",
   {
@@ -850,7 +848,7 @@ wpCase(
       .all()
       .filter(and(inList("object_id", published), inList("term_taxonomy_id", tts.map((t) => t.term_taxonomy_id))))
       .groupBy("term_taxonomy_id", (a) => ({ count: a.count() }));
-    // Number(): a GROUP BY key over an integer() column comes back as a string on Postgres (BUG in bugs.test.ts).
+    // Number(): group keys normalised to numbers
     const byTT = new Map(counts.map((c) => [Number(c.key), c.count]));
     for (const tt of tts) await wp.termTaxonomy.patch(tt.uuid, { count: byTT.get(tt.term_taxonomy_id) ?? 0 });
     const stored = (await wp.termTaxonomy.all().filter(inList("taxonomy", ["category", "post_tag"])).sort("term_taxonomy_id").list()).map((t) => [t.term_taxonomy_id, t.count]);
@@ -892,7 +890,7 @@ wpCase(
     const newsWithChildren = inList("ID", await objectIds(wp, ttFor([2, ...childrenOf(2)])));
     const newsOnly = inList("ID", await objectIds(wp, ttFor([2])));
     const groups = await wp.termRelationships.all().filter(inList("term_taxonomy_id", [106, 109])).groupBy("object_id", (a) => ({ n: a.count() }));
-    const featuredAndFood = inList("ID", groups.filter((g) => g.n === 2).map((g) => Number(g.key))); // Number(): BUG, string keys on Postgres
+    const featuredAndFood = inList("ID", groups.filter((g) => g.n === 2).map((g) => Number(g.key))); // Number(): keys normalised to numbers
     const notEurope = notInList("ID", await objectIds(wp, [104]));
     const tagTT = (await wp.termTaxonomy.all().filter(eq("taxonomy", "post_tag")).select({ term_taxonomy_id: true })).map((t) => t.term_taxonomy_id);
     const hasAnyTag = inList("ID", await objectIds(wp, tagTT));
@@ -1006,7 +1004,7 @@ wpCase(
     const bumped = await wp.posts.patch("10", { comment_count: inc(1) });
     return {
       commentCounts,
-      pending: pending.map((r) => [Number(r.key), r.num_comments]).sort(), // Number(): BUG, string keys on Postgres
+      pending: pending.map((r) => [Number(r.key), r.num_comments]).sort(), // Number(): keys normalised to numbers
       byStatus: byStatus.map((r) => [r.key, r.total]).sort(),
       afterApprove: bumped?.comment_count
     };
@@ -1016,8 +1014,7 @@ wpCase(
 // SUPPORTED · WP_Comment_Query with post fields (post_type, post_status, post_author …): "JOIN posts ON
 // posts.ID = comments.comment_post_ID WHERE posts.post_type IN ('page')". Expressed as a two-step
 // semi-join on the integer comment_post_ID. (Declaring comment_post_ID as a relationToOne and filtering
-// `post.post_type` is the natural ORM way; it works on the real engines but crashes pg-mem, and grouping by
-// such a relation crashes Postgres/MySQL — both BUGs in bugs.test.ts.)
+// `post.post_type` is the other ORM way; see wordpress-7 and wordpress-10 in bugs.test.ts.)
 wpCase(
   "SUPPORTED comments by post fields: JOIN posts on comment_post_ID — semi-join on the integer FK",
   { onPages: [120], onPublishedPosts: [100, 101, 102, 103, 106, 107, 111], onDrafts: [121], onProducts: [] },
@@ -1249,11 +1246,10 @@ wpCase(
 );
 
 // GAP · bigint(20) unsigned ids. WordPress ids go to 2^64-1 (sites seed AUTO_INCREMENT high for sharding
-// / multi-region merges). `integer()` is a JS double: exact only to 2^53, and its validator accepts any
-// Number.isInteger — 9007199254740993 silently becomes …992 (and ≥ 2^63 is stored by some engines and
-// refused by others: BUG in bugs.test.ts). There is no bigint/decimal-string type. Workaround pinned: the
-// id lives in the string uuid, plus a zero-padded 20-digit text key whose lexicographic order IS the
-// numeric order, for ORDER BY ID / range scans.
+// / multi-region merges). `integer()` is a JS double, exact only to 2^53: 9007199254740993 silently becomes
+// …992 before it reaches the ORM, and non-safe integers are refused (wordpress-12). There is no
+// bigint/decimal-string type. Workaround pinned: the id lives in the string uuid, plus a zero-padded 20-digit
+// text key whose lexicographic order IS the numeric order, for ORDER BY ID / range scans.
 wpCase(
   "GAP bigint unsigned ids beyond 2^53: zero-padded text key as the sortable id",
   {
@@ -1280,9 +1276,8 @@ wpCase(
 // GAP · exact decimals. WordPress core stores no money, but meta_query's type => 'DECIMAL(10,2)'
 // (WP_Meta_Query::get_cast_for_type) is how shop, booking and donation plugins compare and total price
 // metas. The ORM has no decimal type: float() comparisons are fine (previous GAP), but a SUM over float()
-// differs in the last bits between engines (BUG wordpress-11 in bugs.test.ts). Workaround pinned: integer
-// minor units (cents) in an integer() column — sums are exact and identical everywhere — formatted by the
-// app. Cost: every write path converts, and a currency with 3 decimals needs a different scale.
+// carries binary rounding (0.1 + 0.2 ≠ 0.3). Workaround pinned: integer minor units (cents) in an
+// integer() column — sums are exact and identical everywhere — formatted by the app. Cost: every write path converts, and a currency with 3 decimals needs a different scale.
 wpCase(
   "GAP DECIMAL(10,2): no decimal type — integer cents sum exactly on every engine",
   { total: "26.09", underOneDollar: { cents: 60, formatted: "0.60" }, cheapest: [[11, "0.10"], [12, "0.20"], [13, "0.30"]] },
@@ -1316,9 +1311,8 @@ wpCase(
 
 // SUPPORTED · longtext + utf8mb4: post_content round-trips multi-byte text (CJK, emoji, combining marks)
 // and finds an emoji by substring; equality is exact codepoints (precomposed "é" ≠ "e"+U+0301, as on
-// utf8mb4_bin — WordPress does not normalize). Kept under 64 KB: a longer post_content fails on MySQL
-// (text() is a 64 KB TEXT column — BUG in bugs.test.ts), and no sort on astral characters here (their
-// order differs between the reference and SQLite/MySQL/Mongo — BUG in bugs.test.ts).
+// utf8mb4_bin — WordPress does not normalize). (Over 64 KB on MySQL: wordpress-4; sorting astral
+// characters: wordpress-2 — both in bugs.test.ts.)
 wpCase(
   "SUPPORTED utf8mb4 longtext: multi-byte content round trip, emoji substring, exact codepoint equality",
   {

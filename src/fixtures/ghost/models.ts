@@ -3,9 +3,9 @@
  *
  * Source: https://github.com/TryGhost/Ghost at b7214070d59f11083ff8c1ace978f02ef12dc3eb —
  * ghost/core/server/data/schema/schema.ts (the `as const` table definitions knex-migrator builds) and
- * schema/default-settings/default-settings.json. README.md lists the query code each operation ports.
+ * schema/default-settings/default-settings.json.
  *
- * Modeling decisions (README.md has the full pattern table):
+ * Modeling decisions:
  *
  * - Every Ghost primary key is a 24-char hex ObjectId string (`id: { type: 'string', maxlength: 24 }`),
  *   minted by the application (`ObjectId().toHexString()`). It IS the record's `uuid` here — no separate
@@ -14,8 +14,8 @@
  *   the newsletter audience's `id < email.id`, `posts_tags.id` breaking `sort_order` ties). The manager
  *   gets a deterministic ObjectId generator (`objectIds()`) so ids the library mints have the same shape.
  * - Ghost ALSO has a column named `uuid` on posts, members (UNIQUE — the unsubscribe-link key),
- *   newsletters and emails. `uuid` is the library's identity field and cannot be redeclared (see GAP
- *   "identity field name" in app.test.ts and BUG ghost-3), so those columns are `ghost_uuid`.
+ *   newsletters and emails. `uuid` is the library's identity field and cannot be redeclared (GAP "column
+ *   naming" in app.test.ts), so those columns are `ghost_uuid`.
  * - Ghost's ordered many-to-many tables (`posts_tags`, `posts_authors`, `members_labels`) carry their own
  *   ObjectId and a `sort_order` payload; primary tag/author = the row with the lowest sort_order (ties
  *   broken by the pivot id). They are explicit pivot models with scalar FK columns, exactly as in the
@@ -27,9 +27,8 @@
  * - Nullable `dateTime`/`integer` columns (`published_at`, `email_open_rate`, `opened_at`, …) are plain
  *   `date()`/`integer()` that are left ABSENT for NULL and cleared with `unset()`: `date()`/`integer()`
  *   refuse `null` (GAP "nullable columns" in app.test.ts). `isNull()` matches absent on every engine.
- * - `created_at`/`updated_at` are explicit `date()` fields stamped by the application: `timestamps: true`
- *   only knows the camelCase names `createdAt`/`updatedAt` (GAP in app.test.ts). `updated_at` matters —
- *   Ghost uses it for edit-collision detection.
+ * - `created_at`/`updated_at` are explicit `date()` fields stamped by the application (`timestamps` with
+ *   custom names could manage them now). `updated_at` matters — Ghost uses it for edit-collision detection.
  * - `isIn` validations become `text({ schema: z.enum([...]) })`, so the model type is the literal union.
  * - `settings.value` is Ghost's typed-as-text value (`type` says how to read it: "true"/"false", numbers
  *   and JSON arrays/objects are all strings in the column), exactly as stored.

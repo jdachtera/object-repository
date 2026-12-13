@@ -149,9 +149,7 @@ export async function updateEntry(nc: Nextcloud, storage: number, fileid: number
 /**
  * `Cache::setExtensionValues` for an existing file: insert, or on conflict update. Ported as an upsert
  * keyed on the fileid column. The column defaults (`creation_time`/`upload_time` NOT NULL DEFAULT 0)
- * are spelled out in `setOnInsert` because the native upsert path of SQLite and Mongo does not apply
- * property defaults to the row it inserts (bug nextcloud-3) — and only for the fields `set` doesn't
- * carry, as Mongo used to reject a field named in both (nextcloud-4, fixed: `set` wins).
+ * are spelled out in `setOnInsert`, only for the fields `set` doesn't carry.
  */
 export async function setExtensionValues(nc: Nextcloud, fileid: number, values: { creation_time?: number; upload_time?: number; metadata_etag?: string }) {
   const defaults = Object.fromEntries(Object.entries({ creation_time: 0, upload_time: 0 }).filter(([k]) => !(k in values)));
@@ -255,8 +253,8 @@ export async function moveEntry(orm: RepositoryManager, nc: Nextcloud, storage: 
 
 /**
  * `Cache::remove` + `removeChildren`: walk the tree depth-first by `parent`, delete the extension rows
- * of every child, then `DELETE FROM filecache WHERE storage = ? AND parent IN (…)`. No delete-by-filter
- * exists, so each row is loaded and removed (one transaction).
+ * of every child, then `DELETE FROM filecache WHERE storage = ? AND parent IN (…)`. Each row is loaded and
+ * removed in one transaction (`removeWhere` is refused inside one on the batching engines).
  */
 export async function removeEntry(orm: RepositoryManager, nc: Nextcloud, storage: number, file: string): Promise<number[]> {
   const entry = await getEntry(nc, storage, file);
@@ -403,7 +401,7 @@ export async function moveGroupShare(nc: Nextcloud, share: ShareRow, recipient: 
   else await nc.share.patchWhere(eq("id", existing.id), { file_target: target });
 }
 
-/** `DefaultShareProvider::delete`: `WHERE id = ? [OR parent = ?]` — loaded and removed (no delete-by-filter). */
+/** `DefaultShareProvider::delete`: `WHERE id = ? [OR parent = ?]` — loaded and removed. */
 export async function deleteShare(nc: Nextcloud, share: ShareRow) {
   const where = share.share_type === ShareType.GROUP ? or(eq("id", share.id), eq("parent", share.id)) : eq("id", share.id);
   const rows = await nc.share.all().filter(where).list();

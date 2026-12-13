@@ -1,12 +1,12 @@
 /**
  * Redmine's data layer (github.com/redmine/redmine, `db/migrate/*` + `app/models/*`) ported to this ORM — a
- * realism fixture. The slice is the seventeen tables Redmine's hardest code paths run over: the issue and
+ * realism fixture. The slice is the tables Redmine's hardest code paths run over: the issue and
  * project nested sets, the polymorphic custom-value / watcher stores, journals with their property-level
  * details, the workflow/enumeration STI tables, versions with their sharing scopes, time tracking, issue
  * relations, memberships with inherited roles, users and settings. `app.test.ts` replays the application's
- * own queries against these models on every engine; see README.md for the pattern → modeling → status table.
+ * own queries against these models on every engine.
  *
- * Modeling decisions (each one a data point, not silently glossed):
+ * Modeling decisions:
  * - **Ids.** Redmine keys every row by an `integer AUTO_INCREMENT id` and orders by it (`ORDER BY id`,
  *   `journals.id DESC`, `lft`, …). The ORM keys a record by a string `uuid`: every row's uuid is its decimal
  *   id (`"42"`) and the id is ALSO kept as an `integer()` column (`id`), because a string uuid sorts "10" <
@@ -233,9 +233,8 @@ export function defineRedmineModels(orm: RepositoryManager) {
     },
     indexes: [
       // 20111201201315_add_unique_index_to_issue_relations.rb. Rails names it
-      // "index_issue_relations_on_issue_from_id_and_issue_to_id"; under that name the MySQL index is never
-      // built (its physical name exceeds 64 characters and the CREATE INDEX error is swallowed — BUG
-      // redmine-3), so the port uses a shorter one.
+      // "index_issue_relations_on_issue_from_id_and_issue_to_id"; the port uses a shorter name, so the
+      // physical name stays under MySQL's 64-character identifier limit (Rails' name is redmine-3).
       { name: "issue_relations_from_to", fields: ["issue_from_id", "issue_to_id"], unique: true },
       { name: "index_issue_relations_on_issue_to_id", fields: ["issue_to_id"] }
     ]

@@ -4,15 +4,14 @@
  *
  * Each case ports one code path of Zammad (zammad/zammad @ dbc79b82a02c2b9000096b57fb1321af11228218; the
  * Ruby file and method are named above the case) against the models in models.ts and the system in
- * seed.ts, and is labelled the way docs/QUERY_SURFACE.md does:
+ * seed.ts, and is labelled:
  *
  *   SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the reference, and
  *               where given, the reference is also held to what Zammad itself returns for the seed.
  *   GAP       — not expressible (or only with an unreasonable workaround). The test pins the workaround
  *               that does work on every engine; the comment says what is missing and what it costs.
  *
- * Bugs (expressible, but an engine or the reference is wrong) are reproduced in bugs.test.ts with
- * `it.fails`; where a case here steps around one, the comment names it (zammad-N).
+ * Bugs found while porting are regression tests in bugs.test.ts (zammad-N).
  */
 import { expect, it } from "vitest";
 import { createHash } from "node:crypto";
@@ -84,7 +83,7 @@ async function system(backend: Backend) {
 }
 
 const byNum = (a: number, b: number) => a - b;
-/** Code-unit string order (the reference's); used where Postgres' collation would disagree (zammad-1). */
+/** Code-unit string order, for sorting in the app. */
 const byStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const ms = (d: Date | null | undefined): number | null => (d ? d.getTime() : null);
 
@@ -104,9 +103,9 @@ const CATEGORY: Record<string, string[]> = {
   merged: ["merged"]
 };
 async function stateIdsByCategory(m: ZammadModels, category: string): Promise<number[]> {
-  // Zammad joins ticket_states → ticket_state_types; the relation filter `state_type.name` would be the
-  // one-liner, but it crashes pg-mem (bugs.test.ts zammad-10) — the states table is tiny (Zammad caches
-  // it), so it is read whole with the relation eager-loaded and filtered here.
+  // Zammad joins ticket_states → ticket_state_types; the relation filter `state_type.name` is the one-liner
+  // (zammad-10 in bugs.test.ts). The states table is tiny (Zammad caches it), so it is read whole with the
+  // relation eager-loaded and filtered here.
   const states = await m.states.all().filter(eq("active", true)).list();
   return states.filter((s) => CATEGORY[category]!.includes(s.state_type?.name ?? "")).map((s) => s.id).sort(byNum);
 }
@@ -125,7 +124,7 @@ async function counterNext(m: ZammadModels): Promise<number> {
   // find_or_create_by → upsert on the unique generator (the key is in setOnInsert: see zammad-11)
   await m.counters.upsert(eq("generator", "Increment"), { setOnInsert: { generator: "Increment", content: "0" } });
   for (let attempt = 0; attempt < 50; attempt++) {
-    // `select` re-reads the store (a `list()` could serve this manager's cached result — see zammad-12)
+    // `select` re-reads the store, never this manager's cached result
     const [row] = await m.counters.all().filter(eq("generator", "Increment")).select({ uuid: true, content: true });
     const next = String(Number(row!.content) + 1);
     // with_lock → compare-and-set on the string value; a lost race re-reads and retries
@@ -154,9 +153,7 @@ async function generateNumber(m: ZammadModels): Promise<string> {
 // being a string column rules out `inc()` even where it is atomic. Workaround pinned: a compare-and-set
 // conditional patch on the string + retry. Two "processes" (two managers) that both read the counter
 // before either writes: the first CAS wins, the second finds the guard failed and retries — on every
-// engine. The guard is atomic only where the backend has `patchMany` (SQL, SQLite, Mongo); on the
-// in-memory reference and IndexedDB it is read-then-write (documented), so truly concurrent callers can
-// both win there — pinned by the next case.
+// engine. The next case races two concurrent callers.
 zmCase(
   "GAP Ticket::Number::Increment.generate: string counter under with_lock → CAS retry; Ticket.exists? skip; unique number",
   {
@@ -198,10 +195,9 @@ zmCase(
   }
 );
 
-// GAP (pinned on the reference only: the result is engine-dependent by design) — without `patchMany`
-// the conditional patch is read-then-write, so two *concurrent* CAS calls through two managers both
-// "win" on the in-memory store: two tickets would get the same number (and the second create then fails
-// on the unique index). SQL/SQLite/Mongo run guard + write as one statement and hand out 15 and 16.
+// SUPPORTED — two *concurrent* CAS calls through two managers: the conditional patch is atomic (guard and
+// write in one step), so exactly one wins each round and the two processes get 15 and 16. Pinned on the
+// in-memory reference.
 it("SUPPORTED (was a GAP) Ticket::Number concurrency: the in-memory CAS is atomic (two processes get 31015 and 31016)", async () => {
   const backend = engines.reference();
   const { m } = await open(backend);
@@ -1028,9 +1024,8 @@ zmCase(
 
 // SUPPORTED — Tag::Item.recommended (LEFT OUTER JOIN tags GROUP BY id ORDER BY COUNT(tags.tag_item_id)
 // DESC, name ASC) as a `groupBy` over tags merged with the item list (unused items count 0) and ordered in
-// the app; filter_by_name (`name_downcase LIKE '%q%'` ORDER BY name). Group keys go through Number()
-// because Postgres returns them as strings (zammad-5); text ordering is done in the app because Postgres
-// orders by its collation (zammad-1). No ORDER BY an aggregate / joined column in the library.
+// the app; filter_by_name (`name_downcase LIKE '%q%'` ORDER BY name). Group keys go through Number(). No
+// ORDER BY an aggregate / joined column in the library.
 zmCase(
   "SUPPORTED Tag::Item.recommended (left join + group + order by count) and filter_by_name",
   {
@@ -1235,9 +1230,9 @@ zmCase(
 );
 
 // GAP — delete by filter. History.remove('Ticket', id) (`destroy_all`), OnlineNotification.remove /
-// remove_by_type and the cleanup job (`delete_all`) delete every row matching a condition. The library
-// has `patchWhere` but no `removeWhere`: the port lists the rows and queues a `remove()` each — one read
-// plus one delete per row instead of one `DELETE … WHERE`, and the rows travel to the app first.
+// remove_by_type and the cleanup job (`delete_all`) delete every row matching a condition. The case pins
+// the list-then-remove port — one read plus one delete per row instead of one `DELETE … WHERE`, and the
+// rows travel to the app first; `removeWhere(filter)` is the one-statement form outside a transaction.
 zmCase(
   "GAP History.remove / OnlineNotification.remove_by_type: no delete-by-filter (list + remove each)",
   { removed: 3, remaining: [[4, 2]], notificationsLeft: [[3, 2, 1]] },
@@ -1383,8 +1378,8 @@ zmCase(
 );
 
 // SUPPORTED — OnlineNotification.mark_as_seen!(object, user): list_by_object(…).where(seen: false, user:)
-// then update!(seen: true) each (Zammad updates row by row too). The set-based `patchWhere(…, { seen:
-// true })` is the natural port but throws on SQLite (zammad-7), so the port saves each loaded row.
+// then update!(seen: true) each (Zammad updates row by row too), so the port saves each loaded row. (The
+// set-based `patchWhere(…, { seen: true })` is zammad-7 in bugs.test.ts.)
 zmCase(
   "SUPPORTED OnlineNotification.mark_as_seen! / list_by_object (boolean flip, ORDER BY created_at DESC)",
   { marked: [3, 1], state: [[1, true], [2, false], [3, true], [4, false]], byObject: [4, 3, 2, 1] },
@@ -1600,9 +1595,8 @@ function toCenti(decimal: string): number {
 const fromCenti = (centi: number): string => `${Math.trunc(centi / 100)}.${String(Math.abs(centi % 100)).padStart(2, "0")}`;
 
 // GAP — no decimal type. `time_unit` is decimal(6,2) in Zammad and its total is SUM(time_unit), compared
-// with `.to_d ==`. A `float()` column gives 0.1 + 0.2 + 0.3 = 0.6000000000000001 on the reference and
-// Postgres/MySQL but 0.6 on SQLite and Mongo (compensated summation — zammad-4); a codec-backed decimal
-// is summed on runtime values by the reference and on stored values elsewhere (zammad-3). Workaround
+// with `.to_d ==`. A `float()` column carries binary rounding (zammad-4 keeps it identical across
+// engines), and a codec-backed decimal is the other option (zammad-3). Workaround
 // pinned: integer hundredths in the column, conversion from the decimal *string* in the app (a
 // `Math.round(1.005 * 100)` gives 100, not decimal(6,2)'s 101), exact integer SUM on every engine.
 zmCase(
@@ -1693,7 +1687,7 @@ zmCase(
 // SUPPORTED (below 64 KB) — a long multilingual HTML body (≈ 60,000 UTF-8 bytes, emoji and CJK, round-
 // tripped byte for byte), a 2,000-character Message-ID looked up through its MD5 (Zammad's
 // message_id_md5 + (message_id_md5, type_id) index), and check_subject's whitespace folding. Zammad accepts
-// bodies of up to 1,500,000 characters; anything over 65,535 *bytes* fails on MySQL (zammad-6).
+// bodies of up to 1,500,000 characters (over 64 KB on MySQL: zammad-6 in bugs.test.ts).
 zmCase(
   "SUPPORTED Ticket::Article long Unicode body, 2000-char Message-ID via message_id_md5, check_subject",
   { bodyChars: 40_600, bodyBytes: 60_200, roundTrip: true, byMd5: [700], subject: "Re: Grüße 👋 مرحبا 你好" },

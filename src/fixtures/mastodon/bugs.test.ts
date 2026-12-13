@@ -1,8 +1,7 @@
 /**
- * Bugs found while porting Mastodon (see README.md). Each case is a minimal reproduction, now a regression test:
- * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). Every reproduction was run once as a
- * plain `it` before the fix and failed for the reason stated in its comment. mastodon-9 is a type-level case:
- * its type assertions are checked by `pnpm run typecheck:fixtures` (tsconfig.fixtures.json, run in CI), not at runtime.
+ * Bugs found while porting Mastodon, kept as regression tests: each case asserts the correct behaviour.
+ * mastodon-9 is a type-level case, checked by `pnpm run typecheck:fixtures` (tsconfig.fixtures.json), not at
+ * runtime.
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
  * in-memory reference. Model names carry the `ma_` prefix the harness drops between cases.
@@ -49,18 +48,11 @@ async function threw(fn: () => Promise<unknown>): Promise<string | false> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-1 (high) — Mongo can't build a partial index declared `where: isNotNull(x)`.
+// mastodon-1 — Mongo builds a partial unique index declared `where: isNotNull(x)`.
 //
-// Mastodon's schema has ten-odd `WHERE x IS NOT NULL` indexes; the unique ones are what keep federation
-// idempotent: `index_statuses_on_uri` (UNIQUE uri WHERE uri IS NOT NULL — an incoming Create for a status
-// already stored must hit it), `index_conversations_on_uri`, `…_on_parent_status_id`,
-// `index_media_attachments_on_shortcode`. The literal port is `{ fields: ["uri"], unique: true, where:
-// isNotNull("uri") }`. MongoBackend.provisionIndexes compiles `where` with the query compiler, which
-// turns `isNotNull` into `{ uri: { $ne: null } }`; Mongo refuses it ("Expression not supported in partial
-// index: $not", code 67), so `orm.ready()` rejects, the index does not exist, and a duplicate URI is
-// stored. Fix: compile a partial-index `isNotNull` as `{ $exists: true }` / `{ $type: [...] }` (the
-// backend already does the latter for plain unique indexes). Workaround in models.ts: drop the `where`
-// (a plain unique index is already NULL-distinct on every engine).
+// `index_statuses_on_uri` (UNIQUE uri WHERE uri IS NOT NULL) keeps federation idempotent: an incoming Create
+// for a status already stored must hit it. The literal port is `{ fields: ["uri"], unique: true, where:
+// isNotNull("uri") }`. (models.ts drops the `where`: a plain unique index is already NULL-distinct.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-1: Mongo builds a `where: isNotNull(uri)` partial unique index (statuses.uri), and refuses a duplicate uri", async () => {
@@ -83,24 +75,16 @@ it("mastodon-1: Mongo builds a `where: isNotNull(uri)` partial unique index (sta
     statuses.save(statuses.createInstance({ uuid: "4", uri: "https://remote.example/statuses/1" }));
     await statuses.persist();
   });
-  // Observed: provisioned = "Error in specification { name: \"index_statuses_on_uri\" … $not", duplicate = false
   expect({ provisioned, duplicateRejected: duplicate !== false }).toEqual({ provisioned: "ok", duplicateRejected: true });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-2 (medium) — Mongo enforces a unique index over an array field per *element*.
+// mastodon-2 — a unique index over an array field compares the whole array, or is refused.
 //
-// `index_unique_conversations` is UNIQUE (account_id, conversation_id, participant_account_ids) — the
-// direct-message inbox keeps one row per distinct participant set in a conversation (AccountConversation
-// .add_status). On Mongo an index over an array field is multikey: uniqueness applies to each element, so
-// alice's second group in the same conversation ([bob, frank] after [bob, carol]) collides on "bob" and is
-// refused. Every other engine (and the reference) compares the whole array. Workaround in models.ts: a
-// `participant_key` text column carries the unique key.
-// FIXED (C36), as decided for this cluster: Mongo has no index over a whole array, so MongoBackend
-// refuses a unique index over an `array()` field at define() — ready() rejects naming the field and the
-// workaround, and the model's writes fail with it — instead of enforcing it per element. Every other
-// engine compares the whole array. The contract is now: whole-array uniqueness, or a loud refusal; the
-// second participant set is never refused for sharing one id.
+// `index_unique_conversations` is UNIQUE (account_id, conversation_id, participant_account_ids): one row per
+// distinct participant set. Mongo can't index a whole array (its array indexes are per element), so it refuses
+// the declaration at define(); every other engine compares the whole array. A second participant set that
+// shares one id must never be refused. (models.ts uses a `participant_key` text column.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-2: Mongo refuses a unique index over an array at define(), never a second participant set that shares one id", async () => {
@@ -140,15 +124,10 @@ it("mastodon-2: Mongo refuses a unique index over an array at define(), never a 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-3 (medium) — `eq(arrayField, [...])` (whole-array equality) disagrees across engines.
+// mastodon-3 — `eq(arrayField, [...])` (whole-array equality) gives the same answer on every engine.
 //
 // AccountConversation.add_status looks its row up with `find_or_initialize_by(…, participant_account_ids:
-// [sorted ids])` — equality on a `bigint[]` column. Ported as `eq("participant_account_ids", ids)`:
-// SQLite (JSON text equality) and Mongo (exact array match) find the row; the reference compares with
-// `===` (object identity), so it — and IndexedDB, pg-mem, Postgres and MySQL with it — never matches. A
-// model that works on SQLite silently creates a duplicate conversation row per message elsewhere.
-// docs/QUERY_SURFACE.md lists "array-value exact match" as open; the bug is that engines answer it
-// differently instead of one answer (or a refusal) everywhere.
+// [sorted ids])` — equality on a `bigint[]` column.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
@@ -162,26 +141,17 @@ for (const name of ["SQLite", "Mongo"]) {
       await inbox.persist();
       return inbox.all().filter(eq("participant_account_ids", [sid(2), sid(3)])).listUuids();
     });
-    // reference: []; SQLite and Mongo: ["1"]
     expect(result).toEqual(reference);
   });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-4 (medium) — `cmp(x, "=", null)` inside a value expression disagrees across engines.
+// mastodon-4 — `cmp(x, "=", null)` inside a value expression agrees across engines, for explicit nulls and
+// absent fields alike.
 //
-// Account::Counters writes `last_status_at = GREATEST(account_stats.last_status_at, ?)`; the natural port
-// of GREATEST over a NULL-able column is `cond(cmp(field("last_status_at"), "=", null), t, …)` in a
-// `patch`. The reference evaluates `null === null` → true for both an explicit null and an absent field.
-// SQLite compiles `(last_status_at = ?)` with a NULL parameter → SQL NULL → false for both; Mongo compiles
-// `$eq: ["$last_status_at", null]` → true for an explicit null but false for a missing field. A new
-// account's first post leaves last_status_at NULL on SQLite (and on Mongo for rows that never had the
-// field). Postgres/MySQL/IndexedDB/pg-mem agree with the reference. Workaround in services.ts:
-// `cmp(coalesce(field, 0), "<", t)`.
-// FIXED (C29): SQLite, Mongo and the columnar SQL compilers now compare a null or missing operand as the
-// reference does (`=`/`<=`/`>=` hold for two nulls, `!=` is the negation, `<`/`>` are false), in
-// patches, `expr` filters and aggregates alike. (This case also runs in JS now: `nullable()` carries a
-// schema of its own, so a computed patch into it is read, computed and checked on every engine — C43.)
+// Account::Counters writes `last_status_at = GREATEST(account_stats.last_status_at, ?)`; the natural port of
+// GREATEST over a NULL-able column is `cond(cmp(field("last_status_at"), "=", null), t, …)` in a `patch`.
+// (services.ts uses `cmp(coalesce(field, 0), "<", t)`.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 for (const name of ["SQLite", "Mongo"]) {
@@ -199,19 +169,16 @@ for (const name of ["SQLite", "Mongo"]) {
       }
       return [(await stats.get("explicit-null"))!.last_status_at, (await stats.get("absent"))!.last_status_at];
     });
-    // reference: [T0, T0]; SQLite: [null, null]; Mongo: [T0, undefined] (the absent field stays absent)
     expect(result).toEqual(reference);
   });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-5 (high) — SQLite can't bind a boolean in `patch` / `patchWhere` / a conditional patch.
+// mastodon-5 — SQLite binds a boolean in `patch` / `patchWhere` / a conditional patch.
 //
-// Same defect as zammad-7 / osticket-6, since fixed. Mastodon flips booleans set-wise all the time:
-// ProcessStatusUpdateService `mentions.where.not(account_id: …).update_all(silent: true)`,
-// Trends::StatusBatch `statuses.update_all(trendable: true)`, AccountConversation `unread`, a tag review
-// (`listable: false`), `Follow#notify`. On SQLite each throws "Provided value cannot be bound to SQLite
-// parameter N"; save() binds them as 0/1 and works.
+// Mastodon flips booleans set-wise all the time: ProcessStatusUpdateService
+// `mentions.where.not(account_id: …).update_all(silent: true)`, Trends::StatusBatch `update_all(trendable: true)`,
+// AccountConversation `unread`.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) write booleans (mentions update_all(silent: true))", async () => {
@@ -226,19 +193,15 @@ it("mastodon-5: SQLite patchWhere({ silent: true }) / patch({ unread }) write bo
     patch: await threw(() => mentions.patch("1", { silent: true })),
     guarded: await threw(() => mentions.patch("1", { silent: false }, { where: eq("account_id", sid(2)) }))
   };
-  // Observed: each is "Provided value cannot be bound to SQLite parameter 1." (or 3 for the guarded one)
   expect(errors).toEqual({ patchWhere: false, patch: false, guarded: false });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-6 (high for this app) — the documented BigInt route can't be filtered on Postgres/MySQL.
+// mastodon-6 — a `scalar()` BigInt-as-text column can be filtered on Postgres/MySQL.
 //
-// factories.ts recommends `scalar()` for "a BigInt stored as text" — exactly what a snowflake id needs.
-// The SQL backends store a `scalar` column JSON-encoded (`"0117…"` with quotes, dialect.ts encodeValue)
-// but bind a filter's comparand raw, so `eq("id", "0117…")` matches nothing on Postgres, MySQL and
-// pg-mem, and `lt("id", max_id)` compares against the quote character (every row is "less"), so
-// paginate_by_max_id returns the wrong page. The reference, SQLite, IndexedDB and Mongo answer correctly.
-// Same defect as zammad-9, since fixed. Workaround in models.ts: padded ids in a plain `text()`.
+// `scalar()` is the documented way to store "a BigInt as text" — what a snowflake id needs. The SQL backends
+// store it JSON-encoded, so `eq` and `lt` (Status.find, paginate_by_max_id) must compare the encoded operand.
+// (models.ts uses padded ids in a plain `text()`.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 const bigintId = () =>
@@ -268,19 +231,15 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
         roundTrip: (await statuses.get(String(ids[0])))!.id === ids[0]
       };
     });
-    // reference: find [ids[1]], olderThanNewest [ids[1], ids[0]]; Postgres/MySQL: find [], olderThanNewest all three
     expect(result).toEqual(reference);
   });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-7 (low — test engine) — pg-mem returns one row per repeated value of an IN list.
+// mastodon-7 (test engine) — pg-mem returns each row once for an IN list with repeated values.
 //
 // Mastodon's semi-joins are built from `pluck`ed ids, which repeat: `Account.where(id:
-// statuses.map(&:account_id))` (TagServersMeasure, the status preloader, relationship presenters). On
-// pg-mem `uuid IN ('a','a','b','a')` yields `a` three times — in `list()`, `count()` and every aggregate
-// (a domain count of 6 for 3 accounts). Live Postgres and every other engine return each row once. The
-// library could deduplicate IN lists before binding (also fewer parameters). Workaround: dedupe in the app.
+// statuses.map(&:account_id))` (TagServersMeasure, the status preloader).
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-7: pg-mem returns each row once for repeated IN values (Account.where(id: statuses.map(&:account_id)))", async () => {
@@ -294,18 +253,14 @@ it("mastodon-7: pg-mem returns each row once for repeated IN values (Account.whe
     const q = accounts.all().filter(inList("id", authorIds));
     return { listed: (await q.list()).length, count: await q.count(), agg: await q.aggregate((a) => ({ accounts: a.count(), servers: a.countDistinct("domain") })) };
   });
-  // reference: { listed: 3, count: 3, agg: { accounts: 3, servers: 2 } }; pg-mem: 5 / 5 / 5
   expect(result).toEqual(reference);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-8 (high) — MySQL rejects a status text over 64 KB.
+// mastodon-8 — MySQL stores a status text over 64 KB.
 //
-// `statuses.text` and `accounts.note` are Postgres `text` (1 GB). StatusLengthValidator caps *local*
-// posts at 500 characters, but ActivityPub::Activity::Create stores remote content as received — long-form
-// servers (WriteFreely, Pleroma/Akkoma with raised limits, Lemmy posts) federate articles well past 64 KB
-// of HTML. `text()` is a MySQL TEXT column (65,535 bytes), so the insert fails with "Data too long for
-// column 'text'" and the status is dropped. Same defect as zammad-6 / osticket-7, since fixed.
+// StatusLengthValidator caps local posts, but ActivityPub::Activity::Create stores remote content as received;
+// long-form servers (WriteFreely, Lemmy) federate articles well past 64 KB of HTML.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-8: MySQL stores a federated status whose text is over 64 KB", async () => {
@@ -318,29 +273,20 @@ it("mastodon-8: MySQL stores a federated status whose text is over 64 KB", async
     statuses.save(statuses.createInstance({ uuid: "1", text: article }));
     await statuses.persist();
   });
-  // Observed: "Data too long for column 'text' at row 1"
   expect(failure).toBe(false);
   expect((await statuses.get("1"))!.text).toBe(article);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-9 (low — typing) — `Model<typeof repo>` is `never` for a repository defined with
-// `softDelete` or `timestamps`, and (9b) a renamed soft-delete marker is still typed `deletedAt`.
-//
-// The README names `Model<>` as the way to name a model's type. `define()` returns
-// `Repository<P & SoftDeleteProperties>` / `Repository<P & TimestampProperties>` for those options, and
-// `Model<R> = R extends Repository<infer P> ? … : never` fails to infer through the intersection, so the
-// type of every Mastodon status (soft-deleted via `deleted_at`) is `never`. And `softDelete: { field:
-// "deleted_at" }` stores and reads the marker as `deleted_at` while `SoftDeleteProperties` types it as
-// `deletedAt` (which is always undefined at runtime). Mastodon's Discard column is `deleted_at`, like
-// every Rails column. models.ts works around both (`RowOf<>` from `get()`, a `deletedAt(row)` accessor).
-// Fixed: the case assigns to the fixed types, so `pnpm run typecheck:fixtures` fails if they regress.
+// mastodon-9 (typing) — `Model<typeof repo>` is the row type for a repository defined with `softDelete` or
+// `timestamps`, and (9b) a renamed soft-delete marker is typed under its configured name (`deleted_at`).
+// The case assigns to those types, so `pnpm run typecheck:fixtures` fails if they regress.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-9 (type-level): Model<> of a softDelete repository is its row type, and a renamed marker is typed under its configured name", async () => {
   const orm = new RepositoryManager();
   const statuses = orm.define({ name: "ma_bug9_statuses", softDelete: { field: "deleted_at" }, properties: { text: text() } });
-  // mastodon-9 (fixed): Model<typeof statuses> is the row type, its marker under the configured name
+  // mastodon-9: Model<typeof statuses> is the row type, its marker under the configured name
   const typed: Model<typeof statuses> = { uuid: "1", text: "hello", deleted_at: null };
   void typed;
   const row = statuses.createInstance({ uuid: "1", text: "hello" });
@@ -349,23 +295,18 @@ it("mastodon-9 (type-level): Model<> of a softDelete repository is its row type,
   statuses.remove(row);
   await statuses.persist();
   const [discarded] = await statuses.all().includeDeleted().list();
-  // mastodon-9b (fixed): the marker is stored, read and typed as `deleted_at`
+  // mastodon-9b: the marker is stored, read and typed as `deleted_at`
   const marker: Date | null = discarded!.deleted_at;
   expect(marker).toBeInstanceOf(Date);
   expect("deletedAt" in discarded!).toBe(false);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-10 (high) — Mongo keeps part of a transaction that failed on a unique key.
+// mastodon-10 — Mongo rolls back a transaction that failed on a unique key.
 //
-// ActivityPub::Activity::Create#process_status writes the status, its mentions and tags in one
-// `ApplicationRecord.transaction`; when the status's URI already exists (two deliveries of the same
-// Create racing — routine in federation), the unique index raises and nothing may remain. On Mongo the
-// manager's write-batching flushes model by model without a session transaction: the conversation
-// (written before the status) is stored, the status is refused, and the conversation is left as an orphan
-// whose `parent_status_id` points at a status that doesn't exist (the next status that tries to start a
-// conversation with that parent then collides with it). Every other engine stores nothing. Same defect as
-// zammad-14 / osticket-3, since fixed.
+// ActivityPub::Activity::Create#process_status writes the conversation, status and mentions in one
+// transaction; when the status's URI already exists (two deliveries of the same Create racing — routine in
+// federation), nothing may remain, in particular no orphan conversation.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-10: Mongo rolls back the conversation of a Create whose status hit the unique URI (transaction is atomic)", async () => {
@@ -396,19 +337,15 @@ it("mastodon-10: Mongo rolls back the conversation of a Create whose status hit 
       status: (await m.statuses.all().filter(eq("id", statusId)).count())
     };
   });
-  // reference: { failed: true, mentionsAdded: 0, conversationsAdded: 0, status: 0 }; Mongo: conversationsAdded 1
   expect(mongo).toEqual(reference);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// mastodon-11 (medium) — a write refused by the store stays readable through `get()`.
+// mastodon-11 — a write refused by the store is not readable through `get()`.
 //
 // FavouriteService does `Favourite.find_by(...)` then `create!`; two requests racing past the find both
-// insert, and `index_favourites_on_account_id_and_status_id` refuses the second (Tag.find_or_create_by_names
-// rescues the same RecordNotUnique). After the refused `save()` + `persist()`, the repository's identity
-// map still holds the new instance: `get(uuid)` returns a favourite that does not exist, while a query
-// for the same uuid returns nothing. `create()`/`queueCreate()` evict their instance on failure
-// (`evictPendingCreates`); `save()` does not. Shown on the reference — every engine behaves the same.
+// insert, and the unique index refuses the second. After the refused `save()` + `persist()`, `get(uuid)` must
+// return null, as a query does. Shown on the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 it("mastodon-11: after a refused insert (duplicate favourite), get(uuid) no longer returns the phantom instance", async () => {
@@ -426,6 +363,5 @@ it("mastodon-11: after a refused insert (duplicate favourite), get(uuid) no long
   });
   expect(refused).not.toBe(false);
   expect(await favourites.all().filter(eq("uuid", sid(2))).count()).toBe(0);
-  // Observed: the phantom `{ uuid: "…2", account_id: "…10", status_id: "…20" }`
   expect(await favourites.get(sid(2))).toBeNull();
 });

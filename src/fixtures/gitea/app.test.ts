@@ -2,15 +2,14 @@
  * Gitea's queries, replayed on every engine (reference, SQLite, IndexedDB, pg-mem, Postgres, MySQL 8, Mongo).
  * Each case ports a real code path from go-gitea/gitea (the Go function is named in its title and comment)
  * against the models in models.ts, the instance in seed.ts and the ported functions in services.ts, and is
- * labelled like docs/QUERY_SURFACE.md:
+ * labelled:
  *
  * - SUPPORTED — expressible with the public API; `onEveryEngine` holds every engine to the reference, and the
  *   scenario also asserts the answer Gitea itself gives for the seed.
  * - GAP — not expressible (or only with a workaround). The test pins the workaround that DOES work, so the
  *   fixture still exercises the library, and the comment says what is missing and what it costs.
  *
- * Bugs found while porting live in bugs.test.ts as `it.fails` (gitea-N); where the natural port hit one, the
- * comment here names it and the case uses the formulation that works.
+ * Bugs found while porting are regression tests in bugs.test.ts (gitea-N).
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -76,8 +75,7 @@ const engines = useEngines("gt_");
 async function site(backend: Backend): Promise<{ orm: RepositoryManager; m: GiteaModels }> {
   const orm = new RepositoryManager({ backend });
   const m = defineGiteaModels(orm);
-  // Settle provisioning before seeding, so a failed index build shows up here (every engine's writes wait
-  // for their model's indexes anyway; Mongo's didn't before redmine-4 was fixed).
+  // Settle provisioning before seeding, so a failed index build shows up here (writes wait for it anyway).
   await orm.ready();
   await seedGitea(m);
   return { orm, m };
@@ -393,8 +391,8 @@ describe("gitea", () => {
   // RETURNING max_index" (Postgres) / "UPDATE … SET max_index = max_index + 1" under the row lock + SELECT
   // (MySQL/SQLite) inside the issue's transaction. The ORM has no atomic increment-and-return and no row lock:
   // inside `orm.transaction` the increment is refused on the batching engines (it would commit immediately),
-  // and outside one a `patch(inc(1))` returns a RE-READ, so concurrent allocators are handed the same number (and
-  // on the read-modify-write engines the increments themselves are lost). The UNIQUE(repo_id, index) key is
+  // and outside one a `patch(inc(1))` returns a re-read, so concurrent allocators can be handed the same number
+  // (every increment lands, but there is no increment-and-return). The UNIQUE(repo_id, index) key is
   // what keeps the data correct: of two requests that read the same counter, the second insert is refused —
   // Gitea would have serialized them instead. Pinned below on every engine (the stale second request is refused)
   // and per engine for the racing increments.
@@ -491,8 +489,7 @@ describe("gitea", () => {
   // a correlated `(SELECT count(*) FROM issue_label WHERE issue_id = issue.id AND label_id IN (…)) = N`, excluded
   // labels `… = 0`, and "no label" `issue.id NOT IN (SELECT issue_id FROM issue_label)`: each is a query on
   // issue_label (a pushed-down `groupBy` count per issue, the `= N` check in JS — no HAVING) feeding an IN/NOT IN.
-  // CountIssuesByRepo is `GROUP BY repo_id` (keys pass through Number(): Postgres returns them as strings,
-  // wordpress-6).
+  // CountIssuesByRepo is `GROUP BY repo_id` (keys pass through Number()).
   onEveryEngine(engines, "label filters (all-of / exclude / no label) + GetIssueStats + CountIssuesByRepo", async (backend) => {
     const { m } = await site(backend);
     const list = async (labelIds: number[]) => ids(await findIssues(m, { repoIds: [2], labelIds, sortType: "oldest" }));
@@ -521,9 +518,9 @@ describe("gitea", () => {
   // = 0 AND (milestone.deadline_unix = 0 OR milestone.deadline_unix IS NULL) THEN 253370764800 WHEN … END`: an
   // ORDER BY over a computed expression of two tables (and the LEFT JOIN's NULL for "no milestone" is distinct
   // from a milestone with deadline 0). There is no ORDER BY expression and no join. Workaround: load the
-  // candidates and their milestones (inList), compute the CASE key in JS, sort and page in JS — the page can no
-  // longer be cut in the database. (Projecting the key with `select({ key: cond(…) })` would at least compute it
-  // in the store, but select() drops the fields a cond/switch reads: gitea-1.)
+  // candidates and their milestones (inList), compute the CASE key in JS, sort and page in JS — the page can't
+  // be cut in the database. (`select({ key: cond(…) })` can compute the key in the store, see gitea-1, but not
+  // sort by it.)
   onEveryEngine(engines, "GAP: nearduedate / farduedate — ORDER BY CASE over issue ⟕ milestone, computed in JS", async (backend) => {
     const { m } = await site(backend);
     const candidates = await m.issues.all().filter(await issueConditions(m, { repoIds: [2], isClosed: false, isPull: false })).list();
@@ -613,7 +610,7 @@ describe("gitea", () => {
   // PullRequest.SetMerged (merge = close with a MergePull comment): label counters, milestone counters and
   // completeness, the repo's num_closed_issues / num_closed_pulls, the timeline comment — one transaction each.
   // Gitea's guarded `UPDATE … WHERE is_closed = ?` (ErrIssueAlreadyChanged) is a read-check here: a guarded
-  // patch is refused in a batching transaction, and a boolean patch throws on SQLite (gitea-6). Finally the
+  // patch is refused in a batching transaction. Finally the
   // recount queries (Gitea's `SET n = (SELECT COUNT(*) …)`) are re-run and must agree with the stored counters.
   onEveryEngine(engines, "close / reopen / merge: counters on labels, milestone, repo + timeline comment (tx)", async (backend) => {
     const { orm, m } = await site(backend);
@@ -722,7 +719,7 @@ describe("gitea", () => {
   // Gitea computes completeness in SQL: `CASE WHEN is_closed AND num_issues = 0 THEN 100 ELSE
   // 100*num_closed_issues/(CASE WHEN num_issues > 0 THEN num_issues ELSE 1 END) END` with INTEGER division
   // (2 of 3 → 66). The value-expression port of that statement is gitea-2 (`div` is float division, so 66.67 is
-  // refused for the integer column on every engine); here the counts are two count() queries and the
+  // refused for the integer column); here the counts are two count() queries and the
   // percentage is computed in JS (Math.trunc) and written as a literal.
   onEveryEngine(engines, "UpdateMilestoneCounters (integer completeness) + ChangeMilestoneStatus (tx, guarded)", async (backend) => {
     const { orm, m } = await site(backend);
@@ -838,7 +835,7 @@ describe("gitea", () => {
   // SUPPORTED — issues_model.NewIssueLabel with an exclusive scope (RemoveDuplicateExclusiveIssueLabels: adding
   // "priority/low" removes "priority/high"), HasIssueLabel (adding twice is a no-op), the repo/org validity check,
   // and deleteLabel's cascade (`DELETE FROM issue_label WHERE label_id = ?`, `DELETE FROM comment WHERE label_id
-  // = ?` — no delete-by-filter: loaded rows removed one by one inside the transaction).
+  // = ?` — loaded rows removed one by one inside the transaction).
   onEveryEngine(engines, "NewIssueLabel (exclusive scope swap, idempotent, validity) + DeleteLabel cascade (tx)", async (backend) => {
     const { orm, m } = await site(backend);
     const outcomes = [
@@ -999,7 +996,7 @@ describe("gitea", () => {
   // repository/milestone through `INNER JOIN issue` → a semi-join, created_unix range), GetIssueTotalTrackedTime
   // split by issue.is_closed, MilestoneList.LoadTotalTrackedTimes (`GROUP BY milestone_id` across the join →
   // grouped by issue, folded per milestone), and DeleteIssueUserTimes → deleteTimes (`UPDATE tracked_time SET
-  // deleted = true` — a soft delete; its natural `patchWhere` port throws on SQLite: gitea-6).
+  // deleted = true` — a soft delete, ported as load + save).
   onEveryEngine(engines, "tracked time: SUM with soft-delete flag, join filters, date range, milestone totals, deleteTimes", async (backend) => {
     const { m } = await site(backend);
     const sums = {
@@ -1032,10 +1029,9 @@ describe("gitea", () => {
 
   // GAP — activities.getUserHeatmapData groups the feed into 15-minute buckets with integer division
   // (`created_unix / 900 * 900`, MySQL `DIV`). There is no integer division / FLOOR: `div` is float division by
-  // design, and the `sub(x, mod(x, 900))` formulation pushes down on SQLite/Mongo but fails on pg-mem (no
-  // trunc(): osticket-9) and comes back as STRING keys on Postgres and MySQL (gitea-5). Workaround pinned here:
-  // GROUP BY the exact second (pushed down, keys via Number()) and fold into buckets in JS — as many groups as
-  // distinct seconds cross the wire instead of ≤ 35,000 buckets.
+  // design. `groupByExpr(sub(x, mod(x, 900)))` gives the buckets on every engine (gitea-5); the workaround pinned
+  // here is GROUP BY the exact second (pushed down, keys via Number()) and a fold into buckets in JS — as many
+  // groups as distinct seconds cross the wire instead of ≤ 35,000 buckets.
   onEveryEngine(engines, "GAP: heatmap 15-minute buckets — GROUP BY second + JS fold (no integer division)", async (backend) => {
     const { m } = await site(backend);
     const heatmap = await getUserHeatmapData(m, 3, NOW);
@@ -1054,9 +1050,9 @@ describe("gitea", () => {
 
   // SUPPORTED (< 64 KB) — issue.content / comment.content are LONGTEXT in Gitea: a 20,700-character CJK body
   // (62 KB of UTF-8), emoji (surrogate pairs), RTL text, combining marks and a ZWJ sequence round-trip on every
-  // engine. Above 64 KB MySQL refuses the write (gitea-4: `text()` is TEXT). A NUL byte is replaced by Gitea itself
+  // engine (bodies over 64 KB on MySQL: gitea-4). A NUL byte is replaced by Gitea itself
   // (sanitizeDatabaseStringContent, because "postgresql doesn't like \x00") — so newIssue does the same; a raw
-  // NUL is refused by Postgres only (gitea-3).
+  // NUL is refused by `text()` (gitea-3).
   onEveryEngine(engines, "Unicode + 60 KB issue body round-trip; Gitea's NUL sanitizer", async (backend) => {
     const { orm, m } = await site(backend);
     const body = "漢字かなカナ한국어".repeat(2_300) + "\n🧑‍💻 👍🏽 é (é) مرحبا بالعالم שלום";
@@ -1073,7 +1069,7 @@ describe("gitea", () => {
   // SUPPORTED — Gitea's ids are int64 AUTO_INCREMENT; ids up to Number.MAX_SAFE_INTEGER (2^53 − 1) store, compare,
   // sort, IN-match and aggregate exactly on every engine (`integer()` is BIGINT on Postgres/MySQL). Beyond 2^53 a
   // JS number cannot hold an int64 at all; Gitea never gets there (ids are sequential), so a BigInt id is not
-  // needed for this application (the scalar()+BigInt route is broken on Postgres/MySQL anyway: mastodon-6).
+  // needed for this application.
   onEveryEngine(engines, "ids at the 2^53 − 1 edge: store, filter, sort, IN, max", async (backend) => {
     const { m } = await site(backend);
     const big = Number.MAX_SAFE_INTEGER;

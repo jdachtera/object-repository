@@ -1,11 +1,10 @@
 /**
- * Bugs found while porting WordPress (see README.md). Each is a minimal reproduction, now a regression test:
- * it asserts the CORRECT behaviour as a plain `it` (the bugs are fixed). Engine-specific bugs open that engine
- * directly and hold it to the reference (or, where the reference itself is wrong, to the documented semantics).
+ * Bugs found while porting WordPress, kept as regression tests: each case asserts the correct behaviour.
+ * Engine-specific cases open that engine directly and hold it to the reference (or, where noted, to the
+ * documented semantics).
  *
- * The two type-level cases at the bottom assign to the fixed types, so `pnpm run typecheck:fixtures`
- * (tsconfig.fixtures.json, run in CI) fails if the types regress; the repo's own tsconfig does not include
- * src/fixtures.
+ * The two type-level cases at the bottom are checked by `pnpm run typecheck:fixtures`
+ * (tsconfig.fixtures.json), not at runtime.
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -57,14 +56,10 @@ const outcome = async (write: () => Promise<unknown>) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-1 · Live Postgres orders and compares text by the database's collation.
-// get_terms( orderby 'name' ), get_pages( sort_column 'post_title' ) and any keyset cursor over a title
-// depend on ORDER BY / > over text. The reference compares JS strings (UTF-16 code units, case- and
-// space-sensitive), and ARCHITECTURE.md §11 says the reference "pins down ordering / null-ordering /
-// collation precisely, so every backend's results match exactly". The SQL Postgres emits has no COLLATE,
-// so on a database created with lc_collate en_US.utf8 (the official image's default) ORDER BY is
-// linguistic ("about us" after "aboutface", "apple" before "Banana") and `gt("name", "B")` drops "apple".
-// pg-mem, SQLite, MySQL (utf8mb4_bin), IndexedDB and Mongo all agree with the reference.
+// wordpress-1 · Live Postgres orders and compares text in code-point order, as the reference does, whatever
+// the database collation. get_terms( orderby 'name' ), get_pages( sort_column 'post_title' ) and any keyset
+// cursor over a title depend on ORDER BY / > over text: "about us" before "aboutface", "Banana" before
+// "apple", and `gt("name", "B")` keeps "apple".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("live Postgres sorts and range-compares text in the reference (code point) order [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
@@ -81,11 +76,9 @@ it("live Postgres sorts and range-compares text in the reference (code point) or
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-2 · Astral-plane characters sort in a different order on the reference than on SQLite,
-// MySQL and Mongo. Titles and term names on WordPress sites are full of emoji, and Japanese sites use
-// halfwidth katakana (U+FF61–U+FF9F). The reference compares UTF-16 code units, so "😀" (surrogates
-// D83D DE00) sorts BEFORE "ｱ" (U+FF71); SQLite (memcmp of UTF-8), MySQL utf8mb4_bin and Mongo (binary
-// UTF-8) compare code points, so "😀" (U+1F600) sorts AFTER it. IndexedDB and Postgres match the reference.
+// wordpress-2 · Astral-plane characters sort by code point on every engine. Titles and term names are full
+// of emoji, and Japanese sites use halfwidth katakana (U+FF61–U+FF9F): "😀" (U+1F600) sorts after "ｱ"
+// (U+FF71), although its UTF-16 surrogates would sort first.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
   it(`emoji vs U+E000–U+FFFF characters sort by code point, as on the reference [${name}]`, async (ctx) => {
@@ -101,11 +94,9 @@ for (const name of ["SQLite", "MySQL", "Mongo"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-3 · MySQL ignores trailing spaces in `=`, IN and UNIQUE (utf8mb4_bin is a PAD SPACE
-// collation). A meta_query `'value' => 'blue'` matches a stored "blue " on MySQL only, NOT IN drops it,
-// and an option named "widget_text " cannot be added next to "widget_text". The tables are created
-// `COLLATE=utf8mb4_bin` precisely so comparisons match the reference's `===` (dialect.ts createTable);
-// a NO PAD binary collation (utf8mb4_0900_bin) would.
+// wordpress-3 · MySQL keeps trailing spaces significant in `=`, IN and UNIQUE, as every other engine does.
+// A meta_query `'value' => 'blue'` must not match a stored "blue ", and an option named "widget_text " can be
+// added next to "widget_text".
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("MySQL does not treat 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique indexes [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
@@ -124,11 +115,8 @@ it("MySQL does not treat 'blue' = 'blue ' (PAD SPACE) in eq/IN/NOT IN and unique
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-4 · `text()` is a MySQL TEXT column, capped at 65,535 bytes. post_content is LONGTEXT in
-// WordPress; block-editor pages with inline SVG / base64 images or page-builder markup routinely exceed
-// 64 KB, and every other engine stores them. dialect.ts maps text → "text" with the comment "no length
-// cap → never truncates long strings", and the README says MySQL TEXT columns fix "varchar(255)
-// truncation"; `text({ length })` is advisory and ignored. MySQL strict mode rejects the row.
+// wordpress-4 · MySQL `text()` holds more than 64 KB. post_content is LONGTEXT in WordPress; block-editor
+// pages with inline SVG or page-builder markup routinely exceed 64 KB.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("a post_content over 64 KB is stored by MySQL [MySQL]", async (ctx) => {
   await agrees("MySQL", () => ctx.skip(), async (backend) => {
@@ -141,13 +129,9 @@ it("a post_content over 64 KB is stored by MySQL [MySQL]", async (ctx) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-5 · `upsert()` drops a caller-chosen uuid in `setOnInsert` on the engines with a native
-// upsert. The README invites deterministic uuids, and a WordPress port keys rows by their id (or an
-// option by its name): `upsert(eq("option_name", n), { setOnInsert: { uuid: n, … } })`. The reference
-// (read-then-write through createInstance) keeps the uuid; SQLite and Mongo take Repository.upsert's
-// native path, whose encodeFields() drops `uuid` (not a declared property) and then overwrites it with
-// generateId() (Repository.ts, `encodedInsert.uuid = this.generateId()`), so the row gets a random id
-// and a later `get(n)` finds nothing.
+// wordpress-5 · `upsert()` keeps a caller-chosen uuid given in `setOnInsert` on the engines with a native
+// upsert. A WordPress port keys rows by their id or an option by its name:
+// `upsert(eq("option_name", n), { setOnInsert: { uuid: n, … } })`, then `get(n)`.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
   it(`upsert() honours the uuid given in setOnInsert on native-upsert engines [${name}]`, async (ctx) => {
@@ -163,11 +147,9 @@ for (const name of ["SQLite", "Mongo"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-6 · GROUP BY keys come back undecoded from the SQL engines: an integer() key is a STRING
-// on Postgres (node-postgres returns bigint as text) and a boolean() key is 1/0 on MySQL (tinyint).
-// get_pending_comments_num() groups by comment_post_ID and indexes the result by post id; the port's
-// `map.get(postId)` silently misses on Postgres (app.test.ts coerces with Number() for this reason).
-// Cause: SqlBackend.aggregate() returns `row["g<i>"]` as-is, while query rows go through decodeValue().
+// wordpress-6 · GROUP BY keys come back decoded from the SQL engines: an integer() key as a number on
+// Postgres, a boolean() key as a boolean on MySQL. get_pending_comments_num() groups by comment_post_ID and
+// indexes the result by post id.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("groupBy over an integer() column returns number keys [Postgres]", async (ctx) => {
   await agrees("Postgres", () => ctx.skip(), async (backend) => {
@@ -194,16 +176,9 @@ it("groupBy over a boolean() column returns boolean keys [MySQL]", async (ctx) =
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-7 · groupBy over a relationToOne field disagrees on every engine. The natural port of
-// comments.comment_post_ID is `post: relationToOne(wp_posts)`, and get_pending_comments_num() groups by
-// it. The reference (and IndexedDB) reduce in memory over hydrated instances, so the key is the related
-// Post OBJECT; SQLite and Mongo push down and key by the stored uuid STRING; Postgres, pg-mem and MySQL
-// push down a GROUP BY on a column that does not exist (the relation lives in the `_extra` JSON) and
-// throw. The typed result says `key: T["post"]` (an object).
-// Decided: the key is the related record's uuid on every engine (QueryCollection.groupBy, typed
-// `GroupKey`), so each engine is held to that, the reference included.
-// FIXED: the reference and IndexedDB reduce the stored rows (C9) and the Repository decodes a relation
-// key to its uuid (C10); the SQL engines group on the relation's JSON value in `_extra` (`jsonKey`).
+// wordpress-7 · groupBy over a relationToOne field gives the same key on every engine: the related record's
+// uuid (typed `GroupKey`). The natural port of comments.comment_post_ID is `post: relationToOne(wp_posts)`,
+// and get_pending_comments_num() groups by it.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const groupByRelation: Scenario = async (backend) => {
   const orm = new RepositoryManager({ backend });
@@ -236,12 +211,9 @@ for (const name of ["reference", "SQLite", "IndexedDB", "Postgres (pg-mem)", "Po
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-8 · A unique index that includes a relationToOne field is silently not built on Postgres
-// and MySQL. term_taxonomy's UNIQUE KEY term_id_taxonomy (term_id, taxonomy) — with term_id ported as
-// `term: relationToOne(wp_terms)` — is enforced by the reference, SQLite, IndexedDB and Mongo, but
-// SqlBackend.provision() skips "an index over a field with no column" (the relation lives in `_extra`)
-// without a word, and also swallows every CREATE INDEX error (`.catch(() => {})`). A duplicate
-// (term, taxonomy) pair is accepted, which wp_insert_term() relies on the key to prevent.
+// wordpress-8 · A unique index that includes a relationToOne field is built and enforced on every engine.
+// term_taxonomy's UNIQUE KEY term_id_taxonomy (term_id, taxonomy), with term_id ported as
+// `term: relationToOne(wp_terms)`, must refuse a duplicate (term, taxonomy) pair.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const uniqueOverRelation: Scenario = async (backend) => {
   const orm = new RepositoryManager({ backend });
@@ -269,14 +241,9 @@ for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-9 · A partial unique index (`where`) is enforced as a FULL unique index by the reference,
-// SQLite, IndexedDB, Postgres and MySQL; only Mongo honours the predicate. wp_unique_post_slug() lets
-// drafts share a slug (it returns early for 'draft' / 'pending' / 'auto-draft') but keeps published
-// slugs unique per post type — `unique: true, where: eq("post_status", "publish")` says exactly that.
-// IndexSpec documents `where` as skippable "without loss of correctness", which holds for a plain index
-// but not a unique one: dropping the predicate rejects valid rows (two drafts). InMemoryBackend's
-// uniqueKeySets() ignores `where`; SQLite's createIndex() and SqlBackend.provision() drop it, though both
-// engines support CREATE UNIQUE INDEX … WHERE. Asserted against the documented semantics.
+// wordpress-9 · A partial unique index (`where`) constrains only the rows its predicate matches.
+// wp_unique_post_slug() lets drafts share a slug but keeps published slugs unique per post type —
+// `unique: true, where: eq("post_status", "publish")` says exactly that.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const partialUnique = async (backend: Backend) => {
   const orm = new RepositoryManager({ backend });
@@ -312,11 +279,9 @@ for (const name of ["SQLite", "IndexedDB", "Postgres (pg-mem)", "Postgres", "MyS
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-10 · Any filter through a relationToOne crashes pg-mem. WP_Comment_Query's post fields
-// (`post_type`, `post_status`) are `JOIN posts`; the ORM port is `filter(eq("post.post_type", "page"))`,
-// which Repository.preprocessWhere rewrites to `inList("post", [uuids])` — compiled for Postgres as
-// `("_extra"::jsonb #> '{post}') IN (…)`. pg-mem cannot parse `#>` ("Unexpected op_compare token");
-// real Postgres can. (The fixture's own models keep integer FKs and semi-join, partly for this reason.)
+// wordpress-10 · A filter through a relationToOne runs on pg-mem. WP_Comment_Query's post fields are
+// `JOIN posts`; the ORM port is `filter(eq("post.post_type", "page"))`, rewritten to an IN over the
+// relation's JSON path, which must compile to SQL pg-mem parses.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("a filter through a relationToOne runs on pg-mem [Postgres (pg-mem)]", async (ctx) => {
   await agrees("Postgres (pg-mem)", () => ctx.skip(), async (backend) => {
@@ -333,12 +298,9 @@ it("a filter through a relationToOne runs on pg-mem [Postgres (pg-mem)]", async 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-11 · A float SUM differs per engine. Plugins keep prices in meta and meta_query casts them
-// `DECIMAL(10,2)`; the port's numeric shadow is a float(). Summing 0.10 + 0.20 + 0.30 gives
-// 0.6000000000000001 on the reference, Postgres, MySQL and IndexedDB (left-to-right double addition) but
-// 0.6 on SQLite and Mongo (compensated / extended summation). ARCHITECTURE.md §11 promises aggregates are
-// "identical either way, only the performance differs". There is no exact decimal type to fall back on
-// (app.test.ts pins integer cents as the workaround).
+// wordpress-11 · A float SUM is identical on every engine. Plugins keep prices in meta and meta_query casts
+// them `DECIMAL(10,2)`; the port's numeric shadow is a float(). 0.10 + 0.20 + 0.30 must sum the same
+// everywhere. (There is still no exact decimal type; app.test.ts pins integer cents.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["SQLite", "Mongo"]) {
   it(`SUM over float() matches the reference to the last bit [${name}]`, async (ctx) => {
@@ -354,12 +316,9 @@ for (const name of ["SQLite", "Mongo"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// wordpress-12 · integer() accepts any Number.isInteger value, including ones no SQL bigint can hold.
-// WordPress ids are bigint(20) UNSIGNED (up to 2^64-1); an importer carrying such an id (or one past
-// 2^53, silently rounded by JS before it reaches the ORM) gets it stored by the reference, SQLite,
-// IndexedDB and Mongo but rejected by Postgres/MySQL `bigint` ("out of range"). The validator
-// (integerSchema in properties/schema.ts) should refuse non-safe integers on every engine alike.
-// (The write is built inside `outcome`: the refusal comes from validation, at createInstance.)
+// wordpress-12 · integer() refuses non-safe integers alike on every engine. WordPress ids are bigint(20)
+// UNSIGNED (up to 2^64-1); an importer carrying such an id must get the same refusal everywhere. (The write
+// is built inside `outcome`: the refusal comes from validation, at createInstance.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 for (const name of ["Postgres", "MySQL"]) {
   it(`an integer() id of 2^64 is refused alike on the reference and ${name}`, async (ctx) => {
@@ -375,19 +334,17 @@ for (const name of ["Postgres", "MySQL"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// Type-level bugs (fixed): the cases assign to the fixed types, which `pnpm run typecheck:fixtures` verifies.
+// Type-level cases: they assign to the types, which `pnpm run typecheck:fixtures` verifies.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 describe("type-level", () => {
-  // wordpress-13 · `Model<typeof repo>` is `never` for a repository defined with `softDelete` or
-  // `timestamps`. The README's way to name an instance type (`type User = Model<typeof users>`) fails
-  // for wp_posts (trash = soft delete), so every helper typed `(post: Post)` stops compiling; models.ts
-  // reads the type off `get()` instead. Also: with `softDelete: { field: "trashed_at" }` the model type
-  // still declares `deletedAt`, a field that is always undefined at runtime.
+  // wordpress-13 · `Model<typeof repo>` is the row type for a repository defined with `softDelete` or
+  // `timestamps` (wp_posts: trash = soft delete), and with `softDelete: { field: "trashed_at" }` the marker
+  // is typed under that name.
   it("Model<> of a softDelete / timestamps repository is its row type", async () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", softDelete: { field: "trashed_at" }, properties: { post_title: text() } });
     const post = posts.createInstance({ uuid: "1", post_title: "Hello" });
-    // wordpress-13 (fixed): a real instance is assignable to Model<typeof posts>, no longer `never`
+    // wordpress-13: a real instance is assignable to Model<typeof posts>
     const typed: Model<typeof posts> = post;
     posts.remove(post);
     await posts.persist();
@@ -398,16 +355,14 @@ describe("type-level", () => {
     expect(typed).toBe(post);
   });
 
-  // wordpress-14 · Date comparands are normalised to epoch ms at runtime (builders.ts `comparand`) —
-  // the fix for a past bug (docs/QUERY_SURFACE.md) — but the builders' signatures take JsonValue, so
-  // `lt("post_date", new Date())` / `between(…, from, to)` does not compile. date_query and the trash purge
-  // are natural Date filters; app.test.ts passes `.getTime()` instead.
+  // wordpress-14 · Date comparands are accepted by the builders' types and folded to epoch ms at runtime:
+  // `lt("post_date", new Date())`, `between(…, from, to)` (date_query, the trash purge).
   it("Date comparands work at runtime and are accepted by the builder types", async () => {
     const orm = new RepositoryManager();
     const posts = orm.define({ name: "wp_posts", properties: { post_title: text(), post_date: integer() } });
     posts.save(posts.createInstance({ uuid: "1", post_title: "old", post_date: Date.UTC(2020, 0, 1) }));
     await posts.persist();
-    // wordpress-14 (fixed): the builders' types take a Date, which they fold to epoch ms
+    // wordpress-14: the builders' types take a Date, which they fold to epoch ms
     const before2021 = lt("post_date", new Date(Date.UTC(2021, 0, 1)));
     expect((await posts.all().filter(before2021).list()).map((p) => p.post_title)).toEqual(["old"]);
   });

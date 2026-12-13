@@ -7,7 +7,7 @@
  * Every model is prefixed `ma_` (the engine harness drops `ma_*` tables between cases); the rest of the
  * name is Mastodon's table name.
  *
- * Modeling decisions — each one is a data point of the benchmark, not a silent gloss:
+ * Modeling decisions:
  *
  * - **Snowflake bigint ids.** `statuses`, `accounts` and `media_attachments` default their `id` to
  *   `timestamp_id(...)`: 48 bits of epoch milliseconds shifted left 16 bits plus a 16-bit sequence
@@ -42,10 +42,10 @@
  * - **Partial unique indexes on nullable columns** (`statuses.uri`, `accounts.uri`,
  *   `conversations.parent_status_id`, `conversations.uri`, `media_attachments.shortcode`: `UNIQUE ... WHERE x
  *   IS NOT NULL`) are declared as a plain `unique` index: the library already treats a NULL key as
- *   "not enforced" on every engine (SQL semantics; on Mongo it adds a `$type` partial filter itself). The
- *   literal port — `unique` + `where: isNotNull(x)` — fails to provision on Mongo (bugs.test.ts
- *   mastodon-1), as do Mastodon's non-unique `WHERE x IS NOT NULL` indexes (`in_reply_to_id`,
- *   `group_key`), which are declared without the predicate (it is performance-only). `where: isNull("deleted_at")`
+ *   "not enforced" on every engine (SQL semantics; on Mongo it adds a `$type` partial filter itself), so the
+ *   predicate adds nothing (the literal port is mastodon-1 in bugs.test.ts). Mastodon's non-unique
+ *   `WHERE x IS NOT NULL` indexes (`in_reply_to_id`, `group_key`) are declared without the predicate (it is
+ *   performance-only). `where: isNull("deleted_at")`
  *   and `where: eq("filtered", false)` build fine; the timeline partial indexes
  *   (`index_statuses_public_20250129`: `… AND (NOT reply OR in_reply_to_account_id = account_id)`) can't be
  *   a Mongo partial filter at all (a column comparison), so they are left out.
@@ -458,9 +458,8 @@ export function defineMastodonModels(orm: RepositoryManager) {
 export type MastodonModels = ReturnType<typeof defineMastodonModels>;
 
 /**
- * A model's instance type. `Model<typeof repo>` (the README's way to name it) resolves to `never` for a
- * repository defined with `softDelete` or `timestamps` (bugs.test.ts mastodon-9), so the row types are
- * read off `get()` instead.
+ * A model's instance type, read off `get()`. (`Model<typeof repo>` is equivalent; see mastodon-9 in
+ * bugs.test.ts.)
  */
 export type RowOf<R extends { get(uuid: string): Promise<unknown> }> = NonNullable<Awaited<ReturnType<R["get"]>>>;
 export type AccountRow = Model<MastodonModels["accounts"]>;
@@ -469,8 +468,7 @@ export type NotificationRow = Model<MastodonModels["notifications"]>;
 export type TagRow = Model<MastodonModels["tags"]>;
 
 /**
- * The soft-delete marker of a status. `softDelete: { field: "deleted_at" }` stores and reads the marker
- * as `deleted_at`, but the model type still calls it `deletedAt` (bugs.test.ts mastodon-9b).
+ * The soft-delete marker of a status (`softDelete: { field: "deleted_at" }`), or null when live.
  */
 export function deletedAt(row: StatusRow): Date | null {
   return (row as unknown as { deleted_at?: Date | null }).deleted_at ?? null;

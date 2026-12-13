@@ -184,12 +184,12 @@ export async function anyRepoUnitMaxAccess(m: GiteaModels, orgId: number, userId
 /**
  * user_model.upsertUserSettingValue — "UPDATE … WHERE setting_key = ? AND user_id = ?; if no row changed and none
  * exists, INSERT". Ported as `upsert` on the (user_id, setting_key) key; setOnInsert names both key columns
- * (an equality match does not seed the insert on most engines: osticket-5 / zammad-11).
+ * explicitly.
  */
 export async function setUserSetting(m: GiteaModels, userId: number, key: string, value: string): Promise<void> {
   if (key !== key.toLowerCase()) throw new GiteaError(`setting key must be lowercase: ${key}`);
   // The id an INSERT would get from AUTO_INCREMENT (GAP); unused when the row exists. The uuid of an inserted
-  // row is left to the ORM: a caller-supplied uuid in setOnInsert is ignored on SQLite/Mongo (wordpress-5).
+  // row is left to the ORM.
   const id = (await idAllocator(m.userSettings))();
   await m.userSettings.upsert(and(eq("user_id", userId), eq("setting_key", key)), {
     set: { setting_value: value },
@@ -341,9 +341,9 @@ export async function getIssueByIndex(m: GiteaModels, repoId: number, index: num
 /**
  * CloseIssue / ReopenIssue (and the merge path, `isMergePull`). Gitea's guarded `UPDATE issue SET is_closed = ?,
  * closed_unix = ? WHERE id = ? AND is_closed = ?` (cnt != 1 → ErrIssueAlreadyChanged) is a guarded `patch` —
- * refused inside a batching transaction, and on SQLite a boolean patch throws (discourse-4 / mastodon-5 /
- * gitea-6). Ported as a read-check + queued save inside the transaction, then updateIssueNumbers: every label's
- * counters, the milestone's counters, the repo's closed counter, and the Close/Reopen/MergePull comment.
+ * refused inside a batching transaction. Ported as a read-check + queued save inside the transaction, then
+ * updateIssueNumbers: every label's counters, the milestone's counters, the repo's closed counter, and the
+ * Close/Reopen/MergePull comment.
  */
 export async function changeIssueStatus(orm: RepositoryManager, m: GiteaModels, issueId: number, doerId: number, close: boolean, now: number): Promise<number> {
   return orm.transaction(async (scope) => changeIssueStatusIn(scoped(scope), issueId, doerId, close, now, false));
@@ -509,7 +509,7 @@ export async function getIssueStats(m: GiteaModels, opts: IssuesOptions): Promis
   };
 }
 
-/** issues_model.CountIssuesByRepo — `GROUP BY issue.repo_id`. Keys through Number() (wordpress-6: "2" on Postgres). */
+/** issues_model.CountIssuesByRepo — `GROUP BY issue.repo_id`. Keys through Number(). */
 export async function countIssuesByRepo(m: GiteaModels, opts: IssuesOptions): Promise<Record<number, number>> {
   const groups = await m.issues.all().filter(await issueConditions(m, opts)).groupBy("repo_id", (a) => ({ n: a.count() }));
   return Object.fromEntries(groups.map((g) => [Number(g.key), g.n]));
@@ -632,8 +632,8 @@ export async function newIssueLabel(orm: RepositoryManager, m: GiteaModels, issu
 
 /**
  * issues_model.deleteLabel — `DELETE FROM label WHERE id = ? AND <owner>`, `DELETE FROM issue_label WHERE label_id = ?`,
- * and `DELETE FROM comment WHERE label_id = ?`, in one transaction. No delete-by-filter: each matching row is
- * loaded and `remove()`d (queued in the transaction).
+ * and `DELETE FROM comment WHERE label_id = ?`, in one transaction. Each matching row is loaded and
+ * `remove()`d (queued in the transaction; `removeWhere` is refused there on the batching engines).
  */
 export async function deleteLabel(orm: RepositoryManager, m: GiteaModels, owner: { repoId?: number; orgId?: number }, labelId: number): Promise<number> {
   return orm.transaction(async (scope) => {
@@ -908,8 +908,7 @@ export async function getTrackedSeconds(m: GiteaModels, opts: FindTrackedTimesOp
 
 /**
  * issues_model.deleteTimes — `UPDATE tracked_time SET deleted = true WHERE <conds>`. The natural port is
- * `patchWhere(conds, { deleted: true })`, which throws on SQLite (a boolean patch value: gitea-6). Ported as a
- * load + save per row.
+ * `patchWhere(conds, { deleted: true })`; ported as a load + save per row.
  */
 export async function deleteTimes(m: GiteaModels, opts: FindTrackedTimesOptions): Promise<number> {
   const removed = await getTrackedSeconds(m, opts);

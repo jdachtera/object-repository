@@ -1,9 +1,7 @@
 /**
- * Bugs found while porting Zammad (see README.md). Each case is a minimal reproduction, now a regression test:
- * it asserts the *correct* behaviour as a plain `it` (the bugs are fixed). The case still open is written as
- * `it.fails` (zammad-13): it stays green while the bug exists and turns red once it is fixed (flip it to
- * `it`). Every reproduction was run once as a plain `it` and failed for the reason stated in
- * its comment.
+ * Bugs found while porting Zammad, kept as regression tests: each case asserts the correct behaviour.
+ * zammad-13, a pg-mem defect, is still open and written as `it.fails`: it stays green while the bug exists
+ * and turns red once it is fixed (then flip it to `it`).
  *
  * Engine-specific cases open that engine directly; cross-engine ones compare an engine with the
  * in-memory reference. Model names carry the `zm_` prefix the harness drops between cases.
@@ -42,15 +40,11 @@ async function both<T>(name: string, scenario: (backend: Backend) => Promise<T>)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-1 (medium) — Postgres orders and compares text by the database collation.
+// zammad-1 — Postgres orders and compares text in code-point order, as the reference does.
 //
-// Group.sorted (`order(:name)`), Tag::Item.filter_by_name (`reorder(name: :asc)`), overviews sorted by
-// title, and a keyset cursor over a text column all depend on string order. Live Postgres (a stock
-// `en_US.utf8` database) sorts "a, äpfel, Ärger, b, B, …" and evaluates `name > 'b'` the same way, while
-// the reference and every other engine use code-unit order ("B, Zebra, a, b, z, Ärger, äpfel"). Same
-// call, different rows: `sort("name")` and `gt("name", "b")` both disagree. Fix: compare text columns
-// with `COLLATE "C"` (or create them that way). Ran as plain `it`: received [a, äpfel, Ärger, b, B, z,
-// Zebra] vs expected [B, Zebra, a, b, z, Ärger, äpfel].
+// Group.sorted (`order(:name)`), Tag::Item.filter_by_name (`reorder(name: :asc)`), overviews sorted by title,
+// and a keyset cursor over a text column all depend on string order: `sort("name")` and `gt("name", "b")`
+// must give "B, Zebra, a, b, z, Ärger, äpfel" on every engine, whatever the database collation.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const groupNames = ["Sales", "sales intern", "Ärger-Management", "Zentrale", "archiv", "Billing", "äpfel"];
 async function sortedGroups(backend: Backend) {
@@ -71,12 +65,10 @@ it("zammad-1: Postgres sorts/compares text in code-point order, as the reference
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-2 (low) — SQLite, MySQL and Mongo order characters outside the BMP by code point.
+// zammad-2 — every engine orders characters outside the BMP by code point.
 //
-// Tag names and titles carry emoji (and Japanese/Chinese users write fullwidth punctuation, U+FF01…).
-// The reference compares UTF-16 code units, so "🔥hot" (a surrogate pair, 0xD83D…) sorts *before*
-// "！bang" (U+FF01); SQLite (BINARY), MySQL (utf8mb4_bin) and Mongo compare UTF-8 bytes / code points
-// and put it after. Ran as plain `it` on SQLite: [… "！bang", "🔥hot"] vs [… "🔥hot", "！bang"].
+// Tag names and titles carry emoji, and Japanese/Chinese users write fullwidth punctuation (U+FF01…):
+// "！bang" (U+FF01) sorts before "🔥hot" (U+1F525), although the emoji's UTF-16 surrogates would sort first.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function sortedTags(backend: Backend) {
   const orm = new RepositoryManager({ backend });
@@ -87,7 +79,7 @@ async function sortedTags(backend: Backend) {
   return (await items.all().sort("name").list()).map((i) => i.name);
 }
 for (const name of ["SQLite", "MySQL", "Mongo"]) {
-  // Fixed: the reference orders by code point too (expressions/nodes.ts compareText), so "！bang" first.
+  // The reference orders by code point too (expressions/nodes.ts compareText), so "！bang" first.
   it(`zammad-2: ${name} and the reference both order emoji after U+FF01 (code point)`, async () => {
     const { reference, engine } = await both(name, sortedTags);
     expect(reference).toEqual(["Störung", "vpn", "！bang", "🔥hot"]);
@@ -96,17 +88,11 @@ for (const name of ["SQLite", "MySQL", "Mongo"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-3 (medium) — aggregates over a field with a non-identity codec reduce *runtime* values on the
-// reference and IndexedDB, *stored* values everywhere else.
+// zammad-3 — aggregates over a field with a non-identity codec agree between the reference (which reduces
+// in memory) and the engines that push them down.
 //
-// `Ticket::TimeAccounting.total` is `sum(:time_unit)` over a decimal(6,2). The natural port is a
-// decimal codec (runtime 1.15 ↔ stored 115). The in-memory reference (and IndexedDB, which also reduces
-// in memory) sums the decoded instances → 1.75; SQLite/SQL/Mongo push the SUM down over the stored
-// column → 175. Same for a `date()` field: `max(field("close_at"))` is 0 on the reference (a Date is not
-// a number) and the epoch elsewhere, and `groupBy("created_at")` keys are Date objects vs numbers
-// (strings on Postgres). Filters, by contrast, compare stored values on every engine (`gte(time_unit,
-// 30)` matches the same rows everywhere), so the reference is inconsistent with itself. Ran as plain
-// `it` on SQLite: { sum: 175, max: 1744675200000 } vs reference { sum: 1.75, max: 0 }.
+// `Ticket::TimeAccounting.total` is `sum(:time_unit)` over a decimal(6,2); the natural port is a decimal
+// codec (runtime 1.15 ↔ stored 115). Likewise `max(field("close_at"))` over a `date()` field.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const decimal2 = () =>
   new ScalarProperty<number, number>({
@@ -128,13 +114,11 @@ it("zammad-3: sum/max over a codec'd field (decimal time_unit, date) agree betwe
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-4 (medium) — float SUM differs by engine: SQLite and Mongo sum with error compensation.
+// zammad-4 — float SUM is the same on every engine.
 //
-// A `float()` time_unit summed per ticket: 0.1 + 0.2 + 0.3 is 0.6000000000000001 on the reference,
-// IndexedDB, Postgres and MySQL, but 0.6 on SQLite (Kahan–Babuška–Neumaier `sum()` since 3.43) and
-// Mongo (`$sum` uses a compensated double-double accumulator). Zammad compares the total with the
-// ticket's value (`time_unit.to_d == time_units`), so a port re-saves the ticket on one engine and not
-// another. Ran as plain `it` on SQLite and Mongo: { s: 0.6 } vs { s: 0.6000000000000001 }.
+// A `float()` time_unit summed per ticket: 0.1 + 0.2 + 0.3. Zammad compares the total with the ticket's
+// value (`time_unit.to_d == time_units`), so a different last bit would re-save the ticket on one engine
+// and not another.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function floatSum(backend: Backend) {
   const orm = new RepositoryManager({ backend });
@@ -152,12 +136,9 @@ for (const name of ["SQLite", "Mongo"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-5 (medium) — Postgres returns an integer group key as a string.
+// zammad-5 — Postgres returns an integer group key as a number.
 //
 // Tag::Item.recommended groups tags by tag_item_id; ticket statistics group by state_id / group_id.
-// `groupBy("tag_item_id")` yields `key: "3"` on live Postgres (a bigint column read through `pg`), `3`
-// everywhere else — a `Map` keyed by item id silently misses on Postgres. Ran as plain `it`: received
-// "string" vs "number". (Same root cause as osticket-8; since fixed.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-5: Postgres groupBy key of an integer column is a number (Tag::Item.recommended)", async () => {
   const backend = await engine("Postgres");
@@ -170,9 +151,7 @@ it("zammad-5: Postgres groupBy key of an integer column is a number (Tag::Item.r
   expect(groups.map((g) => typeof g.key)).toEqual(["number", "number"]);
 });
 
-// zammad-5b (low) — SQLite and MySQL return a boolean group key as 0/1. Grouping articles by `internal`
-// (public vs internal replies per agent) gives `key: 0` there and `false` on the reference. Ran as plain
-// `it` on SQLite: [0, 1] vs [false, true].
+// zammad-5b — SQLite and MySQL return a boolean group key as false/true (articles grouped by `internal`).
 for (const name of ["SQLite", "MySQL"]) {
   it(`zammad-5b: ${name} groupBy key of a boolean column is false/true (articles by internal)`, async () => {
     const backend = await engine(name);
@@ -187,13 +166,11 @@ for (const name of ["SQLite", "MySQL"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-6 (high) — MySQL `text()` is a TEXT column (65,535 bytes).
+// zammad-6 — MySQL `text()` holds more than 64 KB.
 //
-// `ticket_articles.body` is `text, limit: 20.megabytes + 1` and Zammad accepts bodies of up to
-// 1,500,000 characters (Ticket::Article#check_body); an HTML newsletter or a forwarded thread routinely
-// exceeds 64 KB. On MySQL the insert fails — the article (and, inside a transaction, the whole incoming
-// mail) is lost. 30,000 characters of German/CJK text (≈ 75 KB) suffice. Ran as plain `it`: "Data too
-// long for column 'body' at row 1". (Same root cause as osticket-7; since fixed.)
+// `ticket_articles.body` is `text, limit: 20.megabytes + 1`, and Zammad accepts bodies of up to 1,500,000
+// characters; an HTML newsletter or a forwarded thread routinely exceeds 64 KB. 30,000 characters of
+// German/CJK text (≈ 75 KB) suffice.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-6: MySQL stores an article body over 64 KB", async () => {
   const backend = await engine("MySQL");
@@ -207,12 +184,10 @@ it("zammad-6: MySQL stores an article body over 64 KB", async () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-7 (high) — SQLite: `patch` / `patchWhere` with a boolean value throws.
+// zammad-7 — SQLite: `patch` / `patchWhere` with a boolean value works.
 //
 // OnlineNotification.mark_as_seen! (`update!(seen: true)`), the Ticket::Article `internal` toggle, user
-// deactivation (`active: false`) — every set-based boolean update. `patchWhere(…, { seen: true })` throws
-// "Provided value cannot be bound to SQLite parameter 1." on SQLite; `save()` of the same value works.
-// Ran as plain `it`: TypeError as quoted. (Same root cause as osticket-6; since fixed.)
+// deactivation (`active: false`) — every set-based boolean update.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-7: SQLite patchWhere({ seen: true }) writes the boolean (OnlineNotification.mark_as_seen!)", async () => {
   const backend = await engine("SQLite");
@@ -225,15 +200,10 @@ it("zammad-7: SQLite patchWhere({ seen: true }) writes the boolean (OnlineNotifi
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-8 (medium) — IndexedDB: any equality filter (or count) on a boolean field declared
-// `index: true` throws DataError.
+// zammad-8 — IndexedDB: an equality filter (or count) on a boolean field declared `index: true` works.
 //
-// Zammad indexes its flags (`online_notifications.seen`, `ticket_articles.internal`, `ticket_states.
-// default_create`, `groups_users.access`…); declaring `seen: boolean({ index: true })` makes every
-// `eq("seen", …)` push down to the boolean index, and booleans are not valid IndexedDB keys, so the
-// read throws "DataError: Data provided to an operation does not meet requirements." (A boolean index
-// in IndexedDB also never contains a record, so it can't serve the query at all.) The fix is to keep
-// boolean equality off the index path. Ran as plain `it`: DataError as quoted.
+// Zammad indexes its flags (`online_notifications.seen`, `ticket_articles.internal`, …). Booleans are not
+// valid IndexedDB keys, so boolean equality must stay off the index path.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) counts the matching rows", async () => {
   const backend = await engine("IndexedDB");
@@ -246,15 +216,11 @@ it("zammad-8: IndexedDB eq() on an indexed boolean (online_notifications.seen) c
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-9 (medium) — `scalar()` with a string stored form never matches an equality filter on
-// Postgres, MySQL and pg-mem.
+// zammad-9 — `scalar()` with a string stored form matches an equality filter on Postgres, MySQL and pg-mem.
 //
-// The documented route for a value the typed factories don't cover — the factories' own doc names "a
-// BigInt stored as text" — is `scalar(schema, codec)`. Zammad keeps external ids (ExternalSync
-// source_id from Twitter/X, Telegram, WhatsApp — 19-digit snowflakes beyond 2^53) and looks records up
-// by them. SQL stores a scalar column JSON-encoded (`"1234…"` with quotes) but binds the filter value
-// raw, so `eq("source_id", "1234…")` returns nothing; the reference, SQLite, IndexedDB and Mongo find
-// the row. Ran as plain `it` on Postgres: [] vs ["1"].
+// `scalar(schema, codec)` is the documented route for "a BigInt stored as text". Zammad keeps external ids
+// (ExternalSync source_id from X, Telegram, WhatsApp — 19-digit snowflakes beyond 2^53) and looks records
+// up by them; SQL stores a scalar column JSON-encoded, so the filter must compare the encoded value.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 const bigIdSchema = {
   "~standard": {
@@ -284,14 +250,11 @@ for (const name of ["Postgres", "MySQL", "Postgres (pg-mem)"]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-10 (low; test engine) — pg-mem: every filter on a `relationToOne` crashes.
+// zammad-10 (test engine) — pg-mem answers a filter on a `relationToOne`.
 //
 // Ticket::State.by_category is `Ticket::State.joins(:state_type).where(state_type: { name: … })`; the
 // library's one-liner is `filter(inList("state_type.name", [...]))`, which rewrites to a filter on the
-// relation reference, pushed down as `("_extra"::jsonb #> '{state_type}') IN (…)`. pg-mem cannot parse
-// `#>` ("Unexpected op_compare token"), so any relation filter — dotted path or plain `eq("state_type",
-// uuid)` — throws there; live Postgres and the other engines answer it. app.test.ts reads the (tiny)
-// states table with the relation eager-loaded instead. Ran as plain `it`: the pg-mem parse error.
+// relation reference's JSON path. (app.test.ts reads the tiny states table with the relation eager-loaded.)
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-10: pg-mem answers a relationToOne filter (Ticket::State by state_type.name)", async () => {
   const backend = await engine("Postgres (pg-mem)");
@@ -304,14 +267,11 @@ it("zammad-10: pg-mem answers a relationToOne filter (Ticket::State by state_typ
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-11 (medium) — upsert seeds the match's equality fields into the inserted row on Mongo only.
+// zammad-11 — upsert treats the match's equality fields the same on every engine.
 //
 // Ticket::Counter.create_with(content: '0').find_or_create_by(generator: 'Increment') ports to
-// `upsert(eq("generator", "Increment"), { setOnInsert: { content: "0" } })`. Mongo inserts
-// `{ generator: "Increment", content: "0" }` (its native upsert copies the filter's equality fields), so
-// the next call finds the row; every other engine inserts a row *without* `generator` (the documented
-// "setOnInsert + set"), so each call inserts another counter and the re-read returns nothing. One call,
-// two semantics. Ran as plain `it` on Mongo: count 1 vs reference 2. (Same as osticket-5; since fixed.)
+// `upsert(eq("generator", "Increment"), { setOnInsert: { content: "0" } })`; the next call must find the
+// same row on Mongo as on the reference.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 async function findOrCreateCounter(backend: Backend) {
   const orm = new RepositoryManager({ backend });
@@ -327,17 +287,12 @@ it("zammad-11: Mongo upsert treats the match's equality fields as the reference 
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-12 (high) — a second process never sees the first one's writes through `list()` / `get()`.
+// zammad-12 — a second process sees the first one's writes through `list()` / `get()`.
 //
-// Zammad runs several processes on one database (web workers, the scheduler running
-// process_escalation / process_pending, the websocket server). Process B (its own PostgresBackend and
-// pool, as a separate process would have) lists the open tickets; the scheduler (process A) closes
-// ticket 1; B's next `list()` of the same query still returns ticket 1 and `get("1")` still says "open"
-// — while `count()` of the same query already says one fewer. Each Repository caches query results and
-// instances, invalidated only by its own backend's change feed. (Within one process, two managers over
-// one backend object share that feed: the listing refreshes, but `get()` keeps serving the stale
-// instance.) Ran as plain `it` on live Postgres: the stale listing still contained 1. (Same as
-// osticket-1.) Fixed: over a store other processes write to, `get()` and `list()` read through to it.
+// Zammad runs several processes on one database (web workers, the scheduler running process_escalation /
+// process_pending, the websocket server). Process B (its own PostgresBackend and pool) lists the open
+// tickets; the scheduler (process A) closes ticket 1; B's next `list()` and `get("1")` must see it closed.
+// Over a store other processes write to, `get()` and `list()` read through to it.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-12: a web worker's list()/get() see the scheduler closing a ticket (live Postgres)", async () => {
   const backend = await engine("Postgres");
@@ -366,15 +321,13 @@ it("zammad-12: a web worker's list()/get() see the scheduler closing a ticket (l
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-13 (low; test engine) — pg-mem returns no rows for `col IS NOT NULL AND (col IS NULL OR col NOT
+// zammad-13 (test engine, open) — pg-mem returns no rows for `col IS NOT NULL AND (col IS NULL OR col NOT
 // IN (…))` on an indexed column.
 //
-// Zammad's selector compiles 'is not' with a `''` value to `(owner_id IS NOT NULL AND owner_id NOT IN
-// (?))`; the port is `and(isNotNull("owner_id"), notInList("owner_id", [1]))`, which the library
-// compiles to the (correct) SQL above. pg-mem answers [] on the seeded tickets; live Postgres and every
-// other engine answer the seven assigned tickets. Each half alone works on pg-mem. The defect is in the
-// pg-mem emulator's planner, not the library — reported because the harness holds pg-mem to the
-// reference and any app testing on pg-mem hits it. Ran as plain `it`: [] vs [1, 3, 4, 5, 6, 8, 9].
+// Zammad's selector compiles 'is not' to `(owner_id IS NOT NULL AND owner_id NOT IN (?))`; the port is
+// `and(isNotNull("owner_id"), notInList("owner_id", [1]))`, which the library compiles to the (correct) SQL
+// above. pg-mem answers [] on the seeded tickets; live Postgres and every other engine answer the seven
+// assigned tickets, and each half alone works on pg-mem. The defect is in pg-mem's planner.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it.fails("BUG zammad-13: pg-mem returns nothing for isNotNull(owner_id) AND notInList(owner_id, [1])", async () => {
   const backend = await engine("Postgres (pg-mem)");
@@ -387,15 +340,11 @@ it.fails("BUG zammad-13: pg-mem returns nothing for isNotNull(owner_id) AND notI
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// zammad-14 (high) — Mongo: a transaction whose flush hits a unique violation stores everything else.
+// zammad-14 — Mongo: a transaction whose flush hits a unique violation stores nothing.
 //
-// TicketsController#create wraps ticket, first article and tags in one transaction. If one write
-// violates a unique key (here: a tag row duplicating (tag_item, tag_object, o_id), which
-// create_unless_added_concurrently would hit under a race), `orm.transaction` throws — and on Mongo the
-// ticket and article are stored anyway (the write-batching fallback flushes an unordered bulkWrite that
-// applies every other write). The reference, SQLite, IndexedDB, Postgres and MySQL store nothing, as the
-// README promises ("commits together … or rolls back … nothing is persisted"). Ran as plain `it`:
-// tickets 1 vs 0. (Same as osticket-3; since fixed.)
+// TicketsController#create wraps ticket, first article and tags in one transaction. If one write violates a
+// unique key (a tag row duplicating (tag_item, tag_object, o_id), which create_unless_added_concurrently would
+// hit under a race), `orm.transaction` throws and the ticket and article must not be stored.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 it("zammad-14: Mongo stores no ticket from a create transaction that failed on a duplicate tag", async () => {
   const backend = await engine("Mongo");

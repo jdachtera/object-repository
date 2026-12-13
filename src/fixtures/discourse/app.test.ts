@@ -8,8 +8,7 @@
  * - GAP — not expressible (or only with a workaround). The test pins the workaround that DOES work (so the
  *   fixture still exercises the library), and the comment says what is missing and what it costs.
  *
- * Bugs found while porting live in bugs.test.ts (as `it.fails`). Where the natural port hit one of them, the
- * comment here names it (discourse-N) and the case uses the formulation that works.
+ * Bugs found while porting are regression tests in bugs.test.ts (discourse-N).
  */
 import { describe, expect, it } from "vitest";
 import type { Backend } from "../../core/Backend.ts";
@@ -73,7 +72,7 @@ const num = (v: unknown): number => Number(v);
  */
 const SETTINGS = { max_category_nesting: 3, default_other_auto_track_topics_after_msecs: 300_000, per_page: 3 };
 
-/** AUTO_INCREMENT stand-in: Discourse gets ids from sequences; the port allocates max(id) + 1 (GAP, see wordpress-16). */
+/** AUTO_INCREMENT stand-in: Discourse gets ids from sequences; the port allocates max(id) + 1 (GAP: racy without a lock). */
 async function nextId(repo: AnyRepo, withDeleted = false): Promise<number> {
   const q = withDeleted ? repo.all().includeDeleted() : repo.all();
   const { maxId } = await q.aggregate((a) => ({ maxId: a.max(field("id")) }));
@@ -81,9 +80,8 @@ async function nextId(repo: AnyRepo, withDeleted = false): Promise<number> {
 }
 
 /**
- * `update_all(flag: true/false)` on a boolean column, ported as read + save. The natural port —
- * `patchWhere(filter, { read: true })` — throws on SQLite (BUG discourse-4), so every boolean `update_all`
- * in this file goes through here: one read plus one write per row instead of one UPDATE.
+ * `update_all(flag: true/false)` on a boolean column, ported as read + save: one read plus one write per row
+ * instead of one UPDATE. (`patchWhere(filter, { read: true })` is the direct port; discourse-4 pins it.)
  */
 async function updateAllBoolean(repo: AnyRepo, filter: Expression, fields: Row): Promise<number> {
   const rows = await repo.all().filter(filter).list();
@@ -108,8 +106,7 @@ const listable = (): Expression => and(neq("archetype", "private_message"), eq("
 
 /**
  * `onEveryEngine` minus the named engines, with the harness's contract (each engine held to the reference).
- * Used for exactly one case, which a pg-mem parser failure (BUG discourse-6, pinned in bugs.test.ts) makes
- * unrunnable there.
+ * Used for the one case that skips pg-mem.
  */
 function onEveryEngineExcept(skip: string[], title: string, scenario: (backend: Backend) => Promise<unknown>): void {
   for (const engine of engines.list.filter((e) => !skip.includes(e.name))) {
@@ -184,7 +181,7 @@ describe("discourse", () => {
     await m.posts.patchWhere(eq("id", replied!.id), { reply_count: inc(1) });
     await m.topics.patch(String(topicId), { last_posted_at: at, last_post_user_id: author, word_count: (topic.word_count ?? 0) + words, bumped_at: at, updated_at: at });
     await m.categories.patchWhere(eq("id", topic.category_id), { latest_post_id: id });
-    // TopicUser.change(posted: true, …) — one update_all with a boolean: read + save (BUG discourse-4 on SQLite).
+    // TopicUser.change(posted: true, …) — one update_all with a boolean: read + save.
     const changed = await updateAllBoolean(m.topicUsers, and(eq("topic_id", topicId), eq("user_id", author)), { posted: true, last_read_post_number: postNumber, last_posted_at: at });
     m.userActions.save(m.userActions.createInstance({ action_type: UA.REPLY, user_id: author, acting_user_id: author, target_topic_id: topicId, target_post_id: id, created_at: at }));
     m.userActions.save(m.userActions.createInstance({ action_type: UA.RESPONSE, user_id: replied!.user_id, acting_user_id: author, target_topic_id: topicId, target_post_id: id, created_at: at }));
@@ -397,7 +394,7 @@ describe("discourse", () => {
       }
       const all = [...level.keys()];
       const counts = await m.postReplies.all().filter(and(inList("reply_post_id", all), neq("post_id", field("reply_post_id")))).groupBy("reply_post_id", (a) => ({ n: a.count() }));
-      const single = new Set(counts.filter((c) => c.n === 1).map((c) => num(c.key))); // Postgres returns integer keys as strings (wordpress-6)
+      const single = new Set(counts.filter((c) => c.n === 1).map((c) => num(c.key))); // num(): group keys normalised to numbers
       const secured = new Set(ids(await m.posts.all().filter(and(inList("id", all), neq("post_type", POST_TYPE.whisper))).list()));
       return all.filter((id) => single.has(id) && secured.has(id)).sort((a, b) => a - b).map((id) => ({ id, level: level.get(id)! }));
     };
@@ -422,11 +419,11 @@ describe("discourse", () => {
   //   remove_associated_notifications: Notification.where(topic_id:, post_number:).delete_all
   //   trash_user_actions: UserAction.where(target_post_id:) → remove_action!
   //   clear_user_posted_flag: unless Post.exists?(topic, user, id <> ?) update_all "posted = false"
-  //     (a boolean update_all: read + save, BUG discourse-4 on SQLite)
+  //     (a boolean update_all: read + save)
   //   Topic.reset_highest: highest_(staff_)post_number = COALESCE(MAX(post_number), 0), posts_count = count(*),
   //     word_count = SUM(COALESCE(word_count, 0)), last_posted_at = MAX(created_at), last_post_user_id = the
-  //     newest post's user — MAX over a date is BUG redmine-1 on the reference/IndexedDB, so the newest post
-  //     is read with ORDER BY created_at DESC LIMIT 1 (which Discourse also does for last_post_user_id);
+  //     newest post's user — the newest post is read with ORDER BY created_at DESC LIMIT 1 (as Discourse does
+  //     for last_post_user_id);
   //   then UPDATE topic_users SET last_read_post_number = :highest WHERE last_read_post_number > :highest.
   //   PostDestroyer#recover → recover! (restore()) + reset_highest again.
   onEveryEngine(engines, "PostDestroyer: trash a reply (replies, notifications, user actions, posted flag, reset_highest) and recover it", async (backend) => {
@@ -506,8 +503,7 @@ describe("discourse", () => {
   // SUPPORTED — Topic.reset_all_highest! (the periodic EnsureDbConsistency job): three GROUP BY topic_id CTEs
   // (X: staff max post_number; Y: public max post_number, count, max(created_at); Z: SUM(COALESCE(word_count,
   // 0))) joined into one UPDATE … WHERE something differs. Ported as groupBy per CTE + a patch per drifted
-  // topic. Group keys are Number()-ed (Postgres returns integer keys as strings, wordpress-6); last_posted_at
-  // via a sorted read (MAX over a date: redmine-1).
+  // topic. Group keys are Number()-ed; last_posted_at via a sorted read.
   onEveryEngine(engines, "Topic.reset_all_highest!: grouped recount of every topic's counters, patching only the drifted ones", async (backend) => {
     const { m } = await forum(backend);
     await m.topics.patch("11", { posts_count: 99, highest_post_number: 42 });
@@ -918,8 +914,7 @@ describe("discourse", () => {
   // post_count").where("topics.id NOT IN (select cc.topic_id from categories cc …)").group(:category_id).visible`
   // LEFT JOINed into `UPDATE categories … WHERE they differ`, then per category `COUNT(*) FILTER (WHERE created_at
   // >= NOW() - INTERVAL '1 year')` / '1 month'. The FILTER counts are one `count()` per window (a
-  // `sum(cond(cmp(created_at, ">=", t), 1, 0))` aggregate would be the one-query port, but it reduces to 0 on the
-  // reference/IndexedDB — BUG redmine-1).
+  // `sum(cond(cmp(created_at, ">=", t), 1, 0))` aggregate would be the one-query port).
   onEveryEngine(engines, "Category.update_stats: grouped topic/post counts per category and time-window counts", async (backend) => {
     const { m } = await forum(backend);
     await m.categories.patchWhere(gte("id", 0), { topic_count: 5, post_count: 99 }); // drifted
@@ -1058,9 +1053,8 @@ describe("discourse", () => {
   //   upsert_custom_fields: `_custom_fields.where(name:).update_all(value:)`, `create!` when 0 rows → upsert()
   //   save_custom_fields (in a transaction): an array value replaces every row of that name; nil deletes
   //   create_singular: `INSERT … ON CONFLICT DO NOTHING` (against the partial unique `(post_id) WHERE name =
-  //     'notice'`), then `update_all` when nothing was inserted. The partial index can't be declared (BUG
-  //     discourse-1: enforced as a full unique on post_id, so no post could have two custom fields), so the
-  //     conflict is an existence check — not race-safe.
+  //     'notice'`), then `update_all` when nothing was inserted. The partial index is not declared in models.ts,
+  //     so the conflict is an existence check — not race-safe.
   onEveryEngine(engines, "HasCustomFields: preload, upsert_custom_fields, save_custom_fields (array field), create_singular", async (backend) => {
     const { orm, m } = await forum(backend);
     const preload = async (postIds: number[], fields: string[]) => {
@@ -1219,10 +1213,10 @@ describe("discourse", () => {
   // → `recover!`) or create one; PostAction#update_counters → Post.recalculate_like_counts! (`like_count =
   // (SELECT COUNT(*) … deleted_at IS NULL)`), Topic.recalculate_like_counts! (`SUM(posts.like_count)` over the
   // topic's non-whisper live posts), TopicUser.update_post_action_cache (`liked = EXISTS (…)`, a boolean
-  // update — read + save, BUG discourse-4); PostActionDestroyer trashes. idx_unique_actions /
-  // idx_unique_flags are partial unique indexes (`WHERE deleted_at IS NULL AND disagreed_at IS NULL AND
-  // deferred_at IS NULL [AND post_action_type_id IN (3,4,7,8)]`) that can't be declared (BUG discourse-1), so the
-  // port checks them before inserting: a re-flag after a rejected (disagreed) flag is allowed, a second live flag
+  // update — read + save); PostActionDestroyer trashes. idx_unique_actions / idx_unique_flags are partial unique
+  // indexes (`WHERE deleted_at IS NULL AND disagreed_at IS NULL AND deferred_at IS NULL [AND post_action_type_id
+  // IN (3,4,7,8)]`), not declared in models.ts, so the port checks them before inserting: a re-flag after a
+  // rejected (disagreed) flag is allowed, a second live flag
   // or like is refused.
   onEveryEngine(engines, "likes and flags: create / trash / revive post actions, recount like_count, post action cache, partial-unique checks", async (backend) => {
     const { m } = await forum(backend);
@@ -1308,11 +1302,11 @@ describe("discourse", () => {
     return result;
   });
 
-  // GAP — hot counters bumped by many concurrent requests: PostTiming.record_new_timing
+  // SUPPORTED — hot counters bumped by many concurrent requests: PostTiming.record_new_timing
   // (`Post.where(topic_id:, post_number:).update_all "reads = reads + 1"`) and TopicViewItem.add
-  // (`Topic.where(id:).update_all "views = views + 1"`). `inc()` is atomic on SQLite and Mongo (a native
-  // update) and on Postgres and MySQL (rows locked and patched in one transaction, src/backends/sqlAtomicPatch.test.ts);
-  // and IndexedDB and the in-memory reference (a native patch in one step / one readwrite transaction).
+  // (`Topic.where(id:).update_all "views = views + 1"`). `inc()` is atomic on every engine: a native update on
+  // SQLite and Mongo, rows locked and patched in one transaction on Postgres and MySQL, one step / one readwrite
+  // transaction on the reference and IndexedDB.
   describe("SUPPORTED (was a GAP): concurrent `reads = reads + 1` increments", () => {
     const fiveReaders = async (backend: Backend) => {
       const { m } = await forum(backend);
@@ -1335,10 +1329,10 @@ describe("discourse", () => {
   // (grouped, high_priority, unseen_low_priority, newest_id); Feed#page (`ORDER BY created_at DESC, id DESC` with
   // the keyset `(created_at, id) < (?, ?)`) as `page()`; User#bump_last_seen_notification! (`where("seen_notification_id
   // < ?", newest_id).update_all(…)`) as a conditional patch; Notification.read / .mark_posts_read
-  // (`update_all(read: true)`: read + save, BUG discourse-4); Notification.purge_old! (`rank() OVER (PARTITION BY
+  // (`update_all(read: true)`: read + save); Notification.purge_old! (`rank() OVER (PARTITION BY
   // user_id ORDER BY id DESC)`, keep the newest N per user) as a per-user sorted read (windowed() is the direct
   // port, but pg-mem cannot run OVER at all). Ids are past 2^31 (bigint). The group keys are normalised with
-  // Boolean()/Number(): the raw keys differ per engine (BUG discourse-5).
+  // Boolean()/Number().
   onEveryEngine(engines, "Notification::Feed counts and keyset page, bump_last_seen_notification!, read / mark_posts_read, purge_old!", async (backend) => {
     const { m } = await forum(backend);
     const N0 = 3_000_000_000;
@@ -1434,15 +1428,14 @@ describe("discourse", () => {
     return result;
   });
 
-  // SUPPORTED except pg-mem (BUG discourse-6), + GAP — Jobs::UpdateUsername#update_notifications:
+  // SUPPORTED (skips pg-mem), + GAP — Jobs::UpdateUsername#update_notifications:
   //   UPDATE notifications SET data = (data::jsonb || jsonb_strip_nulls(jsonb_build_object('display_username',
   //   CASE data::jsonb ->> 'display_username' WHEN :old THEN :new END, …)))::json
   //   WHERE data::jsonb ->> 'original_username' = :old OR data::jsonb ->> 'display_username' = :old OR …
   // and #update_post_custom_fields (`UPDATE post_custom_fields SET value = :new WHERE name = 'action_code_who' AND
   // value = :old`). The WHERE is a dotted-path filter into `embedded()` data — supported (Discourse backs it with
-  // expression indexes `data::jsonb ->> 'display_username'`), except on pg-mem, which cannot parse the pushed-down
-  // `#>` equality (pinned in bugs.test.ts, so this case skips pg-mem). The SET is a GAP: there is no dotted-path
-  // update (QUERY_SURFACE §3), so each matching row is read, its data rewritten in JS and saved.
+  // expression indexes `data::jsonb ->> 'display_username'`). The SET is a GAP: there is no dotted-path update
+  // (QUERY_SURFACE §3), so each matching row is read, its data rewritten in JS and saved.
   onEveryEngineExcept(["Postgres (pg-mem)"], "UpdateUsername: find notifications by data.display_username (dotted path) and rewrite the nested key (GAP: read + save)", async (backend) => {
     const { m } = await forum(backend);
     const N0 = 3_000_000_000;
@@ -1679,8 +1672,7 @@ describe("discourse", () => {
 
   // SUPPORTED — posts.raw/cooked are `text`: emoji (ZWJ sequences, flags, skin tones), CJK, RTL Arabic/Hebrew,
   // combining marks, and a ~30,000-character body (max_post_length defaults to 32,000) round-trip byte-exact and
-  // are searchable by substring. (Kept under 64 KB of UTF-8: the same body in CJK is refused on MySQL —
-  // BUG discourse-7.)
+  // are searchable by substring. (Longer-than-64 KB bodies on MySQL: discourse-7 in bugs.test.ts.)
   onEveryEngine(engines, "Unicode and long posts: emoji/CJK/RTL/combining marks and a 30,000-character body round-trip and match", async (backend) => {
     const { m } = await forum(backend);
     const head = "👩‍💻 🇩🇪 👍🏽 日本語のテキスト مرحبا بالعالم שלום café Ελληνικά — ";
@@ -1764,7 +1756,7 @@ describe("discourse", () => {
   // ["http://key", "https://key"]).min_by(&:id)` after normalize_url: downcase, strip the trailing slash) through
   // an `embed_url_lower` shadow (the expression index is a GAP), and Theme#user_selectable_count
   // (`UserOption.where(theme_ids: [id]).count` — an exact integer[] match) as `size(1)` + `contains(id)`: the
-  // natural `eq("theme_ids", [id])` gives different answers on different engines (BUG discourse-3).
+  // direct `eq("theme_ids", [id])` is pinned as discourse-3.
   onEveryEngine(engines, "TopicEmbed.topic_id_for_embed (lower(embed_url) via shadow) and Theme#user_selectable_count (exact integer[] match)", async (backend) => {
     const { m } = await forum(backend);
     const topicIdForEmbed = async (url: string) => {

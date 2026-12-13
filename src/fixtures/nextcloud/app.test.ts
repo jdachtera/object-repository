@@ -1,6 +1,6 @@
 /**
  * Nextcloud server's data layer on object-repository: representative operations taken from its query
- * code (nextcloud/server, commit in README.md), each labelled like docs/QUERY_SURFACE.md:
+ * code (nextcloud/server, commit in README.md), each labelled:
  *
  *   SUPPORTED — expressible with the public API; the test runs on every engine and must equal the
  *               in-memory reference.
@@ -235,7 +235,8 @@ describe("file cache", () => {
 
   // SUPPORTED — Cache::getChildIds: `path LIKE escapeLikeParameter($path) . '/%'`. Folder names carry
   // LIKE metacharacters ("100%_done", "Photos_2024"); an unescaped LIKE would also match the decoy
-  // "1000_done". startsWith() matches literally on every engine (but see the GAP on how it executes).
+  // "1000_done". startsWith() matches literally on every engine (on Postgres/MySQL that part is checked in
+  // memory; see the partial push-down case).
   onEveryEngine(engines, "SUPPORTED Cache::getChildIds — path prefix with literal % and _", async (backend) => {
     const { nc } = await nextcloud(backend);
     return {
@@ -294,8 +295,8 @@ describe("file cache", () => {
 
   // GAP — Storage::removeFileCacheEntries / cleanByMountId: `DELETE FROM filecache WHERE storage = ?
   // AND fileid IN (…)` in chunks of 1000 until nothing is left, then the storages and mounts rows, in
-  // one transaction. There is no delete-by-filter (patchWhere has no remove counterpart): every row is
-  // fetched and removed individually. Pinned: the transaction works (and rolls back when the callback
+  // one transaction. `removeWhere` is refused inside a transaction on the batching engines, so every row
+  // is fetched and removed individually. Pinned: the transaction works (and rolls back when the callback
   // throws, on every engine); the cost is one full read of the storage's file tree.
   onEveryEngine(engines, "GAP Storage::cleanByMountId — delete by filter in a transaction (load + remove each)", async (backend) => {
     const { orm, nc } = await nextcloud(backend);
@@ -495,7 +496,7 @@ describe("sharing", () => {
   // UserConfig searches `(flags & FLAG_INDEXED) <> FLAG_INDEXED`; the value language has no bitwise AND.
   // Workaround pinned: enumerate the values that have the bit (`inList`, 16 of 32 for a share
   // permission) — fine for 5-bit masks, unworkable for wide ones. (`mod(field, 2^(k+1)) >= 2^k` also
-  // works, except on pg-mem: osticket-9.)
+  // works.)
   onEveryEngine(engines, "GAP bitmask filters (permissions & SHARE, flags & INDEXED) — enumerated values", async (backend) => {
     const { nc } = await nextcloud(backend);
     const withBit = (bit: number, width: number) => Array.from({ length: 1 << width }, (_, v) => v).filter((v) => (v & bit) === bit);
@@ -978,16 +979,15 @@ describe("cross-cutting gaps", () => {
     });
   }
 
-  // SUPPORTED (was a GAP) — partial push-down, measured on the SQL the Postgres backend emits (pg-mem,
-  // through a logging client — the documented "inject any pg client" seam). When part of a filter can't
-  // be compiled, the compilable conjuncts still narrow the read (`WHERE storage = ?`) and the rest is
-  // checked in memory; before, the whole query became `SELECT * FROM table`. In Nextcloud that is
-  //   - getChildIds of any folder whose name has `_`, `%` or `\` ("Photos_2024") — LIKE metacharacters
-  //     scan instead of being escaped;
+  // SUPPORTED — partial push-down, measured on the SQL the Postgres backend emits (pg-mem, through a
+  // logging client — the documented "inject any pg client" seam). When part of a filter can't be compiled,
+  // the compilable conjuncts still narrow the read (`WHERE storage = ?`) and the rest is checked in memory
+  // rather than the whole query becoming `SELECT * FROM table`. In Nextcloud the non-compilable parts are
+  //   - getChildIds of any folder whose name has `_`, `%` or `\` ("Photos_2024");
   //   - every case-insensitive search (file search, user/group search) — ILIKE never pushes down;
   //   - any equality on a boolean column (share.reminder_sent / password_by_talk);
-  // each a full read of oc_filecache / oc_share — the largest tables of an instance — before. No warning
-  // is logged for the in-memory part (see the roadmap's scan-fallback signal).
+  // and oc_filecache / oc_share are the largest tables of an instance. No warning is logged for the
+  // in-memory part.
   it("SUPPORTED partial push-down: a non-pushable conjunct no longer drops the pushable ones [Postgres dialect]", async () => {
     const statements: string[] = [];
     const pool = new (newDb().adapters.createPg().Pool)();
