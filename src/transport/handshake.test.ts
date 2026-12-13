@@ -39,7 +39,7 @@ describe("schema fingerprint", () => {
 
 describe("RemoteBackend.handshake", () => {
   function server(fingerprint?: string) {
-    return new InProcessTransport(new BackendAdapter(new InMemoryBackend(), fingerprint));
+    return new InProcessTransport(new BackendAdapter({ backend: new InMemoryBackend(), models: null, fingerprint }));
   }
 
   it("passes when client and server schemas match", async () => {
@@ -84,13 +84,7 @@ describe("a rolling deploy: the two ends legitimately differ", () => {
 
   const connect = (server: RepositoryManager) => {
     const adapter = new BackendAdapter(
-      new InMemoryBackend(),
-      server.fingerprint(),
-      undefined,
-      undefined,
-      undefined,
-      { schemaVersion: 7, minSupportedSchemaVersion: 5 }
-    );
+      { backend: new InMemoryBackend(), models: null, fingerprint: server.fingerprint(), schema: { schemaVersion: 7, minSupportedSchemaVersion: 5 } });
     return new RemoteBackend(new InProcessTransport(adapter), new InMemoryBackend().capabilities);
   };
 
@@ -137,7 +131,7 @@ describe("per-request enforcement over the backend transport", () => {
     const { RemoteBackend, SchemaTooOldError, SchemaMismatchError } = await import("./RemoteBackend.js");
     const { InMemoryBackend } = await import("../backends/memory/InMemoryBackend.js");
     const { SYSTEM_CONTEXT } = await import("../core/types.js");
-    const adapter = new BackendAdapter(new InMemoryBackend(), undefined, undefined, undefined, undefined, { schemaVersion: 7, minSupportedSchemaVersion: 7 });
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, schema: { schemaVersion: 7, minSupportedSchemaVersion: 7 } });
     const remote = new RemoteBackend(new InProcessTransport(adapter), new InMemoryBackend().capabilities);
     const query = remote.query({ model: "User", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
     await expect(query).rejects.toBeInstanceOf(SchemaTooOldError);
@@ -153,7 +147,7 @@ describe("commands under a versioned server", () => {
     const { RepositoryManager } = await import("../repository/RepositoryManager.js");
     const { command } = await import("./command.js");
     const commands = { ping: command({ handler: async () => "pong" }) };
-    const adapter = new BackendAdapter(new InMemoryBackend(), undefined, commands, undefined, undefined, { schemaVersion: 3 });
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, schema: { schemaVersion: 3 } });
     const transport = new InProcessTransport(adapter);
 
     const current = new RepositoryManager({ schema: { schemaVersion: 3 } }).commands<typeof commands>(transport);
@@ -173,7 +167,7 @@ describe("commands under a versioned server", () => {
     const commands = { ping: command({ handler: async () => "pong" }) };
     const serverOrm = new RepositoryManager({ schema: { schemaVersion: 3 } });
     serverOrm.define({ name: "Note", properties: { body: text() } });
-    const adapter = new BackendAdapter(new InMemoryBackend(), serverOrm.fingerprint(), commands, undefined, undefined, { schemaVersion: 3 });
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, fingerprint: serverOrm.fingerprint(), commands, schema: { schemaVersion: 3 } });
     const transport = new InProcessTransport(adapter);
 
     const orm = new RepositoryManager({ schema: { schemaVersion: 3 } });

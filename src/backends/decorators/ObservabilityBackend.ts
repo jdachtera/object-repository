@@ -8,7 +8,7 @@
  * stack and it observes exactly the operations that cross that seam.
  *
  * Unlike a fixed decorator class, this **mirrors the inner backend's capabilities exactly** — it only
- * exposes `count`/`aggregate`/`patch`/`upsert`/`raw`/`transaction`/`migrate` when the inner does, so
+ * exposes `count`/`aggregate`/`patch`/`upsert`/`raw`/`transaction` when the inner does, so
  * wrapping never downgrades push-down (the `isCounting`/`isAggregating`/… probes still see the truth).
  * Synchronous queue ops (`save`/`remove`) and the change feed pass straight through untimed; the write
  * cost surfaces on `persist`.
@@ -40,7 +40,6 @@ import {
   isTransactional,
   isUpserting
 } from "../../core/Backend.ts";
-import { isMigratable, type MigratableBackend, type Migration } from "../sql/migrate.ts";
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { AggregatePlan, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 
@@ -56,9 +55,7 @@ export type Operation =
   | "patchMany"
   | "upsert"
   | "raw"
-  | "transaction"
-  | "migrate"
-  | "rollback";
+  | "transaction";
 
 /** One observed operation: what ran, how long it took, and whether it succeeded. */
 export interface OperationEvent {
@@ -119,7 +116,7 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
 
   // Core surface — always present.
   const wrapped: Backend & Partial<
-    CountingBackend & AggregatingBackend & WindowingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & TransactionalBackend & MigratableBackend & SchemaAwareBackend
+    CountingBackend & AggregatingBackend & WindowingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & TransactionalBackend & SchemaAwareBackend
   > = {
     capabilities: backend.capabilities,
     query: (plan, ctx) => timed("query", plan.model, len, () => backend.query(plan, ctx)),
@@ -182,12 +179,6 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
     const inner = backend;
     wrapped.transaction = <T>(fn: (tx: Backend) => Promise<T>, ctx: Context) =>
       timed("transaction", undefined, () => undefined, () => inner.transaction(fn, ctx));
-  }
-  if (isMigratable(backend)) {
-    const inner = backend;
-    wrapped.migrate = (migrations: Migration[]) => timed("migrate", undefined, (r) => r.applied.length, () => inner.migrate(migrations));
-    wrapped.rollback = (migrations: Migration[], count: number) =>
-      timed("rollback", undefined, (r) => r.applied.length, () => inner.rollback(migrations, count));
   }
 
   return wrapped;

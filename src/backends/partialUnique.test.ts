@@ -23,7 +23,7 @@ import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
 import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { MySqlBackend } from "./sql/MySqlBackend.js";
 import { MongoBackend } from "./mongo/MongoBackend.js";
-import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySets, uniqueKeySpecs } from "./util/unique.js";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpecs } from "./util/unique.js";
 import type { Backend, IndexSpec } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 
@@ -418,7 +418,6 @@ describe("the reference's unique-key toolkit", () => {
     expect(uniqueKey({ k: "x", status: "live" }, spec!)).toBe('["x"]');
     expect(uniqueKey({ k: "x", status: "draft" }, spec!)).toBeNull();
     expect(uniqueKey({ k: "x", status: "draft" }, ["k"])).toBe('["x"]'); // a bare field list has no predicate
-    expect(uniqueKeySets([index(live)])).toEqual([["k"]]);
   });
 
   it("sameBatchConflict ignores rows outside the predicate", () => {

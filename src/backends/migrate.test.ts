@@ -1,17 +1,17 @@
 /**
- * Versioned migrations: `orm.migrate` applies each not-yet-applied migration once (tracked in
- * `_object_repository_migrations`), running its recorded DDL + backfills; `orm.rollback` reverts via `down`. The
- * full lifecycle runs behaviorally on pg-mem; the MySQL DDL (no in-process engine) is asserted as the
- * exact statement stream against a capturing fake, alongside the Postgres stream.
+ * Versioned migrations: `orm.migrate` applies each not-yet-applied migration once, and `orm.rollback`
+ * reverts via `down`. A database migrated by 2.x's SQL-only flow has its history adopted, not re-run.
+ * The full lifecycle runs on pg-mem.
  */
 import { describe, it, expect } from "vitest";
 import { newDb } from "pg-mem";
 import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { PolicyBackend } from "./decorators/PolicyBackend.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
-import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE } from "./sql/migrate.js";
-import type { Migration } from "./sql/migrate.js";
-import { postgresDialect, mysqlDialect } from "./sql/dialect.js";
+import type { Migration } from "../migrations/types.js";
+
+/** The tracking table of 2.x's SQL-only migration flow, whose history the runner adopts. */
+const MIGRATIONS_TABLE = "_object_repository_migrations";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import type { SqlExecutor } from "./sql/SqlBackend.js";
 import type { MigrationBuilder } from "../migrations/types.js";
@@ -22,23 +22,6 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 function pgManager() {
   const { Pool } = newDb().adapters.createPg();
   return new RepositoryManager({ backend: new PostgresBackend(new Pool()) });
-}
-
-/** Records every statement a runner emits (and answers the tracking SELECT from an in-memory set). */
-class SpyExec implements SqlExecutor {
-  readonly log: string[] = [];
-  private readonly applied = new Set<string>();
-  async run(sql: string, params: unknown[]): Promise<Record<string, unknown>[]> {
-    if (/information_schema/i.test(sql)) return []; // introspection probe — plumbing, not logged
-    this.log.push(sql);
-    if (/^SELECT .* FROM .+_object_repository_migrations/i.test(sql)) return [...this.applied].map((name) => ({ name }));
-    if (/^INSERT INTO .+_object_repository_migrations/i.test(sql)) this.applied.add(String(params[0]));
-    if (/^DELETE FROM .+_object_repository_migrations/i.test(sql)) this.applied.delete(String(params[0]));
-    return [];
-  }
-  verbs(): string[] {
-    return this.log.map((s) => s.trim().split(/\s|\(/)[0]!.toUpperCase());
-  }
 }
 
 describe("migrations — lifecycle (pg-mem)", () => {
@@ -236,64 +219,5 @@ describe("migrations — errors and non-SQL backends", () => {
         { name: "dup", up: () => {} }
       ])
     ).rejects.toThrow(/Duplicate migration name/);
-  });
-});
-
-describe("migrations — MySQL DDL statement stream (capturing fake)", () => {
-  it("emits backtick MySQL DDL for every operation, wrapped by the tracking table + insert", async () => {
-    const exec = new SpyExec();
-    const migration: Migration = {
-      name: "0001_all_ops",
-      up: (m) => {
-        m.createTable("Song", [{ name: "plays", type: "integer" }]);
-        m.addColumn("Song", "title", "text");
-        m.renameColumn("Song", "title", "name");
-        m.alterColumnType("Song", "plays", "float");
-        m.createIndex("Song", "by_name", ["name"], true, { name: "text" }); // TEXT column → (255) prefix, and unique: a hash
-        m.dropIndex("Song", "by_name");
-        m.dropColumn("Song", "name");
-        m.dropTable("Song");
-        m.sql("UPDATE `Song` SET `plays` = 0");
-      }
-    };
-    // now() is injected so the runner never touches Date.now — pass a fixed stamp.
-    const report = await runMigrations(exec, mysqlDialect, [migration], () => 1234);
-    expect(report).toEqual({ applied: ["0001_all_ops"], skipped: [] });
-
-    const ddl = exec.log.filter((s) => !/_object_repository_migrations/.test(s));
-    expect(ddl).toEqual([
-      "CREATE TABLE IF NOT EXISTS `Song` (`uuid` varchar(255) PRIMARY KEY, `plays` bigint, `_extra` longtext) COLLATE=utf8mb4_0900_bin",
-      "ALTER TABLE `Song` ADD COLUMN `title` longtext",
-      "ALTER TABLE `Song` RENAME COLUMN `title` TO `name`",
-      "ALTER TABLE `Song` MODIFY COLUMN `plays` double",
-      "CREATE UNIQUE INDEX `by_name` ON `Song` (`name`(255), (CAST(UNHEX(SHA2(`name`, 256)) AS BINARY(32))))",
-      "DROP INDEX `by_name` ON `Song`",
-      "ALTER TABLE `Song` DROP COLUMN `name`",
-      "DROP TABLE IF EXISTS `Song`",
-      "UPDATE `Song` SET `plays` = 0"
-    ]);
-
-    // The tracking table is created first and the migration recorded (positional `?`, MySQL types).
-    expect(exec.log[0]).toBe(
-      "CREATE TABLE IF NOT EXISTS `_object_repository_migrations` (`name` varchar(255) PRIMARY KEY, `applied_at` bigint)"
-    );
-    expect(exec.log.at(-1)).toBe("INSERT INTO `_object_repository_migrations` (`name`, `applied_at`) VALUES (?, ?)");
-  });
-
-  it("Postgres renumbers the tracking insert placeholders and deletes on rollback", async () => {
-    const exec = new SpyExec();
-    const migration: Migration = {
-      name: "m",
-      up: (m) => m.addColumn("t", "c", "text"),
-      down: (m) => m.dropColumn("t", "c")
-    };
-    await runMigrations(exec, postgresDialect, [migration], () => 1);
-    expect(exec.log.some((s) => s === `INSERT INTO "${MIGRATIONS_TABLE}" ("name", "applied_at") VALUES ($1, $2)`)).toBe(true);
-
-    exec.log.length = 0;
-    const report = await rollbackMigrations(exec, postgresDialect, [migration], 1);
-    expect(report).toEqual({ applied: ["m"], skipped: [] });
-    expect(exec.log).toContain(`ALTER TABLE "t" DROP COLUMN "c"`);
-    expect(exec.log).toContain(`DELETE FROM "${MIGRATIONS_TABLE}" WHERE "name" = $1`);
   });
 });

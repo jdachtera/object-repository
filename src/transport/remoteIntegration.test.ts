@@ -13,7 +13,7 @@ import { eq, gt } from "../expressions/builders.js";
 describe("RepositoryManager over a RemoteBackend (client/server in-process)", () => {
   function clientServer() {
     const server = new InMemoryBackend();
-    const transport = new InProcessTransport(new BackendAdapter(server));
+    const transport = new InProcessTransport(new BackendAdapter({ backend: server, models: null }));
     const remote = new RemoteBackend(transport, server.capabilities);
     return new RepositoryManager({ backend: remote });
   }

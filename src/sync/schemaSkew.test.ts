@@ -19,7 +19,7 @@ const ctx = SYSTEM_CONTEXT;
 
 /** A client syncing against a server that declares versions 7 / floor 5. */
 function connected(clientSchema?: SchemaVersioning, serverSchema: SchemaVersioning = { schemaVersion: 7, minSupportedSchemaVersion: 5 }) {
-  const adapter = new SyncTargetAdapter(new InMemorySyncTarget(), serverSchema);
+  const adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, schema: serverSchema });
   const remote = new RemoteSyncTarget(new InProcessTransport(adapter));
   return new SyncBackend({ local: new InMemoryBackend(), remote, ...(clientSchema ? { schema: clientSchema } : {}) });
 }
@@ -50,10 +50,9 @@ describe("the sync handshake", () => {
 });
 
 describe("deployability of the check itself", () => {
-  it("syncs against a server too old to know the handshake method", async () => {
-    // An upgraded client must not be blocked by a server that has not been redeployed yet, so an
-    // UNSUPPORTED_METHOD answer reads as 'unchecked' rather than as a refusal.
-    const adapter = new SyncTargetAdapter(new InMemorySyncTarget()); // no schema declared
+  it("syncs against a server that declares no schema", async () => {
+    // A server with nothing to compare against can't refuse the client's schema.
+    const adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null }); // no schema declared
     const remote = new RemoteSyncTarget(new InProcessTransport(adapter));
     const client = new SyncBackend({ local: new InMemoryBackend(), remote, schema: { schemaVersion: 7 } });
 
@@ -91,25 +90,25 @@ describe("deployability of the check itself", () => {
 
 describe("the server enforces, and nothing fails open", () => {
   it("refuses a client that never shakes hands, once the floor has risen past version 0", async () => {
-    const adapter = new SyncTargetAdapter(new InMemorySyncTarget(), { schemaVersion: 7, minSupportedSchemaVersion: 5 });
+    const adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, schema: { schemaVersion: 7, minSupportedSchemaVersion: 5 } });
     const transport = new InProcessTransport(adapter);
     const response = await transport.request({ method: "pull", params: { cursor: null } }, ctx);
     expect(response).toMatchObject({ ok: false, error: { code: "SCHEMA_TOO_OLD" } });
   });
 
   it("still serves a pre-versioning client while the floor allows version 0", async () => {
-    const adapter = new SyncTargetAdapter(new InMemorySyncTarget(), { schemaVersion: 1 }); // floor defaults to 0
+    const adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, schema: { schemaVersion: 1 } }); // floor defaults to 0
     const response = await new InProcessTransport(adapter).request({ method: "pull", params: { cursor: null } }, ctx);
     expect(response.ok).toBe(true);
   });
 
   it("refuses a connected client on its next request after a redeploy raises the floor", async () => {
-    let adapter = new SyncTargetAdapter(new InMemorySyncTarget(), { schemaVersion: 7, minSupportedSchemaVersion: 5 });
+    let adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, schema: { schemaVersion: 7, minSupportedSchemaVersion: 5 } });
     const transport = new InProcessTransport({ handle: (request, context) => adapter.handle(request, context) });
     const client = new SyncBackend({ local: new InMemoryBackend(), remote: new RemoteSyncTarget(transport), schema: { schemaVersion: 6 } });
     await client.reconcile(ctx); // handshake passes, once per session
 
-    adapter = new SyncTargetAdapter(new InMemorySyncTarget(), { schemaVersion: 8, minSupportedSchemaVersion: 7 });
+    adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, schema: { schemaVersion: 8, minSupportedSchemaVersion: 7 } });
     await expect(client.reconcile(ctx)).rejects.toMatchObject({ code: "SCHEMA_TOO_OLD" });
   });
 

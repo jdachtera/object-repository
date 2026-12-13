@@ -56,8 +56,6 @@ import {
   type IndexKey,
   type SqlDialect
 } from "./dialect.ts";
-import { runMigrations, rollbackMigrations, MIGRATIONS_TABLE, warnLegacyMigrations } from "./migrate.ts";
-import type { MigratableBackend, Migration, MigrationReport } from "./migrate.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 
@@ -151,6 +149,9 @@ export interface ScanEvent {
   rows: number;
 }
 
+/** The tracking table of the SQL-only migration flow 2.x shipped; the portable runner adopts what it recorded. */
+const LEGACY_MIGRATIONS_TABLE = "_object_repository_migrations";
+
 export class SqlBackend
   implements
     Backend,
@@ -159,7 +160,6 @@ export class SqlBackend
     AggregatingBackend,
     RawQueryable<SqlRawQuery>,
     TransactionalBackend,
-    MigratableBackend,
     LeasingBackend,
     PatchingBackend,
     MultiPatchingBackend
@@ -614,12 +614,12 @@ export class SqlBackend
    * every one of those migrations pending and re-apply it against live data.
    */
   async legacyMigrationNames(): Promise<string[]> {
-    const probe = this.dialect.columnsQuery(MIGRATIONS_TABLE);
+    const probe = this.dialect.columnsQuery(LEGACY_MIGRATIONS_TABLE);
     const columns = await this.exec.run(probe.sql, probe.params);
     if (columns.length === 0) return [];
     const rows = await this.exec.run(
       // In the order they were applied: adoption keeps that order, which is what `rollback` walks.
-      `SELECT ${this.dialect.column("name")} AS name FROM ${this.dialect.ref(MIGRATIONS_TABLE)} ORDER BY ${this.dialect.column("applied_at")}, ${this.dialect.column("name")}`,
+      `SELECT ${this.dialect.column("name")} AS name FROM ${this.dialect.ref(LEGACY_MIGRATIONS_TABLE)} ORDER BY ${this.dialect.column("applied_at")}, ${this.dialect.column("name")}`,
       []
     );
     return rows.map((row) => String(row.name));
@@ -856,28 +856,6 @@ export class SqlBackend
     _ctx: Context
   ): Promise<R[]> {
     return (await this.exec.run(query.sql, query.params ?? [])) as R[];
-  }
-
-  /**
-   * Apply a versioned migration set (create/drop table, add/drop/rename/retype column, index DDL, and
-   * raw backfills), each recorded in a `_object_repository_migrations` table so re-runs are no-ops. Run this at
-   * deploy/startup — the in-memory schema the backend caches from `registerModel` is not hot-reloaded,
-   * so define models against the post-migration shape.
-   *
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
-   */
-  async migrate(migrations: Migration[]): Promise<MigrationReport> {
-    warnLegacyMigrations();
-    return runMigrations(this.exec, await this.alterDialect(), migrations, () => Date.now());
-  }
-
-  /**
-   * Revert the `count` most-recently-applied migrations that declare a `down` (default 1).
-   * @deprecated The SQL-only migration flow. Use `orm.migrate()` and `orm.rollback()` with a `Migration` from `object-repository/migrations`; its builder keeps these method names, and it adopts the names this flow recorded. Removed in 4.0 (docs/UPGRADING.md).
-   */
-  async rollback(migrations: Migration[], count = 1): Promise<MigrationReport> {
-    warnLegacyMigrations();
-    return rollbackMigrations(this.exec, await this.alterDialect(), migrations, count);
   }
 
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {

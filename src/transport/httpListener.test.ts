@@ -33,7 +33,7 @@ describe("createRequestListener", () => {
       },
       () => Promise.reject(new Error("bad token"))
     ]) {
-      await withServer(new BackendAdapter(new InMemoryBackend()), { context }, async (url) => {
+      await withServer(new BackendAdapter({ backend: new InMemoryBackend(), models: null }), { context }, async (url) => {
         const res = await post(url, "{}");
         expect(res.status).toBe(401);
         expect(((await res.json()) as { error: { code: string } }).error.code).toBe("UNAUTHORIZED");
@@ -42,7 +42,7 @@ describe("createRequestListener", () => {
   });
 
   it("rejects an oversized body with 413 PAYLOAD_TOO_LARGE", async () => {
-    await withServer(new BackendAdapter(new InMemoryBackend()), { maxBodyBytes: 16 }, async (url) => {
+    await withServer(new BackendAdapter({ backend: new InMemoryBackend(), models: null }), { maxBodyBytes: 16 }, async (url) => {
       const res = await post(url, "x".repeat(4096));
       expect(res.status).toBe(413);
       expect(((await res.json()) as { error: { code: string } }).error.code).toBe("PAYLOAD_TOO_LARGE");
@@ -50,7 +50,7 @@ describe("createRequestListener", () => {
   });
 
   it("answers 501 when the adapter has no change feed, and 404 for unknown routes", async () => {
-    const adapter = new BackendAdapter(new InMemoryBackend());
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     const noFeed = { handle: adapter.handle.bind(adapter) } as TransportAdapter;
     await withServer(noFeed, undefined, async (url) => {
       const res = await fetch(`${url}/changes`);
@@ -84,7 +84,7 @@ describe("createRequestListener", () => {
   });
 
   it("serves RPC and the change feed on custom paths", async () => {
-    const adapter = new BackendAdapter(new InMemoryBackend());
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     await withServer(adapter, { rpcPath: "/api/call", changesPath: "/api/stream" }, async (url) => {
       expect((await fetch(`${url}/rpc`, { method: "POST", body: "{}" })).status).toBe(404);
       expect((await fetch(`${url}/api/call`, { method: "POST", body: "nope" })).status).toBe(400);

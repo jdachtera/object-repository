@@ -16,7 +16,7 @@ const plan: QueryPlan = { model: "U", where: all().serialize(), order: [], pagin
 describe("RemoteBackend", () => {
   it("round-trips queryUuids and remove through the in-process transport", async () => {
     const inner = new InMemoryBackend();
-    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter(inner)), inner.capabilities);
+    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: inner, models: null })), inner.capabilities);
     remote.save("U", { uuid: "a", n: 1 }, ctx);
     remote.save("U", { uuid: "b", n: 2 }, ctx);
     await remote.persist(ctx);
@@ -30,7 +30,7 @@ describe("RemoteBackend", () => {
 
   it("create() over a transport honors onConflict instead of upserting", async () => {
     const inner = new InMemoryBackend();
-    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter(inner)), inner.capabilities);
+    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: inner, models: null })), inner.capabilities);
     const orm = new RepositoryManager({ backend: remote });
     const counters = orm.define({ name: "Counter", properties: { label: text() } });
     await counters.create({ uuid: "x", label: "first" });
@@ -63,7 +63,7 @@ describe("RemoteBackend", () => {
     // The Repository's query cache is invalidated by change events only. With no upstream feed, the
     // client's own persist must report its writes, or a list() after it serves the old result.
     const inner = new InMemoryBackend();
-    const adapter = new BackendAdapter(inner);
+    const adapter = new BackendAdapter({ backend: inner, models: null });
     const requestOnly: Transport = { request: (op, requestCtx) => adapter.handle(op, requestCtx) };
     const orm = new RepositoryManager({ backend: new RemoteBackend(requestOnly, inner.capabilities) });
     const users = orm.define({ name: "U", properties: { name: text() } });
@@ -79,7 +79,7 @@ describe("RemoteBackend", () => {
 
   it("with a push feed open, leaves the reporting to the server (each event once)", async () => {
     const inner = new InMemoryBackend();
-    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter(inner)), inner.capabilities);
+    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: inner, models: null })), inner.capabilities);
     const seen: string[] = [];
     const unsubscribe = remote.changes((event) => seen.push(`${event.kind}:${event.uuid}`), ctx);
     remote.save("U", { uuid: "a", n: 1 }, ctx);

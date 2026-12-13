@@ -18,7 +18,7 @@ async function startServer(
   backend: InMemoryBackend
 ): Promise<{ wss: WebSocketServer; url: string }> {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  attachWebSocketServer(wss, new BackendAdapter(backend));
+  attachWebSocketServer(wss, new BackendAdapter({ backend, models: null }));
   await new Promise<void>((resolve) => wss.on("listening", resolve));
   const port = (wss.address() as AddressInfo).port;
   return { wss, url: `ws://127.0.0.1:${port}` };
@@ -108,7 +108,7 @@ describe("WebSocket transport", () => {
     const inner = new InMemoryBackend();
     const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-    attachWebSocketServer(wss, new BackendAdapter(inner), {
+    attachWebSocketServer(wss, new BackendAdapter({ backend: inner, models: null }), {
       context: (req) => {
         seenHeaders.push(req.headers);
         return { identity: { id: String(req.headers["x-agent-token"] ?? "") } };

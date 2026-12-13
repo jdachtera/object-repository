@@ -4,15 +4,13 @@
  *
  * Without `registerModel`'s `fields` argument, a SQL store behind the decorator provisions a
  * `(uuid, _extra)` table with no typed columns and no indexes (`rawQuery.test.ts` checks the same for
- * `PolicyBackend`). Declaring `migrate` unconditionally (and throwing inside) would make `isMigratable()`
- * answer for the decorator rather than for the stack, turning a checkable boolean into a runtime failure.
+ * `PolicyBackend`).
  */
 import { describe, it, expect } from "vitest";
 import { HooksBackend } from "./decorators/HooksBackend.js";
 import { PolicyBackend } from "./decorators/PolicyBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
-import { isMigratable } from "./sql/migrate.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/index.js";
 import type { Backend, FieldSpec, IndexSpec, SchemaAwareBackend } from "../core/Backend.js";
@@ -62,29 +60,7 @@ describe("decorators forward the schema contract", () => {
 });
 
 describe("decorators report capabilities honestly", () => {
-  it("PolicyBackend over a non-migratable store is not migratable", () => {
-    expect(isMigratable(new PolicyBackend(new InMemoryBackend(), {}))).toBe(false);
-  });
-
-  it("PolicyBackend over a migratable store is migratable, and forwards", async () => {
-    let seen: string[] = [];
-    const migratable = Object.assign(new InMemoryBackend(), {
-      migrate: async (migrations: { name: string }[]) => {
-        seen = migrations.map((m) => m.name);
-        return { applied: seen, skipped: [] };
-      },
-      rollback: async () => ({ applied: [], skipped: [] })
-    }) as unknown as Backend;
-
-    const policy = new PolicyBackend(migratable, {});
-    expect(isMigratable(policy)).toBe(true);
-
-    const report = await policy.migrate!([{ name: "m1", up: () => undefined }]);
-    expect(seen).toEqual(["m1"]);
-    expect(report.applied).toEqual(["m1"]);
-  });
-
-  it("still enforces its read policy over a migratable inner store", async () => {
+  it("PolicyBackend still enforces its read policy", async () => {
     const inner = new InMemoryBackend();
     const policy = new PolicyBackend(inner, { read: () => null });
     policy.save("Note", { uuid: "n1", title: "t" }, SYSTEM_CONTEXT);

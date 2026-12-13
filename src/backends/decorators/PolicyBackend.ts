@@ -14,7 +14,6 @@ import type {
 } from "../../core/Backend.ts";
 import { isCounting, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
 import { substituteNode } from "../../repository/mirror.ts";
-import { isMigratable, type Migration, type MigrationReport } from "../sql/migrate.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
@@ -84,16 +83,6 @@ export interface AccessPolicy {
 export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBackend, RawQueryable, MigrationTargeting {
   readonly capabilities: Capabilities;
 
-  /**
-   * The legacy SQL-only migration hatch. Schema migration is a deploy-time operation, not a per-request
-   * one, so it forwards to the inner store untouched (the portable runner gets there through
-   * `migrationTarget`). Attached in the constructor **only when the inner store is migratable**, so
-   * `isMigratable(policyBackend)` answers for the stack it actually wraps; a method declared
-   * unconditionally would make the capability probe report a hatch that isn't there.
-   */
-  migrate?: (migrations: Migration[]) => Promise<MigrationReport>;
-  rollback?: (migrations: Migration[], count: number) => Promise<MigrationReport>;
-
   private pending: PendingWrite[] = [];
   /** Weak, so a server minting a context per request doesn't accumulate them. */
   private readonly contextKeys = new WeakMap<Context, number>();
@@ -106,11 +95,6 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
-    if (isMigratable(inner)) {
-      const migratable = inner;
-      this.migrate = (migrations) => migratable.migrate(migrations);
-      this.rollback = (migrations, count) => migratable.rollback(migrations, count);
-    }
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {

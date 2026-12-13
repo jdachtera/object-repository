@@ -12,7 +12,6 @@ import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { PostgresBackend } from "./sql/PostgresBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { isCounting, isAggregating, isTransactional, isRawQueryable, isSchemaAware, isPatching } from "../core/Backend.js";
-import { isMigratable } from "./sql/migrate.js";
 import { text, integer } from "../properties/factories.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { Context } from "../core/types.js";
@@ -25,7 +24,6 @@ import type {
   UpsertingBackend,
   RawQueryable
 } from "../core/Backend.js";
-import type { MigratableBackend } from "./sql/migrate.js";
 import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.js";
 
 const ctx = SYSTEM_CONTEXT;
@@ -43,7 +41,6 @@ describe("observe: capability preservation", () => {
     expect(isCounting(obs)).toBe(false);
     expect(isAggregating(obs)).toBe(false);
     expect(isTransactional(obs)).toBe(false); // no `transaction` method (the capabilities flag is separate)
-    expect(isMigratable(obs)).toBe(false);
     expect(isRawQueryable(obs)).toBe(false);
     expect(isPatching(obs)).toBe(true); // the in-memory store patches natively (atomically)
   });
@@ -54,7 +51,6 @@ describe("observe: capability preservation", () => {
     expect(isCounting(obs)).toBe(true);
     expect(isAggregating(obs)).toBe(true);
     expect(isTransactional(obs)).toBe(true);
-    expect(isMigratable(obs)).toBe(true);
     expect(isRawQueryable(obs)).toBe(true);
     expect(obs.capabilities).toBe(pg.capabilities); // the capabilities descriptor is forwarded as-is
   });
@@ -139,9 +135,7 @@ describe("observe: instruments every capability", () => {
       patchMany: async () => 3,
       upsert: async () => {},
       raw: async () => [{}, {}],
-      transaction: async (fn: (tx: Backend) => Promise<unknown>) => fn(full as unknown as Backend),
-      migrate: async () => ({ applied: ["m1"], skipped: [] }),
-      rollback: async () => ({ applied: ["m1"], skipped: [] })
+      transaction: async (fn: (tx: Backend) => Promise<unknown>) => fn(full as unknown as Backend)
     };
     const events: OperationEvent[] = [];
     const obs = observe(full as unknown as Backend, { now: clock(2), onOperation: (e) => events.push(e) }) as Backend &
@@ -150,8 +144,7 @@ describe("observe: instruments every capability", () => {
       PatchingBackend &
       MultiPatchingBackend &
       UpsertingBackend &
-      RawQueryable &
-      MigratableBackend & { transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> };
+      RawQueryable & { transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> };
     const agg: AggregatePlan = { model: "M", where: { type: "all" }, groupBy: [], aggregates: [{ name: "n", op: "count" }] };
 
     await obs.queryUuids(allOf("M"), ctx);
@@ -162,17 +155,14 @@ describe("observe: instruments every capability", () => {
     await obs.upsert("M", { type: "all" }, {}, {}, ctx);
     await obs.raw({ sql: "x" }, ctx);
     await obs.transaction(async () => "ok", ctx);
-    await obs.migrate([]);
-    await obs.rollback([], 1);
     obs.discardPending!();
 
     expect(events.map((e) => e.operation)).toEqual([
-      "queryUuids", "count", "aggregate", "patch", "patchMany", "upsert", "raw", "transaction", "migrate", "rollback"
+      "queryUuids", "count", "aggregate", "patch", "patchMany", "upsert", "raw", "transaction"
     ]);
     expect(events.find((e) => e.operation === "count")!.rows).toBe(5);
     expect(events.find((e) => e.operation === "patchMany")!.rows).toBe(3);
     expect(events.find((e) => e.operation === "raw")!.rows).toBe(2);
-    expect(events.find((e) => e.operation === "migrate")!.rows).toBe(1);
     expect(events.find((e) => e.operation === "patch")!.rows).toBeUndefined();
     expect(discarded).toBe(true); // discardPending forwarded (not timed — no event for it)
   });

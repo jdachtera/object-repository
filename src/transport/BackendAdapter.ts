@@ -26,8 +26,8 @@ export interface ModelSource {
 }
 
 /**
- * How a `BackendAdapter` serves a backend over a transport. Prefer this form to the positional
- * constructor: it exposes only the models the server defines and validates every write against them.
+ * How a `BackendAdapter` serves a backend over a transport: it exposes only the models the server
+ * defines and validates every write against them.
  */
 export interface BackendAdapterOptions {
   /** The store to serve — usually a `PolicyBackend` (or another decorator stack) over the real one. */
@@ -54,7 +54,10 @@ export interface BackendAdapterOptions {
   maxRows?: number;
   /** The server's schema fingerprint (`manager.fingerprint()`); enables the drift check on handshake. */
   fingerprint?: string;
-  /** The server's declared schema versions (see the positional constructor's `schema`). */
+  /**
+   * The server's declared schema versions. When the client advertises them too, compatibility is judged
+   * by range instead of fingerprint equality, so a client mid-way through a rolling deploy can connect.
+   */
   schema?: SchemaVersioning;
   /**
    * Called with every error a request fails with that the client is told only "An internal error
@@ -65,10 +68,6 @@ export interface BackendAdapterOptions {
 }
 
 const DEFAULT_MAX_ROWS = 10_000;
-
-function isOptions(value: Backend | BackendAdapterOptions): value is BackendAdapterOptions {
-  return typeof (value as Backend).query !== "function" && "backend" in value;
-}
 
 /**
  * Server side of the transport boundary (ARCHITECTURE.md §10): wraps a real `Backend`, decodes a
@@ -84,76 +83,27 @@ export class BackendAdapter implements TransportAdapter {
   private readonly backend: Backend;
   private readonly schemaFingerprint?: string;
   private readonly commands?: CommandMap;
-  private readonly maxPageSize?: number;
   private readonly schema?: SchemaVersioning;
-  /** Refuse (rather than clamp) a result over this many rows; set by the options form. */
+  /** Refuse a result over this many rows (undefined: no cap). */
   private readonly maxRows?: number;
-  /** The server's models, when writes are validated against them (the options form). */
+  /** The server's models, when writes are validated against them. */
   private readonly models?: ModelSource;
   private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
 
-  constructor(options: BackendAdapterOptions);
-  /**
-   * @deprecated Pass a `BackendAdapterOptions` object instead: the positional form exposes every
-   * non-reserved model, returns unbounded pages unless `maxPageSize` is given, and doesn't validate writes.
-   */
-  constructor(
-    backend: Backend,
-    schemaFingerprint?: string,
-    commands?: CommandMap,
-    allowedModels?: Iterable<string>,
-    maxPageSize?: number,
-    schema?: SchemaVersioning
-  );
-  constructor(
-    backendOrOptions: Backend | BackendAdapterOptions,
-    /** The server's schema fingerprint (`manager.fingerprint()`); enables the drift check on handshake. */
-    schemaFingerprint?: string,
-    /** Task-based RPC handlers dispatched on the `command` message (the command plane). */
-    commands?: CommandMap,
-    /**
-     * Optional allow-list of model names a client may read/write over the wire. When set, any other
-     * model is rejected — the recommended defense-in-depth scoping for a public endpoint. Regardless
-     * of this, reserved models (names starting with `_`, e.g. the sync `_outbox`) are never reachable.
-     */
-    allowedModels?: Iterable<string>,
-    /**
-     * Optional cap on how many rows one `query`/`queryUuids` may return. A remote client can otherwise
-     * ask for an unbounded window (`paging.end` omitted) and dump a whole model in one request; when set
-     * this clamps the returned window to `start + maxPageSize`. Unset = unbounded.
-     */
-    maxPageSize?: number,
-    /**
-     * The server's declared schema versions. When the client advertises them too, compatibility is
-     * judged by range instead of fingerprint equality — which is what lets a client mid-way through a
-     * rolling deploy connect at all, since during a compatibility window the two ends' model
-     * definitions legitimately differ.
-     */
-    schema?: SchemaVersioning
-  ) {
-    if (isOptions(backendOrOptions)) {
-      const options = backendOrOptions;
-      this.backend = options.backend;
-      this.schemaFingerprint = options.fingerprint;
-      this.commands = options.commands;
-      this.schema = options.schema;
-      this.models = options.models ?? undefined;
-      this.onError = options.onError;
-      const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
-      if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
-      this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
-      if (options.models === undefined) {
-        throw new Error("BackendAdapter: pass `models` (the server's RepositoryManager), or `models: null` for a backend that validates writes itself.");
-      }
-      this.allowedModels = options.expose ? new Set(options.expose) : undefined;
-      return;
+  constructor(options: BackendAdapterOptions) {
+    this.backend = options.backend;
+    this.schemaFingerprint = options.fingerprint;
+    this.commands = options.commands;
+    this.schema = options.schema;
+    this.models = options.models ?? undefined;
+    this.onError = options.onError;
+    const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
+    if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
+    this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
+    if (options.models === undefined) {
+      throw new Error("BackendAdapter: pass `models` (the server's RepositoryManager), or `models: null` for a backend that validates writes itself.");
     }
-    this.backend = backendOrOptions;
-    this.schemaFingerprint = schemaFingerprint;
-    this.commands = commands;
-    this.maxPageSize = maxPageSize;
-    this.schema = schema;
-    this.allowedModels = allowedModels ? new Set(allowedModels) : undefined;
+    this.allowedModels = options.expose ? new Set(options.expose) : undefined;
   }
 
   private advertisement(): SchemaAdvertisement {
@@ -164,8 +114,8 @@ export class BackendAdapter implements TransportAdapter {
   }
 
   /**
-   * Clamp a returned window to `maxPageSize` so a client can't request an unbounded bulk read. Under
-   * `maxRows` it asks for one row more than allowed instead, so `capped` can tell an oversized result.
+   * Validate the paging a client sent. Under `maxRows` the plan asks for one row more than allowed, so
+   * `capped` can tell an oversized result.
    */
   private clamp(plan: QueryPlan): QueryPlan {
     const asked = (plan.paging ?? {}) as { start?: unknown; end?: unknown };
@@ -181,10 +131,7 @@ export class BackendAdapter implements TransportAdapter {
       const end = plan.paging.end === undefined ? cap : Math.min(plan.paging.end, cap);
       return { ...plan, paging: { ...plan.paging, end } };
     }
-    if (this.maxPageSize === undefined) return plan;
-    const cap = plan.paging.start + this.maxPageSize;
-    const end = plan.paging.end === undefined ? cap : Math.min(plan.paging.end, cap);
-    return { ...plan, paging: { ...plan.paging, end } };
+    return plan;
   }
 
   /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
