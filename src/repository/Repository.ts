@@ -1170,8 +1170,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const cached = this.cache.getResult(hash);
     if (cached) return cached;
 
+    const generation = this.cache.resultGeneration();
     const typed = await this.execute(substitutePlan(plan, this.mirrors));
-    this.cache.setResult(hash, typed);
+    this.cache.setResult(hash, typed, generation);
     return typed;
   }
 

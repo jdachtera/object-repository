@@ -13,6 +13,12 @@ import type { Backend, ChangeEvent } from "../core/Backend.ts";
 import type { Context } from "../core/types.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { generateUuid } from "../core/uuid.js";
+import type { TransportAdapter } from "../core/Transport.js";
+import type { SyncTarget } from "../core/SyncTarget.js";
+import { SyncTargetAdapter } from "./SyncTargetAdapter.js";
+import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
+import { SyncBackend } from "../sync/SyncBackend.js";
 
 /*
  * A fake Durable Object runtime: a socket pair whose server end follows the hibernation API
@@ -25,9 +31,11 @@ type Listener = (event: { data?: unknown }) => void;
 
 /** One connection; both ends route through it so hibernation can swap the server object. */
 class Link {
-  client!: FakeClient;
+  client?: FakeClient;
   server!: FakeServerSocket;
   closed = false;
+  /** What the server sent before the client end was connected; workerd delivers it once it is. */
+  early: string[] = [];
 }
 
 class FakeServerSocket implements HibernatableSocket {
@@ -41,7 +49,8 @@ class FakeServerSocket implements HibernatableSocket {
   send(data: string): void {
     if (this.failSends || this.link.closed) throw new Error("socket closed");
     this.sent.push(data);
-    this.link.client.receive(data);
+    if (this.link.client) this.link.client.receive(data);
+    else this.link.early.push(data);
   }
   close(code?: number, reason?: string): void {
     this.closedWith = { code, reason };
@@ -80,7 +89,7 @@ class FakeRoom {
   readonly Pair: new () => { 0: unknown; 1: FakeServerSocket };
 
   constructor(
-    readonly adapter: BackendAdapter,
+    readonly adapter: TransportAdapter,
     private readonly options: DurableObjectSocketHostOptions = {}
   ) {
     this.Pair = class {
@@ -134,6 +143,7 @@ class FakeClient {
       this.link.client = this;
       this.readyState = 1;
       this.emit("open", {});
+      for (const data of this.link.early.splice(0)) this.receive(data);
     });
   }
 
@@ -422,3 +432,55 @@ describe("DurableObjectSocketHost", () => {
     expect(await commandClient<typeof commands>(transport).whoami(undefined)).toBeNull();
   });
 });
+
+describe("DurableObjectSocketHost serving a SyncTargetAdapter", () => {
+  /** A replica syncing through the room over its own socket. */
+  function replica(room: FakeRoom, user: string) {
+    const transport = connect(room, user);
+    const sync = new SyncBackend({ local: new InMemoryBackend(), remote: new RemoteSyncTarget(transport), nodeId: user });
+    const orm = new RepositoryManager({ backend: sync });
+    const notes = orm.define({ name: "Note", properties: { body: text() } });
+    return { transport, sync, notes };
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+  async function holds(r: ReturnType<typeof replica>, uuid: string, body: string): Promise<boolean> {
+    for (let i = 0; i < 100; i++) {
+      if ((await r.notes.all().filter(eq("uuid", uuid)).list())[0]?.body === body) return true;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return false;
+  }
+
+  it("tells a watching replica about a push, and about a write another Worker reports with notify()", async () => {
+    const shared = new InMemorySyncTarget();
+    // The room's view of the changelog doesn't see other Workers' pushes: they reach it through notify().
+    const blind: SyncTarget = { pull: (c, x, o) => shared.pull(c, x, o), push: (c, x) => shared.push(c, x) };
+    const adapter = new SyncTargetAdapter({ target: blind, models: null });
+    const room = new FakeRoom(adapter, { context: identityFromUrl });
+
+    const alice = replica(room, "alice");
+    const bob = replica(room, "bob");
+    const stop = bob.sync.watch(SYSTEM_CONTEXT);
+    await settle();
+
+    alice.notes.save(alice.notes.createInstance({ uuid: "n1", body: "over the room" }));
+    await alice.notes.persist();
+    await alice.sync.reconcile(SYSTEM_CONTEXT);
+    expect(await holds(bob, "n1", "over the room")).toBe(true);
+
+    // The Durable Object hibernates; the change feed comes back with the sockets.
+    room.hibernate();
+    const worker = new SyncBackend({ local: new InMemoryBackend(), remote: shared, nodeId: "worker" });
+    const workerNotes = new RepositoryManager({ backend: worker }).define({ name: "Note", properties: { body: text() } });
+    workerNotes.save(workerNotes.createInstance({ uuid: "n2", body: "from a Worker" }));
+    await workerNotes.persist();
+    await worker.reconcile(SYSTEM_CONTEXT);
+    adapter.notify();
+    expect(await holds(bob, "n2", "from a Worker")).toBe(true);
+
+    stop();
+    alice.transport.close();
+    bob.transport.close();
+  });
+});
+

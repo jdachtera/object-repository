@@ -90,6 +90,7 @@ export type {
   SyncPullResult,
   SyncPushResult,
   SyncRejection,
+  SyncChangesListener,
   ConflictPolicy
 } from "./SyncTarget.ts";
 

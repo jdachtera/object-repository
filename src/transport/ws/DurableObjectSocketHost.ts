@@ -1,9 +1,9 @@
 import type { ChangeEvent, Unsubscribe } from "../../core/Backend.ts";
 import type { SchemaAdvertisement } from "../../core/schema.ts";
+import type { TransportAdapter, WireError } from "../../core/Transport.ts";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import type { BackendAdapter } from "../BackendAdapter.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
 
 /**
@@ -88,7 +88,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
 
   constructor(
     private readonly state: DurableObjectStateLike<S>,
-    private readonly adapter: BackendAdapter,
+    private readonly adapter: TransportAdapter,
     private readonly options: DurableObjectSocketHostOptions = {}
   ) {
     for (const socket of state.getWebSockets()) this.ensureFeed(socket);
@@ -197,7 +197,7 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
    * The adapter's verdict on a subscriber's schema advertisement (`null`: admitted). A feed carries the
    * same records a query returns, so a client refused on requests must not keep receiving events.
    */
-  private refusal(schema: SchemaAdvertisement | undefined): ReturnType<NonNullable<BackendAdapter["admitSubscriber"]>> {
+  private refusal(schema: SchemaAdvertisement | undefined): WireError | null {
     return this.adapter.admitSubscriber?.(schema) ?? null;
   }
 
@@ -205,8 +205,9 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     const attachment = this.attachmentOf(socket);
     if (!attachment || this.feeds.has(attachment.id)) return;
     if (this.refusal(attachment.schema)) return; // not admitted (yet): a `subscribe` frame may admit it
+    if (!this.adapter.subscribe) return;
     const { id } = attachment;
-    const unsubscribe = this.adapter.subscribe((event) => {
+    const unsubscribe = this.adapter.subscribe((event: unknown) => {
       // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
       if (!this.trySend(socket, eventFrame(event))) this.unsubscribe(id);
     }, attachment.ctx);

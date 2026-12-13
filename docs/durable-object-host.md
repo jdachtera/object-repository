@@ -59,6 +59,42 @@ events to the object and call `publish(events)`. Published events bypass the bac
 `PolicyBackend` cannot filter them. `options.visible(event, ctx)` is their only gate, and without
 it every socket receives every published event.
 
+## Serving sync
+
+The host serves a `SyncTargetAdapter` too: clients' `RemoteSyncTarget` reaches it over a
+`WebSocketTransport`, and `SyncBackend.watch()` reconciles on the adapter's notices. A push through the
+object notifies its subscribers on its own; a write that reaches the changelog elsewhere (a Worker
+pushing to the same D1) has to tell the object, which calls `adapter.notify()`:
+
+```ts
+import { SyncTargetAdapter, DurableObjectSocketHost } from "object-repository/transport/server";
+import { BackendSyncTarget } from "object-repository/sync";
+
+export class SyncRoom {
+  private readonly adapter: SyncTargetAdapter;
+  private readonly host: DurableObjectSocketHost<WebSocket>;
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.adapter = new SyncTargetAdapter({ target: new BackendSyncTarget(d1Backend(env)), models: modelsFor(env), policy });
+    this.host = new DurableObjectSocketHost(state, this.adapter, { context: (request) => authenticate(request, env) });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname === "/notify") {
+      this.adapter.notify(); // another Worker pushed to the changelog
+      return new Response(null, { status: 204 });
+    }
+    return this.host.upgrade(request);
+  }
+  // webSocketMessage / webSocketClose / webSocketError forward to the host as above
+}
+```
+
+A hibernated object needs nothing extra: on wake, each socket's feed is rebuilt and sends a notice,
+so the clients reconcile what they missed. To serve sync and live queries from one object, give each
+host its own `state` view that accepts and lists only its sockets (`acceptWebSocket(ws, [tag])` and
+`getWebSockets(tag)`): a host treats every socket its state lists as its own.
+
 ## Runtime surface
 
 The `object-repository/transport` and `object-repository/transport/server` entries import nothing

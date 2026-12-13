@@ -1,7 +1,5 @@
 import type { Context } from "../../core/types.ts";
-import type { ChangeEvent } from "../../core/Backend.ts";
-import type { WireError, WireRequest } from "../../core/Transport.ts";
-import type { BackendAdapter } from "../BackendAdapter.ts";
+import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
 
 /**
  * The server half of the WebSocket wire format, shared by every socket host (`ws` server, Durable
@@ -9,7 +7,7 @@ import type { BackendAdapter } from "../BackendAdapter.ts";
  */
 
 /** Encode a pushed change-feed event. */
-export function eventFrame(event: ChangeEvent): string {
+export function eventFrame(event: unknown): string {
   return JSON.stringify({ type: "event", event });
 }
 
@@ -36,7 +34,7 @@ export function subscribeMessage(data: string): { schema: WireRequest["schema"] 
  * `response` frame to send back. Returns `null` for anything that needs no reply (garbage, unknown
  * types): a malformed frame from one client must never take the host down.
  */
-export async function replyToFrame(adapter: BackendAdapter, data: string, ctx: Context): Promise<string | null> {
+export async function replyToFrame(adapter: TransportAdapter, data: string, ctx: Context): Promise<string | null> {
   let message: { type?: string; id?: number; op?: WireRequest };
   try {
     message = JSON.parse(data) as typeof message;

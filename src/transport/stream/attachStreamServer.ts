@@ -1,7 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
-import type { WireError, WireRequest } from "../../core/Transport.ts";
-import type { BackendAdapter } from "../BackendAdapter.ts";
+import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
 import { errorFrame, eventFrame, replyToFrame } from "../ws/frames.ts";
 import { attachLineReader, DEFAULT_MAX_FRAME_BYTES, type DuplexLike } from "./ndjson.ts";
 
@@ -36,13 +35,13 @@ function closeWithError(socket: DuplexLike, error: WireError): void {
 }
 
 /**
- * Attach a `BackendAdapter` to a `net.Server`-like stream server (e.g. a Unix domain socket).
+ * Attach a `BackendAdapter` (or a `SyncTargetAdapter`) to a `net.Server`-like stream server (e.g. a Unix domain socket).
  * Each connection speaks NDJSON with the same `request`/`response`/`event`/`subscribe`/`error`
  * frame format as `attachWebSocketServer`, plus an optional initial `hello` handshake.
  */
 export function attachStreamServer(
   server: StreamServerLike,
-  adapter: BackendAdapter,
+  adapter: TransportAdapter,
   options: StreamServerOptions = {}
 ): void {
   const contextFor = options.context ?? ((): Context => SYSTEM_CONTEXT);
@@ -62,9 +61,10 @@ export function attachStreamServer(
         unsubscribe = null;
         return refusal;
       }
-      unsubscribe ??= adapter.subscribe((event) => {
-        if (!closed) sendFrame(socket, eventFrame(event));
-      }, resolved);
+      unsubscribe ??=
+        adapter.subscribe?.((event: unknown) => {
+          if (!closed) sendFrame(socket, eventFrame(event));
+        }, resolved) ?? null;
       return null;
     };
 
