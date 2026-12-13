@@ -1,7 +1,7 @@
 import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
-import { FIELD_VERSIONS_FIELD, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
+import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
-import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
+import type { TransportAdapter, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { hlcPhysicalTime } from "../sync/hlc.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
@@ -59,6 +59,17 @@ const DEFAULT_MAX_CHANGES = 1_000;
 const DEFAULT_MAX_SKEW_MS = 5 * 60 * 1000;
 
 /**
+ * What a `SyncTargetAdapter` sends its subscribers when there are changes to pull. It carries no data:
+ * the client pulls them, under the same scoping as any pull.
+ */
+export const SYNC_NOTICE = { kind: "sync" } as const;
+
+interface Subscriber {
+  readonly ctx: Context;
+  readonly onEvent: (event: unknown) => void;
+}
+
+/**
  * Server-side bridge that exposes a `SyncTarget` over a transport (the sync counterpart of
  * `BackendAdapter`). It handles the `pull`/`push` wire methods and nothing else, so it can be served by
  * the same `createRequestListener` / `InProcessTransport` plumbing as a backend adapter. Authentication
@@ -99,6 +110,58 @@ export class SyncTargetAdapter implements TransportAdapter {
     return { ...(this.fingerprint === undefined ? {} : { fingerprint: this.fingerprint }), ...(this.schema ?? {}) };
   }
 
+  /** Change-feed subscribers: told when there are changes they may pull. */
+  private readonly subscribers = new Set<Subscriber>();
+  /** The target's own feed, while anyone subscribes (a target that reports its pushes). */
+  private targetFeed: (() => void) | null = null;
+
+  admitSubscriber(schema: SchemaAdvertisement | undefined): WireError | null {
+    const refusal = enforceSchema(schema, this.advertisement());
+    return refusal && !refusal.compatible ? { code: refusal.code, message: refusal.message } : null;
+  }
+
+  /**
+   * The change feed every transport host serves (SSE, WebSocket, stream, `DurableObjectSocketHost`): a
+   * `SYNC_NOTICE` whenever there are changes this subscriber may pull, and one as soon as it subscribes,
+   * so a client that (re)connects catches up on what it missed. `SyncBackend.watch` reconciles on each.
+   */
+  subscribe(onEvent: (event: unknown) => void, ctx: Context): WireUnsubscribe {
+    const subscriber: Subscriber = { ctx, onEvent };
+    this.subscribers.add(subscriber);
+    if (this.target.subscribe && !this.targetFeed) {
+      this.targetFeed = this.target.subscribe((changes) => this.notify(changes), SYSTEM_CONTEXT);
+    }
+    queueMicrotask(() => {
+      if (this.subscribers.has(subscriber)) deliver(subscriber);
+    });
+    return () => {
+      this.subscribers.delete(subscriber);
+      if (this.subscribers.size === 0 && this.targetFeed) {
+        this.targetFeed();
+        this.targetFeed = null;
+      }
+    };
+  }
+
+  /**
+   * Tell subscribers there are changes to pull. Pushes through this adapter, and through the target
+   * when it reports them, notify on their own; call this when the changelog grew elsewhere (another
+   * Worker or process pushed to the same store). With `changes`, only subscribers allowed to see one
+   * of them are told; without, every subscriber is.
+   */
+  notify(changes?: readonly SyncChange[]): void {
+    for (const subscriber of [...this.subscribers]) {
+      if (changes?.length && !changes.some((change) => this.noticeVisible(change, subscriber.ctx))) continue;
+      deliver(subscriber);
+    }
+  }
+
+  /** Whether a subscriber with `ctx` may hear about `change` (its model is exposed and, for a save, the record readable). */
+  private noticeVisible(change: SyncChange, ctx: Context): boolean {
+    if (!this.modelAllowed(change.model)) return false;
+    return change.kind === "removed" || this.visible(change.model, change.record, ctx);
+  }
+
   private modelAllowed(model: unknown): model is string {
     if (typeof model !== "string" || model.startsWith("_")) return false;
     if (this.models && !this.models.repository(model)) return false;
@@ -132,6 +195,11 @@ export class SyncTargetAdapter implements TransportAdapter {
           }
           const { accepted, rejected } = await this.checkPush(list, ctx);
           const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
+          // A target that reports its own pushes notifies through `targetFeed` instead.
+          if (!this.target.subscribe && result.acknowledged.length) {
+            const acknowledged = new Set(result.acknowledged);
+            this.notify(accepted.filter((change) => acknowledged.has(change.uuid)));
+          }
           const scoped = this.scopeConflicts(result, ctx);
           return { ok: true, result: rejected.length ? { ...scoped, rejected: [...(scoped.rejected ?? []), ...rejected] } : scoped };
         }
@@ -334,4 +402,12 @@ function isVersionMap(value: unknown): value is Record<string, string> {
 
 function fail(code: string, message: string): WireResponse {
   return { ok: false, error: { code, message } };
+}
+
+function deliver(subscriber: Subscriber): void {
+  try {
+    subscriber.onEvent(SYNC_NOTICE);
+  } catch {
+    // a host's send failing is the host's to handle; other subscribers still hear about it
+  }
 }

@@ -25,6 +25,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - Transports: `HttpTransport` `headers`, `timeoutMs`, `retries`; change feeds reconnect (`reconnect`,
   `onReconnect`); `WebSocketTransport` `heartbeatMs`; `onEnd` on `Transport.subscribe`;
   `RemoteBackend.count()` on the server; `DurableObjectSocketHost`.
+- Server-pushed sync: `SyncBackend.watch(ctx)` reconciles on the server's notices instead of polling.
+  `SyncTargetAdapter` serves a change feed over every host (a notice after each push a subscriber may
+  see, and one on connect) and `notify()` for writes made elsewhere; `RemoteSyncTarget.subscribe()`,
+  optional `SyncTarget.subscribe`. The WebSocket, stream and Durable Object hosts take any adapter.
 - `StreamTransport` and `attachStreamServer`: the transport over any byte stream (a TCP or Unix
   socket, a child process's stdio) as newline-delimited JSON. `WebSocketTransport` `connect` (make the
   socket yourself, e.g. to send headers) and `onClose`.
@@ -90,3 +94,5 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - IndexedDB: non-key comparands scan instead of throwing `DataError`; unique indexes over non-key values
   are enforced.
 - `RemoteBackend` reports its own writes once.
+- A repository no longer caches a query result read while a write to its model landed; that stale
+  result was served to every later read of the same query.

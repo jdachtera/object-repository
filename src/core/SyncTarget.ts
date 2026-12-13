@@ -36,7 +36,18 @@ export interface SyncTarget<_T = JsonObject> {
    * replaces rather than against what the client claims.
    */
   latest?(model: string, uuid: Uuid, ctx: Context): Promise<SyncChange | null>;
+
+  /**
+   * Be told when the target has changes a `pull` would return, so a client reconciles on demand
+   * instead of polling (`SyncBackend.watch`). Optional. `listener` gets the accepted changes when the
+   * target knows them (an in-process target) and an empty list when it doesn't (a remote one: the
+   * server's notice carries no data). `onEnd` is called if the subscription ends on its own.
+   */
+  subscribe?(listener: SyncChangesListener, ctx: Context, onEnd?: () => void): () => void;
 }
+
+/** Called with the changes a target accepted, or an empty list when it can't say which. */
+export type SyncChangesListener = (changes: readonly SyncChange[]) => void;
 
 export interface SyncPullOptions {
   /** The most changes to return; the rest follow on the next pull (`SyncPullResult.hasMore`). */

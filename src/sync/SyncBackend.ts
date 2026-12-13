@@ -51,6 +51,13 @@ export const lastWriteWins: ConflictPolicy = (local, remote) =>
 /** Changes per push request: under `SyncTargetAdapter`'s default `maxPush` (1,000). */
 const PUSH_CHUNK = 500;
 
+export interface SyncWatchOptions {
+  /** Called when a reconcile started by a notice fails (default: logged). The watch goes on. */
+  onError?: (error: unknown) => void;
+  /** Called if the remote's feed ends on its own (refused, or reconnecting turned off). */
+  onEnd?: () => void;
+}
+
 export interface SyncBackendOptions {
   local: Backend;
   remote: SyncTarget;
@@ -268,6 +275,53 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         listener(event);
       }
     }, ctx);
+  }
+
+  /**
+   * Reconcile now and whenever the remote reports changes, until the returned function is called. The
+   * remote needs `subscribe`: a `RemoteSyncTarget` over a transport with a change feed, or an in-process
+   * target. A server sends a notice when the client connects or reconnects, so what changed while it was
+   * away is caught up. Notices that arrive while a reconcile runs are folded into one more run.
+   */
+  watch(ctx: Context, options: SyncWatchOptions = {}): Unsubscribe {
+    const subscribe = this.remote.subscribe?.bind(this.remote);
+    if (!subscribe) throw new Error("SyncBackend.watch needs a remote target with subscribe().");
+    const onError =
+      options.onError ?? ((error: unknown) => console.error("[object-repository] sync reconcile failed", error));
+    let stopped = false;
+    let running = false;
+    let again = false;
+    const run = async (): Promise<void> => {
+      if (running) {
+        again = true;
+        return;
+      }
+      running = true;
+      try {
+        do {
+          again = false;
+          try {
+            await this.reconcile(ctx);
+          } catch (error) {
+            onError(error);
+          }
+        } while (again && !stopped);
+      } finally {
+        running = false;
+      }
+    };
+    const unsubscribe = subscribe(
+      () => {
+        if (!stopped) void run();
+      },
+      ctx,
+      () => options.onEnd?.()
+    );
+    void run();
+    return () => {
+      stopped = true;
+      unsubscribe();
+    };
   }
 
   /** Pull remote changes (merging by conflict policy) then push the local outbox. */

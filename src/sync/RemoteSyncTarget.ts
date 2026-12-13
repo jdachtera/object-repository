@@ -9,7 +9,8 @@ import type {
   SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
-  SyncTarget
+  SyncTarget,
+  SyncChangesListener
 } from "../core/SyncTarget.ts";
 
 /**
@@ -52,6 +53,19 @@ export class RemoteSyncTarget implements SyncTarget {
     const code = response.error?.code;
     if (isSchemaRefusal(code)) return { compatible: false, code, message: response.error?.message ?? code };
     throw new Error(`Schema handshake failed: ${code ?? "error"}: ${response.error?.message ?? ""}`);
+  }
+
+  /**
+   * Hear the server's notices that there are changes to pull (the `SyncTargetAdapter`'s change feed,
+   * over whichever transport carries it). The listener gets no changes: pull them. Throws if the
+   * transport has no change feed.
+   */
+  subscribe(listener: SyncChangesListener, ctx: Context, onEnd?: () => void): () => void {
+    if (!this.transport.subscribe) {
+      throw new Error("RemoteSyncTarget.subscribe needs a transport with a change feed (HTTP, WebSocket, stream or in-process).");
+    }
+    const op: WireRequest = this.advertisement ? { method: "changes", params: {}, schema: this.advertisement } : { method: "changes", params: {} };
+    return this.transport.subscribe(op, () => listener([]), ctx, onEnd);
   }
 
   private send(request: WireRequest, ctx: Context): Promise<WireResponse> {

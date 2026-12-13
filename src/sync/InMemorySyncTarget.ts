@@ -1,11 +1,13 @@
 import type { Context } from "../core/types.ts";
+import { notifyAll } from "./notify.ts";
 import type {
   SyncChange,
   SyncCursor,
   SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
-  SyncTarget
+  SyncTarget,
+  SyncChangesListener
 } from "../core/SyncTarget.ts";
 
 /**
@@ -15,6 +17,7 @@ import type {
  */
 export class InMemorySyncTarget implements SyncTarget {
   private readonly log: SyncChange[] = [];
+  private readonly listeners = new Set<SyncChangesListener>();
 
   async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
     const from = cursor ? Number(cursor) : 0;
@@ -26,25 +29,28 @@ export class InMemorySyncTarget implements SyncTarget {
   async push(changes: SyncChange[], _ctx: Context): Promise<SyncPushResult> {
     const acknowledged: string[] = [];
     const conflicts: SyncChange[] = [];
+    const accepted: SyncChange[] = [];
 
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must not be dropped. Append + acknowledge; clients merge per-field on pull.
-      if (change.fieldVersions) {
-        this.log.push(change);
-        acknowledged.push(change.uuid);
-        continue;
-      }
-      const current = this.latestChange(change.model, change.uuid);
+      const current = change.fieldVersions ? undefined : this.latestChange(change.model, change.uuid);
       if (!current || change.version > current.version) {
         this.log.push(change);
         acknowledged.push(change.uuid);
+        accepted.push(change);
       } else {
         // Server already holds a newer version — report it so the client adopts it.
         conflicts.push(current);
       }
     }
+    if (accepted.length) notifyAll(this.listeners, accepted);
     return { acknowledged, conflicts };
+  }
+
+  subscribe(listener: SyncChangesListener, _ctx: Context): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {

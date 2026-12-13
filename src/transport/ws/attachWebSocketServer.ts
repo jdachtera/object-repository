@@ -1,7 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
-import type { WireError, WireRequest } from "../../core/Transport.ts";
-import type { BackendAdapter } from "../BackendAdapter.ts";
+import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
@@ -32,14 +31,14 @@ export interface WebSocketServerOptions {
 }
 
 /**
- * Attach a `BackendAdapter` to a `ws`-style WebSocket server (ARCHITECTURE.md §10). Each connection
+ * Attach a `BackendAdapter` (or a `SyncTargetAdapter`) to a `ws`-style WebSocket server (ARCHITECTURE.md §10). Each connection
  * gets a change-feed subscription pushed as `event` messages; incoming `request` messages are
  * dispatched to the adapter and answered with a correlated `response`. Typed against minimal
  * structural interfaces, so the library needs no runtime `ws` dependency.
  */
 export function attachWebSocketServer(
   server: ServerLike,
-  adapter: BackendAdapter,
+  adapter: TransportAdapter,
   options: WebSocketServerOptions = {}
 ): void {
   const contextFor = options.context ?? ((): Context => SYSTEM_CONTEXT);
@@ -66,9 +65,10 @@ export function attachWebSocketServer(
         unsubscribe = null;
         return refusal;
       }
-      unsubscribe ??= adapter.subscribe((event) => {
-        socket.send(eventFrame(event));
-      }, resolved);
+      unsubscribe ??=
+        adapter.subscribe?.((event: unknown) => {
+          socket.send(eventFrame(event));
+        }, resolved) ?? null;
       return null;
     };
     const receive = (data: string, resolved: Context): void => {
@@ -105,7 +105,7 @@ export function attachWebSocketServer(
 }
 
 async function handleMessage(
-  adapter: BackendAdapter,
+  adapter: TransportAdapter,
   socket: SocketLike,
   data: string,
   ctx: Context

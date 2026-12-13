@@ -68,13 +68,39 @@ const remote = new RemoteSyncTarget(new HttpTransport("https://api.example.com")
 const backend = new SyncBackend({ local: new IndexedDBBackend(), remote, nodeId: deviceId, fieldLevel: true });
 const orm = new RepositoryManager({ backend });
 
-// Reads/writes are instant + local; call reconcile() to push the outbox and pull remote changes.
-await backend.reconcile(ctx);                            // on connect, on a timer, on reconnect
+// Reads/writes are instant + local; reconcile() pushes the outbox and pulls remote changes.
+await backend.reconcile(ctx);
 ```
 
 `local` can be any backend: usually `IndexedDBBackend` (persists across reloads), or `InMemoryBackend`
 (ephemeral; re-downloads the log each session). `fieldLevel: true` gives per-field last-write-wins, so
 concurrent edits to different fields of one record both survive. **Set it the same on every client.**
+
+## Server-pushed sync
+
+`backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a
+replica stays current without polling:
+
+```ts
+const remote = new RemoteSyncTarget(new WebSocketTransport("wss://api.example.com/sync"));
+const backend = new SyncBackend({ local: new IndexedDBBackend(), remote, nodeId: deviceId });
+const stop = backend.watch(ctx, { onError: (error) => report(error) });
+// … later
+stop();
+```
+
+The `SyncTargetAdapter` serves a change feed over every host (`createRequestListener`'s SSE,
+`attachWebSocketServer`, `attachStreamServer`, `DurableObjectSocketHost`). It sends each subscriber a
+notice with no data in it after every accepted push the subscriber may see (under the `policy`'s
+`read`), and one when the subscriber connects, so a client that reconnects catches up on what it
+missed. The client then pulls as usual. Notices that arrive while a reconcile runs are folded into one
+more run.
+
+A push through this adapter notifies on its own. When the changelog grows elsewhere (another process
+or Worker pushed to the same store), tell the adapter: `adapter.notify()`, or `adapter.notify(changes)`
+to tell only the subscribers allowed to see one of them. A `BackendSyncTarget` reports pushes made
+through the same instance by itself. On Cloudflare, see
+[durable-object-host.md](durable-object-host.md#serving-sync).
 
 ## Guarantees & limits
 
@@ -83,8 +109,8 @@ concurrent edits to different fields of one record both survive. **Set it the sa
 - **Run one hub process.** `push` is serialized within one process. Several server processes sharing
   one store can assign the same sequence number to concurrent pushes.
 - **The log only grows.** Compaction is not built.
-- **Reconcile is client-driven.** Call it on a timer or on reconnect; the server does not notify
-  clients of new changes over the sync path.
+- **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
+  server's notices. A notice carries no data: what it says is only that a pull would return something.
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,

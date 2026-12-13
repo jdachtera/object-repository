@@ -6,8 +6,10 @@ import type {
   SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
-  SyncTarget
+  SyncTarget,
+  SyncChangesListener
 } from "../core/SyncTarget.ts";
+import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json } from "../properties/factories.ts";
@@ -51,6 +53,7 @@ export class BackendSyncTarget implements SyncTarget {
   private seq = 0;
   private ready: Promise<void> | null = null;
   private pushChain: Promise<unknown> = Promise.resolve();
+  private readonly listeners = new Set<SyncChangesListener>();
 
   constructor(backend: Backend, options: BackendSyncTargetOptions = {}) {
     const orm = new RepositoryManager({ backend });
@@ -116,25 +119,32 @@ export class BackendSyncTarget implements SyncTarget {
     await this.ensureReady();
     const acknowledged: string[] = [];
     const conflicts: SyncChange[] = [];
+    const accepted: SyncChange[] = [];
 
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must survive. Append + acknowledge; clients merge per-field on pull (matches the reference).
-      if (change.fieldVersions) {
-        this.append(change);
-        acknowledged.push(change.uuid);
-        continue;
-      }
-      const current = await this.latestRow(change.model, change.uuid);
+      const current = change.fieldVersions ? null : await this.latestRow(change.model, change.uuid);
       if (!current || change.version > current.version) {
         this.append(change);
         acknowledged.push(change.uuid);
+        accepted.push(change);
       } else {
         conflicts.push(toChange(current));
       }
     }
     await this.changes.persist();
+    if (accepted.length) notifyAll(this.listeners, accepted);
     return { acknowledged, conflicts };
+  }
+
+  /**
+   * Hear about pushes accepted through this instance. Another process appending to the same store is
+   * not seen: there, call `SyncTargetAdapter.notify()` from whatever learns of the write.
+   */
+  subscribe(listener: SyncChangesListener, _ctx: Context): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   /** Queue an appended changelog row with a fresh server sequence (persisted by the caller). */

@@ -34,14 +34,27 @@ export class QueryCache<T> {
     this.instances.delete(uuid);
   }
 
+  /** Bumped by every invalidation; a read records it before going to the store. */
+  private generation = 0;
+
   getResult(hash: string): T[] | undefined {
     const cached = this.results.get(hash);
     return cached ? cached.slice() : undefined;
   }
-  setResult(hash: string, items: T[]): void {
+  /** The current generation, to pass back to `setResult` once the read it started has returned. */
+  resultGeneration(): number {
+    return this.generation;
+  }
+  /**
+   * Cache a result read at `generation`. A write that landed while the read was in flight invalidated
+   * the cache after the store answered, so that result may predate it: it isn't kept.
+   */
+  setResult(hash: string, items: T[], generation: number): void {
+    if (generation !== this.generation) return;
     this.results.set(hash, items.slice());
   }
   invalidateResults(): void {
+    this.generation += 1;
     this.results.clear();
   }
 

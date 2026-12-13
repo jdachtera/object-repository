@@ -3,7 +3,7 @@
  * reconciles with a remote `SyncTarget`, ordering concurrent edits with a hybrid logical clock.
  */
 export { SyncBackend, SyncSchemaError, lastWriteWins } from "./SyncBackend.ts";
-export type { SyncBackendOptions } from "./SyncBackend.ts";
+export type { SyncBackendOptions, SyncWatchOptions } from "./SyncBackend.ts";
 export { InMemorySyncTarget } from "./InMemorySyncTarget.ts";
 export { BackendSyncTarget } from "./BackendSyncTarget.ts";
 export type { BackendSyncTargetOptions } from "./BackendSyncTarget.ts";
