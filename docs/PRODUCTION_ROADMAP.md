@@ -60,9 +60,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Client-side lazy migration (M).** A client cannot migrate its own local store on open, or
       rewrite outbox entries queued in an older shape (the capability reserves `applySchemaOps` as a
       batch so this stays additive).
-- [ ] **Remove the legacy SQL migrations (S).** `SqlBackend.migrate()` / `rollback()` and the
-      SQL-only `Migration` exports of `object-repository/sql` are deprecated (they warn once, and
-      [UPGRADING.md](UPGRADING.md) has the move to `orm.migrate()`). Remove them in 4.0.
 
 ### Queries and storage
 

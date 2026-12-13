@@ -90,8 +90,8 @@ one persist is refused on every engine, the reference included.
   their change's uuid and version. Versions are client-chosen HLC timestamps, but the server refuses a
   malformed one, or one more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, with
   `VERSION_AHEAD`, since last-write-wins would let it outrank every later write.
-- **Positional constructors stay, deprecated**, with their old behaviour; the options forms are the
-  restrictive ones.
+- **The adapters take options only.** `models` is required (or an explicit `null`), so a server never
+  serves or accepts models it didn't mean to by omission.
 
 ## 6c. Atomic patches on Postgres and MySQL
 

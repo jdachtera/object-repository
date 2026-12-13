@@ -373,8 +373,7 @@ ESM with `"sideEffects": false`. The core entry contains no driver code, and no 
 Version 3. The six backends, transports, policy and sync layers are implemented and tested with
 the same scenarios on every engine. Migrations are experimental. Open work is listed in
 [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md) and [docs/REAL_WORLD_GAPS.md](docs/REAL_WORLD_GAPS.md);
-[docs/UPGRADING.md](docs/UPGRADING.md) lists behaviour changes and the deprecations 4.0 will
-remove. See also [docs/CLOUD_DATABASES.md](docs/CLOUD_DATABASES.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
+[docs/UPGRADING.md](docs/UPGRADING.md) lists what an application on 2.x changes. See also [docs/CLOUD_DATABASES.md](docs/CLOUD_DATABASES.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ## Developing
 

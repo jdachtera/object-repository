@@ -2,8 +2,8 @@
 
 ## 3.0.0 - 2026-12-12
 
-A major release: some changes break existing code. What to change or run on an existing deployment is in
-[docs/UPGRADING.md](docs/UPGRADING.md); start with its [checklist](docs/UPGRADING.md#before-you-upgrade). Design choices are in
+A major release: some changes break existing code, and nothing 2.x deprecated or stored is carried
+over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); design choices are in
 [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ### Added
@@ -15,7 +15,7 @@ A major release: some changes break existing code. What to change or run on an e
   `repo.removeWhere(filter, { hard })`; `nullable(property)`.
 - `timestamps: { createdAt, updatedAt }` field names.
 - `readThrough` on the manager and `capabilities.sharedStore`: over Postgres, MySQL and Mongo, reads go
-  to the store by default ([details](docs/UPGRADING.md#transactions-and-the-identity-map)).
+  to the store by default.
 - `onProvisionError`, `orm.ready()`, `ProvisionWarning` and `isProvisionWarning`.
 - `new BackendAdapter({ backend, models, expose, commands, maxRows })` and
   `new SyncTargetAdapter({ target, models, policy, maxChanges, maxPush })`: server-side validation,
@@ -38,52 +38,50 @@ A major release: some changes break existing code. What to change or run on an e
 
 ### Changed
 
-- Breaking: the transport's server half moved to `object-repository/transport/server`
-  ([details](docs/UPGRADING.md#the-transport-backendadapter-remotebackend)).
+- Breaking: the transport's server half moved to `object-repository/transport/server`.
 - Breaking: MySQL 8.0.17+ is required; Node 20.16+ (`engines`).
 - Transactions are scoped to the code inside the `orm.transaction` callback (`AsyncLocalStorage`), and
-  batching engines give each its own unit of work ([details](docs/UPGRADING.md#transactions-and-the-identity-map)).
+  batching engines give each its own unit of work.
 - `patch()` keeps the cached instance and updates it in place.
 - Every engine now returns the in-memory reference's answer for comparisons (null, mixed types, `NOT`
-  over absent fields, arrays and objects, code-point string order), aggregates and `groupBy` keys
-  ([details](docs/UPGRADING.md#value-rules)). `AggregateExpr.reduce` was removed.
+  over absent fields, arrays and objects, code-point string order), aggregates and `groupBy` keys. `AggregateExpr.reduce` was removed.
 - Unique indexes: a swap within one persist is refused on every engine; partial unique indexes apply
-  only where `where` matches; Postgres and MySQL build unique indexes over JSON fields
-  ([details](docs/UPGRADING.md#unique-indexes)).
+  only where `where` matches; Postgres and MySQL build unique indexes over JSON fields.
 - Validation: `integer()` holds safe integers; `text()` and uuids refuse U+0000; `define()` refuses
-  reserved names; a dotted path through an `array()` field is refused
-  ([details](docs/UPGRADING.md#properties-types-and-define)).
+  reserved names; a dotted path through an `array()` field is refused.
 - Upsert seeds the match's equality fields, builds its insert like `createInstance`, and lets `set` win
-  over `setOnInsert`; computed patches are validated ([details](docs/UPGRADING.md#upsert-and-patch)).
-- Provisioning failures are reported instead of swallowed ([details](docs/UPGRADING.md#provisioning)).
+  over `setOnInsert`; computed patches are validated.
+- Provisioning failures are reported instead of swallowed.
 - `migrate()` and `rollback()` wait for models still being provisioned, and writes are refused while they
   run.
-- Postgres: text columns `COLLATE "C"`, catalog lookups in `current_schema()` ([details](docs/UPGRADING.md#postgres)).
-- MySQL: `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text
-  ([details](docs/UPGRADING.md#mysql)).
-- SQLite/D1: unique violations throw `UniqueConstraintError`; native writes emit change events
-  ([details](docs/UPGRADING.md#sqlite--d1)).
+- Postgres: text columns `COLLATE "C"`, catalog lookups in `current_schema()`.
+- MySQL: `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text.
+- SQLite/D1: unique violations throw `UniqueConstraintError`; native writes emit change events.
 - Mongo: writes wait for index builds; multi-record persist is all or nothing; TTL indexes expire;
-  unique indexes ignore missing keys and refuse arrays ([details](docs/UPGRADING.md#mongo)).
-- `PolicyBackend` checks the stored row at `persist` ([details](docs/UPGRADING.md#policybackend)).
-- Sync: clients take the server's version of a refused change; pulls are paged. Update clients before
-  the server.
+  unique indexes ignore missing keys and refuse arrays.
+- `PolicyBackend` checks the stored row at `persist`.
+- Sync: clients take the server's version of a refused change; pulls are paged.
 - Package: a `default` condition on every export, `./package.json` in `exports`, sourcemaps in `dist`;
   the unused optional `zod` peer dependency is gone (any Standard Schema validator works).
 
-### Deprecated
+### Removed
 
 - `SqlBackend.migrate()` / `rollback()` and the SQL-only migration exports of `object-repository/sql`
   (`Migration`, `SchemaBuilder`, `runMigrations`, `rollbackMigrations`, `isMigratable`,
-  `MIGRATIONS_TABLE`). Use `orm.migrate()`, which adopts what they applied ([details](docs/UPGRADING.md#migrations)).
-- The positional constructors of `BackendAdapter` and `SyncTargetAdapter`.
-- `uniqueKeySets()`, in favour of `uniqueKeySpecs()`.
+  `MIGRATIONS_TABLE`). Use `orm.migrate()`. It doesn't adopt the history table 2.x's flow kept.
+- The migration builder's 2.x names (`createTable`, `addColumn`, `renameColumn`, `alterColumnType`,
+  `createIndex`, …); use the portable operations.
+- The positional constructors of `BackendAdapter` and `SyncTargetAdapter`, and `maxPageSize`.
+- `uniqueKeySets()`; use `uniqueKeySpecs()`.
+- Client fallbacks for servers without the `count` and `handshake` methods: server and clients upgrade
+  together.
+- Repairs of indexes a 2.x release built on Mongo and Postgres.
 
 ### Fixed
 
 - Cross-engine query results: relation filters (`notInList`, `neq`), `select()` date comparisons,
   `scalar()` filters on SQL, long IN lists, empty `and()`/`or()` and repeated sort keys on Mongo,
-  aggregates over non-numeric values ([details](docs/UPGRADING.md#queries-and-aggregates)).
+  aggregates over non-numeric values.
 - SQLite: concurrent operations on one connection no longer join each other's transaction; booleans in
   set-based writes; `push`/`addToSet`/`pull` element types.
 - Postgres: comparisons with fractional numbers, `groupByExpr` keys with parameters, `uniquePreCheck`
