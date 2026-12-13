@@ -1,6 +1,6 @@
 {
   "name": "object-repository",
-  "version": "3.0.0",
+  "version": "3.0.0-rc.1",
   "description": "Composable, isomorphic ORM with pluggable storage backends, query compilation and offline sync.",
   "type": "module",
   "license": "MIT",
@@ -128,14 +128,14 @@
   "devDependencies": {
     "@stryker-mutator/core": "^10.1.1",
     "@stryker-mutator/vitest-runner": "^10.1.1",
-    "@types/node": "^26.6.11",
+    "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
     "@vitest/coverage-v8": "5.1.2",
     "fake-indexeddb": "^6.2.5",
     "fast-check": "^4.10.2",
     "mongodb": "^7.7.0",
-    "mongodb-memory-server": "^11.3.0",
+    "mongodb-memory-server": "^12.0.0",
     "mysql2": "^3.24.5",
     "pg": "^8.23.1",
     "pg-mem": "^3.0.14",
@@ -143,7 +143,7 @@
     "tsup": "^9.0.0",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.13.1",
-    "typescript": "^7.0.2",
+    "typescript": "^5.9.3",
     "vitest": "^5.1.2",
     "ws": "^8.22.0",
     "zod": "^4.6.7"

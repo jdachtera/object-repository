@@ -1,7 +1,9 @@
 name: Release
 
 # Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` on a main commit whose version
-# matches package.json and jsr.json, after the CHANGELOG has a section for it.
+# matches package.json and jsr.json, after the CHANGELOG has a section for it. A prerelease such as
+# `vX.Y.Z-rc.1` uses the `X.Y.Z` section and goes to npm under the `next` dist-tag, so `npm install`
+# keeps installing the latest stable version.
 on:
   push:
     tags: ["v*.*.*"]
@@ -14,7 +16,7 @@ jobs:
   on-main:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: The tagged commit is on main
@@ -38,9 +40,9 @@ jobs:
       contents: read
       id-token: write # npm trusted publishing (with provenance) and JSR's tokenless publish
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -53,7 +55,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           test "$(node -p "require('./package.json').version")" = "$version"
           test "$(node -p "require('./jsr.json').version")" = "$version"
-          grep -q "^## $version" CHANGELOG.md
+          grep -q "^## ${version%%-*}" CHANGELOG.md
       - run: pnpm run typecheck
       - run: pnpm run typecheck:fixtures
       - run: pnpm run build
@@ -61,5 +63,11 @@ jobs:
       - run: pnpm dlx publint@0.3.12
       # No token: npm trusts this workflow (package settings on npmjs.com -> Trusted Publisher ->
       # GitHub Actions, repository jdachtera/object-repository, workflow release.yml).
-      - run: npm publish --provenance --access public
+      - name: npm publish (a prerelease under `next`, a release under `latest`)
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) tag=next ;;
+            *) tag=latest ;;
+          esac
+          npm publish --provenance --access public --tag "$tag"
       - run: pnpm dlx jsr@0.13.4 publish
