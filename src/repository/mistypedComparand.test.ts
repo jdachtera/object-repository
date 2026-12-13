@@ -2,11 +2,11 @@
  * A comparand of the wrong JSON type for its field matches the same rows on every engine.
  *
  * The reference compares type-exactly (`1 === "1"` is false, and values of different types are
- * unordered), as do IndexedDB and Mongo. The SQL engines didn't: Postgres and pg-mem cast the parameter
- * to the column's type (`"n" = '1'` matched 1), MySQL compared numerically (`'012' = 12`, `'abc' < 100`),
- * and SQLite ordered every TEXT after every INTEGER (`gt(text, 9)` matched every string). The repository
- * now folds such a comparison, for a declared scalar field, to the reference's answer before any engine
- * sees it — on every read path and in the guards of `patch`, `patchWhere` and `upsert`.
+ * unordered), as do IndexedDB and Mongo. The SQL engines don't: Postgres and pg-mem cast the parameter
+ * to the column's type (`"n" = '1'` matches 1), MySQL compares numerically (`'012' = 12`, `'abc' < 100`),
+ * and SQLite orders every TEXT after every INTEGER (`gt(text, 9)` matches every string). So the
+ * repository folds such a comparison, for a declared scalar field, to the reference's answer before any
+ * engine sees it, on every read path and in the guards of `patch`, `patchWhere` and `upsert`.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

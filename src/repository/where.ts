@@ -1,6 +1,5 @@
 /**
- * A **typed** Mongo-shaped filter — the compile-time query surface that gives the same field-name and
- * value-type safety as a zod-typed Mongo app. `Where<T>` is checked against the model's inferred type;
+ * A **typed** Mongo-shaped filter: field names and value types are checked at compile time. `Where<T>` is checked against the model's inferred type;
  * at runtime it's just a `MongoFilter`, so `QueryCollection.where` reuses the existing `parseMongoFilter`
  * (array-element equality, embedded traversal, all of it). Field names and operator value types are
  * checked at the top level *and* along dotted paths into `embedded()` subdocuments.

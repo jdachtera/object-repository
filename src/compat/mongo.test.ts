@@ -1,8 +1,8 @@
 /**
  * MongoDB query-language facade. `parseMongoFilter` maps Mongo filter syntax onto the portable AST,
  * and `mongoCollection` exposes a Mongo-driver-shaped `find/findOne/countDocuments/aggregate`. The
- * headline test runs the *same* Mongo query on an in-memory backend and on Postgres (pg-mem) and
- * asserts identical results — "your Mongo query now runs on SQL."
+ * main test runs the *same* Mongo query on an in-memory backend and on Postgres (pg-mem) and asserts
+ * identical results.
  */
 import { describe, it, expect } from "vitest";
 import { newDb } from "pg-mem";

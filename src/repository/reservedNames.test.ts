@@ -1,9 +1,8 @@
 /**
  * `define()` refuses a property name a store keeps for itself, the same way on every engine.
  *
- * A `uuid` property used to be accepted: Postgres, MySQL and pg-mem then listed the column twice and
- * `ready()` rejected ("column "uuid" specified more than once"), while the reference, SQLite, IndexedDB
- * and Mongo silently made it the record identity. `_extra` collides with the SQL overflow column the same
+ * A `uuid` property would make Postgres, MySQL and pg-mem list the column twice and reject `ready()`,
+ * while the reference, SQLite, IndexedDB and Mongo would silently make it the record identity. `_extra` collides with the SQL overflow column the same
  * way, Mongo drops `_id` (and its own `__ttl` date copies) on read, the sync layer owns `_version`/`_deleted`/`_fieldVersions`, and MySQL
  * compares column names without case. A `.` reads as a path everywhere; Mongo reads a leading `$` as an
  * operator.

@@ -14,7 +14,7 @@ import type { JournalRow } from "../migrations/journal.ts";
  * instances is the Repository's job, above this seam, so the contract stays serializable and
  * usable as the network protocol.
  *
- * `T` is reserved for a future typed-record refinement; today records are `JsonObject`.
+ * `T` is reserved for a typed-record refinement; records are `JsonObject`.
  */
 export interface Backend<_T = JsonObject> {
   /** What this backend can do natively; used by the query planner to push down vs. fall back. */
@@ -271,8 +271,7 @@ export interface MigrationLoweringBackend {
    *
    * Deliberately a *batch* rather than a callback the runner drives: IndexedDB's structural changes
    * are legal only inside `onupgradeneeded`, and that transaction goes inactive on the first non-IDB
-   * await, so per-op dispatch from outside is impossible. Reserved now so the client-side migration
-   * stage is additive rather than a breaking change to a published capability.
+   * await, so per-op dispatch from outside is impossible.
    */
   applySchemaOps?(ops: MigrationOp[], ctx: Context): Promise<void>;
   /**
@@ -397,8 +396,7 @@ export function isCounting(backend: object): backend is CountingBackend {
 /**
  * Optional capability: compute grouped aggregates natively (ARCHITECTURE.md §11) — SQL `GROUP BY`,
  * Mongo `$group`. A backend that can implements this; otherwise the engine fetches the filtered set
- * and reduces it in memory (the reference semantics), so the result is identical, only slower. This
- * is what removes the "aggregate over an unbounded set" cliff for capable stores.
+ * and reduces it in memory (the reference semantics), so the result is identical, only slower.
  */
 export interface AggregatingBackend {
   aggregate(plan: AggregatePlan, ctx: Context): Promise<AggregateResultRow[]>;

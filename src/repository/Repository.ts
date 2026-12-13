@@ -65,7 +65,7 @@ const BUILTIN_ACCEPTS: Readonly<Record<string, readonly ValueKind[]>> = {
 
 /**
  * A uuid can't hold U+0000 (NUL): Postgres can't store it, so it is refused on every engine, as a `text()`
- * value holding one is — which lets a comparison with one be answered without the store (V4).
+ * value holding one is — which lets a comparison with one be answered without the store.
  */
 function refuseNulUuid(uuid: unknown): void {
   if (typeof uuid === "string" && uuid.includes("\u0000")) {
@@ -384,7 +384,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const unsubscribes: Array<() => void> = [() => this.liveListeners.delete(entry)];
     // Cross-model: re-run on any change to a referenced relation target (coarse on that model — we
     // can't cheaply tell which target rows a given query depends on). Self-relations are already
-    // covered by the (now conservative) own-model registration above.
+    // covered by the own-model registration above, which is conservative for them.
     for (const model of relatedModels) {
       const target = this.resolve(model);
       if (target && target !== (this as unknown as Repository<PropertyMap>)) {
@@ -480,7 +480,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   async get(uuid: Uuid): Promise<InferModel<P> | null> {
-    // No record has a uuid holding U+0000 (`refuseNulUuid`), and Postgres can't even bind one (V4).
+    // No record has a uuid holding U+0000 (`refuseNulUuid`), and Postgres can't even bind one.
     if (typeof uuid === "string" && uuid.includes("\u0000")) return null;
     if (this.readThrough) return ((await this.loadMany([uuid], { refresh: true }))[0] ?? null) as InferModel<P> | null;
     const cached = this.cache.getInstance(uuid);
@@ -629,7 +629,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Refuse an immediately-persisting write (`patch`/`patchWhere`/`upsert`) that would silently escape a
    * transaction — its flush commits at once and can't be rolled back with the surrounding unit of work.
    * On a non-transactional backend it can never be atomic; on a real DB transaction only the tx-scoped
-   * repository joins it. Surfacing this as an error beats the prior behavior of committing regardless.
+   * repository joins it.
    */
   private assertImmediateWriteAllowed(op: string): void {
     this.assertNotMigrating(op);
@@ -1137,7 +1137,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * Reject a sort by a computed/virtual field early: it isn't in any stored row on any backend, so
    * ordering by it would be a silent no-op (every row compares equal). A filter by one is likewise a
-   * no-op but caught in `preprocessWhere`. This keeps the footgun a clear error, not a mystery.
+   * no-op but caught in `preprocessWhere`.
    */
   private guardOrder(order: readonly SortKey[]): void {
     for (const key of order) this.guardArrayPath(key.property);
@@ -1329,7 +1329,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const [name, sel] of Object.entries(selection)) {
       if (isValueExpr(sel)) continue; // computed: evaluated later by projectValue
       const property = this.properties[name] as AnyProperty | undefined;
-      // scalar (incl. nested json) is already in the row; computed isn't projectable in v1 (opaque closure).
+      // scalar (incl. nested json) is already in the row; computed isn't projectable (opaque closure).
       if (!property || property.kind === "scalar" || property.kind === "computed") continue;
       const target = this.targetFor(property.targetModel, name);
       const sub: Selection = sel === true ? allScalarsSelection(target.properties) : sel;
@@ -1555,9 +1555,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * `in`/`nin` on a declared `array()` field, spelled as the `eq` each member stands for — so a list
    * means the same as an `or` of `eq`s on every engine: a scalar member is an element of the array (as
    * `eq(field, scalar)` is, see `preprocessWhere`), an array member the whole array, exactly and in order
-   * (`eq(field, [...])`), and `nin` is the negation (an absent field matches it). Mongo's `$in` reads a
-   * scalar member as membership, the reference and SQLite compared it with the whole array — so the
-   * same list matched on one engine and not on the others. `null` when the node isn't one of these.
+   * (`eq(field, [...])`), and `nin` is the negation (an absent field matches it). Left alone, Mongo's
+   * `$in` reads a scalar member as membership where the reference and SQLite compare it with the whole
+   * array. `null` when the node isn't one of these.
    *
    * `nin` is spelled member by member (`!=` an array, not `contains` a scalar), each of which every
    * engine matches on an absent field, rather than as `not(or(…))`, which SQL evaluates to NULL there.
@@ -1903,7 +1903,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * Load every relation for a *batch* of sibling instances, one relation at a time — collecting the
    * refs across the whole batch into a single `WHERE uuid IN (…)` load per relation instead of one
-   * query per row (the N+1 fix). Reference relations fetch through the target's `loadMany` (which
+   * query per row (no N+1). Reference relations fetch through the target's `loadMany` (which
    * itself batches its own relations, so the whole tree costs O(depth × relations), not O(rows));
    * embedded relations materialize inline and recurse batched. The identity map keeps it cycle-safe.
    */

@@ -38,8 +38,8 @@ const jsonCodec = <T>(): Codec<T, string> => ({
 //
 // Each factory defaults its runtime type to the primitive base (string/number/boolean), but when a
 // Standard Schema validator is supplied its *output* type drives the runtime type — so
-// `text({ schema: z.enum(["song", "exercise"]) })` is a `ScalarProperty<"song" | "exercise", string>`,
-// giving a zod-typed collection's literal-union safety. The schema output must extend the base type
+// `text({ schema: z.enum(["song", "exercise"]) })` is a `ScalarProperty<"song" | "exercise", string>`.
+// The schema output must extend the base type
 // (an enum of strings for `text`, etc.); it also validates the value domain on every write. `default`
 // stays typed to the base so it never narrows the inferred type. For a fully custom runtime type or
 // codec, use `scalar()`.
@@ -277,8 +277,7 @@ export function embedded(
     schema: schema ?? anySchema(),
     // Identity at runtime (the value is stored natively / stringified by the backend), but typed
     // `Codec<unknown, JsonValue>` so the runtime type is unconstrained: a *discriminated union*
-    // (per-`provider` detail shapes) or literal-typed subdocument survives, matching a zod-typed
-    // collection. `json<T>()` is likewise unconstrained — `embedded` only differs in that its dotted
+    // (per-`provider` detail shapes) or literal-typed subdocument survives. `json<T>()` is likewise unconstrained — `embedded` only differs in that its dotted
     // paths stay queryable.
     codec: { encode: (value) => value as JsonValue, decode: (stored) => stored },
     unique: options.unique,

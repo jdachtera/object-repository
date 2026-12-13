@@ -43,10 +43,9 @@ export interface LiveQuery<R> {
  * @param run how to read it — defaults to `c => c.list()`; pass `c => c.count()`, `c => c.page(...)`,
  *   a `groupBy`, or any read to make an aggregate/paged live query.
  *
- * Note: liveness follows the model's change feed, which is model-coarse today (any write to the model
- * re-runs the query). A query filtered to a subset still re-runs on an unrelated write to the same
- * model; it just re-reads and returns the same rows. Relation targets in another model don't trigger a
- * re-run yet.
+ * Liveness follows the model's change feed, scoped by the query's filter: a write re-runs the query
+ * only when the changed record matches the filter before or after it (`QueryCollection.subscribeChanges`).
+ * A filter that reaches across a reference relation also re-runs on any change to the related model.
  */
 export function liveQuery<T, R = T[]>(
   collection: QueryCollection<T>,

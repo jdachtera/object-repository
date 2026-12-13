@@ -2,7 +2,7 @@ import type { Repository } from "./Repository.ts";
 import type { InferModel, PropertyMap } from "../properties/infer.ts";
 
 /**
- * Model factories for seeding dev/test data (roadmap "Seeding / fixtures / factories").
+ * Model factories for seeding dev/test data.
  *
  * A thin, dependency-free wrapper over a `Repository`: it assembles a plain overrides object and
  * hands it to the repository's existing public methods (`createInstance` / `save` / `persist`), so

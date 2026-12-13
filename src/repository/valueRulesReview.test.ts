@@ -1,10 +1,10 @@
 /**
- * Edge cases of the value rules (DECISIONS.md §4) a review of the first version found:
- * - an ordering `cmp()` against a `Date` literal folded to false, a `Date` taken for an unordered object;
- * - SQLite's truth test read its operand twice at every nesting level, doubling the SQL and its bound
- *   parameters (D1 allows 100), until a nested `allOf` failed with "too many SQL variables";
- * - Mongo's null comparand matched an array holding a null element (Mongo looks inside arrays);
- * - a `cond` whose test folded to a constant reached the engines as `CASE WHEN FALSE …`.
+ * Edge cases of the value rules (DECISIONS.md §4):
+ * - an ordering `cmp()` against a `Date` literal is ordered, not folded to false as an unordered object;
+ * - SQLite's truth test reads its operand once per nesting level, so a nested `allOf` stays within the
+ *   bound-parameter limit (D1 allows 100);
+ * - Mongo's null comparand must not match an array holding a null element (Mongo looks inside arrays);
+ * - a `cond` whose test folds to a constant does not reach the engines as `CASE WHEN FALSE …`.
  * Every engine is held to the explicit answer, the reference included.
  */
 import { describe, it, expect } from "vitest";

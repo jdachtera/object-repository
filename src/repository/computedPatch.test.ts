@@ -2,13 +2,12 @@
  * A computed patch (`set(expr)`, a bare value expression, `inc`, `mul`) is held to the field's schema,
  * as a literal `set` is.
  *
- * Only a literal value used to be validated. `patch(id, { n: div(field("a"), field("b")) })` into an
- * `integer()` field then had three fates: the reference, SQLite, IndexedDB and Mongo stored 0.666…,
- * MySQL rounded it to 1, and Postgres refused the statement. Now every engine refuses it with the same
- * `ValidationError` and writes nothing. SQLite and Mongo compute a patch in the store; they keep doing
- * so when the result is sure to fit the field (integer arithmetic into an `integer()`, any arithmetic
- * into a `float()`, text into a `text()`), and otherwise read, compute, validate and write, as the
- * other engines always do. Run on every engine.
+ * Left to the engines, `patch(id, { n: div(field("a"), field("b")) })` into an `integer()` field would
+ * store 0.666…, round to 1, or fail the statement. Every engine refuses it with the same
+ * `ValidationError` and writes nothing. SQLite and Mongo compute a patch in the store when the result is
+ * sure to fit the field (integer arithmetic into an `integer()`, any arithmetic into a `float()`, text
+ * into a `text()`), and otherwise read, compute, validate and write, as the other engines always do.
+ * Run on every engine.
  */
 import { describe, it, expect, vi } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
@@ -79,7 +78,7 @@ describe("a computed patch is validated against the field's schema", () => {
       it("refuses a non-integer result for an integer() field, and writes nothing", async (context) => {
         const backend = await open(() => context.skip());
         const lines = await boot(backend);
-        await expect(lines.patch("1", { n: 0.5 })).rejects.toThrow("Expected an integer"); // the literal, as before
+        await expect(lines.patch("1", { n: 0.5 })).rejects.toThrow("Expected an integer"); // a literal is checked up front
         await expect(lines.patch("1", { n: div(field("a"), field("b")) })).rejects.toThrow(ValidationError);
         await expect(lines.patch("1", { n: set(mul(field("b"), 0.5)) })).rejects.toThrow("Expected an integer");
         await expect(lines.patch("1", { n: inc(0.5) })).rejects.toThrow("Expected an integer");

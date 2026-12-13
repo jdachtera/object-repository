@@ -2,14 +2,12 @@
  * `orm.transaction` holds what its `tx` scope writes until it ends, and keeps it apart from every other
  * transaction in flight — on every engine.
  *
- * On a backend without interactive transactions (in-memory, IndexedDB, SQLite, Mongo) the manager used
- * to run the callback against the backend's one shared write queue, then flush or discard that whole
- * queue. So a `persist()` through `tx.repository()` mid-callback committed at once and survived the
- * throw that followed (Magento's submitQuote places the order, then payment fails); a transaction that
- * threw discarded a concurrent one's writes, which then resolved having stored nothing; and one that
- * committed stored another's half-done writes, kept although that one then threw (two Gitea requests at
- * once). Transactions ending out of order also left the manager stuck in transaction mode, refusing
- * every later `patch()`.
+ * On a backend without interactive transactions (in-memory, IndexedDB, SQLite, Mongo) each transaction
+ * gets a unit of work of its own rather than the backend's shared write queue. So a `persist()` through
+ * `tx.repository()` mid-callback must not survive a throw that follows (Magento's submitQuote places the
+ * order, then payment fails); a transaction that throws must not discard a concurrent one's writes; one
+ * that commits must not store another's half-done writes (two Gitea requests at once); and
+ * transactions ending out of order must not leave the manager in transaction mode.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

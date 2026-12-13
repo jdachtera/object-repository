@@ -10,7 +10,7 @@ import type { Context } from "./types.ts";
  *
  *   - embedded            → `InProcessTransport` (direct call, no serialization, fully testable)
  *   - client/server       → `HttpTransport`      (request/response: query/save/pull/push)
- *   - with live updates   → `WsTransport`/SSE     (the server→client `changes()` feed)
+ *   - with live updates   → `WebSocketTransport`/SSE (the server→client `changes()` feed)
  *
  * Swapping embedded ↔ client/server is a transport choice, not a rewrite.
  */
@@ -19,12 +19,9 @@ export interface Transport {
   request(op: WireRequest, ctx: Context): Promise<WireResponse>;
 
   /**
-   * Open a server→client stream for the change feed. Transports without push semantics
-   * (plain HTTP) leave this undefined; WebSocket/SSE transports implement it.
-   */
-  /**
-   * Open a change feed. `onEnd`, when given, is called once if the feed is refused or ends on its own
-   * (not when the subscriber unsubscribes), so the subscriber can stop counting on it.
+   * Open a server→client stream for the change feed; transports without push semantics leave this
+   * undefined. `onEnd`, when given, is called once if the feed is refused or ends on its own (not when
+   * the subscriber unsubscribes), so the subscriber can stop counting on it.
    */
   subscribe?(op: WireRequest, onEvent: (event: unknown) => void, ctx: Context, onEnd?: () => void): WireUnsubscribe;
 }

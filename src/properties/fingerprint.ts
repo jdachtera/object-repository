@@ -13,7 +13,7 @@ import type { AnyProperty, PropertyMap } from "./infer.ts";
 function propertyShape(property: AnyProperty): unknown {
   if (property.kind === "scalar") {
     const shape = { kind: "scalar", type: property.type, unique: property.unique, index: property.index, length: property.length ?? null };
-    // Only when set, so the fingerprints of fields that aren't nullable stay what they were.
+    // Only when set, so a field that isn't nullable fingerprints the same as without the flag.
     return property.nullable ? { ...shape, nullable: true } : shape;
   }
   // Computed fields never cross the wire (not stored, not queryable), so they carry no wire-relevant

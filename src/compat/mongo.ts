@@ -1,5 +1,5 @@
 /**
- * MongoDB query-language compatibility facade (an opt-in migration on-ramp).
+ * MongoDB query-language compatibility facade (opt-in).
  *
  * Parses a MongoDB filter object (`{ age: { $gt: 30 }, $or: [...] }`) into this library's portable
  * expression AST — the *inverse* of `compileMongoFilter` — so an app written against Mongo's query

@@ -4,7 +4,7 @@ import type { Expression } from "./Expression.ts";
 import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Size, TextMatch } from "./nodes.ts";
 import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./values.ts";
 
-/** Fluent constructors for the expression AST (mirrors the legacy `Expression.*` statics). */
+/** Fluent constructors for the expression AST. */
 
 /**
  * A literal filter comparand: any JSON value, or a `Date` — a `date()` field is typed `Date`, so its
@@ -89,7 +89,7 @@ export const isNotNull = (property: string): Expression => new IsNull(property, 
 /** Match when the array at `property` has exactly `length` elements. */
 export const size = (property: string, length: number): Expression => new Size(property, length);
 
-/** Options for the string-match predicates. Case folding, when on, is ASCII-only (§ raw door for Unicode). */
+/** Options for the string-match predicates. Case folding, when on, is ASCII-only (use a raw query for Unicode). */
 export interface TextMatchOptions {
   caseInsensitive?: boolean;
 }

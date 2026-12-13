@@ -11,8 +11,8 @@ type HeldWrite =
  *
  * Such a backend has a single queue, shared by everything that writes through it. A transaction that
  * queued its writes there, and ended by flushing or discarding that queue, would take every other
- * in-flight transaction's writes with it: a failing transaction discarded a concurrent one's writes,
- * and a committing one stored another's half-done work. The transaction's repositories write to
+ * in-flight transaction's writes with it: a failing transaction would discard a concurrent one's writes,
+ * and a committing one would store another's half-done work. The transaction's repositories write to
  * `view` instead — the backend, except that `save`/`remove` are held here, and `persist()` keeps them
  * held until the transaction ends (it can't flush part of a transaction that may still roll back).
  * Reads, the change feed and everything else go straight to the backend.

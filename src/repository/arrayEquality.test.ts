@@ -1,6 +1,6 @@
 /**
  * Array-element equality: on a declared `array()` field, `eq(field, scalar)` means "the array contains
- * scalar" — Mongo's `{ field: scalar }` semantics — so a scalar-eq against an array field (the app's
+ * scalar" — Mongo's `{ field: scalar }` semantics — so a scalar-eq against an array field (the
  * `{ roles: 'ADMIN' }` idiom) matches membership rather than never matching. Scalar fields are
  * untouched. Verified on the reference and pushed-down backends via the Mongo compat facade too.
  */

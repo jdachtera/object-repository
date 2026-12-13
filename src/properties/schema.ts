@@ -135,7 +135,7 @@ export const numberSchema = (): StandardSchemaV1<unknown, number> =>
 /**
  * The default validator of `integer()`: a safe integer, |n| ≤ 2^53 − 1 (`Number.isSafeInteger`). A JS
  * number past that is already rounded, and the columnar SQL stores (a `bigint` column) refuse one past
- * 2^63 while the others stored it, so it is refused on every engine. A true 64-bit id needs a text key.
+ * 2^63 while the others store it, so it is refused on every engine. A true 64-bit id needs a text key.
  */
 export const integerSchema = (): StandardSchemaV1<unknown, number> => builtinChecked<number>(integerIssue);
 

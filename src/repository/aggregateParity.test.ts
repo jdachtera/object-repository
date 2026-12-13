@@ -2,15 +2,13 @@
  * Aggregates and their group keys are the same on every engine (ARCHITECTURE.md §11: a backend can
  * change a query's performance, never its result).
  *
- * - Group keys. The push-down engines returned each key as the driver handed it back: an `integer()` key
- *   as a numeric string on Postgres, a `boolean()` key and a comparison as 0/1 on SQLite and MySQL, a
- *   `date()` key as the stored epoch (a string on Postgres), arithmetic as a numeric string on Postgres
- *   and MySQL. A key is now the field's value as an instance holds it (`groupBy`'s `T[K]`: a `Date`, a
- *   codec-decoded value), and a computed key is the JSON value of its expression, of its result type.
- * - The in-memory fallback (reference, IndexedDB, decorators) reduced hydrated instances, so a `date()`
- *   was dropped as a non-number (`max` was 0), a `cmp` of a date against epoch ms never held, and a
- *   codec'd field summed its runtime value instead of the stored one the push-down engines sum. It now
- *   reduces the stored rows, as push-down does.
+ * - Group keys. Drivers hand keys back in their own forms (a numeric string on Postgres, 0/1 for a
+ *   boolean on SQLite and MySQL, the stored epoch for a `date()`). A key is the field's value as an
+ *   instance holds it (`groupBy`'s `T[K]`: a `Date`, a codec-decoded value), and a computed key is the
+ *   JSON value of its expression, of its result type.
+ * - The in-memory fallback (reference, IndexedDB, decorators) reduces the stored rows, as push-down
+ *   does, not hydrated instances: a `date()` is a number there, a `cmp` of a date against epoch ms
+ *   holds, and a codec'd field sums its stored value.
  * - A key over a relation is the related record's uuid on every engine, not a loaded instance.
  */
 import { describe, it, expect, expectTypeOf } from "vitest";

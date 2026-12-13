@@ -1,12 +1,12 @@
 /**
  * Strings order by Unicode code point on every engine — sort, `<`/`<=`/`>`/`>=`, `between`, keyset
  * `page()` and window ranking — as SQLite (BINARY), MySQL (`utf8mb4_bin`), Mongo and Postgres under
- * `COLLATE "C"` order them. The reference compared with JavaScript's `<`, by UTF-16 code unit, so an
- * emoji (surrogates 0xD800–0xDFFF) sorted before U+E000–U+FFFF (halfwidth katakana, fullwidth
- * punctuation, U+FFFD) there and after it everywhere else. IndexedDB orders its index keys by code unit,
+ * `COLLATE "C"` order them. JavaScript's `<` compares by UTF-16 code unit, which sorts an emoji
+ * (surrogates 0xD800–0xDFFF) before U+E000–U+FFFF (halfwidth katakana, fullwidth punctuation, U+FFFD),
+ * so the reference does not use it. IndexedDB orders its index keys by code unit,
  * so it takes no index range for a bound in that block.
  *
- * Live Postgres agrees because every text-backed column is `COLLATE "C"` (C1). One engine still
+ * Live Postgres agrees because every text-backed column is `COLLATE "C"`. One engine still
  * differs, for a cause outside the library: pg-mem, the test emulator, compares with JavaScript's `<`
  * (noted at the bottom).
  */

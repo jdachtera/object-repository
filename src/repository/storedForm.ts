@@ -102,7 +102,7 @@ type NulFoldable = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "b
 /**
  * Fold a comparison against a string containing U+0000 (NUL) to the answer the reference gives it, or
  * `null` when there is none to fold. Postgres can't even bind such a string (`invalid byte sequence`),
- * so a search for one failed there while every other engine answered.
+ * so a search for one would fail there while every other engine answers.
  *
  * Exact because no stored value holds NUL where the field is a `text()`, a `json()` (its JSON text
  * escapes it) or a string inside an `array()`/`embedded()` — validation refuses it on every engine. So
@@ -332,7 +332,7 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
 /**
  * A comparison of a NUL-free field (`nulFree`) with a string literal holding U+0000, answered as
  * `foldNulComparand` answers a plain one: never equal; ordered by the literal's NUL-free prefix, as NUL
- * is the lowest code point (`s < p + "\0…"` exactly when `s <= p`). Postgres can't bind the literal (V4).
+ * is the lowest code point (`s < p + "\0…"` exactly when `s <= p`). Postgres can't bind the literal.
  */
 function foldNulCompare(node: Extract<ValueNode, { type: "vcompare" }>, properties: PropertyMap): ValueNode | null {
   const flipped: Record<string, typeof node.op> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!=" };
@@ -352,7 +352,7 @@ function foldNulCompare(node: Extract<ValueNode, { type: "vcompare" }>, properti
 /**
  * Refuse a string literal holding U+0000 left in a value expression once comparisons are folded: no
  * store holds such a value, Postgres can't bind one, and SQLite cuts a string at it — so a key or value
- * computed with one (`concat(field("label"), "\0")`) would differ by engine (V4).
+ * computed with one (`concat(field("label"), "\0")`) would differ by engine.
  */
 function refuseNulLiterals(node: ValueNode): void {
   if (node.type === "lit") {

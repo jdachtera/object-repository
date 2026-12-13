@@ -1,8 +1,7 @@
 /**
  * Transaction atomicity: an immediately-persisting write (`patch`/`patchWhere`/`upsert`) must not
- * *silently* escape a transaction, and decorators must forward rollback (`discardPending`). Before
- * these fixes, a `patch` inside a write-batching transaction committed despite a rollback, and a
- * PolicyBackend/HooksBackend swallowed the rollback entirely.
+ * *silently* escape a transaction (on a write-batching backend it would commit despite a rollback), and
+ * decorators such as PolicyBackend/HooksBackend must forward rollback (`discardPending`).
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

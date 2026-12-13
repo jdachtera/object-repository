@@ -1,9 +1,8 @@
 /**
  * `patch` / conditional `patch` / `patchWhere` must store a `set` value in the property's *stored*
- * form — through its codec — exactly like `create`/`save`/`upsert` do. Regression: a raw `set` on a
- * `json()` field stored the object itself (the next read threw `"[object Object]" is not valid JSON`),
- * and a `date()` field was stored as an ISO string instead of epoch ms (so it no longer compared with
- * values `create` wrote). Runs on every backend: native SQL, D1, and the read-modify-write fallbacks.
+ * form, through its codec, as `create`/`save`/`upsert` do: a `json()` value as JSON text, a `date()` as
+ * epoch ms so it compares with values `create` wrote. Runs on every backend: native SQL, D1, and the
+ * read-modify-write fallbacks.
  */
 import { describe, it, expect } from "vitest";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";

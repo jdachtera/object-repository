@@ -1,7 +1,7 @@
 /**
- * A dotted path through a declared `array()` field is refused (M12). Mongo matched `tags.name` against
- * every element and read `xs.0` as the first element, where the reference (and the other engines) found
- * no such field and matched nothing. `any()` says which is meant, the same on every engine.
+ * A dotted path through a declared `array()` field is refused. Mongo matches `tags.name` against every
+ * element and reads `xs.0` as the first element, where the reference (and the other engines) find no
+ * such field and match nothing. `any()` says which is meant, the same on every engine.
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.ts";
@@ -32,7 +32,7 @@ describe("a dotted path through an array() field", () => {
       await expect(rows.all().filter(gt(field("xs.0"), 2)).list()).rejects.toThrow(/array\(\) field/);
       await expect(rows.all().filter(any("items.xs", eq("value", 1))).list()).rejects.toThrow(/array\(\) field/);
       await expect(rows.all().groupByExpr(field("xs.0"), (a) => ({ c: a.count() }))).rejects.toThrow(/array\(\) field/);
-      // The array itself still filters as before: membership, for one.
+      // The array itself still filters: membership, for one.
       expect((await rows.all().filter(contains("xs", 5)).listUuids()).sort()).toEqual(["a"]);
       (backend as Partial<{ close(): void }>).close?.();
     });

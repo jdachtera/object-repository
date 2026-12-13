@@ -1,13 +1,10 @@
 /**
  * The record `upsert()` inserts is the same on every engine.
  *
- * SQLite and Mongo upsert natively; the reference, IndexedDB, Postgres and MySQL read, then write. The
- * native path used to build the inserted record by hand: it replaced a uuid given in `setOnInsert` with
- * a generated one (so `get(id)` found nothing and an upsert keyed on the uuid inserted again each time),
- * left out property defaults, and overwrote a given `createdAt`. And only Mongo's server added the
- * match's equality fields to the new row, so `upsert(eq("k", v), { set })` was idempotent there and
- * added an orphan row per call everywhere else. The inserted record is now built as `createInstance`
- * builds one, from the match's equality fields + `setOnInsert` + `set`. Run on every engine.
+ * SQLite and Mongo upsert natively; the reference, IndexedDB, Postgres and MySQL read, then write. Both
+ * paths build the inserted record as `createInstance` does, from the match's equality fields +
+ * `setOnInsert` + `set`: a uuid given in `setOnInsert` is kept, property defaults apply, a given
+ * `createdAt` is not overwritten, and `upsert(eq("k", v), { set })` is idempotent. Run on every engine.
  */
 import { describe, it, expect, vi } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";

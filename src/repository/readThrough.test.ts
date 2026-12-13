@@ -1,12 +1,11 @@
 /**
- * Over a store other processes write to, `get()` and `list()` read through to it (C26).
+ * Over a store other processes write to, `get()` and `list()` read through to it.
  *
  * The repositories' caches (the identity map and the query-result cache) are kept fresh by the
- * backend's change feed, which only reports this process's writes. Before the fix, a second app
- * instance on the same Postgres, MySQL or Mongo database kept serving the rows the first had changed:
- * `list()` returned its cached result, and `get()` the cached instance, for the life of the repository
- * (osticket-1, zammad-12). Now a backend that declares `capabilities.sharedStore` has its reads go to
- * the store, and the records it returns update the cached instances in place.
+ * backend's change feed, which only reports this process's writes, so a second app instance on the same
+ * database would otherwise serve stale rows for the life of the repository. A backend that declares
+ * `capabilities.sharedStore` has its reads go to the store, and the records it returns update the
+ * cached instances in place.
  *
  * "Another process" here is a second manager whose backend hears nothing of the first one's writes:
  * the same store, behind a change feed that never fires.
