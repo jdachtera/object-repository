@@ -83,6 +83,9 @@ jobs:
         run: |
           { grep -aE "ERROR|Unhandled|FAIL |Error:|Counterexample|seed:" vitest.log | head -40; echo ---; tail -n 40 vitest.log; } > summary.txt || true
           echo "::error title=vitest output::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' summary.txt | cut -c1-60000)"
+      # The suite the nightly mutation job runs per mutant (no live engines): Stryker refuses to start
+      # if any of it fails, so a test that breaks it fails here, on the push.
+      - run: pnpm exec vitest run -c vitest.stryker.config.ts
       - run: pnpm run build
       # The package as a consumer installs it: every export resolves (types under node16 and bundler
       # resolution) and loads, and publint finds nothing wrong with package.json.

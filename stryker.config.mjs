@@ -7,12 +7,7 @@
  *
  * @type {import('@stryker-mutator/api/core').PartialStrykerOptions}
  */
-const unreachable = "127.0.0.1:1";
-process.env.PG_URL = `postgres://x:x@${unreachable}/x`;
-process.env.MYSQL_URL = `mysql://x:x@${unreachable}/x`;
-process.env.MONGO_URL = `mongodb://${unreachable}`;
-process.env.PROPERTY_RUNS ??= "10";
-
+// The database URLs and PROPERTY_RUNS are set in vitest.stryker.config.ts.
 export default {
   testRunner: "vitest",
   vitest: { configFile: "vitest.stryker.config.ts" },
