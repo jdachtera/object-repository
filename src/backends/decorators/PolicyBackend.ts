@@ -30,13 +30,6 @@ export class PolicyError extends ObjectRepositoryError {
   }
 }
 
-/**
- * Per-context access rules (ARCHITECTURE.md §8).
- *
- * `read` returns an expression AND-ed into every query for a model (row-level security via query
- * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
- * Both receive the ambient `Context` established by a transport adapter.
- */
 /** A write held until `persist`, when the row it replaces can be read and authorized. */
 interface PendingWrite {
   kind: "save" | "remove";
@@ -48,6 +41,13 @@ interface PendingWrite {
   insert?: InsertMode;
 }
 
+/**
+ * Per-context access rules (ARCHITECTURE.md §8).
+ *
+ * `read` returns an expression AND-ed into every query for a model (row-level security via query
+ * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
+ * Both receive the ambient `Context` established by a transport adapter.
+ */
 export interface AccessPolicy {
   /** Extra filter for reads of `model`; `null` means unrestricted. */
   read?(model: string, ctx: Context): Expression | null;
@@ -78,8 +78,8 @@ export interface AccessPolicy {
  * the adapter; this layer is pure authorization.
  *
  * The read filter is also applied to the change feed: `saved` events whose record the context
- * can't see are not forwarded (preventing cross-tenant leakage). `removed` events carry no record
- * and pass through.
+ * can't see are not forwarded (preventing cross-tenant leakage). `removed` events carry no record,
+ * so they pass only for a model the context can read without a filter.
  */
 export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBackend, RawQueryable, MigrationTargeting {
   readonly capabilities: Capabilities;
@@ -88,9 +88,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * The legacy SQL-only migration hatch. Schema migration is a deploy-time operation, not a per-request
    * one, so it forwards to the inner store untouched (the portable runner gets there through
    * `migrationTarget`). Attached in the constructor **only when the inner store is migratable**, so
-   * `isMigratable(policyBackend)` answers for the stack it actually wraps — a method declared
-   * unconditionally that throws inside would make the capability probe report a hatch that isn't
-   * there, moving a checkable boolean into a runtime failure.
+   * `isMigratable(policyBackend)` answers for the stack it actually wraps; a method declared
+   * unconditionally would make the capability probe report a hatch that isn't there.
    */
   migrate?: (migrations: Migration[]) => Promise<MigrationReport>;
   rollback?: (migrations: Migration[], count: number) => Promise<MigrationReport>;

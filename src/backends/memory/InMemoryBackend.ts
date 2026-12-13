@@ -19,7 +19,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 
-// Re-exported so existing importers (`backends/index.ts` and consumers) are unaffected by the move.
+// Re-exported for importers of this module (`backends/index.ts` and consumers); it lives in `util/unique.ts`.
 export { UniqueConstraintError } from "../util/unique.ts";
 
 const CAPABILITIES: Capabilities = {
@@ -33,15 +33,14 @@ const CAPABILITIES: Capabilities = {
 };
 
 /**
- * The reference backend (ARCHITECTURE.md §3, roadmap step 5).
+ * The reference backend (ARCHITECTURE.md §3).
  *
  * A scan-only store: it keeps records as plain JSON keyed by model + uuid and executes queries
  * with the in-memory `scan()` evaluator (no push-down). It is the simplest end of the capability
  * spectrum and the proof that a `QueryPlan` runs end to end against the `Backend` contract.
  *
  * Writes follow the unit-of-work pattern: `save`/`remove` queue, `persist` flushes atomically
- * and emits change events. (Real tombstones land with the sync seam, step 8; today `remove`
- * deletes and emits a `removed` event.)
+ * and emits change events. `remove` deletes the record (no tombstone) and emits a `removed` event.
  */
 export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBackend {
   readonly capabilities = CAPABILITIES;
@@ -244,13 +243,12 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
    * first conflict. A key with any null/absent component is not enforced (NULLs distinct, like a plain
    * SQL unique index), nor is one on a record outside its partial index's `where`; a save whose uuid
    * matches an existing record updates it (no self-conflict).
-   */
-  /**
-   * Hold a batch to its unique indexes as every store does: its saves are written in the order they were
+   *
+   * The batch is held to its unique indexes as every store does: its saves are written in the order they were
    * queued, each against the records as they stand after the saves before it, and its removals only after
    * all of them. So a save may take a value an earlier save of the batch gave up, but not one a later
    * save gives up (a swap of two records' values, or a removal freeing one for a save, is refused): a
-   * store's unique index checks each write as it lands (MIG-2).
+   * store's unique index checks each write as it lands.
    */
   private checkUnique(saved: PersistedChange[], _removed: PersistedChange[]): void {
     const byModel = new Map<string, PersistedChange[]>();

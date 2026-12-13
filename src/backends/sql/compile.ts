@@ -5,9 +5,9 @@
  * (the dialect renumbers them). Because each scalar field is a real, natively-typed column, filters
  * and value expressions are plain column references — no JSON extraction or casts. It **returns
  * `null` when it can't fully push a node down** (the backend then fetches rows and evaluates in
- * memory, so every query stays correct). Pushed down today: `all`, comparators, `in`/`nin`,
+ * memory, so every query stays correct). Pushed down: `all`, comparators, `in`/`nin`,
  * `between`, `and`/`or`/`not`, computed `expr`, case-sensitive `textmatch` over a text column (to
- * `LIKE`), and the arithmetic/`coalesce`/`cond`/`switch` value ops. Not yet: `exists`/`size`/
+ * `LIKE`), and the arithmetic/`coalesce`/`cond`/`switch` value ops. Not pushed down: `exists`/`size`/
  * `contains`/`any`, case-insensitive or metacharacter text search, and date parts (they scan-fallback).
  *
  * A column holding a JSON encoding of its value (`scalar()`, arrays, embedded subdocuments) is compared
@@ -142,7 +142,7 @@ function hasHugeLiteral(node: unknown): boolean {
  * A `WHERE` that matches at least the rows `node` matches, for a filter `compileWhere` can't compile
  * whole: each conjunct that can't be compiled is left out (read as "all"), and the rows it returns are
  * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
- * pattern, a case-insensitive match) no longer turns the whole query into a read of the table: the
+ * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
  */
@@ -337,7 +337,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     }
     case "lit":
       // Inline numeric / boolean / null literals: as bound params they'd be untyped, and Postgres
-      // infers untyped params as text in ambiguous spots (e.g. `CASE … THEN ?`), which broke
+      // infers untyped params as text in ambiguous spots (e.g. `CASE … THEN ?`), which fails inside
       // `SUM(CASE …)`. Numbers/booleans/null can't carry injection, so inlining them is safe.
       if (typeof node.value === "number") return { sql: String(node.value), params: [] };
       if (typeof node.value === "boolean") return { sql: node.value ? "TRUE" : "FALSE", params: [] };
@@ -459,7 +459,6 @@ export interface AggregateSql {
   finish?: Array<"values" | "ratio" | undefined>;
 }
 
-/**
 /**
  * A group key: a value expression, or a field kept as JSON — one with no column (a to-one relation's
  * uuid, an undeclared field, in `_extra`) or a field of an embedded subdocument — as its JSON value

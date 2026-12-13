@@ -84,7 +84,7 @@ export interface SqlDialect {
    * `probe` is a catalog query that returns a row where the server has collations; where it returns
    * none, the backend builds its ALTER TABLE statements, migrations and long-IN-list reads from this
    * dialect with every `COLLATE "…"` removed from `columnType` and no `anyOf`, so a custom dialect's
-   * overrides still apply (`withoutCollation()` is kept for compatibility; the backend no longer calls it).
+   * overrides still apply (`withoutCollation()` remains for compatibility; the backend doesn't call it).
    * That is pg-mem: it refuses `COLLATE` in `ADD COLUMN` and `ALTER COLUMN … TYPE` (it accepts and ignores
    * it in `CREATE TABLE`), and its text order is already the reference's.
    */
@@ -104,7 +104,6 @@ export interface SqlDialect {
   ref(model: string): string;
   /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
   createTable(model: string, fields: FieldSpec[]): string;
-  /**
   /**
    * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
    * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
@@ -224,7 +223,7 @@ const PG_COLLATION_PROBE =
  * `floor()` or `%`). CAST rounds to one of the two neighbouring integers — half away from zero for
  * numeric, half to even for double precision, `Math.round` on pg-mem — and the CASE steps it back
  * toward zero. Same result as `trunc()` for |q| < 2^63; past that the CAST overflows ("bigint out of
- * range"), where `trunc()` gave a remainder already wrong: the quotient had no fraction bits left.
+ * range"), where `trunc()` would give a wrong remainder anyway: the quotient has no fraction bits left.
  */
 function pgTruncate(q: string): string {
   const cast = `CAST(${q} AS bigint)`;
@@ -531,9 +530,9 @@ export const mysqlDialect: SqlDialect = {
  *
  * A name longer than the engine keeps (`limit`, the dialect's `maxIdentifierLength`) is cut and ends in
  * a hash of the whole name: MySQL refuses a name over 64 characters, and Postgres cuts one to 63 bytes,
- * so two names sharing their first 63 characters were one index there, the second skipped by `IF NOT
- * EXISTS`. A name within the limit is unchanged. (Before, Postgres kept such an index under its first 63
- * characters: `legacyIndexName`.)
+ * so two names sharing their first 63 characters would be one index there, the second skipped by `IF NOT
+ * EXISTS`. A name within the limit is unchanged. (An index an earlier release left under Postgres's own
+ * 63-character cut is found through `legacyIndexName`.)
  */
 export function physicalIndexName(model: string, name: string, limit = 63): string {
   const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
@@ -541,8 +540,8 @@ export function physicalIndexName(model: string, name: string, limit = 63): stri
 }
 
 /**
- * The name Postgres gave an index whose full name is longer than it keeps, before `physicalIndexName`
- * shortened such names itself: the first 63 characters. `null` where the name fits (it is unchanged).
+ * The name Postgres gives an index whose full name is longer than it keeps, when the name isn't
+ * shortened by `physicalIndexName` first: the first 63 characters. `null` where the name fits.
  */
 export function legacyIndexName(model: string, name: string, dialect: SqlDialect): string | null {
   const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
