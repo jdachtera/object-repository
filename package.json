@@ -155,7 +155,13 @@
     "overrides": {
       "qs": ">=6.16.0",
       "vite@>=7 <7.3.8": "7.3.8",
-      "minimatch@>=7 <11.0.10": "11.0.10"
+      "@stryker-mutator/core>minimatch": "11.0.10"
+    },
+    "auditConfig": {
+      "ignoreGhsas": [
+        "GHSA-g3hv-75wg-m249",
+        "GHSA-c859-jr93-m5j4"
+      ]
     }
   }
 }

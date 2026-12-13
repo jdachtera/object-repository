@@ -16,7 +16,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import "fake-indexeddb/auto";
 import pg from "pg";
 import { newDb } from "pg-mem";
-import { createPool, type Pool as MySqlPool } from "mysql2/promise";
+import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/promise";
 import { MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
@@ -78,22 +78,28 @@ export function useEngines(prefix: string): Engines {
 
   beforeAll(async () => {
     release = await exclusiveLiveDbs(PG_URL, MYSQL_URL);
+    // A short timeout tells a missing server from a live one; the pools the cases then use wait longer,
+    // since a busy server (CI runs the live files in parallel) can take more than that to accept one.
     try {
-      const pool = new pg.Pool({ connectionString: PG_URL, connectionTimeoutMillis: 2000 });
-      await pool.query("SELECT 1");
-      pgPool = pool;
+      const probe = new pg.Client({ connectionString: PG_URL, connectionTimeoutMillis: 2000 });
+      await probe.connect();
+      await probe.end();
+      pgPool = new pg.Pool({ connectionString: PG_URL, connectionTimeoutMillis: 30_000 });
     } catch (error) {
       requireLiveDb(error);
     }
     try {
-      const pool = createPool({ uri: MYSQL_URL, connectTimeout: 2000 });
-      await pool.query("SELECT 1");
-      myPool = pool;
+      const probe = await createConnection({ uri: MYSQL_URL, connectTimeout: 2000 });
+      await probe.end();
+      myPool = createPool({ uri: MYSQL_URL, connectTimeout: 30_000 });
     } catch (error) {
       requireLiveDb(error);
     }
     try {
-      const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
+      const probe = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 2000 });
+      await probe.connect();
+      await probe.close();
+      const client = new MongoClient(MONGO_URL, { serverSelectionTimeoutMS: 30_000 });
       await client.connect();
       mongo = client;
       mongoDb = client.db(mongoFixtureDb(prefix));
