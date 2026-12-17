@@ -44,6 +44,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- The HTTP handlers no longer send an error's text to the client: a body that isn't JSON answers 400
+  with a fixed message, and an adapter that throws answers 500 `INTERNAL` (it answered 400 with the
+  error's text).
 - The query-result cache drops only the cached results a write can affect (the record matches their
   filter before or after it, or is in it) instead of every result for the model.
 - Breaking: the transport's server half moved to `object-repository/transport/server`.
