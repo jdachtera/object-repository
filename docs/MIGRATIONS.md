@@ -177,6 +177,11 @@ Withheld by the version gate (1):
 - A unique `addIndex` over data that already has duplicates fails the run with `UniqueConstraintError`
   on every store. A key with a null or absent part isn't enforced, as in SQL. Once built, the index
   holds for the rest of the run.
+- A unique index the model also declares at `define()` waits for that contract: on a manager with
+  `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, so an older
+  build still running isn't refused writes it may make. The contract builds it when released; a
+  process started afterwards provisions it as usual. A versioned manager reads the journal before it
+  provisions a model that declares a unique index (as it does for one declaring a window).
 - In a versioned migration, contract steps run after the expand steps written after them. A contract
   followed by an expand on the same field (drop then add of the same name, rename then retype of
   either half, anything withheld on a model before a `transform` of it) is refused (`PHASE_REORDER`).
@@ -251,8 +256,9 @@ before any client updates.
 
 `migrate()` and `rollback()` take a lease; a second runner gets `MigrationLockedError`. Every built-in
 store claims it atomically. The lease expires (5 minutes), so a process that dies mid-migration does
-not block later deploys; a live runner renews it after every page and before every contract, and stops
-with `MigrationLockedError` if it finds the lease taken.
+not block later deploys; a live runner renews it after every page and before every contract, and on a
+timer every minute meanwhile, so one statement that outlasts the lease (a native index build, a large
+`UPDATE`) doesn't let it lapse. A runner that finds its lease taken stops with `MigrationLockedError`.
 
 ### Interrupted runs
 
@@ -293,8 +299,10 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
    A process's own `migrate()` and `rollback()` do this for it.
 5. **Field-level sync during a window.** `mergeByField` can briefly pick the legacy half from one
    replica and the canonical half from another. It self-heals on the next full write.
-6. **A runner that stalls past its lease.** A single page or statement that runs longer than the lease
-   (5 minutes) can overlap with a successor. Run migrations from one place.
+6. **A runner that can't renew for the length of a lease.** The lease is renewed on a timer, so a long
+   statement is covered; a process whose event loop is blocked for 5 minutes (a synchronous
+   `transform` over a huge page) or that loses its connection to the store for that long can still
+   overlap with a successor, and stops at its next renewal. Run migrations from one place.
 7. **`unique` on the canonical half of a window.** Refused at `define()`; the legacy half carries the
    constraint until the contract runs.
 8. **Chained windows** (`a → b` and `b → c` open at once). Refused. Close one before opening the next.
