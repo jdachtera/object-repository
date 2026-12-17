@@ -25,6 +25,8 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
 const MONGO_RS_URL = process.env.MONGO_RS_URL;
 const DAY = 86_400_000;
+/** 2100-01-01: no TTL index in these tests expires a record dated from it. */
+const FUTURE = Date.UTC(2100, 0, 1);
 
 let client: MongoClient | undefined;
 let db: Db | undefined;
@@ -73,7 +75,9 @@ describe("MongoBackend TTL indexes", () => {
     const [index] = (await db.collection("sessions").listIndexes().toArray()).filter((ix) => ix.name === "sessions_ttl");
     expect(index).toMatchObject({ key: { "__ttl.seenAt": 1 }, expireAfterSeconds: 3600 });
 
-    const t0 = Date.UTC(2026, 0, 1);
+    // Far in the future: Mongo's TTL monitor (every 60 s) deletes a record whose copy has expired, and a
+    // past date would let it remove the records mid-test.
+    const t0 = FUTURE;
     const copy = async (uuid: string) => ((await raw("sessions"))[uuid]?.__ttl as { seenAt?: Date } | undefined)?.seenAt?.getTime() ?? null;
 
     // persist: a new record, then a dirty save of the field (and of another field, which leaves the copy)
@@ -130,18 +134,18 @@ describe("MongoBackend TTL indexes", () => {
     const sessions = orm.define({ name: "sessions", properties: { token: text(), seenAt: date() } });
     await orm.ready();
     // Written before any TTL index: no copy.
-    sessions.save(sessions.createInstance({ uuid: "s1", token: "a", seenAt: new Date(1_700_000_000_000) }));
+    sessions.save(sessions.createInstance({ uuid: "s1", token: "a", seenAt: new Date(FUTURE) }));
     sessions.save(sessions.createInstance({ uuid: "s2", token: "b" }));
     await sessions.persist();
     expect((await raw("sessions")).s1!.__ttl).toBeUndefined();
 
     const added = await backend.lowerMigrationOp({ kind: "addIndex", model: "sessions", index: { name: "ttl", fields: [{ path: "seenAt" }], ttlSeconds: 60 } }, SYSTEM_CONTEXT);
     expect(added).toEqual({ rows: 1 });
-    expect(((await raw("sessions")).s1!.__ttl as { seenAt: Date }).seenAt.getTime()).toBe(1_700_000_000_000);
+    expect(((await raw("sessions")).s1!.__ttl as { seenAt: Date }).seenAt.getTime()).toBe(FUTURE);
     expect((await raw("sessions")).s2!.__ttl).toBeUndefined();
     // and the writes after it keep the copy
-    await sessions.patch("s2", { seenAt: new Date(1_700_000_001_000) });
-    expect(((await raw("sessions")).s2!.__ttl as { seenAt: Date }).seenAt.getTime()).toBe(1_700_000_001_000);
+    await sessions.patch("s2", { seenAt: new Date(FUTURE + 1000) });
+    expect(((await raw("sessions")).s2!.__ttl as { seenAt: Date }).seenAt.getTime()).toBe(FUTURE + 1000);
 
     await backend.lowerMigrationOp({ kind: "dropField", model: "sessions", field: "seenAt" }, SYSTEM_CONTEXT);
     const after = await raw("sessions");
