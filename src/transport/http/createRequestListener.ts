@@ -131,15 +131,22 @@ async function handleRpc(
   ctx: Context,
   res: ServerResponse
 ): Promise<void> {
+  let request: WireRequest;
   try {
-    const request = JSON.parse(body) as WireRequest;
+    request = JSON.parse(body) as WireRequest;
+  } catch {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: { code: "BAD_REQUEST", message: "The request body is not valid JSON." } }));
+    return;
+  }
+  try {
     const response = await adapter.handle(request, ctx);
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(response));
-  } catch (error) {
-    res.writeHead(400, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({ ok: false, error: { code: "BAD_REQUEST", message: String(error) } })
-    );
+  } catch {
+    // An adapter answers failures as wire errors; a throw is unexpected, and its text (a stack, a
+    // driver's message) is not the client's to see.
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } }));
   }
 }

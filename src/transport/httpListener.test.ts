@@ -83,6 +83,19 @@ describe("createRequestListener", () => {
     expect(seen).toEqual([{ fingerprint: "f" }, undefined, undefined, undefined]);
   });
 
+  it("answers an adapter that throws with 500, without its error's text", async () => {
+    const adapter = {
+      handle: async () => {
+        throw new Error("secret: connection string postgres://admin:pw@db");
+      }
+    } as unknown as TransportAdapter;
+    await withServer(adapter, undefined, async (url) => {
+      const res = await post(url, "{}");
+      expect(res.status).toBe(500);
+      expect(await res.text()).not.toContain("secret");
+    });
+  });
+
   it("serves RPC and the change feed on custom paths", async () => {
     const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     await withServer(adapter, { rpcPath: "/api/call", changesPath: "/api/stream" }, async (url) => {

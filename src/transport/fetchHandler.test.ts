@@ -139,7 +139,16 @@ describe("createFetchHandler", () => {
     const handler = createFetchHandler({ handle: adapter.handle.bind(adapter) });
     const bad = await call(handler, "/rpc", { method: "POST", body: "not json" });
     expect(bad.status).toBe(400);
-    expect(await code(bad)).toBe("BAD_REQUEST");
+    expect(await bad.json()).toEqual({ ok: false, error: { code: "BAD_REQUEST", message: "The request body is not valid JSON." } });
+    // An adapter that throws answers 500 without its error's text.
+    const throwing = createFetchHandler({
+      handle: async () => {
+        throw new Error("secret: connection string postgres://admin:pw@db");
+      }
+    });
+    const failed = await call(throwing, "/rpc", { method: "POST", body: "{}" });
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).not.toContain("secret");
     const feed = await call(handler, "/changes");
     expect(feed.status).toBe(501);
     expect(await code(feed)).toBe("NO_CHANGE_FEED");

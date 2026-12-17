@@ -51,11 +51,18 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
       } catch {
         return unauthorized();
       }
+      let request_: WireRequest;
       try {
-        const response = await adapter.handle(JSON.parse(body) as WireRequest, ctx);
-        return json(200, response);
-      } catch (error) {
-        return json(400, { ok: false, error: { code: "BAD_REQUEST", message: String(error) } });
+        request_ = JSON.parse(body) as WireRequest;
+      } catch {
+        return json(400, { ok: false, error: { code: "BAD_REQUEST", message: "The request body is not valid JSON." } });
+      }
+      try {
+        return json(200, await adapter.handle(request_, ctx));
+      } catch {
+        // An adapter answers failures as wire errors; a throw is unexpected, and its text (a stack, a
+        // driver's message) is not the client's to see.
+        return json(500, { ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } });
       }
     }
 
