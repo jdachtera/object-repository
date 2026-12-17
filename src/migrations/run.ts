@@ -126,6 +126,8 @@ async function withLease<T>(
 
   let failed = false;
   const registered = new Set<string>();
+  // Renewed on a timer as well as between pages: one long statement must not let the lease lapse.
+  const stopKeepAlive = lease?.keepAlive() ?? (() => {});
   try {
     return await body(lease, registered);
   } catch (error) {
@@ -137,6 +139,7 @@ async function withLease<T>(
     // phase's registration was made in its rolled-back scope and never reached this backend, and
     // re-registering it here would re-provision the very columns the rollback just removed.
     await restoreRegistrations(backend, registered, options, failed);
+    stopKeepAlive();
     try {
       await lease?.release();
     } catch (releaseError) {

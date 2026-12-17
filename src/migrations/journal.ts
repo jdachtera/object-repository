@@ -311,6 +311,14 @@ export interface Lease {
    * `via` renews through a transaction's scope, so the renewal needs no second connection.
    */
   renew(force?: boolean, via?: Backend): Promise<void>;
+  /**
+   * Keep renewing on a timer (every `LOCK_RENEW_MS`) until the returned function is called, so a single
+   * statement that runs longer than the lease (a native index build, a large UPDATE) doesn't let it
+   * lapse and a successor start alongside. Only where the store claims atomically (`LeasingBackend`):
+   * the fallback claim persists the write queue, which a timer must never do mid-page. A renewal that
+   * finds the lease taken makes the next `renew()` throw.
+   */
+  keepAlive(): () => void;
   /** Give the lease up, only if it is still ours. */
   release(): Promise<void>;
 }
@@ -344,17 +352,41 @@ export async function acquireLock(
 
   if (!(await claim())) return null;
   let renewedAt = now();
+  let lost = false;
+  const taken = () =>
+    new MigrationLockedError("This runner's migration lease was taken by another runner. Stopping rather than migrating alongside it.");
 
   return {
     owner,
     renew: async (force = false, via?: Backend) => {
+      if (lost) throw taken();
       if (!force && now() - renewedAt < LOCK_RENEW_MS) return;
       if (!(await claim(via))) {
-        throw new MigrationLockedError(
-          "This runner's migration lease was taken by another runner. Stopping rather than migrating alongside it."
-        );
+        lost = true;
+        throw taken();
       }
       renewedAt = now();
+    },
+    keepAlive: () => {
+      if (!isLeasing(backend)) return () => {};
+      let inFlight = false;
+      const timer = setInterval(() => {
+        if (inFlight || lost) return;
+        inFlight = true;
+        claim()
+          .then((held) => {
+            if (held) renewedAt = now();
+            else lost = true;
+          })
+          // A failed renewal (a dropped connection) is tried again on the next tick; the runner's own
+          // renewals still prove the lease before anything that must not run twice.
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false;
+          });
+      }, LOCK_RENEW_MS);
+      (timer as { unref?: () => void }).unref?.();
+      return () => clearInterval(timer);
     },
     release: async () => {
       if (isLeasing(backend)) {
