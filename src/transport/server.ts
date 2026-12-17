@@ -9,6 +9,8 @@ export { SyncTargetAdapter } from "./SyncTargetAdapter.ts";
 export type { SyncTargetAdapterOptions } from "./SyncTargetAdapter.ts";
 export { createRequestListener } from "./http/createRequestListener.ts";
 export type { HttpServerOptions } from "./http/createRequestListener.ts";
+export { createFetchHandler } from "./http/createFetchHandler.ts";
+export type { FetchHandlerOptions } from "./http/createFetchHandler.ts";
 export { attachWebSocketServer } from "./ws/attachWebSocketServer.ts";
 export type { WebSocketServerOptions, UpgradeRequest } from "./ws/attachWebSocketServer.ts";
 export { attachStreamServer } from "./stream/attachStreamServer.ts";

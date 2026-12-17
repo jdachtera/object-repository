@@ -24,8 +24,9 @@ import { UniqueConstraintError, uniqueKey, uniqueScope, type UniqueKeySpec } fro
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
-import { cloneValue, coerce } from "./coerce.ts";
-import type { MigrationOp, MigrationProgress, Phase, RecordTransform } from "./types.ts";
+import { cloneValue, coerce, fitsStored } from "./coerce.ts";
+import { ObjectRepositoryError } from "../core/errors.ts";
+import type { MigrationOp, MigrationProgress, Phase, RecordTransform, StoredType } from "./types.ts";
 
 export interface ExecuteOptions {
   ctx: Context;
@@ -228,6 +229,7 @@ async function rewrite(
   const known = [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
   await reregister(backend, op.model, options, false, [...fieldsWritten(op), ...known]);
   const removeOnNull = op.kind === "transform";
+  const types = new Map<string, StoredType>((options.typesAfter ? known : []).map((field) => [field.name, field.type as StoredType]));
   const declared = ["uuid", ...fields.filter((field) => field !== "uuid")];
   let rows = 0;
   let after = options.after ?? null;
@@ -274,7 +276,22 @@ async function rewrite(
         }
         // The fields that actually changed, by diff: a transform's declared list is a hint that may be
         // incomplete, and a store that writes only dirty fields would drop whatever it left out.
-        writes.push({ save: next, dirty: op.kind === "transform" ? changedFields(row, next) : declared });
+        const dirty = op.kind === "transform" ? changedFields(row, next) : declared;
+        // Nothing converts a transform's output, so a value outside its field's stored form would be
+        // the store's to interpret: MySQL rounds 31.1 into an INT column, Postgres refuses it, the
+        // in-memory store keeps it. Refused here instead, the same everywhere (as coerce() does).
+        if (op.kind === "transform") {
+          for (const field of dirty) {
+            const type = types.get(field);
+            if (type && !fitsStored(next[field], type)) {
+              throw new ObjectRepositoryError(
+                `Transform "${op.transform}" on "${op.model}" wrote ${JSON.stringify(next[field])} to ${type} field "${field}" of record ${JSON.stringify(row.uuid)}, which is not a stored ${type} value. A transform returns stored forms (docs/MIGRATIONS.md); nothing converts its output.`,
+                "TRANSFORM_VALUE_INVALID"
+              );
+            }
+          }
+        }
+        writes.push({ save: next, dirty });
       }
       if (writes.length) {
         await options.holdLease?.();

@@ -22,6 +22,7 @@ import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncTargetAdapter, SYNC_NOTICE } from "../transport/SyncTargetAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { HttpTransport } from "../transport/http/HttpTransport.js";
+import { createFetchHandler } from "../transport/http/createFetchHandler.js";
 import { createRequestListener } from "../transport/http/createRequestListener.js";
 import { WebSocketTransport } from "../transport/ws/WebSocketTransport.js";
 import { attachWebSocketServer } from "../transport/ws/attachWebSocketServer.js";
@@ -237,6 +238,13 @@ const TRANSPORTS: Record<string, Serve> = {
           server.closeAllConnections();
           server.close(() => resolve());
         })
+    };
+  },
+  "fetch handler (HTTP + SSE)": async (adapter) => {
+    const handler = createFetchHandler(adapter);
+    return {
+      connect: () => new HttpTransport("https://worker.example", { fetch: (input, init) => handler(new Request(input, init)) }),
+      close: async () => {}
     };
   },
   WebSocket: async (adapter) => {

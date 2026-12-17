@@ -146,6 +146,29 @@ describe("applyOp — reference semantics", () => {
     expect(await readAll(backend)).toEqual([{ uuid: "a", tier: "free" }, { uuid: "b", tier: "paid", marked: true }]);
   });
 
+  it("transform refuses output outside its field's stored form, and writes nothing", async () => {
+    // A rollback's ÷10 on an integer field that held 311: MySQL rounded 31.1 into its INT column,
+    // the in-memory store kept 31.1, and Postgres refuses it. Every store now refuses it the same way.
+    const backend = await seeded([{ uuid: "a", n: 10, s: "x" }, { uuid: "b", n: 311, s: "y" }]);
+    const div10: RecordTransform = (row) => ({ ...row, n: (row.n as number) / 10 });
+    const typesAfter = new Map([["n", "integer"], ["s", "text"]]);
+
+    await expect(
+      applyOp(backend, { kind: "transform", model: "M", transform: "div10", fields: ["n"] }, options({ transforms: { div10 }, typesAfter, batchSize: 10 }))
+    ).rejects.toThrow(/Transform "div10" on "M" wrote 31\.1 to integer field "n" of record "b"/);
+    expect(await readAll(backend)).toEqual([{ uuid: "a", n: 10, s: "x" }, { uuid: "b", n: 311, s: "y" }]);
+
+    // Values in their stored form (null included) pass, whichever field they land in.
+    const fine: RecordTransform = (row) => ({ ...row, n: row.uuid === "a" ? null : 7, s: "z" });
+    await applyOp(backend, { kind: "transform", model: "M", transform: "fine", fields: ["n", "s"] }, options({ transforms: { fine }, typesAfter }));
+    expect(await readAll(backend)).toEqual([{ uuid: "a", n: null, s: "z" }, { uuid: "b", n: 7, s: "z" }]);
+
+    const textInInteger: RecordTransform = (row) => ({ ...row, n: "8" });
+    await expect(
+      applyOp(backend, { kind: "transform", model: "M", transform: "t", fields: ["n"] }, options({ transforms: { t: textInInteger }, typesAfter }))
+    ).rejects.toThrow(/wrote "8" to integer field "n"/);
+  });
+
   it("dropModel drains every record", async () => {
     const backend = await seeded([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
     const result = await applyOp(backend, { kind: "dropModel", model: "M" }, options());

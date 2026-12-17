@@ -25,8 +25,10 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - Cross-engine consistency: the reference is the spec ([DECISIONS.md](DECISIONS.md) §4), enforced by
   ten application fixtures.
 - Migrations: a portable, version-gated runner ([MIGRATIONS.md](MIGRATIONS.md)).
-- Sync and transport: HTTP, WebSocket and byte-stream (NDJSON) transports, `RemoteBackend`,
-  offline-first `SyncBackend`, row- and field-level policy, `liveQuery`, the command plane.
+- Sync and transport: HTTP (a Node listener, or a `fetch` handler for Workers, Deno and Bun),
+  WebSocket and byte-stream (NDJSON) transports, a Durable Object host, `RemoteBackend`, offline-first
+  `SyncBackend` with server-pushed sync (`watch`), row- and field-level policy, `liveQuery`, the
+  command plane.
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
 - Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
   tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
@@ -36,14 +38,13 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 ### Transport and sync
 
 - [ ] **Change-feed resume (M).** Both transports reconnect a dropped feed (with backoff and, on
-      WebSocket, a heartbeat) and call `onReconnect`, but the changes made while it was down are not
-      replayed: that needs a server-side change log a client can resume from by cursor.
+      WebSocket, a heartbeat) and call `onReconnect`, but a `BackendAdapter` feed does not replay the
+      changes made while it was down: that needs a server-side change log a client can resume from by
+      cursor. (Sync already resumes: `SyncBackend.watch` pulls from its changelog cursor on reconnect.)
 - [ ] **Wire protocol completeness (M).** `patch`, `upsert` and windowed queries are not wire
       operations (the protocol has `query`, `queryUuids`, `count`, `aggregate`, `persist`, `command`), so
       over a transport they fall back to read-then-write or to the reference on the client. Add them,
       with capability negotiation in the handshake.
-- [ ] **A WHATWG `fetch` handler (S).** Today the HTTP server is a Node request listener; Workers,
-      Deno, Bun and edge runtimes need `(Request) => Promise<Response>`.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
       (several processes need a shared sequence), and the changelog is never compacted.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
@@ -53,10 +54,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Migrations
 
-- [ ] **Unique indexes created at `define()` (S).** Provisioning builds them outside the migration
-      gate, so a unique index added in a release is built before the contract phase allows it.
-- [ ] **Lease vs. a long statement (S).** A single statement that outlives the migration lease can
-      overlap with a successor runner.
 - [ ] **Client-side lazy migration (M).** A client cannot migrate its own local store on open, or
       rewrite outbox entries queued in an older shape (the capability reserves `applySchemaOps` as a
       batch so this stays additive).
@@ -73,8 +70,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Single-query relation filters (M).** A to-one relation filter resolves the target predicate
       with a second query; a correlated `EXISTS` (or a `JOIN`) needs cross-model resolution in the
       SQL compiler.
-- [ ] **Incremental `QueryCache` invalidation (S–M).** The result cache behind repeated `list()`s on
-      the caching engines clears every result for a model on any write.
 - [ ] **SQLite onto the columnar layout (M).** SQLite/D1 still store one JSON blob per record, so
       dirty tracking can't scope writes and indexes are expression indexes.
 - [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md §4](CLOUD_DATABASES.md#4-works-with-small-changes)): a Mongo
@@ -86,9 +81,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **Publish 3.0.0 (S).** The CHANGELOG is cut, npm trusts `release.yml` and the JSR package is
-      linked. Publish the release candidate first: tag `v3.0.0-rc.1` on `main` (a prerelease goes to
-      npm under `next`). Then set the version to `3.0.0` and tag `v3.0.0`.
+- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.2` is on npm under `next`, published by `release.yml`. Once the
+      release candidates have been used in a real application, set the version to `3.0.0` and tag `v3.0.0`.
 - [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
       which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores
       TypeScript majors until then).

@@ -220,7 +220,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // we overwrite the baseline. `next` is the post-change form (absent on a delete).
       const previous = this.cache.getBaseline(event.uuid);
       const next = event.kind === "removed" ? undefined : event.record;
-      this.cache.invalidateResults();
+      // Only the cached results this write can change: the record matches their filter before or after
+      // it, or is one of their records (which also covers a record whose prior state isn't known here).
+      this.cache.invalidateResults((matcher, uuids) => {
+        if (uuids.has(event.uuid) || !matcher) return true;
+        try {
+          return (next != null && matcher.match(next)) || (previous != null && matcher.match(previous));
+        } catch {
+          return true; // can't tell: drop it
+        }
+      });
       this.pending.confirm(this.holder, event.uuid);
       if (event.kind === "removed") {
         this.cache.deleteInstance(event.uuid);
@@ -1171,8 +1180,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (cached) return cached;
 
     const generation = this.cache.resultGeneration();
-    const typed = await this.execute(substitutePlan(plan, this.mirrors));
-    this.cache.setResult(hash, typed, generation);
+    const executed = substitutePlan(plan, this.mirrors);
+    const typed = await this.execute(executed);
+    this.cache.setResult(hash, typed, generation, (instance) => String((instance as Record_).uuid), resultMatcher(executed.where));
     return typed;
   }
 
@@ -2205,6 +2215,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   private planFor(where: Expression): QueryPlan {
     return { model: this.modelName, where: where.serialize(), order: [], paging: { start: 0 } };
+  }
+}
+
+/**
+ * The matcher a cached result is invalidated by: its filter as the store holds the fields (mirrors
+ * already substituted), tested against stored records, as a live query's is. `null` (drop it on every
+ * write) for an unfiltered query or a filter the reference can't evaluate.
+ */
+function resultMatcher(where: ExpressionNode): Expression | null {
+  if (where.type === "all") return null;
+  try {
+    return parse(where);
+  } catch {
+    return null;
   }
 }
 

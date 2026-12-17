@@ -1,6 +1,23 @@
 import type { JsonObject, Uuid } from "../core/types.ts";
 
 /**
+ * Whether a cached result can be affected by a write: given the result's filter (its `matcher`, `null`
+ * when it can't be tested precisely) and the uuids it holds.
+ */
+export type ResultAffected = (matcher: ResultMatcher | null, uuids: ReadonlySet<Uuid>) => boolean;
+
+/** Tests a stored record against a cached result's filter. */
+export interface ResultMatcher {
+  match(record: JsonObject): boolean;
+}
+
+interface CachedResult<T> {
+  items: T[];
+  uuids: Set<Uuid>;
+  matcher: ResultMatcher | null;
+}
+
+/**
  * Per-repository cache (ARCHITECTURE.md §7).
  *
  * Three roles:
@@ -11,12 +28,13 @@ import type { JsonObject, Uuid } from "../core/types.ts";
  *    mutated instance against the backend's last-confirmed state and pass only the changed fields
  *    through (dirty / field-level change tracking — ARCHITECTURE.md §12).
  *
- * Invalidation is coarse and correct: the owning repository clears results when the backend's
- * change feed reports a write to its model.
+ * Invalidation is precise where it can be: a write reported by the change feed drops only the results
+ * it can affect (the record matches the result's filter before or after the write, or is in it), and
+ * everything else that changes the store under the cache clears every result.
  */
 export class QueryCache<T> {
   private readonly instances = new Map<Uuid, T>();
-  private readonly results = new Map<string, T[]>();
+  private readonly results = new Map<string, CachedResult<T>>();
   private readonly baseline = new Map<Uuid, JsonObject>();
 
   /** Every cached instance, by uuid. */
@@ -39,7 +57,7 @@ export class QueryCache<T> {
 
   getResult(hash: string): T[] | undefined {
     const cached = this.results.get(hash);
-    return cached ? cached.slice() : undefined;
+    return cached ? cached.items.slice() : undefined;
   }
   /** The current generation, to pass back to `setResult` once the read it started has returned. */
   resultGeneration(): number {
@@ -49,13 +67,27 @@ export class QueryCache<T> {
    * Cache a result read at `generation`. A write that landed while the read was in flight invalidated
    * the cache after the store answered, so that result may predate it: it isn't kept.
    */
-  setResult(hash: string, items: T[], generation: number): void {
+  setResult(hash: string, items: T[], generation: number, uuidOf: (item: T) => Uuid, matcher: ResultMatcher | null = null): void {
     if (generation !== this.generation) return;
-    this.results.set(hash, items.slice());
+    this.results.set(hash, { items: items.slice(), uuids: new Set(items.map(uuidOf)), matcher });
   }
-  invalidateResults(): void {
+  /**
+   * Drop the cached results a write affects (`affected`), or every one without it. Either way a read in
+   * flight is not cached afterwards (`setResult`): it may have been answered before the write.
+   */
+  invalidateResults(affected?: ResultAffected): void {
     this.generation += 1;
-    this.results.clear();
+    if (!affected) {
+      this.results.clear();
+      return;
+    }
+    for (const [hash, entry] of this.results) {
+      if (affected(entry.matcher, entry.uuids)) this.results.delete(hash);
+    }
+  }
+  /** How many results are cached (for tests). */
+  get resultCount(): number {
+    return this.results.size;
   }
 
   getBaseline(uuid: Uuid): JsonObject | undefined {

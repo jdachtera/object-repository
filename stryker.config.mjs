@@ -25,6 +25,9 @@ export default {
   coverageAnalysis: "perTest",
   concurrency: 4,
   timeoutMS: 60000,
+  // The initial run (the whole suite, with per-test coverage) takes about five minutes on a CI runner:
+  // past Stryker's 5-minute default, which aborts the job before a mutant runs.
+  dryRunTimeoutMinutes: 30,
   reporters: ["clear-text", "progress", "html", "json"],
   htmlReporter: { fileName: "reports/mutation/index.html" },
   jsonReporter: { fileName: "reports/mutation/mutation.json" },

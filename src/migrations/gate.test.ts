@@ -4,12 +4,12 @@
  * The headline guarantee under test — **a bare `migrate()` never destroys anything.** Expands apply,
  * contracts are reported, and releasing one takes both a raised floor and an explicit `applyContracts`.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { newDb } from "pg-mem";
 import { runMigrations, rollbackMigrations, gateOpen, MigrationLockedError } from "./run.js";
-import { BackendJournal, MIGRATION_LOG_MODEL, acquireLock, LOCK_LEASE_MS } from "./journal.js";
+import { BackendJournal, MIGRATION_LOG_MODEL, acquireLock, LOCK_LEASE_MS, LOCK_RENEW_MS } from "./journal.js";
 import { SchemaVersionError, MigrationBlockedError } from "./errors.js";
 import { everything } from "./paging.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
@@ -493,6 +493,72 @@ describe("the migration lease", () => {
     const afterExpiry = () => LOCK_LEASE_MS + 1;
     const taken = await acquireLock(backend, ctx, afterExpiry, "replica-b");
     expect(taken).not.toBeNull();
+  });
+
+  it("is renewed on a timer through one long statement, so a successor can't start alongside", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      // A store whose page read hangs until released: a native index build or a huge UPDATE.
+      let release!: () => void;
+      let stalled!: () => void;
+      const reached = new Promise<void>((resolve) => (stalled = resolve));
+      class SlowStore extends InMemoryBackend {
+        hang = false;
+        override async query(...args: Parameters<InMemoryBackend["query"]>) {
+          if (this.hang && args[0].model === "User") {
+            this.hang = false;
+            stalled();
+            await new Promise<void>((resolve) => (release = resolve));
+          }
+          return super.query(...args);
+        }
+      }
+      const backend = new SlowStore();
+      backend.save("User", { uuid: "u1", n: 1 }, ctx);
+      await backend.persist(ctx);
+      let t = 0;
+      const clock = () => t;
+      backend.hang = true;
+      const first = runMigrations(
+        backend,
+        [{ name: "0001_double", transforms: { double: (row) => ({ ...row, n: Number(row.n) * 2 }) }, up: (m) => m.transform("User", "double", ["n"]) }],
+        { models, now: clock }
+      );
+      await reached;
+
+      // Four minutes into the statement the timer renews; at six, past the lease the run started
+      // with, a second runner must still find it held.
+      t = 4 * 60_000;
+      vi.advanceTimersByTime(LOCK_RENEW_MS);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      t = 6 * 60_000;
+      await expect(runMigrations(backend, [], { models, now: clock, lockOwner: "successor" })).rejects.toThrow(MigrationLockedError);
+
+      release();
+      await expect(first).resolves.toMatchObject({ applied: ["0001_double"] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops a runner whose timer finds the lease taken, at its next renewal", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const backend = await seeded();
+      let t = 0;
+      const lease = (await acquireLock(backend, ctx, () => t, "stalled"))!;
+      const stop = lease.keepAlive();
+      // It stalled past its lease (its timer, too, was starved), and a successor took over.
+      t = LOCK_LEASE_MS + 1;
+      expect(await acquireLock(backend, ctx, () => t, "successor")).not.toBeNull();
+      vi.advanceTimersByTime(LOCK_RENEW_MS);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stop();
+      // Not due for a renewal by the clock, but the timer saw it lost: the runner stops at once.
+      await expect(lease.renew()).rejects.toThrow(MigrationLockedError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("can be skipped by a caller that already guarantees a single runner", async () => {

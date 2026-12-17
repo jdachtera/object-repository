@@ -130,8 +130,9 @@ before execution.
 ## 7. Reactivity and the change feed
 
 The `Backend` interface includes a `changes()` subscription. When remote data arrives, `reconcile()`
-feeds the changed uuids into the `QueryCache`, which invalidates and re-runs cached queries. Reactive
-UIs use the same channel without sync.
+feeds the changed uuids into the `QueryCache`, which drops the cached results each change can affect
+(the record matches a result's filter before or after the write, or is in it; the same test a live
+query wakes on) and keeps the rest. Reactive UIs use the same channel without sync.
 
 The feed reports one process's writes. On a store other processes also write to
 (`capabilities.sharedStore`, set by the SQL and Mongo backends), `get()` and `list()` read through to
@@ -272,7 +273,6 @@ Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
   compilable part of the filter still narrows the rows read (`compileSuperset` in
   `src/backends/sql/compile.ts`). They push down on SQLite and Mongo.
 - A to-one relation filter's stitch sub-query is not collapsed into one correlated `EXISTS`/`JOIN`.
-- `QueryCache` invalidation is not incremental.
 
 ## 13. Schema migrations: portable operations, gated destruction
 

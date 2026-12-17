@@ -77,6 +77,30 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
   }
 }
 
+/**
+ * Whether `value` is already in `type`'s stored form: what a transform must write, since nothing
+ * converts its output. `null` (or absent) fits every type.
+ */
+export function fitsStored(value: JsonValue | undefined, type: StoredType): boolean {
+  if (value === null || value === undefined) return true;
+  switch (type) {
+    case "text":
+    case "json":
+      return typeof value === "string";
+    case "integer":
+      return typeof value === "number" && Number.isSafeInteger(value);
+    case "float":
+    case "date":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value);
+    default:
+      return true; // "scalar", or a type this check doesn't know
+  }
+}
+
 /** Objects and arrays stringify as JSON; scalars use their own string form, not `"[object Object]"`. */
 function stringify(value: JsonValue): string {
   return typeof value === "object" ? JSON.stringify(value) : String(value);

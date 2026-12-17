@@ -8,6 +8,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `createFetchHandler(adapter)`: the HTTP server as a WHATWG `(Request) => Promise<Response>` handler,
+  for Cloudflare Workers, Deno and Bun. Same protocol and options as `createRequestListener`.
 - A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
   `orm.plan`, `orm.rollback`) with expand/contract phases, rename windows, a lease, resumable phases and
   schema-version negotiation. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
@@ -42,6 +44,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- The HTTP handlers no longer send an error's text to the client: a body that isn't JSON answers 400
+  with a fixed message, and an adapter that throws answers 500 `INTERNAL` (it answered 400 with the
+  error's text).
+- The query-result cache drops only the cached results a write can affect (the record matches their
+  filter before or after it, or is in it) instead of every result for the model.
 - Breaking: the transport's server half moved to `object-repository/transport/server`.
 - Breaking: MySQL 8.0.17+ is required; Node 20.16+ (`engines`).
 - Transactions are scoped to the code inside the `orm.transaction` callback (`AsyncLocalStorage`), and
@@ -83,6 +90,14 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- A unique index a model declares at `define()` was built at once, before the gated contract that adds
+  it was released, so an older supported build could be refused writes. On a versioned manager,
+  provisioning now leaves it to the contract.
+- A migration's lease is renewed on a timer, so one statement longer than the lease (a native index
+  build, a large `UPDATE`) no longer lets a second runner start alongside it.
+- A migration `transform` that returned a value outside its field's stored form (`31.1` for an
+  integer field) was stored as each engine saw fit: MySQL rounded it, Postgres refused it, the
+  in-memory store kept it. It now fails the run on every store (`TRANSFORM_VALUE_INVALID`).
 - Cross-engine query results: relation filters (`notInList`, `neq`), `select()` date comparisons,
   `scalar()` filters on SQL, long IN lists, empty `and()`/`or()` and repeated sort keys on Mongo,
   aggregates over non-numeric values.

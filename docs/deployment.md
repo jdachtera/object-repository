@@ -39,9 +39,27 @@ const adapter = new BackendAdapter({
 createServer(createRequestListener(adapter, { context: authenticate, maxBodyBytes: 1 << 20 })).listen(8080);
 ```
 
+### Workers, Deno, Bun
+
+Runtimes that speak `Request`/`Response` instead of `node:http` take `createFetchHandler`: the same
+protocol (`POST /rpc`, the `GET /changes` SSE feed) and options, so `HttpTransport` is its client
+unchanged. It answers 404 off its two paths, so a router can try it first.
+
+```ts
+import { BackendAdapter, createFetchHandler } from "object-repository/transport/server";
+
+const handle = createFetchHandler(adapter, { context: authenticate, maxBodyBytes: 1 << 20 });
+export default { fetch: (request: Request) => handle(request) };   // a Worker
+// Deno.serve(handle);   Bun.serve({ fetch: handle });
+```
+
+A Worker is stateless, so its change feed sees only the writes that Worker instance makes. For a feed
+every client shares (and for WebSocket clients), host the adapter in a Durable Object
+([durable-object-host.md](durable-object-host.md)).
+
 ## Authentication
 
-`createRequestListener` and `attachWebSocketServer` take a `context(request)` function: read the
+`createRequestListener`, `createFetchHandler` and `attachWebSocketServer` take a `context(request)` function: read the
 session cookie or bearer token, verify it, and return `{ identity }`. **Without one, every request runs
 as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
 refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
