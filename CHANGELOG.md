@@ -83,6 +83,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- A migration `transform` that returned a value outside its field's stored form (`31.1` for an
+  integer field) was stored as each engine saw fit: MySQL rounded it, Postgres refused it, the
+  in-memory store kept it. It now fails the run on every store (`TRANSFORM_VALUE_INVALID`).
 - Cross-engine query results: relation filters (`notInList`, `neq`), `select()` date comparisons,
   `scalar()` filters on SQL, long IN lists, empty `and()`/`or()` and repeated sort keys on Mongo,
   aggregates over non-numeric values.

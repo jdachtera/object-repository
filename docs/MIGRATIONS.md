@@ -183,6 +183,10 @@ Withheld by the version gate (1):
   Reorder the steps or split the migration.
 - A value converted by a retype, fill or typed copy lands as the same stored value on every store. One
   that can't be converted exactly (`"abc"` to a number, `3.7` to an integer) fails the run.
+- A `transform` returns stored forms (an integer field a safe integer, a date epoch ms, a `json` field
+  its text), and nothing converts them. A value outside its field's stored form (`31.1` in an integer
+  field, `"8"` in a number field) fails the run (`TRANSFORM_VALUE_INVALID`) rather than being left to
+  each store: MySQL would round it, Postgres refuse it, the in-memory store keep it.
 - An unrecognised operation kind classifies as contract.
 
 ## Per-backend support
