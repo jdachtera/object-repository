@@ -16,6 +16,7 @@ const key = (model: string, legacy: string): string => `${model}\0${legacy}`;
 
 export class WindowState {
   private closed = new Set<string>();
+  private withheld = new Set<string>();
   private generation = 0;
   /** Settles once the store's journal has been read; until then every declared window counts as open. */
   ready: Promise<void> = Promise.resolve();
@@ -51,6 +52,15 @@ export class WindowState {
     return this.closed.has(key(model, legacy));
   }
 
+  /**
+   * Whether a released contract still owes this unique index: a gated `addIndex` with `unique` that the
+   * journal holds as pending. Provisioning leaves such an index to the contract that builds it, so an
+   * older build still running isn't refused writes it may legitimately make.
+   */
+  isWithheld(model: string, index: string): boolean {
+    return this.withheld.has(key(model, index));
+  }
+
   /** Bumped on every change, so a consumer can cache what it derived from the state. */
   get version(): number {
     return this.generation;
@@ -59,11 +69,18 @@ export class WindowState {
   /** Replace the known state. Returns the models whose windows changed. */
   update(rows: JournalRow[]): Set<string> {
     const next = closedWindows(rows);
+    const nextWithheld = withheldUniqueIndexes(rows);
     const changed = new Set<string>();
-    for (const entry of new Set([...next, ...this.closed])) {
-      if (next.has(entry) !== this.closed.has(entry)) changed.add(entry.split("\0")[0]!);
+    for (const [before, after] of [
+      [this.closed, next],
+      [this.withheld, nextWithheld]
+    ] as const) {
+      for (const entry of new Set([...after, ...before])) {
+        if (after.has(entry) !== before.has(entry)) changed.add(entry.split("\0")[0]!);
+      }
     }
     this.closed = next;
+    this.withheld = nextWithheld;
     if (changed.size) this.generation += 1;
     return changed;
   }
@@ -80,4 +97,14 @@ export function closedWindows(rows: JournalRow[]): Set<string> {
     }
   }
   return closed;
+}
+
+/** The unique indexes a pending (withheld) contract still owes: `model\0indexName`. */
+export function withheldUniqueIndexes(rows: JournalRow[]): Set<string> {
+  const withheld = new Set<string>();
+  for (const row of rows) {
+    if (row.status !== "pending" || row.phase !== "contract") continue;
+    for (const op of row.ops) if (op.kind === "addIndex" && op.index.unique) withheld.add(key(op.model, op.index.name));
+  }
+  return withheld;
 }

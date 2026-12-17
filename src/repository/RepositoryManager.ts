@@ -198,6 +198,13 @@ export class RepositoryManager {
   private readonly windows = new WindowState();
   private windowsLoaded = false;
   /**
+   * Set while this manager starts a migration run: the journal it is about to write may withhold a
+   * unique index a model declares, so a model registered meanwhile goes without its unique indexes and
+   * is registered again once the run has recorded what it withheld.
+   */
+  private migrationStarting = false;
+  private readonly registerAfterRun = new Set<string>();
+  /**
    * Baselines taken before this process's own migrate()/rollback() ran: its writes reach the baselines
    * through the change feed as they happen, so by the time the run's ops are replayed onto the cached
    * instances, the baselines no longer say what those instances were loaded as.
@@ -299,7 +306,8 @@ export class RepositoryManager {
       indexes: config.indexes
     });
 
-    if (declaresWindow(typed) && !this.windowsLoaded) {
+    const waits = this.waitsForJournal(config.name);
+    if (waits && !this.windowsLoaded) {
       this.windowsLoaded = true;
       this.windows.known = false;
       this.windows.ready = this.refreshSchemaState()
@@ -309,13 +317,16 @@ export class RepositoryManager {
         })
         .then(() => {
           this.windows.known = true;
-          for (const [name, def] of this.defs) if (declaresWindow(def.properties)) this.register(name);
+          for (const name of this.defs.keys()) if (this.waitsForJournal(name)) this.registerGated(name);
         });
     }
     // Let schema-aware backends (IndexedDB, SQL) provision stores/indexes/columns from the metadata.
     // A model declaring a window waits for the journal (registered just above, once it is read):
     // registered with every window open, it would re-create a legacy column a contract has dropped.
-    if (!declaresWindow(typed) || this.windows.known) this.register(config.name);
+    // So does a unique index on a versioned manager: built now, it would refuse an older build's writes
+    // before the contract that adds it is released.
+    if (!waits) this.register(config.name);
+    else if (this.windows.known) this.registerGated(config.name);
 
     return repository;
   }
@@ -566,6 +577,20 @@ export class RepositoryManager {
   private async migrating<T>(what: string, body: () => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`${what} while ${this.txState.migrating} is already running on this manager.`);
     if (this.txState.mode !== "none") throw new Error(`${what} can't run inside a transaction.`);
+    this.migrationStarting = true;
+    try {
+      return await this.migratingNow(what, body);
+    } finally {
+      this.migrationStarting = false;
+      // Registered without their unique indexes while the run started: now the journal says which of
+      // them a pending contract still owes (`refreshSchemaState` ran at the end of the run).
+      const models = [...this.registerAfterRun];
+      this.registerAfterRun.clear();
+      for (const model of models) this.register(model);
+    }
+  }
+
+  private async migratingNow<T>(what: string, body: () => Promise<T>): Promise<T> {
     // Models defined just before the run may still be provisioning; their DDL racing the run's writes
     // deadlocks on MySQL. A failed provisioning is reported through onProvisionError and ready().
     await Promise.allSettled(this.provisioning);
@@ -669,8 +694,29 @@ export class RepositoryManager {
     }
   }
 
-  /** (Re-)register a model's layout under the current window state. */
-  private register(model: string): void {
+  /**
+   * Whether `model` is provisioned only once the journal is read: it declares a compatibility window,
+   * or, on a versioned manager, a unique index (which a pending contract may still owe).
+   */
+  private waitsForJournal(model: string): boolean {
+    const def = this.defs.get(model);
+    if (!def) return false;
+    if (declaresWindow(def.properties)) return true;
+    return this.schema !== undefined && indexSpecs(def.properties, def.indexes).some((index) => index.unique);
+  }
+
+  /**
+   * Register a model that waited for the journal. While this manager is starting a migration, the
+   * journal may be about to withhold one of its unique indexes: register it without them for now.
+   */
+  private registerGated(model: string): void {
+    if (!this.migrationStarting) return this.register(model);
+    this.registerAfterRun.add(model);
+    this.register(model, true);
+  }
+
+  /** (Re-)register a model's layout under the current window state; `holdUnique` leaves out its unique indexes. */
+  private register(model: string, holdUnique = false): void {
     const def = this.defs.get(model);
     if (!def || !isSchemaAware(this.backend)) return;
     // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
@@ -681,7 +727,8 @@ export class RepositoryManager {
       provisioned = Promise.resolve(
         this.backend.registerModel(
           model,
-          indexSpecs(def.properties, def.indexes),
+          // A unique index a pending contract still owes is the contract's to build (`isWithheld`).
+          indexSpecs(def.properties, def.indexes).filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
           fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy))
         )
       );
