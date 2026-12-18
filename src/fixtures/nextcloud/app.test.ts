@@ -600,11 +600,12 @@ describe("users and groups", () => {
 
   // GAP — User\Database::getDisplayNames($search): `uid ILIKE ? OR displayname ILIKE ? OR (email pref)
   // ILIKE ?` (LEFT JOIN preferences) `ORDER BY LOWER(displayname), uid_lower LIMIT/OFFSET`, and
-  // User\Manager::getLastLoggedInUsers: `ORDER BY configvalue DESC, LOWER(userid)`. No ORDER BY an
-  // expression: the port keeps an app-maintained `displayname_lower` shadow column (every display-name
-  // write must update it) and the email match is a semi-join. ORDER BY LOWER(userid) on the
-  // preferences side has no column to stand on — the tie is broken by userid as stored.
-  onEveryEngine(engines, "GAP getDisplayNames / getLastLoggedInUsers — ORDER BY LOWER(...) via a shadow column", async (backend) => {
+  // User\Manager::getLastLoggedInUsers: `ORDER BY configvalue DESC, LOWER(userid)`. getLastLoggedInUsers is
+  // SUPPORTED: `sort(lower(field("userid")))`. getDisplayNames stays a GAP: Nextcloud lower-cases display
+  // names with `mb_strtolower` (Unicode) and `lower()` folds ASCII only, so the port keeps its
+  // app-maintained `displayname_lower` shadow column (every display-name write must update it); the email
+  // match is a semi-join.
+  onEveryEngine(engines, "GAP getDisplayNames (Unicode LOWER via a shadow column) / SUPPORTED getLastLoggedInUsers ORDER BY lower()", async (backend) => {
     const { nc } = await nextcloud(backend);
     const getDisplayNames = async (search: string, limit: number, offset: number) => {
       const byEmail = (await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"), includesText("configvalue", search, { caseInsensitive: true }))).list()).map((p) => p.userid);
@@ -618,7 +619,7 @@ describe("users and groups", () => {
           .list()
       ).map((u) => [u.uid, u.displayname]);
     };
-    const lastLoggedIn = await nc.preferences.all().filter(and(eq("appid", "login"), eq("configkey", "lastLogin"))).sort("configvalue", true).sort("userid").slice(0, 3).list();
+    const lastLoggedIn = await nc.preferences.all().filter(and(eq("appid", "login"), eq("configkey", "lastLogin"))).sort("configvalue", true).sort(lower(field("userid"))).slice(0, 3).list();
     return {
       all: await getDisplayNames("", 10, 0),
       example: await getDisplayNames("EXAMPLE", 2, 0),

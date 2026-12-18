@@ -870,20 +870,18 @@ describe("redmine", () => {
     return result;
   });
 
-  // SUPPORTED (ordering: GAP) — numeric custom fields. Redmine filters, orders and totals an `int`/`float`
-  // custom field with `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The natural
-  // `gte("value", "10")` compares TEXT ("5" >= "10" and "8" >= "10" are true); `toNumber(field("value"))`
-  // reads it as a number, so the filter and the SUM run in the query. Sorting by an expression isn't
-  // supported yet: the ORDER BY still sorts the fetched values in JS. `date` custom fields (ISO strings)
+  // SUPPORTED — numeric custom fields. Redmine filters, orders and totals an `int`/`float` custom field with
+  // `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The natural `gte("value", "10")`
+  // compares TEXT ("5" >= "10" and "8" >= "10" are true); `toNumber(field("value"))` reads it as a number,
+  // in the filter, the ORDER BY (`sort(toNumber(…), true)`) and the SUM. `date` custom fields (ISO strings)
   // do compare correctly as text.
-  onEveryEngine(engines, "SUPPORTED int custom field: filter / total by toNumber(); GAP: order by it", async (backend) => {
+  onEveryEngine(engines, "SUPPORTED int custom field: filter / order / total by toNumber()", async (backend) => {
     const { m } = await site(backend);
     const pointsValues = and(eq("customized_type", "Issue"), eq("custom_field_id", 1), neq("value", ""));
     const customized = (rows: Array<{ customized_id: number }>) => [...new Set(rows.map((v) => v.customized_id))].sort((a, b) => a - b);
     const asText = customized(await m.customValues.all().filter(and(pointsValues, gte("value", "10"))).list());
     const cast = customized(await m.customValues.all().filter(and(pointsValues, gte(toNumber(field("value")), 10))).list());
-    const candidates = await m.customValues.all().filter(pointsValues).list();
-    const ordered = [...candidates].sort((a, b) => Number(b.value) - Number(a.value) || a.customized_id - b.customized_id).map((v) => v.customized_id);
+    const ordered = (await m.customValues.all().filter(pointsValues).sort(toNumber(field("value")), true).sort("customized_id").list()).map((v) => v.customized_id);
     const { total } = await m.customValues.all().filter(pointsValues).aggregate((a) => ({ total: a.sum(toNumber(field("value"))) }));
     const reviewBefore = customized(await m.customValues.all().filter(and(eq("customized_type", "Issue"), eq("custom_field_id", 5), neq("value", ""), lte("value", "2026-02-01"))).list());
     const result = { asText, cast, ordered, total, reviewBefore };

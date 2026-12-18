@@ -58,7 +58,10 @@ export function substituteWindow(plan: WindowPlan, mirrors: Mirrors): WindowPlan
 }
 
 function substituteOrder(order: SortKey[], mirrors: Mirrors): SortKey[] {
-  return order.map((key) => (mirrors.has(key.property) ? { ...key, property: mirrors.get(key.property)! } : key));
+  return order.map((key) => {
+    if (key.expr) return { ...key, expr: substituteValue(key.expr, mirrors) };
+    return mirrors.has(key.property) ? { ...key, property: mirrors.get(key.property)! } : key;
+  });
 }
 
 /**

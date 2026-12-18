@@ -28,6 +28,7 @@ import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
 import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { nullsFirst } from "../../expressions/order.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -722,11 +723,13 @@ export class MongoBackend
     // An empty or inverted window has no rows. Mongo reads `limit: 0` as "no limit", so it can't be
     // passed through — that would return the whole collection, past any page-size cap.
     if (plan.paging.end !== undefined && plan.paging.end <= plan.paging.start) return [];
-    const docs = await this.db
-      .collection(plan.model)
-      .find(this.filter(plan.model, plan.where), findOptions(plan, this.identityFor(plan.model)))
-      .toArray();
-    return docs.map((doc) => fromStored(doc, plan.model, this.identityFor(plan.model)));
+    const identity = this.identityFor(plan.model);
+    const options = findOptions(plan, identity);
+    const filter = this.filter(plan.model, plan.where);
+    const docs = plan.order.some((key) => key.expr || key.nulls !== undefined)
+      ? await this.db.collection(plan.model).aggregate(computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity)).toArray()
+      : await this.db.collection(plan.model).find(filter, options).toArray();
+    return docs.map((doc) => fromStored(doc, plan.model, identity));
   }
 
   /**
@@ -1357,6 +1360,43 @@ export class MongoBackend
   private emit(event: ChangeEvent): void {
     for (const listener of this.listeners) listener(event);
   }
+}
+
+/** The field a computed sort key's value is kept under while the pipeline sorts; removed before return. */
+const sortField = (i: number): string => `__sort${i}`;
+/** And whether the key has no value (1) or has one (0), for a key whose nulls go where Mongo's don't. */
+const nullField = (i: number): string => `__sortNull${i}`;
+
+/**
+ * A query whose order Mongo's `find` can't express — a computed key (`SortKey.expr`), or nulls placed
+ * explicitly (`SortKey.nulls`) — as an aggregation: the keys' values computed beside each document,
+ * sorted by, and dropped again. Mongo sorts a missing or null value lowest; a key wanting its nulls
+ * elsewhere sorts by a 0/1 "has no value" flag first.
+ */
+function computedSortPipeline(
+  plan: QueryPlan,
+  filter: MongoFilter,
+  options: MongoFindOptions,
+  values: ValueVisitor<MongoExpr>,
+  identity: MongoIdentity
+): object[] {
+  const computed: Record<string, unknown> = {};
+  const sort: Record<string, 1 | -1> = {};
+  plan.order.forEach((key, i) => {
+    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : key.property}`;
+    const name = sortField(i);
+    computed[name] = value;
+    if (nullsFirst(key) !== !key.descending) {
+      computed[nullField(i)] = { $cond: [{ $eq: [{ $ifNull: [value, null] }, null] }, 1, 0] };
+      sort[nullField(i)] = nullsFirst(key) ? -1 : 1;
+    }
+    sort[name] = key.descending ? -1 : 1;
+  });
+  const pipeline: object[] = [{ $match: filter }, { $addFields: computed }, { $sort: sort }];
+  if (options.skip) pipeline.push({ $skip: options.skip });
+  if (options.limit !== undefined) pipeline.push({ $limit: options.limit });
+  pipeline.push(options.projection ? { $project: options.projection } : { $project: Object.fromEntries(Object.keys(computed).map((name) => [name, 0])) });
+  return pipeline;
 }
 
 function findOptions(plan: QueryPlan, identity: MongoIdentity): MongoFindOptions {

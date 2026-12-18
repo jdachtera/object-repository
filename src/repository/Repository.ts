@@ -1149,12 +1149,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * no-op but caught in `preprocessWhere`.
    */
   private guardOrder(order: readonly SortKey[]): void {
-    for (const key of order) this.guardArrayPath(key.property);
+    // A computed key (`sort(lower(field("name")))`) is checked by each field it reads.
+    const paths = order.flatMap((key) => (key.expr ? valueNodePaths(key.expr) : [key.property]));
+    for (const path of paths) this.guardArrayPath(path);
     if (this.computedFields.size === 0) return;
-    for (const key of order) {
-      if (this.computedFields.has(key.property)) {
+    for (const path of paths) {
+      if (this.computedFields.has(path)) {
         throw new Error(
-          `Cannot sort "${this.modelName}" by computed field "${key.property}" — it is not stored. ` +
+          `Cannot sort "${this.modelName}" by computed field "${path}" — it is not stored. ` +
             `Sort by a stored field, or compute the ordering in memory after the query.`
         );
       }

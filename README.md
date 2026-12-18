@@ -99,13 +99,16 @@ Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `inc
 ## Querying
 
 ```ts
-import { eq, gt, lt, lte, field, mul, year, op } from "object-repository";
+import { eq, gt, lt, lte, field, mul, year, op, lower, toNumber } from "object-repository";
 
 await users.all()
   .filter(gt("age", 30))     // eq neq gt gte lt lte and or not inList contains between isNull …
   .sort("age", true)
   .slice(0, 10)
   .list();
+
+await users.all().sort(lower(field("name"))).list();              // sort by a computed value
+await users.all().sort("closedAt", { descending: true, nulls: "first" }).list(); // place records without a value
 
 let p = await users.all().sort("age").page({ limit: 20 });
 while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.nextCursor }); // keyset paging

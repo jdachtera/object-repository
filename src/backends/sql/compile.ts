@@ -17,7 +17,8 @@
  * an operand the column types prove numeric (`compileAggregate`).
  */
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
-import type { JsonValue } from "../../core/types.ts";
+import type { JsonValue, SortKey } from "../../core/types.ts";
+import { nullsFirst } from "../../expressions/order.ts";
 import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
@@ -678,16 +679,55 @@ export function compileWindow(
     params.push(...c.params);
     partitionParts.push(c.sql);
   }
-  const orderParts: string[] = [];
-  for (const key of plan.order) {
-    // Order must be over a real column holding the value (a nested/undeclared path can't drive
-    // `OVER (… ORDER BY …)`, and a JSON-encoded one orders its text).
-    if (!sortableColumn(key.property, columns)) return null;
-    orderParts.push(`${d.column(key.property)} ${key.descending ? "DESC" : "ASC"}${d.nullsOrder(key.descending)}`);
-  }
+  // Over a real column holding the value, or a computed value of one type (see `compileOrder`).
+  const order = compileOrder(plan.order, d, columns);
+  if (!order) return null;
+  params.push(...order.params);
+  const orderParts = order.keys;
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${
     partitionParts.length && orderParts.length ? " " : ""
   }${orderParts.length ? `ORDER BY ${orderParts.join(", ")}` : ""})`;
   const cols = plan.functions.map((fn, i) => `${WINDOW_FN[fn.kind]} ${over} AS w${i}`).join(", ");
   return { columns: cols, params };
+}
+
+/**
+ * `ORDER BY` for `order`, or `null` where SQL can't order as the reference does — then the backend sorts in
+ * memory. A key is a column holding its value (`sortableColumn`), or a computed value that is text on
+ * every row or a number on every row (mixed types order differently per engine). Records without a value
+ * go where the key says (`nullsFirst`): Postgres says so (`NULLS FIRST`/`LAST`); SQLite and MySQL order a
+ * NULL lowest, so a key that wants otherwise sorts by `<value> IS NULL` first.
+ */
+export function compileOrder(
+  order: readonly SortKey[],
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>
+): { sql: string; params: JsonValue[]; keys: string[] } | null {
+  const keys: string[] = [];
+  const params: JsonValue[] = [];
+  for (const key of order) {
+    let value: SqlFrag;
+    if (key.expr) {
+      const typed = textOperand(key.expr, columns) || numericOperand(key.expr, (path) => columns?.get(path));
+      const compiled = typed ? compileValue(key.expr, d, columns) : null;
+      if (!compiled) return null;
+      value = compiled;
+    } else {
+      if (!sortableColumn(key.property, columns)) return null;
+      value = { sql: d.column(key.property), params: [] };
+    }
+    const direction = key.descending ? "DESC" : "ASC";
+    const first = nullsFirst(key);
+    if (d.name === "postgres") {
+      keys.push(`${value.sql} ${direction} NULLS ${first ? "FIRST" : "LAST"}`);
+      params.push(...value.params);
+    } else if (first === !key.descending) {
+      keys.push(`${value.sql} ${direction}`); // where the engine puts NULL already
+      params.push(...value.params);
+    } else {
+      keys.push(`(${value.sql} IS NULL) ${first ? "DESC" : "ASC"}`, `${value.sql} ${direction}`);
+      params.push(...value.params, ...value.params);
+    }
+  }
+  return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
 }

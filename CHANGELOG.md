@@ -15,6 +15,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - `orm.layouts()`: every defined model's stored fields and indexes.
 - Value functions `lower`, `upper` (ASCII case folding) and `toNumber`, `toInt` (strict text-to-number
   casts), on every engine; pushed down where the engine computes the same result.
+- `sort()` takes a computed value (`sort(lower(field("name")))`) and `{ descending, nulls: "first" | "last" }`;
+  keyset `page()` follows both. SQL orders by a value that is text or a number on every row (otherwise in
+  memory), Mongo through an aggregation.
 - Case-insensitive unique keys: `{ path, caseInsensitive: true }` in an index's fields (ASCII folding).
   SQLite, Postgres and MySQL index the folded expression; Mongo keeps a folded copy under `__ci`, which
   `define()` now reserves; IndexedDB checks it in the write transaction.
@@ -102,6 +105,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Keyset `page()` over a key that can be null: a descending key lost the records without a value, and
+  a page after one of them seeked past the rest.
 - SQL: a field's column wins over a stale copy of it in `_extra`, and `addField` on a model the backend
   has no declaration for is read back.
 - A migration that drops a unique index and adds one of the same name without `unique` was refused on

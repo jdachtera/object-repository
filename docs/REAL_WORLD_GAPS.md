@@ -20,8 +20,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 |---|---|---|
 | Cascades on relations: removing a record leaves the records that reference it. | 8 | 1–2 weeks for `ON DELETE CASCADE / SET NULL`. |
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
-| Ordering by `lower()`: case-insensitive unique keys (`caseInsensitive: true`) and filters work, sorting needs an expression sort. | 9 | Part of sorting by an expression. |
-| Sort by an expression, and NULL placement: `sort()` takes field names only; NULLs sort first ascending. | 7 | 1–1.5 weeks, including keyset paging. |
 | 64-bit integers: `integer()` is exact only to 2^53. | 6 | 1–2 days for validated string ids; 1–2 weeks for `bigint()`. |
 | Exact decimals for money. | 3 | 3–5 days for scaled-integer `decimal({ scale })`; 2–3 weeks native. |
 | `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
@@ -46,5 +44,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Integer division: `div(sub(a, mod(a, b)), b)`.
 - Case-insensitive equality: `eq(lower(field("email")), "ann@example.com")` (ASCII folding).
 - Case-insensitive unique keys: `{ fields: [{ path: "email", caseInsensitive: true }], unique: true }`.
+- Sorting by an expression and placing nulls: `sort(lower(field("name")))`, `sort("n", { nulls: "last" })`,
+  keyset `page()` included.
 - Text to number: `toNumber(field("value"))`, `toInt(…)` for EAV values and custom fields.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

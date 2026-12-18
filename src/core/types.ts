@@ -130,8 +130,16 @@ export interface Capabilities {
 }
 
 export interface SortKey {
+  /** The field sorted by; ignored where `expr` is set (then it is only the key's label). */
   property: string;
   descending: boolean;
+  /**
+   * Where records without a value (null or absent) go. Default: first ascending, last descending — the
+   * reference's order, where null is the lowest value.
+   */
+  nulls?: "first" | "last";
+  /** Sort by a computed value instead of a field — `sort(lower(field("name")))`. */
+  expr?: import("./QueryPlan.ts").ValueNode;
 }
 
 export interface Paging {

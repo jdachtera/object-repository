@@ -42,7 +42,7 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
-import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
+import { compileAggregate, compileOrder, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -787,12 +787,10 @@ export class SqlBackend
     const dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
-    const orderOk = plan.order.every((k) => sortableColumn(k.property, cols));
-    if (where && orderOk) {
-      const sql = dialect.finalize(
-        `SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + this.orderClause(plan) + this.pagingClause(plan)
-      );
-      const rows = await this.exec.run(sql, coerce(where.params));
+    const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
+    if (where && order) {
+      const sql = dialect.finalize(`SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan));
+      const rows = await this.exec.run(sql, coerce([...where.params, ...order.params]));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
@@ -1702,14 +1700,6 @@ export class SqlBackend
       for (const [key, value] of Object.entries(overflow)) if (!(key in out)) out[key] = value;
     }
     return out;
-  }
-
-  private orderClause(plan: QueryPlan): string {
-    if (plan.order.length === 0) return "";
-    const keys = plan.order.map(
-      (k) => `${this.dialect.column(k.property)} ${k.descending ? "DESC" : "ASC"}${this.dialect.nullsOrder(k.descending)}`
-    );
-    return ` ORDER BY ${keys.join(", ")}`;
   }
 
   private pagingClause(plan: QueryPlan): string {

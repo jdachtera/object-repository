@@ -1,13 +1,14 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, or, eq, gt, lt } from "../expressions/builders.ts";
-import { field, type ValueExpr } from "../expressions/values.ts";
+import { all, and, or, not, eq, gt, lt, isNull } from "../expressions/builders.ts";
+import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
+import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
 import { liveQuery } from "./liveQuery.ts";
 import { AGGREGATORS, type AggregateExpr, type Aggregators } from "./aggregate.ts";
-import { projectValue, type InferSelection, type Selection } from "./projection.ts";
+import { projectValue, valueNodePaths, type InferSelection, type Selection } from "./projection.ts";
 import type { Where } from "./where.ts";
 
 /** Above this many rows, an in-memory aggregate is flagged (the "no silent O(n)" rule, §11). */
@@ -144,9 +145,20 @@ export class QueryCollection<T> {
     return this.filter(parseMongoFilter(filter as MongoFilter));
   }
 
-  /** Append a sort key (checked against the model's fields). */
-  sort(property: keyof T & string, descending = false): QueryCollection<T> {
-    return new QueryCollection(this.source, this.expression, [...this.order, { property, descending }], this.paging, this.includeDeletedFlag);
+  /**
+   * Append a sort key: a field, or a computed value — `sort(lower(field("name")))`, `sort(toNumber(field("v")),
+   * { descending: true })`. `nulls` places the records without a value; by default they come first
+   * ascending and last descending. `sort(field, true)` is `sort(field, { descending: true })`.
+   */
+  sort(property: keyof T & string, options?: boolean | SortOptions): QueryCollection<T>;
+  sort(expr: ValueExpr, options?: boolean | SortOptions): QueryCollection<T>;
+  sort(key: (keyof T & string) | ValueExpr, options: boolean | SortOptions = false): QueryCollection<T> {
+    const { descending = false, nulls } = typeof options === "boolean" ? { descending: options } : options;
+    const sortKey: SortKey =
+      typeof key === "string"
+        ? { property: key, descending, ...(nulls ? { nulls } : {}) }
+        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: key.serialize() };
+    return new QueryCollection(this.source, this.expression, [...this.order, sortKey], this.paging, this.includeDeletedFlag);
   }
 
   /** Restrict to a `[start, end)` window. */
@@ -172,8 +184,8 @@ export class QueryCollection<T> {
    *   while (page.hasMore) page = await users.sort("age").page({ limit: 20, after: page.nextCursor! });
    *
    * The cursor is an opaque token bound to this query's ordering; reusing it under a different `sort`
-   * throws. Ignores any prior `slice()`. Sort keys should be non-null (the `uuid` tiebreaker keeps the
-   * order total even when the other keys tie).
+   * throws. Ignores any prior `slice()`. A sort key may be null: the seek follows the key's null placement.
+   * A computed key (`sort(lower(field("name")))`) seeks by its value too.
    */
   async page(options: { limit: number; after?: string | null }): Promise<Page<T>> {
     const { limit } = options;
@@ -181,7 +193,9 @@ export class QueryCollection<T> {
 
     // Effective order = the declared keys plus a uuid tiebreaker, so the traversal is deterministic.
     const keys: SortKey[] = [...this.order, { property: "uuid", descending: false }];
-    const signature = keys.map((k) => `${k.property}:${k.descending ? "desc" : "asc"}`).join(",");
+    const signature = keys
+      .map((k) => `${k.expr ? JSON.stringify(k.expr) : k.property}:${k.descending ? "desc" : "asc"}${k.nulls ? `:nulls-${k.nulls}` : ""}`)
+      .join(",");
 
     let where = this.expression;
     if (options.after) {
@@ -203,15 +217,29 @@ export class QueryCollection<T> {
     const last = items[items.length - 1];
     const nextCursor =
       hasMore && last !== undefined
-        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k.property)) })
+        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k)) })
         : null;
     return { items, nextCursor, hasMore };
   }
 
-  /** The stored value of `property` on `row` (uuid passes through; scalars go through the codec). */
-  private keyValue(row: T, property: string): JsonValue {
-    const value = (row as Record<string, unknown>)[property];
-    return property === "uuid" ? String(value) : this.source.encodeKey(property, value);
+  /**
+   * A sort key's value on `row`, as stored: a field's through its codec (uuid passes through), a
+   * computed key's evaluated over the stored values of the fields it reads. `null` for no value.
+   */
+  private keyValue(row: T, key: SortKey): JsonValue {
+    const fields = row as Record<string, unknown>;
+    const stored = (property: string): JsonValue => {
+      const value = fields[property];
+      if (value === null || value === undefined) return null;
+      return property === "uuid" ? String(value) : this.source.encodeKey(property, value);
+    };
+    if (!key.expr) return stored(key.property);
+    const record: JsonObject = {};
+    for (const head of new Set(valueNodePaths(key.expr).map((path) => path.split(".")[0]!))) {
+      const value = stored(head);
+      if (value !== null) record[head] = value;
+    }
+    return parseValue(key.expr).evaluate(record) ?? null;
   }
 
   toPlan(): QueryPlan {
@@ -442,14 +470,31 @@ export class QueryCollection<T> {
  * The strict "row is after the cursor" predicate for a lexicographic keyset order — expands
  * `(k1, k2, …) > (v1, v2, …)` to `k1 ▷ v1 OR (k1 = v1 AND (k2 ▷ v2 OR …))`, where `▷` is `>` for an
  * ascending key and `<` for a descending one. Built from plain comparators, so it pushes down.
+ *
+ * A key's nulls sit together at one end (`nullsFirst`). After a null bound come the key's non-null values
+ * when nulls are first, and nothing when they are last; after a value come the further values, and the
+ * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out.
  */
 function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Expression {
   const build = (i: number): Expression => {
     const key = keys[i]!;
-    const bound = bounds[i]!;
-    const strict = key.descending ? lt(key.property, bound) : gt(key.property, bound);
+    const bound = bounds[i] ?? null;
+    const subject = key.expr ? parseValue(key.expr) : key.property;
+    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null.
+    const isNullKey = key.expr ? eq(subject as string, null) : isNull(key.property);
+    const first = nullsFirst(key);
+    let strict: Expression;
+    let tie: Expression;
+    if (bound === null) {
+      strict = first ? not(isNullKey) : or(); // `or()` matches nothing
+      tie = isNullKey;
+    } else {
+      const beyond = key.descending ? lt(subject as string, bound) : gt(subject as string, bound);
+      strict = first ? beyond : or(beyond, isNullKey);
+      tie = eq(subject as string, bound);
+    }
     if (i === keys.length - 1) return strict;
-    return or(strict, and(eq(key.property, bound), build(i + 1)));
+    return or(strict, and(tie, build(i + 1)));
   };
   return build(0);
 }
@@ -464,4 +509,11 @@ function pickValues<A extends Record<string, unknown>>(
     result[name] = values[name as string] ?? 0;
   }
   return result;
+}
+
+/** How `sort()` orders by a key: its direction, and where records without a value go. */
+export interface SortOptions {
+  descending?: boolean;
+  /** Default: first ascending, last descending. */
+  nulls?: "first" | "last";
 }
