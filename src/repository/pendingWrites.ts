@@ -26,6 +26,25 @@ export type TakenWrites = Map<InstanceHolder, Set<Uuid>>;
  */
 export class PendingWrites {
   private queued: TakenWrites = new Map();
+  /** Hard removals queued and not yet settled against the relations' `onDelete` (`settleRemovals`). */
+  private removals: Array<{ model: string; uuid: Uuid }> = [];
+
+  /** A hard removal of `model`'s `uuid` was queued. */
+  noteRemoval(model: string, uuid: Uuid): void {
+    this.removals.push({ model, uuid });
+  }
+
+  /** Take the removals noted so far, to settle them before the flush that carries them. */
+  takeRemovals(): Array<{ model: string; uuid: Uuid }> {
+    const taken = this.removals;
+    this.removals = [];
+    return taken;
+  }
+
+  /** Whether any removal is waiting to be settled. */
+  hasRemovals(): boolean {
+    return this.removals.length > 0;
+  }
 
   /** `holder` queued a write for `uuid`. */
   add(holder: InstanceHolder, uuid: Uuid): void {

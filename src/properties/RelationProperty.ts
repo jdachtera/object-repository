@@ -19,6 +19,17 @@
  */
 export type RelationStorage = "embed" | "reference";
 
+/**
+ * What removing a related record does to the records referencing it through this relation
+ * (`onDelete`), resolved when the removal is persisted and written in the same batch:
+ *  - `cascade`: remove them too (and what references them, in turn). Soft-delete is not consulted: they
+ *    are deleted, as `ON DELETE CASCADE` deletes.
+ *  - `setNull`: clear the reference — a to-one relation becomes `null`, a to-many one drops the id.
+ *  - `restrict`: refuse the removal while any record still references it (`ReferenceRestrictError`).
+ * Only a hard removal triggers it: a soft-deleted record can be restored, so its references stay.
+ */
+export type OnDelete = "cascade" | "setNull" | "restrict";
+
 export interface RelationConfig {
   /** Target model name, resolved to a repository at load/save time. */
   model: string;
@@ -28,6 +39,18 @@ export interface RelationConfig {
   storage?: RelationStorage;
   /** Defer loading until explicitly requested (not yet honoured — relations load eagerly). */
   lazy?: boolean;
+  /** What removing the related record does to this one (`reference` storage only; see `OnDelete`). */
+  onDelete?: OnDelete;
+}
+
+function onDeleteOf(config: RelationConfig): OnDelete | undefined {
+  if (config.onDelete !== undefined && config.storage === "embed") {
+    throw new Error(`onDelete on an embedded relation to "${config.model}": an embedded child is removed with its parent already.`);
+  }
+  if (config.onDelete !== undefined && !["cascade", "setNull", "restrict"].includes(config.onDelete)) {
+    throw new Error(`onDelete must be "cascade", "setNull" or "restrict", not ${JSON.stringify(config.onDelete)}.`);
+  }
+  return config.onDelete;
 }
 
 export class RelationToOneProperty<M = unknown> {
@@ -36,6 +59,7 @@ export class RelationToOneProperty<M = unknown> {
   readonly remoteProperty: string | undefined;
   readonly storage: RelationStorage;
   readonly lazy: boolean;
+  readonly onDelete: OnDelete | undefined;
   declare readonly __model: M;
 
   constructor(config: RelationConfig) {
@@ -43,6 +67,7 @@ export class RelationToOneProperty<M = unknown> {
     this.remoteProperty = config.remoteProperty;
     this.storage = config.storage ?? "reference";
     this.lazy = config.lazy ?? false;
+    this.onDelete = onDeleteOf(config);
   }
 }
 
@@ -52,6 +77,7 @@ export class RelationToManyProperty<M = unknown> {
   readonly remoteProperty: string | undefined;
   readonly storage: RelationStorage;
   readonly lazy: boolean;
+  readonly onDelete: OnDelete | undefined;
   declare readonly __model: M;
 
   constructor(config: RelationConfig) {
@@ -59,5 +85,6 @@ export class RelationToManyProperty<M = unknown> {
     this.remoteProperty = config.remoteProperty;
     this.storage = config.storage ?? "reference";
     this.lazy = config.lazy ?? false;
+    this.onDelete = onDeleteOf(config);
   }
 }

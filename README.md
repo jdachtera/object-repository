@@ -197,6 +197,20 @@ await usersRepo.persist();
 doesn't matter, and the inverse side is kept in sync on save. Loading is batched: one `uuid IN (…)`
 query per relation level, not one per row.
 
+`onDelete` says what removing the target does to the records that reference it:
+
+```ts
+author:  relationToOne<User>({ model: "User", onDelete: "cascade" }),  // remove the post with its author
+editor:  relationToOne<User>({ model: "User", onDelete: "setNull" }),  // clear the reference
+owner:   relationToOne<User>({ model: "User", onDelete: "restrict" }), // refuse while one references it
+tags:    relationToMany<Tag>({ model: "Tag", onDelete: "setNull" }),   // drop the id from the list
+```
+
+It is resolved when the removal is persisted (`remove()` + `persist()`, `removeWhere()`, or a
+transaction's commit) and written in the same batch, so it is atomic wherever the persist is. A
+`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. Only a hard removal
+triggers it: soft-deleting keeps the references, since the record can be restored.
+
 ## Backends, decorators, transports
 
 Each store and layer has its own subpath, so a bundle only includes what it imports.

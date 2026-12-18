@@ -18,7 +18,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Cascades on relations: removing a record leaves the records that reference it. | 8 | 1–2 weeks for `ON DELETE CASCADE / SET NULL`. |
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
 | `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
 | Reading soft-deleted rows through `get()` and relations (queries have `includeDeleted()`). | 1 | Half a day to a day. |
@@ -50,4 +49,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Exact decimals for money: `decimal({ precision, scale })`, read and written as text (`"12.30"`), stored
   natively (`NUMERIC`, `DECIMAL`, Decimal128) and exact in filters, sorts, unique keys, paging, `inc`,
   integer `mul` and `sum`/`min`/`max`.
+- Cascades on relations: `onDelete: "cascade" | "setNull" | "restrict"` on a reference relation, applied
+  in the persist that carries the removal.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

@@ -289,7 +289,7 @@ export class RepositoryManager {
       typed,
       this.backend,
       this.ctx,
-      (model) => this.registry.get(model),
+      Object.assign((model: string) => this.registry.get(model), { all: () => this.registry.values() }),
       timestamps,
       softDelete,
       this.generateId,
@@ -421,6 +421,10 @@ export class RepositoryManager {
     let result: T;
     try {
       result = await txContext.run(active, () => fn(scope.scope));
+      // The relations' `onDelete` for the removals it queued and didn't persist itself, into the same
+      // commit (a refusal rolls the transaction back).
+      const [model] = this.defs.keys();
+      if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.scope.repository(model).settleRemovals());
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
@@ -499,7 +503,7 @@ export class RepositoryManager {
   private scopeOver(backend: Backend, pending: PendingWrites): { scope: TransactionScope; dispose: () => void } {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const registry = new Map<string, Repository<any>>();
-    const resolve = (model: string) => registry.get(model);
+    const resolve = Object.assign((model: string) => registry.get(model), { all: () => registry.values() });
     // The scope's repositories write through their own queue (the tx connection's, or the unit's).
     for (const [name, def] of this.defs) {
       registry.set(

@@ -19,6 +19,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `onDelete: "cascade" | "setNull" | "restrict"` on `relationToOne`/`relationToMany` (reference storage):
+  removing a record cascades to, clears in, or is refused by (`ReferenceRestrictError`) the records that
+  reference it, resolved when the removal is persisted and written in the same batch, inside
+  transactions too. Soft-deletes don't trigger it.
 - `decimal({ precision, scale })`: exact amounts (precision up to 34, scale up to 30), read and written as
   canonical text (`"12.30"`; numbers and bigints are accepted on write). Stored as `NUMERIC(p,s)` on
   Postgres, `DECIMAL(p,s)` on MySQL, `Decimal128` on Mongo (pass `{ decimal128: Decimal128 }` from the
