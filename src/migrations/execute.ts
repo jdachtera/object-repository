@@ -72,6 +72,11 @@ export interface ExecuteOptions {
    * a field its later type, or omit one a later step renames away.
    */
   typesAfter?: ReadonlyMap<string, string>;
+  /**
+   * The model's indexes as they stand at this op, where the runner worked them out: the layout's, less
+   * every index a later op adds or drops (which would otherwise be built before its step).
+   */
+  indexesNow?: readonly IndexSpec[];
 }
 
 /** How many records an op rewrote. */
@@ -201,7 +206,7 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         await register(backend, op.model, [], op.kind === "addIndex" ? [...kept, op.index] : kept);
         return { rows: 0 };
       }
-      const kept = schema.indexes.filter((index) => index.name !== named);
+      const kept = (options.indexesNow ?? schema.indexes).filter((index) => index.name !== named);
       options.registered?.add(op.model);
       await register(backend, op.model, schema.fields, op.kind === "addIndex" ? [...kept, op.index] : kept);
       return { rows: 0 };
@@ -379,7 +384,8 @@ async function reregister(
   // indexes out. A unique index is a contract, created by an explicit `addIndex` behind the gate;
   // building it here, over data the migration may be about to de-duplicate, would block the very
   // migration that makes it valid. The runner restores the full registration when the run ends.
-  const indexes = withUnique ? schema.indexes : schema.indexes.filter((index) => !index.unique || options.built?.has(`${model}\0${index.name}`));
+  const current = options.indexesNow ?? schema.indexes;
+  const indexes = withUnique ? current : current.filter((index) => !index.unique || options.built?.has(`${model}\0${index.name}`));
   options.registered?.add(model);
   // Physical columns the model has stopped declaring stay visible to the pass (a transform reading the
   // old column must see its values, not `undefined`); the declared type wins where both exist.
@@ -396,7 +402,7 @@ async function reregister(
   // Only re-types a field the store knows (declared or physical): a hint never provisions a column.
   // The first hint for a field wins: the op's own knowledge before the runner's reconstruction.
   fields = fields.map((field) => hints.find((hint) => hint.name === field.name) ?? field);
-  await register(backend, model, fields, indexes);
+  await register(backend, model, fields, [...indexes]);
 }
 
 /**

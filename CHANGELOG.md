@@ -90,6 +90,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- A migration that drops a unique index and adds one of the same name without `unique` was refused on
+  Mongo: the runner registered the model with the index layout after the whole migration, so the later
+  index was built before the step that adds the unique one. Each step now registers the indexes as they
+  stand at that step.
 - A unique index a model declares at `define()` was built at once, before the gated contract that adds
   it was released, so an older supported build could be refused writes. On a versioned manager,
   provisioning now leaves it to the contract.

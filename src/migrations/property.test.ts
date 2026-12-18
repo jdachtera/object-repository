@@ -219,6 +219,12 @@ const REGRESSIONS: Scenario[] = ([
     initial: [{ name: "f", type: "scalar" }, { name: "c", type: "scalar" }, { name: "a", type: "array" }, { name: "g", type: "text" }],
     rows: [{ uuid: "r00", c: "42" }, { uuid: "r01", c: 0, g: "42" }, { uuid: "r02" }],
     intents: [I("index", 0, 0, "text", true), I("copy", 793020149, 647800419, "text", true), I("add", 0, 0)]
+  },
+  // a unique index dropped and added again without `unique` under the same name: Mongo refused the run
+  {
+    initial: [{ name: "e", type: "scalar" }, { name: "g", type: "json" }, { name: "a", type: "boolean" }],
+    rows: [{ uuid: "r00" }],
+    intents: [I("index", 0, 0, "text", true), I("unindex", 0, 0), I("index", 0, 0), I("add", 0, 0)]
   }
 ] as Array<Omit<Scenario, "mode" | "late">>)
   .map(plain)
