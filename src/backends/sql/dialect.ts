@@ -37,7 +37,22 @@ function pageBound(value: number): number {
  * type-exactly, with a JSON `null` and a missing key both left out (a key with a null part isn't
  * enforced, as for a column).
  */
-export type IndexKey = string | { readonly column: string; readonly path: readonly string[] };
+/**
+ * One part of an index key: a column; a JSON value inside a column (`path`); or a text column with A–Z
+ * folded to a–z (`fold`, `IndexField.caseInsensitive`).
+ */
+export type IndexKey = string | JsonIndexKey | FoldIndexKey;
+export interface JsonIndexKey {
+  readonly column: string;
+  readonly path: readonly string[];
+}
+export interface FoldIndexKey {
+  readonly column: string;
+  readonly fold: true;
+}
+
+/** Whether an index key part is a case-folded column. */
+export const isFoldKey = (key: IndexKey): key is FoldIndexKey => typeof key !== "string" && "fold" in key;
 
 export interface SqlDialect {
   readonly name: "postgres" | "mysql" | "sqlite";
@@ -317,6 +332,11 @@ export function mysqlHash(sql: string): string {
   return `(CAST(UNHEX(SHA2(${sql}, 256)) AS BINARY(32)))`;
 }
 
+/** A text column with A–Z folded to a–z: one case-sensitive `REPLACE` per letter (`LOWER` folds Unicode). */
+function mysqlFold(column: string): string {
+  return [...UPPER_ASCII].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${letter.toLowerCase()}')`, `\`${ident(column)}\``);
+}
+
 /** The JSON text of a JSON key part's value, or NULL where it is a JSON `null` or missing. */
 function mysqlJsonText(key: { column: string; path: readonly string[] }): string {
   const value = `JSON_EXTRACT(\`${ident(key.column)}\`, '$.${key.path.map((s) => ident(s)).join(".")}')`;
@@ -340,7 +360,8 @@ export function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<str
   let fixedBytes = 0;
   let texts = 0;
   for (const key of keys) {
-    if (typeof key !== "string") hashes.push(mysqlHash(mysqlJsonText(key)));
+    if (isFoldKey(key)) hashes.push(mysqlHash(mysqlFold(key.column)));
+    else if (typeof key !== "string") hashes.push(mysqlHash(mysqlJsonText(key)));
     else if (prefixed(key)) {
       texts++;
       if (unique) hashes.push(mysqlHash(`\`${ident(key)}\``));
@@ -363,6 +384,7 @@ export function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<str
 function mysqlPartialKeyParts(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, where: string): string {
   return keys
     .map((key) => {
+      if (isFoldKey(key)) return mysqlHash(`CASE WHEN ${where} THEN ${mysqlFold(key.column)} END`);
       if (typeof key !== "string") return mysqlHash(`CASE WHEN ${where} THEN ${mysqlJsonText(key)} END`);
       const scoped = `CASE WHEN ${where} THEN \`${ident(key)}\` END`;
       return columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(key) ?? "") ? mysqlHash(scoped) : `(${scoped})`;
@@ -425,7 +447,12 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
     createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
       const parts = keys.map((key) => {
-        const part = typeof key === "string" ? `"${ident(key)}"` : pgJsonKey(key);
+        const part =
+          typeof key === "string"
+            ? `"${ident(key)}"`
+            : isFoldKey(key)
+              ? `(translate("${ident(key.column)}", '${UPPER_ASCII}', '${LOWER_ASCII}'))`
+              : pgJsonKey(key);
         return where !== undefined && keyed ? `(CASE WHEN ${where} THEN ${part} END)` : part;
       });
       const partial = where !== undefined && !keyed ? ` WHERE ${where}` : "";

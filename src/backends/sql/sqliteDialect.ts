@@ -15,7 +15,7 @@
  *   copied through its affinity, the old one dropped, the new one renamed).
  */
 import type { FieldSpec } from "../../core/Backend.ts";
-import { OVERFLOW_COLUMN, type IndexKey, type SqlDialect } from "./dialect.ts";
+import { OVERFLOW_COLUMN, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -98,7 +98,7 @@ export const sqliteDialect: SqlDialect = {
   createTable: (model, fields) => `CREATE TABLE IF NOT EXISTS ${q(model)} (${columnDefs(fields)})`,
   createIndex: (model, name, keys: IndexKey[], unique, _columnTypes, where, keyed) => {
     const parts = keys.map((key) => {
-      const part = typeof key === "string" ? q(key) : jsonKeyPart(key);
+      const part = typeof key === "string" ? q(key) : isFoldKey(key) ? `lower(${q(key.column)})` : jsonKeyPart(key);
       return where !== undefined && keyed ? `(CASE WHEN ${where} THEN ${part} END)` : part;
     });
     const partial = where !== undefined && !keyed ? ` WHERE ${where}` : "";

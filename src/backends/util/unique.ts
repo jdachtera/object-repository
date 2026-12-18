@@ -4,6 +4,7 @@ import type { JsonObject, JsonValue } from "../../core/types.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { parse } from "../../expressions/parse.ts";
 import { getPath } from "../../expressions/path.ts";
+import { asciiLower } from "../../expressions/nodes.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /**
@@ -31,6 +32,16 @@ export interface UniqueKeySpec {
   readonly fields: string[];
   /** The index's `where` (`IndexSpec.where`), when it is a partial index. */
   readonly where?: ExpressionNode;
+  /** The fields keyed on their ASCII-folded value (`IndexField.caseInsensitive`). */
+  readonly folded?: readonly string[];
+}
+
+/** One `unique` index's key: its fields, its predicate, and which fields fold case. */
+export function uniqueKeySpec(index: IndexSpec): UniqueKeySpec {
+  const fields = index.fields.map((f) => f.path);
+  const where = uniqueScope(index);
+  const folded = index.fields.filter((f) => f.caseInsensitive).map((f) => f.path);
+  return { fields, ...(where ? { where } : {}), ...(folded.length ? { folded } : {}) };
 }
 
 /**
@@ -91,11 +102,7 @@ function enforcedUnique(index: IndexSpec): boolean {
  * (`uniqueScope`).
  */
 export function uniqueKeySpecs(indexes: IndexSpec[]): UniqueKeySpec[] {
-  return indexes.filter(enforcedUnique).map((index) => {
-    const fields = index.fields.map((f) => f.path);
-    const where = uniqueScope(index);
-    return where ? { fields, where } : { fields };
-  });
+  return indexes.filter(enforcedUnique).map(uniqueKeySpec);
 }
 
 /** Parsed predicates, per AST node: a key is tested on every write, the AST never changes. */
@@ -121,8 +128,10 @@ export function inUniqueScope(record: JsonObject, key: string[] | UniqueKeySpec)
  * A record's value on one key field. A field is a path: a dotted one (`billing.customerId`) reaches into
  * an embedded value, as a filter on that path reads it (`getPath`), and as every store's index does.
  */
-export function uniqueKeyValue(record: JsonObject, field: string): JsonValue | undefined {
-  return getPath(record, field);
+export function uniqueKeyValue(record: JsonObject, field: string, key?: string[] | UniqueKeySpec): JsonValue | undefined {
+  const value = getPath(record, field);
+  const folded = key && !Array.isArray(key) ? key.folded : undefined;
+  return typeof value === "string" && folded?.includes(field) ? asciiLower(value) : value;
 }
 
 /**
@@ -135,7 +144,7 @@ export function uniqueKey(record: JsonObject, key: string[] | UniqueKeySpec): st
   const fields = Array.isArray(key) ? key : key.fields;
   const values: JsonValue[] = [];
   for (const field of fields) {
-    const value = uniqueKeyValue(record, field);
+    const value = uniqueKeyValue(record, field, key);
     if (value === null || value === undefined) return null;
     values.push(value);
   }

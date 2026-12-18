@@ -15,7 +15,7 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 import "fake-indexeddb/auto";
 import pg from "pg";
-import { newDb } from "pg-mem";
+import { newDb, DataType } from "pg-mem";
 import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/promise";
 import { MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -35,6 +35,22 @@ const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
 
 /** The library's own bookkeeping tables, emptied with the fixture's. */
 const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state"];
+
+/**
+ * A pg-mem database with the Postgres functions the backend's DDL needs and pg-mem lacks: `translate`,
+ * which a case-insensitive index (`IndexField.caseInsensitive`) keys on.
+ */
+export function pgMem(): ReturnType<typeof newDb> {
+  const db = newDb();
+  db.public.registerFunction({
+    name: "translate",
+    args: [DataType.text, DataType.text, DataType.text],
+    returns: DataType.text,
+    implementation: (text: string | null, from: string, to: string) =>
+      text === null ? null : [...text].map((c) => (from.includes(c) ? (to[from.indexOf(c)] ?? "") : c)).join("")
+  });
+  return db;
+}
 
 export interface Engine {
   name: string;
@@ -140,7 +156,7 @@ export function useEngines(prefix: string): Engines {
     list: [
       { name: "SQLite", open: async () => new SQLiteBackend(new DatabaseSync(":memory:")) },
       { name: "IndexedDB", open: async () => new IndexedDBBackend({ name: `${prefix}${idb++}` }) },
-      { name: "Postgres (pg-mem)", open: async () => new PostgresBackend(new (newDb().adapters.createPg().Pool)()) },
+      { name: "Postgres (pg-mem)", open: async () => new PostgresBackend(new (pgMem().adapters.createPg().Pool)()) },
       {
         name: "Postgres",
         open: async () => {

@@ -27,6 +27,7 @@ import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
 import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
+import { asciiLower } from "../../expressions/nodes.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -166,6 +167,7 @@ function fromStored(doc: Record<string, unknown>, model: string, identity: Mongo
   if (identity.field !== "uuid") delete record[identity.field];
   delete record._id; // BSON internal: the key for _id-identity (already extracted), or Mongo's auto id
   delete record[TTL_FIELD]; // the backend's own copy of the TTL fields' dates
+  delete record[CI_FIELD]; // and of the case-insensitive keys' folded text
   for (const ref of identity.references?.[model] ?? []) {
     if (record[ref] != null) record[ref] = identity.decode(record[ref]);
   }
@@ -222,6 +224,41 @@ function ttlStage(paths: readonly string[]): object {
   return {
     $set: Object.fromEntries(
       paths.map((path) => [ttlShadow(path), { $cond: [{ $in: [{ $type: `$${path}` }, BSON_NUMBERS] }, { $toDate: { $toLong: `$${path}` } }, "$$REMOVE"] }])
+    )
+  };
+}
+
+/**
+ * The top-level field where the backend keeps, for each field a case-insensitive index is declared over
+ * (`IndexField.caseInsensitive`), a copy of its text with A–Z folded to a–z (`__ci.<path>`). The index is
+ * built over the copy: `$toLower` and a collation both reach beyond ASCII, the copy folds exactly what
+ * the reference folds. Never returned by a read, like `__ttl`.
+ */
+const CI_FIELD = "__ci";
+
+/** A field the backend keeps a copy of beside it: a TTL field's BSON date, a case-insensitive key's folded text. */
+interface Copy {
+  readonly path: string;
+  readonly kind: "ttl" | "ci";
+}
+
+const copyShadow = (copy: Copy): string => (copy.kind === "ttl" ? ttlShadow(copy.path) : `${CI_FIELD}.${copy.path}`);
+
+/** The copy of `value` a write stores, or `null` where the field holds nothing to copy (it is unset). */
+function copyValue(copy: Copy, value: unknown): unknown {
+  if (copy.kind === "ttl") return ttlDate(value);
+  return typeof value === "string" ? asciiLower(value) : null;
+}
+
+/** An update-pipeline stage recomputing `copies` from the fields as written (a value the server computes). */
+function copyStage(copies: readonly Copy[]): object {
+  return {
+    $set: Object.fromEntries(
+      copies.map((copy) => {
+        if (copy.kind === "ttl") return [copyShadow(copy), (ttlStage([copy.path]) as { $set: Record<string, unknown> }).$set[ttlShadow(copy.path)]];
+        // `$toLower` folds ASCII only, as `asciiLower` does.
+        return [copyShadow(copy), { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, "$$REMOVE"] }];
+      })
     )
   };
 }
@@ -402,6 +439,8 @@ export class MongoBackend
   private readonly fieldTypes = new Map<string, ReadonlyMap<string, string>>();
   /** Each model's TTL fields: the ones whose BSON date copy every write keeps (`TTL_FIELD`). */
   private readonly ttlFields = new Map<string, readonly string[]>();
+  /** Each model's case-insensitive key fields: the ones whose folded copy every write keeps (`CI_FIELD`). */
+  private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
@@ -453,6 +492,7 @@ export class MongoBackend
       model,
       indexes.filter((index) => index.ttlSeconds !== undefined && !index.text && index.fields.length === 1).map((index) => index.fields[0]!.path)
     );
+    this.ciFields.set(model, [...new Set(indexes.filter((index) => !index.text).flatMap((index) => index.fields.filter((f) => f.caseInsensitive).map((f) => f.path)))]);
     if (this.uniquePreCheck) this.uniqueKeys.set(model, uniqueKeySpecs(indexes));
     this.provisioned.delete(model);
     this.provisionNotices.delete(model);
@@ -537,6 +577,14 @@ export class MongoBackend
     // A build a write started (an earlier one failed: duplicates under a unique index, say) has no
     // registration to report what it found; say it here rather than drop it.
     if (notices.length && !this.registering.has(model)) console.warn(`[object-repository] ${new ProvisionWarning(model, notices.join("\n")).message}`);
+  }
+
+  /** The fields of `model` the backend keeps a copy of on every write: TTL dates, case-insensitive keys. */
+  private copies(model: string): Copy[] {
+    return [
+      ...(this.ttlFields.get(model) ?? []).map((path): Copy => ({ path, kind: "ttl" })),
+      ...(this.ciFields.get(model) ?? []).map((path): Copy => ({ path, kind: "ci" }))
+    ];
   }
 
   /** The fields `indexes` declare a TTL index over. */
@@ -640,7 +688,13 @@ export class MongoBackend
     }
     const keys = Object.fromEntries(
       index.fields.map((f) => [
-        index.ttlSeconds !== undefined ? ttlShadow(f.path) : f.path === "uuid" ? identity.field : f.path,
+        index.ttlSeconds !== undefined
+          ? ttlShadow(f.path)
+          : f.caseInsensitive
+            ? copyShadow({ path: f.path, kind: "ci" })
+            : f.path === "uuid"
+              ? identity.field
+              : f.path,
         index.text ? "text" : f.descending ? -1 : 1
       ])
     );
@@ -759,7 +813,7 @@ export class MongoBackend
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     await collection.updateOne(key, update);
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
@@ -783,7 +837,7 @@ export class MongoBackend
       // announced (`patchMany` would read every document of the collection back for the change feed).
       // A TTL field's date copy goes with it.
       const unset: Record<string, PatchOp> = { [op.field]: { kind: "unset" } };
-      for (const path of this.ttlFields.get(op.model) ?? []) if (overlaps(op.field, path)) unset[ttlShadow(path)] = { kind: "unset" };
+      for (const copy of this.copies(op.model)) if (overlaps(op.field, copy.path)) unset[copyShadow(copy)] = { kind: "unset" };
       const result = await this.db.collection(op.model).updateMany(this.filter(op.model, ALL_RECORDS), compileMongoUpdate(unset).update);
       return { rows: matchedCount(result) };
     }
@@ -792,6 +846,14 @@ export class MongoBackend
       if (op.index.unique && !op.index.text) await this.refuseStoredArrays(op.model, op.index, types);
       // A migration asked for this index: one that can't be built as declared fails it, rather than be
       // journalled as applied with the old index left in place.
+      // A case-insensitive key is built over the folded copies: existing documents get theirs first, or
+      // the index would see none of them (and refuse no duplicate among them).
+      const folded = op.index.text ? [] : op.index.fields.filter((field) => field.caseInsensitive).map((field) => field.path);
+      if (folded.length) {
+        this.ciFields.set(op.model, [...new Set([...(this.ciFields.get(op.model) ?? []), ...folded])]);
+        const copies = folded.map((path): Copy => ({ path, kind: "ci" }));
+        await this.db.collection(op.model).updateMany({ $or: folded.map((path) => ({ [path]: { $type: "string" } })) }, [copyStage(copies)]);
+      }
       const conflicts: string[] = [];
       await this.provisionIndexes(op.model, [op.index], types, conflicts);
       if (conflicts.length) throw new Error(conflicts.join("\n"));
@@ -857,7 +919,7 @@ export class MongoBackend
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
     const filter = this.filter(model, where);
-    const { update, after } = compileMongoUpdate(ops, this.ttlFields.get(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
@@ -885,12 +947,13 @@ export class MongoBackend
     const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model));
     // The TTL fields' date copies: from `set` on every write, from `setOnInsert` on an insert.
     const unsetCopies: Record<string, string> = {};
-    for (const path of this.ttlFields.get(model) ?? []) {
+    for (const copy of this.copies(model)) {
+      const path = copy.path;
       const from = Object.keys(set).some((name) => overlaps(name, path)) ? set : Object.keys(setOnInsert).some((name) => overlaps(name, path)) ? setOnInsert : null;
       if (!from) continue;
-      const at = ttlDate(path in from ? from[path] : getPath(from, path));
-      if (at) (from === set ? mappedSet : mappedInsert)[ttlShadow(path)] = at;
-      else if (from === set) unsetCopies[ttlShadow(path)] = "";
+      const value = copyValue(copy, path in from ? from[path] : getPath(from, path));
+      if (value !== null) (from === set ? mappedSet : mappedInsert)[copyShadow(copy)] = value;
+      else if (from === set) unsetCopies[copyShadow(copy)] = "";
     }
     // `set` wins: the server refuses an update naming one path — or a path and one inside it — under two
     // operators ("Updating the path 'x' would create a conflict at 'x'"), and checks that before it looks
@@ -1085,11 +1148,11 @@ export class MongoBackend
       const stored = toStoredFields(fields, change.model, this.identityFor(change.model));
       const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
       // The BSON date copy of each TTL field this write sets (or clears).
-      for (const path of this.ttlFields.get(change.model) ?? []) {
-        if (change.dirty && !change.dirty.some((f) => overlaps(f, path))) continue;
-        const at = ttlDate(getPath(change.record, path));
-        if (at) stored[ttlShadow(path)] = at;
-        else unset[ttlShadow(path)] = "";
+      for (const copy of this.copies(change.model)) {
+        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
+        const value = copyValue(copy, getPath(change.record, copy.path));
+        if (value !== null) stored[copyShadow(copy)] = value;
+        else unset[copyShadow(copy)] = "";
       }
       const update: Record<string, object> = {};
       if (Object.keys(stored).length) update.$set = stored;
@@ -1584,29 +1647,29 @@ const ARRAY_OPS: ReadonlySet<PatchOp["kind"]> = new Set(["push", "addToSet", "pu
  */
 function compileMongoUpdate(
   ops: Record<string, PatchOp>,
-  ttl: readonly string[] = [],
+  copies: readonly Copy[] = [],
   values: ValueVisitor<MongoExpr> = MONGO_VALUES,
   idFields: IdFields = NO_ID_FIELDS
 ): { update: object; after?: object[] } {
-  const touched = ttl.filter((path) => Object.keys(ops).some((field) => overlaps(field, path)));
+  const touched = copies.filter((copy) => Object.keys(ops).some((field) => overlaps(field, copy.path)));
   const computed = Object.values(ops).some((op) => op.kind === "setExpr");
-  if (computed) return { update: touched.length ? [...pipelineUpdate(ops, values, idFields), ttlStage(touched)] : pipelineUpdate(ops, values, idFields) };
+  if (computed) return { update: touched.length ? [...pipelineUpdate(ops, values, idFields), copyStage(touched)] : pipelineUpdate(ops, values, idFields) };
   if (!touched.length) return { update: classicUpdate(ops) };
-  const direct = touched.every((path) =>
-    Object.entries(ops).every(([field, op]) => !overlaps(field, path) || (field === path && (op.kind === "set" || op.kind === "unset")))
+  const direct = touched.every((copy) =>
+    Object.entries(ops).every(([field, op]) => !overlaps(field, copy.path) || (field === copy.path && (op.kind === "set" || op.kind === "unset")))
   );
   if (direct) {
     const update = classicUpdate(ops);
-    for (const path of touched) {
-      const op = ops[path]!;
-      const at = op.kind === "set" ? ttlDate(op.value) : null;
-      if (at) (update.$set ??= {})[ttlShadow(path)] = at;
-      else (update.$unset ??= {})[ttlShadow(path)] = "";
+    for (const copy of touched) {
+      const op = ops[copy.path]!;
+      const value = op.kind === "set" ? copyValue(copy, op.value) : null;
+      if (value !== null) (update.$set ??= {})[copyShadow(copy)] = value;
+      else (update.$unset ??= {})[copyShadow(copy)] = "";
     }
     return { update };
   }
-  if (!Object.values(ops).some((op) => ARRAY_OPS.has(op.kind))) return { update: [...pipelineUpdate(ops, values, idFields), ttlStage(touched)] };
-  return { update: classicUpdate(ops), after: [ttlStage(touched)] };
+  if (!Object.values(ops).some((op) => ARRAY_OPS.has(op.kind))) return { update: [...pipelineUpdate(ops, values, idFields), copyStage(touched)] };
+  return { update: classicUpdate(ops), after: [copyStage(touched)] };
 }
 
 /** Patch ops as a classic update document (`$set`, `$inc`, `$push`, …). */

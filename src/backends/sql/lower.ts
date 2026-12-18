@@ -10,7 +10,7 @@
  * (metadata, O(1)) instead of rewriting every row, and a field copy is a single set-based `UPDATE`
  * instead of N round-trips.
  */
-import { encodeValue, physicalIndexName, type SqlDialect } from "./dialect.ts";
+import { encodeValue, physicalIndexName, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { partialIndexWhere } from "./indexPredicate.ts";
 import { coerce } from "../../migrations/coerce.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -41,7 +41,7 @@ export function lowerToSql(
   // `?` is text: not finalized, which would number it as a placeholder. `keyedPartial`: the server's
   // partial indexes can't be trusted (`SqlDialect.createIndex`'s `keyed`).
   const createIndex = (model: string, name: string, index: IndexSpec, paths: string[], types?: ReadonlyMap<string, string>): Statement => ({
-    sql: dialect.createIndex(model, name, paths, !!index.unique, types, partialIndexWhere(model, index, dialect, types), keyedPartial),
+    sql: dialect.createIndex(model, name, foldedKeys(index, paths), !!index.unique, types, partialIndexWhere(model, index, dialect, types), keyedPartial),
     params: []
   });
 
@@ -200,4 +200,9 @@ function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect:
   }
 
   return null;
+}
+
+/** An index's column keys, a case-insensitive field (`IndexField.caseInsensitive`) as its folded value. */
+function foldedKeys(index: IndexSpec, paths: string[]): IndexKey[] {
+  return paths.map((path, i) => (index.fields[i]?.caseInsensitive ? { column: path, fold: true } : path));
 }

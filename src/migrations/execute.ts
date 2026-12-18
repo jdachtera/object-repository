@@ -20,7 +20,7 @@
  */
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.ts";
 import { isModelProbing, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
-import { UniqueConstraintError, uniqueKey, uniqueScope, type UniqueKeySpec } from "../backends/util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
@@ -420,7 +420,7 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
     const known = [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
     await reregister(backend, op.model, options, false, known);
   }
-  const spec: UniqueKeySpec = { fields: op.index.fields.map((field) => field.path), where: uniqueScope(op.index) };
+  const spec: UniqueKeySpec = uniqueKeySpec(op.index);
   const seen = new Set<string>();
   for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx)) {
     for (const row of page.rows) {

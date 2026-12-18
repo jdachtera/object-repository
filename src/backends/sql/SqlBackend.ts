@@ -1608,7 +1608,7 @@ export class SqlBackend
       const keyParam = (field: string, value: JsonValue): JsonValue =>
         field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
       const keyHole = (field: string) => (field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue());
-      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null));
+      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null) && (!spec.folded || !!this.dialect.caseFold));
       if (keySets.length === 0) continue;
 
       const dup = sameBatchConflict(changes, keySets);
@@ -1623,7 +1623,7 @@ export class SqlBackend
         const fields = spec.fields;
         const tuples = changes
           .filter((c) => uniqueKey(c.record, spec) !== null)
-          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f) as JsonValue));
+          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f, spec) as JsonValue));
         if (tuples.length === 0) continue;
         // Provisioning refused a predicate with no SQL form, so this compiles.
         const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };
@@ -1642,18 +1642,23 @@ export class SqlBackend
           ? { sql: `NOT (${freedAny.sql})`, params: freedAny.params as JsonValue[] }
           : { sql: `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`, params: freedList as JsonValue[] };
 
+        // A case-insensitive field compares its folded column with the folded value (`IndexField.caseInsensitive`).
+        const keyColumnOf = (field: string): string | null => {
+          const column = keyColumn(field);
+          return column && spec.folded?.includes(field) ? (this.dialect.caseFold?.(column, false, true) ?? null) : column;
+        };
         const keyParams = (batch: JsonValue[][]) => batch.flatMap((tuple) => tuple.map((value, i) => keyParam(fields[i]!, value)));
         const keyPredicate = (batch: JsonValue[][]): { sql: string; params: JsonValue[] } => {
           const params = keyParams(batch);
           if (fields.length === 1) {
             const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
             if (d.anyOf && batch.length > listMax && params.every((v) => typeof v === "string" || typeof v === "number")) {
-              const any = d.anyOf(keyColumn(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
+              const any = d.anyOf(keyColumnOf(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
               return { sql: any.sql, params: any.params };
             }
-            return { sql: `${keyColumn(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
+            return { sql: `${keyColumnOf(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
           }
-          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumn(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
+          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumnOf(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
           return { sql, params };
         };
 
@@ -1827,7 +1832,13 @@ function provisionError(what: string, error: unknown): Error {
  */
 function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physical: ReadonlySet<string>): IndexKey[] | "unkeyable" | "retired" {
   const keys: IndexKey[] = [];
-  for (const { path } of index.fields) {
+  for (const { path, caseInsensitive } of index.fields) {
+    if (caseInsensitive) {
+      // define() takes one only over a text() field; a column of another type can't fold.
+      if (types.get(path) !== "text") return "unkeyable";
+      keys.push({ column: path, fold: true });
+      continue;
+    }
     if (path === "uuid" || types.has(path)) {
       keys.push(path);
       continue;

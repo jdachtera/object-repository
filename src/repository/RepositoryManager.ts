@@ -928,6 +928,7 @@ const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
   ["_extra", "the SQL stores' overflow column for fields without a column of their own (OVERFLOW_COLUMN)"],
   ["_id", "Mongo's document key"],
   ["__ttl", "the Mongo backend's BSON date copies of a model's TTL fields, which it strips from every read"],
+  ["__ci", "the Mongo backend's folded copies of a model's case-insensitive index fields, which it strips from every read"],
   ...[...RESERVED_RECORD_FIELDS].map((name): [string, string] => [name.toLowerCase(), "the sync layer's bookkeeping on every stored record"])
 ]);
 
@@ -1006,6 +1007,13 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
   }
   for (const decl of declared ?? []) {
     const fields: IndexField[] = decl.fields.map((f) => (typeof f === "string" ? { path: f } : f));
+    for (const field of fields) {
+      if (!field.caseInsensitive) continue;
+      const property = properties[field.path] as AnyProperty | undefined;
+      if (property?.kind !== "scalar" || property.type !== "text") {
+        throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
+      }
+    }
     specs.push({
       name: decl.name ?? `${fields.map((f) => f.path).join("_")}_idx`,
       fields,

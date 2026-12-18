@@ -20,7 +20,8 @@ for application-level gaps.
 - **Pagination:** keyset/cursor (`page()`), skip/limit.
 - **Schema:** unique / compound / TTL / partial / text indexes, including indexes over dotted paths into
   `embedded()` (a `jsonb` expression index on Postgres, a functional key part on MySQL, a
-  `json_extract` index on SQLite), with unique ones enforced on every engine. Discriminated-union
+  `json_extract` index on SQLite), with unique ones enforced on every engine; and case-insensitive unique
+  keys over text (`caseInsensitive: true`, ASCII folding). Discriminated-union
   subdocuments are modeled with `embedded()`.
 - **Distinct counts:** `countDistinct`, pushed down as `COUNT(DISTINCT)` on SQL and `$addToSet` + size
   on Mongo.

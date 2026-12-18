@@ -81,6 +81,8 @@ orm.define({
     { fields: ["handle", { path: "createdAt", descending: true }], unique: true },
     // partial unique: only records matching `where` hold the key
     { name: "paid_billing", fields: ["billing.customerId"], unique: true, where: eq("tier", "pro") },
+    // case-insensitive (ASCII): refuses "Ann" next to "ann"; "Jörg" and "JÖRG" stay distinct
+    { name: "handle_ci", fields: [{ path: "handle", caseInsensitive: true }], unique: true },
     // TTL: Mongo only; other engines build no index and expire nothing
     { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 }
   ]

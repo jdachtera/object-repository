@@ -132,6 +132,13 @@ export interface PersistedChange {
 export interface IndexField {
   path: string;
   descending?: boolean;
+  /**
+   * Key the field on its value with A–Z folded to a–z (ASCII only, as `lower()`), so a unique index
+   * refuses "Ann@x" next to "ann@x" while "Jörg" and "JÖRG" stay distinct. For a top-level `text()` field.
+   * SQLite, Postgres and MySQL index the folded expression; Mongo keeps a folded copy of the value
+   * (`__ci.<path>`, stripped from every read); IndexedDB and the reference compare folded keys.
+   */
+  caseInsensitive?: boolean;
 }
 
 /**

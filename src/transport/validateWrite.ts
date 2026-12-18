@@ -8,11 +8,11 @@ import { ValidationError } from "../properties/schema.ts";
 export type ModelLookup = (model: string) => PropertyMap | undefined;
 
 /**
- * Keys no client may write under any name: the stores' own bookkeeping (`_extra`, `_id`, `__ttl`) and
+ * Keys no client may write under any name: the stores' own bookkeeping (`_extra`, `_id`, `__ttl`, `__ci`) and
  * the sync layer's. A client writing them could reach past validation into a store's internals (the SQL
  * overflow column, Mongo's document key, the TTL copies).
  */
-const STORE_KEYS: ReadonlySet<string> = new Set(["_extra", "_id", "__ttl", ...RESERVED_RECORD_FIELDS]);
+const STORE_KEYS: ReadonlySet<string> = new Set(["_extra", "_id", "__ttl", "__ci", ...RESERVED_RECORD_FIELDS]);
 
 function refuse(model: string, path: (string | number)[], message: string): never {
   throw new ValidationError([{ message: `${model}${path.length ? "." + path.join(".") : ""}: ${message}`, path }]);
