@@ -48,8 +48,8 @@ describe("ensureSchema: false", () => {
 
   it("works against a migrated schema and still maps unique violations", async () => {
     const raw = new DatabaseSync(":memory:");
-    raw.exec(`CREATE TABLE "Acct" (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
-    raw.exec(`CREATE UNIQUE INDEX "Acct_email_idx" ON "Acct" (json_extract(data, '$.email'))`);
+    raw.exec(`CREATE TABLE "Acct" ("uuid" TEXT PRIMARY KEY, "email" TEXT, "_extra" TEXT)`);
+    raw.exec(`CREATE UNIQUE INDEX "Acct_email" ON "Acct" ("email")`);
     const orm = new RepositoryManager({ backend: new SQLiteBackend(nodeDb(raw), { ensureSchema: false }) });
     const accts = orm.define({ name: "Acct", properties: { email: text() }, indexes: [{ name: "email", fields: ["email"], unique: true }] });
 
@@ -59,9 +59,23 @@ describe("ensureSchema: false", () => {
     await expect(accts.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
   });
 
+  it("refuses a table still in the blob layout of 3.0.0-rc.3 and earlier, with or without ensureSchema", async () => {
+    for (const ensureSchema of [true, false]) {
+      const raw = new DatabaseSync(":memory:");
+      raw.exec(`CREATE TABLE "Acct" (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
+      raw.exec(`INSERT INTO "Acct" VALUES ('a1', '{"uuid":"a1","email":"a@x"}')`);
+      const orm = new RepositoryManager({ backend: new SQLiteBackend(nodeDb(raw), { ensureSchema }), onProvisionError: () => {} });
+      const accts = orm.define({ name: "Acct", properties: { email: text() } });
+      await expect(accts.all().list()).rejects.toThrow(/blob layout.*sqliteColumnsMigration/);
+      accts.save(accts.createInstance({ email: "b@x" }));
+      await expect(accts.persist()).rejects.toMatchObject({ code: "SQLITE_BLOB_LAYOUT", model: "Acct" });
+      expect(raw.prepare(`SELECT count(*) AS n FROM "Acct"`).get()).toEqual({ n: 1 }); // nothing written
+    }
+  });
+
   it("D1Backend forwards the option (spy on prepare: no DDL)", async () => {
     const raw = new DatabaseSync(":memory:");
-    raw.exec(`CREATE TABLE "Doc" (uuid TEXT PRIMARY KEY, data TEXT NOT NULL)`);
+    raw.exec(`CREATE TABLE "Doc" ("uuid" TEXT PRIMARY KEY, "t" TEXT, "_extra" TEXT)`);
     const seen: string[] = [];
     const stmt = (sql: string): D1PreparedStatement => {
       let params: unknown[] = [];
@@ -114,7 +128,7 @@ describe("ensureSchema: false", () => {
     const report = await orm.migrate(migrations);
     expect(report.applied).toEqual(["0001_acct"]);
     const tables = raw.prepare(`SELECT name FROM sqlite_master WHERE type IN ('table','index') ORDER BY name`).all().map((r) => r.name);
-    expect(tables).toEqual(expect.arrayContaining(["Acct", "Acct_email_idx", "Acct_email2_idx", "_object_repository_migration_log"]));
+    expect(tables).toEqual(expect.arrayContaining(["Acct", "Acct_email", "Acct_email2", "_object_repository_migration_log"]));
 
     const accts = orm.define({ name: "Acct", properties: { email: text() }, indexes: [{ name: "email", fields: ["email"], unique: true }] });
     await orm.ready();

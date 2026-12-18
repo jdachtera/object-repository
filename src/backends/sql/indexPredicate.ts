@@ -62,10 +62,13 @@ export function compileIndexPredicate(node: ExpressionNode, d: SqlDialect, colum
 export function partialIndexWhere(model: string, index: IndexSpec, d: SqlDialect, columns?: ReadonlyMap<string, string>): string | undefined {
   const scope = index.unique ? uniqueScope(index) : undefined;
   if (!scope) return undefined;
-  const fragment = compileIndexPredicate(scope, d, columns);
+  // A list as one placeholder a value, inlined below: an index's WHERE takes no subquery (SQLite's
+  // one-parameter `json_each` form) and binds no array parameter.
+  const inline: SqlDialect = d.anyOf ? { ...d, anyOf: undefined } : d;
+  const fragment = compileIndexPredicate(scope, inline, columns);
   if (!fragment) {
     throw new Error(
-      `Can't build the partial unique index "${index.name}" on "${model}": its \`where\` has no ${d.name === "postgres" ? "Postgres" : "MySQL"} SQL form ` +
+      `Can't build the partial unique index "${index.name}" on "${model}": its \`where\` has no ${d.name === "postgres" ? "Postgres" : d.name === "mysql" ? "MySQL" : "SQLite"} SQL form ` +
         `(a test of a field's presence, an array's size or contents, a case-insensitive text match, or a field with no column of a type it can compare). ` +
         `Built without it, the index would refuse the rows its predicate leaves out. Rewrite the predicate with =, !=, <, >, in, between, isNull and and/or/not over the model's columns.`
     );

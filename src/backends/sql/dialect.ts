@@ -75,6 +75,12 @@ export interface SqlDialect {
    */
   anyOf?(expr: string, values: readonly (string | number)[], elementType?: string): { sql: string; params: string[] };
   /**
+   * The longest IN list bound a placeholder per value; a longer one goes through `anyOf` (default
+   * `INLINE_LIST_MAX`). SQLite binds every list through `anyOf` (`0`): D1 caps a statement at 100 bound
+   * parameters, and one JSON parameter holds any length.
+   */
+  readonly inlineListMax?: number;
+  /**
    * The SQL column type for a stored-field-type tag (`text`/`integer`/`boolean`/…), collation included:
    * on Postgres every text-backed tag is `text COLLATE "C"` (see `PG_TEXT`).
    */

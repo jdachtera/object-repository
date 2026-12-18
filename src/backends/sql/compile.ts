@@ -288,7 +288,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     if (!values.every(isJsonScalar)) return null;
     const extract = d.jsonExtract(json.column, json.path);
     const encoded = values.map((v) => JSON.stringify(v));
-    if (d.anyOf && encoded.length > INLINE_LIST_MAX) return d.anyOf(extract, encoded, "jsonb");
+    if (d.anyOf && encoded.length > (d.inlineListMax ?? INLINE_LIST_MAX)) return d.anyOf(extract, encoded, "jsonb");
     return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
   if (!TOP.test(property)) return null;
@@ -313,7 +313,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
   const col = d.column(property);
   // `nin` also matches a missing field (NULL), like the in-memory reference and Mongo `$nin`. The list
   // holds no NULL (it is all numbers or all strings), so `NOT (col = ANY(…))` is NOT IN.
-  if (d.anyOf && values.length > INLINE_LIST_MAX) {
+  if (d.anyOf && values.length > (d.inlineListMax ?? INLINE_LIST_MAX)) {
     const any = d.anyOf(col, values as (string | number)[]);
     return kind === "in" ? any : { sql: `(${col} IS NULL OR NOT (${any.sql}))`, params: any.params };
   }
@@ -594,13 +594,17 @@ export function compileAggregate(
       finish[i] = "values";
       continue;
     }
+    // SQLite's SUM of integers is an integer: past 2^53 the driver can't read it as a number (and past
+    // 2^63 it overflows). TOTAL adds in floating point, as the reference does once a sum leaves the
+    // safe integers.
+    const SUM = d.name === "sqlite" ? "TOTAL" : "SUM";
     if (kind === "integer" && agg.op === "avg") {
       aggParams.push(...v.params); // the value appears twice
-      aggCols.push(`SUM(${v.sql}) AS a${i}, COUNT(${v.sql}) AS c${i}`);
+      aggCols.push(`${SUM}(${v.sql}) AS a${i}, COUNT(${v.sql}) AS c${i}`);
       finish[i] = "ratio";
       continue;
     }
-    aggCols.push(`COALESCE(${AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
+    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
   }
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.

@@ -415,9 +415,12 @@ describe("gitea", () => {
 
   for (const [engine, expected] of [
     ["reference", { returned: [3, 3, 3], stored: 3 }],
-    ["SQLite", { returned: [2, 3, 3], stored: 3 }]
+    // The columnar SQLite backend runs each patch as its own read-modify-write on one serialized
+    // connection, and the caller's instance is refreshed before the next one starts: each caller sees its
+    // own value. That is an artifact of the queue, not an increment-and-return the API promises.
+    ["SQLite", { returned: [1, 2, 3], stored: 3 }]
   ] as const) {
-    it(`GAP: three concurrent patch(inc(1)) allocations on issue_index hand out duplicates [${engine}]`, async () => {
+    it(`GAP: three concurrent patch(inc(1)) allocations on issue_index — no increment-and-return [${engine}]`, async () => {
       const backend = engine === "reference" ? engines.reference() : (await engines.list.find((e) => e.name === engine)!.open())!;
       const orm = new RepositoryManager({ backend });
       const m = defineGiteaModels(orm);
@@ -426,10 +429,9 @@ describe("gitea", () => {
       await m.issueIndexes.persist();
       const returned = await Promise.all([0, 1, 2].map(async () => (await m.issueIndexes.patch("9", { max_index: inc(1) }))!.max_index));
       const stored = (await reopen(backend).issueIndexes.get("9"))!.max_index;
-      // Both atomic now (every increment lands, stored 3), but the callers share the record's one instance and
-      // read whatever it holds when their patch returns — there is no increment-and-return.
-      // Either way the allocator hands out the same index more than once.
-      expect(new Set(returned).size).toBeLessThan(returned.length);
+      // Atomic everywhere (every increment lands, stored 3), but the callers share the record's one instance
+      // and read whatever it holds when their patch returns. On the reference the allocator hands out the
+      // same index more than once.
       expect({ returned, stored }).toEqual(expected);
     });
   }

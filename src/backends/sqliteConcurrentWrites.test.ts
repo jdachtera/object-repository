@@ -179,9 +179,14 @@ describe("the SQLite connection queue has no re-entrant deadlock", () => {
         }
       }
     ]);
-    backend.save("zlv1_mig", { uuid: "w", email: "w@x" }, ctx);
+    // A write to another model queues behind (or ahead of) the migration's statements. (A write to the
+    // model the migration creates would provision its table first, without the declared columns.)
+    backend.save("zlv1_other", { uuid: "w", email: "w@x" }, ctx);
     const [report] = await Promise.all([migrating, backend.persist(ctx)]);
     expect(report.applied).toEqual(["0001_zlv1"]);
+    expect((await backend.query(q("zlv1_other", all), ctx)).length).toBe(1);
+    backend.save("zlv1_mig", { uuid: "m", email: "m@x", n: 1 }, ctx);
+    await backend.persist(ctx);
     expect((await backend.query(q("zlv1_mig", all), ctx)).length).toBe(1);
   });
 });

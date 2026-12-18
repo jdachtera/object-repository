@@ -72,6 +72,10 @@ export const sqliteDialect: SqlDialect = {
   jsonExtract: (column, path) => `(${q(column)} -> ${jsonPath(path)})`,
   jsonValue: () => "json(?)",
   jsonKey: (column, path) => jsonKeyPart({ column, path }),
+  // One JSON parameter for a whole list, whatever its length. For a JSON path the values come encoded
+  // (`compileIn`), and `->` yields the same JSON text, so the comparison stays type-exact.
+  anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(values)] }),
+  inlineListMax: 0,
   columnType: (type) => SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!,
   concat: (parts) => `(${parts.join(" || ")})`,
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).

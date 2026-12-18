@@ -1,8 +1,8 @@
 /**
  * Timezone-aware date parts. A `Date` near a local midnight buckets into different days depending on
  * the timezone; `year`/`dateToString(...)` with an IANA zone shift the boundary consistently on every
- * backend that runs the reference (in-memory, IndexedDB, and Postgres/MySQL — which reduce date parts
- * in memory). SQLite can't express an IANA offset and rejects it loudly.
+ * backend that runs the reference (in-memory, IndexedDB, and the SQL backends — which reduce a zoned
+ * date part in memory, since SQLite's strftime has no IANA zones).
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
@@ -37,7 +37,7 @@ describe("timezone-aware date parts", () => {
     expect(g!.key).toEqual([2024, 1]); // Berlin already rolled into the new year
   });
 
-  it("SQLite still pushes down a UTC date part but rejects a zoned one (loud, not silently wrong)", async () => {
+  it("SQLite pushes down a UTC date part and evaluates a zoned one in memory", async () => {
     const orm = new RepositoryManager({ backend: new SQLiteBackend(new DatabaseSync(":memory:")) });
     const ev = orm.define({ name: "ev", properties: { ts: date() } });
     ev.save(ev.createInstance({ ts: new Date("2024-01-01T23:30:00Z") }));
@@ -45,7 +45,8 @@ describe("timezone-aware date parts", () => {
     // UTC date parts still push down on SQLite:
     const utc = await ev.all().groupByExpr(dateToString(field("ts"), "%Y-%m-%d"), (a) => ({ c: a.count() }));
     expect(utc[0]!.key).toBe("2024-01-01");
-    // but a zoned one is refused loudly rather than silently wrong:
-    await expect(ev.all().groupByExpr(dateToString(field("ts"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ c: a.count() }))).rejects.toThrow(/IANA|timezone/);
+    // SQLite has no IANA zones: a zoned one is grouped in memory, by the Berlin day (00:30 on the 2nd).
+    const zoned = await ev.all().groupByExpr(dateToString(field("ts"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ c: a.count() }));
+    expect(zoned).toEqual([{ key: "2024-01-02", c: 1 }]);
   });
 });

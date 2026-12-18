@@ -936,7 +936,7 @@ describe("cross-cutting gaps", () => {
         } catch (e) {
           error = e;
         }
-        const portable = ["reference", "SQLite", "SQLite (columnar)"].includes(engine.name);
+        const portable = ["reference", "SQLite"].includes(engine.name);
         expect(createOnly).toBe(
           backend.capabilities.insertOnly ? "ok" : "error: create() needs a backend with insert-only writes; this backend would overwrite on conflict."
         );

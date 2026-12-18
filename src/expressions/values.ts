@@ -383,8 +383,8 @@ export const coalesce = (...inputs: ValueInput[]): ValueExpr => new Coalesce(inp
 /**
  * Extract a date component (`year`, `month`, …) from an epoch-ms value expression. UTC by default;
  * pass an IANA `timezone` (e.g. `"Europe/Berlin"`) to bucket by local wall-clock time (DST-aware).
- * A timezone runs on the in-memory reference and pushes down natively on Mongo; SQLite can't express
- * an IANA offset in `strftime` and rejects it (Postgres/MySQL already reduce date parts in memory).
+ * A timezone runs on the in-memory reference and pushes down natively on Mongo; the SQL backends
+ * (SQLite, Postgres, MySQL) reduce a zoned date part in memory.
  */
 export const datePart = (part: DatePart, operand: ValueInput, timezone?: string): ValueExpr =>
   new DatePartExpr(part, toValueExpr(operand), timezone);

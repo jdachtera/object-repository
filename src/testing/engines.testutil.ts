@@ -20,7 +20,6 @@ import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/pro
 import { MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
-import { SqliteColumnarBackend } from "../backends/sqlite/SqliteColumnarBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
@@ -140,7 +139,6 @@ export function useEngines(prefix: string): Engines {
     reference: () => new InMemoryBackend(),
     list: [
       { name: "SQLite", open: async () => new SQLiteBackend(new DatabaseSync(":memory:")) },
-      { name: "SQLite (columnar)", open: async () => new SqliteColumnarBackend(new DatabaseSync(":memory:")) },
       { name: "IndexedDB", open: async () => new IndexedDBBackend({ name: `${prefix}${idb++}` }) },
       { name: "Postgres (pg-mem)", open: async () => new PostgresBackend(new (newDb().adapters.createPg().Pool)()) },
       {

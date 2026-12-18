@@ -59,6 +59,8 @@ import {
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
+import { RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -150,6 +152,11 @@ export interface SqlBackendOptions {
    * issues no DDL, and the tables must already be what provisioning would have built.
    */
   ensureSchema?: boolean;
+  /**
+   * The most parameters one statement may bind (default: no limit beyond the batch size). A multi-row
+   * write or delete is split to stay within it: SQLite's limit is 32,766, D1's 100.
+   */
+  maxParams?: number;
   /** Capabilities that differ from a database server's (an embedded engine's `sharedStore: false`). */
   capabilities?: Partial<Capabilities>;
 }
@@ -198,6 +205,7 @@ export class SqlBackend
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
   private readonly ensureSchema: boolean;
+  private readonly maxParams: number;
   private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
@@ -214,6 +222,7 @@ export class SqlBackend
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
     this.ensureSchema = options.ensureSchema ?? true;
+    this.maxParams = options.maxParams ?? Number.POSITIVE_INFINITY;
     this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
@@ -730,8 +739,10 @@ export class SqlBackend
         this.indexes.delete(op.model);
         break;
       case "addField":
-        if (fields && !fields.some((field) => field.name === op.field)) {
-          this.schemas.set(op.model, [...fields, { name: op.field, type: op.type }]);
+        // A model this backend has no declaration for still gets the column: without it, reads would
+        // skip the new column and a fill written into it would look absent.
+        if (!fields?.some((field) => field.name === op.field)) {
+          this.schemas.set(op.model, [...(fields ?? []), { name: op.field, type: op.type }]);
         }
         break;
       case "dropField":
@@ -961,7 +972,7 @@ export class SqlBackend
     if (candidates.length === 0) return 0;
     const run = async (exec: SqlExecutor): Promise<PersistedChange[]> => {
       const locked: JsonObject[] = [];
-      for (const chunk of chunked(candidates, MAX_BATCH_ROWS)) {
+      for (const chunk of chunked(candidates, this.rowsPer(1))) {
         const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk);
         for (const row of rows) locked.push(this.decodeRow(model, row));
       }
@@ -980,6 +991,11 @@ export class SqlBackend
     }
     for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     return written.length;
+  }
+
+  /** Rows per multi-row statement that binds `perRow` parameters a row, within `maxParams`. */
+  private rowsPer(perRow: number): number {
+    return Math.max(1, Math.min(MAX_BATCH_ROWS, Math.floor(this.maxParams / Math.max(1, perRow))));
   }
 
   /**
@@ -1009,7 +1025,7 @@ export class SqlBackend
     const kept: PersistedChange[] = [];
     for (const [model, changes] of groupByModel(inserts)) {
       const existing = new Set<string>();
-      for (const chunk of chunked(changes, MAX_BATCH_ROWS)) {
+      for (const chunk of chunked(changes, this.rowsPer(1))) {
         const uuids = chunk.map((change) => String(change.record.uuid));
         const rows = await exec.run(
           this.dialect.finalize(`SELECT ${this.dialect.column("uuid")} AS uuid FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`),
@@ -1023,7 +1039,7 @@ export class SqlBackend
         return false;
       });
       const columns = this.columns(model);
-      for (const chunk of chunked(fresh, MAX_BATCH_ROWS)) {
+      for (const chunk of chunked(fresh, this.rowsPer(columns.length))) {
         const params = chunk.flatMap((change) => this.encodeRow(model, change.record));
         const sql =
           this.dialect.name === "mysql"
@@ -1050,7 +1066,7 @@ export class SqlBackend
       for (const [model, changes] of groupByModel(saved)) {
         const columns = this.columns(model);
         for (const { updateColumns, items } of this.bucketByDirtyColumns(model, changes)) {
-          for (const chunk of chunked(items, MAX_BATCH_ROWS)) {
+          for (const chunk of chunked(items, this.rowsPer(columns.length))) {
             if (this.dialect.name === "mysql") {
               await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
@@ -1061,7 +1077,7 @@ export class SqlBackend
         }
       }
       for (const [model, changes] of groupByModel(removed)) {
-        for (const chunk of chunked(changes, MAX_BATCH_ROWS)) {
+        for (const chunk of chunked(changes, this.rowsPer(1))) {
           await exec.run(this.dialect.deleteMany(model, chunk.length), chunk.map((c) => String(c.record.uuid)));
         }
       }
@@ -1374,7 +1390,7 @@ export class SqlBackend
    * without collations), and pg-mem's dialect binds a placeholder per value. Shorter lists never ask.
    */
   private async readDialect(where: ExpressionNode): Promise<SqlDialect> {
-    if (!this.dialect.anyOf || longestList(where) <= INLINE_LIST_MAX) return this.dialect;
+    if (!this.dialect.anyOf || longestList(where) <= (this.dialect.inlineListMax ?? INLINE_LIST_MAX)) return this.dialect;
     return this.alterDialect();
   }
 
@@ -1408,6 +1424,19 @@ export class SqlBackend
   }
 
   /**
+   * A SQLite table still in the layout of 3.0.0-rc.3 and earlier: the whole record as JSON in `data`
+   * beside `uuid`. Read or written as columns it would look empty and take writes no earlier build sees,
+   * so it is refused until it is converted (`sqliteColumnsMigration`).
+   */
+  private async refuseBlobLayout(model: string): Promise<void> {
+    const probe = this.dialect.columnsQuery(model);
+    const columns = new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.column_name)));
+    if (columns.size !== 2 || !columns.has("uuid") || !columns.has("data")) return;
+    if (this.fields(model).some((field) => field.name === "data")) return; // a model with a `data` field and nothing else
+    throw new SqliteBlobLayoutError(model);
+  }
+
+  /**
    * Whether the server's own partial indexes (`CREATE INDEX … WHERE`) can be trusted, asked once: on
    * Postgres, yes. pg-mem builds one, but then answers a query on its columns from it — missing every
    * row its predicate leaves out — so a partial unique index there keys its parts instead (`keyed`,
@@ -1415,6 +1444,7 @@ export class SqlBackend
    * which is how it is told apart. MySQL has no partial indexes at all.
    */
   private nativePartialIndexes(): Promise<boolean> {
+    if (this.dialect.name === "sqlite") return Promise.resolve(true);
     if (this.dialect.name !== "postgres") return Promise.resolve(false);
     this.nativePartial ??= this.exec.run("SELECT 1 FROM pg_indexes LIMIT 1", []).then(
       () => true,
@@ -1446,7 +1476,11 @@ export class SqlBackend
    * one whose predicate has no SQL form is refused rather than built whole.
    */
   private async provision(model: string): Promise<void> {
-    if (!this.ensureSchema) return; // the application's migrations own the schema
+    if (this.dialect.name === "sqlite") await this.refuseBlobLayout(model);
+    // The application's migrations own the schema, except the runner's own journal and lease tables,
+    // which no application migration creates. A migration's createModel and addIndex lower to DDL of
+    // their own (`lowerToSql`), so `migrate()` still builds what it is asked to.
+    if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) return;
     const fields = this.fields(model);
     // Introspect first: create the table when absent, otherwise add any declared column the existing
     // table is missing. Only ever adds columns; dropping/renaming is a migration.
@@ -1574,9 +1608,10 @@ export class SqlBackend
         // Past `INLINE_LIST_MAX` values a placeholder per value would overflow Postgres' 16-bit parameter
         // count (32,767 records), so the freed uuids and a single column's keys bind as one array each
         // (`SqlDialect.anyOf`), and a compound key's tuples go in chunks of under 30,000 parameters.
-        const big = freedList.length > INLINE_LIST_MAX || tuples.length > INLINE_LIST_MAX;
+        const listMax = this.dialect.inlineListMax ?? INLINE_LIST_MAX;
+        const big = freedList.length > listMax || tuples.length > listMax;
         const d = big && this.dialect.anyOf ? await this.alterDialect() : this.dialect;
-        const freedAny = d.anyOf && freedList.length > INLINE_LIST_MAX ? d.anyOf("uuid", freedList) : null;
+        const freedAny = d.anyOf && freedList.length > listMax ? d.anyOf("uuid", freedList) : null;
         // `NOT (… IN …)`, the same where uuid is never NULL: pg-mem crashes on `uuid NOT IN (…)` when it
         // plans it through the primary key and the rest matches nothing (a key no index serves).
         const notIn = freedAny
@@ -1588,7 +1623,7 @@ export class SqlBackend
           const params = keyParams(batch);
           if (fields.length === 1) {
             const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
-            if (d.anyOf && batch.length > INLINE_LIST_MAX && params.every((v) => typeof v === "string" || typeof v === "number")) {
+            if (d.anyOf && batch.length > listMax && params.every((v) => typeof v === "string" || typeof v === "number")) {
               const any = d.anyOf(keyColumn(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
               return { sql: any.sql, params: any.params };
             }
@@ -1631,7 +1666,12 @@ export class SqlBackend
       out[f.name] = decodeValue(f.type, value);
     }
     const extra = row[OVERFLOW_COLUMN];
-    if (extra != null) Object.assign(out, typeof extra === "string" ? (JSON.parse(extra) as JsonObject) : (extra as JsonObject));
+    if (extra != null) {
+      // A field written before it was declared stays in the overflow when its column is added, and a
+      // save writes only the columns it changed: where the column holds a value, it is the current one.
+      const overflow = typeof extra === "string" ? (JSON.parse(extra) as JsonObject) : (extra as JsonObject);
+      for (const [key, value] of Object.entries(overflow)) if (!(key in out)) out[key] = value;
+    }
     return out;
   }
 
@@ -1644,7 +1684,10 @@ export class SqlBackend
   }
 
   private pagingClause(plan: QueryPlan): string {
-    const limit = plan.paging.end !== undefined ? plan.paging.end - plan.paging.start : null;
+    const { start, end } = plan.paging;
+    // An inverted window (end before start) is empty: never hand the dialect a negative LIMIT, which
+    // SQLite reads as "no limit". Non-numeric bounds fall through to the dialect's own check.
+    const limit = end !== undefined ? (end < start ? 0 : end - start) : null;
     return this.dialect.paging(limit, plan.paging.start);
   }
 
@@ -1906,5 +1949,21 @@ function withoutValueExpressions(node: ExpressionNode): ExpressionNode {
       return { ...node, expressions: node.expressions.map(withoutValueExpressions) };
     default:
       return { type: "all" };
+  }
+}
+
+/**
+ * A SQLite table in the blob layout of 3.0.0-rc.3 and earlier (`uuid`, `data` JSON), refused until it is
+ * converted to columns: `orm.migrate([sqliteColumnsMigration()])`, or the SQL `sqliteColumnsSql()` prints
+ * for a schema the application's own migrations own. See docs/sqlite.md.
+ */
+export class SqliteBlobLayoutError extends ObjectRepositoryError {
+  constructor(readonly model: string) {
+    super(
+      `The SQLite table "${model}" is in the blob layout of object-repository 3.0.0-rc.3 and earlier (uuid, data). ` +
+        "Convert it to columns before using it: orm.migrate([sqliteColumnsMigration()]), or the SQL sqliteColumnsSql() prints for your own migrations (docs/sqlite.md).",
+      "SQLITE_BLOB_LAYOUT"
+    );
+    this.name = "SqliteBlobLayoutError";
   }
 }

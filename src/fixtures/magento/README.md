@@ -69,8 +69,6 @@ Cases labelled **GAP** in `app.test.ts` pin the workaround that works. See also
 - **Case-insensitive unique keys and Unicode folding.** Customer email per website and `request_path` rely on
   `utf8_general_ci`, so the port uses normalized shadow columns. Search folds ASCII only.
 - **Integers beyond 2^53.** These are stored as padded strings.
-- **Zoned `dateToString` on SQLite.** On SQLite, store-timezone reports use a `switchExpr` over the zone's DST
-  transitions, as Magento itself writes them.
 - **Decimal money.** `float()` shows artifacts such as `1.1 × 3 = 3.3000000000000003`. Integer
   ten-thousandths are exact.
 - **Row locks.** `inc()` is atomic, but there is no SELECT … FOR UPDATE for read-then-write inside a

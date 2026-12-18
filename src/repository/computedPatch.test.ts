@@ -142,13 +142,14 @@ describe("SQLite keeps the atomic native patch where the result is sure to fit",
     await lines.patch("1", { n: inc(1), f: div(field("a"), field("b")), label: concat(field("label"), "!") });
     await lines.patch("1", { n: add(field("n"), mul(field("a"), field("b"))) }, { where: gt("a", 0) });
     await lines.patchWhere(eq("a", 2), { n: sub(field("n"), 1) });
-    await lines.patch("1", { label: concat(field("label"), "!") }); // no ranged target: the plain native patch
-    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 3]);
+    // No ranged target: the plain native patch, which on the columnar backend is `patchMany` by uuid.
+    await lines.patch("1", { label: concat(field("label"), "!") });
+    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 4]);
 
     await lines.patch("1", { n: div(field("n"), 3) }); // 39 / 3: not sure to be an integer → read, check, write
     await lines.patch("1", { stock: inc(1) }); // a schema of its own: only a check in JS can apply it
     await lines.patch("1", { flag: cmp(field("a"), ">", 1) }); // SQLite would store 1, not true
-    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 3]);
+    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 4]);
     expect(await stored(backend)).toEqual([{ uuid: "1", n: 13, f: 2 / 3, label: "x!!", flag: true, stock: 4, meta: null }]);
   });
 });

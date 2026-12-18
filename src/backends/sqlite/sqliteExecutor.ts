@@ -32,6 +32,8 @@ function bindable(params: unknown[]): Param[] {
 export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
   let tail: Promise<unknown> = Promise.resolve();
   const exclusive = <T>(work: () => Promise<T>): Promise<T> => {
+    // A batch-only driver (D1) keeps no transaction open across an `await`: nothing to wait for.
+    if (db.batchWrite) return work();
     const run = tail.then(work, work);
     tail = run.catch(() => {});
     return run;

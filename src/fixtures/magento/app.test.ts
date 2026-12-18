@@ -1050,7 +1050,6 @@ describe("URL rewrites", () => {
     const expected: Record<string, string> = {
       reference: "UniqueConstraintError",
       SQLite: "UniqueConstraintError",
-      "SQLite (columnar)": "UniqueConstraintError",
       IndexedDB: "ConstraintError",
       "Postgres (pg-mem)": "QueryError",
       Postgres: "DatabaseError",
@@ -1479,24 +1478,25 @@ describe("Sales order queries", () => {
     return report;
   });
 
-  // GAP — the same report bucketed in the store timezone (Magento's getStoreTZOffsetQuery, DST-aware). Zoned
-  // dateToString works on the reference, IndexedDB, Postgres, MySQL and Mongo but SQLite throws (documented:
-  // strftime has no IANA zones). Pinned on SQLite directly; Europe/Berlin moves the 23:30Z orders to the next day.
-  it("GAP zoned report buckets: SQLite rejects dateToString(…, tz); the reference buckets by local day", async () => {
+  // SUPPORTED — the same report bucketed in the store timezone (Magento's getStoreTZOffsetQuery, DST-aware).
+  // dateToString with a zone: Europe/Berlin moves the 23:30Z orders to the next day. SQLite's strftime has no
+  // IANA zones, so it groups these in memory instead.
+  it("SUPPORTED zoned report buckets: SQLite buckets dateToString(…, tz) by local day, as the reference does", async () => {
     const run = async (backend: Backend) => {
       const { m } = await boot(backend, salesModels);
       await seedOrders(m);
       const groups = await m.order.all().groupByExpr(dateToString(field("created_at"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ n: a.count() }));
       return groups.map((g) => [g.key, g.n]).sort();
     };
-    expect(await run(engines.reference())).toEqual([
+    const expected = [
       ["2026-11-02", 2],
       ["2026-11-04", 3],
       ["2026-11-05", 1],
       ["2026-11-06", 1]
-    ]);
+    ];
+    expect(await run(engines.reference())).toEqual(expected);
     const sqlite = await engines.list.find((e) => e.name === "SQLite")!.open();
-    await expect(run(sqlite!)).rejects.toThrow(/SQLite can't format a date in timezone/);
+    expect(await run(sqlite!)).toEqual(expected);
   });
 
   // SUPPORTED — sales_order ⇄ sales_order_item as ORM relations (besides order_id): eager-loaded items (batched,
