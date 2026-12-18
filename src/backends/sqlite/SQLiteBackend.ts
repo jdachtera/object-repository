@@ -42,7 +42,7 @@ export interface SqliteBackendOptions {
   /**
    * Create tables, columns and indexes on first use (default `true`). Set `false` when your migrations
    * own the schema (wrangler's for D1): registration then issues no DDL, and each table must already be
-   * what provisioning would build. `schemaStatements` (`object-repository/sqlite`) prints it.
+   * what provisioning would build.
    */
   ensureSchema?: boolean;
   /** See `SqlBackendOptions.uniquePreCheck`. */
@@ -54,6 +54,13 @@ export interface SqliteBackendOptions {
    * D1's 100). Multi-row writes are split to stay within it; IN lists bind as one JSON parameter.
    */
   maxParams?: number;
+  /**
+   * Convert each table still in the blob layout of 3.0.0-rc.3 and earlier (`uuid`, `data`) to columns
+   * when its model is first provisioned: one transaction per table (one batch on D1). Off by default,
+   * and such a table is refused with `SqliteBlobLayoutError`. For a schema your own migrations own,
+   * `sqliteColumnsSql` prints the same conversion. See docs/sqlite.md.
+   */
+  convertBlobTables?: boolean;
 }
 
 /**
@@ -67,7 +74,7 @@ export interface SqliteBackendOptions {
  * and commits them as one `persist()`.
  *
  * A table still in the blob layout of 3.0.0-rc.3 and earlier (`uuid`, `data`) is refused until it is
- * converted: see `sqliteColumnsMigration` and docs/sqlite.md.
+ * converted: see `convertBlobTables`, `sqliteColumnsSql` and docs/sqlite.md.
  */
 export class SQLiteBackend extends SqlBackend {
   constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {

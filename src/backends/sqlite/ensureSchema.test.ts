@@ -66,7 +66,7 @@ describe("ensureSchema: false", () => {
       raw.exec(`INSERT INTO "Acct" VALUES ('a1', '{"uuid":"a1","email":"a@x"}')`);
       const orm = new RepositoryManager({ backend: new SQLiteBackend(nodeDb(raw), { ensureSchema }), onProvisionError: () => {} });
       const accts = orm.define({ name: "Acct", properties: { email: text() } });
-      await expect(accts.all().list()).rejects.toThrow(/blob layout.*sqliteColumnsMigration/);
+      await expect(accts.all().list()).rejects.toThrow(/blob layout.*convertBlobTables.*sqliteColumnsSql/);
       accts.save(accts.createInstance({ email: "b@x" }));
       await expect(accts.persist()).rejects.toMatchObject({ code: "SQLITE_BLOB_LAYOUT", model: "Acct" });
       expect(raw.prepare(`SELECT count(*) AS n FROM "Acct"`).get()).toEqual({ n: 1 }); // nothing written

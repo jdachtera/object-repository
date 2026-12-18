@@ -36,6 +36,7 @@ import type {
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
+import { blobConversionStatements } from "../sqlite/blobLayout.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
@@ -159,6 +160,12 @@ export interface SqlBackendOptions {
   maxParams?: number;
   /** Capabilities that differ from a database server's (an embedded engine's `sharedStore: false`). */
   capabilities?: Partial<Capabilities>;
+  /**
+   * SQLite only: convert a table still in the layout of 3.0.0-rc.3 and earlier (the record as JSON in
+   * `data`) to columns when its model is provisioned, in one transaction. Off by default: such a table is
+   * refused (`SqliteBlobLayoutError`) until it is converted, here or by `sqliteColumnsSql`'s statements.
+   */
+  convertBlobTables?: boolean;
 }
 
 /** A query answered in memory over rows read from the store (see `SqlBackendOptions.onScan`). */
@@ -205,6 +212,7 @@ export class SqlBackend
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
   private readonly ensureSchema: boolean;
+  private readonly convertBlobTables: boolean;
   private readonly maxParams: number;
   private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
@@ -222,6 +230,7 @@ export class SqlBackend
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
     this.ensureSchema = options.ensureSchema ?? true;
+    this.convertBlobTables = options.convertBlobTables ?? false;
     this.maxParams = options.maxParams ?? Number.POSITIVE_INFINITY;
     this.onScan = options.onScan;
     this.capabilities = {
@@ -1426,14 +1435,26 @@ export class SqlBackend
   /**
    * A SQLite table still in the layout of 3.0.0-rc.3 and earlier: the whole record as JSON in `data`
    * beside `uuid`. Read or written as columns it would look empty and take writes no earlier build sees,
-   * so it is refused until it is converted (`sqliteColumnsMigration`).
+   * so it is refused until it is converted — here, with `convertBlobTables`, or by `sqliteColumnsSql`.
    */
-  private async refuseBlobLayout(model: string): Promise<void> {
+  private async blobLayout(model: string): Promise<void> {
+    if (!(await this.isBlobLayout(model, this.exec))) return;
+    if (!this.convertBlobTables) throw new SqliteBlobLayoutError(model);
+    const statements = blobConversionStatements(model, this.fields(model));
+    const convert = async (exec: SqlExecutor): Promise<void> => {
+      // Another process may have converted it since: the check runs again inside the transaction.
+      if (!(await this.isBlobLayout(model, exec))) return;
+      for (const sql of statements) await exec.run(sql, []);
+    };
+    if (this.exec.transaction) await this.exec.transaction(convert);
+    else await convert(this.exec);
+  }
+
+  private async isBlobLayout(model: string, exec: SqlExecutor): Promise<boolean> {
     const probe = this.dialect.columnsQuery(model);
-    const columns = new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.column_name)));
-    if (columns.size !== 2 || !columns.has("uuid") || !columns.has("data")) return;
-    if (this.fields(model).some((field) => field.name === "data")) return; // a model with a `data` field and nothing else
-    throw new SqliteBlobLayoutError(model);
+    const columns = new Set((await exec.run(probe.sql, probe.params)).map((row) => String(row.column_name)));
+    if (columns.size !== 2 || !columns.has("uuid") || !columns.has("data")) return false;
+    return !this.fields(model).some((field) => field.name === "data"); // a model with a `data` field and nothing else
   }
 
   /**
@@ -1476,7 +1497,7 @@ export class SqlBackend
    * one whose predicate has no SQL form is refused rather than built whole.
    */
   private async provision(model: string): Promise<void> {
-    if (this.dialect.name === "sqlite") await this.refuseBlobLayout(model);
+    if (this.dialect.name === "sqlite") await this.blobLayout(model);
     // The application's migrations own the schema, except the runner's own journal and lease tables,
     // which no application migration creates. A migration's createModel and addIndex lower to DDL of
     // their own (`lowerToSql`), so `migrate()` still builds what it is asked to.
@@ -1961,7 +1982,8 @@ export class SqliteBlobLayoutError extends ObjectRepositoryError {
   constructor(readonly model: string) {
     super(
       `The SQLite table "${model}" is in the blob layout of object-repository 3.0.0-rc.3 and earlier (uuid, data). ` +
-        "Convert it to columns before using it: orm.migrate([sqliteColumnsMigration()]), or the SQL sqliteColumnsSql() prints for your own migrations (docs/sqlite.md).",
+        "Convert it to columns before using it: open the backend with { convertBlobTables: true }, or run the SQL " +
+          "sqliteColumnsSql() prints in your own migrations (docs/sqlite.md).",
       "SQLITE_BLOB_LAYOUT"
     );
     this.name = "SqliteBlobLayoutError";

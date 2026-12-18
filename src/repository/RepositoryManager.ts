@@ -786,11 +786,10 @@ export class RepositoryManager {
   }
 
   /**
-   * Fill in what the runner needs from this manager: the declared schema versions, and every defined
-   * model's field/index layout — without which a generic rewrite through a schema-aware backend would
-   * refuse (it can't write a columnar table whose columns it hasn't been told about).
+   * Every defined model's stored layout: its fields as the backend stores them (name and stored type)
+   * and its indexes. What `migrate()` hands the runner, and what `sqliteColumnsSql` takes.
    */
-  private runnerOptions(options: MigrateOptions): RunnerOptions {
+  layouts(): Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> {
     const models: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> = {};
     for (const [name, def] of this.defs) {
       models[name] = {
@@ -798,6 +797,16 @@ export class RepositoryManager {
         indexes: indexSpecs(def.properties, def.indexes)
       };
     }
+    return models;
+  }
+
+  /**
+   * Fill in what the runner needs from this manager: the declared schema versions, and every defined
+   * model's field/index layout — without which a generic rewrite through a schema-aware backend would
+   * refuse (it can't write a columnar table whose columns it hasn't been told about).
+   */
+  private runnerOptions(options: MigrateOptions): RunnerOptions {
+    const models = this.layouts();
     return {
       ctx: this.ctx,
       ...(this.schema ? { schemaVersion: this.schema.schemaVersion } : {}),
