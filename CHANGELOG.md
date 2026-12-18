@@ -10,6 +10,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 - `createFetchHandler(adapter)`: the HTTP server as a WHATWG `(Request) => Promise<Response>` handler,
   for Cloudflare Workers, Deno and Bun. Same protocol and options as `createRequestListener`.
+- SQLite/D1: `convertBlobTables`, `sqliteColumnsSql()` and `sqliteLibraryModels` to convert an earlier
+  database to columns; `maxParams` (D1's 100-parameter cap is the `D1Backend` default).
+- `orm.layouts()`: every defined model's stored fields and indexes.
 - A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
   `orm.plan`, `orm.rollback`) with expand/contract phases, rename windows, a lease, resumable phases and
   schema-version negotiation. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
@@ -67,6 +70,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   run.
 - Postgres: text columns `COLLATE "C"`, catalog lookups in `current_schema()`.
 - MySQL: `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text.
+- SQLite/D1 run on the columnar SQL backend shared with Postgres and MySQL: a column per scalar field,
+  `_extra` for the rest, column indexes named `<model>_<index>`, writes scoped to the changed columns.
+  A table in the earlier `(uuid, data)` layout is refused (`SqliteBlobLayoutError`) until it is
+  converted with `convertBlobTables: true` or `sqliteColumnsSql()` ([docs/sqlite.md](docs/sqlite.md)).
 - SQLite/D1: unique violations throw `UniqueConstraintError`; native writes emit change events.
 - Mongo: writes wait for index builds; multi-record persist is all or nothing; TTL indexes expire;
   unique indexes ignore missing keys and refuse arrays.
@@ -90,6 +97,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- SQL: a field's column wins over a stale copy of it in `_extra`, and `addField` on a model the backend
+  has no declaration for is read back.
 - A migration that drops a unique index and adds one of the same name without `unique` was refused on
   Mongo: the runner registered the model with the index layout after the whole migration, so the later
   index was built before the step that adds the unique one. Each step now registers the indexes as they

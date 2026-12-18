@@ -16,8 +16,8 @@ calls on the same transport.
 
 Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides under `docs/`.
 
-- Storage: in-memory, IndexedDB, SQLite/D1, Postgres and MySQL (columnar), Mongo; unique, partial and
-  TTL indexes; per-call timeout and retry.
+- Storage: in-memory, IndexedDB, SQLite/D1, Postgres and MySQL (columnar, one compiler), Mongo;
+  unique, partial and TTL indexes; per-call timeout and retry.
 - Queries: push-down with the in-memory reference as fallback, aggregates, windows, keyset paging,
   batched relation loading, soft deletes, `orm.raw()`, a Mongo compatibility facade.
 - Writes: dirty tracking, `create` with `onConflict`, conditional and computed `patch`/`patchWhere`/`upsert`, scoped
@@ -70,8 +70,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Single-query relation filters (M).** A to-one relation filter resolves the target predicate
       with a second query; a correlated `EXISTS` (or a `JOIN`) needs cross-model resolution in the
       SQL compiler.
-- [ ] **SQLite onto the columnar layout (M).** SQLite/D1 still store one JSON blob per record, so
-      dirty tracking can't scope writes and indexes are expression indexes.
 - [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md §4](CLOUD_DATABASES.md#4-works-with-small-changes)): a Mongo
       option to drop the `$type` partial filter on unique indexes (DocumentDB, Firestore), a
       Turso/libSQL preset, a `transactionalDdl` override (CockroachDB), a PlanetScale executor, a

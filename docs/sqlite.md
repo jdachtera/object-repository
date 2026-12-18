@@ -1,0 +1,108 @@
+# SQLite and D1
+
+`SQLiteBackend` (`node:sqlite`, `better-sqlite3`) and `D1Backend` (Cloudflare D1) store each model as a
+table with one typed column per scalar field. Values the model doesn't declare go in an `_extra` JSON
+column. Postgres and MySQL use the same layout and the same compiler (`SqlBackend`), so filters, sorts,
+aggregates and indexes work on real columns. A save writes only the columns it changed.
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { SQLiteBackend, D1Backend } from "object-repository/sqlite";
+
+const orm = new RepositoryManager({ backend: new SQLiteBackend(new DatabaseSync("app.db")) });
+// On Workers:
+const orm = new RepositoryManager({ backend: new D1Backend(env.DB) });
+```
+
+SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qualify.
+
+## Layout
+
+| Stored type                     | Column                                                  |
+| ------------------------------- | ------------------------------------------------------- |
+| `text`                          | `TEXT`                                                  |
+| `integer`, `date` (epoch ms)    | `INTEGER`                                               |
+| `float`                         | `REAL`                                                  |
+| `boolean`                       | `INTEGER` (1/0)                                         |
+| `json`                          | `TEXT`: the JSON text the `json()` codec produced       |
+| `array`, `embedded`, `scalar`   | `TEXT`: the value JSON-encoded                          |
+
+`NULL` means absent: a stored `null` in a non-`nullable()` scalar reads back as missing.
+
+Indexes are column indexes named `<model>_<index>`. A unique index over a path into an `embedded()`
+field is built on the JSON value at that path. A partial unique index's predicate becomes the index's
+`WHERE`. An `exists()` predicate has no index form and is refused, as on MySQL.
+
+## Options
+
+- `ensureSchema` (default `true`): create tables, columns and indexes on first use. Set it to `false` when
+  your own migrations own the schema (a wrangler `migrations/d1` folder). The library still creates its
+  own journal and lease tables (`_object_repository_*`).
+- `maxParams`: the most parameters one statement may bind. The default is 32,766 on SQLite and 100 on
+  D1. Multi-row writes are split to stay within it, and `IN` lists bind as one JSON parameter.
+- `convertBlobTables` (default `false`): see [Converting a 3.0.0-rc.3 database](#converting-a-300-rc3-database).
+- `uniquePreCheck`, `onScan`: as on `SqlBackend`.
+
+## Transactions
+
+There is one connection. Statements take turns, and a `persist()` is one `BEGIN IMMEDIATE … COMMIT`
+(one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
+commits them in one `persist()`. That's why `patch`, `patchWhere`, `upsert` and `create` are refused
+inside a transaction callback.
+
+## What runs in memory
+
+Everything compiles to SQL except:
+
+- A date part or `dateToString` with an IANA timezone. SQLite's `strftime` has no zones, so the rows are
+  filtered or grouped in memory, with the same results as elsewhere.
+- Filters that can't be compiled whole. Their compilable part narrows the read, and the rest runs over
+  those rows. `onScan` reports these.
+
+Text matching (`includesText`, `startsWith`, `endsWith`) compares exactly, like the in-memory
+reference. It doesn't use SQLite's `LIKE`, which folds ASCII case.
+
+## Converting a 3.0.0-rc.3 database
+
+3.0.0-rc.3 and earlier stored a whole record as JSON in a `data` column, so each table was
+`(uuid, data)`. This release refuses such a table with `SqliteBlobLayoutError` (code
+`SQLITE_BLOB_LAYOUT`) and writes nothing to it. Reading it as columns would find it empty, and writes
+would land where an older build doesn't look. Convert it once, in one of two ways.
+
+**On provisioning.** Open the backend with `convertBlobTables: true`:
+
+```ts
+const backend = new SQLiteBackend(db, { convertBlobTables: true }); // or new D1Backend(env.DB, { … })
+```
+
+Each blob table is converted the first time its model is provisioned. One transaction per table (one
+batch on D1) does the work:
+
+1. Rename the table aside; its old expression indexes go with it.
+2. Create the new table.
+3. Copy every row: declared fields into their columns, the rest into `_extra`.
+4. Drop the old table.
+
+Provisioning then builds the indexes. If the copy fails, the table stays as it was. Every process can
+set the option: the check runs again inside the transaction, so a table that is already converted is
+left alone. The migration journal and lease tables are converted too, and applied migrations stay
+applied.
+
+**As SQL, for a schema you own** (`ensureSchema: false`, wrangler migrations):
+
+```ts
+import { sqliteColumnsSql, sqliteLibraryModels } from "object-repository/sqlite";
+
+defineModels(orm); // your define() calls
+writeFileSync("migrations/d1/0042_columns.sql", sqliteColumnsSql({ ...orm.layouts(), ...sqliteLibraryModels }));
+```
+
+`orm.layouts()` gives every defined model's fields and indexes. Add `sqliteLibraryModels` if the
+database has the journal tables, which it does if `migrate()` ever ran. Add tables that have no declared
+fields, such as sync bookkeeping, as `{ fields: [] }`. Every table you name must still be in the blob
+layout. Run the script once, in one transaction: a wrangler migration file is one, so don't add
+`BEGIN`/`COMMIT` there. An index over a path into a `json()`, array or scalar column is left out, as
+`createModel` leaves it out.
+
+Run the data checks in [UPGRADING.md](UPGRADING.md#sqlite-and-d1) before converting: they read the
+`data` column.

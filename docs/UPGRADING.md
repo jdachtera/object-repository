@@ -79,13 +79,24 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
 
 ## SQLite and D1
 
+- **Tables are columnar** ([sqlite.md](sqlite.md)): a column per scalar field and an `_extra` JSON
+  column, as on Postgres and MySQL. A table in the earlier layout (`uuid`, `data`), from 2.x or
+  3.0.0-rc.3, is refused with `SqliteBlobLayoutError` until it is converted. Open the backend with
+  `convertBlobTables: true`, or run the SQL `sqliteColumnsSql()` prints in your own migrations
+  ([sqlite.md](sqlite.md#converting-a-300-rc3-database)). Run the checks below first: they read `data`.
+- Indexes are named `<model>_<index>` (they were `<model>_<index>_idx`). With `ensureSchema: false`,
+  rename yours, or let `sqliteColumnsSql()` rebuild them.
+- A stored `null` in a scalar field that isn't `nullable()` reads back as absent, as on Postgres and MySQL.
+- A partial unique index with an `exists()` predicate is refused, as on MySQL.
+- A date part or `dateToString` with an IANA timezone is answered in memory instead of refused.
 - A unique violation throws `UniqueConstraintError` (not `SQLITE_CONSTRAINT`).
 - `patch`, `patchWhere` and `upsert` use `RETURNING` (SQLite 3.35+). A custom `SqliteDatabase` driver
   must run `all()` on `UPDATE … RETURNING` / `INSERT … RETURNING`.
 - `push`/`addToSet`/`pull` store a JSON array and keep element types. Rows a 2.x build wrote hold a JSON
   string, or string elements for objects and arrays and `1`/`0` for booleans: rewrite those fields with a
   `set` of the parsed array.
-- Rows that no longer validate read but can't be saved until fixed. To find them:
+- Rows that no longer validate read but can't be saved until fixed. To find them, before converting
+  (these read the `data` column):
 
   ```sql
   -- integer() out of the safe range

@@ -262,9 +262,12 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 (in-memory, SQLite/D1, Postgres and MySQL) and throw on IndexedDB and Mongo; use `save` or `upsert` there. Unique violations
 surface as `UniqueConstraintError`, exported from the core entry.
 
+SQLite and D1 store a column per scalar field, as Postgres and MySQL do ([docs/sqlite.md](docs/sqlite.md)).
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your
-own migrations own the schema. Name unique indexes `<model>_<index>_idx` so violations still map to
-`UniqueConstraintError`.
+own migrations own the schema. Build the tables as provisioning would, with indexes named
+`<model>_<index>`, so violations still map to `UniqueConstraintError`. A database written by
+3.0.0-rc.3 or earlier must be converted first: `convertBlobTables: true`, or the SQL `sqliteColumnsSql()`
+prints.
 
 ### Moving data between stores
 
