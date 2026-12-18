@@ -29,8 +29,16 @@ export interface MySqlConnection {
  * mysql2's text-protocol parser reads some DOUBLEs one unit in the last place off: the server sends
  * `911.3604573597045`, and the row holds 911.3604573597044. JavaScript's own `Number()` parses the same
  * text exactly, so DOUBLE and FLOAT columns are read through it. DECIMAL is left as mysql2 returns it.
+ * A BIGINT past 2^53 (a `bigint()` column) mysql2 rounds to the nearest double: it is read as its digits
+ * instead, and as a number where that is exact.
  */
 const exactFloats = (field: { type: string; string(): string | null }, next: () => unknown): unknown => {
+  if (field.type === "LONGLONG") {
+    const text = field.string();
+    if (text === null) return null;
+    const number = Number(text);
+    return Number.isSafeInteger(number) ? number : text;
+  }
   if (field.type !== "DOUBLE" && field.type !== "FLOAT") return next();
   const text = field.string();
   return text === null ? null : Number(text);

@@ -15,6 +15,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - `orm.layouts()`: every defined model's stored fields and indexes.
 - Value functions `lower`, `upper` (ASCII case folding) and `toNumber`, `toInt` (strict text-to-number
   casts), on every engine; pushed down where the engine computes the same result.
+- `bigint()`: signed 64-bit integers as JS `bigint`s, stored natively (`BIGINT` on Postgres/MySQL,
+  `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
+  `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
+  sorts in numeric order. `integer` → `bigint` is a widening retype.
 - `sort()` takes a computed value (`sort(lower(field("name")))`) and `{ descending, nulls: "first" | "last" }`;
   keyset `page()` follows both. SQL orders by a value that is text or a number on every row (otherwise in
   memory), Mongo through an aggregation.

@@ -8,7 +8,9 @@ import {
   type RelationConfig
 } from "./RelationProperty.ts";
 import { ComputedProperty } from "./ComputedProperty.ts";
+import { bigintKey, bigintKeyOf, bigintOfKey } from "../core/bigint.ts";
 import {
+  bigintSchema,
   stringSchema,
   numberSchema,
   integerSchema,
@@ -76,10 +78,40 @@ export interface NumberOptions extends ScalarOptions<number> {
   schema?: StandardSchemaV1<unknown, number>;
 }
 
+export interface BigintOptions extends ScalarOptions<bigint> {
+  schema?: StandardSchemaV1<unknown, bigint>;
+}
+
+const bigintCodec: Codec<bigint, string> = {
+  encode: (value) => bigintKey(value),
+  decode: (stored) => bigintOfKey(bigintKeyOf(stored)!)
+};
+
+/**
+ * A signed 64-bit integer (snowflake ids, external ids, counters past 2^53), read and written as a JS
+ * `bigint`; a safe-integer number is accepted on write. Stored natively: `BIGINT` on Postgres and MySQL,
+ * `INTEGER` on SQLite, `NumberLong` on Mongo; IndexedDB and the in-memory store keep a key that sorts in
+ * numeric order (`core/bigint.ts`). Filters, sorts, unique keys and keyset paging compare exactly, and
+ * `inc` adds exactly.
+ */
+export function bigint(options: BigintOptions = {}): ScalarProperty<bigint, string> {
+  return new ScalarProperty({
+    schema: options.schema ?? bigintSchema(),
+    codec: bigintCodec,
+    unique: options.unique,
+    index: options.index,
+    required: options.required,
+    default: options.default,
+    deprecatedSince: options.deprecatedSince,
+    mirrors: options.mirrors,
+    type: "bigint"
+  });
+}
+
 /**
  * A whole-number column (`bigint` on the SQL stores). Holds a safe integer, |n| ≤ 2^53 − 1: a larger
  * one is refused on every engine, by the default validator and after a custom `schema` alike — a JS
- * number past 2^53 is already rounded. A 64-bit id belongs in a zero-padded `text()` key.
+ * number past 2^53 is already rounded. A 64-bit id is a `bigint()`.
  */
 export function integer<S extends StandardSchemaV1<unknown, number>>(
   options: NumberOptions & { schema: S }

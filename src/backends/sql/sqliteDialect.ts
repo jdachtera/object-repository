@@ -35,6 +35,7 @@ const SQLITE_TYPES: Record<string, string> = {
   uuid: "TEXT",
   text: "TEXT",
   integer: "INTEGER",
+  bigint: "INTEGER", // bigint(): SQLite integers are signed 64-bit
   float: "REAL",
   boolean: "INTEGER",
   date: "INTEGER",
@@ -78,6 +79,7 @@ export const sqliteDialect: SqlDialect = {
   inlineListMax: 0,
   columnType: (type) => SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!,
   concat: (parts) => `(${parts.join(" || ")})`,
+  bigintHole: "CAST(? AS INTEGER)",
   // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
   caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).

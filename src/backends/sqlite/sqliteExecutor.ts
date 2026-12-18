@@ -1,5 +1,5 @@
 import type { SqlExecutor } from "../sql/SqlBackend.ts";
-import type { SqliteDatabase, SqliteWrite } from "./SQLiteBackend.ts";
+import type { SqliteDatabase, SqliteStatement, SqliteWrite } from "./SQLiteBackend.ts";
 
 type Param = string | number | bigint | null | Uint8Array;
 
@@ -42,7 +42,7 @@ export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
   const direct = async (sql: string, params: unknown[]): Promise<Record<string, unknown>[]> => {
     const statement = db.prepare(sql);
     const bound = bindable(params);
-    if (READS.test(sql)) return (await statement.all(...bound)) as Record<string, unknown>[];
+    if (READS.test(sql)) return exactIntegers(statement, (await readIntegers(statement).all(...bound)) as Record<string, unknown>[]);
     await statement.run(...bound);
     return [];
   };
@@ -74,4 +74,27 @@ export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
         }
       })
   };
+}
+
+/**
+ * Ask the driver for integers as bigints where it can (`node:sqlite`'s `setReadBigInts`, better-sqlite3's
+ * `safeIntegers`): `node:sqlite` refuses to read an integer past 2^53 otherwise, and better-sqlite3 rounds
+ * it — a `bigint()` column holds such values. D1 has neither and reads numbers.
+ */
+function readIntegers(statement: SqliteStatement): SqliteStatement {
+  const driver = statement as { setReadBigInts?: (on: boolean) => void; safeIntegers?: (on?: boolean) => unknown };
+  if (typeof driver.setReadBigInts === "function") driver.setReadBigInts(true);
+  else if (typeof driver.safeIntegers === "function") driver.safeIntegers(true);
+  return statement;
+}
+
+/** Rows with every bigint that a number holds exactly read back as that number; only a true 64-bit value stays one. */
+function exactIntegers(_statement: SqliteStatement, rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  for (const row of rows) {
+    for (const key in row) {
+      const value = row[key];
+      if (typeof value === "bigint" && value >= -9007199254740991n && value <= 9007199254740991n) row[key] = Number(value);
+    }
+  }
+  return rows;
 }

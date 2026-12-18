@@ -20,7 +20,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 |---|---|---|
 | Cascades on relations: removing a record leaves the records that reference it. | 8 | 1–2 weeks for `ON DELETE CASCADE / SET NULL`. |
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
-| 64-bit integers: `integer()` is exact only to 2^53. | 6 | 1–2 days for validated string ids; 1–2 weeks for `bigint()`. |
 | Exact decimals for money. | 3 | 3–5 days for scaled-integer `decimal({ scale })`; 2–3 weeks native. |
 | `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
 | Reading soft-deleted rows through `get()` and relations (queries have `includeDeleted()`). | 1 | Half a day to a day. |
@@ -47,4 +46,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Sorting by an expression and placing nulls: `sort(lower(field("name")))`, `sort("n", { nulls: "last" })`,
   keyset `page()` included.
 - Text to number: `toNumber(field("value"))`, `toInt(…)` for EAV values and custom fields.
+- 64-bit integers: `bigint()` (snowflake ids, external ids), exact in filters, sorts, unique keys, paging,
+  `inc` and `sum`/`min`/`max`. The fixtures still show the padded-text ports they were written with.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

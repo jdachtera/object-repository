@@ -17,6 +17,7 @@
 import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
+import { bigintKeyOf, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 
 /** A value that has no exact representation under the target type. */
 export class CoercionError extends ObjectRepositoryError {
@@ -44,6 +45,7 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
   if (from === to) return value;
   switch (to) {
     case "text":
+      if (isBigintKey(value as unknown)) return bigintOfKey(value as string).toString(); // its decimal digits, not the key
       if (typeof value !== "string") return stringify(value);
       // Already text, but a float an engine rendered its own way (`1e+15`, `1e-07`): the text form is
       // JavaScript's, whoever converted it — and normalising again changes nothing.
@@ -60,6 +62,12 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
       if (!Number.isSafeInteger(number)) throw new CoercionError(value, to);
       return number;
     }
+    case "bigint":
+      try {
+        return bigintKeyOf(typeof value === "string" ? value.trim() : value) ?? null;
+      } catch {
+        throw new CoercionError(value, to); // a fraction, text that isn't an integer, out of range
+      }
     case "boolean":
       return toBoolean(value);
     case "array":
@@ -89,6 +97,8 @@ export function fitsStored(value: JsonValue | undefined, type: StoredType): bool
       return typeof value === "string";
     case "integer":
       return typeof value === "number" && Number.isSafeInteger(value);
+    case "bigint":
+      return isBigintKey(value as unknown);
     case "float":
     case "date":
       return typeof value === "number" && Number.isFinite(value);
@@ -108,6 +118,11 @@ function stringify(value: JsonValue): string {
 
 function toNumber(value: JsonValue, to: StoredType): number {
   if (typeof value === "number") return value;
+  if (isBigintKey(value as unknown)) {
+    const number = Number(bigintOfKey(value as string));
+    if (Number.isSafeInteger(number)) return number;
+    throw new CoercionError(value, to); // past 2^53 a number is already rounded
+  }
   if (typeof value === "string" && value.trim() !== "") {
     const number = Number(value);
     if (Number.isFinite(number)) return number;

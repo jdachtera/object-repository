@@ -34,7 +34,7 @@ export type Phase = "expand" | "contract";
  * The ORM's stored-type tags — the same vocabulary `define` uses, mapped to native column types per
  * dialect, so a migration never hard-codes engine types.
  */
-export type StoredType = "text" | "integer" | "float" | "boolean" | "date" | "json" | "array" | "scalar";
+export type StoredType = "text" | "integer" | "bigint" | "float" | "boolean" | "date" | "json" | "array" | "scalar";
 
 /**
  * A portable per-record rewrite. Returning `null` removes the record. Receives the *stored* JSON form

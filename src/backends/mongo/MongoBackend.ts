@@ -29,6 +29,7 @@ import { parse } from "../../expressions/parse.ts";
 import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
+import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -163,8 +164,10 @@ export function objectIdIdentity(
 }
 
 /** Map a stored document to an ORM record: extract `uuid` from the key, decode FK ids, drop `_id`. */
-function fromStored(doc: Record<string, unknown>, model: string, identity: MongoIdentity): JsonObject {
+function fromStored(doc: Record<string, unknown>, model: string, identity: MongoIdentity, bigints: ReadonlySet<string> = NO_FIELDS): JsonObject {
   const record: Record<string, unknown> = { ...doc, uuid: identity.decode(doc[identity.field]) };
+  // A bigint() field holds a NumberLong (a number where the driver promotes a small one): its stored key.
+  for (const name of bigints) if (record[name] !== undefined && record[name] !== null) record[name] = bigintKeyOf(record[name]);
   if (identity.field !== "uuid") delete record[identity.field];
   delete record._id; // BSON internal: the key for _id-identity (already extracted), or Mongo's auto id
   delete record[TTL_FIELD]; // the backend's own copy of the TTL fields' dates
@@ -179,9 +182,12 @@ function fromStored(doc: Record<string, unknown>, model: string, identity: Mongo
 function toStoredFields(
   fields: Record<string, unknown>,
   model: string,
-  identity: MongoIdentity
+  identity: MongoIdentity,
+  bigints: ReadonlySet<string> = NO_FIELDS
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...fields };
+  // A bigint() field's stored key as the 64-bit integer itself (the driver writes a bigint as a NumberLong).
+  for (const name of bigints) if (isBigintKey(out[name])) out[name] = bigintOfKey(out[name] as string);
   if ("uuid" in out) {
     out[identity.field] = identity.encode(String(out.uuid));
     if (identity.field !== "uuid") delete out.uuid;
@@ -190,6 +196,24 @@ function toStoredFields(
     if (out[ref] != null) out[ref] = identity.encode(String(out[ref]));
   }
   return out;
+}
+
+const NO_FIELDS: ReadonlySet<string> = new Set();
+
+/**
+ * A `bigint()` field's stored key (`core/bigint.ts`) computed from the NumberLong a document holds, inside
+ * an aggregation: the value plus 2^63, in Decimal128 (exact), as 20 digits after U+0000. So a value
+ * expression over the field compares as the reference's does, against the keys comparands are.
+ */
+function bigintKeyExpr(stored: string): MongoExpr {
+  const digits = { $toString: { $add: [{ $toDecimal: stored }, { $toDecimal: "9223372036854775808" }] } };
+  return {
+    $cond: [
+      { $in: [{ $type: stored }, ["int", "long", "double", "decimal"]] },
+      { $let: { vars: { d: digits }, in: { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] } } },
+      null
+    ]
+  };
 }
 
 /** Every BSON type a stored value can have but `null`: what a unique index's key fields must hold. */
@@ -471,7 +495,14 @@ export class MongoBackend
   }
 
   private filter(model: string, where: ExpressionNode): MongoFilter {
-    return compileMongoFilter(where, this.identityFor(model), model);
+    return compileMongoFilter(where, this.identityFor(model), model, this.bigints(model));
+  }
+
+  /** The model's `bigint()` fields, stored as NumberLong. */
+  private bigints(model: string): ReadonlySet<string> {
+    const types = this.fieldTypes.get(model);
+    if (!types) return NO_FIELDS;
+    return new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name));
   }
 
   registeredIndexes(model: string): IndexSpec[] | undefined {
@@ -703,7 +734,7 @@ export class MongoBackend
     if (index.unique) options.unique = true;
     if (index.sparse) options.sparse = true;
     if (index.ttlSeconds !== undefined) options.expireAfterSeconds = index.ttlSeconds;
-    const where = index.where ? compilePartialFilter(index.where, identity, model, index.name) : undefined;
+    const where = index.where ? compilePartialFilter(index.where, identity, model, index.name, this.bigints(model)) : undefined;
     // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record leaving an
     // optional unique field out would be refused. Every other store (and the migration runner's check)
     // follows SQL, where a key with a null part isn't enforced. Index only documents holding a value in
@@ -729,7 +760,8 @@ export class MongoBackend
     const docs = plan.order.some((key) => key.expr || key.nulls !== undefined)
       ? await this.db.collection(plan.model).aggregate(computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity)).toArray()
       : await this.db.collection(plan.model).find(filter, options).toArray();
-    return docs.map((doc) => fromStored(doc, plan.model, identity));
+    const bigints = this.bigints(plan.model);
+    return docs.map((doc) => fromStored(doc, plan.model, identity, bigints));
   }
 
   /**
@@ -770,7 +802,7 @@ export class MongoBackend
   /** The value-expression compiler for `model`'s identity and reference fields. */
   private valuesFor(model: string): ValueVisitor<MongoExpr> {
     const identity = this.identityFor(model);
-    return mongoValues(identity, new Set(identity.references?.[model] ?? []));
+    return mongoValues(identity, new Set(identity.references?.[model] ?? []), this.bigints(model));
   }
 
   count(plan: QueryPlan, _ctx: Context): Promise<number> {
@@ -779,11 +811,12 @@ export class MongoBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     const values = this.valuesFor(plan.model);
+    const bigints = this.bigints(plan.model);
     // Each accumulator gets a positional name (`a0`, `a1`, …): the caller's names never become keys of
     // the stage, so one named `_id` (the group key) or `$x` means what it does on every other engine.
     const group = Object.fromEntries([
       ["_id", groupId(plan.groupBy, values)],
-      ...plan.aggregates.map((agg, i) => [`a${i}`, aggregateAccumulator(agg, values)] as const)
+      ...plan.aggregates.map((agg, i) => [`a${i}`, aggregateAccumulator(agg, values, bigints)] as const)
     ]);
     const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
@@ -797,6 +830,8 @@ export class MongoBackend
             const set = (result as unknown[] | undefined) ?? [];
             return [agg.name, set.filter((v) => v !== null && v !== undefined).length];
           }
+          // A sum/min/max over a bigint() field is the exact integer, as decimal digits (`AggregateResultRow`).
+          if (bigintReduction(agg, bigints)) return [agg.name, result === null || result === undefined ? "0" : bigintOfKey(bigintKeyOf(result)!).toString()];
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
           return [agg.name, Number(result ?? 0)];
         })
@@ -946,8 +981,8 @@ export class MongoBackend
     this.refuseArrayKeys(model, set, true);
     this.refuseArrayKeys(model, setOnInsert, true);
     const update: Record<string, object> = {};
-    const mappedSet = toStoredFields(set, model, this.identityFor(model));
-    const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model));
+    const mappedSet = toStoredFields(set, model, this.identityFor(model), this.bigints(model));
+    const mappedInsert = toStoredFields(setOnInsert, model, this.identityFor(model), this.bigints(model));
     // The TTL fields' date copies: from `set` on every write, from `setOnInsert` on an insert.
     const unsetCopies: Record<string, string> = {};
     for (const copy of this.copies(model)) {
@@ -1002,7 +1037,7 @@ export class MongoBackend
   private async emitWritten(model: string, filter: MongoFilter): Promise<void> {
     const docs = await this.db.collection(model).find(filter).toArray();
     for (const doc of docs) {
-      const record = fromStored(doc, model, this.identityFor(model));
+      const record = fromStored(doc, model, this.identityFor(model), this.bigints(model));
       this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
     }
   }
@@ -1041,7 +1076,9 @@ export class MongoBackend
       const identity = this.identityFor(model);
       const idField = identity.field;
       const filterField = (f: string) => (f === "uuid" ? idField : f);
-      const encodeVal = (f: string, v: unknown): unknown => (f === "uuid" ? identity.encode(String(v)) : v);
+      const bigints = this.bigints(model);
+      const encodeVal = (f: string, v: unknown): unknown =>
+        f === "uuid" ? identity.encode(String(v)) : bigints.has(f) && isBigintKey(v) ? bigintOfKey(v as string) : v;
 
       const collection = this.db.collection(model);
       for (const spec of keySets) {
@@ -1148,7 +1185,7 @@ export class MongoBackend
       // whole `bulkWrite` — every unrelated write batched with it — down. A dirty hint naming only
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
-      const stored = toStoredFields(fields, change.model, this.identityFor(change.model));
+      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.bigints(change.model));
       const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
       // The BSON date copy of each TTL field this write sets (or clears).
       for (const copy of this.copies(change.model)) {
@@ -1450,7 +1487,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
      * Whether the filter is a query's top level, where `$expr` may appear. An `$elemMatch` body (`any`)
      * and a `partialFilterExpression` refuse it: there an array comparand keeps the plain `$eq`.
      */
-    private readonly topLevel: boolean = true
+    private readonly topLevel: boolean = true,
+    /** The model's `bigint()` fields: a comparand there is a stored key, compared as the NumberLong it names. */
+    private readonly bigints: ReadonlySet<string> = NO_FIELDS
   ) {}
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
@@ -1463,6 +1502,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return property === "uuid" ? this.identity.field : property;
   }
   private val(property: string, value: JsonValue): unknown {
+    if (this.bigints.has(property) && isBigintKey(value)) return bigintOfKey(value as string);
     return property === "uuid" || this.refs.has(property) ? this.identity.encode(String(value)) : value;
   }
 
@@ -1494,7 +1534,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
-    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs)) };
+    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.bigints)) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
@@ -1583,10 +1623,11 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
 export function compileMongoFilter(
   where: QueryPlan["where"],
   identity: MongoIdentity = UUID_IDENTITY,
-  model?: string
+  model?: string,
+  bigints: ReadonlySet<string> = NO_FIELDS
 ): MongoFilter {
   const refs = new Set(model ? (identity.references?.[model] ?? []) : []);
-  return parse(where).compile(new MongoVisitor(identity, refs));
+  return parse(where).compile(new MongoVisitor(identity, refs, true, bigints));
 }
 
 /**
@@ -1601,9 +1642,10 @@ class PartialFilterVisitor extends MongoVisitor {
   constructor(
     identity: MongoIdentity,
     refs: ReadonlySet<string>,
-    private readonly refuse: (what: string) => never
+    private readonly refuse: (what: string) => never,
+    bigints: ReadonlySet<string> = NO_FIELDS
   ) {
-    super(identity, refs, false);
+    super(identity, refs, false, bigints);
   }
   override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
     if (comparator === "!=") return this.refuse(`neq("${property}", …)`);
@@ -1643,7 +1685,13 @@ class PartialFilterVisitor extends MongoVisitor {
  * or `undefined` for a predicate that matches every document. Throws, naming the index, for a predicate
  * a partial index can't hold.
  */
-export function compilePartialFilter(where: ExpressionNode, identity: MongoIdentity, model: string, index: string): MongoFilter | undefined {
+export function compilePartialFilter(
+  where: ExpressionNode,
+  identity: MongoIdentity,
+  model: string,
+  index: string,
+  bigints: ReadonlySet<string> = NO_FIELDS
+): MongoFilter | undefined {
   const refs = new Set(identity.references?.[model] ?? []);
   const refuse = (what: string): never => {
     throw new Error(
@@ -1652,7 +1700,7 @@ export function compilePartialFilter(where: ExpressionNode, identity: MongoIdent
         "isNotNull, combined with and() and or()."
     );
   };
-  const filter = parse(where).compile(new PartialFilterVisitor(identity, refs, refuse));
+  const filter = parse(where).compile(new PartialFilterVisitor(identity, refs, refuse, bigints));
   return Object.keys(filter).length ? filter : undefined;
 }
 
@@ -1868,8 +1916,17 @@ const BSON_NUMBERS = ["double", "int", "long", "decimal"];
  * outranks every number, so `$max` would return it, and `Number()` of it NaN). `$sum`/`$avg` already skip
  * non-numbers, a boolean included; the guard costs them nothing.
  */
-function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExpr>): Record<string, unknown> {
+/** Whether an aggregate reduces a bigint() field itself (`sum`/`min`/`max`), as a NumberLong. */
+function bigintReduction(agg: AggregateStage, bigints: ReadonlySet<string>): boolean {
+  return (agg.op === "sum" || agg.op === "min" || agg.op === "max") && agg.value?.type === "field" && bigints.has(agg.value.path);
+}
+
+function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExpr>, bigints: ReadonlySet<string> = NO_FIELDS): Record<string, unknown> {
   if (agg.op === "count") return { $sum: 1 };
+  // Over a bigint() field the NumberLong itself (`$avg` of longs is a double, as the reference's mean is).
+  if (bigintReduction(agg, bigints) || (agg.op === "avg" && agg.value?.type === "field" && bigints.has(agg.value.path))) {
+    return { [AGG_ACCUMULATOR[agg.op as "sum" | "avg" | "min" | "max"]]: `$${(agg.value as { path: string }).path}` };
+  }
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
   if (agg.op === "countDistinct") return { $addToSet: value };
@@ -1954,7 +2011,7 @@ function wholeEq(prop: string, value: unknown[]): MongoFilter {
  * `identity` and the reference fields `refs`. `field("uuid")` reads the identity's key field, and the key
  * and the reference fields read as the model's ids through the identity's `expressions`.
  */
-function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<string> = new Set()): ValueVisitor<MongoExpr> {
+function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<string> = new Set(), bigints: ReadonlySet<string> = NO_FIELDS): ValueVisitor<MongoExpr> {
   // The default identity stores the model's id as it is; another maps it through its `expressions`.
   const mapped = identity !== UUID_IDENTITY && !keepsIds(identity);
   const read = (path: string, stored: string): MongoExpr => {
@@ -1974,6 +2031,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
         throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
       }
       if (path === "uuid") return read(path, `$${identity.field}`);
+      if (bigints.has(path)) return bigintKeyExpr(`$${path}`);
       return refs.has(path) ? read(path, `$${path}`) : `$${path}`;
     },
     lit: (value) => ({ $literal: value }),

@@ -147,8 +147,11 @@ export interface AggregatePlan {
 export interface AggregateResultRow {
   /** Group-key values in `groupBy` order; `[]` for a global aggregate. */
   key: JsonValue[];
-  /** Reduction results keyed by `AggregateStage.name`. */
-  values: Record<string, number>;
+  /**
+   * Reduction results keyed by `AggregateStage.name`. A number, except a `sum`/`min`/`max` over 64-bit
+   * integers (`bigint()` keys), which is the exact integer as decimal digits: a sum may pass 2^63.
+   */
+  values: Record<string, number | string>;
 }
 
 /** A ranking window function evaluated per partition (SQL `OVER (…)`, Mongo `$setWindowFields`). */

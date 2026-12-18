@@ -4,6 +4,7 @@
  * hands back (`decodeGroupKey`). Both make every engine give the in-memory reference's answer
  * (ARCHITECTURE.md §11: a backend can change a query's performance, never its result).
  */
+import { bigintKeyOf, isBigintKey } from "../core/bigint.ts";
 import type { ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
@@ -17,6 +18,7 @@ const STORED_JSON_TYPE: ReadonlyMap<string, StoredJsonType> = new Map([
   ["float", "number"],
   ["date", "number"],
   ["text", "string"],
+  ["bigint", "string"], // its stored key (`core/bigint.ts`)
   ["json", "string"],
   ["boolean", "boolean"]
 ]);
@@ -33,6 +35,40 @@ export function storedJsonType(properties: PropertyMap, path: string): StoredJso
 }
 
 type ComparandNode = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>;
+
+/**
+ * A comparison on a `bigint()` field with its comparands as stored keys: a safe-integer number or the
+ * decimal digits of an integer (`eq("id", 5)`, `eq("id", "9007199254740993")`) is the integer it names. A
+ * comparand that names none is left as it is, and folds as mistyped. `null` where nothing changes.
+ */
+export function bigintComparand(node: ComparandNode): ComparandNode | null {
+  const key = (value: JsonValue): JsonValue => {
+    if (value === null || isBigintKey(value as unknown)) return value;
+    if ((typeof value === "number" && Number.isSafeInteger(value)) || (typeof value === "string" && /^-?\d+$/.test(value))) {
+      try {
+        return bigintKeyOf(value);
+      } catch {
+        return value; // out of range: no stored value equals it
+      }
+    }
+    return value;
+  };
+  switch (node.type) {
+    case "compare": {
+      const value = key(node.value);
+      return value === node.value ? null : { ...node, value };
+    }
+    case "in":
+    case "nin": {
+      const values = node.values.map(key);
+      return values.every((value, i) => value === node.values[i]) ? null : { ...node, values };
+    }
+    case "between": {
+      const [lowerEnd, upperEnd] = [key(node.lowerEnd), key(node.upperEnd)];
+      return lowerEnd === node.lowerEnd && upperEnd === node.upperEnd ? null : { ...node, lowerEnd, upperEnd };
+    }
+  }
+}
 
 /**
  * Fold a comparison whose comparand has the wrong JSON type for its field (`eq("count", "5")`,

@@ -2,6 +2,7 @@ import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
 import { compareJson } from "./nodes.ts";
 import { getPath } from "./path.ts";
+import { bigintKey } from "../core/bigint.ts";
 
 /**
  * A scalar-valued expression (ARCHITECTURE.md §11): a field reference, a literal, or a computed
@@ -396,7 +397,7 @@ class Switch implements ValueExpr {
 
 /** Anything usable where a value expression is expected: an expression, or a raw literal. */
 /** A value-expression operand: an expression, a JSON literal, or a `Date` (its epoch ms, as a `date()` field stores it). */
-export type ValueInput = ValueExpr | JsonValue | Date;
+export type ValueInput = ValueExpr | JsonValue | Date | bigint;
 
 export function isValueExpr(value: unknown): value is ValueExpr {
   return (
@@ -409,11 +410,13 @@ export function isValueExpr(value: unknown): value is ValueExpr {
 
 export function toValueExpr(input: ValueInput): ValueExpr {
   if (input instanceof Date) return new Lit(input.getTime());
+  if (typeof input === "bigint") return new Lit(bigintKey(input));
   return isValueExpr(input) ? input : new Lit(input);
 }
 
 export const field = (path: string): ValueExpr => new Field(path);
-export const lit = (value: JsonValue | Date): ValueExpr => new Lit(value instanceof Date ? value.getTime() : value);
+export const lit = (value: JsonValue | Date | bigint): ValueExpr =>
+  new Lit(value instanceof Date ? value.getTime() : typeof value === "bigint" ? bigintKey(value) : value);
 export const add = (...inputs: ValueInput[]): ValueExpr => new Arith("+", inputs.map(toValueExpr));
 export const sub = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("-", [toValueExpr(a), toValueExpr(b)]);
 export const mul = (...inputs: ValueInput[]): ValueExpr => new Arith("*", inputs.map(toValueExpr));

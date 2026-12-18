@@ -60,7 +60,7 @@ or Zod, ArkType, Valibot) and a codec. If the validator narrows the type (an enu
 the field's type narrows too.
 
 ```ts
-import { text, integer, float, date, json, array, embedded, nullable, eq } from "object-repository";
+import { text, integer, bigint, float, date, json, array, embedded, nullable, eq } from "object-repository";
 import { z } from "zod";
 
 orm.define({
@@ -70,6 +70,7 @@ orm.define({
     handle:  text({ unique: true, schema: z.string().min(3) }),
     tier:    text({ schema: z.enum(["free", "pro"]) }), // typed "free" | "pro"
     age:     integer({ index: true }),  // safe integers only
+    snowflake: bigint({ unique: true }), // a JS bigint: 64-bit, native BIGINT / NumberLong
     balance: float({ default: 0 }),     // default value or () => value
     role:    text({ required: true, default: "member" }),
     closedAt: nullable(date()),         // Date | null

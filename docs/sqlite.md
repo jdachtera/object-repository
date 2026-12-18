@@ -22,6 +22,7 @@ SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qua
 | ------------------------------- | ------------------------------------------------------- |
 | `text`                          | `TEXT`                                                  |
 | `integer`, `date` (epoch ms)    | `INTEGER`                                               |
+| `bigint`                        | `INTEGER` (signed 64-bit; see below for D1)             |
 | `float`                         | `REAL`                                                  |
 | `boolean`                       | `INTEGER` (1/0)                                         |
 | `json`                          | `TEXT`: the JSON text the `json()` codec produced       |
@@ -32,6 +33,10 @@ SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qua
 Indexes are column indexes named `<model>_<index>`. A unique index over a path into an `embedded()`
 field is built on the JSON value at that path. A partial unique index's predicate becomes the index's
 `WHERE`. An `exists()` predicate has no index form and is refused, as on MySQL.
+
+A `bigint()` value past 2^53 needs a driver that reads integers exactly: `node:sqlite` and better-sqlite3
+do (the backend asks for bigints). D1's API returns every integer as a JavaScript number, so reading
+such a value there fails with a `RangeError` rather than returning a rounded one.
 
 ## Options
 

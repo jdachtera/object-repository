@@ -20,6 +20,39 @@
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { parseValue, type ValueExpr } from "./values.ts";
+import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
+
+/**
+ * The 64-bit integers a reduction sees when its values are `bigint()` keys (`core/bigint.ts`) — with
+ * any integer numbers among them — or `undefined` where none is a key.
+ */
+function bigintValues(rows: readonly JsonObject[], value: ValueExpr): bigint[] | undefined {
+  const out: bigint[] = [];
+  let keyed = false;
+  for (const row of rows) {
+    const v = value.evaluate(row);
+    if (isBigintKey(v as unknown)) {
+      keyed = true;
+      out.push(bigintOfKey(v as string));
+    } else if (typeof v === "number" && Number.isInteger(v)) out.push(BigInt(v));
+  }
+  return keyed ? out : undefined;
+}
+
+/** A reduction over 64-bit integers, exact: `sum`/`min`/`max` as decimal digits, `avg` a number. */
+function reduceBigints(op: Exclude<AggregateOp, "count" | "countDistinct">, values: readonly bigint[]): number | string {
+  if (values.length === 0) return op === "avg" ? 0 : "0";
+  switch (op) {
+    case "sum":
+      return values.reduce((a, b) => a + b, 0n).toString();
+    case "avg":
+      return Number(values.reduce((a, b) => a + b, 0n)) / values.length;
+    case "min":
+      return values.reduce((a, b) => (b < a ? b : a)).toString();
+    case "max":
+      return values.reduce((a, b) => (b > a ? b : a)).toString();
+  }
+}
 
 /** The finite numbers a reduction sees, after dropping null / missing / non-numeric values. */
 function numericValues(rows: readonly JsonObject[], value: ValueExpr): number[] {
@@ -50,7 +83,7 @@ export function compensatedSum(nums: readonly number[]): number {
 }
 
 /** Apply one reduction over a row set. `value` is undefined for `count`. */
-export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, rows: readonly JsonObject[]): number {
+export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, rows: readonly JsonObject[]): number | string {
   if (op === "count") return rows.length;
   if (op === "countDistinct") {
     // Distinct count of present (non-null) values — Mongo's `$size` of `$addToSet`, and SQL's
@@ -62,6 +95,8 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
     }
     return seen.size;
   }
+  const integers = bigintValues(rows, value!);
+  if (integers) return reduceBigints(op, integers);
   const nums = numericValues(rows, value!);
   if (nums.length === 0) return 0; // empty / all-null group, matching COALESCE(...,0) / $ifNull
   switch (op) {

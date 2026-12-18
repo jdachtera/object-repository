@@ -70,7 +70,9 @@ export class OpRecorder implements MigrationBuilder {
  * has to be authored as a new field of the new type, with the values converted by a transform.
  */
 const WIDER_THAN: Readonly<Record<StoredType, readonly StoredType[]>> = {
-  integer: ["float", "text", "json", "scalar"],
+  integer: ["bigint", "float", "text", "json", "scalar"],
+  // A 64-bit integer has no exact float, and its stored key isn't JSON a reader expects: text only.
+  bigint: ["text"],
   float: ["text", "json", "scalar"],
   boolean: ["text", "json", "scalar"],
   date: ["text", "json", "scalar"],

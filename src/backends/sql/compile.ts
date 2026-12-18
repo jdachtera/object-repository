@@ -19,6 +19,7 @@
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
 import type { JsonValue, SortKey } from "../../core/types.ts";
 import { nullsFirst } from "../../expressions/order.ts";
+import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
@@ -111,6 +112,13 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "nin":
       return compileIn(node.type, node.property, node.values, d, columns);
     case "between":
+      if (columns?.get(node.property) === "bigint") {
+        if (!isBigintKey(node.lowerEnd as unknown) || !isBigintKey(node.upperEnd as unknown)) return null;
+        return {
+          sql: `${d.column(node.property)} BETWEEN ${d.bigintHole} AND ${d.bigintHole}`,
+          params: [bigintOfKey(node.lowerEnd as string).toString(), bigintOfKey(node.upperEnd as string).toString()]
+        };
+      }
       if (typeof node.lowerEnd !== "number" || typeof node.upperEnd !== "number" || !sortableColumn(node.property, columns)) return null;
       return {
         sql: `${d.column(node.property)} BETWEEN ${numberHole(d, columns, node.property, node.lowerEnd)} AND ${numberHole(d, columns, node.property, node.upperEnd)}`,
@@ -241,6 +249,15 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
   // reference orders no array or object at all.
   const kind = columns?.get(property);
   if ((kind === "array" || kind === "embedded") && op !== "=" && op !== "!=") return null;
+  if (kind === "bigint") {
+    // A 64-bit integer column, compared with the integer a stored key names (`core/bigint.ts`). Anything
+    // else (a comparand the repository didn't key) is left to the reference.
+    if (!isBigintKey(value as unknown)) return null;
+    const col = d.column(property);
+    const digits = bigintOfKey(value as string).toString();
+    if (op === "!=") return { sql: `(${col} <> ${d.bigintHole} OR ${col} IS NULL)`, params: [digits] };
+    return { sql: `${col} ${OP[op]} ${d.bigintHole}`, params: [digits] };
+  }
   if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
@@ -294,6 +311,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
   }
   if (!TOP.test(property)) return null;
   if (values.length === 0) return { sql: kind === "in" ? "0=1" : "1=1", params: [] };
+  if (columns?.get(property) === "bigint") return compileBigintIn(kind, property, values, d);
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
     // strings then, whatever the values' types.
@@ -340,7 +358,8 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (!TOP.test(node.path)) return null;
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
-        if (type === undefined || JSON_ENCODED.has(type)) return null;
+        // A bigint() column holds the integer, where the expression would compare its stored key.
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint") return null;
       }
       return { sql: d.column(node.path), params: [] };
     }
@@ -730,4 +749,25 @@ export function compileOrder(
     }
   }
   return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
+}
+
+/**
+ * `in`/`nin` over a 64-bit integer column (`bigint()`): each stored key as the integer it names, cast to
+ * the engine's 64-bit type. A long list binds as one parameter where the dialect binds one: Postgres an
+ * array of `bigint`, SQLite a JSON array read with `json_each`. A member that isn't a stored key matches
+ * no row (the repository keys every comparand it can), so a list with one is left to the reference.
+ */
+function compileBigintIn(kind: "in" | "nin", property: string, values: JsonValue[], d: SqlDialect): SqlFrag | null {
+  if (!values.every((value) => isBigintKey(value as unknown))) return null;
+  const digits = values.map((value) => bigintOfKey(value as string).toString());
+  const col = d.column(property);
+  let member: SqlFrag;
+  if (digits.length > (d.inlineListMax ?? INLINE_LIST_MAX) && d.name === "postgres" && d.anyOf) {
+    member = { sql: `${col} = ANY(CAST(? AS bigint[]))`, params: [`{${digits.join(",")}}`] };
+  } else if (digits.length > (d.inlineListMax ?? INLINE_LIST_MAX) && d.name === "sqlite") {
+    member = { sql: `${col} IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`, params: [JSON.stringify(digits)] };
+  } else {
+    member = { sql: `${col} IN (${digits.map(() => d.bigintHole).join(", ")})`, params: digits };
+  }
+  return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
 }

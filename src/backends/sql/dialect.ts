@@ -7,6 +7,7 @@
  * differ between engines: column types, identifier quoting, placeholder style, and the
  * table / index / upsert / paging DDL.
  */
+import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { JsonValue } from "../../core/types.ts";
 
@@ -112,6 +113,12 @@ export interface SqlDialect {
   readonly collation?: { readonly probe: string };
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
+  /**
+   * The placeholder for a 64-bit integer bound as its decimal digits (a `bigint()` comparand), cast to the
+   * engine's 64-bit type: MySQL compares a BIGINT with a string as a double, which can't tell 2^53 + 1
+   * from 2^53.
+   */
+  bigintHole: string;
   /**
    * ASCII case folding of `operand` (`lower`/`upper` value functions), or absent where the engine can't
    * fold ASCII only (MySQL's `LOWER` folds Unicode), which evaluates them in memory. `text` says the
@@ -236,6 +243,7 @@ const PG_TYPES: Record<string, string> = {
   uuid: PG_TEXT, // the uuid primary key column type
   text: PG_TEXT,
   integer: "bigint",
+  bigint: "bigint", // bigint(): a signed 64-bit integer
   float: "double precision",
   boolean: "boolean",
   date: "bigint", // epoch milliseconds
@@ -276,6 +284,7 @@ const MYSQL_TYPES: Record<string, string> = {
   // prefix (and a hash, when unique): see `mysqlIndexColumns`.
   text: "longtext",
   integer: "bigint",
+  bigint: "bigint", // bigint(): a signed 64-bit integer
   float: "double",
   boolean: "tinyint(1)",
   date: "bigint",
@@ -300,7 +309,7 @@ export const MYSQL_INDEX_PREFIX = 255;
 /** InnoDB's longest index key (DYNAMIC and COMPRESSED rows), in bytes. */
 const INNODB_MAX_KEY_BYTES = 3072;
 /** Key bytes of a column that indexes whole, by stored-type tag (utf8mb4 takes 4 bytes a character). */
-const MYSQL_KEY_BYTES: Record<string, number> = { uuid: 255 * 4, integer: 8, float: 8, date: 8, boolean: 1 };
+const MYSQL_KEY_BYTES: Record<string, number> = { uuid: 255 * 4, integer: 8, bigint: 8, float: 8, date: 8, boolean: 1 };
 /** Key bytes of a hash key part (`mysqlHash`). */
 export const MYSQL_HASH_BYTES = 32;
 
@@ -436,6 +445,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     columnType: (t) => types[t] ?? types.scalar!,
     collation,
     concat: (parts) => `(${parts.join(" || ")})`,
+    bigintHole: "CAST(? AS bigint)",
     // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     likeMatch: (column) => `${column} LIKE ?`,
@@ -514,6 +524,7 @@ export const mysqlDialect: SqlDialect = {
   },
   columnType: (t) => MYSQL_TYPES[t] ?? MYSQL_TYPES.scalar!,
   concat: (parts) => `CONCAT(${parts.join(", ")})`,
+  bigintHole: "CAST(? AS SIGNED)",
   // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
   caseFold: (operand, upper, text) =>
     text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
@@ -595,6 +606,8 @@ function fnv1a(text: string): string {
 export function encodeValue(type: string, value: JsonValue | undefined, dialect: SqlDialect): unknown {
   if (value === undefined || value === null) return null;
   switch (type) {
+    case "bigint": // the integer itself, as decimal digits (exact through every driver)
+      return isBigintKey(value as unknown) ? bigintOfKey(value as string).toString() : value;
     case "boolean":
       return dialect.name === "postgres" ? Boolean(value) : value ? 1 : 0;
     case "json": // the json() codec already produced a JSON string — keep it opaque

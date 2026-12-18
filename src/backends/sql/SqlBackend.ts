@@ -37,6 +37,7 @@ import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../c
 import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
 import { blobConversionStatements } from "../sqlite/blobLayout.ts";
+import { bigintKeyOf } from "../../core/bigint.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
@@ -1604,8 +1605,9 @@ export class SqlBackend
         return source && this.dialect.jsonExtract(source.column, source.path);
       };
       const keyParam = (field: string, value: JsonValue): JsonValue =>
-        field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
-      const keyHole = (field: string) => (field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue());
+        cols.get(field) === "bigint" ? (encodeValue("bigint", value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+      const keyHole = (field: string) =>
+        cols.get(field) === "bigint" ? this.dialect.bigintHole : field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue();
       const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null) && (!spec.folded || !!this.dialect.caseFold));
       if (keySets.length === 0) continue;
 
@@ -1650,7 +1652,7 @@ export class SqlBackend
           const params = keyParams(batch);
           if (fields.length === 1) {
             const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
-            if (d.anyOf && batch.length > listMax && params.every((v) => typeof v === "string" || typeof v === "number")) {
+            if (d.anyOf && batch.length > listMax && cols.get(fields[0]!) !== "bigint" && params.every((v) => typeof v === "string" || typeof v === "number")) {
               const any = d.anyOf(keyColumnOf(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
               return { sql: any.sql, params: any.params };
             }
@@ -1720,6 +1722,13 @@ export class SqlBackend
 /** Decode a column value back to its stored form (the shape the repository's codec expects). */
 function decodeValue(type: string, value: unknown): JsonValue {
   switch (type) {
+    case "bigint": // a driver's string, bigint or number, as the stored key
+      // A number past 2^53 has already been rounded by the driver (D1 reads every integer as a number,
+      // pg-mem too): refused rather than read as a different integer.
+      if (typeof value === "number" && !Number.isSafeInteger(value)) {
+        throw new RangeError(`A bigint() value past 2^53 came back from the driver as the number ${value}, already rounded: this driver can't read it exactly.`);
+      }
+      return bigintKeyOf(value);
     case "boolean":
       return typeof value === "boolean" ? value : value === 1 || value === "1" || value === "true";
     case "integer":

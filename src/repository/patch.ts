@@ -1,3 +1,4 @@
+import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import type { ValueNode } from "../core/QueryPlan.ts";
@@ -26,9 +27,9 @@ export const set = (value: ValueInput): PatchOp =>
 /** Remove a field (Mongo `$unset` / SQL `json_remove`). */
 export const unset = (): PatchOp => ({ kind: "unset" });
 /** Atomically add to a numeric field. */
-export const inc = (by: number): PatchOp => ({ kind: "inc", by });
+export const inc = (by: number | bigint): PatchOp => ({ kind: "inc", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Atomically multiply a numeric field. */
-export const mul = (by: number): PatchOp => ({ kind: "mul", by });
+export const mul = (by: number | bigint): PatchOp => ({ kind: "mul", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Append values to an array field (Mongo `$push`). */
 export const push = (...values: JsonValue[]): PatchOp => ({ kind: "push", values });
 /** Append values not already present (Mongo `$addToSet`). */
@@ -85,10 +86,10 @@ export function applyPatch(record: JsonObject, ops: Record<string, PatchOp>): vo
         delete record[field];
         break;
       case "inc":
-        record[field] = toNumber(before[field]) + op.by;
+        record[field] = bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) + bigintOf(op.by)) : toNumber(before[field]) + Number(op.by);
         break;
       case "mul":
-        record[field] = toNumber(before[field]) * op.by;
+        record[field] = bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) * bigintOf(op.by)) : toNumber(before[field]) * Number(op.by);
         break;
       case "push":
         record[field] = [...asArray(before[field]), ...op.values];
@@ -194,4 +195,17 @@ function asArray(value: JsonValue | undefined): JsonValue[] {
 function toNumber(value: JsonValue | undefined): number {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** Whether an `inc`/`mul` is 64-bit integer arithmetic: on a `bigint()` key, or by one (`core/bigint.ts`). */
+function bigintMath(before: JsonValue | undefined, by: number | string): boolean {
+  return typeof by === "string" || isBigintKey(before as unknown);
+}
+
+/** A value of 64-bit integer arithmetic as a bigint: a key, a missing value (0), or an integer number. */
+function bigintOf(value: JsonValue | undefined | number | string): bigint {
+  if (value === null || value === undefined) return 0n;
+  if (isBigintKey(value as unknown)) return bigintOfKey(value as string);
+  if (typeof value === "number" && Number.isInteger(value)) return BigInt(value);
+  throw new TypeError(`Not a 64-bit integer: ${JSON.stringify(value)}`);
 }

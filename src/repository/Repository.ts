@@ -3,7 +3,7 @@ import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, is
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { bigintComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { isValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -13,6 +13,7 @@ import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPla
 import { generateUuid } from "../core/uuid.ts";
 import type { AnyProperty, InferModel, PropertyMap } from "../properties/infer.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
+import { bigintKey } from "../core/bigint.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { inList, contains, or, not, isNull } from "../expressions/builders.ts";
@@ -1047,6 +1048,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty | undefined;
       if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
+      } else if ((op.kind === "inc" || op.kind === "mul") && property?.kind === "scalar" && property.type === "bigint" && typeof op.by === "number") {
+        // 64-bit arithmetic, even on a record without the field yet: the increment as a stored key.
+        if (!Number.isInteger(op.by)) throw new ValidationError([{ message: `${op.kind}(${op.by}) on a bigint() field: expected an integer`, path: [name] }]);
+        ops[name] = { kind: op.kind, by: bigintKey(op.by) };
       } else if (op.kind === "setExpr") {
         // A comparison of mistyped values inside it gets the reference's answer.
         ops[name] = { ...op, value: foldMistypedValue(op.value, this.properties) };
@@ -1232,7 +1237,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         : await this.reduceStored(effective);
     // Keys are decoded by the plan as the model declares it: `effective` may read a field under the
     // name an open compatibility window still stores it as.
-    return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: row.values }));
+    // A sum/min/max over 64-bit integers is a bigint — 0n too, for a group with none to reduce.
+    const bigints = new Set(
+      plan.aggregates
+        .filter((stage) => stage.op === "sum" || stage.op === "min" || stage.op === "max")
+        .filter((stage) => stage.value?.type === "field" && (this.properties[stage.value.path] as AnyProperty | undefined)?.kind === "scalar" && (this.properties[stage.value.path] as ScalarLike).type === "bigint")
+        .map((stage) => stage.name)
+    );
+    const decodeValues = (values: Record<string, number | string>): Record<string, number | bigint> =>
+      Object.fromEntries(Object.entries(values).map(([name, value]) => [name, typeof value === "string" || bigints.has(name) ? BigInt(value) : value]));
+    return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: decodeValues(row.values) }));
   }
 
   /** Reduce an aggregate over the stored rows its filter matches — what `BackendAdapter` does too. */
@@ -1594,9 +1608,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * the reference's type-exact answer (`foldMistypedComparand`); `null` when the comparands fit. Done
    * here so every read path and every write guard gets it before any engine coerces the comparand.
    */
-  private foldComparand(node: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
+  private foldComparand(given: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
+    // A bigint() field's comparands as its stored keys first (`eq("id", 5)` names the integer 5).
+    const property = this.properties[given.property] as AnyProperty | undefined;
+    const keyed = property?.kind === "scalar" && property.type === "bigint" ? bigintComparand(given) : null;
+    const node = keyed ?? given;
     const type = storedJsonType(this.properties, node.property);
-    const mistyped = (type ? foldMistypedComparand(node, type) : null) ?? foldUnorderedComparand(node);
+    const mistyped = (type ? foldMistypedComparand(node, type) : null) ?? foldUnorderedComparand(node) ?? keyed;
     // Then a comparand holding U+0000, which Postgres can't bind (`foldNulComparand`).
     const rest = mistyped ?? node;
     const nul = rest.type === "compare" || rest.type === "in" || rest.type === "nin" || rest.type === "between" ? foldNulComparand(rest, this.properties) : null;
@@ -2246,3 +2264,6 @@ function indexByUuid(records: Record_[]): Map<Uuid, Record_> {
 function isRecord(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/** A scalar property's stored type, read without narrowing the property union. */
+type ScalarLike = { type: string };
