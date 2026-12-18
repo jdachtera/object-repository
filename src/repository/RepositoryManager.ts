@@ -289,7 +289,7 @@ export class RepositoryManager {
       typed,
       this.backend,
       this.ctx,
-      (model) => this.registry.get(model),
+      Object.assign((model: string) => this.registry.get(model), { all: () => this.registry.values() }),
       timestamps,
       softDelete,
       this.generateId,
@@ -415,12 +415,22 @@ export class RepositoryManager {
       );
     }
     const unit = new UnitOfWork(this.backend);
-    const active: ActiveTransaction = { owner: this.txState, mode: "batching", backend: unit.view, pending: new PendingWrites() };
+    const active: ActiveTransaction = {
+      owner: this.txState,
+      mode: "batching",
+      backend: unit.view,
+      pending: new PendingWrites(),
+      heldRows: (model) => unit.heldRows(model)
+    };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");
     let result: T;
     try {
       result = await txContext.run(active, () => fn(scope.scope));
+      // The relations' `onDelete` for the removals it queued and didn't persist itself, into the same
+      // commit (a refusal rolls the transaction back).
+      const [model] = this.defs.keys();
+      if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.scope.repository(model).settleRemovals());
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
@@ -499,7 +509,7 @@ export class RepositoryManager {
   private scopeOver(backend: Backend, pending: PendingWrites): { scope: TransactionScope; dispose: () => void } {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const registry = new Map<string, Repository<any>>();
-    const resolve = (model: string) => registry.get(model);
+    const resolve = Object.assign((model: string) => registry.get(model), { all: () => registry.values() });
     // The scope's repositories write through their own queue (the tx connection's, or the unit's).
     for (const [name, def] of this.defs) {
       registry.set(
@@ -786,11 +796,10 @@ export class RepositoryManager {
   }
 
   /**
-   * Fill in what the runner needs from this manager: the declared schema versions, and every defined
-   * model's field/index layout — without which a generic rewrite through a schema-aware backend would
-   * refuse (it can't write a columnar table whose columns it hasn't been told about).
+   * Every defined model's stored layout: its fields as the backend stores them (name and stored type)
+   * and its indexes. What `migrate()` hands the runner, and what `sqliteColumnsSql` takes.
    */
-  private runnerOptions(options: MigrateOptions): RunnerOptions {
+  layouts(): Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> {
     const models: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> = {};
     for (const [name, def] of this.defs) {
       models[name] = {
@@ -798,6 +807,16 @@ export class RepositoryManager {
         indexes: indexSpecs(def.properties, def.indexes)
       };
     }
+    return models;
+  }
+
+  /**
+   * Fill in what the runner needs from this manager: the declared schema versions, and every defined
+   * model's field/index layout — without which a generic rewrite through a schema-aware backend would
+   * refuse (it can't write a columnar table whose columns it hasn't been told about).
+   */
+  private runnerOptions(options: MigrateOptions): RunnerOptions {
+    const models = this.layouts();
     return {
       ctx: this.ctx,
       ...(this.schema ? { schemaVersion: this.schema.schemaVersion } : {}),
@@ -919,6 +938,7 @@ const RESERVED_PROPERTY_NAMES: ReadonlyMap<string, string> = new Map([
   ["_extra", "the SQL stores' overflow column for fields without a column of their own (OVERFLOW_COLUMN)"],
   ["_id", "Mongo's document key"],
   ["__ttl", "the Mongo backend's BSON date copies of a model's TTL fields, which it strips from every read"],
+  ["__ci", "the Mongo backend's folded copies of a model's case-insensitive index fields, which it strips from every read"],
   ...[...RESERVED_RECORD_FIELDS].map((name): [string, string] => [name.toLowerCase(), "the sync layer's bookkeeping on every stored record"])
 ]);
 
@@ -997,6 +1017,13 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
   }
   for (const decl of declared ?? []) {
     const fields: IndexField[] = decl.fields.map((f) => (typeof f === "string" ? { path: f } : f));
+    for (const field of fields) {
+      if (!field.caseInsensitive) continue;
+      const property = properties[field.path] as AnyProperty | undefined;
+      if (property?.kind !== "scalar" || property.type !== "text") {
+        throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
+      }
+    }
     specs.push({
       name: decl.name ?? `${fields.map((f) => f.path).join("_")}_idx`,
       fields,

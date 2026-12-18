@@ -338,7 +338,7 @@ describe("a partial unique index holds its key only where its predicate matches"
 describe("a predicate an engine can't express is refused, not widened to a full unique index", () => {
   // The columnar SQL stores can't tell a stored null from a missing field, so `exists` doesn't compile
   // there. The index is refused rather than built without its predicate.
-  for (const name of ["Postgres (pg-mem)", "Postgres", "MySQL"]) {
+  for (const name of ["SQLite", "Postgres (pg-mem)", "Postgres", "MySQL"]) {
     it(`[${name}]`, async (context) => {
       const backend = await engine(name).open();
       if (!backend) return context.skip();
@@ -352,7 +352,7 @@ describe("a predicate an engine can't express is refused, not widened to a full 
     });
   }
   // Where it can be expressed, it is enforced.
-  for (const name of ["reference", "SQLite", "IndexedDB", "Mongo"]) {
+  for (const name of ["reference", "IndexedDB", "Mongo"]) {
     it(`is enforced where the engine can express it [${name}]`, async (context) => {
       const backend = name === "reference" ? engines.reference() : await engine(name).open();
       if (!backend) return context.skip();
@@ -381,8 +381,8 @@ describe("the physical index carries the predicate", () => {
   it("SQLite builds CREATE UNIQUE INDEX … WHERE, with the predicate's values inlined", async () => {
     const db = new DatabaseSync(":memory:");
     await declare(new SQLiteBackend(db));
-    const row = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'pu_items_live_k_idx'").get() as { sql: string };
-    expect(row.sql).toBe(`CREATE UNIQUE INDEX "pu_items_live_k_idx" ON "pu_items" (json_extract(data, '$.k')) WHERE (json_type(data, '$.status') = 'text' AND json_extract(data, '$.status') = 'live')`);
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'pu_items_live_k'").get() as { sql: string };
+    expect(row.sql).toBe(`CREATE UNIQUE INDEX "pu_items_live_k" ON "pu_items" ("k") WHERE "status" = 'live'`);
   });
 
   it("Postgres builds a partial unique index", async (context) => {

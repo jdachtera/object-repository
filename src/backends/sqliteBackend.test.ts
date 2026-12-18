@@ -282,6 +282,9 @@ describe("SQLite paging windows", () => {
       backend.query({ model: "T", where: { type: "all" }, order: [], paging: { start, end } }, {} as never);
     expect(await window(2, 2)).toEqual([]);
     expect(await window(1, 0)).toEqual([]); // LIMIT -1 would mean "no limit": rows b and c
-    await expect(window("0; DROP TABLE T" as never, 1)).rejects.toThrow(/non-negative integer/);
+    // A schema-less model pages in memory; the SQL path validates each bound before it is spliced in.
+    const { sqliteDialect } = await import("./sql/sqliteDialect.js");
+    expect(() => sqliteDialect.paging("0; DROP TABLE T" as never, 0)).toThrow(/non-negative integer/);
+    expect(() => sqliteDialect.paging(1, -1)).toThrow(/non-negative integer/);
   });
 });

@@ -5,6 +5,7 @@
  * `OpRecorder` collects portable `MigrationOp` objects rather than rendering DDL, which is what lets the same migration run on a SQL table, a
  * Mongo collection and an IndexedDB object store, and lets a plan be printed without executing it.
  */
+import { decimalSpec } from "../core/decimal.ts";
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
@@ -70,7 +71,9 @@ export class OpRecorder implements MigrationBuilder {
  * has to be authored as a new field of the new type, with the values converted by a transform.
  */
 const WIDER_THAN: Readonly<Record<StoredType, readonly StoredType[]>> = {
-  integer: ["float", "text", "json", "scalar"],
+  integer: ["bigint", "float", "text", "json", "scalar"],
+  // A 64-bit integer has no exact float, and its stored key isn't JSON a reader expects: text only.
+  bigint: ["text"],
   float: ["text", "json", "scalar"],
   boolean: ["text", "json", "scalar"],
   date: ["text", "json", "scalar"],
@@ -84,7 +87,13 @@ const WIDER_THAN: Readonly<Record<StoredType, readonly StoredType[]>> = {
 
 /** Is `to` guaranteed to hold every value `from` can? (Reflexively true.) */
 export function isWidening(from: StoredType, to: StoredType): boolean {
-  return from === to || (WIDER_THAN[from]?.includes(to) ?? false);
+  if (from === to || (WIDER_THAN[from]?.includes(to) ?? false)) return true;
+  // Decimals: a wider one keeps every amount when it has at least as many fraction digits and as many
+  // before the point; an integer (16 digits at most) fits one with 16 before the point; any is text.
+  const [source, target] = [decimalSpec(from), decimalSpec(to)];
+  if (source && target) return target.scale >= source.scale && target.precision - target.scale >= source.precision - source.scale;
+  if (target && (from === "integer" || from === "bigint")) return target.precision - target.scale >= (from === "integer" ? 16 : 19);
+  return source !== null && to === "text";
 }
 
 /**

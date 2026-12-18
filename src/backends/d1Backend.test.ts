@@ -92,8 +92,8 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     items.save(items.createInstance({ label: "b" }));
     await items.persist();
 
-    expect(batchSpy).toHaveBeenCalledTimes(1); // both writes in one atomic batch, not BEGIN/COMMIT
-    expect(batchSpy.mock.calls[0]![0]).toHaveLength(2);
+    expect(batchSpy).toHaveBeenCalledTimes(1); // one atomic batch, not BEGIN/COMMIT
+    expect(batchSpy.mock.calls[0]![0]).toHaveLength(1); // both rows in one multi-row INSERT
     expect(await items.all().count()).toBe(2);
   });
 

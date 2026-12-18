@@ -1,3 +1,4 @@
+import { bigintKey } from "../core/bigint.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Comparator } from "../core/QueryPlan.ts";
 import type { Expression } from "./Expression.ts";
@@ -10,7 +11,7 @@ import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./valu
  * A literal filter comparand: any JSON value, or a `Date` — a `date()` field is typed `Date`, so its
  * filters take one (`lt("publishedAt", new Date())`). `comparand` folds the `Date` to epoch ms.
  */
-export type Comparand = JsonValue | Date;
+export type Comparand = JsonValue | Date | bigint;
 
 /**
  * Normalise a literal comparand into a JSON scalar. A `Date` isn't a `JsonValue`; the ORM stores dates
@@ -19,7 +20,7 @@ export type Comparand = JsonValue | Date;
  * comparison rules, never match. Applied at construction so every backend (and the reference) sees the
  * same numeric form.
  */
-const comparand = (value: Comparand): JsonValue => (value instanceof Date ? value.getTime() : value);
+const comparand = (value: Comparand): JsonValue => (value instanceof Date ? value.getTime() : typeof value === "bigint" ? bigintKey(value) : value);
 
 export const all = (): Expression => new All();
 

@@ -32,7 +32,7 @@ import {
   includesText,
   startsWith
 } from "../../expressions/builders.ts";
-import { field, add, sub, cond, cmp, switchExpr, allOf, dateToString } from "../../expressions/values.ts";
+import { field, add, sub, cond, cmp, switchExpr, allOf, dateToString, toNumber } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { defineRedmineModels, STATUS_ACTIVE, STATUS_ARCHIVED, STATUS_CLOSED, type RedmineModels } from "./models.ts";
@@ -870,22 +870,19 @@ describe("redmine", () => {
     return result;
   });
 
-  // GAP — numeric custom fields. Redmine filters, orders and totals an `int`/`float` custom field with
-  // `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The ORM has no CAST (and no value
-  // expression that parses text), so the natural `gte("value", "10")` compares TEXT: "5" >= "10" and
-  // "8" >= "10" are true. Workaround pinned: fetch the field's non-empty values and cast in JS — the
-  // filter, the ORDER BY and the SUM all become full scans of that custom field's values, and the issue
-  // query can no longer page in the database (sort + slice happen in memory). `date` custom fields
-  // (ISO strings) do compare correctly as text.
-  onEveryEngine(engines, "GAP int custom field: text comparison is wrong; filter / order / total cast in JS", async (backend) => {
+  // SUPPORTED — numeric custom fields. Redmine filters, orders and totals an `int`/`float` custom field with
+  // `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The natural `gte("value", "10")`
+  // compares TEXT ("5" >= "10" and "8" >= "10" are true); `toNumber(field("value"))` reads it as a number,
+  // in the filter, the ORDER BY (`sort(toNumber(…), true)`) and the SUM. `date` custom fields (ISO strings)
+  // do compare correctly as text.
+  onEveryEngine(engines, "SUPPORTED int custom field: filter / order / total by toNumber()", async (backend) => {
     const { m } = await site(backend);
     const pointsValues = and(eq("customized_type", "Issue"), eq("custom_field_id", 1), neq("value", ""));
     const customized = (rows: Array<{ customized_id: number }>) => [...new Set(rows.map((v) => v.customized_id))].sort((a, b) => a - b);
     const asText = customized(await m.customValues.all().filter(and(pointsValues, gte("value", "10"))).list());
-    const candidates = await m.customValues.all().filter(pointsValues).list();
-    const cast = customized(candidates.filter((v) => Number(v.value) >= 10));
-    const ordered = [...candidates].sort((a, b) => Number(b.value) - Number(a.value) || a.customized_id - b.customized_id).map((v) => v.customized_id);
-    const total = candidates.reduce((sum, v) => sum + Number(v.value), 0);
+    const cast = customized(await m.customValues.all().filter(and(pointsValues, gte(toNumber(field("value")), 10))).list());
+    const ordered = (await m.customValues.all().filter(pointsValues).sort(toNumber(field("value")), true).sort("customized_id").list()).map((v) => v.customized_id);
+    const { total } = await m.customValues.all().filter(pointsValues).aggregate((a) => ({ total: a.sum(toNumber(field("value"))) }));
     const reviewBefore = customized(await m.customValues.all().filter(and(eq("customized_type", "Issue"), eq("custom_field_id", 5), neq("value", ""), lte("value", "2026-02-01"))).list());
     const result = { asText, cast, ordered, total, reviewBefore };
     expect(result).toEqual({ asText: [1, 2, 4, 7], cast: [1, 4], ordered: [4, 1, 7, 2], total: 146, reviewBefore: [5] });
@@ -1457,10 +1454,10 @@ describe("redmine GAP pins on specific engines", () => {
     expect(await race(sqlite!)).toEqual({ winners: 1, lock_version: 1 });
   });
 
-  // GAP — the natural port of Issue#save's set-based nested-set update inside a transaction:
-  // `tx.repository("rm_issues").patchWhere(…)` is refused on write-batching engines (reference, SQLite,
-  // IndexedDB, Mongo), and works on Postgres (a real interactive transaction).
-  it("GAP patchWhere inside orm.transaction: refused on the reference, committed on Postgres", async () => {
+  // The natural port of Issue#save's set-based nested-set update inside a transaction:
+  // `tx.repository("rm_issues").patchWhere(…)` joins the commit on write-batching engines (reference,
+  // SQLite, IndexedDB, Mongo), and runs in a real interactive transaction on Postgres.
+  it("patchWhere inside orm.transaction: committed on the reference and on Postgres", async () => {
     const natural = async (backend: Backend) => {
       const { orm } = await site(backend);
       try {
@@ -1472,7 +1469,7 @@ describe("redmine GAP pins on specific engines", () => {
         return (error as Error).message.split(" —")[0];
       }
     };
-    expect(await natural(engines.reference())).toBe("patchWhere() cannot run inside a transaction on a non-transactional backend");
+    expect(await natural(engines.reference())).toBe(10);
     const pg = await engines.list.find((e) => e.name === "Postgres")!.open();
     if (pg) expect(await natural(pg)).toBe(10);
   });

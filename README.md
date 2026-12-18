@@ -48,7 +48,11 @@ await orm.transaction(async () => {
 
 `orm.transaction()` is a database transaction on Postgres, MySQL and a Mongo replica set, and one
 flush of its own unit of work elsewhere; concurrent requests' writes never join it. On Postgres and
-MySQL the callback can read its own uncommitted writes through `tx.repository("User")`.
+MySQL the callback can read its own uncommitted writes through `tx.repository("User")`. `create`,
+`patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine: natively in a database
+transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
+writes, and all of them commit or roll back together (a concurrent writer outside the transaction can
+still change a record between the read and the commit; use a unique key to catch a racing insert).
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.
@@ -60,7 +64,7 @@ or Zod, ArkType, Valibot) and a codec. If the validator narrows the type (an enu
 the field's type narrows too.
 
 ```ts
-import { text, integer, float, date, json, array, embedded, nullable, eq } from "object-repository";
+import { text, integer, bigint, decimal, float, date, json, array, embedded, nullable, eq } from "object-repository";
 import { z } from "zod";
 
 orm.define({
@@ -70,7 +74,9 @@ orm.define({
     handle:  text({ unique: true, schema: z.string().min(3) }),
     tier:    text({ schema: z.enum(["free", "pro"]) }), // typed "free" | "pro"
     age:     integer({ index: true }),  // safe integers only
+    snowflake: bigint({ unique: true }), // a JS bigint: 64-bit, native BIGINT / NumberLong
     balance: float({ default: 0 }),     // default value or () => value
+    credit:  decimal({ precision: 12, scale: 2 }), // exact amounts as text ("12.30"): NUMERIC / DECIMAL / Decimal128
     role:    text({ required: true, default: "member" }),
     closedAt: nullable(date()),         // Date | null
     tags:    array<string>(),           // supports push / addToSet / pull patches
@@ -81,6 +87,8 @@ orm.define({
     { fields: ["handle", { path: "createdAt", descending: true }], unique: true },
     // partial unique: only records matching `where` hold the key
     { name: "paid_billing", fields: ["billing.customerId"], unique: true, where: eq("tier", "pro") },
+    // case-insensitive (ASCII): refuses "Ann" next to "ann"; "Jörg" and "JÖRG" stay distinct
+    { name: "handle_ci", fields: [{ path: "handle", caseInsensitive: true }], unique: true },
     // TTL: Mongo only; other engines build no index and expire nothing
     { name: "ttl", fields: ["createdAt"], ttlSeconds: 60 * 60 * 24 * 30 }
   ]
@@ -97,13 +105,16 @@ Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `inc
 ## Querying
 
 ```ts
-import { eq, gt, lt, lte, field, mul, year, op } from "object-repository";
+import { eq, gt, lt, lte, field, mul, year, op, lower, toNumber } from "object-repository";
 
 await users.all()
   .filter(gt("age", 30))     // eq neq gt gte lt lte and or not inList contains between isNull …
   .sort("age", true)
   .slice(0, 10)
   .list();
+
+await users.all().sort(lower(field("name"))).list();              // sort by a computed value
+await users.all().sort("closedAt", { descending: true, nulls: "first" }).list(); // place records without a value
 
 let p = await users.all().sort("age").page({ limit: 20 });
 while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.nextCursor }); // keyset paging
@@ -190,6 +201,20 @@ await usersRepo.persist();
 doesn't matter, and the inverse side is kept in sync on save. Loading is batched: one `uuid IN (…)`
 query per relation level, not one per row.
 
+`onDelete` says what removing the target does to the records that reference it:
+
+```ts
+author:  relationToOne<User>({ model: "User", onDelete: "cascade" }),  // remove the post with its author
+editor:  relationToOne<User>({ model: "User", onDelete: "setNull" }),  // clear the reference
+owner:   relationToOne<User>({ model: "User", onDelete: "restrict" }), // refuse while one references it
+tags:    relationToMany<Tag>({ model: "Tag", onDelete: "setNull" }),   // drop the id from the list
+```
+
+It is resolved when the removal is persisted (`remove()` + `persist()`, `removeWhere()`, or a
+transaction's commit) and written in the same batch, so it is atomic wherever the persist is. A
+`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. Only a hard removal
+triggers it: soft-deleting keeps the references, since the record can be restored.
+
 ## Backends, decorators, transports
 
 Each store and layer has its own subpath, so a bundle only includes what it imports.
@@ -259,12 +284,15 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`. They need a backend with `capabilities.insertOnly`
-(in-memory and SQLite/D1) and throw elsewhere; use `save` or `upsert` there. Unique violations
+(in-memory, SQLite/D1, Postgres and MySQL) and throw on IndexedDB and Mongo; use `save` or `upsert` there. Unique violations
 surface as `UniqueConstraintError`, exported from the core entry.
 
+SQLite and D1 store a column per scalar field, as Postgres and MySQL do ([docs/sqlite.md](docs/sqlite.md)).
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your
-own migrations own the schema. Name unique indexes `<model>_<index>_idx` so violations still map to
-`UniqueConstraintError`.
+own migrations own the schema. Build the tables as provisioning would, with indexes named
+`<model>_<index>`, so violations still map to `UniqueConstraintError`. A database written by
+3.0.0-rc.3 or earlier must be converted first: `convertBlobTables: true`, or the SQL `sqliteColumnsSql()`
+prints.
 
 ### Moving data between stores
 

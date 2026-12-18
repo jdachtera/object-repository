@@ -7,6 +7,8 @@
  * differ between engines: column types, identifier quoting, placeholder style, and the
  * table / index / upsert / paging DDL.
  */
+import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
+import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { JsonValue } from "../../core/types.ts";
 
@@ -37,10 +39,25 @@ function pageBound(value: number): number {
  * type-exactly, with a JSON `null` and a missing key both left out (a key with a null part isn't
  * enforced, as for a column).
  */
-export type IndexKey = string | { readonly column: string; readonly path: readonly string[] };
+/**
+ * One part of an index key: a column; a JSON value inside a column (`path`); or a text column with A–Z
+ * folded to a–z (`fold`, `IndexField.caseInsensitive`).
+ */
+export type IndexKey = string | JsonIndexKey | FoldIndexKey;
+export interface JsonIndexKey {
+  readonly column: string;
+  readonly path: readonly string[];
+}
+export interface FoldIndexKey {
+  readonly column: string;
+  readonly fold: true;
+}
+
+/** Whether an index key part is a case-folded column. */
+export const isFoldKey = (key: IndexKey): key is FoldIndexKey => typeof key !== "string" && "fold" in key;
 
 export interface SqlDialect {
-  readonly name: "postgres" | "mysql";
+  readonly name: "postgres" | "mysql" | "sqlite";
   /**
    * The longest identifier the engine keeps, in characters (every name built here is ASCII): Postgres
    * cuts longer ones to 63 bytes, MySQL refuses one over 64. See `physicalIndexName`.
@@ -75,6 +92,12 @@ export interface SqlDialect {
    */
   anyOf?(expr: string, values: readonly (string | number)[], elementType?: string): { sql: string; params: string[] };
   /**
+   * The longest IN list bound a placeholder per value; a longer one goes through `anyOf` (default
+   * `INLINE_LIST_MAX`). SQLite binds every list through `anyOf` (`0`): D1 caps a statement at 100 bound
+   * parameters, and one JSON parameter holds any length.
+   */
+  readonly inlineListMax?: number;
+  /**
    * The SQL column type for a stored-field-type tag (`text`/`integer`/`boolean`/…), collation included:
    * on Postgres every text-backed tag is `text COLLATE "C"` (see `PG_TEXT`).
    */
@@ -92,12 +115,36 @@ export interface SqlDialect {
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
+   * The placeholder for a 64-bit integer bound as its decimal digits (a `bigint()` comparand), cast to the
+   * engine's 64-bit type: MySQL compares a BIGINT with a string as a double, which can't tell 2^53 + 1
+   * from 2^53.
+   */
+  bigintHole: string;
+  /**
+   * The placeholder for an exact decimal comparand, bound as `encodeValue` renders it: cast to the column's
+   * `decimal(p,s)` where the engine has the type; SQLite compares the text key it stores.
+   */
+  decimalHole(precision: number, scale: number): string;
+  /**
+   * ASCII case folding of `operand` (`lower`/`upper` value functions), or absent where the engine can't
+   * fold ASCII only (MySQL's `LOWER` folds Unicode), which evaluates them in memory. `text` says the
+   * operand is text on every row; an engine that can't test a value's type at run time folds only then
+   * (return `null` otherwise). A non-text value must come out NULL.
+   */
+  caseFold?(operand: string, upper: boolean, text: boolean): string | null;
+  /**
    * A **case-sensitive** `LIKE` predicate over `column` with a single bound pattern placeholder. The
    * caller guarantees the pattern's metacharacters are intentional (literal `%`/`_`/`\` searches
    * scan-fallback instead), so no `ESCAPE` clause is needed. MySQL forces case sensitivity with
    * `LIKE BINARY` (its default collation is case-insensitive); Postgres `LIKE` is already sensitive.
    */
   likeMatch(column: string): string;
+  /**
+   * Text matching where `LIKE` can't serve (SQLite's ignores ASCII case): a prefix, suffix or substring
+   * match of `value` in `column`, exact, and folded with ASCII `lower()` where `caseInsensitive` (the
+   * needle comes folded). Where present it replaces `likeMatch`, values with LIKE metacharacters included.
+   */
+  textMatch?(column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean): { sql: string; params: string[] };
   /** Turn the compiler's `?` placeholders into the engine's form (`$1…` for pg, `?` for mysql). */
   finalize(sql: string): string;
   /** Quoted table reference for use in a statement. */
@@ -148,6 +195,11 @@ export interface SqlDialect {
   renameColumn(model: string, from: string, to: string): string;
   /** Change a column's type (`ALTER COLUMN … TYPE` on Postgres, `MODIFY COLUMN` on MySQL). */
   alterColumnType(model: string, name: string, type: string): string;
+  /**
+   * Change a column's type in several statements, where the engine can't in one (SQLite). Preferred over
+   * `alterColumnType` where present; the indexes over the column are the backend's to keep.
+   */
+  alterColumnTypeSteps?(model: string, name: string, type: string): string[];
   /** `INSERT … VALUES (…) ON CONFLICT/DUPLICATE` writing every column, updating on uuid conflict. */
   upsert(model: string, columns: string[]): string;
   /**
@@ -190,10 +242,14 @@ export interface SqlDialect {
  */
 const PG_TEXT = 'text COLLATE "C"';
 
+const UPPER_ASCII = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const LOWER_ASCII = "abcdefghijklmnopqrstuvwxyz";
+
 const PG_TYPES: Record<string, string> = {
   uuid: PG_TEXT, // the uuid primary key column type
   text: PG_TEXT,
   integer: "bigint",
+  bigint: "bigint", // bigint(): a signed 64-bit integer
   float: "double precision",
   boolean: "boolean",
   date: "bigint", // epoch milliseconds
@@ -234,6 +290,7 @@ const MYSQL_TYPES: Record<string, string> = {
   // prefix (and a hash, when unique): see `mysqlIndexColumns`.
   text: "longtext",
   integer: "bigint",
+  bigint: "bigint", // bigint(): a signed 64-bit integer
   float: "double",
   boolean: "tinyint(1)",
   date: "bigint",
@@ -258,13 +315,14 @@ export const MYSQL_INDEX_PREFIX = 255;
 /** InnoDB's longest index key (DYNAMIC and COMPRESSED rows), in bytes. */
 const INNODB_MAX_KEY_BYTES = 3072;
 /** Key bytes of a column that indexes whole, by stored-type tag (utf8mb4 takes 4 bytes a character). */
-const MYSQL_KEY_BYTES: Record<string, number> = { uuid: 255 * 4, integer: 8, float: 8, date: 8, boolean: 1 };
+const MYSQL_KEY_BYTES: Record<string, number> = { uuid: 255 * 4, integer: 8, bigint: 8, float: 8, date: 8, boolean: 1 };
 /** Key bytes of a hash key part (`mysqlHash`). */
 export const MYSQL_HASH_BYTES = 32;
 
 /** Key bytes of a column that indexes whole, by its stored-type tag (`uuid` for the primary key). */
 export function mysqlWholeBytes(tag: string | undefined): number {
-  return MYSQL_KEY_BYTES[tag ?? ""] ?? 0;
+  // A DECIMAL packs 9 digits into 4 bytes: at most 16 for the 34 digits a decimal() allows.
+  return decimalSpec(tag ?? "") ? 16 : (MYSQL_KEY_BYTES[tag ?? ""] ?? 0);
 }
 
 /**
@@ -278,9 +336,26 @@ export function mysqlPrefixLength(fixedBytes: number, texts: number): number {
 /** Reserved overflow column: fields with no declared scalar column (e.g. embedded relations) live here as JSON. */
 export const OVERFLOW_COLUMN = "_extra";
 
-function columnDefs(fields: FieldSpec[], types: Record<string, string>, quote: (n: string) => string): string {
+/**
+ * The column type of a stored type in `types`. A `decimal(p,s)` names its precision and scale, so it isn't
+ * in the table: it is `decimal(spec)` (Postgres `numeric(p,s)`, MySQL `decimal(p,s)`).
+ */
+function typeOf(types: Record<string, string>, type: string, decimal: (spec: { precision: number; scale: number }) => string): string {
+  const spec = decimalSpec(type);
+  return spec ? decimal(spec) : (types[type] ?? types.scalar!);
+}
+
+const PG_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `numeric(${precision},${scale})`;
+const MYSQL_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `decimal(${precision},${scale})`;
+
+function columnDefs(
+  fields: FieldSpec[],
+  types: Record<string, string>,
+  quote: (n: string) => string,
+  decimal: (spec: { precision: number; scale: number }) => string
+): string {
   const cols = [`${quote("uuid")} ${types.uuid} PRIMARY KEY`];
-  for (const f of fields) cols.push(`${quote(ident(f.name))} ${types[f.type] ?? types.scalar}`);
+  for (const f of fields) cols.push(`${quote(ident(f.name))} ${typeOf(types, f.type, decimal)}`);
   cols.push(`${quote(OVERFLOW_COLUMN)} ${types.json}`);
   return cols.join(", ");
 }
@@ -288,6 +363,11 @@ function columnDefs(fields: FieldSpec[], types: Record<string, string>, quote: (
 /** A functional key part over the SHA-256 of a string expression: 32 bytes, NULL where it is NULL. */
 export function mysqlHash(sql: string): string {
   return `(CAST(UNHEX(SHA2(${sql}, 256)) AS BINARY(32)))`;
+}
+
+/** A text column with A–Z folded to a–z: one case-sensitive `REPLACE` per letter (`LOWER` folds Unicode). */
+function mysqlFold(column: string): string {
+  return [...UPPER_ASCII].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${letter.toLowerCase()}')`, `\`${ident(column)}\``);
 }
 
 /** The JSON text of a JSON key part's value, or NULL where it is a JSON `null` or missing. */
@@ -313,7 +393,8 @@ export function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<str
   let fixedBytes = 0;
   let texts = 0;
   for (const key of keys) {
-    if (typeof key !== "string") hashes.push(mysqlHash(mysqlJsonText(key)));
+    if (isFoldKey(key)) hashes.push(mysqlHash(mysqlFold(key.column)));
+    else if (typeof key !== "string") hashes.push(mysqlHash(mysqlJsonText(key)));
     else if (prefixed(key)) {
       texts++;
       if (unique) hashes.push(mysqlHash(`\`${ident(key)}\``));
@@ -336,6 +417,7 @@ export function mysqlIndexColumns(keys: IndexKey[], columnTypes: ReadonlyMap<str
 function mysqlPartialKeyParts(keys: IndexKey[], columnTypes: ReadonlyMap<string, string> | undefined, where: string): string {
   return keys
     .map((key) => {
+      if (isFoldKey(key)) return mysqlHash(`CASE WHEN ${where} THEN ${mysqlFold(key.column)} END`);
       if (typeof key !== "string") return mysqlHash(`CASE WHEN ${where} THEN ${mysqlJsonText(key)} END`);
       const scoped = `CASE WHEN ${where} THEN \`${ident(key)}\` END`;
       return columnTypes && MYSQL_PREFIXED_TYPES.has(columnTypes.get(key) ?? "") ? mysqlHash(scoped) : `(${scoped})`;
@@ -384,19 +466,28 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
           params: [pgArrayLiteral(values)]
         })
       : undefined,
-    columnType: (t) => types[t] ?? types.scalar!,
+    columnType: (t) => typeOf(types, t, PG_DECIMAL),
     collation,
     concat: (parts) => `(${parts.join(" || ")})`,
+    bigintHole: "CAST(? AS bigint)",
+    decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
+    // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
+    caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     likeMatch: (column) => `${column} LIKE ?`,
     finalize: (sql) => {
       let i = 0;
       return sql.replace(/\?/g, () => `$${++i}`);
     },
     ref: (m) => `"${ident(m)}"`,
-    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
+    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`, PG_DECIMAL)})`,
     createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
       const parts = keys.map((key) => {
-        const part = typeof key === "string" ? `"${ident(key)}"` : pgJsonKey(key);
+        const part =
+          typeof key === "string"
+            ? `"${ident(key)}"`
+            : isFoldKey(key)
+              ? `(translate("${ident(key.column)}", '${UPPER_ASCII}', '${LOWER_ASCII}'))`
+              : pgJsonKey(key);
         return where !== undefined && keyed ? `(CASE WHEN ${where} THEN ${part} END)` : part;
       });
       const partial = where !== undefined && !keyed ? ` WHERE ${where}` : "";
@@ -427,7 +518,8 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       const tuples = Array.from({ length: rows }, () => `(${columns.map(() => `$${++n}`).join(", ")})`);
       const setCols = updateColumns ?? columns.filter((c) => c !== "uuid");
       const sets = setCols.map((c) => `"${ident(c)}" = excluded."${ident(c)}"`);
-      return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) DO UPDATE SET ${sets.join(", ")}`;
+      const conflict = sets.length ? `DO UPDATE SET ${sets.join(", ")}` : "DO NOTHING";
+      return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) ${conflict}`;
     },
     deleteByUuid: (m) => `DELETE FROM "${ident(m)}" WHERE uuid = $1`,
     deleteMany: (m, count) => `DELETE FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")})`,
@@ -455,15 +547,20 @@ export const mysqlDialect: SqlDialect = {
     const value = mysqlDialect.jsonExtract(column, path);
     return `(CASE WHEN JSON_TYPE(${value}) <> 'NULL' THEN ${value} END)`;
   },
-  columnType: (t) => MYSQL_TYPES[t] ?? MYSQL_TYPES.scalar!,
+  columnType: (t) => typeOf(MYSQL_TYPES, t, MYSQL_DECIMAL),
   concat: (parts) => `CONCAT(${parts.join(", ")})`,
+  bigintHole: "CAST(? AS SIGNED)",
+  decimalHole: (precision, scale) => `CAST(? AS DECIMAL(${precision},${scale}))`,
+  // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
+  caseFold: (operand, upper, text) =>
+    text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,
   // The table's collation (`MYSQL_COLLATION`) is every string column's, including a column added later.
   // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
-    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
+    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``, MYSQL_DECIMAL)}) COLLATE=${MYSQL_COLLATION}`,
   createIndex: (m, name, keys, unique, columnTypes, where) =>
     `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
@@ -534,7 +631,13 @@ function fnv1a(text: string): string {
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */
 export function encodeValue(type: string, value: JsonValue | undefined, dialect: SqlDialect): unknown {
   if (value === undefined || value === null) return null;
+  if (decimalSpec(type) && isDecimalKey(value as unknown)) {
+    // A decimal: its canonical text into a numeric column; SQLite keeps the key's sortable digits.
+    return dialect.name === "sqlite" ? (value as string).slice(1) : decimalKeyText(value as string);
+  }
   switch (type) {
+    case "bigint": // the integer itself, as decimal digits (exact through every driver)
+      return isBigintKey(value as unknown) ? bigintOfKey(value as string).toString() : value;
     case "boolean":
       return dialect.name === "postgres" ? Boolean(value) : value ? 1 : 0;
     case "json": // the json() codec already produced a JSON string — keep it opaque

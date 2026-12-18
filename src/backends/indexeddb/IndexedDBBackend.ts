@@ -22,7 +22,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
-import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeyValue, uniqueScope, type UniqueKeySpec } from "../util/unique.ts";
+import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 const CAPABILITIES: Capabilities = {
@@ -281,8 +281,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       };
       for (const index of this.uniqueIndexes(model)) {
         const native = nativeUnique(index);
-        const spec: UniqueKeySpec = { fields: index.fields.map((field) => field.path), where: uniqueScope(index) };
-        const valuesOf = (record: JsonObject) => spec.fields.map((field) => uniqueKeyValue(record, field));
+        const spec = uniqueKeySpec(index);
+        const valuesOf = (record: JsonObject) => spec.fields.map((field) => uniqueKeyValue(record, field, spec));
         // A native unique index checks a valid key itself; here, only what it can't.
         const checked = (record: JsonObject) => !native || !valuesOf(record).every(isValidKey);
         if (!changes.some((change) => checked(change.record))) continue;
@@ -293,7 +293,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           // IndexedDB keys, else by reading the store.
           const values = valuesOf(record);
           const candidates =
-            values.every(isValidKey) && store.indexNames.contains(index.name)
+            // (A case-insensitive key's index holds the values as written, not folded.)
+            !spec.folded && values.every(isValidKey) && store.indexNames.contains(index.name)
               ? await requestResult<JsonObject[]>(store.index(index.name).getAll((values.length === 1 ? values[0] : values) as IDBValidKey))
               : (everyRecord ??= await requestResult<JsonObject[]>(store.getAll()));
           return candidates.find((candidate) => uniqueKey(candidate, spec) === key)?.uuid as string | undefined;
@@ -324,7 +325,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     // which hold no key) that isn't a valid IndexedDB key.
     return this.uniqueIndexes(change.model).some((index) => {
       if (!nativeUnique(index)) return true;
-      const spec: UniqueKeySpec = { fields: index.fields.map((field) => field.path), where: uniqueScope(index) };
+      const spec = uniqueKeySpec(index);
       return uniqueKey(change.record, spec) !== null && !index.fields.every((field) => isValidKey(uniqueKeyValue(change.record, field.path)));
     });
   }
@@ -869,7 +870,8 @@ function indexKeyPath(index: IndexSpec): string | string[] {
  * non-unique, and `persist` checks its key (`checkUniqueInJs`).
  */
 function nativeUnique(index: IndexSpec): boolean {
-  return !!index.unique && uniqueScope(index) === undefined;
+  // A case-insensitive key is checked in JS (`checkUniqueInJs`): the native index holds raw values.
+  return !!index.unique && uniqueScope(index) === undefined && !index.fields.some((field) => field.caseInsensitive);
 }
 
 /** What makes two index definitions the same index: the key path and uniqueness. */

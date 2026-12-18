@@ -15,6 +15,21 @@ import type { MigrationBuilder } from "../migrations/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
+/**
+ * The record as the database file holds it: every column that isn't NULL, and the `_extra` overflow.
+ * Read directly, so it shows what was written whichever fields a backend knows of.
+ */
+function storedDoc(file: string): Record<string, unknown> {
+  const db = new DatabaseSync(file);
+  try {
+    const { _extra, ...columns } = db.prepare(`SELECT * FROM "Doc"`).get() as Record<string, unknown>;
+    // As the backend reads it: a column with a value wins over the overflow's copy.
+    return { ...(_extra ? JSON.parse(String(_extra)) : {}), ...Object.fromEntries(Object.entries(columns).filter(([, value]) => value !== null)) };
+  } finally {
+    db.close();
+  }
+}
+
 describe("a field dropped by another process's migration", () => {
   it("is not written back by this process's next save, once it has refreshed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "stale-baseline-"));
@@ -41,7 +56,7 @@ describe("a field dropped by another process's migration", () => {
       doc.title = "edited";
       await docs.save(doc).persist();
 
-      const [stored] = await processB.query({ model: "Doc", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      const stored = storedDoc(file);
       expect(stored).toEqual({ uuid: "d1", title: "edited" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -68,7 +83,7 @@ describe("a field dropped by another process's migration", () => {
       await appA.refreshSchemaState(); // its first read of the journal
       doc.title = "edited";
       await docs.save(doc).persist();
-      const [stored] = await processB.query({ model: "Doc", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      const stored = storedDoc(file);
       expect(stored).toEqual({ uuid: "d1", title: "edited" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -144,7 +159,7 @@ describe("a field dropped by another process's migration", () => {
       await appA.refreshSchemaState();
       doc.title = "edited";
       await docs.save(doc).persist();
-      const [stored] = await processB.query({ model: "Doc", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      const stored = storedDoc(file);
       expect(stored).toEqual({ uuid: "d1", title: "edited" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -178,7 +193,7 @@ describe("a field dropped by another process's migration", () => {
       await appA.refreshSchemaState();
       doc.title = "edited";
       await docs.save(doc).persist();
-      const [stored] = await processB.query({ model: "Doc", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      const stored = storedDoc(file);
       expect(stored).toEqual({ uuid: "d1", title: "edited", keep: "k" });
     } finally {
       rmSync(dir, { recursive: true, force: true });

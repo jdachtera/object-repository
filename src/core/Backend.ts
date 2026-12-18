@@ -132,6 +132,13 @@ export interface PersistedChange {
 export interface IndexField {
   path: string;
   descending?: boolean;
+  /**
+   * Key the field on its value with A–Z folded to a–z (ASCII only, as `lower()`), so a unique index
+   * refuses "Ann@x" next to "ann@x" while "Jörg" and "JÖRG" stay distinct. For a top-level `text()` field.
+   * SQLite, Postgres and MySQL index the folded expression; Mongo keeps a folded copy of the value
+   * (`__ci.<path>`, stripped from every read); IndexedDB and the reference compare folded keys.
+   */
+  caseInsensitive?: boolean;
 }
 
 /**
@@ -424,8 +431,9 @@ export type PatchOp =
   // SQL `SET x = <expr>`). All expressions in one patch see the pre-update record (snapshot).
   | { kind: "setExpr"; value: ValueNode }
   | { kind: "unset" }
-  | { kind: "inc"; by: number }
-  | { kind: "mul"; by: number }
+  // `by` is a number, or a `bigint()` field's stored key (`core/bigint.ts`): then the sum is exact.
+  | { kind: "inc"; by: number | string }
+  | { kind: "mul"; by: number | string }
   // Array mutations (Mongo `$push`/`$addToSet`/`$pullAll`). `push` appends; `addToSet` appends only
   // values not already present; `pull` removes every element equal to any of `values`.
   | { kind: "push"; values: JsonValue[] }

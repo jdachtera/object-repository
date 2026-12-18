@@ -14,6 +14,8 @@ export { ComputedProperty } from "./ComputedProperty.ts";
 export {
   text,
   integer,
+  bigint,
+  decimal,
   float,
   boolean,
   date,
@@ -29,6 +31,9 @@ export {
 export type {
   TextOptions,
   NumberOptions,
+  BigintOptions,
+  DecimalOptions,
+  Decimal,
   BooleanOptions,
   DateOptions,
   JsonOptions,

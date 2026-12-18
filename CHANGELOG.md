@@ -10,6 +10,37 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 - `createFetchHandler(adapter)`: the HTTP server as a WHATWG `(Request) => Promise<Response>` handler,
   for Cloudflare Workers, Deno and Bun. Same protocol and options as `createRequestListener`.
+- SQLite/D1: `convertBlobTables`, `sqliteColumnsSql()` and `sqliteLibraryModels` to convert an earlier
+  database to columns; `maxParams` (D1's 100-parameter cap is the `D1Backend` default).
+- `orm.layouts()`: every defined model's stored fields and indexes.
+- Value functions `lower`, `upper` (ASCII case folding) and `toNumber`, `toInt` (strict text-to-number
+  casts), on every engine; pushed down where the engine computes the same result.
+- `bigint()`: signed 64-bit integers as JS `bigint`s, stored natively (`BIGINT` on Postgres/MySQL,
+  `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
+  `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
+  sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on the
+  write-batching engines (in-memory, IndexedDB, SQLite/D1, a standalone Mongo), where they were refused:
+  read-then-write into the transaction's unit of work, seeing its earlier writes, committed or rolled
+  back with it. (Without AsyncLocalStorage they are still refused there.)
+- `onDelete: "cascade" | "setNull" | "restrict"` on `relationToOne`/`relationToMany` (reference storage):
+  removing a record cascades to, clears in, or is refused by (`ReferenceRestrictError`) the records that
+  reference it, resolved when the removal is persisted and written in the same batch, inside
+  transactions too. Soft-deletes don't trigger it.
+- `decimal({ precision, scale })`: exact amounts (precision up to 34, scale up to 30), read and written as
+  canonical text (`"12.30"`; numbers and bigints are accepted on write). Stored as `NUMERIC(p,s)` on
+  Postgres, `DECIMAL(p,s)` on MySQL, `Decimal128` on Mongo (pass `{ decimal128: Decimal128 }` from the
+  driver to `MongoBackend`), and as a sortable text key on SQLite, IndexedDB and in memory. Exact in
+  filters, sorts, unique keys, keyset paging, `inc`, integer `mul` and `sum`/`min`/`max` (typed
+  `Decimal`); `avg` is a number. A value with more fraction digits than the scale, or more digits than
+  the precision, is refused. Widening retypes: a larger scale or more integer digits, `integer` →
+  `decimal` with at least 16 integer digits, `bigint` with at least 19, and `decimal` → `text`.
+- `sort()` takes a computed value (`sort(lower(field("name")))`) and `{ descending, nulls: "first" | "last" }`;
+  keyset `page()` follows both. SQL orders by a value that is text or a number on every row (otherwise in
+  memory), Mongo through an aggregation.
+- Case-insensitive unique keys: `{ path, caseInsensitive: true }` in an index's fields (ASCII folding).
+  SQLite, Postgres and MySQL index the folded expression; Mongo keeps a folded copy under `__ci`, which
+  `define()` now reserves; IndexedDB checks it in the write transaction.
 - A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
   `orm.plan`, `orm.rollback`) with expand/contract phases, rename windows, a lease, resumable phases and
   schema-version negotiation. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).
@@ -67,6 +98,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   run.
 - Postgres: text columns `COLLATE "C"`, catalog lookups in `current_schema()`.
 - MySQL: `LONGTEXT`, `utf8mb4_0900_bin`, `varchar(255)` uuids, whole-value unique keys over text.
+- SQLite/D1 run on the columnar SQL backend shared with Postgres and MySQL: a column per scalar field,
+  `_extra` for the rest, column indexes named `<model>_<index>`, writes scoped to the changed columns.
+  A table in the earlier `(uuid, data)` layout is refused (`SqliteBlobLayoutError`) until it is
+  converted with `convertBlobTables: true` or `sqliteColumnsSql()` ([docs/sqlite.md](docs/sqlite.md)).
 - SQLite/D1: unique violations throw `UniqueConstraintError`; native writes emit change events.
 - Mongo: writes wait for index builds; multi-record persist is all or nothing; TTL indexes expire;
   unique indexes ignore missing keys and refuse arrays.
@@ -90,6 +125,14 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Keyset `page()` over a key that can be null: a descending key lost the records without a value, and
+  a page after one of them seeked past the rest.
+- SQL: a field's column wins over a stale copy of it in `_extra`, and `addField` on a model the backend
+  has no declaration for is read back.
+- A migration that drops a unique index and adds one of the same name without `unique` was refused on
+  Mongo: the runner registered the model with the index layout after the whole migration, so the later
+  index was built before the step that adds the unique one. Each step now registers the indexes as they
+  stand at that step.
 - A unique index a model declares at `define()` was built at once, before the gated contract that adds
   it was released, so an older supported build could be refused writes. On a versioned manager,
   provisioning now leaves it to the contract.

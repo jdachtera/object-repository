@@ -84,7 +84,13 @@ export type ValueNode =
   | { type: "datepart"; part: DatePart; operand: ValueNode; timezone?: string }
   // Format an epoch-ms date (UTC) with a strftime-style pattern restricted to the tokens common to
   // Mongo `$dateToString` and SQL `strftime` (`%Y %m %d %H %M %S %%`), so all engines agree.
-  | { type: "datestring"; format: string; operand: ValueNode; timezone?: string };
+  | { type: "datestring"; format: string; operand: ValueNode; timezone?: string }
+  // A one-operand function: ASCII case folding (`lower`/`upper`, other values → null) and strict
+  // text-to-number casts (`toNumber`, `toInt` truncating toward zero; unparseable → null).
+  | { type: "fn"; fn: ValueFn; operand: ValueNode };
+
+/** The one-operand value functions (`ValueNode` `fn`). */
+export type ValueFn = "lower" | "upper" | "toNumber" | "toInt";
 
 /**
  * A fully-described read request. Sorting and paging are first-class so they are either
@@ -141,8 +147,12 @@ export interface AggregatePlan {
 export interface AggregateResultRow {
   /** Group-key values in `groupBy` order; `[]` for a global aggregate. */
   key: JsonValue[];
-  /** Reduction results keyed by `AggregateStage.name`. */
-  values: Record<string, number>;
+  /**
+   * Reduction results keyed by `AggregateStage.name`. A number, except a `sum`/`min`/`max` over 64-bit
+   * integers (`bigint()` keys), which is the exact integer as decimal digits (a sum may pass 2^63), or
+   * over exact decimals (`decimal()` keys), which is the amount as canonical text at the field's scale.
+   */
+  values: Record<string, number | string>;
 }
 
 /** A ranking window function evaluated per partition (SQL `OVER (…)`, Mongo `$setWindowFields`). */

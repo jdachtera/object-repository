@@ -196,10 +196,15 @@ describe("patchWhere count on the native path", () => {
     await items.persist();
 
     // Between the id pre-query and the UPDATE, a concurrent writer moves one row out of the filter.
+    // (Once: the concurrent patch is itself a `patchMany` by uuid, which runs this pre-query too.)
     const queryUuids = backend.queryUuids.bind(backend);
+    let raced = false;
     backend.queryUuids = async (...args) => {
       const ids = await queryUuids(...args);
-      await backend.patch("Item", ids[0]!, { stock: { kind: "set", value: 9 } }, args[1]);
+      if (!raced) {
+        raced = true;
+        await backend.patch("Item", ids[0]!, { stock: { kind: "set", value: 9 } }, args[1]);
+      }
       return ids;
     };
 

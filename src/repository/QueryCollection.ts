@@ -1,13 +1,14 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, or, eq, gt, lt } from "../expressions/builders.ts";
-import { field, type ValueExpr } from "../expressions/values.ts";
+import { all, and, or, not, eq, gt, lt, isNull } from "../expressions/builders.ts";
+import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
+import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
 import { liveQuery } from "./liveQuery.ts";
 import { AGGREGATORS, type AggregateExpr, type Aggregators } from "./aggregate.ts";
-import { projectValue, type InferSelection, type Selection } from "./projection.ts";
+import { projectValue, valueNodePaths, type InferSelection, type Selection } from "./projection.ts";
 import type { Where } from "./where.ts";
 
 /** Above this many rows, an in-memory aggregate is flagged (the "no silent O(n)" rule, §11). */
@@ -25,7 +26,8 @@ export function warnIfUnbounded(model: string, rowCount: number): void {
 export interface GroupedRow {
   /** The group-key values, parallel to the plan's `groupBy` (see `groupBy` for their form). */
   key: unknown[];
-  values: Record<string, number>;
+  /** A number; a bigint for a `sum`/`min`/`max` over a `bigint()` field, a `Decimal` over a `decimal()` one. */
+  values: Record<string, number | bigint | string>;
 }
 
 /**
@@ -144,9 +146,20 @@ export class QueryCollection<T> {
     return this.filter(parseMongoFilter(filter as MongoFilter));
   }
 
-  /** Append a sort key (checked against the model's fields). */
-  sort(property: keyof T & string, descending = false): QueryCollection<T> {
-    return new QueryCollection(this.source, this.expression, [...this.order, { property, descending }], this.paging, this.includeDeletedFlag);
+  /**
+   * Append a sort key: a field, or a computed value — `sort(lower(field("name")))`, `sort(toNumber(field("v")),
+   * { descending: true })`. `nulls` places the records without a value; by default they come first
+   * ascending and last descending. `sort(field, true)` is `sort(field, { descending: true })`.
+   */
+  sort(property: keyof T & string, options?: boolean | SortOptions): QueryCollection<T>;
+  sort(expr: ValueExpr, options?: boolean | SortOptions): QueryCollection<T>;
+  sort(key: (keyof T & string) | ValueExpr, options: boolean | SortOptions = false): QueryCollection<T> {
+    const { descending = false, nulls } = typeof options === "boolean" ? { descending: options } : options;
+    const sortKey: SortKey =
+      typeof key === "string"
+        ? { property: key, descending, ...(nulls ? { nulls } : {}) }
+        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: key.serialize() };
+    return new QueryCollection(this.source, this.expression, [...this.order, sortKey], this.paging, this.includeDeletedFlag);
   }
 
   /** Restrict to a `[start, end)` window. */
@@ -172,8 +185,8 @@ export class QueryCollection<T> {
    *   while (page.hasMore) page = await users.sort("age").page({ limit: 20, after: page.nextCursor! });
    *
    * The cursor is an opaque token bound to this query's ordering; reusing it under a different `sort`
-   * throws. Ignores any prior `slice()`. Sort keys should be non-null (the `uuid` tiebreaker keeps the
-   * order total even when the other keys tie).
+   * throws. Ignores any prior `slice()`. A sort key may be null: the seek follows the key's null placement.
+   * A computed key (`sort(lower(field("name")))`) seeks by its value too.
    */
   async page(options: { limit: number; after?: string | null }): Promise<Page<T>> {
     const { limit } = options;
@@ -181,7 +194,9 @@ export class QueryCollection<T> {
 
     // Effective order = the declared keys plus a uuid tiebreaker, so the traversal is deterministic.
     const keys: SortKey[] = [...this.order, { property: "uuid", descending: false }];
-    const signature = keys.map((k) => `${k.property}:${k.descending ? "desc" : "asc"}`).join(",");
+    const signature = keys
+      .map((k) => `${k.expr ? JSON.stringify(k.expr) : k.property}:${k.descending ? "desc" : "asc"}${k.nulls ? `:nulls-${k.nulls}` : ""}`)
+      .join(",");
 
     let where = this.expression;
     if (options.after) {
@@ -203,15 +218,29 @@ export class QueryCollection<T> {
     const last = items[items.length - 1];
     const nextCursor =
       hasMore && last !== undefined
-        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k.property)) })
+        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k)) })
         : null;
     return { items, nextCursor, hasMore };
   }
 
-  /** The stored value of `property` on `row` (uuid passes through; scalars go through the codec). */
-  private keyValue(row: T, property: string): JsonValue {
-    const value = (row as Record<string, unknown>)[property];
-    return property === "uuid" ? String(value) : this.source.encodeKey(property, value);
+  /**
+   * A sort key's value on `row`, as stored: a field's through its codec (uuid passes through), a
+   * computed key's evaluated over the stored values of the fields it reads. `null` for no value.
+   */
+  private keyValue(row: T, key: SortKey): JsonValue {
+    const fields = row as Record<string, unknown>;
+    const stored = (property: string): JsonValue => {
+      const value = fields[property];
+      if (value === null || value === undefined) return null;
+      return property === "uuid" ? String(value) : this.source.encodeKey(property, value);
+    };
+    if (!key.expr) return stored(key.property);
+    const record: JsonObject = {};
+    for (const head of new Set(valueNodePaths(key.expr).map((path) => path.split(".")[0]!))) {
+      const value = stored(head);
+      if (value !== null) record[head] = value;
+    }
+    return parseValue(key.expr).evaluate(record) ?? null;
   }
 
   toPlan(): QueryPlan {
@@ -311,9 +340,9 @@ export class QueryCollection<T> {
    * form, as the store holds them: `max(field("createdAt"))` of a `date()` is epoch ms, a codec'd field
    * sums its stored values. A computed (virtual) field can't be reduced (no store holds it).
    */
-  async aggregate<A extends Record<string, AggregateExpr<T>>>(
+  async aggregate<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<{ [K in keyof A]: number }> {
+  ): Promise<AggregateResults<A>> {
     const spec = build(AGGREGATORS as Aggregators<T>);
     // A global aggregate is one row; a store with no rows may return none → zeros.
     const [row] = await this.source.runAggregate(this.aggregatePlan([], spec), this.opts());
@@ -331,10 +360,10 @@ export class QueryCollection<T> {
    * to-one (`null` where it is unset), the array of uuids for a to-many — not a loaded instance: load
    * the records you need with `getMany(keys)`. (`GroupKey` types it.)
    */
-  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T>>>(
+  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     key: K,
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: GroupKey<T[K]> } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: GroupKey<T[K]> } & AggregateResults<A>>> {
     const groups = await this.groupByKeys([field(String(key))], build);
     return groups.map(({ key: keyValues, values }) => ({ key: keyValues[0] as GroupKey<T[K]>, ...values }));
   }
@@ -346,10 +375,10 @@ export class QueryCollection<T> {
    * result type on every engine: a comparison or `allOf` a boolean, arithmetic or a date part a number.
    * A bare `field(…)` key is decoded as `groupBy`'s is (so a `date()` field gives a `Date`).
    */
-  async groupByExpr<A extends Record<string, AggregateExpr<T>>>(
+  async groupByExpr<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keyExpr: ValueExpr,
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: JsonValue | Date } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: JsonValue | Date } & AggregateResults<A>>> {
     const groups = await this.groupByKeys([keyExpr], build);
     return groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue | Date, ...values }));
   }
@@ -359,10 +388,10 @@ export class QueryCollection<T> {
    * field("plan")], …)` or `[year(field("ts")), month(field("ts"))]` for month buckets. The `key` of
    * each group is the array of key values, parallel to the inputs, each as `groupByExpr` gives it.
    */
-  async groupByMany<A extends Record<string, AggregateExpr<T>>>(
+  async groupByMany<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: Array<JsonValue | Date> } & { [N in keyof A]: number }>> {
+  ): Promise<Array<{ key: Array<JsonValue | Date> } & AggregateResults<A>>> {
     const groups = await this.groupByKeys(keys, build);
     return groups.map(({ key, values }) => ({ key: key as Array<JsonValue | Date>, ...values }));
   }
@@ -404,17 +433,17 @@ export class QueryCollection<T> {
   }
 
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
-  private async groupByKeys<A extends Record<string, AggregateExpr<T>>>(
+  private async groupByKeys<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
-  ): Promise<Array<{ key: unknown[]; values: { [N in keyof A]: number } }>> {
+  ): Promise<Array<{ key: unknown[]; values: AggregateResults<A> }>> {
     const spec = build(AGGREGATORS as Aggregators<T>);
     const rows = await this.source.runAggregate(this.aggregatePlan(keys, spec), this.opts());
     return rows.map((row) => ({ key: row.key, values: pickValues(spec, row.values) }));
   }
 
   /** Build the push-down plan from this collection's filter + group keys + an aggregate spec. */
-  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T>>): AggregatePlan {
+  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T, number | bigint | string>>): AggregatePlan {
     return {
       model: this.source.modelName,
       where: this.expression.serialize(),
@@ -442,26 +471,50 @@ export class QueryCollection<T> {
  * The strict "row is after the cursor" predicate for a lexicographic keyset order — expands
  * `(k1, k2, …) > (v1, v2, …)` to `k1 ▷ v1 OR (k1 = v1 AND (k2 ▷ v2 OR …))`, where `▷` is `>` for an
  * ascending key and `<` for a descending one. Built from plain comparators, so it pushes down.
+ *
+ * A key's nulls sit together at one end (`nullsFirst`). After a null bound come the key's non-null values
+ * when nulls are first, and nothing when they are last; after a value come the further values, and the
+ * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out.
  */
 function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Expression {
   const build = (i: number): Expression => {
     const key = keys[i]!;
-    const bound = bounds[i]!;
-    const strict = key.descending ? lt(key.property, bound) : gt(key.property, bound);
+    const bound = bounds[i] ?? null;
+    const subject = key.expr ? parseValue(key.expr) : key.property;
+    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null.
+    const isNullKey = key.expr ? eq(subject as string, null) : isNull(key.property);
+    const first = nullsFirst(key);
+    let strict: Expression;
+    let tie: Expression;
+    if (bound === null) {
+      strict = first ? not(isNullKey) : or(); // `or()` matches nothing
+      tie = isNullKey;
+    } else {
+      const beyond = key.descending ? lt(subject as string, bound) : gt(subject as string, bound);
+      strict = first ? beyond : or(beyond, isNullKey);
+      tie = eq(subject as string, bound);
+    }
     if (i === keys.length - 1) return strict;
-    return or(strict, and(eq(key.property, bound), build(i + 1)));
+    return or(strict, and(tie, build(i + 1)));
   };
   return build(0);
 }
 
-/** Shape a pushed-down result row's values into the typed `{ name: number }` the spec promises. */
-function pickValues<A extends Record<string, unknown>>(
-  spec: A,
-  values: Record<string, number>
-): { [K in keyof A]: number } {
-  const result = {} as { [K in keyof A]: number };
+/** Shape a result row's values into the typed results the spec promises. */
+function pickValues<A extends Record<string, unknown>>(spec: A, values: Record<string, number | bigint | string>): AggregateResults<A> {
+  const result = {} as Record<keyof A, number | bigint | string>;
   for (const name of Object.keys(spec) as Array<keyof A>) {
     result[name] = values[name as string] ?? 0;
   }
-  return result;
+  return result as AggregateResults<A>;
+}
+
+/** What each named aggregate of a spec reduces to: a number, or a bigint over a `bigint()` field. */
+export type AggregateResults<A> = { [K in keyof A]: A[K] extends AggregateExpr<unknown, infer R> ? R : number };
+
+/** How `sort()` orders by a key: its direction, and where records without a value go. */
+export interface SortOptions {
+  descending?: boolean;
+  /** Default: first ascending, last descending. */
+  nulls?: "first" | "last";
 }

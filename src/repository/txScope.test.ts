@@ -73,14 +73,27 @@ describe("a transaction covers its callback, not the manager", () => {
         expect(upserted.map((row) => row.n)).toEqual([3]);
       });
 
-      it("inside the callback, patch() on an outer repository is still refused", async (context) => {
+      it("inside the callback, patch() on an outer repository joins a write-batching transaction, and is refused in a database one", async (context) => {
         const backend = await engine.open();
         if (!backend) return context.skip();
         const { orm, items } = await boot(backend);
         items.save(items.createInstance({ uuid: "x", tag: "a", n: 1 }));
         await items.persist();
-        await expect(orm.transaction(async () => items.patch("x", { n: 2 }))).rejects.toThrow(/transaction/);
-        expect(await stored(backend, "x")).toEqual({ tag: "a", n: 1 });
+        const interactive = typeof (backend as { transaction?: unknown }).transaction === "function" && backend.capabilities.transactions;
+        if (interactive) {
+          // It would run on another connection, outside the transaction: `tx.repository(…)` is the way in.
+          await expect(orm.transaction(async () => items.patch("x", { n: 2 }))).rejects.toThrow(/transaction/);
+          expect(await stored(backend, "x")).toEqual({ tag: "a", n: 1 });
+        } else {
+          const undone = orm.transaction(async () => {
+            await items.patch("x", { n: 2 });
+            throw new Error("undo");
+          });
+          await expect(undone).rejects.toThrow("undo");
+          expect(await stored(backend, "x")).toEqual({ tag: "a", n: 1 });
+          await orm.transaction(async () => void (await items.patch("x", { n: 2 })));
+          expect(await stored(backend, "x")).toEqual({ tag: "a", n: 2 });
+        }
       });
 
       it("a throwing transaction leaves an unrelated request's queued save alone", async (context) => {

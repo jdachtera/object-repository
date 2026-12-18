@@ -10,7 +10,7 @@
  * `applyContracts` defaults to **false**, so a bare `migrate()` in a deploy script can only ever add.
  * Contracts whose gate has cleared are reported as `releasable` and wait for someone to say so.
  */
-import type { Backend, FieldSpec, TransactionalBackend } from "../core/Backend.ts";
+import type { Backend, FieldSpec, IndexSpec, TransactionalBackend } from "../core/Backend.ts";
 import { isMigrationLowering, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
@@ -541,7 +541,7 @@ async function executeOps(
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
       backendName: backend.constructor?.name ?? "this backend",
       after,
-      ...("model" in op ? { typesAfter: typesAfter(options, ops, index, op.model) } : {}),
+      ...("model" in op ? { typesAfter: typesAfter(options, ops, index, op.model), indexesNow: indexesNow(options, ops, index, op.model) } : {}),
       ...(beforePage ? { beforePage } : {}),
       ...(holdLease ? { holdLease } : {}),
       ...(checkpoint
@@ -603,6 +603,24 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
     }
   }
   return types;
+}
+
+/**
+ * The model's indexes as they stand at op `index`: the layout's, less every index a later op of this
+ * run adds or drops. The layout is the application's (the shape after the whole migration, followed
+ * as ops apply), so mid-run it names indexes a later step creates: registered from it, a store builds
+ * that index early, and the step that adds an index of the same name (a unique one, dropped and
+ * replaced) then finds it in the way. An index a later step drops already stands, so leaving it out
+ * changes nothing.
+ */
+function indexesNow(options: Running, ops: MigrationOp[], index: number, model: string): IndexSpec[] {
+  const later = new Set<string>();
+  for (let next = index + 1; next < ops.length; next++) {
+    const op = ops[next]!;
+    if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
+    if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
+  }
+  return (options.models?.[model]?.indexes ?? []).filter((spec) => !later.has(spec.name));
 }
 
 /**

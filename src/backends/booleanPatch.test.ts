@@ -47,7 +47,7 @@ onEveryEngine(engines, "patch, a guarded patch, patchWhere and upsert write a bo
   };
 });
 
-it("SQLite stores a patched boolean as a JSON boolean, as save() does", async () => {
+it("SQLite stores a patched boolean as save() does: 0 or 1 in its INTEGER column", async () => {
   const db = new DatabaseSync(":memory:");
   const orm = new RepositoryManager({ backend: new SQLiteBackend(db) });
   const flags = orm.define({ name: "bpt_raw", properties: { key: integer(), on: boolean() } });
@@ -55,9 +55,9 @@ it("SQLite stores a patched boolean as a JSON boolean, as save() does", async ()
   flags.save(flags.createInstance({ uuid: "patched", key: 2, on: true }));
   await flags.persist();
   await flags.patch("patched", { on: false });
-  const raw = db.prepare(`SELECT uuid, json_type(data, '$.on') AS type FROM "bpt_raw" ORDER BY uuid`).all();
+  const raw = db.prepare(`SELECT uuid, typeof("on") AS type, "on" AS value FROM "bpt_raw" ORDER BY uuid`).all();
   expect(raw).toEqual([
-    { uuid: "patched", type: "false" },
-    { uuid: "saved", type: "false" }
+    { uuid: "patched", type: "integer", value: 0 },
+    { uuid: "saved", type: "integer", value: 0 }
   ]);
 });

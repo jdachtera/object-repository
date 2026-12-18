@@ -96,6 +96,7 @@ export function valueNodePaths(root: ValueNode): string[] {
       case "vnot":
       case "datepart":
       case "datestring":
+      case "fn":
         walk(node.operand);
         break;
       case "vcompare":

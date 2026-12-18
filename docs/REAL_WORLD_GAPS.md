@@ -11,20 +11,13 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| `create`, `patch`, `patchWhere`, `removeWhere` and `upsert` are refused inside `orm.transaction` on batching engines (in-memory, IndexedDB, SQLite/D1, Mongo). | 5 | 3–5 days: queue them in the unit of work and apply at commit. |
-| No portable insert-if-absent: `create({ onConflict })` works only on in-memory and SQLite; elsewhere `save()` with a natural uuid overwrites. No single unique-violation error from every engine. | 4 | 1–2 weeks. |
+| No portable insert-if-absent: `create({ onConflict })` works on in-memory and the SQL backends, not on IndexedDB or Mongo, where `save()` with a natural uuid overwrites. No single unique-violation error from every engine. | 4 | 1 week. |
 
 ## Common application features
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Cascades on relations: removing a record leaves the records that reference it. | 8 | 1–2 weeks for `ON DELETE CASCADE / SET NULL`. |
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
-| Case-insensitive equality, unique keys and ordering: no `lower()`, no expression index. | 9 | 1–2 days for `lower()`/`upper()`; 1–2 weeks for case-insensitive unique keys. |
-| Sort by an expression, and NULL placement: `sort()` takes field names only; NULLs sort first ascending. | 7 | 1–1.5 weeks, including keyset paging. |
-| Cast text to a number (EAV values, custom fields). | 3 | 1–2 days for `toNumber()`/`toInt()`. |
-| 64-bit integers: `integer()` is exact only to 2^53. | 6 | 1–2 days for validated string ids; 1–2 weeks for `bigint()`. |
-| Exact decimals for money. | 3 | 3–5 days for scaled-integer `decimal({ scale })`; 2–3 weeks native. |
 | `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
 | Reading soft-deleted rows through `get()` and relations (queries have `includeDeleted()`). | 1 | Half a day to a day. |
 
@@ -45,5 +38,18 @@ the applications that need it; effort assumes tests on every engine. The build o
 ## Expressible today
 
 - Integer division: `div(sub(a, mod(a, b)), b)`.
-- Zoned date bucketing on SQLite: a `switchExpr` over the time zone's DST transitions.
+- Case-insensitive equality: `eq(lower(field("email")), "ann@example.com")` (ASCII folding).
+- Case-insensitive unique keys: `{ fields: [{ path: "email", caseInsensitive: true }], unique: true }`.
+- Sorting by an expression and placing nulls: `sort(lower(field("name")))`, `sort("n", { nulls: "last" })`,
+  keyset `page()` included.
+- Text to number: `toNumber(field("value"))`, `toInt(…)` for EAV values and custom fields.
+- 64-bit integers: `bigint()` (snowflake ids, external ids), exact in filters, sorts, unique keys, paging,
+  `inc` and `sum`/`min`/`max`. The fixtures still show the padded-text ports they were written with.
+- Exact decimals for money: `decimal({ precision, scale })`, read and written as text (`"12.30"`), stored
+  natively (`NUMERIC`, `DECIMAL`, Decimal128) and exact in filters, sorts, unique keys, paging, `inc`,
+  integer `mul` and `sum`/`min`/`max`.
+- Cascades on relations: `onDelete: "cascade" | "setNull" | "restrict"` on a reference relation, applied
+  in the persist that carries the removal.
+- `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on every engine,
+  reading the transaction's own writes and committing with it.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

@@ -66,7 +66,8 @@ Cases labelled **GAP** in `app.test.ts` pin the workaround that does work. See a
   level.
 - **ORDER BY an expression, and NULLS LAST.** This affects `get_sort_order`, the prioritized notification menu
   and BookmarkQuery's `reminder_at` order. The port uses bucketed or nearest-neighbour queries.
-- **Expression and case-insensitive unique indexes.** These use the shadow columns listed above.
+- **Expression unique indexes.** These use the shadow columns listed above. (A case-insensitive one is
+  `caseInsensitive: true`, ASCII folding; the tag test uses it, the port keeps `name_lower` elsewhere.)
 - **CAST.** Sorting by a custom field `::integer` is done in JS, so that list can't be paged in the database.
 - **Full-text search and Unicode case folding.** Search is a case-insensitive substring match with no
   ranking, and the folding is ASCII-only.

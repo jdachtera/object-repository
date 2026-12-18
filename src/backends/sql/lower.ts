@@ -10,7 +10,7 @@
  * (metadata, O(1)) instead of rewriting every row, and a field copy is a single set-based `UPDATE`
  * instead of N round-trips.
  */
-import { encodeValue, physicalIndexName, type SqlDialect } from "./dialect.ts";
+import { encodeValue, physicalIndexName, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { partialIndexWhere } from "./indexPredicate.ts";
 import { coerce } from "../../migrations/coerce.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -41,7 +41,7 @@ export function lowerToSql(
   // `?` is text: not finalized, which would number it as a placeholder. `keyedPartial`: the server's
   // partial indexes can't be trusted (`SqlDialect.createIndex`'s `keyed`).
   const createIndex = (model: string, name: string, index: IndexSpec, paths: string[], types?: ReadonlyMap<string, string>): Statement => ({
-    sql: dialect.createIndex(model, name, paths, !!index.unique, types, partialIndexWhere(model, index, dialect, types), keyedPartial),
+    sql: dialect.createIndex(model, name, foldedKeys(index, paths), !!index.unique, types, partialIndexWhere(model, index, dialect, types), keyedPartial),
     params: []
   });
 
@@ -168,32 +168,41 @@ const TEXT_FORMS = new Set(["text", "json", "scalar"]);
  */
 function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect: SqlDialect): Statement[] | null {
   const ddl = (sql: string): Statement => ({ sql: dialect.finalize(sql), params: [] });
-  const alter = (to: string): Statement => ddl(dialect.alterColumnType(op.model, op.field, dialect.columnType(to)));
+  // One statement, or the steps an engine that can't change a type in place takes (SQLite).
+  const alterSteps = (to: string): Statement[] =>
+    dialect.alterColumnTypeSteps
+      ? dialect.alterColumnTypeSteps(op.model, op.field, dialect.columnType(to)).map(ddl)
+      : [ddl(dialect.alterColumnType(op.model, op.field, dialect.columnType(to)))];
   const table = dialect.ref(op.model);
   const column = dialect.column(op.field);
 
   if (op.from === op.to) return [];
-  if (op.from === "integer" && op.to === "float") return [alter("float")];
+  if (op.from === "integer" && op.to === "float") return alterSteps("float");
 
   if (NUMERIC_OR_BOOLEAN.has(op.from) && TEXT_FORMS.has(op.to)) {
-    const statements = [alter(op.to)];
-    // MySQL stores a boolean as tinyint, so its text form is "1"/"0", where coerce() says "true"/"false".
-    if (op.from === "boolean" && dialect.name === "mysql") {
+    const statements = alterSteps(op.to);
+    // MySQL and SQLite store a boolean as 1/0, so its text form is "1"/"0", where coerce() says "true"/"false".
+    if (op.from === "boolean" && (dialect.name === "mysql" || dialect.name === "sqlite")) {
       statements.push(ddl(`UPDATE ${table} SET ${column} = CASE ${column} WHEN '1' THEN 'true' WHEN '0' THEN 'false' ELSE ${column} END`));
     }
     return statements;
   }
 
   if (op.from === "text" && (op.to === "json" || op.to === "scalar")) {
-    const quote = dialect.name === "mysql" ? `JSON_QUOTE(${column})` : `to_json(${column})::text`;
-    const statements = dialect.columnType("text") === dialect.columnType(op.to) ? [] : [alter(op.to)];
+    const quote = dialect.name === "mysql" ? `JSON_QUOTE(${column})` : dialect.name === "sqlite" ? `json_quote(${column})` : `to_json(${column})::text`;
+    const statements = dialect.columnType("text") === dialect.columnType(op.to) ? [] : alterSteps(op.to);
     statements.push(ddl(`UPDATE ${table} SET ${column} = ${quote} WHERE ${column} IS NOT NULL`));
     return statements;
   }
 
   if (op.from === "array" && (op.to === "json" || op.to === "scalar")) {
-    return dialect.columnType("array") === dialect.columnType(op.to) ? [] : [alter(op.to)];
+    return dialect.columnType("array") === dialect.columnType(op.to) ? [] : alterSteps(op.to);
   }
 
   return null;
+}
+
+/** An index's column keys, a case-insensitive field (`IndexField.caseInsensitive`) as its folded value. */
+function foldedKeys(index: IndexSpec, paths: string[]): IndexKey[] {
+  return paths.map((path, i) => (index.fields[i]?.caseInsensitive ? { column: path, fold: true } : path));
 }

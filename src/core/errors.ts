@@ -28,6 +28,26 @@ export class RemoteError extends ObjectRepositoryError {
   }
 }
 
+/**
+ * A removal refused because records still reference the removed one through a relation declared
+ * `onDelete: "restrict"`: `referrers` records of `model` hold it in `relation`. Nothing of the persist that
+ * carried the removal was written.
+ */
+export class ReferenceRestrictError extends ObjectRepositoryError {
+  constructor(
+    readonly removedModel: string,
+    readonly model: string,
+    readonly relation: string,
+    readonly referrers: number
+  ) {
+    super(
+      `Can't remove a "${removedModel}" record: ${referrers} "${model}" record${referrers === 1 ? "" : "s"} still reference${referrers === 1 ? "s" : ""} it through "${relation}" (onDelete: "restrict").`,
+      "REFERENCE_RESTRICT"
+    );
+    this.name = "ReferenceRestrictError";
+  }
+}
+
 /** Whether `error` is one the library threw on purpose (see `ObjectRepositoryError`). */
 export function isObjectRepositoryError(error: unknown): error is ObjectRepositoryError {
   return error instanceof ObjectRepositoryError;
