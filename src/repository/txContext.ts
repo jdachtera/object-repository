@@ -1,3 +1,4 @@
+import type { JsonObject } from "../core/types.ts";
 import type { Backend } from "../core/Backend.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 import type { TransactionMode, TransactionState } from "./Repository.ts";
@@ -15,6 +16,8 @@ export interface ActiveTransaction {
   backend: Backend;
   /** The tracker of the instances those writes carry, dropped from the identity maps on a rollback. */
   pending: PendingWrites;
+  /** A write-batching transaction's held writes (`UnitOfWork.heldRows`), for reading its own writes. */
+  heldRows?: (model: string) => Map<string, JsonObject | null>;
   /**
    * Set once the callback has returned or thrown. Work it started may still run in its async context
    * (a timer, a fire-and-forget write): that work is no longer inside the transaction.

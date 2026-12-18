@@ -1454,10 +1454,10 @@ describe("redmine GAP pins on specific engines", () => {
     expect(await race(sqlite!)).toEqual({ winners: 1, lock_version: 1 });
   });
 
-  // GAP — the natural port of Issue#save's set-based nested-set update inside a transaction:
-  // `tx.repository("rm_issues").patchWhere(…)` is refused on write-batching engines (reference, SQLite,
-  // IndexedDB, Mongo), and works on Postgres (a real interactive transaction).
-  it("GAP patchWhere inside orm.transaction: refused on the reference, committed on Postgres", async () => {
+  // The natural port of Issue#save's set-based nested-set update inside a transaction:
+  // `tx.repository("rm_issues").patchWhere(…)` joins the commit on write-batching engines (reference,
+  // SQLite, IndexedDB, Mongo), and runs in a real interactive transaction on Postgres.
+  it("patchWhere inside orm.transaction: committed on the reference and on Postgres", async () => {
     const natural = async (backend: Backend) => {
       const { orm } = await site(backend);
       try {
@@ -1469,7 +1469,7 @@ describe("redmine GAP pins on specific engines", () => {
         return (error as Error).message.split(" —")[0];
       }
     };
-    expect(await natural(engines.reference())).toBe("patchWhere() cannot run inside a transaction on a non-transactional backend");
+    expect(await natural(engines.reference())).toBe(10);
     const pg = await engines.list.find((e) => e.name === "Postgres")!.open();
     if (pg) expect(await natural(pg)).toBe(10);
   });

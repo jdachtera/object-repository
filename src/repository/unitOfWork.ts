@@ -46,6 +46,19 @@ export class UnitOfWork {
     });
   }
 
+  /**
+   * The records of `model` the transaction has written and not committed, by uuid, as they will be
+   * stored — `null` for one it removes. Lets a write inside the transaction read its own earlier writes.
+   */
+  heldRows(model: string): Map<string, JsonObject | null> {
+    const rows = new Map<string, JsonObject | null>();
+    for (const write of this.held) {
+      if (write.model !== model) continue;
+      rows.set(String(write.record.uuid), write.kind === "save" ? write.record : null);
+    }
+    return rows;
+  }
+
   /** Queue the held writes on the backend, in the order they were made. Flush it in the same turn. */
   replay(): void {
     const held = this.held;

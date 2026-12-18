@@ -48,7 +48,11 @@ await orm.transaction(async () => {
 
 `orm.transaction()` is a database transaction on Postgres, MySQL and a Mongo replica set, and one
 flush of its own unit of work elsewhere; concurrent requests' writes never join it. On Postgres and
-MySQL the callback can read its own uncommitted writes through `tx.repository("User")`.
+MySQL the callback can read its own uncommitted writes through `tx.repository("User")`. `create`,
+`patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine: natively in a database
+transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
+writes, and all of them commit or roll back together (a concurrent writer outside the transaction can
+still change a record between the read and the commit; use a unique key to catch a racing insert).
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.

@@ -12,6 +12,7 @@ import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
 import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
+import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
 import type { AnyProperty, InferModel, PropertyMap } from "../properties/infer.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
@@ -569,6 +570,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     options?: { onConflict?: InsertMode }
   ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
     this.assertImmediateWriteAllowed("create()");
+    if (this.batching()) return this.createInTransaction(data, options?.onConflict ?? "fail");
     const instance = this.queueCreate(data, options);
     const uuid = String((instance as Record_).uuid);
     // A create held back while the journal was being read (see `enqueueSave`) goes out with it.
@@ -666,9 +668,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Where the runtime can tell the transaction's own code from a concurrent caller's, only the code
     // inside the transaction is held to it; elsewhere, everything is while any transaction is open.
     const mode = txContext.available ? (txContext.current(this.txState)?.mode ?? "none") : this.txState.mode;
+    // Inside a write-batching transaction the write is read-then-write into its unit (`batching()`).
+    if (mode === "batching" && this.batching()) return;
     if (mode === "batching") {
       throw new Error(
-        `${op} cannot run inside a transaction on a non-transactional backend — its write commits immediately and won't roll back. Use save()/remove() inside the transaction, or run on a backend with interactive transactions (Postgres/MySQL).`
+        `${op} cannot run inside a transaction on a non-transactional backend in a runtime without AsyncLocalStorage — the transaction's own calls can't be told from a concurrent caller's, so its write would commit immediately. Use save()/remove() inside the transaction, or run on a backend with interactive transactions (Postgres/MySQL).`
       );
     }
     if (mode === "interactive" && !this.scoped) {
@@ -710,6 +714,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // The cached instance stays the record's one instance: the write brings it up to the patched values
     // (keeping fields edited here and not yet saved), so an object reached through a relation, or held
     // from an earlier read, never holds the old ones. Saved, those would be written back over the patch.
+    if (this.batching()) {
+      const where = options?.where ? and(eq("uuid", uuid), options.where) : eq("uuid", uuid);
+      const pre = await this.preprocessWhere(where.serialize());
+      const [row] = await this.patchInTransaction(substituteNode(pre.node, this.mirrors), ops);
+      return row ? ((await this.instancesOf([row]))[0] as InferModel<P>) : null;
+    }
     const seen = this.baselinesOf([uuid]);
     if (!(await this.writePatch(uuid, ops, options?.where))) return null;
     // The result cache can't tell which cached queries the new values move the record into or out of.
@@ -856,6 +866,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const pre = await this.preprocessWhere(filter.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
+    if (this.batching()) {
+      const rows = await this.rowsInTransaction({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } });
+      const target = this.writeTarget();
+      for (const row of rows) {
+        target.backend.remove(this.modelName, { uuid: row.uuid as Uuid }, this.ctx);
+        target.pending.noteRemoval(this.modelName, row.uuid as Uuid);
+      }
+      this.cache.invalidateResults();
+      return rows.length;
+    }
     const uuids = await this.backend.queryUuids({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } }, this.ctx);
     if (uuids.length === 0) return 0;
     for (const uuid of uuids) {
@@ -885,6 +905,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(filter.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
+    if (this.batching()) return (await this.patchInTransaction(pre.node, ops)).length;
 
     let uuids: Uuid[];
     let seen = new Map<Uuid, JsonObject | undefined>();
@@ -961,6 +982,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0, end: 1 } };
     // What a new record is built from, on either path below.
     const insertData = { ...this.upsertSeed(match.serialize()), ...(setOnInsert as Record_), ...(set as Record_) };
+    if (this.batching()) {
+      const [row] = await this.rowsInTransaction(plan);
+      const instance = row ? (await this.instancesOf([row]))[0]! : this.createInstance(insertData as Partial<InferModel<P>>);
+      if (row) this.applyFields(instance as Record_, set);
+      this.save(instance as InferModel<P>);
+      this.cache.invalidateResults();
+      return instance as InferModel<P>;
+    }
 
     // Native atomic upsert when the backend supports it and the data is scalar-only (relations need
     // the read-then-write path to cascade). Otherwise: read-then-write — correct, just not atomic.
@@ -2186,7 +2215,6 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this.scoped ? undefined : txContext.current(this.txState);
   }
 
-  /** Where a write queued now goes, and the tracker that records the instance it carries. */
   /**
    * Apply the relations' `onDelete` to the hard removals queued so far (`OnDelete`), queueing what they
    * imply into the same batch: the records to cascade to are removed (until no new one is found), then a
@@ -2286,6 +2314,87 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this.writeTarget().backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
   }
 
+  /**
+   * The held writes of the write-batching transaction this call runs in, or `undefined` outside one. There
+   * `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` read the records — the transaction's own
+   * uncommitted writes over the store's (`rowsInTransaction`) — compute the result, and queue it into the
+   * transaction, which commits it with the rest or drops it: atomic with the transaction, though a
+   * concurrent writer outside it can still change a record between the read and the commit.
+   */
+  private batching(): ((model: string) => Map<string, JsonObject | null>) | undefined {
+    if (!txContext.available) return undefined;
+    const active = txContext.current(this.txState);
+    return active?.mode === "batching" ? active.heldRows : undefined;
+  }
+
+  /** The stored rows `plan` matches, as the transaction sees them: its held writes over the store's. */
+  private async rowsInTransaction(plan: QueryPlan): Promise<JsonObject[]> {
+    const rows = await this.backend.query({ ...plan, paging: { start: 0 } }, this.ctx);
+    const held = this.batching()?.(this.modelName);
+    let matched = rows;
+    if (held && held.size > 0) {
+      const where = parse(plan.where);
+      matched = rows.filter((row) => !held.has(String(row.uuid)));
+      for (const record of held.values()) if (record && where.match(record)) matched.push(structuredClone(record));
+    }
+    return plan.paging.end !== undefined ? matched.slice(0, plan.paging.end) : matched;
+  }
+
+  /**
+   * Inside a write-batching transaction: patch the rows `where` matches (as it sees them), each computed
+   * and checked before any is queued, and queue them into it. Resolves the patched rows.
+   */
+  private async patchInTransaction(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<JsonObject[]> {
+    const rows = await this.rowsInTransaction({ model: this.modelName, where, order: [], paging: { start: 0 } });
+    for (const row of rows) {
+      applyPatch(row, ops);
+      this.checkComputed(row, ops);
+    }
+    const target = this.writeTarget();
+    for (const row of rows) {
+      const uuid = String(row.uuid);
+      target.backend.save(this.modelName, row, this.ctx);
+      // Dropped from the identity map if the transaction rolls back.
+      target.pending.add(this.holder, uuid);
+      // The record's one instance takes the patched values, keeping edits made here and not yet saved.
+      const instance = this.cache.getInstance(uuid) as Record_ | undefined;
+      const was = this.cache.getBaseline(uuid);
+      if (instance && was) {
+        this.adoptCommitted(instance, was, row);
+        this.cache.setBaseline(uuid, row);
+      } else if (instance) this.cache.deleteInstance(uuid);
+    }
+    this.cache.invalidateResults();
+    return rows;
+  }
+
+  /** `create()` inside a write-batching transaction: refused or skipped if the uuid is taken as it sees it. */
+  private async createInTransaction(data: Partial<InferModel<P>>, onConflict: InsertMode): Promise<{ inserted: boolean; instance: InferModel<P> }> {
+    const instance = this.createInstance(data);
+    const uuid = (instance as Record_).uuid as Uuid;
+    const [taken] = await this.rowsInTransaction({ model: this.modelName, where: eq("uuid", uuid).serialize(), order: [], paging: { start: 0, end: 1 } });
+    if (taken) {
+      if (onConflict === "ignore") return { inserted: false, instance };
+      throw new UniqueConstraintError(this.modelName, ["uuid"]);
+    }
+    // Insert-only at commit too: a record a concurrent writer stored meanwhile fails the commit ("fail").
+    this.enqueueSave(instance as Record_, new Set(), onConflict);
+    return { inserted: true, instance };
+  }
+
+  /** Instances for stored rows, through the identity map, with their relations loaded (as `execute`). */
+  private async instancesOf(rows: JsonObject[]): Promise<Record_[]> {
+    const instances = rows.map((row) => this.materialize(row, true));
+    try {
+      await this.loadRelationsForBatch(instances, rows);
+    } finally {
+      for (const instance of instances) this.mergeBase.delete(instance);
+    }
+    for (const row of rows) this.writeTarget().pending.add(this.holder, String(row.uuid));
+    return instances;
+  }
+
+  /** Where a write queued now goes, and the tracker that records the instance it carries. */
   private writeTarget(): { backend: Backend; pending: PendingWrites } {
     return this.joined() ?? { backend: this.backend, pending: this.pending };
   }

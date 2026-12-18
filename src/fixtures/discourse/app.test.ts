@@ -235,9 +235,8 @@ describe("discourse", () => {
 
   // GAP — PostCreator#create runs everything above inside `Post.transaction` (under DistributedMutex
   // "topic_id_N"), and next_post_number is an `UPDATE … RETURNING` inside it. The natural port — `patch()`
-  // inside `orm.transaction` — is refused on the write-batching engines (reference, SQLite, IndexedDB, Mongo:
-  // "cannot run inside a transaction on a non-transactional backend") and works only on Postgres/MySQL
-  // (pinned below). The portable workaround is read-modify-write `save()`s queued in the transaction: atomic on
+  // inside `orm.transaction` — runs natively on Postgres/MySQL and as read-then-write queued into the
+  // transaction on the write-batching engines (pinned below). The portable workaround is read-modify-write `save()`s queued in the transaction: atomic on
   // commit and discarded when PostCreator rolls back (here: a validation error raised after the topic was
   // built), but with no isolation against a concurrent poster — Discourse's mutex has no counterpart.
   onEveryEngine(engines, "GAP: PostCreator in a transaction — new topic + first post as queued saves; a failure rolls everything back", async (backend) => {
@@ -289,8 +288,8 @@ describe("discourse", () => {
         return topic?.highest_post_number;
       });
     };
-    it("is refused on the write-batching reference", async () => {
-      await expect(naturalPort(engines.reference())).rejects.toThrow(/cannot run inside a transaction on a non-transactional backend/);
+    it("joins the transaction on the write-batching reference", async () => {
+      expect(await naturalPort(engines.reference())).toBe(9);
     });
     it("works inside a real Postgres transaction", async (context) => {
       const backend = await engines.list.find((e) => e.name === "Postgres")!.open();

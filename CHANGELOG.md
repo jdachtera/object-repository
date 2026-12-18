@@ -19,6 +19,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on the
+  write-batching engines (in-memory, IndexedDB, SQLite/D1, a standalone Mongo), where they were refused:
+  read-then-write into the transaction's unit of work, seeing its earlier writes, committed or rolled
+  back with it. (Without AsyncLocalStorage they are still refused there.)
 - `onDelete: "cascade" | "setNull" | "restrict"` on `relationToOne`/`relationToMany` (reference storage):
   removing a record cascades to, clears in, or is refused by (`ReferenceRestrictError`) the records that
   reference it, resolved when the removal is persisted and written in the same batch, inside

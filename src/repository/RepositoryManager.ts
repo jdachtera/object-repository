@@ -415,7 +415,13 @@ export class RepositoryManager {
       );
     }
     const unit = new UnitOfWork(this.backend);
-    const active: ActiveTransaction = { owner: this.txState, mode: "batching", backend: unit.view, pending: new PendingWrites() };
+    const active: ActiveTransaction = {
+      owner: this.txState,
+      mode: "batching",
+      backend: unit.view,
+      pending: new PendingWrites(),
+      heldRows: (model) => unit.heldRows(model)
+    };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");
     let result: T;

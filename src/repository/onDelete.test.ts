@@ -34,7 +34,10 @@ function models(backend: Backend) {
       editor: relationToOne<Ref>({ model: "od_users", onDelete: "setNull" })
     }
   });
-  const accounts = orm.define({ name: "od_accounts", properties: { owner: relationToOne<Ref>({ model: "od_users", onDelete: "restrict" }) } });
+  const accounts = orm.define({
+    name: "od_accounts",
+    properties: { owner: relationToOne<Ref>({ model: "od_users", onDelete: "restrict" }) }
+  });
   return { orm, users, tags, posts, comments, accounts };
 }
 
