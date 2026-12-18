@@ -20,7 +20,8 @@ import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, 
 import type { JsonValue, SortKey } from "../../core/types.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
-import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
+import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
@@ -112,6 +113,16 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "nin":
       return compileIn(node.type, node.property, node.values, d, columns);
     case "between":
+      if (decimalSpec(columns?.get(node.property))) {
+        const type = columns!.get(node.property)!;
+        const { precision, scale } = decimalSpec(type)!;
+        if (!isDecimalKey(node.lowerEnd as unknown) || !isDecimalKey(node.upperEnd as unknown)) return null;
+        const hole = d.decimalHole(precision, scale);
+        return {
+          sql: `${d.column(node.property)} BETWEEN ${hole} AND ${hole}`,
+          params: [encodeValue(type, node.lowerEnd, d) as JsonValue, encodeValue(type, node.upperEnd, d) as JsonValue]
+        };
+      }
       if (columns?.get(node.property) === "bigint") {
         if (!isBigintKey(node.lowerEnd as unknown) || !isBigintKey(node.upperEnd as unknown)) return null;
         return {
@@ -249,6 +260,16 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
   // reference orders no array or object at all.
   const kind = columns?.get(property);
   if ((kind === "array" || kind === "embedded") && op !== "=" && op !== "!=") return null;
+  const decimal = decimalSpec(kind);
+  if (decimal) {
+    // An exact decimal column, compared with the amount a stored key names (`core/decimal.ts`).
+    if (!isDecimalKey(value as unknown)) return null;
+    const col = d.column(property);
+    const hole = d.decimalHole(decimal.precision, decimal.scale);
+    const param = encodeValue(kind!, value, d) as JsonValue;
+    if (op === "!=") return { sql: `(${col} <> ${hole} OR ${col} IS NULL)`, params: [param] };
+    return { sql: `${col} ${OP[op]} ${hole}`, params: [param] };
+  }
   if (kind === "bigint") {
     // A 64-bit integer column, compared with the integer a stored key names (`core/bigint.ts`). Anything
     // else (a comparand the repository didn't key) is left to the reference.
@@ -312,6 +333,15 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
   if (!TOP.test(property)) return null;
   if (values.length === 0) return { sql: kind === "in" ? "0=1" : "1=1", params: [] };
   if (columns?.get(property) === "bigint") return compileBigintIn(kind, property, values, d);
+  const decimal = decimalSpec(columns?.get(property));
+  if (decimal) {
+    if (!values.every((value) => isDecimalKey(value as unknown))) return null;
+    const type = columns!.get(property)!;
+    const params = values.map((value) => encodeValue(type, value, d) as JsonValue);
+    const col = d.column(property);
+    const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
+    return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+  }
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
     // strings then, whatever the values' types.
@@ -359,7 +389,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
         // A bigint() column holds the integer, where the expression would compare its stored key.
-        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint") return null;
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type)) return null;
       }
       return { sql: d.column(node.path), params: [] };
     }

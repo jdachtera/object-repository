@@ -149,7 +149,8 @@ export interface AggregateResultRow {
   key: JsonValue[];
   /**
    * Reduction results keyed by `AggregateStage.name`. A number, except a `sum`/`min`/`max` over 64-bit
-   * integers (`bigint()` keys), which is the exact integer as decimal digits: a sum may pass 2^63.
+   * integers (`bigint()` keys), which is the exact integer as decimal digits (a sum may pass 2^63), or
+   * over exact decimals (`decimal()` keys), which is the amount as canonical text at the field's scale.
    */
   values: Record<string, number | string>;
 }

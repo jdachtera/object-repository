@@ -18,6 +18,7 @@ import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalKey, decimalKeyText, decimalSpec, decimalUnits, isDecimalKey, type DecimalType } from "../core/decimal.ts";
 
 /** A value that has no exact representation under the target type. */
 export class CoercionError extends ObjectRepositoryError {
@@ -43,8 +44,17 @@ export class CoercionError extends ObjectRepositoryError {
 export function coerce(value: JsonValue, to: StoredType, from?: StoredType): JsonValue {
   if (value === null) return null;
   if (from === to) return value;
-  switch (to) {
+  const decimal = decimalSpec(to);
+  if (decimal) {
+    // An amount at the target's precision and scale: a key re-scaled (only ever widened), else a number or text.
+    const amount = isDecimalKey(value as unknown) ? decimalKeyText(value as string) : isBigintKey(value as unknown) ? bigintOfKey(value as string) : value;
+    const units = decimalUnits(amount, decimal.precision, decimal.scale);
+    if (typeof units === "string") throw new CoercionError(value, to);
+    return decimalKey(units, decimal.precision, decimal.scale);
+  }
+  switch (to as Exclude<StoredType, DecimalType>) {
     case "text":
+      if (isDecimalKey(value as unknown)) return decimalKeyText(value as string); // the amount, not the key
       if (isBigintKey(value as unknown)) return bigintOfKey(value as string).toString(); // its decimal digits, not the key
       if (typeof value !== "string") return stringify(value);
       // Already text, but a float an engine rendered its own way (`1e+15`, `1e-07`): the text form is
@@ -91,6 +101,7 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
  */
 export function fitsStored(value: JsonValue | undefined, type: StoredType): boolean {
   if (value === null || value === undefined) return true;
+  if (decimalSpec(type)) return isDecimalKey(value as unknown);
   switch (type) {
     case "text":
     case "json":

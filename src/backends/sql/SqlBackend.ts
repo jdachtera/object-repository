@@ -38,6 +38,7 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
 import { blobConversionStatements } from "../sqlite/blobLayout.ts";
 import { bigintKeyOf } from "../../core/bigint.ts";
+import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
@@ -1604,10 +1605,14 @@ export class SqlBackend
         const source = jsonSource(field, cols);
         return source && this.dialect.jsonExtract(source.column, source.path);
       };
+      const native = (field: string) => cols.get(field) === "bigint" || decimalSpec(cols.get(field)) !== null;
       const keyParam = (field: string, value: JsonValue): JsonValue =>
-        cols.get(field) === "bigint" ? (encodeValue("bigint", value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
-      const keyHole = (field: string) =>
-        cols.get(field) === "bigint" ? this.dialect.bigintHole : field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue();
+        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+      const keyHole = (field: string) => {
+        const decimal = decimalSpec(cols.get(field));
+        if (decimal) return this.dialect.decimalHole(decimal.precision, decimal.scale);
+        return cols.get(field) === "bigint" ? this.dialect.bigintHole : field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue();
+      };
       const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null) && (!spec.folded || !!this.dialect.caseFold));
       if (keySets.length === 0) continue;
 
@@ -1652,7 +1657,7 @@ export class SqlBackend
           const params = keyParams(batch);
           if (fields.length === 1) {
             const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
-            if (d.anyOf && batch.length > listMax && cols.get(fields[0]!) !== "bigint" && params.every((v) => typeof v === "string" || typeof v === "number")) {
+            if (d.anyOf && batch.length > listMax && !native(fields[0]!) && params.every((v) => typeof v === "string" || typeof v === "number")) {
               const any = d.anyOf(keyColumnOf(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
               return { sql: any.sql, params: any.params };
             }
@@ -1721,6 +1726,10 @@ export class SqlBackend
 
 /** Decode a column value back to its stored form (the shape the repository's codec expects). */
 function decodeValue(type: string, value: unknown): JsonValue {
+  const decimal = decimalSpec(type);
+  // A numeric column's text (or SQLite's key digits) as the stored key. A driver's number is exact only
+  // where it prints back the value written; anything it rounded fails the precision check.
+  if (decimal) return decimalKeyOf(value, decimal.precision, decimal.scale);
   switch (type) {
     case "bigint": // a driver's string, bigint or number, as the stored key
       // A number past 2^53 has already been rounded by the driver (D1 reads every integer as a number,

@@ -17,7 +17,7 @@ import "fake-indexeddb/auto";
 import pg from "pg";
 import { newDb, DataType } from "pg-mem";
 import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/promise";
-import { MongoClient, type Db } from "mongodb";
+import { Decimal128, MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
@@ -180,7 +180,7 @@ export function useEngines(prefix: string): Engines {
         open: async () => {
           if (!mongoDb) return null;
           await mongoDb.dropDatabase();
-          return new MongoBackend(mongoDb as never);
+          return new MongoBackend(mongoDb as never, undefined, { decimal128: Decimal128 });
         }
       }
     ]

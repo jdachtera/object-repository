@@ -1,4 +1,5 @@
 import { bigintIssue } from "../core/bigint.ts";
+import { decimalText, decimalUnits } from "../core/decimal.ts";
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
@@ -152,6 +153,21 @@ export const bigintSchema = (): StandardSchemaV1<unknown, bigint> => ({
       const message = bigintIssue(value);
       if (message !== null) return { issues: [{ message }] };
       return { value: typeof value === "bigint" ? value : BigInt(value as number) };
+    }
+  }
+});
+
+/**
+ * The default validator of `decimal()`: an amount with at most `scale` fraction digits and `precision`
+ * digits in all, as text, a number or a bigint — given back as canonical text (`"12.30"`).
+ */
+export const decimalSchema = (precision: number, scale: number): StandardSchemaV1<unknown, string> => ({
+  "~standard": {
+    version: 1,
+    vendor: "orm-builtin",
+    validate: (value) => {
+      const units = decimalUnits(value, precision, scale);
+      return typeof units === "string" ? { issues: [{ message: units }] } : { value: decimalText(units, scale) };
     }
   }
 });

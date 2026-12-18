@@ -21,6 +21,38 @@ import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/Que
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { parseValue, type ValueExpr } from "./values.ts";
 import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalOfKey, decimalText, isDecimalKey } from "../core/decimal.ts";
+
+/**
+ * The amounts a reduction sees when its values are `decimal()` keys (`core/decimal.ts`), in smallest units
+ * at their scale, or `undefined` where none is a key.
+ */
+function decimalValues(rows: readonly JsonObject[], value: ValueExpr): { units: bigint[]; scale: number } | undefined {
+  const units: bigint[] = [];
+  let scale: number | undefined;
+  for (const row of rows) {
+    const v = value.evaluate(row);
+    if (!isDecimalKey(v as unknown)) continue;
+    const amount = decimalOfKey(v as string);
+    scale ??= amount.scale;
+    units.push(amount.units);
+  }
+  return scale === undefined ? undefined : { units, scale };
+}
+
+/** A reduction over exact amounts: `sum`/`min`/`max` as canonical text at the scale, `avg` a number. */
+function reduceDecimals(op: Exclude<AggregateOp, "count" | "countDistinct">, units: readonly bigint[], scale: number): number | string {
+  switch (op) {
+    case "sum":
+      return decimalText(units.reduce((a, b) => a + b, 0n), scale);
+    case "avg":
+      return Number(decimalText(units.reduce((a, b) => a + b, 0n), scale)) / units.length;
+    case "min":
+      return decimalText(units.reduce((a, b) => (b < a ? b : a)), scale);
+    case "max":
+      return decimalText(units.reduce((a, b) => (b > a ? b : a)), scale);
+  }
+}
 
 /**
  * The 64-bit integers a reduction sees when its values are `bigint()` keys (`core/bigint.ts`) — with
@@ -95,6 +127,8 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
     }
     return seen.size;
   }
+  const amounts = decimalValues(rows, value!);
+  if (amounts) return reduceDecimals(op, amounts.units, amounts.scale);
   const integers = bigintValues(rows, value!);
   if (integers) return reduceBigints(op, integers);
   const nums = numericValues(rows, value!);

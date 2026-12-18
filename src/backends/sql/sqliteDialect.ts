@@ -16,6 +16,7 @@
  */
 import type { FieldSpec } from "../../core/Backend.ts";
 import { OVERFLOW_COLUMN, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
+import { decimalSpec } from "../../core/decimal.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -56,9 +57,14 @@ function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
   return `(CASE WHEN ${value} <> 'null' THEN ${value} END)`;
 }
 
+/** A stored type's column type: a `decimal(p,s)` is TEXT holding its key's sortable digits (SQLite has no exact decimal). */
+function sqliteType(type: string): string {
+  return decimalSpec(type) ? "TEXT" : (SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!);
+}
+
 function columnDefs(fields: FieldSpec[]): string {
   const cols = [`${q("uuid")} ${SQLITE_TYPES.uuid} PRIMARY KEY`];
-  for (const field of fields) cols.push(`${q(field.name)} ${SQLITE_TYPES[field.type] ?? SQLITE_TYPES.scalar}`);
+  for (const field of fields) cols.push(`${q(field.name)} ${sqliteType(field.type)}`);
   cols.push(`${q(OVERFLOW_COLUMN)} ${SQLITE_TYPES.json}`);
   return cols.join(", ");
 }
@@ -77,9 +83,11 @@ export const sqliteDialect: SqlDialect = {
   // (`compileIn`), and `->` yields the same JSON text, so the comparison stays type-exact.
   anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(values)] }),
   inlineListMax: 0,
-  columnType: (type) => SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!,
+  columnType: (type) => sqliteType(type),
   concat: (parts) => `(${parts.join(" || ")})`,
   bigintHole: "CAST(? AS INTEGER)",
+  // A decimal is TEXT here: the key's fixed-width digits, compared as text.
+  decimalHole: () => "?",
   // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
   caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).

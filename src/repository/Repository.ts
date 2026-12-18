@@ -3,7 +3,7 @@ import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, is
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { bigintComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { isValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -13,7 +13,8 @@ import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPla
 import { generateUuid } from "../core/uuid.ts";
 import type { AnyProperty, InferModel, PropertyMap } from "../properties/infer.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
-import { bigintKey } from "../core/bigint.ts";
+import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalKey, decimalSpec, decimalText, decimalUnits, isDecimalKey } from "../core/decimal.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { inList, contains, or, not, isNull } from "../expressions/builders.ts";
@@ -1048,6 +1049,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty | undefined;
       if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
+      } else if (op.kind === "inc" && property?.kind === "scalar" && decimalSpec(property.type) && !isDecimalKey(op.by as unknown)) {
+        // An exact amount, at the field's precision and scale: the increment as a stored key.
+        const { precision, scale } = decimalSpec(property.type)!;
+        const units = decimalUnits(typeof op.by === "string" && isBigintKey(op.by as unknown) ? bigintOfKey(op.by) : op.by, precision, scale);
+        if (typeof units === "string") throw new ValidationError([{ message: `inc on a decimal field: ${units}`, path: [name] }]);
+        ops[name] = { kind: "inc", by: decimalKey(units, precision, scale) };
+      } else if (op.kind === "mul" && property?.kind === "scalar" && decimalSpec(property.type)) {
+        // An amount times an integer stays exact at the field's scale; any other factor would round.
+        const factor = typeof op.by === "string" && isBigintKey(op.by as unknown) ? bigintOfKey(op.by) : op.by;
+        if (typeof factor !== "bigint" && !Number.isInteger(factor)) {
+          throw new ValidationError([{ message: `mul(${String(op.by)}) on a decimal field: only an integer factor keeps it exact`, path: [name] }]);
+        }
+        ops[name] = { kind: "mul", by: bigintKey(BigInt(factor as number | bigint)) };
       } else if ((op.kind === "inc" || op.kind === "mul") && property?.kind === "scalar" && property.type === "bigint" && typeof op.by === "number") {
         // 64-bit arithmetic, even on a record without the field yet: the increment as a stored key.
         if (!Number.isInteger(op.by)) throw new ValidationError([{ message: `${op.kind}(${op.by}) on a bigint() field: expected an integer`, path: [name] }]);
@@ -1244,8 +1258,24 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         .filter((stage) => stage.value?.type === "field" && (this.properties[stage.value.path] as AnyProperty | undefined)?.kind === "scalar" && (this.properties[stage.value.path] as ScalarLike).type === "bigint")
         .map((stage) => stage.name)
     );
-    const decodeValues = (values: Record<string, number | string>): Record<string, number | bigint> =>
-      Object.fromEntries(Object.entries(values).map(([name, value]) => [name, typeof value === "string" || bigints.has(name) ? BigInt(value) : value]));
+    // And over a decimal() field it is the amount as text at the field's scale — "0.00" for none.
+    const decimals = new Map(
+      plan.aggregates
+        .filter((stage) => stage.op === "sum" || stage.op === "min" || stage.op === "max")
+        .flatMap((stage) => {
+          const property = stage.value?.type === "field" ? (this.properties[stage.value.path] as AnyProperty | undefined) : undefined;
+          const spec = property?.kind === "scalar" ? decimalSpec(property.type) : null;
+          return spec ? [[stage.name, spec.scale] as const] : [];
+        })
+    );
+    const decodeValues = (values: Record<string, number | string>): Record<string, number | bigint | string> =>
+      Object.fromEntries(
+        Object.entries(values).map(([name, value]) => {
+          if (bigints.has(name)) return [name, BigInt(value)];
+          if (decimals.has(name)) return [name, typeof value === "number" && value === 0 ? decimalText(0n, decimals.get(name)!) : String(value)];
+          return [name, value];
+        })
+      );
     return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: decodeValues(row.values) }));
   }
 
@@ -1611,7 +1641,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private foldComparand(given: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
     // A bigint() field's comparands as its stored keys first (`eq("id", 5)` names the integer 5).
     const property = this.properties[given.property] as AnyProperty | undefined;
-    const keyed = property?.kind === "scalar" && property.type === "bigint" ? bigintComparand(given) : null;
+    const decimals = property?.kind === "scalar" ? decimalSpec(property.type) : null;
+    const keyed =
+      property?.kind === "scalar" && property.type === "bigint"
+        ? bigintComparand(given)
+        : decimals
+          ? decimalComparand(given, decimals.precision, decimals.scale)
+          : null;
     const node = keyed ?? given;
     const type = storedJsonType(this.properties, node.property);
     const mistyped = (type ? foldMistypedComparand(node, type) : null) ?? foldUnorderedComparand(node) ?? keyed;

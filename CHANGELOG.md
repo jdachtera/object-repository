@@ -19,6 +19,14 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `decimal({ precision, scale })`: exact amounts (precision up to 34, scale up to 30), read and written as
+  canonical text (`"12.30"`; numbers and bigints are accepted on write). Stored as `NUMERIC(p,s)` on
+  Postgres, `DECIMAL(p,s)` on MySQL, `Decimal128` on Mongo (pass `{ decimal128: Decimal128 }` from the
+  driver to `MongoBackend`), and as a sortable text key on SQLite, IndexedDB and in memory. Exact in
+  filters, sorts, unique keys, keyset paging, `inc`, integer `mul` and `sum`/`min`/`max` (typed
+  `Decimal`); `avg` is a number. A value with more fraction digits than the scale, or more digits than
+  the precision, is refused. Widening retypes: a larger scale or more integer digits, `integer` →
+  `decimal` with at least 16 integer digits, `bigint` with at least 19, and `decimal` → `text`.
 - `sort()` takes a computed value (`sort(lower(field("name")))`) and `{ descending, nulls: "first" | "last" }`;
   keyset `page()` follows both. SQL orders by a value that is text or a number on every row (otherwise in
   memory), Mongo through an aggregation.

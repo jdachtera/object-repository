@@ -26,8 +26,8 @@ export function warnIfUnbounded(model: string, rowCount: number): void {
 export interface GroupedRow {
   /** The group-key values, parallel to the plan's `groupBy` (see `groupBy` for their form). */
   key: unknown[];
-  /** A number, or a bigint for a `sum`/`min`/`max` over a `bigint()` field. */
-  values: Record<string, number | bigint>;
+  /** A number; a bigint for a `sum`/`min`/`max` over a `bigint()` field, a `Decimal` over a `decimal()` one. */
+  values: Record<string, number | bigint | string>;
 }
 
 /**
@@ -340,7 +340,7 @@ export class QueryCollection<T> {
    * form, as the store holds them: `max(field("createdAt"))` of a `date()` is epoch ms, a codec'd field
    * sums its stored values. A computed (virtual) field can't be reduced (no store holds it).
    */
-  async aggregate<A extends Record<string, AggregateExpr<T, number | bigint>>>(
+  async aggregate<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     build: (aggregators: Aggregators<T>) => A
   ): Promise<AggregateResults<A>> {
     const spec = build(AGGREGATORS as Aggregators<T>);
@@ -360,7 +360,7 @@ export class QueryCollection<T> {
    * to-one (`null` where it is unset), the array of uuids for a to-many — not a loaded instance: load
    * the records you need with `getMany(keys)`. (`GroupKey` types it.)
    */
-  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, number | bigint>>>(
+  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     key: K,
     build: (aggregators: Aggregators<T>) => A
   ): Promise<Array<{ key: GroupKey<T[K]> } & AggregateResults<A>>> {
@@ -375,7 +375,7 @@ export class QueryCollection<T> {
    * result type on every engine: a comparison or `allOf` a boolean, arithmetic or a date part a number.
    * A bare `field(…)` key is decoded as `groupBy`'s is (so a `date()` field gives a `Date`).
    */
-  async groupByExpr<A extends Record<string, AggregateExpr<T, number | bigint>>>(
+  async groupByExpr<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keyExpr: ValueExpr,
     build: (aggregators: Aggregators<T>) => A
   ): Promise<Array<{ key: JsonValue | Date } & AggregateResults<A>>> {
@@ -388,7 +388,7 @@ export class QueryCollection<T> {
    * field("plan")], …)` or `[year(field("ts")), month(field("ts"))]` for month buckets. The `key` of
    * each group is the array of key values, parallel to the inputs, each as `groupByExpr` gives it.
    */
-  async groupByMany<A extends Record<string, AggregateExpr<T, number | bigint>>>(
+  async groupByMany<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
   ): Promise<Array<{ key: Array<JsonValue | Date> } & AggregateResults<A>>> {
@@ -433,7 +433,7 @@ export class QueryCollection<T> {
   }
 
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
-  private async groupByKeys<A extends Record<string, AggregateExpr<T, number | bigint>>>(
+  private async groupByKeys<A extends Record<string, AggregateExpr<T, number | bigint | string>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
   ): Promise<Array<{ key: unknown[]; values: AggregateResults<A> }>> {
@@ -443,7 +443,7 @@ export class QueryCollection<T> {
   }
 
   /** Build the push-down plan from this collection's filter + group keys + an aggregate spec. */
-  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T, number | bigint>>): AggregatePlan {
+  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T, number | bigint | string>>): AggregatePlan {
     return {
       model: this.source.modelName,
       where: this.expression.serialize(),
@@ -501,8 +501,8 @@ function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Ex
 }
 
 /** Shape a result row's values into the typed results the spec promises. */
-function pickValues<A extends Record<string, unknown>>(spec: A, values: Record<string, number | bigint>): AggregateResults<A> {
-  const result = {} as Record<keyof A, number | bigint>;
+function pickValues<A extends Record<string, unknown>>(spec: A, values: Record<string, number | bigint | string>): AggregateResults<A> {
+  const result = {} as Record<keyof A, number | bigint | string>;
   for (const name of Object.keys(spec) as Array<keyof A>) {
     result[name] = values[name as string] ?? 0;
   }

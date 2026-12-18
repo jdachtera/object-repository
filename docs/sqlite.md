@@ -23,6 +23,7 @@ SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qua
 | `text`                          | `TEXT`                                                  |
 | `integer`, `date` (epoch ms)    | `INTEGER`                                               |
 | `bigint`                        | `INTEGER` (signed 64-bit; see below for D1)             |
+| `decimal(p,s)`                  | `TEXT`: fixed-width digits that sort as the amounts do  |
 | `float`                         | `REAL`                                                  |
 | `boolean`                       | `INTEGER` (1/0)                                         |
 | `json`                          | `TEXT`: the JSON text the `json()` codec produced       |
@@ -37,6 +38,11 @@ field is built on the JSON value at that path. A partial unique index's predicat
 A `bigint()` value past 2^53 needs a driver that reads integers exactly: `node:sqlite` and better-sqlite3
 do (the backend asks for bigints). D1's API returns every integer as a JavaScript number, so reading
 such a value there fails with a `RangeError` rather than returning a rounded one.
+
+SQLite has no exact decimal type, so a `decimal()` column holds the amount's sortable key as text (for
+`decimal(20,2)`, `12.30` is `d02100000000000000001230`): comparisons, sorting and unique keys are exact,
+and `sum`/`min`/`max` over it are reduced in JavaScript. Read the column through the library, not as a
+number in your own SQL.
 
 ## Options
 

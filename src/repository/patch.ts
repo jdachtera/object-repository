@@ -1,4 +1,5 @@
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalKey, decimalOfKey, decimalUnits, isDecimalKey } from "../core/decimal.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import type { ValueNode } from "../core/QueryPlan.ts";
@@ -27,7 +28,11 @@ export const set = (value: ValueInput): PatchOp =>
 /** Remove a field (Mongo `$unset` / SQL `json_remove`). */
 export const unset = (): PatchOp => ({ kind: "unset" });
 /** Atomically add to a numeric field. */
-export const inc = (by: number | bigint): PatchOp => ({ kind: "inc", by: typeof by === "bigint" ? bigintKey(by) : by });
+/**
+ * Atomically add to a numeric field: a number, a bigint (on a \`bigint()\` field), or an amount as text
+ * (\`inc("0.20")\`, on a \`decimal()\` field — read at that field's scale).
+ */
+export const inc = (by: number | bigint | string): PatchOp => ({ kind: "inc", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Atomically multiply a numeric field. */
 export const mul = (by: number | bigint): PatchOp => ({ kind: "mul", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Append values to an array field (Mongo `$push`). */
@@ -86,10 +91,14 @@ export function applyPatch(record: JsonObject, ops: Record<string, PatchOp>): vo
         delete record[field];
         break;
       case "inc":
-        record[field] = bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) + bigintOf(op.by)) : toNumber(before[field]) + Number(op.by);
+        record[field] = decimalMath(before[field], op.by)
+          ? decimalSum(before[field], op.by as string)
+          : bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) + bigintOf(op.by)) : toNumber(before[field]) + Number(op.by);
         break;
       case "mul":
-        record[field] = bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) * bigintOf(op.by)) : toNumber(before[field]) * Number(op.by);
+        record[field] = isDecimalKey(before[field] as unknown)
+          ? decimalProduct(before[field] as string, op.by)
+          : bigintMath(before[field], op.by) ? bigintKey(bigintOf(before[field]) * bigintOf(op.by)) : toNumber(before[field]) * Number(op.by);
         break;
       case "push":
         record[field] = [...asArray(before[field]), ...op.values];
@@ -208,4 +217,30 @@ function bigintOf(value: JsonValue | undefined | number | string): bigint {
   if (isBigintKey(value as unknown)) return bigintOfKey(value as string);
   if (typeof value === "number" && Number.isInteger(value)) return BigInt(value);
   throw new TypeError(`Not a 64-bit integer: ${JSON.stringify(value)}`);
+}
+
+/** Whether an `inc` adds exact amounts: by a `decimal()` key (`core/decimal.ts`), or onto one. */
+function decimalMath(before: JsonValue | undefined, by: number | string): boolean {
+  return isDecimalKey(by as unknown) || isDecimalKey(before as unknown);
+}
+
+/** `before + by`, in smallest units at the field's scale (from whichever is a key); a missing value is 0. */
+function decimalSum(before: JsonValue | undefined, by: string | number): string {
+  const spec = isDecimalKey(by as unknown) ? decimalOfKey(by as string) : decimalOfKey(before as string);
+  const units = (value: unknown): bigint => {
+    if (value === null || value === undefined) return 0n;
+    if (isDecimalKey(value)) return decimalOfKey(value).units;
+    const parsed = decimalUnits(value, spec.precision, spec.scale);
+    if (typeof parsed === "string") throw new TypeError(parsed);
+    return parsed;
+  };
+  return decimalKey(units(before) + units(by), spec.precision, spec.scale);
+}
+
+/** An amount times an integer factor (a `bigint()` key or an integer number), exact at its scale. */
+function decimalProduct(before: string, by: number | string): string {
+  const { units, precision, scale } = decimalOfKey(before);
+  const factor = isBigintKey(by as unknown) ? bigintOfKey(by as string) : Number.isInteger(by) ? BigInt(by as number) : null;
+  if (factor === null) throw new TypeError(`mul(${String(by)}) on a decimal: only an integer factor keeps it exact`);
+  return decimalKey(units * factor, precision, scale);
 }

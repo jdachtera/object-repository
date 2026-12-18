@@ -8,6 +8,7 @@
  * table / index / upsert / paging DDL.
  */
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
+import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { JsonValue } from "../../core/types.ts";
 
@@ -119,6 +120,11 @@ export interface SqlDialect {
    * from 2^53.
    */
   bigintHole: string;
+  /**
+   * The placeholder for an exact decimal comparand, bound as `encodeValue` renders it: cast to the column's
+   * `decimal(p,s)` where the engine has the type; SQLite compares the text key it stores.
+   */
+  decimalHole(precision: number, scale: number): string;
   /**
    * ASCII case folding of `operand` (`lower`/`upper` value functions), or absent where the engine can't
    * fold ASCII only (MySQL's `LOWER` folds Unicode), which evaluates them in memory. `text` says the
@@ -315,7 +321,8 @@ export const MYSQL_HASH_BYTES = 32;
 
 /** Key bytes of a column that indexes whole, by its stored-type tag (`uuid` for the primary key). */
 export function mysqlWholeBytes(tag: string | undefined): number {
-  return MYSQL_KEY_BYTES[tag ?? ""] ?? 0;
+  // A DECIMAL packs 9 digits into 4 bytes: at most 16 for the 34 digits a decimal() allows.
+  return decimalSpec(tag ?? "") ? 16 : (MYSQL_KEY_BYTES[tag ?? ""] ?? 0);
 }
 
 /**
@@ -329,9 +336,26 @@ export function mysqlPrefixLength(fixedBytes: number, texts: number): number {
 /** Reserved overflow column: fields with no declared scalar column (e.g. embedded relations) live here as JSON. */
 export const OVERFLOW_COLUMN = "_extra";
 
-function columnDefs(fields: FieldSpec[], types: Record<string, string>, quote: (n: string) => string): string {
+/**
+ * The column type of a stored type in `types`. A `decimal(p,s)` names its precision and scale, so it isn't
+ * in the table: it is `decimal(spec)` (Postgres `numeric(p,s)`, MySQL `decimal(p,s)`).
+ */
+function typeOf(types: Record<string, string>, type: string, decimal: (spec: { precision: number; scale: number }) => string): string {
+  const spec = decimalSpec(type);
+  return spec ? decimal(spec) : (types[type] ?? types.scalar!);
+}
+
+const PG_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `numeric(${precision},${scale})`;
+const MYSQL_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `decimal(${precision},${scale})`;
+
+function columnDefs(
+  fields: FieldSpec[],
+  types: Record<string, string>,
+  quote: (n: string) => string,
+  decimal: (spec: { precision: number; scale: number }) => string
+): string {
   const cols = [`${quote("uuid")} ${types.uuid} PRIMARY KEY`];
-  for (const f of fields) cols.push(`${quote(ident(f.name))} ${types[f.type] ?? types.scalar}`);
+  for (const f of fields) cols.push(`${quote(ident(f.name))} ${typeOf(types, f.type, decimal)}`);
   cols.push(`${quote(OVERFLOW_COLUMN)} ${types.json}`);
   return cols.join(", ");
 }
@@ -442,10 +466,11 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
           params: [pgArrayLiteral(values)]
         })
       : undefined,
-    columnType: (t) => types[t] ?? types.scalar!,
+    columnType: (t) => typeOf(types, t, PG_DECIMAL),
     collation,
     concat: (parts) => `(${parts.join(" || ")})`,
     bigintHole: "CAST(? AS bigint)",
+    decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
     // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     likeMatch: (column) => `${column} LIKE ?`,
@@ -454,7 +479,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       return sql.replace(/\?/g, () => `$${++i}`);
     },
     ref: (m) => `"${ident(m)}"`,
-    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`)})`,
+    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`, PG_DECIMAL)})`,
     createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
       const parts = keys.map((key) => {
         const part =
@@ -522,9 +547,10 @@ export const mysqlDialect: SqlDialect = {
     const value = mysqlDialect.jsonExtract(column, path);
     return `(CASE WHEN JSON_TYPE(${value}) <> 'NULL' THEN ${value} END)`;
   },
-  columnType: (t) => MYSQL_TYPES[t] ?? MYSQL_TYPES.scalar!,
+  columnType: (t) => typeOf(MYSQL_TYPES, t, MYSQL_DECIMAL),
   concat: (parts) => `CONCAT(${parts.join(", ")})`,
   bigintHole: "CAST(? AS SIGNED)",
+  decimalHole: (precision, scale) => `CAST(? AS DECIMAL(${precision},${scale}))`,
   // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
   caseFold: (operand, upper, text) =>
     text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
@@ -534,7 +560,7 @@ export const mysqlDialect: SqlDialect = {
   // The table's collation (`MYSQL_COLLATION`) is every string column's, including a column added later.
   // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
-    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
+    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``, MYSQL_DECIMAL)}) COLLATE=${MYSQL_COLLATION}`,
   createIndex: (m, name, keys, unique, columnTypes, where) =>
     `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
@@ -605,6 +631,10 @@ function fnv1a(text: string): string {
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */
 export function encodeValue(type: string, value: JsonValue | undefined, dialect: SqlDialect): unknown {
   if (value === undefined || value === null) return null;
+  if (decimalSpec(type) && isDecimalKey(value as unknown)) {
+    // A decimal: its canonical text into a numeric column; SQLite keeps the key's sortable digits.
+    return dialect.name === "sqlite" ? (value as string).slice(1) : decimalKeyText(value as string);
+  }
   switch (type) {
     case "bigint": // the integer itself, as decimal digits (exact through every driver)
       return isBigintKey(value as unknown) ? bigintOfKey(value as string).toString() : value;

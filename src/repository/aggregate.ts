@@ -8,6 +8,7 @@
  */
 import { field, isValueExpr, type ValueExpr } from "../expressions/values.ts";
 import type { AggregateOp } from "../core/QueryPlan.ts";
+import type { Decimal } from "../properties/factories.ts";
 
 /**
  * A named reduction descriptor (ARCHITECTURE.md §11): its `op` and serializable `value` expression,
@@ -39,6 +40,9 @@ export type NumericInput<T> = NumericKey<T> | ValueExpr;
 /** Keys of `T` whose value is a bigint (`bigint()` fields), which sum/min/max reduce exactly. */
 export type BigintKey<T> = { [K in keyof T]: T[K] extends bigint ? K : never }[keyof T];
 
+/** Keys of `T` whose value is a `Decimal` (`decimal()` fields), which sum/min/max reduce exactly. */
+export type DecimalKey<T> = { [K in keyof T]-?: "__decimal" extends keyof NonNullable<T[K]> ? K : never }[keyof T];
+
 /** What `countDistinct` reduces over: *any* field (its type is irrelevant), or a value expression. */
 export type AnyInput<T> = keyof T | ValueExpr;
 
@@ -48,11 +52,14 @@ export interface Aggregators<T> {
   /** Distinct count of a field's present values — the portable `$size` of `$addToSet` / `COUNT(DISTINCT)`. */
   countDistinct(value: AnyInput<T>): AggregateExpr<T>;
   sum(value: BigintKey<T>): AggregateExpr<T, bigint>;
+  sum(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
   sum(value: NumericInput<T>): AggregateExpr<T>;
-  avg(value: NumericInput<T> | BigintKey<T>): AggregateExpr<T>;
+  avg(value: NumericInput<T> | BigintKey<T> | DecimalKey<T>): AggregateExpr<T>;
   min(value: BigintKey<T>): AggregateExpr<T, bigint>;
+  min(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
   min(value: NumericInput<T>): AggregateExpr<T>;
   max(value: BigintKey<T>): AggregateExpr<T, bigint>;
+  max(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
   max(value: NumericInput<T>): AggregateExpr<T>;
 }
 
