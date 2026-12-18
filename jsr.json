@@ -1,6 +1,6 @@
 {
   "name": "@jdachtera/object-repository",
-  "version": "3.0.0-rc.4",
+  "version": "3.0.0-rc.3",
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
