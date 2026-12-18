@@ -324,15 +324,14 @@ describe("EAV metadata and values", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// GAP — insert-if-absent (INSERT IGNORE / insertOnDuplicate) is not portable
+// Insert-if-absent (INSERT IGNORE / insertOnDuplicate): not on IndexedDB or Mongo
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-describe("GAP insert-only writes", () => {
+describe("insert-only writes", () => {
   // Magento leans on INSERT IGNORE (AttributePersistor::processInserts) and INSERT … ON DUPLICATE KEY UPDATE
-  // (Category::_saveCategoryProducts, DbStorage::upsertMultiple). `create(data, { onConflict: "ignore" })` is
-  // documented for in-memory and SQLite only (README "Insert-only writes"); Postgres/MySQL/Mongo/IndexedDB
-  // throw. The portable substitute is `upsert`, which on SQL is read-then-write (not atomic against another
-  // writer). Pinned on the reference (works) and pg-mem (throws) — no live server needed.
-  it("GAP create({ onConflict }) works on the reference, throws on Postgres", async () => {
+  // (Category::_saveCategoryProducts, DbStorage::upsertMultiple). `create(data, { onConflict: "ignore" })`
+  // works on the in-memory and SQL backends (README "Inserts"); Mongo and IndexedDB throw, and there the
+  // substitute is `upsert`. Pinned on the reference and pg-mem: no live server needed.
+  it("create({ onConflict }) works on the reference and on Postgres", async () => {
     const run = async (backend: Backend) => {
       const { m } = await boot(backend, catalogModels);
       try {
@@ -345,7 +344,7 @@ describe("GAP insert-only writes", () => {
     };
     expect(await run(engines.reference())).toEqual([true, false]);
     const pgMem = await engines.list.find((e) => e.name === "Postgres (pg-mem)")!.open();
-    expect(await run(pgMem!)).toMatch(/needs a backend with insert-only writes/);
+    expect(await run(pgMem!)).toEqual([true, false]);
   });
 });
 
@@ -1051,6 +1050,7 @@ describe("URL rewrites", () => {
     const expected: Record<string, string> = {
       reference: "UniqueConstraintError",
       SQLite: "UniqueConstraintError",
+      "SQLite (columnar)": "UniqueConstraintError",
       IndexedDB: "ConstraintError",
       "Postgres (pg-mem)": "QueryError",
       Postgres: "DatabaseError",

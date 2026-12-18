@@ -259,7 +259,7 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`. They need a backend with `capabilities.insertOnly`
-(in-memory and SQLite/D1) and throw elsewhere; use `save` or `upsert` there. Unique violations
+(in-memory, SQLite/D1, Postgres and MySQL) and throw on IndexedDB and Mongo; use `save` or `upsert` there. Unique violations
 surface as `UniqueConstraintError`, exported from the core entry.
 
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your

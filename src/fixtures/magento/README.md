@@ -63,8 +63,8 @@ Cases labelled **GAP** in `app.test.ts` pin the workaround that works. See also
 - **Foreign-key cascades.** Deleting a subtree removes each category and its product links by hand.
 - **Dirty-instance protection.** A naive port of `changeParent`'s two counter updates loses unsaved edits
   when overlapping queries refresh shared instances. `patchWhere(…, inc(±n))` avoids this.
-- **Portable insert-if-absent.** `create({ onConflict })` (INSERT IGNORE) works only on the in-memory and
-  SQLite backends, so the port uses `upsert`.
+- **Portable insert-if-absent.** `create({ onConflict })` (INSERT IGNORE) works on the in-memory and SQL
+  backends, not on IndexedDB or Mongo, so the port uses `upsert`.
 - **A single duplicate-key error class.** `UniqueConstraintError` comes only from the reference and SQLite.
 - **Case-insensitive unique keys and Unicode folding.** Customer email per website and `request_path` rely on
   `utf8_general_ci`, so the port uses normalized shadow columns. Search folds ASCII only.

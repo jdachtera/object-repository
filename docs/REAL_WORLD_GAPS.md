@@ -12,7 +12,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 | Gap | Apps | Effort |
 |---|---|---|
 | `create`, `patch`, `patchWhere`, `removeWhere` and `upsert` are refused inside `orm.transaction` on batching engines (in-memory, IndexedDB, SQLite/D1, Mongo). | 5 | 3–5 days: queue them in the unit of work and apply at commit. |
-| No portable insert-if-absent: `create({ onConflict })` works only on in-memory and SQLite; elsewhere `save()` with a natural uuid overwrites. No single unique-violation error from every engine. | 4 | 1–2 weeks. |
+| No portable insert-if-absent: `create({ onConflict })` works on in-memory and the SQL backends, not on IndexedDB or Mongo, where `save()` with a natural uuid overwrites. No single unique-violation error from every engine. | 4 | 1 week. |
 
 ## Common application features
 
