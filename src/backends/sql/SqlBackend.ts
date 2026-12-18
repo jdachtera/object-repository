@@ -318,14 +318,13 @@ export class SqlBackend
       // On SQLite not provisioned first: the op's own DDL runs in this transaction, and provisioning the
       // layout it leads to beforehand would make the change itself (adding the column twice). Elsewhere
       // the DDL has already run, and provisioning stays outside the transaction (MySQL commits on DDL).
-      await this.inTransaction(
-        async (tx) => {
-          result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
-          await record(tx);
-        },
-        ctx,
-        this.dialect.name !== "sqlite"
-      );
+      const journal = async (tx: Backend) => {
+        result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
+        await record(tx);
+      };
+      // Through `transaction()` where it is offered, as every other caller goes; SQLite hides it.
+      if (this.dialect.name === "sqlite") await this.inTransaction(journal, ctx, false);
+      else await this.transaction(journal, ctx);
     }
     return result;
   }
