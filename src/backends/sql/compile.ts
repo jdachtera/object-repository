@@ -19,6 +19,7 @@
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
+import { asciiLower } from "../../expressions/nodes.ts";
 import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
@@ -212,9 +213,16 @@ function compileTextMatch(
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): SqlFrag | null {
+  if (!TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  // An engine with its own exact matching (SQLite: `instr`/`substr`) takes every case, folded ones too.
+  if (d.textMatch) {
+    // Only a string matches, as in the reference: a text column can still hold another type on SQLite.
+    const match = d.textMatch(d.column(node.property), node.caseInsensitive ? asciiLower(node.value) : node.value, node.mode, node.caseInsensitive);
+    return { sql: `(typeof(${d.column(node.property)}) = 'text' AND ${match.sql})`, params: match.params };
+  }
   // Case-insensitive (ASCII-only in the reference) and non-text columns can't match `LIKE` exactly,
   // and a value carrying a LIKE metacharacter would need escaping the emulators don't support — scan.
-  if (node.caseInsensitive || !TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  if (node.caseInsensitive) return null;
   if (LIKE_META.test(node.value)) return null;
   const pattern = node.mode === "prefix" ? `${node.value}%` : node.mode === "suffix" ? `%${node.value}` : `%${node.value}%`;
   return { sql: d.likeMatch(d.column(node.property)), params: [pattern] };
@@ -451,6 +459,8 @@ export interface AggregateSql {
    * a key that binds a parameter is otherwise grouped by its select-list position.
    */
   groupParams: JsonValue[];
+  /** The group keys that select a JSON value as text (SQLite's `jsonKey`), for the backend to parse. */
+  jsonKeys?: boolean[];
   /**
    * How each aggregate's `a<i>` column becomes its value, parallel to `plan.aggregates` (`finishAggregate`):
    * absent or `undefined` is the column itself; `"values"` a group's values, summed (or averaged) with
@@ -533,9 +543,13 @@ export function compileAggregate(
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
   const groupCols: string[] = [];
+  const jsonKeys: boolean[] = [];
   for (let i = 0; i < plan.groupBy.length; i++) {
     const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
+    const key = plan.groupBy[i]!;
+    const json = key.type === "field" ? jsonSource(key.path, columns) : null;
+    jsonKeys[i] = d.name === "sqlite" && !!json && json.path.length > 0;
     keyParams.push(...g.params);
     groupCols.push(`${g.sql} AS g${i}`);
     // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
@@ -576,7 +590,7 @@ export function compileAggregate(
     }
     const kind = agg.op === "sum" || agg.op === "avg" ? numericKind(agg.value!, columns) : null;
     if (kind === "number") {
-      aggCols.push(`${d.name === "mysql" ? "JSON_ARRAYAGG" : "array_agg"}(${v.sql}) AS a${i}`);
+      aggCols.push(`${d.name === "mysql" ? "JSON_ARRAYAGG" : d.name === "sqlite" ? "json_group_array" : "array_agg"}(${v.sql}) AS a${i}`);
       finish[i] = "values";
       continue;
     }
@@ -591,7 +605,13 @@ export function compileAggregate(
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
-  const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...keyParams, ...aggParams], groupParams };
+  const sql: AggregateSql = {
+    columns: [...groupCols, ...aggCols].join(", "),
+    groupBy,
+    params: [...keyParams, ...aggParams],
+    groupParams,
+    ...(jsonKeys.some(Boolean) ? { jsonKeys } : {})
+  };
   return finish.length ? { ...sql, finish } : sql;
 }
 

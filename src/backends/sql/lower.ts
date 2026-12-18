@@ -168,31 +168,35 @@ const TEXT_FORMS = new Set(["text", "json", "scalar"]);
  */
 function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect: SqlDialect): Statement[] | null {
   const ddl = (sql: string): Statement => ({ sql: dialect.finalize(sql), params: [] });
-  const alter = (to: string): Statement => ddl(dialect.alterColumnType(op.model, op.field, dialect.columnType(to)));
+  // One statement, or the steps an engine that can't change a type in place takes (SQLite).
+  const alterSteps = (to: string): Statement[] =>
+    dialect.alterColumnTypeSteps
+      ? dialect.alterColumnTypeSteps(op.model, op.field, dialect.columnType(to)).map(ddl)
+      : [ddl(dialect.alterColumnType(op.model, op.field, dialect.columnType(to)))];
   const table = dialect.ref(op.model);
   const column = dialect.column(op.field);
 
   if (op.from === op.to) return [];
-  if (op.from === "integer" && op.to === "float") return [alter("float")];
+  if (op.from === "integer" && op.to === "float") return alterSteps("float");
 
   if (NUMERIC_OR_BOOLEAN.has(op.from) && TEXT_FORMS.has(op.to)) {
-    const statements = [alter(op.to)];
-    // MySQL stores a boolean as tinyint, so its text form is "1"/"0", where coerce() says "true"/"false".
-    if (op.from === "boolean" && dialect.name === "mysql") {
+    const statements = alterSteps(op.to);
+    // MySQL and SQLite store a boolean as 1/0, so its text form is "1"/"0", where coerce() says "true"/"false".
+    if (op.from === "boolean" && (dialect.name === "mysql" || dialect.name === "sqlite")) {
       statements.push(ddl(`UPDATE ${table} SET ${column} = CASE ${column} WHEN '1' THEN 'true' WHEN '0' THEN 'false' ELSE ${column} END`));
     }
     return statements;
   }
 
   if (op.from === "text" && (op.to === "json" || op.to === "scalar")) {
-    const quote = dialect.name === "mysql" ? `JSON_QUOTE(${column})` : `to_json(${column})::text`;
-    const statements = dialect.columnType("text") === dialect.columnType(op.to) ? [] : [alter(op.to)];
+    const quote = dialect.name === "mysql" ? `JSON_QUOTE(${column})` : dialect.name === "sqlite" ? `json_quote(${column})` : `to_json(${column})::text`;
+    const statements = dialect.columnType("text") === dialect.columnType(op.to) ? [] : alterSteps(op.to);
     statements.push(ddl(`UPDATE ${table} SET ${column} = ${quote} WHERE ${column} IS NOT NULL`));
     return statements;
   }
 
   if (op.from === "array" && (op.to === "json" || op.to === "scalar")) {
-    return dialect.columnType("array") === dialect.columnType(op.to) ? [] : [alter(op.to)];
+    return dialect.columnType("array") === dialect.columnType(op.to) ? [] : alterSteps(op.to);
   }
 
   return null;

@@ -1,0 +1,75 @@
+import type { SqlExecutor } from "../sql/SqlBackend.ts";
+import type { SqliteDatabase, SqliteWrite } from "./SQLiteBackend.ts";
+
+type Param = string | number | bigint | null | Uint8Array;
+
+/** A statement that hands rows back (a read, or a write with `RETURNING`). */
+const READS = /^\s*(?:SELECT|WITH|PRAGMA|VALUES)\b|\bRETURNING\b/i;
+
+/** The driver's parameters: SQLite binds no boolean or `undefined`. */
+function bindable(params: unknown[]): Param[] {
+  return params.map((value) => {
+    if (value === undefined) return null;
+    if (typeof value === "boolean") return value ? 1 : 0;
+    return value as Param;
+  });
+}
+
+/**
+ * The columnar SQL backend's executor over a SQLite driver (`SqliteDatabase`: `node:sqlite`,
+ * `better-sqlite3`, or D1 through `D1Backend`).
+ *
+ * SQLite has one connection, so every statement and every transaction takes its turn on a lock: a
+ * transaction's statements never interleave with another caller's, and no other caller's statement can
+ * land inside an open transaction.
+ *
+ * A transaction is `BEGIN IMMEDIATE … COMMIT` on an interactive driver. A batch-only driver (D1, which
+ * has no `BEGIN`) gets its atomicity from `batchWrite` instead: the transaction's writes are collected
+ * and sent as one batch when it ends, and its reads (an existence check before an insert, the rows a
+ * patch reads) run at once. So on D1 a read inside a transaction doesn't see that transaction's own
+ * writes, and a writer between the read and the batch isn't excluded.
+ */
+export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = tail.then(work, work);
+    tail = run.catch(() => {});
+    return run;
+  };
+
+  const direct = async (sql: string, params: unknown[]): Promise<Record<string, unknown>[]> => {
+    const statement = db.prepare(sql);
+    const bound = bindable(params);
+    if (READS.test(sql)) return (await statement.all(...bound)) as Record<string, unknown>[];
+    await statement.run(...bound);
+    return [];
+  };
+
+  return {
+    run: (sql, params) => exclusive(() => direct(sql, params)),
+    transaction: (fn) =>
+      exclusive(async () => {
+        if (db.batchWrite) {
+          const writes: SqliteWrite[] = [];
+          const result = await fn({
+            run: async (sql, params) => {
+              if (READS.test(sql)) return direct(sql, params);
+              writes.push({ sql, params: bindable(params) });
+              return [];
+            }
+          });
+          if (writes.length) await db.batchWrite(writes);
+          return result;
+        }
+        await db.exec("BEGIN IMMEDIATE");
+        try {
+          const result = await fn({ run: direct });
+          await db.exec("COMMIT");
+          return result;
+        } catch (error) {
+          await Promise.resolve(db.exec("ROLLBACK")).catch(() => {});
+          throw error;
+        }
+      })
+  };
+}

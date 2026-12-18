@@ -40,7 +40,7 @@ function pageBound(value: number): number {
 export type IndexKey = string | { readonly column: string; readonly path: readonly string[] };
 
 export interface SqlDialect {
-  readonly name: "postgres" | "mysql";
+  readonly name: "postgres" | "mysql" | "sqlite";
   /**
    * The longest identifier the engine keeps, in characters (every name built here is ASCII): Postgres
    * cuts longer ones to 63 bytes, MySQL refuses one over 64. See `physicalIndexName`.
@@ -98,6 +98,12 @@ export interface SqlDialect {
    * `LIKE BINARY` (its default collation is case-insensitive); Postgres `LIKE` is already sensitive.
    */
   likeMatch(column: string): string;
+  /**
+   * Text matching where `LIKE` can't serve (SQLite's ignores ASCII case): a prefix, suffix or substring
+   * match of `value` in `column`, exact, and folded with ASCII `lower()` where `caseInsensitive` (the
+   * needle comes folded). Where present it replaces `likeMatch`, values with LIKE metacharacters included.
+   */
+  textMatch?(column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean): { sql: string; params: string[] };
   /** Turn the compiler's `?` placeholders into the engine's form (`$1…` for pg, `?` for mysql). */
   finalize(sql: string): string;
   /** Quoted table reference for use in a statement. */
@@ -148,6 +154,11 @@ export interface SqlDialect {
   renameColumn(model: string, from: string, to: string): string;
   /** Change a column's type (`ALTER COLUMN … TYPE` on Postgres, `MODIFY COLUMN` on MySQL). */
   alterColumnType(model: string, name: string, type: string): string;
+  /**
+   * Change a column's type in several statements, where the engine can't in one (SQLite). Preferred over
+   * `alterColumnType` where present; the indexes over the column are the backend's to keep.
+   */
+  alterColumnTypeSteps?(model: string, name: string, type: string): string[];
   /** `INSERT … VALUES (…) ON CONFLICT/DUPLICATE` writing every column, updating on uuid conflict. */
   upsert(model: string, columns: string[]): string;
   /**
@@ -427,7 +438,8 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       const tuples = Array.from({ length: rows }, () => `(${columns.map(() => `$${++n}`).join(", ")})`);
       const setCols = updateColumns ?? columns.filter((c) => c !== "uuid");
       const sets = setCols.map((c) => `"${ident(c)}" = excluded."${ident(c)}"`);
-      return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) DO UPDATE SET ${sets.join(", ")}`;
+      const conflict = sets.length ? `DO UPDATE SET ${sets.join(", ")}` : "DO NOTHING";
+      return `INSERT INTO "${ident(m)}" (${cols.join(", ")}) VALUES ${tuples.join(", ")} ON CONFLICT (uuid) ${conflict}`;
     },
     deleteByUuid: (m) => `DELETE FROM "${ident(m)}" WHERE uuid = $1`,
     deleteMany: (m, count) => `DELETE FROM "${ident(m)}" WHERE uuid IN (${Array.from({ length: count }, (_, i) => `$${i + 1}`).join(", ")})`,

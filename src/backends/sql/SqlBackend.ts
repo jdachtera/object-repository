@@ -22,6 +22,7 @@ import type {
   CountingBackend,
   FieldSpec,
   IndexSpec,
+  InsertMode,
   PersistResult,
   PersistedChange,
   PatchOp,
@@ -57,6 +58,7 @@ import {
 } from "./dialect.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
+import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -135,6 +137,21 @@ export interface SqlBackendOptions {
    * the queries that read more than they return. Not called for a query that compiles whole.
    */
   onScan?: (event: ScanEvent) => void;
+  /**
+   * Offer `transaction()` (default `true`): a callback run inside one real database transaction. A
+   * single-connection engine (SQLite, D1) sets `false`: a callback holding its one connection across its
+   * own `await`s would make all other work wait, and D1 has no interactive transaction at all. Then
+   * `orm.transaction` batches instead, and `persist()` stays atomic through the executor.
+   */
+  interactiveTransactions?: boolean;
+  /**
+   * Create tables, columns and indexes on first use (default `true`). `false` when the schema is the
+   * application's own (migration files run by a deploy tool, such as wrangler's for D1): registration then
+   * issues no DDL, and the tables must already be what provisioning would have built.
+   */
+  ensureSchema?: boolean;
+  /** Capabilities that differ from a database server's (an embedded engine's `sharedStore: false`). */
+  capabilities?: Partial<Capabilities>;
 }
 
 /** A query answered in memory over rows read from the store (see `SqlBackendOptions.onScan`). */
@@ -180,6 +197,7 @@ export class SqlBackend
   /** Models whose layout this backend changed (registration or DDL) — what a transaction scope hands back. */
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
+  private readonly ensureSchema: boolean;
   private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
@@ -195,6 +213,7 @@ export class SqlBackend
     this.dialect = dialect;
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
+    this.ensureSchema = options.ensureSchema ?? true;
     this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
@@ -205,8 +224,12 @@ export class SqlBackend
       transactionalDdl: dialect.name !== "mysql", // MySQL commits implicitly on DDL
       changeFeed: true,
       // A database server: other app instances write to it too, and nothing here hears of their writes.
-      sharedStore: true
+      sharedStore: true,
+      insertOnly: true,
+      ...options.capabilities
     };
+    // An own `undefined` hides the method, so `isTransactional` says no (see `interactiveTransactions`).
+    if (options.interactiveTransactions === false) Object.defineProperty(this, "transaction", { value: undefined });
   }
 
   async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {
@@ -269,6 +292,9 @@ export class SqlBackend
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
+      if ((op.kind === "retypeField" || op.kind === "dropField") && this.dialect.name === "sqlite") {
+        statements = await this.sqliteKeepingIndexes(op, statements);
+      }
       if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
         statements = await this.withoutFunctionalDependents(op, statements);
       }
@@ -279,7 +305,9 @@ export class SqlBackend
         if ("model" in op) this.refreshModel(op);
         return null;
       }
-      const deferred = record && this.exec.transaction ? statements.filter(isDataStatement) : [];
+      // The data statements go into the transaction that journals the op. On SQLite, where DDL is
+      // transactional too, every statement does, in order: a retype there is DDL around a data copy.
+      const deferred = record && this.exec.transaction ? (this.dialect.name === "sqlite" ? statements : statements.filter(isDataStatement)) : [];
       data = deferred;
       result = { rows: await this.runStatements(op, statements.filter((statement) => !deferred.includes(statement)), this.exec) };
     }
@@ -287,12 +315,38 @@ export class SqlBackend
     // that can still fail — a stale layout would name a dropped column on every later write.
     if ("model" in op && changesColumns(op)) this.refreshModel(op);
     if (record) {
-      await this.transaction(async (tx) => {
-        result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
-        await record(tx);
-      }, ctx);
+      // On SQLite not provisioned first: the op's own DDL runs in this transaction, and provisioning the
+      // layout it leads to beforehand would make the change itself (adding the column twice). Elsewhere
+      // the DDL has already run, and provisioning stays outside the transaction (MySQL commits on DDL).
+      await this.inTransaction(
+        async (tx) => {
+          result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
+          await record(tx);
+        },
+        ctx,
+        this.dialect.name !== "sqlite"
+      );
     }
     return result;
+  }
+
+  /**
+   * SQLite drops no column an index covers (`DROP COLUMN` fails), and a retype is a column drop
+   * (`alterColumnTypeSteps`). So the indexes over the column are dropped first and, for a retype, built
+   * again from their own `CREATE INDEX` text once the column is back under its name; a dropped column's
+   * indexes go with it, as on the server engines.
+   */
+  private async sqliteKeepingIndexes(op: Extract<MigrationOp, { kind: "retypeField" | "dropField" }>, statements: Statement[]): Promise<Statement[]> {
+    if (!statements.some((statement) => /\bDROP COLUMN\b/i.test(statement.sql))) return statements;
+    const rows = await this.exec.run(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`, [op.model]);
+    const field = op.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Quoted as this backend writes it, or bare (a schema written by hand, or by a migration file).
+    const reads = new RegExp(`"${field}"|\\b${field}\\b`);
+    const covering = rows.filter((row) => reads.test(String(row.sql)));
+    if (!covering.length) return statements;
+    const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
+    const rebuilds = op.kind === "retypeField" ? covering.map((row) => ({ sql: String(row.sql), params: [] })) : [];
+    return [...drops, ...statements, ...rebuilds];
   }
 
   /**
@@ -778,7 +832,11 @@ export class SqlBackend
       );
       const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
-        key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
+        key: plan.groupBy.map((_, i) => {
+          const value = row[`g${i}`] as JsonValue;
+          // SQLite hands a JSON key back as its JSON text: `"o1"`, `true`.
+          return agg.jsonKeys?.[i] && typeof value === "string" ? (JSON.parse(value) as JsonValue) : value;
+        }),
         values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
     }
@@ -822,8 +880,8 @@ export class SqlBackend
     return (await this.exec.run(query.sql, query.params ?? [])) as R[];
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
-    this.saveQueue.push({ model, record, dirty });
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
+    this.saveQueue.push(insert ? { model, record, dirty, insert } : { model, record, dirty });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -841,16 +899,30 @@ export class SqlBackend
         change.record.uuid = generateUuid();
       }
     }
+    // Insert-only writes (`Repository.create`) go their own way: they must never overwrite. A second
+    // insert of a uuid in the same batch is a duplicate, as in the reference.
+    const queued = saved;
+    let inserts = claimInserts(saved.filter((change) => change.insert));
     // A record saved twice before one persist is written once, as last saved: Postgres refuses to
     // upsert the same row twice in one statement, and the later save carries the whole record anyway.
-    saved = collapseSaves(saved);
+    saved = collapseSaves(saved.filter((change) => !change.insert));
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
 
-    const writes = (exec: SqlExecutor) => this.writeChanges(exec, saved, removed);
-    if (this.exec.transaction) await this.exec.transaction(writes);
-    else await writes(this.exec);
+    const writes = async (exec: SqlExecutor) => {
+      inserts = await this.writeInserts(exec, inserts);
+      await this.writeChanges(exec, saved, removed);
+    };
+    try {
+      if (this.exec.transaction) await this.exec.transaction(writes);
+      else await writes(this.exec);
+    } catch (error) {
+      throw this.uniqueViolation(error) ?? error;
+    }
+    // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
+    const written = new Set<PersistedChange>([...inserts, ...saved]);
+    saved = queued.filter((change) => written.has(change)).concat(saved.filter((change) => !queued.includes(change)));
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -901,9 +973,68 @@ export class SqlBackend
       if (changes.length) await this.writeChanges(exec, changes, []);
       return changes;
     };
-    const written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    let written: PersistedChange[];
+    try {
+      written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    } catch (error) {
+      throw this.uniqueViolation(error) ?? error;
+    }
     for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     return written.length;
+  }
+
+  /**
+   * SQLite's unique violation as the driver-agnostic `UniqueConstraintError`, as the reference raises it
+   * (the server engines' drivers keep their own errors; `uniquePreCheck` gives them this one). The index
+   * is told by its physical name in the message (`UNIQUE constraint failed: index 'X'`), or the column by
+   * `Table.column`.
+   */
+  private uniqueViolation(error: unknown): UniqueConstraintError | undefined {
+    if (this.dialect.name !== "sqlite") return undefined;
+    const indexes = new Map<string, UniqueIndexInfo>();
+    for (const [model, specs] of this.indexes) {
+      for (const spec of specs) {
+        if (spec.unique) indexes.set(physicalIndexName(model, spec.name, this.dialect.maxIdentifierLength), { model, fields: spec.fields.map((field) => field.path) });
+      }
+    }
+    return mapUniqueError(error, indexes);
+  }
+
+  /**
+   * Write insert-only saves on `exec`: one whose uuid is already stored fails the persist
+   * (`UniqueConstraintError`, mode `"fail"`) or is dropped (`"ignore"`); the rest are inserted without
+   * an update path, so a row another writer inserted meanwhile is left as it is. Returns those written.
+   */
+  private async writeInserts(exec: SqlExecutor, inserts: PersistedChange[]): Promise<PersistedChange[]> {
+    if (!inserts.length) return [];
+    const kept: PersistedChange[] = [];
+    for (const [model, changes] of groupByModel(inserts)) {
+      const existing = new Set<string>();
+      for (const chunk of chunked(changes, MAX_BATCH_ROWS)) {
+        const uuids = chunk.map((change) => String(change.record.uuid));
+        const rows = await exec.run(
+          this.dialect.finalize(`SELECT ${this.dialect.column("uuid")} AS uuid FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`),
+          uuids
+        );
+        for (const row of rows) existing.add(String(row.uuid));
+      }
+      const fresh = changes.filter((change) => {
+        if (!existing.has(String(change.record.uuid))) return true;
+        if (change.insert === "fail") throw new UniqueConstraintError(model, ["uuid"]);
+        return false;
+      });
+      const columns = this.columns(model);
+      for (const chunk of chunked(fresh, MAX_BATCH_ROWS)) {
+        const params = chunk.flatMap((change) => this.encodeRow(model, change.record));
+        const sql =
+          this.dialect.name === "mysql"
+            ? `INSERT INTO ${this.dialect.ref(model)} (${columns.map((column) => this.dialect.column(column)).join(", ")}) VALUES ${chunk.map(() => `(${columns.map(() => "?").join(", ")})`).join(", ")}`
+            : this.dialect.upsertMany(model, columns, chunk.length, []);
+        await exec.run(sql, params);
+      }
+      kept.push(...fresh);
+    }
+    return kept;
   }
 
   /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
@@ -1070,14 +1201,20 @@ export class SqlBackend
    * are not part of it: they wait for their own `persist()`. `fn` returning commits; throwing rolls
    * back and re-throws.
    */
-  async transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
+  transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
+    return this.inTransaction(fn, ctx);
+  }
+
+  private async inTransaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context, provision = true): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
     // CREATE/ALTER inside the tx would silently break its atomicity. A model whose provisioning failed
     // has no memo, so it is attempted again here, on the pool: a passing failure heals before BEGIN.
     // One that still fails doesn't fail the transaction: only touching that model inside it does (the
     // scope refuses it with this failure, rather than provisioning it on the transaction's connection).
-    const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
-    await Promise.allSettled([...models].map((model) => this.ensure(model)));
+    if (provision) {
+      const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
+      await Promise.allSettled([...models].map((model) => this.ensure(model)));
+    }
     if (!this.exec.transaction) {
       // Engine can't isolate (bare executor): no uncommitted-read isolation, just batch-flush our queue.
       // A throw drops what `fn` queued, so the next persist() doesn't commit a rolled-back unit.
@@ -1137,7 +1274,12 @@ export class SqlBackend
    * when the transaction commits — a rolled-back write must not move the outer caches.
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
-    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck, onScan: this.onScan });
+    const scoped = new SqlBackend(this.dialect, exec, {
+      uniquePreCheck: this.uniquePreCheck,
+      onScan: this.onScan,
+      ensureSchema: this.ensureSchema,
+      capabilities: this.capabilities
+    });
     scoped.collationAnswer = this.collationAnswer;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
@@ -1305,6 +1447,7 @@ export class SqlBackend
    * one whose predicate has no SQL form is refused rather than built whole.
    */
   private async provision(model: string): Promise<void> {
+    if (!this.ensureSchema) return; // the application's migrations own the schema
     const fields = this.fields(model);
     // Introspect first: create the table when absent, otherwise add any declared column the existing
     // table is missing. Only ever adds columns; dropping/renaming is a migration.
@@ -1565,6 +1708,23 @@ function coerce(params: JsonValue[]): unknown[] {
  * One change per record: the last save of each, with the fields any of its saves changed (a save with
  * no dirty hint makes the whole record dirty).
  */
+/**
+ * Insert-only writes as the reference takes them: the first of a batch to claim a uuid goes on; a later
+ * one of the same uuid fails the persist (`"fail"`) or is dropped (`"ignore"`).
+ */
+function claimInserts(changes: PersistedChange[]): PersistedChange[] {
+  const claimed = new Set<string>();
+  return changes.filter((change) => {
+    const key = `${change.model}\0${String(change.record.uuid)}`;
+    if (!claimed.has(key)) {
+      claimed.add(key);
+      return true;
+    }
+    if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
+    return false;
+  });
+}
+
 function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
   const byRecord = new Map<string, PersistedChange>();
   for (const change of changes) {

@@ -22,6 +22,7 @@ import "fake-indexeddb/auto";
 import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { SqliteColumnarBackend } from "../backends/sqlite/SqliteColumnarBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
@@ -138,6 +139,7 @@ afterAll(async () => {
 let dbSeq = 0;
 const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
   ["SQLite", async () => new SQLiteBackend(new DatabaseSync(":memory:"))],
+  ["SQLite (columnar)", async () => new SqliteColumnarBackend(new DatabaseSync(":memory:"))],
   ["IndexedDB", async () => new IndexedDBBackend({ name: `property-${dbSeq++}` })],
   [
     "Postgres (real)",

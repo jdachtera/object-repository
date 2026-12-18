@@ -912,12 +912,12 @@ describe("cross-cutting gaps", () => {
 
   // GAP — insert-only writes and a portable unique-violation error. Nextcloud's idiom is "INSERT, and
   // on REASON_UNIQUE_CONSTRAINT_VIOLATION do something else" (Cache::insert, Storage, createGroup,
-  // assignTags, AppConfig, insertIgnoreConflict for locks). `create(…, { onConflict })` would express it
-  // but exists only on the in-memory and SQLite backends (documented); `save()` with a natural uuid is an
-  // insert-or-*replace*. Workaround pinned: a generated uuid + a unique index on the natural key, and an
-  // `isUniqueViolation()` that knows each driver's error — the thrown error is `UniqueConstraintError`
-  // on the reference and SQLite only (Postgres 23505, MySQL ER_DUP_ENTRY, Mongo 11000, IndexedDB
-  // ConstraintError otherwise, unless the backend is built with `uniquePreCheck`).
+  // assignTags, AppConfig, insertIgnoreConflict for locks). `create(…, { onConflict })` expresses it on
+  // the in-memory and SQL backends (`capabilities.insertOnly`), not on IndexedDB or Mongo; `save()` with a
+  // natural uuid is an insert-or-*replace*. Workaround pinned: a generated uuid + a unique index on the
+  // natural key, and an `isUniqueViolation()` that knows each driver's error — the thrown error is
+  // `UniqueConstraintError` on the reference and SQLite only (Postgres 23505, MySQL ER_DUP_ENTRY, Mongo
+  // 11000, IndexedDB ConstraintError otherwise, unless the backend is built with `uniquePreCheck`).
   for (const engine of [{ name: "reference", open: async (): Promise<Backend | null> => engines.reference() }, ...engines.list]) {
     it(`GAP insert-only / unique-violation error shape [${engine.name}]`, async (context) => {
       const backend = await engine.open();
@@ -936,8 +936,10 @@ describe("cross-cutting gaps", () => {
         } catch (e) {
           error = e;
         }
-        const portable = ["reference", "SQLite"].includes(engine.name);
-        expect(createOnly).toBe(portable ? "ok" : "error: create() needs a backend with insert-only writes; this backend would overwrite on conflict.");
+        const portable = ["reference", "SQLite", "SQLite (columnar)"].includes(engine.name);
+        expect(createOnly).toBe(
+          backend.capabilities.insertOnly ? "ok" : "error: create() needs a backend with insert-only writes; this backend would overwrite on conflict."
+        );
         expect(error).toBeDefined();
         expect(error instanceof UniqueConstraintError).toBe(portable);
         expect(isUniqueViolation(error)).toBe(true);
