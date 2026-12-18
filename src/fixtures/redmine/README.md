@@ -60,8 +60,8 @@ Cases labelled **GAP** in `app.test.ts` pin the workaround that works. See also
   its journal in one transaction. `patchWhere` is refused there on the write-batching engines (reference,
   SQLite, IndexedDB, Mongo), but works on Postgres. The port queues read-modify-write saves. There is also no
   row lock (`lock_nested_set`).
-- **CAST over text.** Numeric custom fields are compared as text ("5" ≥ "10"), so filter, order and total
-  are cast in JS over all values.
+- **Ordering by a cast.** Numeric custom fields filter and total with `toNumber(field("value"))`; ordering by
+  it is done in JS over the field's values.
 - **Joins and EXISTS.** `shared_versions`, `joins(:status)`, `watched_by` and the custom-field filters
   become semi-joins (id sets, then `inList`).
 - **NULLS LAST and ORDER BY an expression.** `Version.sorted` is two queries concatenated.

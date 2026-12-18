@@ -13,6 +13,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - SQLite/D1: `convertBlobTables`, `sqliteColumnsSql()` and `sqliteLibraryModels` to convert an earlier
   database to columns; `maxParams` (D1's 100-parameter cap is the `D1Backend` default).
 - `orm.layouts()`: every defined model's stored fields and indexes.
+- Value functions `lower`, `upper` (ASCII case folding) and `toNumber`, `toInt` (strict text-to-number
+  casts), on every engine; pushed down where the engine computes the same result.
 - A portable, version-gated migration runner (`object-repository/migrations`, `orm.migrate`,
   `orm.plan`, `orm.rollback`) with expand/contract phases, rename windows, a lease, resumable phases and
   schema-version negotiation. See [docs/MIGRATIONS.md](docs/MIGRATIONS.md).

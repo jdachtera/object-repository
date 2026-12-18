@@ -784,7 +784,7 @@ export class SqlBackend
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     const orderOk = plan.order.every((k) => sortableColumn(k.property, cols));
@@ -825,7 +825,7 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
       const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
@@ -838,7 +838,7 @@ export class SqlBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
@@ -871,7 +871,7 @@ export class SqlBackend
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, dialect, cols);
     const win = compileWindow(plan, dialect, cols);
@@ -1398,8 +1398,11 @@ export class SqlBackend
    * column finds nothing: the server is asked once, with `alterDialect`'s probe (pg-mem is the engine
    * without collations), and pg-mem's dialect binds a placeholder per value. Shorter lists never ask.
    */
-  private async readDialect(where: ExpressionNode): Promise<SqlDialect> {
-    if (!this.dialect.anyOf || longestList(where) <= (this.dialect.inlineListMax ?? INLINE_LIST_MAX)) return this.dialect;
+  private async readDialect(plan: { where: ExpressionNode }): Promise<SqlDialect> {
+    const longList = !!this.dialect.anyOf && longestList(plan.where) > (this.dialect.inlineListMax ?? INLINE_LIST_MAX);
+    // pg-mem has no function that folds ASCII only (`translate`): it evaluates `lower`/`upper` in memory.
+    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(JSON.stringify(plan));
+    if (!longList && !foldsCase) return this.dialect;
     return this.alterDialect();
   }
 
@@ -1946,8 +1949,17 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
 
 /** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
 function withoutCollation(dialect: SqlDialect): SqlDialect {
-  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
+  return {
+    ...dialect,
+    columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
+    anyOf: undefined,
+    caseFold: undefined,
+    collation: undefined
+  };
 }
+
+/** A serialized plan that folds case (`lower`/`upper` value functions). */
+const FOLDS_CASE = /"type":"fn","fn":"(lower|upper)"/;
 
 function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

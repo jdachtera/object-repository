@@ -32,7 +32,7 @@ import {
   includesText,
   startsWith
 } from "../../expressions/builders.ts";
-import { field, add, sub, cond, cmp, switchExpr, allOf, dateToString } from "../../expressions/values.ts";
+import { field, add, sub, cond, cmp, switchExpr, allOf, dateToString, toNumber } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { defineRedmineModels, STATUS_ACTIVE, STATUS_ARCHIVED, STATUS_CLOSED, type RedmineModels } from "./models.ts";
@@ -870,22 +870,21 @@ describe("redmine", () => {
     return result;
   });
 
-  // GAP — numeric custom fields. Redmine filters, orders and totals an `int`/`float` custom field with
-  // `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The ORM has no CAST (and no value
-  // expression that parses text), so the natural `gte("value", "10")` compares TEXT: "5" >= "10" and
-  // "8" >= "10" are true. Workaround pinned: fetch the field's non-empty values and cast in JS — the
-  // filter, the ORDER BY and the SUM all become full scans of that custom field's values, and the issue
-  // query can no longer page in the database (sort + slice happen in memory). `date` custom fields
-  // (ISO strings) do compare correctly as text.
-  onEveryEngine(engines, "GAP int custom field: text comparison is wrong; filter / order / total cast in JS", async (backend) => {
+  // SUPPORTED (ordering: GAP) — numeric custom fields. Redmine filters, orders and totals an `int`/`float`
+  // custom field with `CAST(CASE value WHEN '' THEN '0' ELSE value END AS decimal(30,3))`. The natural
+  // `gte("value", "10")` compares TEXT ("5" >= "10" and "8" >= "10" are true); `toNumber(field("value"))`
+  // reads it as a number, so the filter and the SUM run in the query. Sorting by an expression isn't
+  // supported yet: the ORDER BY still sorts the fetched values in JS. `date` custom fields (ISO strings)
+  // do compare correctly as text.
+  onEveryEngine(engines, "SUPPORTED int custom field: filter / total by toNumber(); GAP: order by it", async (backend) => {
     const { m } = await site(backend);
     const pointsValues = and(eq("customized_type", "Issue"), eq("custom_field_id", 1), neq("value", ""));
     const customized = (rows: Array<{ customized_id: number }>) => [...new Set(rows.map((v) => v.customized_id))].sort((a, b) => a - b);
     const asText = customized(await m.customValues.all().filter(and(pointsValues, gte("value", "10"))).list());
+    const cast = customized(await m.customValues.all().filter(and(pointsValues, gte(toNumber(field("value")), 10))).list());
     const candidates = await m.customValues.all().filter(pointsValues).list();
-    const cast = customized(candidates.filter((v) => Number(v.value) >= 10));
     const ordered = [...candidates].sort((a, b) => Number(b.value) - Number(a.value) || a.customized_id - b.customized_id).map((v) => v.customized_id);
-    const total = candidates.reduce((sum, v) => sum + Number(v.value), 0);
+    const { total } = await m.customValues.all().filter(pointsValues).aggregate((a) => ({ total: a.sum(toNumber(field("value"))) }));
     const reviewBefore = customized(await m.customValues.all().filter(and(eq("customized_type", "Issue"), eq("custom_field_id", 5), neq("value", ""), lte("value", "2026-02-01"))).list());
     const result = { asText, cast, ordered, total, reviewBefore };
     expect(result).toEqual({ asText: [1, 2, 4, 7], cast: [1, 4], ordered: [4, 1, 7, 2], total: 146, reviewBefore: [5] });

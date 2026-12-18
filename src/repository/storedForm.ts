@@ -171,6 +171,8 @@ function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | und
     case "concat":
     case "datestring":
       return "string";
+    case "fn":
+      return node.fn === "lower" || node.fn === "upper" ? "string" : "number";
     case "vcompare":
     case "vand":
     case "vor":
@@ -269,7 +271,8 @@ function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): Va
     case "neg":
     case "vnot":
     case "datepart":
-    case "datestring": {
+    case "datestring":
+    case "fn": {
       const operand = fold(node.operand);
       return operand !== node.operand ? { ...node, operand } : node;
     }

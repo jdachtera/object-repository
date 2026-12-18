@@ -25,8 +25,11 @@ for application-level gaps.
 - **Distinct counts:** `countDistinct`, pushed down as `COUNT(DISTINCT)` on SQL and `$addToSet` + size
   on Mongo.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")`, DST-aware on the
-  reference and Postgres/MySQL (which reduce date parts in memory) and pushed down on Mongo. SQLite
-  rejects a zoned part.
+  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo.
+- **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
+  `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
+  in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
+  engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 

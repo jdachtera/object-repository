@@ -20,9 +20,8 @@ the applications that need it; effort assumes tests on every engine. The build o
 |---|---|---|
 | Cascades on relations: removing a record leaves the records that reference it. | 8 | 1–2 weeks for `ON DELETE CASCADE / SET NULL`. |
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
-| Case-insensitive equality, unique keys and ordering: no `lower()`, no expression index. | 9 | 1–2 days for `lower()`/`upper()`; 1–2 weeks for case-insensitive unique keys. |
+| Case-insensitive unique keys and ordering: `lower()`/`upper()` filter and group, but no index or sort over them. | 9 | 1–2 weeks for case-insensitive unique keys. |
 | Sort by an expression, and NULL placement: `sort()` takes field names only; NULLs sort first ascending. | 7 | 1–1.5 weeks, including keyset paging. |
-| Cast text to a number (EAV values, custom fields). | 3 | 1–2 days for `toNumber()`/`toInt()`. |
 | 64-bit integers: `integer()` is exact only to 2^53. | 6 | 1–2 days for validated string ids; 1–2 weeks for `bigint()`. |
 | Exact decimals for money. | 3 | 3–5 days for scaled-integer `decimal({ scale })`; 2–3 weeks native. |
 | `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
@@ -45,5 +44,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 ## Expressible today
 
 - Integer division: `div(sub(a, mod(a, b)), b)`.
-- Zoned date bucketing on SQLite: a `switchExpr` over the time zone's DST transitions.
+- Case-insensitive equality: `eq(lower(field("email")), "ann@example.com")` (ASCII folding).
+- Text to number: `toNumber(field("value"))`, `toInt(…)` for EAV values and custom fields.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

@@ -411,8 +411,47 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       params.push(...e.params);
       return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
     }
+    case "fn": {
+      const operand = value(node.operand);
+      if (!operand) return null;
+      if (node.fn === "lower" || node.fn === "upper") {
+        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
+        if (!sql) return null;
+        // The operand may appear more than once in the folded SQL: bind its params for each.
+        const uses = sql.split(operand.sql).length - 1;
+        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+      }
+      // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
+      // already numeric on every row compiles; text casts run in memory.
+      if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
+      if (node.fn === "toNumber") return operand;
+      const truncated = d.truncate(operand.sql);
+      const uses = truncated.split(operand.sql).length - 1;
+      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+    }
     default:
       return null; // datepart / datestring → scan fallback
+  }
+}
+
+/** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
+function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
+  switch (node.type) {
+    case "field":
+      return columns?.get(node.path) === "text" || node.path === "uuid";
+    case "lit":
+      return node.value === null || typeof node.value === "string";
+    case "concat":
+    case "datestring":
+      return true;
+    case "fn":
+      return node.fn === "lower" || node.fn === "upper";
+    case "coalesce":
+      return node.operands.every((operand) => textOperand(operand, columns));
+    case "cond":
+      return textOperand(node.then, columns) && textOperand(node.otherwise, columns);
+    default:
+      return false;
   }
 }
 

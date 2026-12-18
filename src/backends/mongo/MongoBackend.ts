@@ -26,7 +26,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { parseValue } from "../../expressions/values.ts";
+import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -1902,6 +1902,30 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     datestring: (format, operand, timezone) => ({
       $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
     }),
+    fn: (name, operand) => {
+      const value = operand.compile(values);
+      const isString = { $eq: [{ $type: value }, "string"] };
+      if (name === "lower" || name === "upper") {
+        // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
+        return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: value }, null] };
+      }
+      // Numbers as they are; text only where it reads strictly as a number (`NUMERIC_TEXT`), so `$toDouble`
+      // never sees what it would read differently from the reference (" 12", "0x1f", "Infinity").
+      const number = {
+        $switch: {
+          branches: [
+            { case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] }, then: { $toDouble: value } },
+            // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
+            {
+              case: { $and: [isString, { $regexMatch: { input: value, regex: NUMERIC_TEXT_SOURCE } }] },
+              then: { $convert: { input: value, to: "double", onError: null } }
+            }
+          ],
+          default: null
+        }
+      };
+      return name === "toInt" ? { $add: [{ $trunc: number }, 0] } : number;
+    },
     vcompare: (op, left, right) => compareValues(op, left, right, values),
     vand: (operands) => ({ $and: operands.map((operand) => operand.compile(values)) }),
     vor: (operands) => ({ $or: operands.map((operand) => operand.compile(values)) }),

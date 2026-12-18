@@ -176,6 +176,9 @@ function valueKinds(node: ValueNode, fieldKinds: (path: string) => ReadonlySet<V
       return new Set(["integer", "null"]);
     case "datestring":
       return new Set(["string", "null"]);
+    case "fn":
+      if (node.fn === "toInt") return new Set(["integer", "null"]);
+      return new Set([node.fn === "toNumber" ? "number" : "string", "null"]);
     case "vcompare":
     case "vand":
     case "vor":

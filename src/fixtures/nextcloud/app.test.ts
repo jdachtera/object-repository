@@ -16,7 +16,7 @@ import { RepositoryManager } from "../../repository/RepositoryManager.ts";
 import { PostgresBackend } from "../../backends/sql/PostgresBackend.ts";
 import { UniqueConstraintError } from "../../backends/memory/InMemoryBackend.ts";
 import { and, or, eq, neq, gt, lt, gte, inList, isNull, includesText, between } from "../../expressions/builders.ts";
-import { field, concat, lit } from "../../expressions/values.ts";
+import { field, concat, lit, lower, mod, div, sub } from "../../expressions/values.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { md5, naturalKey, normalizePath, parentPath, minForTimeId, bigintKey, snowflake, nextId, ShareType, Permission, ConfigFlag, computeGid, type Nextcloud } from "./models.ts";
 import { nextcloud, emptyNextcloud, MIME, T, LONG_OBJECT_STORE_ID, LONG_GROUP_NAME } from "./seed.ts";
@@ -547,22 +547,20 @@ describe("configuration", () => {
     };
   });
 
-  // GAP — UserConfig::searchUsersByValueString($app, $key, $value, caseInsensitive: true):
+  // SUPPORTED — UserConfig::searchUsersByValueString($app, $key, $value, caseInsensitive: true):
   //   WHERE appid = ? AND configkey = ? AND (LOWER(indexed) = LOWER(?) OR
   //         ((flags & FLAG_INDEXED) <> FLAG_INDEXED AND LOWER(configvalue) = LOWER(?)))
-  // No LOWER() in filters (and no bitwise AND): case-insensitive *equality* can't be pushed down
-  // (`includesText` is a substring match; prefix + suffix is not equality). Workaround pinned: load the
-  // key's rows for every user and compare in JS — a read of one row per user per login-by-email.
+  // `lower()` folds both sides in the database; the flag bit is `floor(flags / 2) mod 2` (no bitwise AND):
+  // `mod(div(sub(flags, mod(flags, 2)), 2), 2)`. `lower()` folds ASCII only, where PHP's `mb_strtolower`
+  // folds Unicode: fine for e-mail addresses, not for arbitrary values.
   // getValuesByUsers (userid IN chunks of 50) and getUserIds (GROUP BY userid) are SUPPORTED.
-  onEveryEngine(engines, "GAP UserConfig search by value, case-insensitive (no LOWER()), getValuesByUsers, getUserIds", async (backend) => {
+  onEveryEngine(engines, "SUPPORTED UserConfig search by value, case-insensitive (lower()), getValuesByUsers, getUserIds", async (backend) => {
     const { nc } = await nextcloud(backend);
+    const indexedBit = mod(div(sub(field("flags"), mod(field("flags"), ConfigFlag.INDEXED)), ConfigFlag.INDEXED), 2);
     const search = async (value: string) => {
-      const rows = await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"))).list();
       const v = value.toLowerCase();
-      return rows
-        .filter((r) => r.indexed.toLowerCase() === v || ((r.flags & ConfigFlag.INDEXED) !== ConfigFlag.INDEXED && (r.configvalue ?? "").toLowerCase() === v))
-        .map((r) => r.userid)
-        .sort();
+      const matches = or(eq(lower(field("indexed")), v), and(eq(indexedBit, 0), eq(lower(field("configvalue")), v)));
+      return (await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"), matches)).list()).map((r) => r.userid).sort();
     };
     const userIds = ["alice", "bob", "Charlie", "nobody"];
     const values: Record<string, string> = {};

@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from "../core/types.ts";
-import type { ArithOp, Comparator, DatePart, ValueNode } from "../core/QueryPlan.ts";
+import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
 import { compareJson } from "./nodes.ts";
 import { getPath } from "./path.ts";
 
@@ -33,6 +33,8 @@ export interface ValueVisitor<R> {
   vnot(operand: ValueExpr): R;
   cond(test: ValueExpr, then: ValueExpr, otherwise: ValueExpr): R;
   switch(branches: ReadonlyArray<{ when: ValueExpr; then: ValueExpr }>, otherwise: ValueExpr): R;
+  /** A one-operand function (`lower`, `upper`, `toNumber`, `toInt`); see `applyFn` for its meaning. */
+  fn(name: ValueFn, operand: ValueExpr): R;
 }
 
 class Field implements ValueExpr {
@@ -101,6 +103,47 @@ class Concat implements ValueExpr {
   }
   compile<R>(visitor: ValueVisitor<R>): R {
     return visitor.concat(this.operands);
+  }
+}
+
+/**
+ * A number read strictly from text: optional sign, digits with an optional fraction, an optional
+ * exponent. No whitespace, hex, `Infinity` or empty string — what every engine reads the same way.
+ */
+export const NUMERIC_TEXT_SOURCE = "^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?$";
+const NUMERIC_TEXT = new RegExp(NUMERIC_TEXT_SOURCE);
+
+/** The reference meaning of each `fn`. */
+export function applyFn(name: ValueFn, value: JsonValue | undefined): JsonValue {
+  switch (name) {
+    case "lower":
+      return typeof value === "string" ? value.replace(/[A-Z]/g, (c) => c.toLowerCase()) : null;
+    case "upper":
+      return typeof value === "string" ? value.replace(/[a-z]/g, (c) => c.toUpperCase()) : null;
+    case "toNumber":
+    case "toInt": {
+      const n = typeof value === "number" ? value : typeof value === "string" && NUMERIC_TEXT.test(value) ? Number(value) : NaN;
+      if (!Number.isFinite(n)) return null; // includes text past the double range ("1e400")
+      // Text too small for a double ("1e-400", a nonzero mantissa read as 0) is out of range too.
+      if (n === 0 && typeof value === "string" && /[1-9]/.test(value.split(/[eE]/)[0]!)) return null;
+      return name === "toInt" ? Math.trunc(n) + 0 : n; // + 0: no -0
+    }
+  }
+}
+
+class Fn implements ValueExpr {
+  constructor(
+    readonly name: ValueFn,
+    readonly operand: ValueExpr
+  ) {}
+  evaluate(record: JsonObject): JsonValue {
+    return applyFn(this.name, this.operand.evaluate(record));
+  }
+  serialize(): ValueNode {
+    return { type: "fn", fn: this.name, operand: this.operand.serialize() };
+  }
+  compile<R>(visitor: ValueVisitor<R>): R {
+    return visitor.fn(this.name, this.operand);
   }
 }
 
@@ -379,6 +422,20 @@ export const mod = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("%", [
 export const neg = (a: ValueInput): ValueExpr => new Neg(toValueExpr(a));
 export const concat = (...inputs: ValueInput[]): ValueExpr => new Concat(inputs.map(toValueExpr));
 export const coalesce = (...inputs: ValueInput[]): ValueExpr => new Coalesce(inputs.map(toValueExpr));
+/**
+ * Text with A–Z folded to a–z — `cmp(lower(field("email")), "=", "ann@example.com")`. ASCII only, as
+ * `includesText(…, { caseInsensitive: true })` folds: `"Ä"` stays `"Ä"`. Anything but text is null.
+ */
+export const lower = (operand: ValueInput): ValueExpr => new Fn("lower", toValueExpr(operand));
+/** Text with a–z folded to A–Z (ASCII only, as `lower`). Anything but text is null. */
+export const upper = (operand: ValueInput): ValueExpr => new Fn("upper", toValueExpr(operand));
+/**
+ * A number from a number or numeric text (`"12"`, `"-1.5"`, `"2e3"`), else null — for values stored
+ * as text (EAV attributes, custom fields). Strict: `" 12"`, `"12abc"`, `"0x1f"` and `""` are null.
+ */
+export const toNumber = (operand: ValueInput): ValueExpr => new Fn("toNumber", toValueExpr(operand));
+/** `toNumber`, truncated toward zero: `toInt("-2.7")` is -2. */
+export const toInt = (operand: ValueInput): ValueExpr => new Fn("toInt", toValueExpr(operand));
 
 /**
  * Extract a date component (`year`, `month`, …) from an epoch-ms value expression. UTC by default;
@@ -453,6 +510,8 @@ export function parseValue(node: ValueNode): ValueExpr {
         node.branches.map((b) => ({ when: parseValue(b.when), then: parseValue(b.then) })),
         parseValue(node.otherwise)
       );
+    case "fn":
+      return new Fn(node.fn, parseValue(node.operand));
   }
 }
 

@@ -98,6 +98,13 @@ export interface SqlDialect {
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
+   * ASCII case folding of `operand` (`lower`/`upper` value functions), or absent where the engine can't
+   * fold ASCII only (MySQL's `LOWER` folds Unicode), which evaluates them in memory. `text` says the
+   * operand is text on every row; an engine that can't test a value's type at run time folds only then
+   * (return `null` otherwise). A non-text value must come out NULL.
+   */
+  caseFold?(operand: string, upper: boolean, text: boolean): string | null;
+  /**
    * A **case-sensitive** `LIKE` predicate over `column` with a single bound pattern placeholder. The
    * caller guarantees the pattern's metacharacters are intentional (literal `%`/`_`/`\` searches
    * scan-fallback instead), so no `ESCAPE` clause is needed. MySQL forces case sensitivity with
@@ -206,6 +213,9 @@ export interface SqlDialect {
  * can't parse an expression-level COLLATE.
  */
 const PG_TEXT = 'text COLLATE "C"';
+
+const UPPER_ASCII = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const LOWER_ASCII = "abcdefghijklmnopqrstuvwxyz";
 
 const PG_TYPES: Record<string, string> = {
   uuid: PG_TEXT, // the uuid primary key column type
@@ -404,6 +414,8 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     columnType: (t) => types[t] ?? types.scalar!,
     collation,
     concat: (parts) => `(${parts.join(" || ")})`,
+    // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
+    caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     likeMatch: (column) => `${column} LIKE ?`,
     finalize: (sql) => {
       let i = 0;
@@ -475,6 +487,9 @@ export const mysqlDialect: SqlDialect = {
   },
   columnType: (t) => MYSQL_TYPES[t] ?? MYSQL_TYPES.scalar!,
   concat: (parts) => `CONCAT(${parts.join(", ")})`,
+  // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
+  caseFold: (operand, upper, text) =>
+    text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,
