@@ -12,8 +12,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 | Gap | Apps | Effort |
 |---|---|---|
 | Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
-| `min`/`max`/`sum` of nothing is `0`, not `null`. | 1 | 1–2 days, opt-in per aggregate. |
-| Reading soft-deleted rows through `get()` and relations (queries have `includeDeleted()`). | 1 | Half a day to a day. |
 
 ## Larger extensions to the query model
 
@@ -23,7 +21,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 | Recursive queries for trees and threads. | 3 | 3–5 weeks for a `recurse()` stage. |
 | Non-numeric aggregates and per-group rows (string `MAX`, `array_agg`, top-N per group). | 2 | 1–2 weeks. |
 | String functions in value expressions (`substr`, `strLen`, `replaceAll`, `md5`). | 2 | 3–6 days. |
-| Bitwise flags. | 2 | Half a day over `mod()`; 2 days native. |
 | Dotted-path updates inside `embedded()` values: a dotted `patch` key is a literal top-level key everywhere except Mongo. Patch the whole value instead. | 1 | 2–4 days. |
 | Conditional insert (insert only if another row exists). | 1 | 2–4 days. |
 | Unicode and accent-insensitive text matching (ASCII only today). | 5 | 1–2 days in memory; 1–2 weeks pushed down. |
@@ -48,4 +45,8 @@ the applications that need it; effort assumes tests on every engine. The build o
   reading the transaction's own writes and committing with it.
 - Insert-if-absent: `create(data, { onConflict: "fail" | "ignore" })` on every engine, and a unique
   violation is `UniqueConstraintError` on every engine.
+- `null` for an aggregate of nothing: `a.max("n", { ifEmpty: null })` (`sum`/`avg`/`min`/`max`).
+- Soft-deleted rows behind a reference: `get(uuid, { includeDeleted: true })`, and a relation declared
+  `includeDeleted: true` resolves a soft-deleted target.
+- Bitwise flags: `bitAnd`/`bitOr`/`bitXor` and `hasFlags("flags", mask)`, pushed down on every engine.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

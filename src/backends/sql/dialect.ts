@@ -132,6 +132,8 @@ export interface SqlDialect {
    * (return `null` otherwise). A non-text value must come out NULL.
    */
   caseFold?(operand: string, upper: boolean, text: boolean): string | null;
+  /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
+  bitwise?: boolean;
   /**
    * A **case-sensitive** `LIKE` predicate over `column` with a single bound pattern placeholder. The
    * caller guarantees the pattern's metacharacters are intentional (literal `%`/`_`/`\` searches

@@ -504,10 +504,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return new QueryCollection<InferModel<P>>(this);
   }
 
-  async get(uuid: Uuid): Promise<InferModel<P> | null> {
+  /**
+   * The record with `uuid`, or `null`. On a soft-delete model a soft-deleted record reads as missing,
+   * as it does in a query; `{ includeDeleted: true }` returns it too (its marker set).
+   */
+  async get(uuid: Uuid, options?: ReadOptions): Promise<InferModel<P> | null> {
     // No record has a uuid holding U+0000 (`refuseNulUuid`), and Postgres can't even bind one.
     if (typeof uuid === "string" && uuid.includes("\u0000")) return null;
-    if (this.readThrough) return ((await this.loadMany([uuid], { refresh: true }))[0] ?? null) as InferModel<P> | null;
+    if (this.readThrough || options?.includeDeleted) {
+      return ((await this.loadMany([uuid], { refresh: this.readThrough, includeDeleted: options?.includeDeleted }))[0] ?? null) as InferModel<P> | null;
+    }
     const cached = this.cache.getInstance(uuid);
     if (cached) {
       // A cached instance may be soft-deleted (materialized via an `includeDeleted` read) — exclude it
@@ -519,9 +525,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return instance as InferModel<P> | null;
   }
 
-  async getMany(uuids: Uuid[]): Promise<InferModel<P>[]> {
+  /** The records among `uuids` that exist (soft-deleted ones only with `{ includeDeleted: true }`), as `get`. */
+  async getMany(uuids: Uuid[], options?: ReadOptions): Promise<InferModel<P>[]> {
     uuids = uuids.filter((uuid) => !(typeof uuid === "string" && uuid.includes("\u0000"))); // as `get`
-    const instances = await this.loadMany(uuids, { refresh: this.readThrough });
+    const instances = await this.loadMany(uuids, { refresh: this.readThrough, includeDeleted: options?.includeDeleted });
     return instances as InferModel<P>[];
   }
 
@@ -2066,7 +2073,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       } else {
         const refs = rows.map((row) => row[name]);
         const unique = [...new Set(refs.filter((r): r is string => typeof r === "string" && r.length > 0))];
-        const byId = indexByUuid(await target.loadMany(unique));
+        // A relation declared `includeDeleted` resolves a soft-deleted target too.
+        const byId = indexByUuid(await target.loadMany(unique, { includeDeleted: property.includeDeleted }));
         instances.forEach((instance, i) => {
           if (this.keepsEdit(instance, name, property)) return;
           const ref = rows[i]![name];
@@ -2098,7 +2106,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         for (const ref of refs) allRefs.add(ref);
         return refs;
       });
-      const byId = indexByUuid(await target.loadMany([...allRefs]));
+      const byId = indexByUuid(await target.loadMany([...allRefs], { includeDeleted: property.includeDeleted }));
       instances.forEach((instance, i) => {
         if (this.keepsEdit(instance, name, property)) return;
         instance[name] = perInstance[i]!.map((ref) => byId.get(ref)).filter((x): x is Record_ => x !== undefined);

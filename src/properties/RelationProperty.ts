@@ -41,6 +41,12 @@ export interface RelationConfig {
   lazy?: boolean;
   /** What removing the related record does to this one (`reference` storage only; see `OnDelete`). */
   onDelete?: OnDelete;
+  /**
+   * Resolve a soft-deleted target too (with its marker set) instead of leaving the relation empty — for
+   * a reference that must keep showing what it pointed at (an old ticket's deleted form, a post's deleted
+   * author). Default `false`: a soft-deleted target reads as missing, as in a query.
+   */
+  includeDeleted?: boolean;
 }
 
 function onDeleteOf(config: RelationConfig): OnDelete | undefined {
@@ -60,6 +66,7 @@ export class RelationToOneProperty<M = unknown> {
   readonly storage: RelationStorage;
   readonly lazy: boolean;
   readonly onDelete: OnDelete | undefined;
+  readonly includeDeleted: boolean;
   declare readonly __model: M;
 
   constructor(config: RelationConfig) {
@@ -68,6 +75,7 @@ export class RelationToOneProperty<M = unknown> {
     this.storage = config.storage ?? "reference";
     this.lazy = config.lazy ?? false;
     this.onDelete = onDeleteOf(config);
+    this.includeDeleted = config.includeDeleted ?? false;
   }
 }
 
@@ -78,6 +86,7 @@ export class RelationToManyProperty<M = unknown> {
   readonly storage: RelationStorage;
   readonly lazy: boolean;
   readonly onDelete: OnDelete | undefined;
+  readonly includeDeleted: boolean;
   declare readonly __model: M;
 
   constructor(config: RelationConfig) {
@@ -86,5 +95,6 @@ export class RelationToManyProperty<M = unknown> {
     this.storage = config.storage ?? "reference";
     this.lazy = config.lazy ?? false;
     this.onDelete = onDeleteOf(config);
+    this.includeDeleted = config.includeDeleted ?? false;
   }
 }

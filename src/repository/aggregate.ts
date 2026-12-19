@@ -27,18 +27,20 @@ export interface AggregateExpr<T, R = number> {
   readonly op: AggregateOp;
   /** Value expression to reduce over; `undefined` for `count`. */
   readonly value?: ValueExpr;
+  /** `null`: reduce to `null`, not 0, when no row has a numeric value (`AggregateOptions`). */
+  readonly ifEmpty?: null;
   /** Type-only: the model checked against, and the result type. */
   readonly __types?: [T, R];
 }
 
-/** Keys of `T` whose value is a number — the only ones numeric aggregates accept. */
-export type NumericKey<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
+/** Keys of `T` whose value is a number (`nullable()` or optional included) — the only ones numeric aggregates accept. */
+export type NumericKey<T> = { [K in keyof T]-?: [NonNullable<T[K]>] extends [never] ? never : NonNullable<T[K]> extends number ? K : never }[keyof T];
 
 /** What a numeric aggregate reduces over: a numeric field, or a computed value expression. */
 export type NumericInput<T> = NumericKey<T> | ValueExpr;
 
 /** Keys of `T` whose value is a bigint (`bigint()` fields), which sum/min/max reduce exactly. */
-export type BigintKey<T> = { [K in keyof T]: T[K] extends bigint ? K : never }[keyof T];
+export type BigintKey<T> = { [K in keyof T]-?: [NonNullable<T[K]>] extends [never] ? never : NonNullable<T[K]> extends bigint ? K : never }[keyof T];
 
 /** Keys of `T` whose value is a `Decimal` (`decimal()` fields), which sum/min/max reduce exactly. */
 export type DecimalKey<T> = { [K in keyof T]-?: "__decimal" extends keyof NonNullable<T[K]> ? K : never }[keyof T];
@@ -46,21 +48,33 @@ export type DecimalKey<T> = { [K in keyof T]-?: "__decimal" extends keyof NonNul
 /** What `countDistinct` reduces over: *any* field (its type is irrelevant), or a value expression. */
 export type AnyInput<T> = keyof T | ValueExpr;
 
+/**
+ * Options of `sum`/`avg`/`min`/`max`. By default an empty input — no rows, or none with a numeric value —
+ * reduces to 0 (`SUM` of nothing as `COALESCE(SUM(x), 0)`); `{ ifEmpty: null }` makes it `null`, as SQL's
+ * own `SUM`/`MIN`/`MAX` of nothing is, and types the result `R | null`.
+ */
+export interface AggregateOptions {
+  ifEmpty?: null;
+}
+
+/** The result type `R`, or `R | null` with `{ ifEmpty: null }`. */
+export type OrEmpty<R, O> = O extends { ifEmpty: null } ? R | null : R;
+
 /** Typed factory handed to `aggregate`/`groupBy` so field references are checked against `T`. */
 export interface Aggregators<T> {
   count(): AggregateExpr<T>;
   /** Distinct count of a field's present values — the portable `$size` of `$addToSet` / `COUNT(DISTINCT)`. */
   countDistinct(value: AnyInput<T>): AggregateExpr<T>;
-  sum(value: BigintKey<T>): AggregateExpr<T, bigint>;
-  sum(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
-  sum(value: NumericInput<T>): AggregateExpr<T>;
-  avg(value: NumericInput<T> | BigintKey<T> | DecimalKey<T>): AggregateExpr<T>;
-  min(value: BigintKey<T>): AggregateExpr<T, bigint>;
-  min(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
-  min(value: NumericInput<T>): AggregateExpr<T>;
-  max(value: BigintKey<T>): AggregateExpr<T, bigint>;
-  max(value: DecimalKey<T>): AggregateExpr<T, Decimal>;
-  max(value: NumericInput<T>): AggregateExpr<T>;
+  sum<O extends AggregateOptions = object>(value: BigintKey<T>, options?: O): AggregateExpr<T, OrEmpty<bigint, O>>;
+  sum<O extends AggregateOptions = object>(value: DecimalKey<T>, options?: O): AggregateExpr<T, OrEmpty<Decimal, O>>;
+  sum<O extends AggregateOptions = object>(value: NumericInput<T>, options?: O): AggregateExpr<T, OrEmpty<number, O>>;
+  avg<O extends AggregateOptions = object>(value: NumericInput<T> | BigintKey<T> | DecimalKey<T>, options?: O): AggregateExpr<T, OrEmpty<number, O>>;
+  min<O extends AggregateOptions = object>(value: BigintKey<T>, options?: O): AggregateExpr<T, OrEmpty<bigint, O>>;
+  min<O extends AggregateOptions = object>(value: DecimalKey<T>, options?: O): AggregateExpr<T, OrEmpty<Decimal, O>>;
+  min<O extends AggregateOptions = object>(value: NumericInput<T>, options?: O): AggregateExpr<T, OrEmpty<number, O>>;
+  max<O extends AggregateOptions = object>(value: BigintKey<T>, options?: O): AggregateExpr<T, OrEmpty<bigint, O>>;
+  max<O extends AggregateOptions = object>(value: DecimalKey<T>, options?: O): AggregateExpr<T, OrEmpty<Decimal, O>>;
+  max<O extends AggregateOptions = object>(value: NumericInput<T>, options?: O): AggregateExpr<T, OrEmpty<number, O>>;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -69,17 +83,18 @@ function asValueExpr(input: NumericInput<any> | AnyInput<any> | BigintKey<any>):
   return isValueExpr(input) ? input : field(String(input));
 }
 
-function makeExpr(op: AggregateOp, input?: NumericInput<any> | AnyInput<any> | BigintKey<any>): AggregateExpr<any, any> {
-  return { op, value: input === undefined ? undefined : asValueExpr(input) };
+function makeExpr(op: AggregateOp, input?: NumericInput<any> | AnyInput<any> | BigintKey<any>, options?: AggregateOptions): AggregateExpr<any, any> {
+  const expr = { op, value: input === undefined ? undefined : asValueExpr(input) };
+  return options?.ifEmpty === null ? { ...expr, ifEmpty: null } : expr;
 }
 
 /** Concrete aggregator factory (typed loosely; the public API re-types them per `T`). */
 export const AGGREGATORS: Aggregators<any> = {
   count: () => makeExpr("count"),
   countDistinct: (value) => makeExpr("countDistinct", value),
-  sum: (value: any) => makeExpr("sum", value),
-  avg: (value) => makeExpr("avg", value),
-  min: (value: any) => makeExpr("min", value),
-  max: (value: any) => makeExpr("max", value)
+  sum: (value: any, options?: AggregateOptions) => makeExpr("sum", value, options),
+  avg: (value: any, options?: AggregateOptions) => makeExpr("avg", value, options),
+  min: (value: any, options?: AggregateOptions) => makeExpr("min", value, options),
+  max: (value: any, options?: AggregateOptions) => makeExpr("max", value, options)
 };
 /* eslint-enable @typescript-eslint/no-explicit-any */

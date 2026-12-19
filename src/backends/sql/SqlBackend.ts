@@ -1404,8 +1404,11 @@ export class SqlBackend
   private async readDialect(plan: { where: ExpressionNode }): Promise<SqlDialect> {
     const longList = !!this.dialect.anyOf && longestList(plan.where) > (this.dialect.inlineListMax ?? INLINE_LIST_MAX);
     // pg-mem has no function that folds ASCII only (`translate`): it evaluates `lower`/`upper` in memory.
-    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(JSON.stringify(plan));
-    if (!longList && !foldsCase) return this.dialect;
+    const serialized = JSON.stringify(plan);
+    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(serialized);
+    // Nor bitwise operators.
+    const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
+    if (!longList && !foldsCase && !bitwise) return this.dialect;
     return this.alterDialect();
   }
 
@@ -1976,12 +1979,16 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
     anyOf: undefined,
     caseFold: undefined,
+    bitwise: false,
     collation: undefined
   };
 }
 
 /** A serialized plan that folds case (`lower`/`upper` value functions). */
 const FOLDS_CASE = /"type":"fn","fn":"(lower|upper)"/;
+
+/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
+const BITWISE = /"type":"arith","op":"[&|^]"/;
 
 function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

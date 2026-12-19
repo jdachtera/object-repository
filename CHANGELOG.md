@@ -19,6 +19,13 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `sum`/`avg`/`min`/`max` take `{ ifEmpty: null }`: `null` instead of 0 when no row has a numeric value,
+  typed `R | null`. Numeric aggregates also accept `nullable()` and optional number fields in their types.
+- `get(uuid, { includeDeleted: true })` and `getMany(uuids, { includeDeleted: true })` read soft-deleted
+  records; a relation declared `includeDeleted: true` resolves a soft-deleted target instead of `null`.
+- Bitwise value expressions `bitAnd`, `bitOr`, `bitXor` (signed 64-bit, operands truncated toward zero,
+  null as 0) and the filter `hasFlags(property, mask)`, pushed down on SQLite, Postgres, MySQL and Mongo
+  (6.3 or later for `$bitAnd`); pg-mem evaluates them in memory.
 - Insert-only writes (`create`/`queueCreate` with `onConflict`) on IndexedDB and Mongo too, so on every
   engine. A Mongo insert-only write is a `$setOnInsert` upsert: it never overwrites, even a document a
   concurrent writer inserted between the check and the write. Two inserts of one uuid in a batch: the

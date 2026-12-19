@@ -100,7 +100,7 @@ U+0000, and computed writes are validated like literals. `define()` refuses rese
 `_id`, `_extra`, …) and names containing `.` or starting with `$`.
 
 Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `includeDeleted()`,
-`restore()`), `computed()` fields, and `defineFactory` / `sequence` for seed data.
+`get(uuid, { includeDeleted: true })`, a relation's `includeDeleted: true`, `restore()`), `computed()` fields, and `defineFactory` / `sequence` for seed data.
 
 ## Querying
 
@@ -121,6 +121,8 @@ while (p.hasMore) p = await users.all().sort("age").page({ limit: 20, after: p.n
 
 await users.all().select({ name: true, age: true });            // typed projection
 await users.all().aggregate((a) => ({ total: a.count(), avgAge: a.avg("age") }));
+await users.all().aggregate((a) => ({ oldest: a.max("age", { ifEmpty: null }) })); // null, not 0, over no rows
+await topics.all().filter(hasFlags("flags", ACTIVE | PUBLIC)).list();            // bitAnd/bitOr/bitXor too
 await users.all().groupBy("city", (a) => ({ n: a.count(), names: a.countDistinct("name") }));
 await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() }));
 await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ n: w.rowNumber() }));

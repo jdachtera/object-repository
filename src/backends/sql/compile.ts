@@ -23,7 +23,7 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -408,6 +408,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
       // in exact parity with the SQLite compiler and the in-memory reference.
       if ((node.op === "/" || node.op === "%") && ps.length !== 2) return null;
+      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps as SqlFrag[], d);
       return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
@@ -800,4 +801,29 @@ function compileBigintIn(kind: "in" | "nin", property: string, values: JsonValue
     member = { sql: `${col} IN (${digits.map(() => d.bigintHole).join(", ")})`, params: digits };
   }
   return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
+}
+
+/**
+ * A bitwise operator over operands as signed 64-bit integers, folded left — the reference's `bitwise`.
+ * Each operand is coalesced to 0 and truncated toward zero, then cast: Postgres's operators need
+ * `bigint` (XOR is `#` there), MySQL's return `BIGINT UNSIGNED` (cast back to signed), and SQLite has no
+ * XOR (`(a | b) - (a & b)`).
+ */
+function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], d: SqlDialect): SqlFrag {
+  const int = (part: SqlFrag): SqlFrag => {
+    const coalesced = { sql: `COALESCE(${part.sql}, 0)`, params: part.params };
+    // Postgres: the dialect's truncation is already a bigint (and pg-mem has no `trunc(integer)`).
+    if (d.name === "postgres") return truncated(coalesced, d.truncate);
+    if (d.name === "mysql") return { sql: `CAST(truncate(${coalesced.sql}, 0) AS SIGNED)`, params: coalesced.params };
+    return { sql: `CAST(${coalesced.sql} AS INTEGER)`, params: coalesced.params };
+  };
+  const pair = (a: SqlFrag, b: SqlFrag): SqlFrag => {
+    const params = [...a.params, ...b.params];
+    if (d.name === "postgres") return { sql: `(${a.sql} ${op === "^" ? "#" : op} ${b.sql})`, params };
+    if (d.name === "mysql") return { sql: `CAST((${a.sql} ${op} ${b.sql}) AS SIGNED)`, params };
+    if (op !== "^") return { sql: `(${a.sql} ${op} ${b.sql})`, params };
+    return { sql: `((${a.sql} | ${b.sql}) - (${a.sql} & ${b.sql}))`, params: [...params, ...params] };
+  };
+  const [first, ...rest] = parts.map(int);
+  return rest.reduce(pair, first!);
 }

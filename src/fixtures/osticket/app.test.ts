@@ -913,23 +913,25 @@ ostCase(
   }
 );
 
-// GAP · A soft-deleted form must still render the answers already stored against it: DynamicFormEntry's
+// SUPPORTED · A soft-deleted form must still render the answers already stored against it: DynamicFormEntry's
 // 'form' join loads the deleted form (osTicket only excludes deleted forms from *listings*), so an old
-// ticket keeps showing its "Hardware Details". The ORM hides soft-deleted rows from `get()`, `getMany()`
-// and relation loading with no per-call opt-out (`includeDeleted()` exists only on a query collection),
-// so the entry's `form` relation comes back null. Workaround pinned: re-read the form with
-// `all().includeDeleted().filter(eq("id", …))` for every entry whose relation is null.
+// ticket keeps showing its "Hardware Details". A relation declared `includeDeleted: true` resolves the deleted
+// form, `get(uuid, { includeDeleted: true })` reads it, and a plain `get()` still hides it.
 ostCase(
-  "GAP soft-deleted form behind an existing entry: get()/relation return null, includeDeleted() query works",
-  { relation: null, get: null, viaQuery: [3, "Hardware Details"] },
+  "SUPPORTED soft-deleted form behind an existing entry: an includeDeleted relation and get({ includeDeleted })",
+  { relation: [3, "Hardware Details", true], get: null, getDeleted: [3, "Hardware Details"] },
   async (backend) => {
     const { m } = await helpdesk(backend);
     m.form.remove((await m.form.all().filter(eq("id", 3)).list())[0]!);
     await m.form.persist();
     const fresh = await open(backend);
     const [entry] = await fresh.m.formEntry.all().filter(eq("id", 3)).list();
-    const [viaQuery] = await fresh.m.form.all().includeDeleted().filter(eq("id", entry!.form_id)).list();
-    return { relation: entry!.form, get: await fresh.m.form.get("f:3"), viaQuery: [viaQuery!.id, viaQuery!.title] };
+    const deleted = await fresh.m.form.get("f:3", { includeDeleted: true });
+    return {
+      relation: entry!.form ? [entry!.form.id, entry!.form.title, entry!.form.deleted_at != null] : null,
+      get: await fresh.m.form.get("f:3"),
+      getDeleted: deleted ? [deleted.id, deleted.title] : null
+    };
   }
 );
 

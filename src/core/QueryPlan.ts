@@ -46,7 +46,8 @@ export type Comparator = "=" | "!=" | ">" | "<" | ">=" | "<=";
 /** Where the match value must sit within the field's string. */
 export type TextMode = "prefix" | "suffix" | "substring";
 
-export type ArithOp = "+" | "-" | "*" | "/" | "%";
+/** Arithmetic, and the bitwise `&`/`|`/`^` over the operands as signed 64-bit integers (truncated toward zero). */
+export type ArithOp = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^";
 
 /**
  * A component extracted from a date (UTC). Dates are stored as epoch milliseconds, so every backend

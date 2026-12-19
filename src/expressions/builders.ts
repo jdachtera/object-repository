@@ -3,7 +3,7 @@ import type { JsonValue } from "../core/types.ts";
 import type { Comparator } from "../core/QueryPlan.ts";
 import type { Expression } from "./Expression.ts";
 import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Size, TextMatch } from "./nodes.ts";
-import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./values.ts";
+import { bitAnd, field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./values.ts";
 
 /** Fluent constructors for the expression AST. */
 
@@ -53,6 +53,8 @@ export const gte = (left: string | ValueExpr, right: ValueInput | Date): Express
 export const lte = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "<=", right);
 
 export const and = (...expressions: Expression[]): Expression => new And(expressions);
+/** Every bit of `mask` set in the integer `property` — `eq(bitAnd(field(property), mask), mask)`. */
+export const hasFlags = (property: string, mask: number): Expression => comparison(bitAnd(field(property), mask), "=", mask);
 export const or = (...expressions: Expression[]): Expression => new Or(expressions);
 export const not = (expression: Expression): Expression => new Not(expression);
 

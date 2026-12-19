@@ -2135,7 +2135,10 @@ const ARITH_MONGO: Record<ArithOp, string> = {
   "-": "$subtract",
   "*": "$multiply",
   "/": "$divide",
-  "%": "$mod"
+  "%": "$mod",
+  "&": "$bitAnd",
+  "|": "$bitOr",
+  "^": "$bitXor"
 };
 
 type MongoExpr = unknown;
@@ -2231,6 +2234,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
         // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
         // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
         return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
+      }
+      if (op === "&" || op === "|" || op === "^") {
+        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
+        return { [ARITH_MONGO[op]]: parts.map((part) => ({ $toLong: { $trunc: part } })) };
       }
       return { [ARITH_MONGO[op]]: parts };
     },

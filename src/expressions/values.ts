@@ -422,6 +422,14 @@ export const sub = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("-", [
 export const mul = (...inputs: ValueInput[]): ValueExpr => new Arith("*", inputs.map(toValueExpr));
 export const div = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("/", [toValueExpr(a), toValueExpr(b)]);
 export const mod = (a: ValueInput, b: ValueInput): ValueExpr => new Arith("%", [toValueExpr(a), toValueExpr(b)]);
+/**
+ * Bitwise AND / OR / XOR of the operands as signed 64-bit integers (each truncated toward zero; null
+ * reads as 0, as in arithmetic) — flags packed into an integer: `eq(bitAnd(field("flags"), 4), 4)`, or
+ * `hasFlags("flags", 4)`. Pushed down on every engine (Mongo needs 6.3 or later for `$bitAnd`).
+ */
+export const bitAnd = (...inputs: ValueInput[]): ValueExpr => new Arith("&", inputs.map(toValueExpr));
+export const bitOr = (...inputs: ValueInput[]): ValueExpr => new Arith("|", inputs.map(toValueExpr));
+export const bitXor = (...inputs: ValueInput[]): ValueExpr => new Arith("^", inputs.map(toValueExpr));
 export const neg = (a: ValueInput): ValueExpr => new Neg(toValueExpr(a));
 export const concat = (...inputs: ValueInput[]): ValueExpr => new Concat(inputs.map(toValueExpr));
 export const coalesce = (...inputs: ValueInput[]): ValueExpr => new Coalesce(inputs.map(toValueExpr));
@@ -535,5 +543,20 @@ function applyArith(op: ArithOp, a: number, b: number): number {
       return b === 0 ? 0 : a / b;
     case "%":
       return b === 0 ? 0 : a % b;
+    case "&":
+    case "|":
+    case "^":
+      return bitwise(op, a, b);
   }
+}
+
+/**
+ * A bitwise operator over two numbers as signed 64-bit integers, each truncated toward zero, as SQL's
+ * `BIGINT` operators compute it (JS `&` would cut them to 32 bits). A result past ±2^53 loses precision
+ * as a number, like any other arithmetic here.
+ */
+function bitwise(op: "&" | "|" | "^", a: number, b: number): number {
+  const x = BigInt.asIntN(64, BigInt(Math.trunc(a)));
+  const y = BigInt.asIntN(64, BigInt(Math.trunc(b)));
+  return Number(BigInt.asIntN(64, op === "&" ? x & y : op === "|" ? x | y : x ^ y));
 }
