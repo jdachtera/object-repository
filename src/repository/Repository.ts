@@ -15,7 +15,9 @@ import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
-import { patchReturning } from "./returning.ts";
+import { PatchContentionError, patchReturning } from "./returning.ts";
+import { unchanged } from "../backends/util/unchanged.ts";
+import { namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalKey, decimalSpec, decimalText, decimalUnits, isDecimalKey } from "../core/decimal.ts";
@@ -57,6 +59,9 @@ const STORED_KINDS: Readonly<Record<string, ReadonlySet<ValueKind>>> = {
  * (`rangeGuard`): `integer()` validates a safe integer, `float()` a finite number, `date()` a valid
  * `Date` (±8.64e15 ms from the epoch).
  */
+/** How often a checked patch (`patchChecked`) tries a record that keeps changing under it. */
+const CHECKED_ATTEMPTS = 64;
+
 const COMPUTED_RANGE: Readonly<Record<string, number>> = {
   integer: Number.MAX_SAFE_INTEGER,
   float: Number.MAX_VALUE,
@@ -594,13 +599,26 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
     this.assertImmediateWriteAllowed("create()");
     if (this.batching()) return this.createInTransaction(data, options?.onConflict ?? "fail");
-    const instance = this.queueCreate(data, options);
+    if (this.joined()) {
+      const instance = this.queueCreate(data, options);
+      return { inserted: this.carried(await this.flushNow(), instance), instance };
+    }
+    // Queued only once the flushes before it are done, and flushed alone with whatever else is queued
+    // then: no other flush can carry it, so its outcome is its own flush's, and two creates at once
+    // can't fail each other's batch.
+    return this.pending.exclusive(async () => {
+      const instance = this.queueCreate(data, options);
+      // A create held back while the journal was being read (see `enqueueSave`) goes out with it.
+      return { inserted: this.carried(await this.flushNow(), instance), instance };
+    });
+  }
+
+  /** Whether `result` stored `instance`; if not, it never reached the store and leaves the identity map. */
+  private carried(result: PersistResult, instance: InferModel<P>): boolean {
     const uuid = String((instance as Record_).uuid);
-    // A create held back while the journal was being read (see `enqueueSave`) goes out with it.
-    const result = await this.flush();
     const inserted = result.saved.some((change) => change.model === this.modelName && String(change.record.uuid) === uuid);
-    if (!inserted) this.cache.deleteInstance(uuid); // the instance never reached the store
-    return { inserted, instance };
+    if (!inserted) this.cache.deleteInstance(uuid);
+    return inserted;
   }
 
   /** Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. */
@@ -629,8 +647,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this;
   }
 
+  /** `backend.persist()`, after any flush of the same queue already running (`PendingWrites.exclusive`). */
+  private flush(): Promise<PersistResult> {
+    return this.joined() ? this.flushNow() : this.pending.exclusive(() => this.flushNow());
+  }
+
   /** `backend.persist()`, dropping what the flush carried from the identity maps if it fails. */
-  private async flush(): Promise<PersistResult> {
+  private async flushNow(): Promise<PersistResult> {
     let taken: TakenWrites | undefined;
     try {
       // Saves held back while the journal was being read — this repository's and any other's, since a
@@ -877,16 +900,36 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Patch the record matching `where` by reading it, computing `ops` with `applyPatch`, holding the
    * computed values to their fields' schemas (`checkComputed`, which throws `ValidationError`) and
    * writing it back. Resolves whether a record matched.
+   *
+   * On a store that patches in place, the write is a compare-and-set: the checked values, set only
+   * while the record still matches `where` and the fields the ops read hold what was read — else it is
+   * read and tried again. So concurrent writers' `inc`s all count and a guard lets only as many through
+   * as it admits, here too. Elsewhere (and for a key that isn't a declared scalar field, which only a
+   * whole-record write stores as the reference does) it is written back whole.
    */
   private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
     const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
-    const [row] = await this.backend.query(plan, this.ctx);
-    if (!row) return false;
-    applyPatch(row, ops);
-    this.checkComputed(row, ops);
-    this.backend.save(this.modelName, row, this.ctx);
-    await this.flush();
-    return true;
+    const inPlace = isMultiPatching(this.backend) && Object.keys(ops).every((name) => (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
+    const reads = Object.entries(ops).flatMap(([name, op]) =>
+      op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
+    );
+    for (let attempt = 0; attempt < CHECKED_ATTEMPTS; attempt++) {
+      const [row] = await this.backend.query(plan, this.ctx);
+      if (!row) return false;
+      const before = structuredClone(row);
+      applyPatch(row, ops);
+      this.checkComputed(row, ops);
+      if (!inPlace || !isMultiPatching(this.backend)) {
+        this.backend.save(this.modelName, row, this.ctx);
+        await this.flush();
+        return true;
+      }
+      const writes: Record<string, PatchOp> = {};
+      for (const name of Object.keys(ops)) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
+      const guard = and(parse(where), eq("uuid", String(row.uuid)), unchanged(before, reads));
+      if ((await this.backend.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) > 0) return true;
+    }
+    throw new PatchContentionError(this.modelName, CHECKED_ATTEMPTS);
   }
 
   /** Count the stored rows a (preprocessed) plan matches. */

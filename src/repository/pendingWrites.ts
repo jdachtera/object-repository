@@ -26,6 +26,8 @@ export type TakenWrites = Map<InstanceHolder, Set<Uuid>>;
  */
 export class PendingWrites {
   private queued: TakenWrites = new Map();
+  /** The last flush of this queue to start (`exclusive`). */
+  private tail: Promise<unknown> = Promise.resolve();
   /** Hard removals queued and not yet settled against the relations' `onDelete` (`settleRemovals`). */
   private removals: Array<{ model: string; uuid: Uuid }> = [];
 
@@ -71,6 +73,18 @@ export class PendingWrites {
     const taken = this.queued;
     this.queued = new Map();
     return taken;
+  }
+
+  /**
+   * Run `fn` (a flush of this queue) once every flush started before it has settled. A flush takes the
+   * whole queue, so two at once would leave the second with nothing to write: its `persist()` would
+   * resolve while the first is still writing, and a `create()` would find its record carried by the
+   * other flush (and its conflict failing that one). `fn` must not wait on another `exclusive` call.
+   */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn, fn);
+    this.tail = run.catch(() => undefined);
+    return run;
   }
 
   /** The flush (or discard) that took `taken` didn't store it: drop all of it from the identity maps. */
