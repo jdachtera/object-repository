@@ -19,6 +19,12 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- Semi- and anti-joins: `existsIn(model, { thisField: otherField }, where?)` and `notExistsIn(…)` filters —
+  records for which some (no) record of another model matches `where` and holds this record's value (an
+  array field by element). The repository runs the inner query through that model's repository, so its
+  soft-delete filter and every backend layer (read policies included) apply, and replaces it with an
+  `in`/`nin` test: one query per model, on every engine. Nests, combines with other filters, and live
+  queries over one re-run when the other model changes.
 - `patch(uuid, spec, { returning: true })` — increment-and-return: resolves `{ before, after }`, the
   record's scalar fields (`Snapshot<P>`) just before and after this write. A compare-and-set over the
   atomic guarded update every engine has, tried again while another write gets in between

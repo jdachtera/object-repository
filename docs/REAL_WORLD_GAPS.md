@@ -16,7 +16,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Joins, correlated `EXISTS`, anti-joins, `HAVING`: joins run one query per table. | 7 | Days to 2 weeks, in phases. |
+| Joins that compare or return columns of both tables, `EXISTS` correlated beyond a key pair (`tu.last_read < topics.highest`), `HAVING`, ordering by another table's aggregate. Semi- and anti-joins run one query per table. | 7 | 1–2 weeks, in phases; native SQL `EXISTS` needs the inner model's read rules applied. |
 | Recursive queries for trees and threads. | 3 | 3–5 weeks for a `recurse()` stage. |
 | Non-numeric aggregates and per-group rows (string `MAX`, `array_agg`, top-N per group). | 2 | 1–2 weeks. |
 | String functions in value expressions (`substr`, `strLen`, `replaceAll`, `md5`). | 2 | 3–6 days. |
@@ -50,4 +50,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Bitwise flags: `bitAnd`/`bitOr`/`bitXor` and `hasFlags("flags", mask)`, pushed down on every engine.
 - Increment-and-return and sequences: `patch(id, { n: inc(1) }, { returning: true })` (the values this
   write read and left) and `orm.sequence(name).next()` / `reserve(n)` (AUTO_INCREMENT across processes).
+- Semi- and anti-joins on a key pair: `existsIn("attachments", { id: "fileId" }, where)` and
+  `notExistsIn(…)`, through the other model's repository (its soft-delete and read rules apply).
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

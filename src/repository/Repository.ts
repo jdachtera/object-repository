@@ -23,6 +23,7 @@ import type { Expression } from "../expressions/Expression.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { inList, contains, or, not, isNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
+import { getPath } from "../expressions/path.ts";
 import { QueryCache } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
 import { substitutePlan, substituteAggregate, substituteWindow, substituteNode, type Mirrors } from "./mirror.ts";
@@ -454,6 +455,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       case "not":
         this.collectRelationTargets(node.expression, acc);
         return;
+      case "related": {
+        // A semi-join depends on the other model's records (and on whatever its own filter reaches).
+        acc.add(node.model);
+        const target = this.resolve(node.model);
+        if (target) target.collectRelationTargets(node.where, acc);
+        return;
+      }
       case "any":
         this.collectRelationTargets(node.predicate, acc);
         return;
@@ -1679,7 +1687,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (!children.some((child) => child.rewritten)) return { node, rewritten: false };
         return { node: { type: node.type, expressions: children.map((child) => child.node) }, rewritten: true };
       }
+      case "related": {
+        // A semi-join: this field's value among the other model's (`relatedValues`).
+        const values = await this.relatedValues(node);
+        return { node: { type: "in", property: node.local, values }, rewritten: true };
+      }
       case "not": {
+        // The anti-join: `nin`, which a record without the field matches (no record names a missing value).
+        if (node.expression.type === "related") return { node: { type: "nin", property: node.expression.local, values: await this.relatedValues(node.expression) }, rewritten: true };
         const inner = await this.preprocessWhere(node.expression);
         return inner.rewritten
           ? { node: { type: "not", expression: inner.node }, rewritten: true }
@@ -1708,6 +1723,35 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         : `Match its elements with any("${head}", …) instead — any("${head}", eq("${rest}", …)) for a field of each element.`;
       throw new Error(`Cannot query "${this.modelName}" by "${path}": "${head}" is an array() field, and a path through an array means something different on each engine. ${advice}`);
     }
+  }
+
+  /**
+   * The values of `node.remote` over the records of `node.model` that match `node.where`, read through
+   * that model's repository (its soft-delete filter, renamed fields and the backend's every layer apply),
+   * in stored form, without duplicates — an array's elements each. `local` is held to this model.
+   */
+  private async relatedValues(node: Extract<ExpressionNode, { type: "related" }>): Promise<JsonValue[]> {
+    if (this.computedFields.has(node.local.split(".")[0]!)) throw new Error(`Cannot join "${this.modelName}" on computed field "${node.local}" — it is not stored.`);
+    const target = this.resolve(node.model);
+    if (!target) throw new Error(`existsIn("${node.model}") on "${this.modelName}": no model named "${node.model}" is defined on this manager.`);
+    return target.storedValues(node.where, node.remote);
+  }
+
+  /** The distinct stored values of `field` over this model's live records matching `where` (see `relatedValues`). */
+  private async storedValues(where: ExpressionNode, field: string): Promise<JsonValue[]> {
+    if (this.computedFields.has(field.split(".")[0]!)) throw new Error(`Cannot join on "${this.modelName}.${field}": a computed field is not stored.`);
+    const pre = await this.preprocessWhere(where);
+    const plan: QueryPlan = { model: this.modelName, where: substituteNode(this.liveWhere(pre.node), this.mirrors), order: [], paging: { start: 0 }, project: [this.mirrors.get(field) ?? field] };
+    const rows = await this.backend.query(plan, this.ctx);
+    const seen = new Map<string, JsonValue>();
+    for (const row of rows) {
+      const value = getPath(row, this.mirrors.get(field) ?? field);
+      for (const item of Array.isArray(value) ? value : [value]) {
+        if (item === undefined || item === null) continue;
+        seen.set(JSON.stringify(item), item as JsonValue);
+      }
+    }
+    return [...seen.values()];
   }
 
   /** The reference (not embedded) relation `local` names, if it names one. */

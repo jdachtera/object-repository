@@ -38,6 +38,10 @@ export type ExpressionNode =
   // Compiles to Mongo `$elemMatch` / SQL `json_each` EXISTS, or any-element evaluation in memory.
   | { type: "any"; property: string; predicate: ExpressionNode }
   | { type: "not"; expression: ExpressionNode }
+  // A semi-join: a record of `model` exists whose `remote` field holds this record's `local` value (or,
+  // for an array, holds it among its elements) and that matches `where` — SQL `EXISTS (…)`; under `not`,
+  // the anti-join. The repository resolves it before a backend sees the plan (`existsIn`).
+  | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode }
   | { type: "and"; expressions: ExpressionNode[] }
   | { type: "or"; expressions: ExpressionNode[] };
 

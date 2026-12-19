@@ -30,7 +30,9 @@ import {
   isNull,
   isNotNull,
   startsWith,
-  includesText
+  includesText,
+  notExistsIn,
+  existsIn
 } from "../../expressions/builders.ts";
 import { field, add, sub, cond, cmp, allOf, anyOf, lit, type ValueExpr } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
@@ -628,20 +630,18 @@ ostCase(
   }
 );
 
-// GAP · AttachmentFile::deleteOrphans(): "files where attachments__object_id__isnull AND ft = 'T' AND
-// created < NOW() - INTERVAL 1 DAY", then delete each. Missing: an anti-join (LEFT JOIN … IS NULL / NOT
-// EXISTS). Workaround pinned: read every referenced file id from ost_attachment, then `notInList` — the list
-// grows with the attachment table — and remove the orphans one by one. The logo (ft 'L') and the fresh upload (< 1 day) survive.
+// SUPPORTED · AttachmentFile::deleteOrphans(): "files where attachments__object_id__isnull AND ft = 'T' AND
+// created < NOW() - INTERVAL 1 DAY", then delete each — the anti-join `notExistsIn("ost_attachment", { id:
+// "file_id" })`, and `removeWhere` for the delete. The logo (ft 'L') and the fresh upload (< 1 day) survive.
 ostCase(
-  "GAP AttachmentFile::deleteOrphans — anti-join via notInList(all referenced ids) + remove each",
-  { orphans: [4], remaining: [1, 2, 3, 5, 6] },
+  "SUPPORTED AttachmentFile::deleteOrphans — anti-join (notExistsIn) + removeWhere",
+  { orphans: [4], removed: 1, remaining: [1, 2, 3, 5, 6] },
   async (backend) => {
     const { m } = await helpdesk(backend);
-    const referenced = [...new Set(ids(await m.attachment.all().select({ file_id: true }), "file_id"))];
-    const orphans = await m.file.all().filter(and(notInList("id", referenced), eq("ft", "T"), lt("created", NOW - 86_400_000))).list();
-    for (const f of orphans) m.file.remove(f);
-    await m.file.persist();
-    return { orphans: sortedIds(orphans, "id"), remaining: sortedIds(await m.file.all().list(), "id") };
+    const orphaned = and(notExistsIn("ost_attachment", { id: "file_id" }), eq("ft", "T"), lt("created", NOW - 86_400_000));
+    const orphans = await m.file.all().filter(orphaned).list();
+    const removed = await m.file.removeWhere(orphaned);
+    return { orphans: sortedIds(orphans, "id"), removed, remaining: sortedIds(await m.file.all().list(), "id") };
   }
 );
 

@@ -5,7 +5,7 @@
  */
 export type { Expression } from "./Expression.ts";
 export type { ExpressionVisitor } from "./visitor.ts";
-export { All, Compare, Expr, Any, In, Nin, Contains, Between, Exists, IsNull, Size, TextMatch, And, Or, Not } from "./nodes.ts";
+export { All, Compare, Expr, Any, In, Nin, Contains, Between, Exists, IsNull, Size, TextMatch, And, Or, Not, Related } from "./nodes.ts";
 export { parse } from "./parse.ts";
 export { getPath } from "./path.ts";
 
@@ -57,6 +57,8 @@ export {
   gte,
   lte,
   and,
+  existsIn,
+  notExistsIn,
   hasFlags,
   or,
   not,
