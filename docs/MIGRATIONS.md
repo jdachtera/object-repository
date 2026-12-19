@@ -200,9 +200,8 @@ Every operation works everywhere; this is only about how:
 
 | backend | realized natively | falls back to record rewriting |
 |---|---|---|
-| Postgres / MySQL | tables, columns, renames, retypes, indexes, `copyField` (one `UPDATE`), `sql()` | `transform`; any field held in the `_extra` JSON overflow (relations, undeclared fields) |
+| Postgres / MySQL / SQLite / D1 | tables, columns, renames, retypes (SQLite rebuilds the column), indexes, `copyField` (one `UPDATE`), `sql()` | `transform`; any field held in the `_extra` JSON overflow (relations, undeclared fields) |
 | Mongo | `dropField` (one `updateMany` with `$unset`), `addIndex`, `dropIndex` | everything else |
-| SQLite / D1 | `addIndex`, `dropIndex`, `createModel` when `ensureSchema: false` | field operations (records are JSON blobs) |
 | IndexedDB | `dropIndex` (in a version-change upgrade) | everything else |
 | in-memory | none | everything: it is the reference |
 

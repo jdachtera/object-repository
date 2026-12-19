@@ -324,15 +324,14 @@ describe("EAV metadata and values", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// GAP — insert-if-absent (INSERT IGNORE / insertOnDuplicate) is not portable
+// Insert-if-absent (INSERT IGNORE / insertOnDuplicate): not on IndexedDB or Mongo
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-describe("GAP insert-only writes", () => {
+describe("insert-only writes", () => {
   // Magento leans on INSERT IGNORE (AttributePersistor::processInserts) and INSERT … ON DUPLICATE KEY UPDATE
-  // (Category::_saveCategoryProducts, DbStorage::upsertMultiple). `create(data, { onConflict: "ignore" })` is
-  // documented for in-memory and SQLite only (README "Insert-only writes"); Postgres/MySQL/Mongo/IndexedDB
-  // throw. The portable substitute is `upsert`, which on SQL is read-then-write (not atomic against another
-  // writer). Pinned on the reference (works) and pg-mem (throws) — no live server needed.
-  it("GAP create({ onConflict }) works on the reference, throws on Postgres", async () => {
+  // (Category::_saveCategoryProducts, DbStorage::upsertMultiple). `create(data, { onConflict: "ignore" })`
+  // works on the in-memory and SQL backends (README "Inserts"); Mongo and IndexedDB throw, and there the
+  // substitute is `upsert`. Pinned on the reference and pg-mem: no live server needed.
+  it("create({ onConflict }) works on the reference and on Postgres", async () => {
     const run = async (backend: Backend) => {
       const { m } = await boot(backend, catalogModels);
       try {
@@ -345,7 +344,7 @@ describe("GAP insert-only writes", () => {
     };
     expect(await run(engines.reference())).toEqual([true, false]);
     const pgMem = await engines.list.find((e) => e.name === "Postgres (pg-mem)")!.open();
-    expect(await run(pgMem!)).toMatch(/needs a backend with insert-only writes/);
+    expect(await run(pgMem!)).toEqual([true, false]);
   });
 });
 
@@ -1043,20 +1042,11 @@ describe("URL rewrites", () => {
     return result;
   });
 
-  // GAP — DbStorage::insertMultiple catches error code 1062 (duplicate entry) to raise UrlAlreadyExistsException;
+  // DbStorage::insertMultiple catches error code 1062 (duplicate entry) to raise UrlAlreadyExistsException;
   // Customer/Model/ResourceModel/Customer::_beforeSave raises AlreadyExistsException. A port needs ONE error type for
-  // "unique key violated". Documented: only in-memory and SQLite map to UniqueConstraintError (Postgres/MySQL/Mongo
-  // only with the opt-in `uniquePreCheck` backend flag; IndexedDB never). Pinned: the class each engine throws.
-  it("GAP duplicate-key error is engine-specific (UniqueConstraintError only on reference/SQLite)", async () => {
-    const expected: Record<string, string> = {
-      reference: "UniqueConstraintError",
-      SQLite: "UniqueConstraintError",
-      IndexedDB: "ConstraintError",
-      "Postgres (pg-mem)": "QueryError",
-      Postgres: "DatabaseError",
-      MySQL: "Error",
-      Mongo: "MongoBulkWriteError"
-    };
+  // "unique key violated": every engine raises UniqueConstraintError (the driver's error as its `cause`).
+  it("duplicate-key error is UniqueConstraintError on every engine", async () => {
+    const expected = (_name: string) => "UniqueConstraintError";
     const thrown: Record<string, string> = {};
     const candidates: Array<{ name: string; open: () => Promise<Backend | null> }> = [{ name: "reference", open: async () => engines.reference() }, ...engines.list];
     for (const engine of candidates) {
@@ -1071,7 +1061,7 @@ describe("URL rewrites", () => {
         (backend as Partial<{ close(): void }>).close?.();
       }
     }
-    for (const name of Object.keys(thrown)) expect([name, thrown[name]]).toEqual([name, expected[name]]);
+    for (const name of Object.keys(thrown)) expect([name, thrown[name]]).toEqual([name, expected(name)]);
     expect(Object.keys(thrown)).toContain("reference");
   }, 120_000);
 });
@@ -1479,24 +1469,25 @@ describe("Sales order queries", () => {
     return report;
   });
 
-  // GAP — the same report bucketed in the store timezone (Magento's getStoreTZOffsetQuery, DST-aware). Zoned
-  // dateToString works on the reference, IndexedDB, Postgres, MySQL and Mongo but SQLite throws (documented:
-  // strftime has no IANA zones). Pinned on SQLite directly; Europe/Berlin moves the 23:30Z orders to the next day.
-  it("GAP zoned report buckets: SQLite rejects dateToString(…, tz); the reference buckets by local day", async () => {
+  // SUPPORTED — the same report bucketed in the store timezone (Magento's getStoreTZOffsetQuery, DST-aware).
+  // dateToString with a zone: Europe/Berlin moves the 23:30Z orders to the next day. SQLite's strftime has no
+  // IANA zones, so it groups these in memory instead.
+  it("SUPPORTED zoned report buckets: SQLite buckets dateToString(…, tz) by local day, as the reference does", async () => {
     const run = async (backend: Backend) => {
       const { m } = await boot(backend, salesModels);
       await seedOrders(m);
       const groups = await m.order.all().groupByExpr(dateToString(field("created_at"), "%Y-%m-%d", "Europe/Berlin"), (a) => ({ n: a.count() }));
       return groups.map((g) => [g.key, g.n]).sort();
     };
-    expect(await run(engines.reference())).toEqual([
+    const expected = [
       ["2026-11-02", 2],
       ["2026-11-04", 3],
       ["2026-11-05", 1],
       ["2026-11-06", 1]
-    ]);
+    ];
+    expect(await run(engines.reference())).toEqual(expected);
     const sqlite = await engines.list.find((e) => e.name === "SQLite")!.open();
-    await expect(run(sqlite!)).rejects.toThrow(/SQLite can't format a date in timezone/);
+    expect(await run(sqlite!)).toEqual(expected);
   });
 
   // SUPPORTED — sales_order ⇄ sales_order_item as ORM relations (besides order_id): eager-loaded items (batched,

@@ -8,7 +8,11 @@ import {
   type RelationConfig
 } from "./RelationProperty.ts";
 import { ComputedProperty } from "./ComputedProperty.ts";
+import { bigintKey, bigintKeyOf, bigintOfKey } from "../core/bigint.ts";
+import { decimalKey, decimalKeyOf, decimalKeyText, decimalType, decimalUnits } from "../core/decimal.ts";
 import {
+  bigintSchema,
+  decimalSchema,
   stringSchema,
   numberSchema,
   integerSchema,
@@ -77,9 +81,87 @@ export interface NumberOptions extends ScalarOptions<number> {
 }
 
 /**
+ * An exact decimal as its canonical text (`"12.30"`), flavored so that aggregates can tell a `decimal()`
+ * field from a `text()` one. Any string is assignable to it; what is stored is checked on write.
+ */
+export type Decimal = string & { readonly __decimal?: true };
+
+export interface DecimalOptions extends ScalarOptions<Decimal> {
+  /** Digits after the decimal point (0–30). */
+  scale: number;
+  /** Total digits, the fraction's included (1–34; default 18). */
+  precision?: number;
+  schema?: StandardSchemaV1<unknown, Decimal>;
+}
+
+/**
+ * An exact decimal — money, quantities — read and written as canonical text (`"12.30"`; a number or a
+ * bigint is accepted on write), with `scale` digits after the point and at most `precision` in all.
+ * A value with more fraction digits than the scale is refused, never rounded. Stored natively:
+ * `NUMERIC(p,s)` on Postgres, `DECIMAL(p,s)` on MySQL, `Decimal128` on Mongo; SQLite, D1, IndexedDB and
+ * the in-memory store keep a key that sorts in numeric order (`core/decimal.ts`). Filters, sorts, unique
+ * keys and paging compare exactly; `inc` adds exactly and `mul` multiplies by an integer; `sum`, `min`
+ * and `max` reduce exactly (to a `Decimal`), `avg` to a number.
+ */
+export function decimal(options: DecimalOptions): ScalarProperty<Decimal, string> {
+  const precision = options.precision ?? 18;
+  const type = decimalType(precision, options.scale);
+  const scale = options.scale;
+  const codec: Codec<Decimal, string> = {
+    encode: (value) => {
+      const units = decimalUnits(value, precision, scale);
+      if (typeof units === "string") throw new TypeError(units);
+      return decimalKey(units, precision, scale);
+    },
+    decode: (stored) => decimalKeyText(decimalKeyOf(stored, precision, scale)!) as Decimal
+  };
+  return new ScalarProperty({
+    schema: options.schema ?? decimalSchema(precision, scale),
+    codec,
+    unique: options.unique,
+    index: options.index,
+    required: options.required,
+    default: options.default,
+    deprecatedSince: options.deprecatedSince,
+    mirrors: options.mirrors,
+    type
+  });
+}
+
+export interface BigintOptions extends ScalarOptions<bigint> {
+  schema?: StandardSchemaV1<unknown, bigint>;
+}
+
+const bigintCodec: Codec<bigint, string> = {
+  encode: (value) => bigintKey(value),
+  decode: (stored) => bigintOfKey(bigintKeyOf(stored)!)
+};
+
+/**
+ * A signed 64-bit integer (snowflake ids, external ids, counters past 2^53), read and written as a JS
+ * `bigint`; a safe-integer number is accepted on write. Stored natively: `BIGINT` on Postgres and MySQL,
+ * `INTEGER` on SQLite, `NumberLong` on Mongo; IndexedDB and the in-memory store keep a key that sorts in
+ * numeric order (`core/bigint.ts`). Filters, sorts, unique keys and keyset paging compare exactly, and
+ * `inc` adds exactly.
+ */
+export function bigint(options: BigintOptions = {}): ScalarProperty<bigint, string> {
+  return new ScalarProperty({
+    schema: options.schema ?? bigintSchema(),
+    codec: bigintCodec,
+    unique: options.unique,
+    index: options.index,
+    required: options.required,
+    default: options.default,
+    deprecatedSince: options.deprecatedSince,
+    mirrors: options.mirrors,
+    type: "bigint"
+  });
+}
+
+/**
  * A whole-number column (`bigint` on the SQL stores). Holds a safe integer, |n| ≤ 2^53 − 1: a larger
  * one is refused on every engine, by the default validator and after a custom `schema` alike — a JS
- * number past 2^53 is already rounded. A 64-bit id belongs in a zero-padded `text()` key.
+ * number past 2^53 is already rounded. A 64-bit id is a `bigint()`.
  */
 export function integer<S extends StandardSchemaV1<unknown, number>>(
   options: NumberOptions & { schema: S }

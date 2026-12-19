@@ -22,6 +22,7 @@ import type {
   CountingBackend,
   FieldSpec,
   IndexSpec,
+  InsertMode,
   PersistResult,
   PersistedChange,
   PatchOp,
@@ -35,12 +36,15 @@ import type {
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
+import { blobConversionStatements } from "../sqlite/blobLayout.ts";
+import { bigintKeyOf } from "../../core/bigint.ts";
+import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
-import { compileAggregate, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
+import { compileAggregate, compileOrder, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -57,6 +61,9 @@ import {
 } from "./dialect.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
+import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
+import { ObjectRepositoryError } from "../../core/errors.ts";
+import { RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -135,6 +142,32 @@ export interface SqlBackendOptions {
    * the queries that read more than they return. Not called for a query that compiles whole.
    */
   onScan?: (event: ScanEvent) => void;
+  /**
+   * Offer `transaction()` (default `true`): a callback run inside one real database transaction. A
+   * single-connection engine (SQLite, D1) sets `false`: a callback holding its one connection across its
+   * own `await`s would make all other work wait, and D1 has no interactive transaction at all. Then
+   * `orm.transaction` batches instead, and `persist()` stays atomic through the executor.
+   */
+  interactiveTransactions?: boolean;
+  /**
+   * Create tables, columns and indexes on first use (default `true`). `false` when the schema is the
+   * application's own (migration files run by a deploy tool, such as wrangler's for D1): registration then
+   * issues no DDL, and the tables must already be what provisioning would have built.
+   */
+  ensureSchema?: boolean;
+  /**
+   * The most parameters one statement may bind (default: no limit beyond the batch size). A multi-row
+   * write or delete is split to stay within it: SQLite's limit is 32,766, D1's 100.
+   */
+  maxParams?: number;
+  /** Capabilities that differ from a database server's (an embedded engine's `sharedStore: false`). */
+  capabilities?: Partial<Capabilities>;
+  /**
+   * SQLite only: convert a table still in the layout of 3.0.0-rc.3 and earlier (the record as JSON in
+   * `data`) to columns when its model is provisioned, in one transaction. Off by default: such a table is
+   * refused (`SqliteBlobLayoutError`) until it is converted, here or by `sqliteColumnsSql`'s statements.
+   */
+  convertBlobTables?: boolean;
 }
 
 /** A query answered in memory over rows read from the store (see `SqlBackendOptions.onScan`). */
@@ -180,6 +213,9 @@ export class SqlBackend
   /** Models whose layout this backend changed (registration or DDL) — what a transaction scope hands back. */
   private readonly touched = new Set<string>();
   private readonly uniquePreCheck: boolean;
+  private readonly ensureSchema: boolean;
+  private readonly convertBlobTables: boolean;
+  private readonly maxParams: number;
   private readonly onScan: ((event: ScanEvent) => void) | undefined;
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
@@ -195,6 +231,9 @@ export class SqlBackend
     this.dialect = dialect;
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
+    this.ensureSchema = options.ensureSchema ?? true;
+    this.convertBlobTables = options.convertBlobTables ?? false;
+    this.maxParams = options.maxParams ?? Number.POSITIVE_INFINITY;
     this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
@@ -205,8 +244,12 @@ export class SqlBackend
       transactionalDdl: dialect.name !== "mysql", // MySQL commits implicitly on DDL
       changeFeed: true,
       // A database server: other app instances write to it too, and nothing here hears of their writes.
-      sharedStore: true
+      sharedStore: true,
+      insertOnly: true,
+      ...options.capabilities
     };
+    // An own `undefined` hides the method, so `isTransactional` says no (see `interactiveTransactions`).
+    if (options.interactiveTransactions === false) Object.defineProperty(this, "transaction", { value: undefined });
   }
 
   async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {
@@ -269,6 +312,9 @@ export class SqlBackend
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
+      if ((op.kind === "retypeField" || op.kind === "dropField") && this.dialect.name === "sqlite") {
+        statements = await this.sqliteKeepingIndexes(op, statements);
+      }
       if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
         statements = await this.withoutFunctionalDependents(op, statements);
       }
@@ -279,7 +325,9 @@ export class SqlBackend
         if ("model" in op) this.refreshModel(op);
         return null;
       }
-      const deferred = record && this.exec.transaction ? statements.filter(isDataStatement) : [];
+      // The data statements go into the transaction that journals the op. On SQLite, where DDL is
+      // transactional too, every statement does, in order: a retype there is DDL around a data copy.
+      const deferred = record && this.exec.transaction ? (this.dialect.name === "sqlite" ? statements : statements.filter(isDataStatement)) : [];
       data = deferred;
       result = { rows: await this.runStatements(op, statements.filter((statement) => !deferred.includes(statement)), this.exec) };
     }
@@ -287,12 +335,37 @@ export class SqlBackend
     // that can still fail — a stale layout would name a dropped column on every later write.
     if ("model" in op && changesColumns(op)) this.refreshModel(op);
     if (record) {
-      await this.transaction(async (tx) => {
+      // On SQLite not provisioned first: the op's own DDL runs in this transaction, and provisioning the
+      // layout it leads to beforehand would make the change itself (adding the column twice). Elsewhere
+      // the DDL has already run, and provisioning stays outside the transaction (MySQL commits on DDL).
+      const journal = async (tx: Backend) => {
         result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
         await record(tx);
-      }, ctx);
+      };
+      // Through `transaction()` where it is offered, as every other caller goes; SQLite hides it.
+      if (this.dialect.name === "sqlite") await this.inTransaction(journal, ctx, false);
+      else await this.transaction(journal, ctx);
     }
     return result;
+  }
+
+  /**
+   * SQLite drops no column an index covers (`DROP COLUMN` fails), and a retype is a column drop
+   * (`alterColumnTypeSteps`). So the indexes over the column are dropped first and, for a retype, built
+   * again from their own `CREATE INDEX` text once the column is back under its name; a dropped column's
+   * indexes go with it, as on the server engines.
+   */
+  private async sqliteKeepingIndexes(op: Extract<MigrationOp, { kind: "retypeField" | "dropField" }>, statements: Statement[]): Promise<Statement[]> {
+    if (!statements.some((statement) => /\bDROP COLUMN\b/i.test(statement.sql))) return statements;
+    const rows = await this.exec.run(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`, [op.model]);
+    const field = op.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Quoted as this backend writes it, or bare (a schema written by hand, or by a migration file).
+    const reads = new RegExp(`"${field}"|\\b${field}\\b`);
+    const covering = rows.filter((row) => reads.test(String(row.sql)));
+    if (!covering.length) return statements;
+    const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
+    const rebuilds = op.kind === "retypeField" ? covering.map((row) => ({ sql: String(row.sql), params: [] })) : [];
+    return [...drops, ...statements, ...rebuilds];
   }
 
   /**
@@ -677,8 +750,10 @@ export class SqlBackend
         this.indexes.delete(op.model);
         break;
       case "addField":
-        if (fields && !fields.some((field) => field.name === op.field)) {
-          this.schemas.set(op.model, [...fields, { name: op.field, type: op.type }]);
+        // A model this backend has no declaration for still gets the column: without it, reads would
+        // skip the new column and a fill written into it would look absent.
+        if (!fields?.some((field) => field.name === op.field)) {
+          this.schemas.set(op.model, [...(fields ?? []), { name: op.field, type: op.type }]);
         }
         break;
       case "dropField":
@@ -711,15 +786,13 @@ export class SqlBackend
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
-    const orderOk = plan.order.every((k) => sortableColumn(k.property, cols));
-    if (where && orderOk) {
-      const sql = dialect.finalize(
-        `SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + this.orderClause(plan) + this.pagingClause(plan)
-      );
-      const rows = await this.exec.run(sql, coerce(where.params));
+    const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
+    if (where && order) {
+      const sql = dialect.finalize(`SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan));
+      const rows = await this.exec.run(sql, coerce([...where.params, ...order.params]));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
@@ -752,7 +825,7 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
       const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
@@ -765,7 +838,7 @@ export class SqlBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
@@ -778,7 +851,11 @@ export class SqlBackend
       );
       const rows = await this.exec.run(sql, coerce([...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
-        key: plan.groupBy.map((_, i) => row[`g${i}`] as JsonValue),
+        key: plan.groupBy.map((_, i) => {
+          const value = row[`g${i}`] as JsonValue;
+          // SQLite hands a JSON key back as its JSON text: `"o1"`, `true`.
+          return agg.jsonKeys?.[i] && typeof value === "string" ? (JSON.parse(value) as JsonValue) : value;
+        }),
         values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
     }
@@ -794,7 +871,7 @@ export class SqlBackend
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
-    const dialect = await this.readDialect(plan.where);
+    const dialect = await this.readDialect(plan);
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, dialect, cols);
     const win = compileWindow(plan, dialect, cols);
@@ -822,8 +899,8 @@ export class SqlBackend
     return (await this.exec.run(query.sql, query.params ?? [])) as R[];
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
-    this.saveQueue.push({ model, record, dirty });
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
+    this.saveQueue.push(insert ? { model, record, dirty, insert } : { model, record, dirty });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -841,16 +918,30 @@ export class SqlBackend
         change.record.uuid = generateUuid();
       }
     }
+    // Insert-only writes (`Repository.create`) go their own way: they must never overwrite. A second
+    // insert of a uuid in the same batch is a duplicate, as in the reference.
+    const queued = saved;
+    let inserts = claimInserts(saved.filter((change) => change.insert));
     // A record saved twice before one persist is written once, as last saved: Postgres refuses to
     // upsert the same row twice in one statement, and the later save carries the whole record anyway.
-    saved = collapseSaves(saved);
+    saved = collapseSaves(saved.filter((change) => !change.insert));
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...saved, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
 
-    const writes = (exec: SqlExecutor) => this.writeChanges(exec, saved, removed);
-    if (this.exec.transaction) await this.exec.transaction(writes);
-    else await writes(this.exec);
+    const writes = async (exec: SqlExecutor) => {
+      inserts = await this.writeInserts(exec, inserts);
+      await this.writeChanges(exec, saved, removed);
+    };
+    try {
+      if (this.exec.transaction) await this.exec.transaction(writes);
+      else await writes(this.exec);
+    } catch (error) {
+      throw this.uniqueViolation(error) ?? error;
+    }
+    // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
+    const written = new Set<PersistedChange>([...inserts, ...saved]);
+    saved = queued.filter((change) => written.has(change)).concat(saved.filter((change) => !queued.includes(change)));
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -890,7 +981,7 @@ export class SqlBackend
     if (candidates.length === 0) return 0;
     const run = async (exec: SqlExecutor): Promise<PersistedChange[]> => {
       const locked: JsonObject[] = [];
-      for (const chunk of chunked(candidates, MAX_BATCH_ROWS)) {
+      for (const chunk of chunked(candidates, this.rowsPer(1))) {
         const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk);
         for (const row of rows) locked.push(this.decodeRow(model, row));
       }
@@ -901,9 +992,91 @@ export class SqlBackend
       if (changes.length) await this.writeChanges(exec, changes, []);
       return changes;
     };
-    const written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    let written: PersistedChange[];
+    try {
+      written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+    } catch (error) {
+      throw this.uniqueViolation(error) ?? error;
+    }
     for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     return written.length;
+  }
+
+  /** Rows per multi-row statement that binds `perRow` parameters a row, within `maxParams`. */
+  private rowsPer(perRow: number): number {
+    return Math.max(1, Math.min(MAX_BATCH_ROWS, Math.floor(this.maxParams / Math.max(1, perRow))));
+  }
+
+  /**
+   * The store's unique violation as the driver-agnostic `UniqueConstraintError`, as the reference raises it
+   * (`mapUniqueError`): the index is told by its physical name in the driver's error, the primary key as
+   * `uuid`.
+   */
+  private uniqueViolation(error: unknown): UniqueConstraintError | undefined {
+    const indexes = new Map<string, UniqueIndexInfo>();
+    for (const [model, specs] of this.indexes) {
+      for (const spec of specs) {
+        if (spec.unique) indexes.set(physicalIndexName(model, spec.name, this.dialect.maxIdentifierLength), { model, fields: spec.fields.map((field) => field.path) });
+      }
+    }
+    return mapUniqueError(error, indexes);
+  }
+
+  /**
+   * Write insert-only saves on `exec`: one whose uuid is already stored fails the persist
+   * (`UniqueConstraintError`, mode `"fail"`) or is dropped (`"ignore"`); the rest are inserted without
+   * an update path, so a row another writer inserted meanwhile is left as it is. Returns those written.
+   */
+  private async writeInserts(exec: SqlExecutor, inserts: PersistedChange[]): Promise<PersistedChange[]> {
+    if (!inserts.length) return [];
+    const kept: PersistedChange[] = [];
+    for (const [model, changes] of groupByModel(inserts)) {
+      const existing = new Set<string>();
+      for (const chunk of chunked(changes, this.rowsPer(1))) {
+        const uuids = chunk.map((change) => String(change.record.uuid));
+        const rows = await exec.run(
+          this.dialect.finalize(`SELECT ${this.dialect.column("uuid")} AS uuid FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`),
+          uuids
+        );
+        for (const row of rows) existing.add(String(row.uuid));
+      }
+      // Against the table and the batch's earlier inserts: the first insert of a uuid wins.
+      const fresh = changes.filter((change) => {
+        const uuid = String(change.record.uuid);
+        if (!existing.has(uuid)) {
+          existing.add(uuid);
+          return true;
+        }
+        if (change.insert === "fail") throw new UniqueConstraintError(model, ["uuid"]);
+        return false;
+      });
+      const columns = this.columns(model);
+      const insertSql = (rows: number) =>
+        this.dialect.name === "mysql"
+          ? `INSERT INTO ${this.dialect.ref(model)} (${columns.map((column) => this.dialect.column(column)).join(", ")}) VALUES ${Array.from({ length: rows }, () => `(${columns.map(() => "?").join(", ")})`).join(", ")}`
+          : this.dialect.upsertMany(model, columns, rows, []);
+      const lost = new Set<PersistedChange>();
+      for (const chunk of chunked(fresh, this.rowsPer(columns.length))) {
+        try {
+          await exec.run(insertSql(chunk.length), chunk.flatMap((change) => this.encodeRow(model, change.record)));
+        } catch (error) {
+          // MySQL: another writer inserted one of these uuids since the read. A failed statement writes
+          // none of its rows (the transaction goes on), so insert them one by one: an "ignore" insert
+          // that meets the other row gives way, a "fail" one fails the persist.
+          if (!isPrimaryKeyDuplicate(error) || !chunk.some((change) => change.insert === "ignore")) throw error;
+          for (const change of chunk) {
+            try {
+              await exec.run(insertSql(1), this.encodeRow(model, change.record));
+            } catch (rowError) {
+              if (!isPrimaryKeyDuplicate(rowError) || change.insert !== "ignore") throw rowError;
+              lost.add(change);
+            }
+          }
+        }
+      }
+      kept.push(...fresh.filter((change) => !lost.has(change)));
+    }
+    return kept;
   }
 
   /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
@@ -920,7 +1093,7 @@ export class SqlBackend
       for (const [model, changes] of groupByModel(saved)) {
         const columns = this.columns(model);
         for (const { updateColumns, items } of this.bucketByDirtyColumns(model, changes)) {
-          for (const chunk of chunked(items, MAX_BATCH_ROWS)) {
+          for (const chunk of chunked(items, this.rowsPer(columns.length))) {
             if (this.dialect.name === "mysql") {
               await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
@@ -931,7 +1104,7 @@ export class SqlBackend
         }
       }
       for (const [model, changes] of groupByModel(removed)) {
-        for (const chunk of chunked(changes, MAX_BATCH_ROWS)) {
+        for (const chunk of chunked(changes, this.rowsPer(1))) {
           await exec.run(this.dialect.deleteMany(model, chunk.length), chunk.map((c) => String(c.record.uuid)));
         }
       }
@@ -1070,14 +1243,20 @@ export class SqlBackend
    * are not part of it: they wait for their own `persist()`. `fn` returning commits; throwing rolls
    * back and re-throws.
    */
-  async transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
+  transaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context): Promise<T> {
+    return this.inTransaction(fn, ctx);
+  }
+
+  private async inTransaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context, provision = true): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
     // CREATE/ALTER inside the tx would silently break its atomicity. A model whose provisioning failed
     // has no memo, so it is attempted again here, on the pool: a passing failure heals before BEGIN.
     // One that still fails doesn't fail the transaction: only touching that model inside it does (the
     // scope refuses it with this failure, rather than provisioning it on the transaction's connection).
-    const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
-    await Promise.allSettled([...models].map((model) => this.ensure(model)));
+    if (provision) {
+      const models = new Set([...this.schemas.keys(), ...this.provisioned.keys()]);
+      await Promise.allSettled([...models].map((model) => this.ensure(model)));
+    }
     if (!this.exec.transaction) {
       // Engine can't isolate (bare executor): no uncommitted-read isolation, just batch-flush our queue.
       // A throw drops what `fn` queued, so the next persist() doesn't commit a rolled-back unit.
@@ -1137,7 +1316,12 @@ export class SqlBackend
    * when the transaction commits — a rolled-back write must not move the outer caches.
    */
   private forTransaction(exec: SqlExecutor): SqlBackend {
-    const scoped = new SqlBackend(this.dialect, exec, { uniquePreCheck: this.uniquePreCheck, onScan: this.onScan });
+    const scoped = new SqlBackend(this.dialect, exec, {
+      uniquePreCheck: this.uniquePreCheck,
+      onScan: this.onScan,
+      ensureSchema: this.ensureSchema,
+      capabilities: this.capabilities
+    });
     scoped.collationAnswer = this.collationAnswer;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
@@ -1232,8 +1416,14 @@ export class SqlBackend
    * column finds nothing: the server is asked once, with `alterDialect`'s probe (pg-mem is the engine
    * without collations), and pg-mem's dialect binds a placeholder per value. Shorter lists never ask.
    */
-  private async readDialect(where: ExpressionNode): Promise<SqlDialect> {
-    if (!this.dialect.anyOf || longestList(where) <= INLINE_LIST_MAX) return this.dialect;
+  private async readDialect(plan: { where: ExpressionNode }): Promise<SqlDialect> {
+    const longList = !!this.dialect.anyOf && longestList(plan.where) > (this.dialect.inlineListMax ?? INLINE_LIST_MAX);
+    // pg-mem has no function that folds ASCII only (`translate`): it evaluates `lower`/`upper` in memory.
+    const serialized = JSON.stringify(plan);
+    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(serialized);
+    // Nor bitwise operators.
+    const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
+    if (!longList && !foldsCase && !bitwise) return this.dialect;
     return this.alterDialect();
   }
 
@@ -1267,6 +1457,31 @@ export class SqlBackend
   }
 
   /**
+   * A SQLite table still in the layout of 3.0.0-rc.3 and earlier: the whole record as JSON in `data`
+   * beside `uuid`. Read or written as columns it would look empty and take writes no earlier build sees,
+   * so it is refused until it is converted — here, with `convertBlobTables`, or by `sqliteColumnsSql`.
+   */
+  private async blobLayout(model: string): Promise<void> {
+    if (!(await this.isBlobLayout(model, this.exec))) return;
+    if (!this.convertBlobTables) throw new SqliteBlobLayoutError(model);
+    const statements = blobConversionStatements(model, this.fields(model));
+    const convert = async (exec: SqlExecutor): Promise<void> => {
+      // Another process may have converted it since: the check runs again inside the transaction.
+      if (!(await this.isBlobLayout(model, exec))) return;
+      for (const sql of statements) await exec.run(sql, []);
+    };
+    if (this.exec.transaction) await this.exec.transaction(convert);
+    else await convert(this.exec);
+  }
+
+  private async isBlobLayout(model: string, exec: SqlExecutor): Promise<boolean> {
+    const probe = this.dialect.columnsQuery(model);
+    const columns = new Set((await exec.run(probe.sql, probe.params)).map((row) => String(row.column_name)));
+    if (columns.size !== 2 || !columns.has("uuid") || !columns.has("data")) return false;
+    return !this.fields(model).some((field) => field.name === "data"); // a model with a `data` field and nothing else
+  }
+
+  /**
    * Whether the server's own partial indexes (`CREATE INDEX … WHERE`) can be trusted, asked once: on
    * Postgres, yes. pg-mem builds one, but then answers a query on its columns from it — missing every
    * row its predicate leaves out — so a partial unique index there keys its parts instead (`keyed`,
@@ -1274,6 +1489,7 @@ export class SqlBackend
    * which is how it is told apart. MySQL has no partial indexes at all.
    */
   private nativePartialIndexes(): Promise<boolean> {
+    if (this.dialect.name === "sqlite") return Promise.resolve(true);
     if (this.dialect.name !== "postgres") return Promise.resolve(false);
     this.nativePartial ??= this.exec.run("SELECT 1 FROM pg_indexes LIMIT 1", []).then(
       () => true,
@@ -1305,6 +1521,11 @@ export class SqlBackend
    * one whose predicate has no SQL form is refused rather than built whole.
    */
   private async provision(model: string): Promise<void> {
+    if (this.dialect.name === "sqlite") await this.blobLayout(model);
+    // The application's migrations own the schema, except the runner's own journal and lease tables,
+    // which no application migration creates. A migration's createModel and addIndex lower to DDL of
+    // their own (`lowerToSql`), so `migrate()` still builds what it is asked to.
+    if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) return;
     const fields = this.fields(model);
     // Introspect first: create the table when absent, otherwise add any declared column the existing
     // table is missing. Only ever adds columns; dropping/renaming is a migration.
@@ -1405,10 +1626,15 @@ export class SqlBackend
         const source = jsonSource(field, cols);
         return source && this.dialect.jsonExtract(source.column, source.path);
       };
+      const native = (field: string) => cols.get(field) === "bigint" || decimalSpec(cols.get(field)) !== null;
       const keyParam = (field: string, value: JsonValue): JsonValue =>
-        field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
-      const keyHole = (field: string) => (field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue());
-      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null));
+        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+      const keyHole = (field: string) => {
+        const decimal = decimalSpec(cols.get(field));
+        if (decimal) return this.dialect.decimalHole(decimal.precision, decimal.scale);
+        return cols.get(field) === "bigint" ? this.dialect.bigintHole : field === "uuid" || cols.has(field) ? "?" : this.dialect.jsonValue();
+      };
+      const keySets = uniqueKeySpecs(this.indexes.get(model) ?? []).filter((spec) => spec.fields.every((f) => keyColumn(f) !== null) && (!spec.folded || !!this.dialect.caseFold));
       if (keySets.length === 0) continue;
 
       const dup = sameBatchConflict(changes, keySets);
@@ -1423,7 +1649,7 @@ export class SqlBackend
         const fields = spec.fields;
         const tuples = changes
           .filter((c) => uniqueKey(c.record, spec) !== null)
-          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f) as JsonValue));
+          .map((c) => fields.map((f) => uniqueKeyValue(c.record, f, spec) as JsonValue));
         if (tuples.length === 0) continue;
         // Provisioning refused a predicate with no SQL form, so this compiles.
         const scope = spec.where ? compileIndexPredicate(spec.where, this.dialect, cols) : { sql: "1=1", params: [] };
@@ -1432,27 +1658,33 @@ export class SqlBackend
         // Past `INLINE_LIST_MAX` values a placeholder per value would overflow Postgres' 16-bit parameter
         // count (32,767 records), so the freed uuids and a single column's keys bind as one array each
         // (`SqlDialect.anyOf`), and a compound key's tuples go in chunks of under 30,000 parameters.
-        const big = freedList.length > INLINE_LIST_MAX || tuples.length > INLINE_LIST_MAX;
+        const listMax = this.dialect.inlineListMax ?? INLINE_LIST_MAX;
+        const big = freedList.length > listMax || tuples.length > listMax;
         const d = big && this.dialect.anyOf ? await this.alterDialect() : this.dialect;
-        const freedAny = d.anyOf && freedList.length > INLINE_LIST_MAX ? d.anyOf("uuid", freedList) : null;
+        const freedAny = d.anyOf && freedList.length > listMax ? d.anyOf("uuid", freedList) : null;
         // `NOT (… IN …)`, the same where uuid is never NULL: pg-mem crashes on `uuid NOT IN (…)` when it
         // plans it through the primary key and the rest matches nothing (a key no index serves).
         const notIn = freedAny
           ? { sql: `NOT (${freedAny.sql})`, params: freedAny.params as JsonValue[] }
           : { sql: `NOT (uuid IN (${freedList.map(() => "?").join(", ")}))`, params: freedList as JsonValue[] };
 
+        // A case-insensitive field compares its folded column with the folded value (`IndexField.caseInsensitive`).
+        const keyColumnOf = (field: string): string | null => {
+          const column = keyColumn(field);
+          return column && spec.folded?.includes(field) ? (this.dialect.caseFold?.(column, false, true) ?? null) : column;
+        };
         const keyParams = (batch: JsonValue[][]) => batch.flatMap((tuple) => tuple.map((value, i) => keyParam(fields[i]!, value)));
         const keyPredicate = (batch: JsonValue[][]): { sql: string; params: JsonValue[] } => {
           const params = keyParams(batch);
           if (fields.length === 1) {
             const isColumn = fields[0] === "uuid" || cols.has(fields[0]!);
-            if (d.anyOf && batch.length > INLINE_LIST_MAX && params.every((v) => typeof v === "string" || typeof v === "number")) {
-              const any = d.anyOf(keyColumn(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
+            if (d.anyOf && batch.length > listMax && !native(fields[0]!) && params.every((v) => typeof v === "string" || typeof v === "number")) {
+              const any = d.anyOf(keyColumnOf(fields[0]!)!, params as (string | number)[], isColumn ? undefined : "jsonb");
               return { sql: any.sql, params: any.params };
             }
-            return { sql: `${keyColumn(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
+            return { sql: `${keyColumnOf(fields[0]!)} IN (${batch.map(() => keyHole(fields[0]!)).join(", ")})`, params };
           }
-          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumn(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
+          const sql = `(${batch.map(() => `(${fields.map((f) => `${keyColumnOf(f)} = ${keyHole(f)}`).join(" AND ")})`).join(" OR ")})`;
           return { sql, params };
         };
 
@@ -1489,20 +1721,20 @@ export class SqlBackend
       out[f.name] = decodeValue(f.type, value);
     }
     const extra = row[OVERFLOW_COLUMN];
-    if (extra != null) Object.assign(out, typeof extra === "string" ? (JSON.parse(extra) as JsonObject) : (extra as JsonObject));
+    if (extra != null) {
+      // A field written before it was declared stays in the overflow when its column is added, and a
+      // save writes only the columns it changed: where the column holds a value, it is the current one.
+      const overflow = typeof extra === "string" ? (JSON.parse(extra) as JsonObject) : (extra as JsonObject);
+      for (const [key, value] of Object.entries(overflow)) if (!(key in out)) out[key] = value;
+    }
     return out;
   }
 
-  private orderClause(plan: QueryPlan): string {
-    if (plan.order.length === 0) return "";
-    const keys = plan.order.map(
-      (k) => `${this.dialect.column(k.property)} ${k.descending ? "DESC" : "ASC"}${this.dialect.nullsOrder(k.descending)}`
-    );
-    return ` ORDER BY ${keys.join(", ")}`;
-  }
-
   private pagingClause(plan: QueryPlan): string {
-    const limit = plan.paging.end !== undefined ? plan.paging.end - plan.paging.start : null;
+    const { start, end } = plan.paging;
+    // An inverted window (end before start) is empty: never hand the dialect a negative LIMIT, which
+    // SQLite reads as "no limit". Non-numeric bounds fall through to the dialect's own check.
+    const limit = end !== undefined ? (end < start ? 0 : end - start) : null;
     return this.dialect.paging(limit, plan.paging.start);
   }
 
@@ -1515,7 +1747,18 @@ export class SqlBackend
 
 /** Decode a column value back to its stored form (the shape the repository's codec expects). */
 function decodeValue(type: string, value: unknown): JsonValue {
+  const decimal = decimalSpec(type);
+  // A numeric column's text (or SQLite's key digits) as the stored key. A driver's number is exact only
+  // where it prints back the value written; anything it rounded fails the precision check.
+  if (decimal) return decimalKeyOf(value, decimal.precision, decimal.scale);
   switch (type) {
+    case "bigint": // a driver's string, bigint or number, as the stored key
+      // A number past 2^53 has already been rounded by the driver (D1 reads every integer as a number,
+      // pg-mem too): refused rather than read as a different integer.
+      if (typeof value === "number" && !Number.isSafeInteger(value)) {
+        throw new RangeError(`A bigint() value past 2^53 came back from the driver as the number ${value}, already rounded: this driver can't read it exactly.`);
+      }
+      return bigintKeyOf(value);
     case "boolean":
       return typeof value === "boolean" ? value : value === 1 || value === "1" || value === "true";
     case "integer":
@@ -1565,6 +1808,23 @@ function coerce(params: JsonValue[]): unknown[] {
  * One change per record: the last save of each, with the fields any of its saves changed (a save with
  * no dirty hint makes the whole record dirty).
  */
+/**
+ * Insert-only writes as the reference takes them: the first of a batch to claim a uuid goes on; a later
+ * one of the same uuid fails the persist (`"fail"`) or is dropped (`"ignore"`).
+ */
+function claimInserts(changes: PersistedChange[]): PersistedChange[] {
+  const claimed = new Set<string>();
+  return changes.filter((change) => {
+    const key = `${change.model}\0${String(change.record.uuid)}`;
+    if (!claimed.has(key)) {
+      claimed.add(key);
+      return true;
+    }
+    if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
+    return false;
+  });
+}
+
 function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
   const byRecord = new Map<string, PersistedChange>();
   for (const change of changes) {
@@ -1601,7 +1861,13 @@ function provisionError(what: string, error: unknown): Error {
  */
 function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physical: ReadonlySet<string>): IndexKey[] | "unkeyable" | "retired" {
   const keys: IndexKey[] = [];
-  for (const { path } of index.fields) {
+  for (const { path, caseInsensitive } of index.fields) {
+    if (caseInsensitive) {
+      // define() takes one only over a text() field; a column of another type can't fold.
+      if (types.get(path) !== "text") return "unkeyable";
+      keys.push({ column: path, fold: true });
+      continue;
+    }
     if (path === "uuid" || types.has(path)) {
       keys.push(path);
       continue;
@@ -1723,8 +1989,21 @@ function isPrimaryKeyDuplicate(error: unknown): boolean {
 
 /** `dialect` for a server without collations (pg-mem): its column types lose their `COLLATE "…"`, and it has no `= ANY`. */
 function withoutCollation(dialect: SqlDialect): SqlDialect {
-  return { ...dialect, columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""), anyOf: undefined, collation: undefined };
+  return {
+    ...dialect,
+    columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
+    anyOf: undefined,
+    caseFold: undefined,
+    bitwise: false,
+    collation: undefined
+  };
 }
+
+/** A serialized plan that folds case (`lower`/`upper` value functions). */
+const FOLDS_CASE = /"type":"fn","fn":"(lower|upper)"/;
+
+/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
+const BITWISE = /"type":"arith","op":"[&|^]"/;
 
 function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -1747,5 +2026,22 @@ function withoutValueExpressions(node: ExpressionNode): ExpressionNode {
       return { ...node, expressions: node.expressions.map(withoutValueExpressions) };
     default:
       return { type: "all" };
+  }
+}
+
+/**
+ * A SQLite table in the blob layout of 3.0.0-rc.3 and earlier (`uuid`, `data` JSON), refused until it is
+ * converted to columns: `orm.migrate([sqliteColumnsMigration()])`, or the SQL `sqliteColumnsSql()` prints
+ * for a schema the application's own migrations own. See docs/sqlite.md.
+ */
+export class SqliteBlobLayoutError extends ObjectRepositoryError {
+  constructor(readonly model: string) {
+    super(
+      `The SQLite table "${model}" is in the blob layout of object-repository 3.0.0-rc.3 and earlier (uuid, data). ` +
+        "Convert it to columns before using it: open the backend with { convertBlobTables: true }, or run the SQL " +
+          "sqliteColumnsSql() prints in your own migrations (docs/sqlite.md).",
+      "SQLITE_BLOB_LAYOUT"
+    );
+    this.name = "SqliteBlobLayoutError";
   }
 }

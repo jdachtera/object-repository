@@ -1,6 +1,6 @@
 /**
  * Transaction atomicity: an immediately-persisting write (`patch`/`patchWhere`/`upsert`) must not
- * *silently* escape a transaction (on a write-batching backend it would commit despite a rollback), and
+ * escape a transaction — on a write-batching backend it joins the transaction's commit — and
  * decorators such as PolicyBackend/HooksBackend must forward rollback (`discardPending`).
  */
 import { describe, it, expect } from "vitest";
@@ -12,14 +12,14 @@ import { text, integer } from "../properties/factories.js";
 import { inc } from "./patch.js";
 import { eq } from "../expressions/builders.js";
 
-describe("patch/upsert refuse to escape a write-batching transaction", () => {
+describe("patch/upsert join a write-batching transaction", () => {
   const setup = () => {
     const orm = new RepositoryManager({ backend: new InMemoryBackend() });
     const accts = orm.define({ name: "Acct", properties: { name: text(), balance: integer() } });
     return { orm, accts };
   };
 
-  it("patch() inside a transaction throws instead of committing unrollbackable-y", async () => {
+  it("patch() inside a transaction that throws is rolled back with it", async () => {
     const { orm, accts } = setup();
     const a = accts.createInstance({ name: "A", balance: 100 });
     accts.save(a);
@@ -28,17 +28,21 @@ describe("patch/upsert refuse to escape a write-batching transaction", () => {
     await expect(
       orm.transaction(async () => {
         await accts.patch(a.uuid, { balance: inc(10) });
+        throw new Error("boom");
       })
-    ).rejects.toThrow(/non-transactional backend/);
+    ).rejects.toThrow("boom");
 
     // the transaction rolled back cleanly: no partial write survived
     expect((await accts.get(a.uuid))!.balance).toBe(100);
   });
 
-  it("upsert() and patchWhere() inside a transaction throw too", async () => {
+  it("upsert() and patchWhere() inside a transaction commit with it", async () => {
     const { orm, accts } = setup();
-    await expect(orm.transaction(async () => void (await accts.upsert(eq("name", "X"), { set: { balance: 1 } })))).rejects.toThrow(/non-transactional/);
-    await expect(orm.transaction(async () => void (await accts.patchWhere(eq("name", "X"), { balance: inc(1) })))).rejects.toThrow(/non-transactional/);
+    await orm.transaction(async () => {
+      await accts.upsert(eq("name", "X"), { set: { balance: 1 } });
+      await accts.patchWhere(eq("name", "X"), { balance: inc(1) }); // sees the upsert it follows
+    });
+    expect((await accts.all().filter(eq("name", "X")).list()).map((r) => r.balance)).toEqual([2]);
   });
 
   it("save()/remove() inside a transaction still work (only immediate-persist writes are blocked)", async () => {

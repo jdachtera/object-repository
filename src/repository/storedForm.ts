@@ -4,6 +4,8 @@
  * hands back (`decodeGroupKey`). Both make every engine give the in-memory reference's answer
  * (ARCHITECTURE.md §11: a backend can change a query's performance, never its result).
  */
+import { decimalKey, decimalSpec, decimalUnits, isDecimalKey } from "../core/decimal.ts";
+import { bigintKeyOf, isBigintKey } from "../core/bigint.ts";
 import type { ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
@@ -17,6 +19,7 @@ const STORED_JSON_TYPE: ReadonlyMap<string, StoredJsonType> = new Map([
   ["float", "number"],
   ["date", "number"],
   ["text", "string"],
+  ["bigint", "string"], // its stored key (`core/bigint.ts`)
   ["json", "string"],
   ["boolean", "boolean"]
 ]);
@@ -29,10 +32,74 @@ const STORED_JSON_TYPE: ReadonlyMap<string, StoredJsonType> = new Map([
 export function storedJsonType(properties: PropertyMap, path: string): StoredJsonType | undefined {
   if (path === "uuid") return "string";
   const property = properties[path] as AnyProperty | undefined;
-  return property?.kind === "scalar" ? STORED_JSON_TYPE.get(property.type) : undefined;
+  if (property?.kind !== "scalar") return undefined;
+  return decimalSpec(property.type) ? "string" : STORED_JSON_TYPE.get(property.type);
 }
 
 type ComparandNode = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>;
+
+/**
+ * A comparison on a `decimal(p,s)` field with its comparands as stored keys: text, a number or a bigint
+ * naming an amount (`eq("price", "12.3")`, `gt("price", 10)`). A comparand that names none at that
+ * precision and scale (`"abc"`, a fourth fraction digit at scale 2) is left as it is, and folds as
+ * mistyped — no stored amount equals it. `null` where nothing changes.
+ */
+export function decimalComparand(node: ComparandNode, precision: number, scale: number): ComparandNode | null {
+  const key = (value: JsonValue): JsonValue => {
+    if (value === null || isDecimalKey(value as unknown)) return value;
+    const units = decimalUnits(value, precision, scale);
+    return typeof units === "string" ? value : decimalKey(units, precision, scale);
+  };
+  switch (node.type) {
+    case "compare": {
+      const value = key(node.value);
+      return value === node.value ? null : { ...node, value };
+    }
+    case "in":
+    case "nin": {
+      const values = node.values.map(key);
+      return values.every((value, i) => value === node.values[i]) ? null : { ...node, values };
+    }
+    case "between": {
+      const [lowerEnd, upperEnd] = [key(node.lowerEnd), key(node.upperEnd)];
+      return lowerEnd === node.lowerEnd && upperEnd === node.upperEnd ? null : { ...node, lowerEnd, upperEnd };
+    }
+  }
+}
+
+/**
+ * A comparison on a `bigint()` field with its comparands as stored keys: a safe-integer number or the
+ * decimal digits of an integer (`eq("id", 5)`, `eq("id", "9007199254740993")`) is the integer it names. A
+ * comparand that names none is left as it is, and folds as mistyped. `null` where nothing changes.
+ */
+export function bigintComparand(node: ComparandNode): ComparandNode | null {
+  const key = (value: JsonValue): JsonValue => {
+    if (value === null || isBigintKey(value as unknown)) return value;
+    if ((typeof value === "number" && Number.isSafeInteger(value)) || (typeof value === "string" && /^-?\d+$/.test(value))) {
+      try {
+        return bigintKeyOf(value);
+      } catch {
+        return value; // out of range: no stored value equals it
+      }
+    }
+    return value;
+  };
+  switch (node.type) {
+    case "compare": {
+      const value = key(node.value);
+      return value === node.value ? null : { ...node, value };
+    }
+    case "in":
+    case "nin": {
+      const values = node.values.map(key);
+      return values.every((value, i) => value === node.values[i]) ? null : { ...node, values };
+    }
+    case "between": {
+      const [lowerEnd, upperEnd] = [key(node.lowerEnd), key(node.upperEnd)];
+      return lowerEnd === node.lowerEnd && upperEnd === node.upperEnd ? null : { ...node, lowerEnd, upperEnd };
+    }
+  }
+}
 
 /**
  * Fold a comparison whose comparand has the wrong JSON type for its field (`eq("count", "5")`,
@@ -171,6 +238,8 @@ function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | und
     case "concat":
     case "datestring":
       return "string";
+    case "fn":
+      return node.fn === "lower" || node.fn === "upper" ? "string" : "number";
     case "vcompare":
     case "vand":
     case "vor":
@@ -269,7 +338,8 @@ function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): Va
     case "neg":
     case "vnot":
     case "datepart":
-    case "datestring": {
+    case "datestring":
+    case "fn": {
       const operand = fold(node.operand);
       return operand !== node.operand ? { ...node, operand } : node;
     }

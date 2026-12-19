@@ -1,8 +1,9 @@
+import { bigintKey } from "../core/bigint.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Comparator } from "../core/QueryPlan.ts";
 import type { Expression } from "./Expression.ts";
-import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Size, TextMatch } from "./nodes.ts";
-import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./values.ts";
+import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Size, TextMatch, Related } from "./nodes.ts";
+import { bitAnd, field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./values.ts";
 
 /** Fluent constructors for the expression AST. */
 
@@ -10,7 +11,7 @@ import { field, isValueExpr, lit, type ValueExpr, type ValueInput } from "./valu
  * A literal filter comparand: any JSON value, or a `Date` — a `date()` field is typed `Date`, so its
  * filters take one (`lt("publishedAt", new Date())`). `comparand` folds the `Date` to epoch ms.
  */
-export type Comparand = JsonValue | Date;
+export type Comparand = JsonValue | Date | bigint;
 
 /**
  * Normalise a literal comparand into a JSON scalar. A `Date` isn't a `JsonValue`; the ORM stores dates
@@ -19,7 +20,7 @@ export type Comparand = JsonValue | Date;
  * comparison rules, never match. Applied at construction so every backend (and the reference) sees the
  * same numeric form.
  */
-const comparand = (value: Comparand): JsonValue => (value instanceof Date ? value.getTime() : value);
+const comparand = (value: Comparand): JsonValue => (value instanceof Date ? value.getTime() : typeof value === "bigint" ? bigintKey(value) : value);
 
 export const all = (): Expression => new All();
 
@@ -52,6 +53,28 @@ export const gte = (left: string | ValueExpr, right: ValueInput | Date): Express
 export const lte = (left: string | ValueExpr, right: ValueInput | Date): Expression => comparison(left, "<=", right);
 
 export const and = (...expressions: Expression[]): Expression => new And(expressions);
+/**
+ * The semi-join `EXISTS`: records for which some record of `model` matches `where` and holds this
+ * record's value in a field — `on` names the pair, `{ thisField: otherField }`:
+ *
+ *   files.all().filter(existsIn("attachments", { id: "file_id" }))                 // referenced files
+ *   files.all().filter(notExistsIn("attachments", { id: "file_id" }))              // orphans (anti-join)
+ *   topics.all().filter(existsIn("topic_users", { id: "topic_id" }, eq("user_id", 4)))
+ *
+ * An array field on the other side matches by element. The repository runs the inner query through
+ * `model`'s repository (so its soft-delete filter and every layer of the backend apply) and replaces it
+ * with a membership test on this field — one query per model, on every engine.
+ */
+export const existsIn = (model: string, on: Record<string, string>, where: Expression = new All()): Expression => {
+  const pairs = Object.entries(on);
+  if (pairs.length !== 1) throw new Error(`existsIn("${model}"): \`on\` names exactly one pair of fields, { thisField: otherField }.`);
+  const [local, remote] = pairs[0]!;
+  return new Related(model, local, remote, where);
+};
+/** The anti-join `NOT EXISTS`: records for which no record of `model` matches (see `existsIn`). */
+export const notExistsIn = (model: string, on: Record<string, string>, where?: Expression): Expression => new Not(existsIn(model, on, where));
+/** Every bit of `mask` set in the integer `property` — `eq(bitAnd(field(property), mask), mask)`. */
+export const hasFlags = (property: string, mask: number): Expression => comparison(bitAnd(field(property), mask), "=", mask);
 export const or = (...expressions: Expression[]): Expression => new Or(expressions);
 export const not = (expression: Expression): Expression => new Not(expression);
 

@@ -65,8 +65,9 @@ Cases labelled **GAP** in `app.test.ts` pin the workaround that works. See also
   refused there on the batching engines.
 - **Unicode case-insensitive matching.** Nextcloud's ILIKE is Unicode-aware on Postgres and MySQL, but the
   library folds ASCII only.
-- **`LOWER()` in filters and ORDER BY.** UserConfig's case-insensitive value search compares in JS. Display
-  names sort on `displayname_lower`.
+- **Unicode `LOWER()` in ORDER BY.** Display names sort on `displayname_lower` (`mb_strtolower`); `lower()`
+  folds ASCII only. (getLastLoggedInUsers sorts by `lower(field("userid"))`; UserConfig's case-insensitive value
+  search filters with `lower()`.)
 - **Bitwise AND.** `permissions & SHARE` is an `inList` of every value with that bit set.
 - **64-bit integers.** Snowflake ids use a padded text key.
 - **AUTO_INCREMENT.** `MAX(id) + 1` collides between two processes, and the unique id index refuses the

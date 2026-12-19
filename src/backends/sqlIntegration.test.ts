@@ -1229,7 +1229,7 @@ describe("MySQL (real engine)", () => {
     const tricky = "x' for key 'PRIMARY";
     await users.save(users.createInstance({ email: tricky })).persist();
     users.save(users.createInstance({ email: tricky }));
-    await expect(users.persist()).rejects.toThrow(/Duplicate entry/);
+    await expect(users.persist()).rejects.toMatchObject({ name: "UniqueConstraintError", fields: ["email"], cause: { message: expect.stringMatching(/Duplicate entry/) } });
     expect(await users.all().count()).toBe(1);
   });
 

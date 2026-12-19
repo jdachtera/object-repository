@@ -33,9 +33,11 @@ import {
   includesText,
   startsWith,
   contains,
-  size
+  size,
+  notExistsIn,
+  existsIn
 } from "../../expressions/builders.ts";
-import { field, add, cond, cmp, allOf, coalesce, dateToString } from "../../expressions/values.ts";
+import { field, add, cond, cmp, allOf, coalesce, dateToString, lower } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { defineDiscourseModels, NL, REASON, POST_TYPE, PA, FLAG_TYPES, UA, UA_ORDER, NT, LIKE_TYPES, type DiscourseModels } from "./models.ts";
@@ -235,9 +237,8 @@ describe("discourse", () => {
 
   // GAP — PostCreator#create runs everything above inside `Post.transaction` (under DistributedMutex
   // "topic_id_N"), and next_post_number is an `UPDATE … RETURNING` inside it. The natural port — `patch()`
-  // inside `orm.transaction` — is refused on the write-batching engines (reference, SQLite, IndexedDB, Mongo:
-  // "cannot run inside a transaction on a non-transactional backend") and works only on Postgres/MySQL
-  // (pinned below). The portable workaround is read-modify-write `save()`s queued in the transaction: atomic on
+  // inside `orm.transaction` — runs natively on Postgres/MySQL and as read-then-write queued into the
+  // transaction on the write-batching engines (pinned below). The portable workaround is read-modify-write `save()`s queued in the transaction: atomic on
   // commit and discarded when PostCreator rolls back (here: a validation error raised after the topic was
   // built), but with no isolation against a concurrent poster — Discourse's mutex has no counterpart.
   onEveryEngine(engines, "GAP: PostCreator in a transaction — new topic + first post as queued saves; a failure rolls everything back", async (backend) => {
@@ -280,17 +281,17 @@ describe("discourse", () => {
     return { error, afterRollback, topicId, committed };
   });
 
-  describe("GAP: next_post_number's UPDATE … RETURNING inside the transaction (natural port)", () => {
+  describe("next_post_number's UPDATE … RETURNING inside the transaction (natural port)", () => {
     const naturalPort = async (backend: Backend) => {
       const { orm, m } = await forum(backend);
       return orm.transaction(async (tx) => {
         const topics = tx.repository<typeof m.topics>("dc_topics");
-        const topic = await topics.patch("11", { highest_post_number: inc(1), posts_count: inc(1) });
-        return topic?.highest_post_number;
+        const bumped = await topics.patch("11", { highest_post_number: inc(1), posts_count: inc(1) }, { returning: true });
+        return bumped?.after.highest_post_number;
       });
     };
-    it("is refused on the write-batching reference", async () => {
-      await expect(naturalPort(engines.reference())).rejects.toThrow(/cannot run inside a transaction on a non-transactional backend/);
+    it("joins the transaction on the write-batching reference", async () => {
+      expect(await naturalPort(engines.reference())).toBe(9);
     });
     it("works inside a real Postgres transaction", async (context) => {
       const backend = await engines.list.find((e) => e.name === "Postgres")!.open();
@@ -677,9 +678,9 @@ describe("discourse", () => {
   // >= :tracking` (unread) and `topics.created_at >= :since AND tu.last_read_post_number IS NULL AND
   // COALESCE(tu.notification_level, :tracking) >= :tracking` (new). A comparison between columns of two tables
   // can't be expressed (no join). Workaround: load the user's topic_users (one query), the candidate topics
-  // (`inList`), compare in JS; "new" is an anti-join (`notInList` of the topics the user has a non-new row for).
-  // Cost: every topic_users row of the user (Discourse caps unread at 99 for this reason, but scans the index).
-  onEveryEngine(engines, "GAP: TopicQuery unread/new — cross-table column comparison as two queries + a JS compare / anti-join", async (backend) => {
+  // (`inList`), compare in JS. "new" is SUPPORTED: the anti-join `notExistsIn("dc_topic_users", …)` of the
+  // topics the user has a non-new row for.
+  onEveryEngine(engines, "GAP: TopicQuery unread — cross-table column comparison as two queries + a JS compare; new as notExistsIn", async (backend) => {
     const { m } = await forum(backend);
     const lists = async (userId: number, since: Date) => {
       const tus = await m.topicUsers.all().filter(eq("user_id", userId)).list();
@@ -687,8 +688,14 @@ describe("discourse", () => {
       const candidates = await m.topics.all().filter(and(listable(), inList("id", tracked.map((tu) => tu.topic_id)))).list();
       const lastRead = new Map(tracked.map((tu) => [tu.topic_id, tu.last_read_post_number]));
       const unread = candidates.filter((t) => lastRead.get(t.id)! < t.highest_post_number);
-      const notNew = tus.filter((tu) => tu.last_read_post_number != null || tu.notification_level < NL.tracking).map((tu) => tu.topic_id);
-      const fresh = await m.topics.all().filter(and(listable(), gte("created_at", since.getTime()), notInList("id", notNew))).sort("bumped_at", true).sort("id", true).list();
+      // "new": no row of the user that makes it not new — the anti-join, run by the repository.
+      const notNewRow = and(eq("user_id", userId), or(isNotNull("last_read_post_number"), lt("notification_level", NL.tracking)));
+      const fresh = await m.topics
+        .all()
+        .filter(and(listable(), gte("created_at", since.getTime()), notExistsIn("dc_topic_users", { id: "topic_id" }, notNewRow)))
+        .sort("bumped_at", true)
+        .sort("id", true)
+        .list();
       return { unread: ids(unread).sort((a, b) => a - b), new: ids(fresh) };
     };
     const result = { jorg: await lists(2, utc(2026, 1, 2)), jeff: await lists(4, utc(2026, 1, 1)) };
@@ -949,36 +956,37 @@ describe("discourse", () => {
   // Tags — app/models/tag.rb, lib/discourse_tagging.rb
   // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-  // GAP — `index_tags_on_lower_name (lower((name)::text)) UNIQUE` and every lookup through it
-  // (`Tag.where_name` = `lower(tags.name) IN (?)`, `Tag.find_by_name` = `find_by("lower(name) = ?")`). There is
-  // no expression index and no case-insensitive equality: a unique `name` alone accepts "Bug" next to "bug" and
-  // `eq("name", "BUG")` finds nothing. Workaround: a lower-cased `name_lower` shadow carrying the unique index,
-  // maintained by every write path (Discourse has `username_lower` / `name_lower` columns for exactly this on
-  // users and categories, but not on tags).
-  onEveryEngine(engines, "GAP: tags' lower(name) unique index — case-sensitive unique accepts 'Bug' next to 'bug'; name_lower shadow refuses it", async (backend) => {
-    const { orm, m } = await forum(backend);
+  // SUPPORTED — `index_tags_on_lower_name (lower((name)::text)) UNIQUE` and every lookup through it
+  // (`Tag.where_name` = `lower(tags.name) IN (?)`, `Tag.find_by_name` = `find_by("lower(name) = ?")`): a unique
+  // index with `caseInsensitive: true` refuses "Bug" next to "bug", and `eq(lower(field("name")), …)` finds it
+  // whatever the case. A plain unique `name` accepts both and `eq("name", "BUG")` finds neither. Folding is ASCII
+  // only (Postgres' `lower()` folds Unicode); the port's other tag tests keep its `name_lower` column.
+  onEveryEngine(engines, "SUPPORTED: tags' lower(name) unique index — caseInsensitive refuses 'Bug' next to 'bug'; lower() finds it", async (backend) => {
+    const { orm } = await forum(backend);
     const natural = orm.define({ name: "dc_tags_natural", properties: { name: text({ unique: true }) } });
+    const folded = orm.define({
+      name: "dc_tags_folded",
+      properties: { id: integer(), name: text() },
+      indexes: [{ name: "index_tags_on_lower_name", fields: [{ path: "name", caseInsensitive: true }], unique: true }]
+    });
     await orm.ready();
+    const refused = async (write: () => Promise<unknown>) => write().then(() => false, () => true);
     natural.save(natural.createInstance({ uuid: "1", name: "bug" }));
     await natural.persist();
-    let naturalRefused = false;
-    try {
+    const naturalRefused = await refused(async () => {
       natural.save(natural.createInstance({ uuid: "2", name: "Bug" }));
       await natural.persist();
-    } catch {
-      naturalRefused = true;
-    }
+    });
     const naturalLookup = (await natural.all().filter(eq("name", "BUG")).list()).length;
-    let shadowRefused = false;
-    try {
-      m.tags.save(m.tags.createInstance({ uuid: "50", id: 50, name: "Bug", name_lower: "bug", slug: "bug" }));
-      await m.tags.persist();
-    } catch {
-      shadowRefused = true;
-    }
-    const findByName = async (name: string) => (await m.tags.all().filter(eq("name_lower", name.toLowerCase())).list()).map((t) => t.id);
-    const result = { naturalRefused, naturalLookup, shadowRefused, found: [await findByName("BUG"), await findByName("Safari"), await findByName("nope")] };
-    expect(result).toEqual({ naturalRefused: false, naturalLookup: 0, shadowRefused: true, found: [[1], [2], []] });
+    for (const [id, name] of [[1, "bug"], [2, "Safari"]] as const) folded.save(folded.createInstance({ uuid: String(id), id, name }));
+    await folded.persist();
+    const foldedRefused = await refused(async () => {
+      folded.save(folded.createInstance({ uuid: "50", id: 50, name: "Bug" }));
+      await folded.persist();
+    });
+    const findByName = async (name: string) => (await folded.all().filter(eq(lower(field("name")), name.toLowerCase())).list()).map((t) => t.id);
+    const result = { naturalRefused, naturalLookup, foldedRefused, found: [await findByName("BUG"), await findByName("Safari"), await findByName("nope")] };
+    expect(result).toEqual({ naturalRefused: false, naturalLookup: 0, foldedRefused: true, found: [[1], [2], []] });
     return result;
   });
 

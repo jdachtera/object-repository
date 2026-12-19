@@ -1,6 +1,6 @@
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Expression } from "./Expression.ts";
-import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Size, TextMatch } from "./nodes.ts";
+import { All, And, Any, Between, Compare, Contains, Exists, Expr, In, IsNull, Nin, Not, Or, Related, Size, TextMatch } from "./nodes.ts";
 import { parseValue } from "./values.ts";
 
 /**
@@ -39,6 +39,8 @@ export function parse(node: ExpressionNode): Expression {
       return new Any(node.property, parse(node.predicate));
     case "not":
       return new Not(parse(node.expression));
+    case "related":
+      return new Related(node.model, node.local, node.remote, parse(node.where));
     case "and":
       return new And(node.expressions.map(parse));
     case "or":

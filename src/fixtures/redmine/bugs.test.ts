@@ -140,7 +140,7 @@ describe("redmine bugs", () => {
         () => null,
         (e: unknown) => e
       );
-      expect((error as { message?: string } | null)?.message).toMatch(/E11000/);
+      expect((error as { cause?: { message?: string } } | null)?.cause?.message).toMatch(/E11000/);
       const indexes = (await (db as unknown as { collection: (n: string) => { indexes: () => Promise<Array<{ name: string }>> } }).collection("rm_members").indexes()).map((i) => i.name);
       expect(indexes).toContain("members_user_project");
     } finally {

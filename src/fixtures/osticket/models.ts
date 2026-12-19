@@ -310,7 +310,7 @@ export function defineForms(orm: RepositoryManager) {
       created: date(),
       updated: date(),
       /** select_related('form') — kept beside the integer form_id. */
-      form: relationToOne<FormModel>({ model: "ost_form" })
+      form: relationToOne<FormModel>({ model: "ost_form", includeDeleted: true }) // an old entry keeps showing its deleted form
     },
     indexes: [{ name: "entry_lookup", fields: ["object_type", "object_id"] }]
   });

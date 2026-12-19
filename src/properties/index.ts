@@ -14,6 +14,8 @@ export { ComputedProperty } from "./ComputedProperty.ts";
 export {
   text,
   integer,
+  bigint,
+  decimal,
   float,
   boolean,
   date,
@@ -29,6 +31,9 @@ export {
 export type {
   TextOptions,
   NumberOptions,
+  BigintOptions,
+  DecimalOptions,
+  Decimal,
   BooleanOptions,
   DateOptions,
   JsonOptions,
@@ -49,7 +54,7 @@ export {
 } from "./schema.ts";
 
 export type { Codec, ScalarOptions } from "./types.ts";
-export type { AnyProperty, PropertyMap, InferModel, StorableKeys } from "./infer.ts";
+export type { AnyProperty, PropertyMap, InferModel, StorableKeys, ScalarKeys, Snapshot } from "./infer.ts";
 export { schemaFingerprint, schemaDescriptor } from "./fingerprint.ts";
 
 import {

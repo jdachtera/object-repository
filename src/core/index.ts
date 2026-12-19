@@ -80,7 +80,7 @@ export {
   migrationTarget
 } from "./Backend.ts";
 
-export { ObjectRepositoryError, RemoteError, isObjectRepositoryError } from "./errors.ts";
+export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, isObjectRepositoryError } from "./errors.ts";
 
 export type {
   SyncTarget,

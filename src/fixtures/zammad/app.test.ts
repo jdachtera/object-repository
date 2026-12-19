@@ -977,19 +977,14 @@ zmCase(
   }
 );
 
-// GAP — insert-if-absent. Tag.create_unless_added_concurrently relies on the unique index raising
-// RecordNotUnique, which it rescues: the first writer's row wins. `create({ onConflict: "ignore" })` is
-// that primitive, but only the in-memory and SQLite stores have it (`capabilities.insertOnly`); it throws
-// on Postgres, MySQL, Mongo and IndexedDB. And the unique violation itself surfaces as a different error
-// on each engine (`UniqueConstraintError` on the reference/SQLite, a DOM `ConstraintError` on IndexedDB,
-// the raw driver error on Postgres/MySQL/Mongo — `uniquePreCheck` maps it, but as a racy read-before-write
-// the harness doesn't enable), so the app can't tell "someone else added it" from a real failure.
-// Workaround pinned: surrogate uuids + the composite unique index, catching *any* error and re-reading.
-// The natural-key alternative (uuid = the triple) never errors but is last-writer-wins: the second
-// request silently replaces the first request's row (created_by_id changes) — also pinned.
+// SUPPORTED — insert-if-absent. Tag.create_unless_added_concurrently relies on the unique index raising
+// RecordNotUnique, which it rescues: the first writer's row wins. Both ports work on every engine: the
+// surrogate-uuid insert fails on the composite unique index with `UniqueConstraintError` (so "someone else
+// added it" is told from a real failure), and a natural-key uuid with `create({ onConflict: "ignore" })`
+// keeps the first request's row (insert-only: it never overwrites, unlike `save()`).
 zmCase(
-  "GAP Tag.create_unless_added_concurrently: no portable insert-if-absent / unique error; catch-all + re-read",
-  { surrogate: { secondFailed: true, rows: [[100, USER.agent1]] }, naturalKey: { rows: [["5:1:6", USER.agent2]] } },
+  "SUPPORTED Tag.create_unless_added_concurrently: UniqueConstraintError on the index, or create({ onConflict: \"ignore\" })",
+  { surrogate: { secondFailed: "UniqueConstraintError", rows: [[100, USER.agent1]] }, naturalKey: { inserted: [true, false], rows: [["5:1:6", USER.agent1]] } },
   async (backend) => {
     await system(backend);
     // two requests both passed the "already tagged?" check for ticket 6 + "vpn", then both insert
@@ -997,27 +992,24 @@ zmCase(
     const requestB = (await open(backend)).m;
     requestA.tags.save(requestA.tags.createInstance({ uuid: "100", id: 100, tag_item_id: 5, tag_object_id: 1, o_id: 6, created_by_id: USER.agent1, created_at: at(0) }));
     await requestA.tags.persist();
-    let secondFailed = false;
+    let secondFailed = "no";
     try {
       requestB.tags.save(requestB.tags.createInstance({ uuid: "101", id: 101, tag_item_id: 5, tag_object_id: 1, o_id: 6, created_by_id: USER.agent2, created_at: at(0) }));
       await requestB.tags.persist();
-    } catch {
-      secondFailed = true; // rescue ActiveRecord::RecordNotUnique → nil (any error, in the port)
+    } catch (error) {
+      secondFailed = (error as Error).name; // rescue ActiveRecord::RecordNotUnique → nil
     }
     const check = (await open(backend)).m;
     const rows = await check.tags.all().filter(and(eq("o_id", 6), eq("tag_item_id", 5))).list();
 
-    // natural-key uuids instead: both saves "succeed", the second one overwrites
-    const natural = new RepositoryManager({ backend }).define({ name: "zm_tags_natural", properties: { tag_item_id: integer(), o_id: integer(), created_by_id: integer() } });
-    natural.save(natural.createInstance({ uuid: "5:1:6", tag_item_id: 5, o_id: 6, created_by_id: USER.agent1 }));
-    await natural.persist();
-    const natural2 = new RepositoryManager({ backend }).define({ name: "zm_tags_natural", properties: { tag_item_id: integer(), o_id: integer(), created_by_id: integer() } });
-    natural2.save(natural2.createInstance({ uuid: "5:1:6", tag_item_id: 5, o_id: 6, created_by_id: USER.agent2 }));
-    await natural2.persist();
-    const naturalRows = await new RepositoryManager({ backend }).define({ name: "zm_tags_natural", properties: { tag_item_id: integer(), o_id: integer(), created_by_id: integer() } }).all().list();
+    // natural-key uuids: an insert-only create keeps the first request's row
+    const naturalTags = () => new RepositoryManager({ backend }).define({ name: "zm_tags_natural", properties: { tag_item_id: integer(), o_id: integer(), created_by_id: integer() } });
+    const first = await naturalTags().create({ uuid: "5:1:6", tag_item_id: 5, o_id: 6, created_by_id: USER.agent1 }, { onConflict: "ignore" });
+    const second = await naturalTags().create({ uuid: "5:1:6", tag_item_id: 5, o_id: 6, created_by_id: USER.agent2 }, { onConflict: "ignore" });
+    const naturalRows = await naturalTags().all().list();
     return {
       surrogate: { secondFailed, rows: rows.map((r) => [r.id, r.created_by_id]) },
-      naturalKey: { rows: naturalRows.map((r) => [r.uuid, r.created_by_id]) }
+      naturalKey: { inserted: [first.inserted, second.inserted], rows: naturalRows.map((r) => [r.uuid, r.created_by_id]) }
     };
   }
 );

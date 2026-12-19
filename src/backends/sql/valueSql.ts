@@ -46,6 +46,8 @@ export function numericOperand(node: ValueNode, fieldType: (path: string) => str
       return numeric(node.then) && numeric(node.otherwise);
     case "switch":
       return node.branches.every((branch) => numeric(branch.then)) && numeric(node.otherwise);
+    case "fn":
+      return node.fn === "toNumber" || node.fn === "toInt";
     default:
       return false; // concat / datestring (text), vcompare / vand / vor / vnot (boolean)
   }
@@ -69,7 +71,7 @@ const OPERAND = "\u0000operand\u0000";
  * `truncate(q)`, with q's params bound once for every place the truncation names it: Postgres's builds
  * on CAST and comparisons and repeats its argument (see `SqlDialect.truncate`).
  */
-function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
+export function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
   const pieces = truncate(OPERAND).split(OPERAND);
   return { sql: pieces.join(q.sql), params: pieces.slice(1).flatMap(() => q.params) };
 }

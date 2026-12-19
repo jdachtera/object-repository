@@ -444,3 +444,31 @@ export class Not implements Expression {
     return visitor.not(this.expression);
   }
 }
+
+/**
+ * A semi-join (`existsIn`): a record of `model` whose `remote` field holds this record's `local` value
+ * and that matches `where`. It names another model's records, which no single record can be matched
+ * against: the repository resolves it — runs the inner query through the other model's repository and
+ * replaces it with a membership test — before a backend, or this class, sees the plan.
+ */
+export class Related implements Expression {
+  constructor(
+    readonly model: string,
+    readonly local: string,
+    readonly remote: string,
+    readonly where: Expression
+  ) {}
+
+  match(): boolean {
+    throw new Error(`existsIn("${this.model}") is resolved by the repository; it can't be matched against one record.`);
+  }
+  serialize(): ExpressionNode {
+    return { type: "related", model: this.model, local: this.local, remote: this.remote, where: this.where.serialize() };
+  }
+  hash(): string {
+    return JSON.stringify(this.serialize());
+  }
+  compile<R>(): R {
+    throw new Error(`existsIn("${this.model}") is resolved by the repository before a backend compiles the plan.`);
+  }
+}

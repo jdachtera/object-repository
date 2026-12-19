@@ -236,7 +236,7 @@ describe("MongoBackend index builds and writes", () => {
     await db.collection("members").insertMany([{ uuid: "1", user_id: 2 }, { uuid: "2", user_id: 2 }]);
     const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)), onProvisionError: () => {} });
     const members = orm.define({ name: "members", properties: { user_id: integer({ unique: true }) } });
-    await expect(orm.ready()).rejects.toThrow(/E11000/);
+    await expect(orm.ready()).rejects.toThrow(/E11000/); // the index build: a driver error, not a write
     members.save(members.createInstance({ uuid: "3", user_id: 3 }));
     await expect(members.persist()).rejects.toThrow(/E11000/); // not written without the index
     await expect(members.patch("1", { user_id: 4 })).rejects.toThrow(/E11000/);
@@ -245,7 +245,7 @@ describe("MongoBackend index builds and writes", () => {
     members.save(members.createInstance({ uuid: "3", user_id: 3 }));
     await members.persist();
     members.save(members.createInstance({ uuid: "4", user_id: 3 }));
-    await expect(members.persist()).rejects.toThrow(/E11000/);
+    await expect(members.persist()).rejects.toMatchObject({ cause: { message: expect.stringMatching(/E11000/) } });
     expect((await db.collection("members").listIndexes().toArray()).map((ix) => ix.name)).toContain("user_id");
   });
 
@@ -279,7 +279,7 @@ describe("MongoBackend index builds and writes", () => {
     accounts.remove(b);
     accounts.save(accounts.createInstance({ email: "c@x", seenAt: new Date() }));
     accounts.save(accounts.createInstance({ email: "a@x", seenAt: new Date() }));
-    await expect(accounts.persist()).rejects.toThrow(/E11000/);
+    await expect(accounts.persist()).rejects.toMatchObject({ cause: { message: expect.stringMatching(/E11000/) } });
     expect(await db.collection("accounts").find({}).sort({ email: 1 }).toArray()).toEqual(before);
   });
 });

@@ -17,9 +17,13 @@
  * an operand the column types prove numeric (`compileAggregate`).
  */
 import type { AggregatePlan, Comparator, ExpressionNode, ValueNode, WindowPlan, WindowFnKind } from "../../core/QueryPlan.ts";
-import type { JsonValue } from "../../core/types.ts";
-import { OVERFLOW_COLUMN, type SqlDialect } from "./dialect.ts";
-import { arithFragment, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import type { JsonValue, SortKey } from "../../core/types.ts";
+import { nullsFirst } from "../../expressions/order.ts";
+import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
+import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
+import { asciiLower } from "../../expressions/nodes.ts";
+import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -109,6 +113,23 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "nin":
       return compileIn(node.type, node.property, node.values, d, columns);
     case "between":
+      if (decimalSpec(columns?.get(node.property))) {
+        const type = columns!.get(node.property)!;
+        const { precision, scale } = decimalSpec(type)!;
+        if (!isDecimalKey(node.lowerEnd as unknown) || !isDecimalKey(node.upperEnd as unknown)) return null;
+        const hole = d.decimalHole(precision, scale);
+        return {
+          sql: `${d.column(node.property)} BETWEEN ${hole} AND ${hole}`,
+          params: [encodeValue(type, node.lowerEnd, d) as JsonValue, encodeValue(type, node.upperEnd, d) as JsonValue]
+        };
+      }
+      if (columns?.get(node.property) === "bigint") {
+        if (!isBigintKey(node.lowerEnd as unknown) || !isBigintKey(node.upperEnd as unknown)) return null;
+        return {
+          sql: `${d.column(node.property)} BETWEEN ${d.bigintHole} AND ${d.bigintHole}`,
+          params: [bigintOfKey(node.lowerEnd as string).toString(), bigintOfKey(node.upperEnd as string).toString()]
+        };
+      }
       if (typeof node.lowerEnd !== "number" || typeof node.upperEnd !== "number" || !sortableColumn(node.property, columns)) return null;
       return {
         sql: `${d.column(node.property)} BETWEEN ${numberHole(d, columns, node.property, node.lowerEnd)} AND ${numberHole(d, columns, node.property, node.upperEnd)}`,
@@ -212,9 +233,16 @@ function compileTextMatch(
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): SqlFrag | null {
+  if (!TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  // An engine with its own exact matching (SQLite: `instr`/`substr`) takes every case, folded ones too.
+  if (d.textMatch) {
+    // Only a string matches, as in the reference: a text column can still hold another type on SQLite.
+    const match = d.textMatch(d.column(node.property), node.caseInsensitive ? asciiLower(node.value) : node.value, node.mode, node.caseInsensitive);
+    return { sql: `(typeof(${d.column(node.property)}) = 'text' AND ${match.sql})`, params: match.params };
+  }
   // Case-insensitive (ASCII-only in the reference) and non-text columns can't match `LIKE` exactly,
   // and a value carrying a LIKE metacharacter would need escaping the emulators don't support — scan.
-  if (node.caseInsensitive || !TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  if (node.caseInsensitive) return null;
   if (LIKE_META.test(node.value)) return null;
   const pattern = node.mode === "prefix" ? `${node.value}%` : node.mode === "suffix" ? `%${node.value}` : `%${node.value}%`;
   return { sql: d.likeMatch(d.column(node.property)), params: [pattern] };
@@ -232,6 +260,25 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
   // reference orders no array or object at all.
   const kind = columns?.get(property);
   if ((kind === "array" || kind === "embedded") && op !== "=" && op !== "!=") return null;
+  const decimal = decimalSpec(kind);
+  if (decimal) {
+    // An exact decimal column, compared with the amount a stored key names (`core/decimal.ts`).
+    if (!isDecimalKey(value as unknown)) return null;
+    const col = d.column(property);
+    const hole = d.decimalHole(decimal.precision, decimal.scale);
+    const param = encodeValue(kind!, value, d) as JsonValue;
+    if (op === "!=") return { sql: `(${col} <> ${hole} OR ${col} IS NULL)`, params: [param] };
+    return { sql: `${col} ${OP[op]} ${hole}`, params: [param] };
+  }
+  if (kind === "bigint") {
+    // A 64-bit integer column, compared with the integer a stored key names (`core/bigint.ts`). Anything
+    // else (a comparand the repository didn't key) is left to the reference.
+    if (!isBigintKey(value as unknown)) return null;
+    const col = d.column(property);
+    const digits = bigintOfKey(value as string).toString();
+    if (op === "!=") return { sql: `(${col} <> ${d.bigintHole} OR ${col} IS NULL)`, params: [digits] };
+    return { sql: `${col} ${OP[op]} ${d.bigintHole}`, params: [digits] };
+  }
   if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
@@ -280,11 +327,21 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     if (!values.every(isJsonScalar)) return null;
     const extract = d.jsonExtract(json.column, json.path);
     const encoded = values.map((v) => JSON.stringify(v));
-    if (d.anyOf && encoded.length > INLINE_LIST_MAX) return d.anyOf(extract, encoded, "jsonb");
+    if (d.anyOf && encoded.length > (d.inlineListMax ?? INLINE_LIST_MAX)) return d.anyOf(extract, encoded, "jsonb");
     return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
   if (!TOP.test(property)) return null;
   if (values.length === 0) return { sql: kind === "in" ? "0=1" : "1=1", params: [] };
+  if (columns?.get(property) === "bigint") return compileBigintIn(kind, property, values, d);
+  const decimal = decimalSpec(columns?.get(property));
+  if (decimal) {
+    if (!values.every((value) => isDecimalKey(value as unknown))) return null;
+    const type = columns!.get(property)!;
+    const params = values.map((value) => encodeValue(type, value, d) as JsonValue);
+    const col = d.column(property);
+    const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
+    return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+  }
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
     // strings then, whatever the values' types.
@@ -305,7 +362,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
   const col = d.column(property);
   // `nin` also matches a missing field (NULL), like the in-memory reference and Mongo `$nin`. The list
   // holds no NULL (it is all numbers or all strings), so `NOT (col = ANY(…))` is NOT IN.
-  if (d.anyOf && values.length > INLINE_LIST_MAX) {
+  if (d.anyOf && values.length > (d.inlineListMax ?? INLINE_LIST_MAX)) {
     const any = d.anyOf(col, values as (string | number)[]);
     return kind === "in" ? any : { sql: `(${col} IS NULL OR NOT (${any.sql}))`, params: any.params };
   }
@@ -331,7 +388,8 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (!TOP.test(node.path)) return null;
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
-        if (type === undefined || JSON_ENCODED.has(type)) return null;
+        // A bigint() column holds the integer, where the expression would compare its stored key.
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type)) return null;
       }
       return { sql: d.column(node.path), params: [] };
     }
@@ -350,6 +408,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
       // in exact parity with the SQLite compiler and the in-memory reference.
       if ((node.op === "/" || node.op === "%") && ps.length !== 2) return null;
+      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps as SqlFrag[], d);
       return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
@@ -403,8 +462,47 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       params.push(...e.params);
       return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
     }
+    case "fn": {
+      const operand = value(node.operand);
+      if (!operand) return null;
+      if (node.fn === "lower" || node.fn === "upper") {
+        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
+        if (!sql) return null;
+        // The operand may appear more than once in the folded SQL: bind its params for each.
+        const uses = sql.split(operand.sql).length - 1;
+        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+      }
+      // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
+      // already numeric on every row compiles; text casts run in memory.
+      if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
+      if (node.fn === "toNumber") return operand;
+      const truncated = d.truncate(operand.sql);
+      const uses = truncated.split(operand.sql).length - 1;
+      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+    }
     default:
       return null; // datepart / datestring → scan fallback
+  }
+}
+
+/** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
+function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
+  switch (node.type) {
+    case "field":
+      return columns?.get(node.path) === "text" || node.path === "uuid";
+    case "lit":
+      return node.value === null || typeof node.value === "string";
+    case "concat":
+    case "datestring":
+      return true;
+    case "fn":
+      return node.fn === "lower" || node.fn === "upper";
+    case "coalesce":
+      return node.operands.every((operand) => textOperand(operand, columns));
+    case "cond":
+      return textOperand(node.then, columns) && textOperand(node.otherwise, columns);
+    default:
+      return false;
   }
 }
 
@@ -451,6 +549,8 @@ export interface AggregateSql {
    * a key that binds a parameter is otherwise grouped by its select-list position.
    */
   groupParams: JsonValue[];
+  /** The group keys that select a JSON value as text (SQLite's `jsonKey`), for the backend to parse. */
+  jsonKeys?: boolean[];
   /**
    * How each aggregate's `a<i>` column becomes its value, parallel to `plan.aggregates` (`finishAggregate`):
    * absent or `undefined` is the column itself; `"values"` a group's values, summed (or averaged) with
@@ -533,9 +633,13 @@ export function compileAggregate(
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
   const groupCols: string[] = [];
+  const jsonKeys: boolean[] = [];
   for (let i = 0; i < plan.groupBy.length; i++) {
     const g = compileGroupKey(plan.groupBy[i]!, d, columns);
     if (!g) return null;
+    const key = plan.groupBy[i]!;
+    const json = key.type === "field" ? jsonSource(key.path, columns) : null;
+    jsonKeys[i] = d.name === "sqlite" && !!json && json.path.length > 0;
     keyParams.push(...g.params);
     groupCols.push(`${g.sql} AS g${i}`);
     // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
@@ -576,22 +680,32 @@ export function compileAggregate(
     }
     const kind = agg.op === "sum" || agg.op === "avg" ? numericKind(agg.value!, columns) : null;
     if (kind === "number") {
-      aggCols.push(`${d.name === "mysql" ? "JSON_ARRAYAGG" : "array_agg"}(${v.sql}) AS a${i}`);
+      aggCols.push(`${d.name === "mysql" ? "JSON_ARRAYAGG" : d.name === "sqlite" ? "json_group_array" : "array_agg"}(${v.sql}) AS a${i}`);
       finish[i] = "values";
       continue;
     }
+    // SQLite's SUM of integers is an integer: past 2^53 the driver can't read it as a number (and past
+    // 2^63 it overflows). TOTAL adds in floating point, as the reference does once a sum leaves the
+    // safe integers.
+    const SUM = d.name === "sqlite" ? "TOTAL" : "SUM";
     if (kind === "integer" && agg.op === "avg") {
       aggParams.push(...v.params); // the value appears twice
-      aggCols.push(`SUM(${v.sql}) AS a${i}, COUNT(${v.sql}) AS c${i}`);
+      aggCols.push(`${SUM}(${v.sql}) AS a${i}, COUNT(${v.sql}) AS c${i}`);
       finish[i] = "ratio";
       continue;
     }
-    aggCols.push(`COALESCE(${AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
+    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
   }
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
-  const sql: AggregateSql = { columns: [...groupCols, ...aggCols].join(", "), groupBy, params: [...keyParams, ...aggParams], groupParams };
+  const sql: AggregateSql = {
+    columns: [...groupCols, ...aggCols].join(", "),
+    groupBy,
+    params: [...keyParams, ...aggParams],
+    groupParams,
+    ...(jsonKeys.some(Boolean) ? { jsonKeys } : {})
+  };
   return finish.length ? { ...sql, finish } : sql;
 }
 
@@ -615,16 +729,101 @@ export function compileWindow(
     params.push(...c.params);
     partitionParts.push(c.sql);
   }
-  const orderParts: string[] = [];
-  for (const key of plan.order) {
-    // Order must be over a real column holding the value (a nested/undeclared path can't drive
-    // `OVER (… ORDER BY …)`, and a JSON-encoded one orders its text).
-    if (!sortableColumn(key.property, columns)) return null;
-    orderParts.push(`${d.column(key.property)} ${key.descending ? "DESC" : "ASC"}${d.nullsOrder(key.descending)}`);
-  }
+  // Over a real column holding the value, or a computed value of one type (see `compileOrder`).
+  const order = compileOrder(plan.order, d, columns);
+  if (!order) return null;
+  params.push(...order.params);
+  const orderParts = order.keys;
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${
     partitionParts.length && orderParts.length ? " " : ""
   }${orderParts.length ? `ORDER BY ${orderParts.join(", ")}` : ""})`;
   const cols = plan.functions.map((fn, i) => `${WINDOW_FN[fn.kind]} ${over} AS w${i}`).join(", ");
   return { columns: cols, params };
+}
+
+/**
+ * `ORDER BY` for `order`, or `null` where SQL can't order as the reference does — then the backend sorts in
+ * memory. A key is a column holding its value (`sortableColumn`), or a computed value that is text on
+ * every row or a number on every row (mixed types order differently per engine). Records without a value
+ * go where the key says (`nullsFirst`): Postgres says so (`NULLS FIRST`/`LAST`); SQLite and MySQL order a
+ * NULL lowest, so a key that wants otherwise sorts by `<value> IS NULL` first.
+ */
+export function compileOrder(
+  order: readonly SortKey[],
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>
+): { sql: string; params: JsonValue[]; keys: string[] } | null {
+  const keys: string[] = [];
+  const params: JsonValue[] = [];
+  for (const key of order) {
+    let value: SqlFrag;
+    if (key.expr) {
+      const typed = textOperand(key.expr, columns) || numericOperand(key.expr, (path) => columns?.get(path));
+      const compiled = typed ? compileValue(key.expr, d, columns) : null;
+      if (!compiled) return null;
+      value = compiled;
+    } else {
+      if (!sortableColumn(key.property, columns)) return null;
+      value = { sql: d.column(key.property), params: [] };
+    }
+    const direction = key.descending ? "DESC" : "ASC";
+    const first = nullsFirst(key);
+    if (d.name === "postgres") {
+      keys.push(`${value.sql} ${direction} NULLS ${first ? "FIRST" : "LAST"}`);
+      params.push(...value.params);
+    } else if (first === !key.descending) {
+      keys.push(`${value.sql} ${direction}`); // where the engine puts NULL already
+      params.push(...value.params);
+    } else {
+      keys.push(`(${value.sql} IS NULL) ${first ? "DESC" : "ASC"}`, `${value.sql} ${direction}`);
+      params.push(...value.params, ...value.params);
+    }
+  }
+  return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
+}
+
+/**
+ * `in`/`nin` over a 64-bit integer column (`bigint()`): each stored key as the integer it names, cast to
+ * the engine's 64-bit type. A long list binds as one parameter where the dialect binds one: Postgres an
+ * array of `bigint`, SQLite a JSON array read with `json_each`. A member that isn't a stored key matches
+ * no row (the repository keys every comparand it can), so a list with one is left to the reference.
+ */
+function compileBigintIn(kind: "in" | "nin", property: string, values: JsonValue[], d: SqlDialect): SqlFrag | null {
+  if (!values.every((value) => isBigintKey(value as unknown))) return null;
+  const digits = values.map((value) => bigintOfKey(value as string).toString());
+  const col = d.column(property);
+  let member: SqlFrag;
+  if (digits.length > (d.inlineListMax ?? INLINE_LIST_MAX) && d.name === "postgres" && d.anyOf) {
+    member = { sql: `${col} = ANY(CAST(? AS bigint[]))`, params: [`{${digits.join(",")}}`] };
+  } else if (digits.length > (d.inlineListMax ?? INLINE_LIST_MAX) && d.name === "sqlite") {
+    member = { sql: `${col} IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`, params: [JSON.stringify(digits)] };
+  } else {
+    member = { sql: `${col} IN (${digits.map(() => d.bigintHole).join(", ")})`, params: digits };
+  }
+  return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
+}
+
+/**
+ * A bitwise operator over operands as signed 64-bit integers, folded left — the reference's `bitwise`.
+ * Each operand is coalesced to 0 and truncated toward zero, then cast: Postgres's operators need
+ * `bigint` (XOR is `#` there), MySQL's return `BIGINT UNSIGNED` (cast back to signed), and SQLite has no
+ * XOR (`(a | b) - (a & b)`).
+ */
+function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], d: SqlDialect): SqlFrag {
+  const int = (part: SqlFrag): SqlFrag => {
+    const coalesced = { sql: `COALESCE(${part.sql}, 0)`, params: part.params };
+    // Postgres: the dialect's truncation is already a bigint (and pg-mem has no `trunc(integer)`).
+    if (d.name === "postgres") return truncated(coalesced, d.truncate);
+    if (d.name === "mysql") return { sql: `CAST(truncate(${coalesced.sql}, 0) AS SIGNED)`, params: coalesced.params };
+    return { sql: `CAST(${coalesced.sql} AS INTEGER)`, params: coalesced.params };
+  };
+  const pair = (a: SqlFrag, b: SqlFrag): SqlFrag => {
+    const params = [...a.params, ...b.params];
+    if (d.name === "postgres") return { sql: `(${a.sql} ${op === "^" ? "#" : op} ${b.sql})`, params };
+    if (d.name === "mysql") return { sql: `CAST((${a.sql} ${op} ${b.sql}) AS SIGNED)`, params };
+    if (op !== "^") return { sql: `(${a.sql} ${op} ${b.sql})`, params };
+    return { sql: `((${a.sql} | ${b.sql}) - (${a.sql} & ${b.sql}))`, params: [...params, ...params] };
+  };
+  const [first, ...rest] = parts.map(int);
+  return rest.reduce(pair, first!);
 }

@@ -1,3 +1,5 @@
+import { bigintIssue } from "../core/bigint.ts";
+import { decimalText, decimalUnits } from "../core/decimal.ts";
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
@@ -135,9 +137,40 @@ export const numberSchema = (): StandardSchemaV1<unknown, number> =>
 /**
  * The default validator of `integer()`: a safe integer, |n| ≤ 2^53 − 1 (`Number.isSafeInteger`). A JS
  * number past that is already rounded, and the columnar SQL stores (a `bigint` column) refuse one past
- * 2^63 while the others store it, so it is refused on every engine. A true 64-bit id needs a text key.
+ * 2^63 while the others store it, so it is refused on every engine. A true 64-bit id is a `bigint()`.
  */
 export const integerSchema = (): StandardSchemaV1<unknown, number> => builtinChecked<number>(integerIssue);
+
+/**
+ * The default validator of `bigint()`: a signed 64-bit integer, as a `bigint` or a safe-integer number
+ * (taken as the bigint it is).
+ */
+export const bigintSchema = (): StandardSchemaV1<unknown, bigint> => ({
+  "~standard": {
+    version: 1,
+    vendor: "orm-builtin",
+    validate: (value) => {
+      const message = bigintIssue(value);
+      if (message !== null) return { issues: [{ message }] };
+      return { value: typeof value === "bigint" ? value : BigInt(value as number) };
+    }
+  }
+});
+
+/**
+ * The default validator of `decimal()`: an amount with at most `scale` fraction digits and `precision`
+ * digits in all, as text, a number or a bigint — given back as canonical text (`"12.30"`).
+ */
+export const decimalSchema = (precision: number, scale: number): StandardSchemaV1<unknown, string> => ({
+  "~standard": {
+    version: 1,
+    vendor: "orm-builtin",
+    validate: (value) => {
+      const units = decimalUnits(value, precision, scale);
+      return typeof units === "string" ? { issues: [{ message: units }] } : { value: decimalText(units, scale) };
+    }
+  }
+});
 
 export const booleanSchema = (): StandardSchemaV1<unknown, boolean> =>
   builtin((v): v is boolean => typeof v === "boolean", "Expected a boolean");

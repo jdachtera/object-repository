@@ -34,7 +34,8 @@ export interface D1PreparedStatement {
  */
 export class D1Backend extends SQLiteBackend {
   constructor(d1: D1Database, options?: SqliteBackendOptions) {
-    super(D1Backend.adapt(d1), options);
+    // D1 caps a statement at 100 bound parameters.
+    super(D1Backend.adapt(d1), { maxParams: 100, ...options });
   }
 
   /** Map a `D1Database` onto the `SqliteDatabase` seam: bind params per statement, batch = one tx. */

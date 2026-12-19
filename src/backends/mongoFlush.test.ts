@@ -129,7 +129,7 @@ describe("MongoBackend.persist: all or nothing", () => {
     });
     const backend = new MongoBackend(db);
     queueTwo(backend);
-    await expect(backend.persist(ctx)).rejects.toThrow("items refused");
+    await expect(backend.persist(ctx)).rejects.toMatchObject({ cause: { message: expect.stringContaining("items refused") } });
     expect(log).toEqual(["begin", "abort", "end"]);
     expect(calls.some((call) => call.method === "find")).toBe(false);
   });
@@ -185,7 +185,7 @@ describe("MongoBackend.persist: all or nothing", () => {
     backend.save("parents", { uuid: "p1", name: "after" }, ctx);
     backend.save("parents", { uuid: "p2", name: "new" }, ctx);
     backend.save("items", { uuid: "i1", code: "x" }, ctx);
-    await expect(backend.persist(ctx)).rejects.toThrow("items refused");
+    await expect(backend.persist(ctx)).rejects.toMatchObject({ cause: { message: expect.stringContaining("items refused") } });
     const restores = calls.filter((call) => call.method === "bulkWrite" && (call.args[1] as { ordered?: boolean } | undefined)?.ordered === false);
     expect(restores.map((call) => [call.collection, call.args[0]])).toEqual([
       [
@@ -208,7 +208,7 @@ describe("MongoBackend.persist: all or nothing", () => {
       backend.save("items", { uuid: "i2", code: "x" }, ctx);
       backend.save("items", { uuid: "i3", code: "b" }, ctx);
       backend.save("items", { uuid: "i1", code: "a2" }, ctx); // the same record twice: put back once
-      await expect(backend.persist(ctx)).rejects.toBe(refused);
+      await expect(backend.persist(ctx)).rejects.toMatchObject({ name: "UniqueConstraintError", cause: refused });
       const restore = calls.find((call) => call.method === "bulkWrite" && (call.args[1] as { ordered?: boolean } | undefined)?.ordered === false);
       expect(restore!.args[0]).toEqual([{ deleteOne: { filter: { uuid: "i1" } } }]);
     }

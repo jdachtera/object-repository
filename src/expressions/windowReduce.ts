@@ -14,19 +14,10 @@ import type { SortKey, JsonObject, JsonValue } from "../core/types.ts";
 import type { WindowPlan, WindowFn } from "../core/QueryPlan.ts";
 import { parseValue } from "./values.ts";
 import { compareText } from "./nodes.ts";
+import { orderComparator } from "./order.ts";
 
-/** Compare two rows by the plan's order keys (nulls first, matching `scan.ts`). Returns -1/0/1. */
-function orderComparator(order: readonly SortKey[]): (a: JsonObject, b: JsonObject) => number {
-  return (a, b) => {
-    for (const key of order) {
-      const av = a[key.property];
-      const bv = b[key.property];
-      const cmp = compareForRank(av, bv);
-      if (cmp !== 0) return key.descending ? -cmp : cmp;
-    }
-    return 0;
-  };
-}
+/** Compare two rows by the plan's order keys (null placement as `scan.ts` orders). Returns -1/0/1. */
+const rankComparator = (order: readonly SortKey[]) => orderComparator(order, compareForRank);
 
 /** Ordering used for ranking: null/undefined sort first, then natural `<`; mismatched types are equal. */
 function compareForRank(a: JsonValue | undefined, b: JsonValue | undefined): number {
@@ -38,19 +29,17 @@ function compareForRank(a: JsonValue | undefined, b: JsonValue | undefined): num
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Whether two rows are peers under the order (share every order-key value) — i.e. tie for a rank. */
-function peers(order: readonly SortKey[], a: JsonObject, b: JsonObject): boolean {
-  return order.every((key) => compareForRank(a[key.property], b[key.property]) === 0);
-}
-
-/** Assign one window function's value across an *already-ordered* partition. */
-function assign(fn: WindowFn, order: readonly SortKey[], ordered: readonly JsonObject[]): Map<JsonObject, number> {
+/**
+ * Assign one window function's value across an *already-ordered* partition. Two rows are peers (tie for
+ * a rank) where `cmp` finds them equal: they share every order-key value.
+ */
+function assign(fn: WindowFn, cmp: (a: JsonObject, b: JsonObject) => number, ordered: readonly JsonObject[]): Map<JsonObject, number> {
   const out = new Map<JsonObject, number>();
   let rank = 0;
   let dense = 0;
   for (let i = 0; i < ordered.length; i++) {
     const row = ordered[i]!;
-    const isNewPeerGroup = i === 0 || !peers(order, ordered[i - 1]!, row);
+    const isNewPeerGroup = i === 0 || cmp(ordered[i - 1]!, row) !== 0;
     if (isNewPeerGroup) dense += 1;
     if (isNewPeerGroup) rank = i + 1; // rank jumps to the 1-based position at the start of a peer group
     out.set(row, fn.kind === "rowNumber" ? i + 1 : fn.kind === "rank" ? rank : dense);
@@ -75,11 +64,11 @@ export function computeWindow(plan: WindowPlan, rows: readonly JsonObject[]): Js
   }
 
   const values = new Map<JsonObject, Record<string, number>>();
-  const cmp = orderComparator(order);
+  const cmp = rankComparator(order);
   for (const partition of partitions.values()) {
     const ordered = [...partition].sort(cmp);
     for (const fn of plan.functions) {
-      const assigned = assign(fn, order, ordered);
+      const assigned = assign(fn, cmp, ordered);
       for (const [row, n] of assigned) {
         const bag = values.get(row) ?? {};
         bag[fn.name] = n;

@@ -16,7 +16,7 @@ import { RepositoryManager } from "../../repository/RepositoryManager.ts";
 import { PostgresBackend } from "../../backends/sql/PostgresBackend.ts";
 import { UniqueConstraintError } from "../../backends/memory/InMemoryBackend.ts";
 import { and, or, eq, neq, gt, lt, gte, inList, isNull, includesText, between } from "../../expressions/builders.ts";
-import { field, concat, lit } from "../../expressions/values.ts";
+import { field, concat, lit, lower, mod, div, sub } from "../../expressions/values.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { md5, naturalKey, normalizePath, parentPath, minForTimeId, bigintKey, snowflake, nextId, ShareType, Permission, ConfigFlag, computeGid, type Nextcloud } from "./models.ts";
 import { nextcloud, emptyNextcloud, MIME, T, LONG_OBJECT_STORE_ID, LONG_GROUP_NAME } from "./seed.ts";
@@ -547,22 +547,20 @@ describe("configuration", () => {
     };
   });
 
-  // GAP — UserConfig::searchUsersByValueString($app, $key, $value, caseInsensitive: true):
+  // SUPPORTED — UserConfig::searchUsersByValueString($app, $key, $value, caseInsensitive: true):
   //   WHERE appid = ? AND configkey = ? AND (LOWER(indexed) = LOWER(?) OR
   //         ((flags & FLAG_INDEXED) <> FLAG_INDEXED AND LOWER(configvalue) = LOWER(?)))
-  // No LOWER() in filters (and no bitwise AND): case-insensitive *equality* can't be pushed down
-  // (`includesText` is a substring match; prefix + suffix is not equality). Workaround pinned: load the
-  // key's rows for every user and compare in JS — a read of one row per user per login-by-email.
+  // `lower()` folds both sides in the database; the flag bit is `floor(flags / 2) mod 2` (no bitwise AND):
+  // `mod(div(sub(flags, mod(flags, 2)), 2), 2)`. `lower()` folds ASCII only, where PHP's `mb_strtolower`
+  // folds Unicode: fine for e-mail addresses, not for arbitrary values.
   // getValuesByUsers (userid IN chunks of 50) and getUserIds (GROUP BY userid) are SUPPORTED.
-  onEveryEngine(engines, "GAP UserConfig search by value, case-insensitive (no LOWER()), getValuesByUsers, getUserIds", async (backend) => {
+  onEveryEngine(engines, "SUPPORTED UserConfig search by value, case-insensitive (lower()), getValuesByUsers, getUserIds", async (backend) => {
     const { nc } = await nextcloud(backend);
+    const indexedBit = mod(div(sub(field("flags"), mod(field("flags"), ConfigFlag.INDEXED)), ConfigFlag.INDEXED), 2);
     const search = async (value: string) => {
-      const rows = await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"))).list();
       const v = value.toLowerCase();
-      return rows
-        .filter((r) => r.indexed.toLowerCase() === v || ((r.flags & ConfigFlag.INDEXED) !== ConfigFlag.INDEXED && (r.configvalue ?? "").toLowerCase() === v))
-        .map((r) => r.userid)
-        .sort();
+      const matches = or(eq(lower(field("indexed")), v), and(eq(indexedBit, 0), eq(lower(field("configvalue")), v)));
+      return (await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"), matches)).list()).map((r) => r.userid).sort();
     };
     const userIds = ["alice", "bob", "Charlie", "nobody"];
     const values: Record<string, string> = {};
@@ -602,11 +600,12 @@ describe("users and groups", () => {
 
   // GAP — User\Database::getDisplayNames($search): `uid ILIKE ? OR displayname ILIKE ? OR (email pref)
   // ILIKE ?` (LEFT JOIN preferences) `ORDER BY LOWER(displayname), uid_lower LIMIT/OFFSET`, and
-  // User\Manager::getLastLoggedInUsers: `ORDER BY configvalue DESC, LOWER(userid)`. No ORDER BY an
-  // expression: the port keeps an app-maintained `displayname_lower` shadow column (every display-name
-  // write must update it) and the email match is a semi-join. ORDER BY LOWER(userid) on the
-  // preferences side has no column to stand on — the tie is broken by userid as stored.
-  onEveryEngine(engines, "GAP getDisplayNames / getLastLoggedInUsers — ORDER BY LOWER(...) via a shadow column", async (backend) => {
+  // User\Manager::getLastLoggedInUsers: `ORDER BY configvalue DESC, LOWER(userid)`. getLastLoggedInUsers is
+  // SUPPORTED: `sort(lower(field("userid")))`. getDisplayNames stays a GAP: Nextcloud lower-cases display
+  // names with `mb_strtolower` (Unicode) and `lower()` folds ASCII only, so the port keeps its
+  // app-maintained `displayname_lower` shadow column (every display-name write must update it); the email
+  // match is a semi-join.
+  onEveryEngine(engines, "GAP getDisplayNames (Unicode LOWER via a shadow column) / SUPPORTED getLastLoggedInUsers ORDER BY lower()", async (backend) => {
     const { nc } = await nextcloud(backend);
     const getDisplayNames = async (search: string, limit: number, offset: number) => {
       const byEmail = (await nc.preferences.all().filter(and(eq("appid", "settings"), eq("configkey", "email"), includesText("configvalue", search, { caseInsensitive: true }))).list()).map((p) => p.userid);
@@ -620,7 +619,7 @@ describe("users and groups", () => {
           .list()
       ).map((u) => [u.uid, u.displayname]);
     };
-    const lastLoggedIn = await nc.preferences.all().filter(and(eq("appid", "login"), eq("configkey", "lastLogin"))).sort("configvalue", true).sort("userid").slice(0, 3).list();
+    const lastLoggedIn = await nc.preferences.all().filter(and(eq("appid", "login"), eq("configkey", "lastLogin"))).sort("configvalue", true).sort(lower(field("userid"))).slice(0, 3).list();
     return {
       all: await getDisplayNames("", 10, 0),
       example: await getDisplayNames("EXAMPLE", 2, 0),
@@ -895,31 +894,38 @@ describe("locking, mounts and tags", () => {
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 
 describe("cross-cutting gaps", () => {
-  // GAP — AUTO_INCREMENT. Every Nextcloud insert into filecache, share, mounts, storages, systemtag …
-  // reads `$qb->getLastInsertId()`. There is no sequence/auto-increment: the port allocates `MAX(id) +
-  // 1` (one aggregate per insert). Two processes allocating at the same time get the same id; the
-  // second insert then fails on the unique id index (pinned below: both callers computed the same
-  // fileid), so every insert needs a retry loop.
-  onEveryEngine(engines, "GAP AUTO_INCREMENT — MAX(id)+1 allocation collides between processes", async (backend) => {
-    const { nc } = await nextcloud(backend);
-    const [a, b] = await Promise.all([nextId(nc.filecache, "fileid"), nextId(nc.filecache, "fileid")]);
-    const save = (fileid: number, path: string) => async () => {
-      nc.filecache.save(nc.filecache.createInstance({ uuid: `n${path}`, fileid, storage: 1, path, path_hash: md5(path), parent: 2, name: path }));
-      await nc.filecache.persist();
-    };
-    return { a, b, first: await outcome(save(a, "files/a.txt")), second: await outcome(save(b, "files/b.txt")) };
-  });
+  // AUTO_INCREMENT. Every Nextcloud insert into filecache, share, mounts, storages, systemtag … reads
+  // `$qb->getLastInsertId()`. Allocating `MAX(id) + 1` (one aggregate per insert) collides: two processes
+  // allocating at the same time get the same id, and the second insert fails on the unique id index.
+  // `orm.sequence(…)` hands out each id once, across processes — both inserts go through.
+  onEveryEngine(
+    engines,
+    "AUTO_INCREMENT — MAX(id)+1 collides between processes; orm.sequence() does not",
+    async (backend) => {
+      const { orm, nc } = await nextcloud(backend);
+      const [naiveA, naiveB] = await Promise.all([nextId(nc.filecache, "fileid"), nextId(nc.filecache, "fileid")]);
+      const fileids = orm.sequence("oc_filecache.fileid", { start: naiveA });
+      const other = new RepositoryManager({ backend }).sequence("oc_filecache.fileid", { start: naiveA }); // a second process
+      const [a, b] = await Promise.all([fileids.next(), other.next()]);
+      const save = (fileid: number, path: string) => async () => {
+        nc.filecache.save(nc.filecache.createInstance({ uuid: `n${path}`, fileid, storage: 1, path, path_hash: md5(path), parent: 2, name: path }));
+        await nc.filecache.persist();
+      };
+      expect(naiveA).toBe(naiveB);
+      expect(a).not.toBe(b);
+      return { naiveCollides: naiveA === naiveB, ids: [a, b].sort((x, y) => x - y), first: await outcome(save(a, "files/a.txt")), second: await outcome(save(b, "files/b.txt")) };
+    },
+    undefined,
+    { "Postgres (pg-mem)": "pg-mem has no row locks: two concurrent guarded updates both win (real Postgres locks the row)" }
+  );
 
-  // GAP — insert-only writes and a portable unique-violation error. Nextcloud's idiom is "INSERT, and
-  // on REASON_UNIQUE_CONSTRAINT_VIOLATION do something else" (Cache::insert, Storage, createGroup,
-  // assignTags, AppConfig, insertIgnoreConflict for locks). `create(…, { onConflict })` would express it
-  // but exists only on the in-memory and SQLite backends (documented); `save()` with a natural uuid is an
-  // insert-or-*replace*. Workaround pinned: a generated uuid + a unique index on the natural key, and an
-  // `isUniqueViolation()` that knows each driver's error — the thrown error is `UniqueConstraintError`
-  // on the reference and SQLite only (Postgres 23505, MySQL ER_DUP_ENTRY, Mongo 11000, IndexedDB
-  // ConstraintError otherwise, unless the backend is built with `uniquePreCheck`).
+  // Insert-only writes and a portable unique-violation error. Nextcloud's idiom is "INSERT, and on
+  // REASON_UNIQUE_CONSTRAINT_VIOLATION do something else" (Cache::insert, Storage, createGroup, assignTags,
+  // AppConfig, insertIgnoreConflict for locks). `create(…, { onConflict })` expresses it on every engine
+  // (`capabilities.insertOnly`), and a unique index's violation is `UniqueConstraintError` everywhere, the
+  // driver's error as its `cause` — which `isUniqueViolation()` still recognizes.
   for (const engine of [{ name: "reference", open: async (): Promise<Backend | null> => engines.reference() }, ...engines.list]) {
-    it(`GAP insert-only / unique-violation error shape [${engine.name}]`, async (context) => {
+    it(`insert-only / unique-violation error shape [${engine.name}]`, async (context) => {
       const backend = await engine.open();
       if (!backend) return context.skip();
       try {
@@ -936,10 +942,9 @@ describe("cross-cutting gaps", () => {
         } catch (e) {
           error = e;
         }
-        const portable = ["reference", "SQLite"].includes(engine.name);
-        expect(createOnly).toBe(portable ? "ok" : "error: create() needs a backend with insert-only writes; this backend would overwrite on conflict.");
+        expect(createOnly).toBe("ok");
         expect(error).toBeDefined();
-        expect(error instanceof UniqueConstraintError).toBe(portable);
+        expect(error instanceof UniqueConstraintError).toBe(true);
         expect(isUniqueViolation(error)).toBe(true);
       } finally {
         (backend as Partial<{ close(): void }>).close?.();

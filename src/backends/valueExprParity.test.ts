@@ -43,7 +43,10 @@ const cases: Array<[string, Expression, string[]]> = [
   ["day of week is 1-7 starting Sunday", eq(dayOfWeek(field("ts")), 1), ["a"]],
   ["day of month part", eq(dayOfMonth(field("ts")), 25), ["c"]],
   ["hour part", eq(hour(field("ts")), 13), ["a"]],
-  ["date formatting", eq(dateToString(field("ts"), "%Y-%m-%d"), "2023-12-25"), ["c"]]
+  ["date formatting", eq(dateToString(field("ts"), "%Y-%m-%d"), "2023-12-25"), ["c"]],
+  // Zoned: c is 2023-12-26 00:59 in Berlin. SQLite has no IANA zones, so it evaluates these in memory.
+  ["zoned date part", eq(dayOfMonth(field("ts"), "Europe/Berlin"), 26), ["c"]],
+  ["zoned date formatting", eq(dateToString(field("ts"), "%Y-%m-%d", "Europe/Berlin"), "2023-12-26"), ["c"]]
 ];
 
 describe.each(backends)("value expressions on %s", (_name, make) => {
@@ -59,10 +62,3 @@ describe("empty boolean combinators (identity elements)", () => {
   });
 });
 
-describe("SQLite rejects IANA timezones it cannot express", () => {
-  it("throws for date parts and date formatting", async () => {
-    const make = backends[1]![1];
-    await expect(ids(make, eq(month(field("ts"), "Europe/Berlin"), 1))).rejects.toThrow(/timezone "Europe\/Berlin"/);
-    await expect(ids(make, eq(dateToString(field("ts"), "%Y", "Europe/Berlin"), "2024"))).rejects.toThrow(/strftime has no IANA/);
-  });
-});

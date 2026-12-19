@@ -17,16 +17,22 @@ for application-level gaps.
 - **Aggregation:** `$match` → `$group` with `$sum`/`$avg`/`$min`/`$max`/`$count` (facade, or native
   `groupBy`, which pushes down to SQL `GROUP BY`), plus `$sort`/`$skip`/`$limit`/`$count` stages:
   pushed onto the query before a `$group`, applied in memory after one.
-- **Pagination:** keyset/cursor (`page()`), skip/limit.
+- **Sorting:** by fields or computed values (`sort(lower(field("name")))`), with nulls placed first or last.
+  SQL orders by a value that is text or a number on every row; Mongo through an aggregation.
+- **Pagination:** keyset/cursor (`page()`, over nullable and computed keys too), skip/limit.
 - **Schema:** unique / compound / TTL / partial / text indexes, including indexes over dotted paths into
   `embedded()` (a `jsonb` expression index on Postgres, a functional key part on MySQL, a
-  `json_extract` index on SQLite), with unique ones enforced on every engine. Discriminated-union
+  `json_extract` index on SQLite), with unique ones enforced on every engine; and case-insensitive unique
+  keys over text (`caseInsensitive: true`, ASCII folding). Discriminated-union
   subdocuments are modeled with `embedded()`.
 - **Distinct counts:** `countDistinct`, pushed down as `COUNT(DISTINCT)` on SQL and `$addToSet` + size
   on Mongo.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")`, DST-aware on the
-  reference and Postgres/MySQL (which reduce date parts in memory) and pushed down on Mongo. SQLite
-  rejects a zoned part.
+  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo.
+- **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
+  `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
+  in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
+  engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 

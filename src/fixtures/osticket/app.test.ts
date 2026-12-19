@@ -30,7 +30,9 @@ import {
   isNull,
   isNotNull,
   startsWith,
-  includesText
+  includesText,
+  notExistsIn,
+  existsIn
 } from "../../expressions/builders.ts";
 import { field, add, sub, cond, cmp, allOf, anyOf, lit, type ValueExpr } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
@@ -181,20 +183,18 @@ ostCase(
   }
 );
 
-// GAP · Sequence::__next() runs `db_autocommit(false); SELECT … FOR UPDATE; next += increment; save` so
-// concurrent requests can never hand out the same number. The ORM has no row lock (`FOR UPDATE`) and no
-// atomic increment-and-return; a straight port (read next, write next+1) issues the same number to two
-// interleaved requests. Pinned below with a deterministic interleaving of two "requests" (two managers on
-// one store): the naive port duplicates; the workaround — compare-and-set with a conditional patch
-// `patch(uuid, { next }, { where: eq("next", seen) })` and retry — hands out distinct numbers on every
-// engine. Cost: a retry loop.
+// SUPPORTED · Sequence::__next() runs `db_autocommit(false); SELECT … FOR UPDATE; next += increment; save`
+// so concurrent requests can never hand out the same number. A straight port (read next, write next+1)
+// issues the same number to two interleaved requests — pinned with a deterministic interleaving of two
+// "requests" (two managers on one store). The increment-and-return `patch(uuid, { next: inc(increment) },
+// { returning: true })` is the port of the locked step: each request gets the `before.next` its own write
+// advanced from, so two concurrent requests get distinct numbers on every engine.
 // The two managers share one backend object, and so its change feed: when A commits, B's loaded (and not yet
-// edited) sequence takes A's `next` before B increments it, so the counter ends at 1002 rather than losing A's
-// increment. Both requests were still issued 1000. Between two real processes, which share no feed, B writes
-// 1001 over A's 1001 and A's increment is lost as well.
+// edited) sequence takes A's `next` before B increments it, so the naive counter ends at 1002 rather than
+// losing A's increment. Both requests were still issued 1000.
 ostCase(
-  "GAP Sequence::__next without SELECT … FOR UPDATE: naive port duplicates, compare-and-set recovers",
-  { naive: { a: 1000, b: 1000, stored: 1002 }, cas: { a: 1002, b: 1003, bAttempts: 2, stored: 1004 } },
+  "SUPPORTED Sequence::__next: naive port duplicates, increment-and-return doesn't",
+  { naive: { a: 1000, b: 1000, stored: 1002 }, returning: { issued: [1002, 1003], stored: 1004 } },
   async (backend) => {
     const a = await helpdesk(backend);
     const b = await open(backend); // a second PHP request on the same database
@@ -214,22 +214,15 @@ ostCase(
     await b.m.sequence.persist();
     naive.stored = (await read(a.m)).next;
 
-    // compare-and-set: request B's first attempt fails its guard and retries
-    const cas = async (m: OsticketModels, before?: () => Promise<void>) => {
-      for (let attempt = 1; attempt <= 5; attempt++) {
-        const seq = await fresh(m);
-        if (attempt === 1 && before) await before();
-        const won = await m.sequence.patch(seq.uuid, { next: seq.next + seq.increment }, { where: eq("next", seq.next) });
-        if (won) return { issued: seq.next, attempts: attempt };
-      }
-      return { issued: -1, attempts: 5 };
+    // increment-and-return: both requests at once
+    const next = async (m: OsticketModels) => {
+      const seq = await fresh(m);
+      return (await m.sequence.patch(seq.uuid, { next: inc(seq.increment) }, { returning: true }))!.before.next;
     };
-    let issuedA = 0;
-    const bResult = await cas(b.m, async () => {
-      issuedA = (await cas(a.m)).issued; // A completes a whole next() between B's read and B's write
-    });
-    return { naive, cas: { a: issuedA, b: bResult.issued, bAttempts: bResult.attempts, stored: (await fresh(b.m)).next } };
-  }
+    const issued = (await Promise.all([next(a.m), next(b.m)])).sort((x, y) => x - y);
+    return { naive, returning: { issued, stored: (await fresh(b.m)).next } };
+  },
+  { "Postgres (pg-mem)": "pg-mem has no row locks: two concurrent guarded updates both win (real Postgres locks the row)" }
 );
 
 // GAP · bigint(20) unsigned `sequence.next` (and `file.size`): the ORM's `integer()` is a JS number, so a
@@ -637,20 +630,18 @@ ostCase(
   }
 );
 
-// GAP · AttachmentFile::deleteOrphans(): "files where attachments__object_id__isnull AND ft = 'T' AND
-// created < NOW() - INTERVAL 1 DAY", then delete each. Missing: an anti-join (LEFT JOIN … IS NULL / NOT
-// EXISTS). Workaround pinned: read every referenced file id from ost_attachment, then `notInList` — the list
-// grows with the attachment table — and remove the orphans one by one. The logo (ft 'L') and the fresh upload (< 1 day) survive.
+// SUPPORTED · AttachmentFile::deleteOrphans(): "files where attachments__object_id__isnull AND ft = 'T' AND
+// created < NOW() - INTERVAL 1 DAY", then delete each — the anti-join `notExistsIn("ost_attachment", { id:
+// "file_id" })`, and `removeWhere` for the delete. The logo (ft 'L') and the fresh upload (< 1 day) survive.
 ostCase(
-  "GAP AttachmentFile::deleteOrphans — anti-join via notInList(all referenced ids) + remove each",
-  { orphans: [4], remaining: [1, 2, 3, 5, 6] },
+  "SUPPORTED AttachmentFile::deleteOrphans — anti-join (notExistsIn) + removeWhere",
+  { orphans: [4], removed: 1, remaining: [1, 2, 3, 5, 6] },
   async (backend) => {
     const { m } = await helpdesk(backend);
-    const referenced = [...new Set(ids(await m.attachment.all().select({ file_id: true }), "file_id"))];
-    const orphans = await m.file.all().filter(and(notInList("id", referenced), eq("ft", "T"), lt("created", NOW - 86_400_000))).list();
-    for (const f of orphans) m.file.remove(f);
-    await m.file.persist();
-    return { orphans: sortedIds(orphans, "id"), remaining: sortedIds(await m.file.all().list(), "id") };
+    const orphaned = and(notExistsIn("ost_attachment", { id: "file_id" }), eq("ft", "T"), lt("created", NOW - 86_400_000));
+    const orphans = await m.file.all().filter(orphaned).list();
+    const removed = await m.file.removeWhere(orphaned);
+    return { orphans: sortedIds(orphans, "id"), removed, remaining: sortedIds(await m.file.all().list(), "id") };
   }
 );
 
@@ -913,23 +904,25 @@ ostCase(
   }
 );
 
-// GAP · A soft-deleted form must still render the answers already stored against it: DynamicFormEntry's
+// SUPPORTED · A soft-deleted form must still render the answers already stored against it: DynamicFormEntry's
 // 'form' join loads the deleted form (osTicket only excludes deleted forms from *listings*), so an old
-// ticket keeps showing its "Hardware Details". The ORM hides soft-deleted rows from `get()`, `getMany()`
-// and relation loading with no per-call opt-out (`includeDeleted()` exists only on a query collection),
-// so the entry's `form` relation comes back null. Workaround pinned: re-read the form with
-// `all().includeDeleted().filter(eq("id", …))` for every entry whose relation is null.
+// ticket keeps showing its "Hardware Details". A relation declared `includeDeleted: true` resolves the deleted
+// form, `get(uuid, { includeDeleted: true })` reads it, and a plain `get()` still hides it.
 ostCase(
-  "GAP soft-deleted form behind an existing entry: get()/relation return null, includeDeleted() query works",
-  { relation: null, get: null, viaQuery: [3, "Hardware Details"] },
+  "SUPPORTED soft-deleted form behind an existing entry: an includeDeleted relation and get({ includeDeleted })",
+  { relation: [3, "Hardware Details", true], get: null, getDeleted: [3, "Hardware Details"] },
   async (backend) => {
     const { m } = await helpdesk(backend);
     m.form.remove((await m.form.all().filter(eq("id", 3)).list())[0]!);
     await m.form.persist();
     const fresh = await open(backend);
     const [entry] = await fresh.m.formEntry.all().filter(eq("id", 3)).list();
-    const [viaQuery] = await fresh.m.form.all().includeDeleted().filter(eq("id", entry!.form_id)).list();
-    return { relation: entry!.form, get: await fresh.m.form.get("f:3"), viaQuery: [viaQuery!.id, viaQuery!.title] };
+    const deleted = await fresh.m.form.get("f:3", { includeDeleted: true });
+    return {
+      relation: entry!.form ? [entry!.form.id, entry!.form.title, entry!.form.deleted_at != null] : null,
+      get: await fresh.m.form.get("f:3"),
+      getDeleted: deleted ? [deleted.id, deleted.title] : null
+    };
   }
 );
 

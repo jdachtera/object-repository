@@ -14,7 +14,7 @@
  * `BackendJournal` writes reserved models through the plain `Backend` seam, so it works on every store
  * including the schemaless ones; on SQL the reserved models are ordinary columnar tables.
  */
-import type { Backend } from "../core/Backend.ts";
+import type { Backend, FieldSpec } from "../core/Backend.ts";
 import { isLeasing, isModelProbing, isSchemaAware } from "../core/Backend.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 import { everything, pageByUuid } from "./paging.ts";
@@ -225,7 +225,7 @@ export class BackendJournal implements MigrationJournal {
 }
 
 /** Column layout for the reserved models, so a columnar backend builds real columns for them too. */
-const LOG_FIELDS = [
+export const LOG_FIELDS: FieldSpec[] = [
   { name: "name", type: "text" },
   { name: "phase", type: "text" },
   { name: "status", type: "text" },
@@ -236,7 +236,7 @@ const LOG_FIELDS = [
   { name: "appliedAt", type: "integer" }
 ];
 
-const STATE_FIELDS = [
+export const STATE_FIELDS: FieldSpec[] = [
   { name: "schemaVersion", type: "integer" },
   { name: "minSupportedSchemaVersion", type: "integer" },
   // The migration lease shares this reserved model — see `acquireLock`.
