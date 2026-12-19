@@ -167,6 +167,21 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- D1: `patch`/`patchWhere` read the record and then wrote it in a separate `batch()`, so two concurrent
+  writers lost an `inc`, and a guard (a spend cap, a `ver` claim) could let both through. A patch of
+  `set`/`unset`/`inc`/`mul` on columns is now one `UPDATE … RETURNING`. Any other patch is a
+  compare-and-set: the write matches the columns as read, and is tried again when another write got in
+  between.
+- D1: `create()` looked for the uuid before inserting it, so a racing insert was dropped without an error
+  (`onConflict: "fail"`) or reported as inserted (`"ignore"`). The conflict now comes from the `INSERT`
+  itself: a plain `INSERT` that throws `UniqueConstraintError`, or `ON CONFLICT DO NOTHING RETURNING uuid`.
+- SQLite/D1 with `ensureSchema: false`: no longer asks the database about every model's columns (looking
+  for an rc.3 blob table) the first time it is used, once per backend. On D1, where a backend is built
+  per request, that was one extra query per model per request. A blob table is still refused: when a
+  row of it is read, or a write to it fails.
+- SQL: a backend that was never told a model's fields (no `registerModel`, a bare `D1Backend`) read only
+  `uuid` and `_extra`. It now reads the stored columns as they are.
+
 - Keyset `page()` over a key that can be null: a descending key lost the records without a value, and
   a page after one of them seeked past the rest.
 - SQL: a field's column wins over a stale copy of it in `_extra`, and `addField` on a model the backend
