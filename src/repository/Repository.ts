@@ -5,7 +5,7 @@ import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec,
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
-import { isValueExpr } from "../expressions/values.ts";
+import { isValueExpr, parseValue } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
@@ -1311,6 +1311,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   async runQuery(plan: QueryPlan, options?: ReadOptions): Promise<InferModel<P>[]> {
     this.guardOrder(plan.order);
+    if (plan.order.some((key) => key.expr && hasRelatedAggregate(key.expr))) {
+      // Sorted by another model's aggregate: resolved per query, so never result-cached.
+      const resolved = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) };
+      const pre = await this.preprocessWhere(resolved.where);
+      return this.execute(substitutePlan({ ...resolved, where: pre.node }, this.mirrors));
+    }
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const pre = await this.preprocessWhere(plan.where);
     if (pre.rewritten) {
@@ -1336,7 +1342,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   async runQueryUuids(plan: QueryPlan, options?: ReadOptions): Promise<Uuid[]> {
     this.guardOrder(plan.order);
-    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) };
     return this.backend.queryUuids(await this.effectivePlan(plan), this.ctx);
   }
 
@@ -1491,7 +1497,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   // the instances aren't put in the identity map there's no partial-load cache pollution.
 
   async runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions): Promise<unknown[]> {
-    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) };
     const effective = await this.effectivePlan(plan);
     // The projection is derived from the selection here, *after* `effectivePlan` substituted, so it
     // has to be mapped through the mirror too — otherwise a windowed field would be projected under
@@ -1677,6 +1683,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         return folded ? { node: folded, rewritten: true } : { node, rewritten: false };
       }
       case "expr": {
+        if (hasRelatedAggregate(node)) {
+          const resolved: ExpressionNode = { ...node, left: await this.resolveValue(node.left), right: await this.resolveValue(node.right) };
+          return { node: (await this.preprocessWhere(resolved)).node, rewritten: true };
+        }
         // A comparison between value expressions whose sides have different fixed JSON types.
         const folded = foldMistypedExpr(node, this.properties);
         return folded !== node ? { node: folded, rewritten: true } : { node, rewritten: false };
@@ -1687,14 +1697,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (!children.some((child) => child.rewritten)) return { node, rewritten: false };
         return { node: { type: node.type, expressions: children.map((child) => child.node) }, rewritten: true };
       }
-      case "related": {
-        // A semi-join: this field's value among the other model's (`relatedValues`).
-        const values = await this.relatedValues(node);
-        return { node: { type: "in", property: node.local, values }, rewritten: true };
-      }
+      case "related":
+        // A semi-join: this field's value among the other model's (`relatedFilter`).
+        return { node: await this.relatedFilter(node, false), rewritten: true };
       case "not": {
         // The anti-join: `nin`, which a record without the field matches (no record names a missing value).
-        if (node.expression.type === "related") return { node: { type: "nin", property: node.expression.local, values: await this.relatedValues(node.expression) }, rewritten: true };
+        if (node.expression.type === "related") return { node: await this.relatedFilter(node.expression, true), rewritten: true };
         const inner = await this.preprocessWhere(node.expression);
         return inner.rewritten
           ? { node: { type: "not", expression: inner.node }, rewritten: true }
@@ -1726,6 +1734,88 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * An `existsIn` (or, `negated`, a `notExistsIn`) as a filter on this model's own fields. Without
+   * `outer(…)` in its filter: an `in`/`nin` over the other model's values (`relatedValues`). With it, the
+   * conjuncts that don't read `outer` narrow the other model's rows, and each row puts its values into the
+   * ones that do — leaving a comparison over this model's fields — under a match of this record's key:
+   * `or` over the rows (`not(or(…))` for the anti-join).
+   */
+  private async relatedFilter(node: Extract<ExpressionNode, { type: "related" }>, negated: boolean): Promise<ExpressionNode> {
+    const conjuncts = node.where.type === "and" ? node.where.expressions : [node.where];
+    const correlated = conjuncts.filter(readsOuter);
+    if (correlated.length === 0) {
+      return { type: negated ? "nin" : "in", property: node.local, values: await this.relatedValues(node) };
+    }
+    // Refused up front, whether or not the other model has rows to put in.
+    for (const conjunct of correlated) correlate(conjunct, {}, node.model);
+    const target = this.relatedTarget(node.model, node.local);
+    const plain = conjuncts.filter((conjunct) => !readsOuter(conjunct));
+    const fields = [node.remote, ...new Set(correlated.flatMap(innerPaths))];
+    const rows = await target.storedRows(plain.length ? { type: "and", expressions: plain } : { type: "all" }, fields);
+    const branches = new Map<string, ExpressionNode>();
+    for (const row of rows) {
+      const raw = getPath(row, node.remote);
+      const keys = (Array.isArray(raw) ? raw : [raw]).filter((key): key is JsonValue => key !== undefined && key !== null);
+      if (keys.length === 0) continue;
+      const key: ExpressionNode = keys.length === 1 ? { type: "compare", property: node.local, comparator: "=", value: keys[0]! } : { type: "in", property: node.local, values: keys };
+      const branch: ExpressionNode = { type: "and", expressions: [key, ...correlated.map((conjunct) => correlate(conjunct, row, node.model))] };
+      branches.set(JSON.stringify(branch), branch);
+    }
+    const matched: ExpressionNode = branches.size ? { type: "or", expressions: [...branches.values()] } : { type: "in", property: "uuid", values: [] };
+    return (await this.preprocessWhere(negated ? { type: "not", expression: matched } : matched)).node;
+  }
+
+  /** The repository of `model`, for a join from this model's `local` field. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private relatedTarget(model: string, local: string): Repository<any> {
+    if (this.computedFields.has(local.split(".")[0]!)) throw new Error(`Cannot join "${this.modelName}" on computed field "${local}" — it is not stored.`);
+    const target = this.resolve(model);
+    if (!target) throw new Error(`A join from "${this.modelName}" to "${model}": no model named "${model}" is defined on this manager.`);
+    return target;
+  }
+
+  /**
+   * `node` with every aggregate of another model (`relatedCount`, …) replaced by a `switch` over this
+   * model's field: one branch per value that the other model's records reference, its aggregate there,
+   * otherwise 0 (count, sum) or null (min, max). The aggregates are reduced as the reference reduces them
+   * (`reduceAggregatePlan`), over the other model's live records read through its repository.
+   */
+  private async resolveValue(node: ValueNode): Promise<ValueNode> {
+    if (node.type === "relatedAggregate") {
+      const target = this.relatedTarget(node.model, node.local);
+      const fields = [node.remote, ...(node.value ? valueNodePaths(node.value) : [])];
+      const rows = (await target.storedRows(node.where, fields)).flatMap((row) => {
+        const raw = getPath(row, node.remote);
+        return Array.isArray(raw) ? raw.map((key) => ({ ...row, [RELATED_KEY]: key })) : [{ ...row, [RELATED_KEY]: raw ?? null }];
+      });
+      const groups = reduceAggregatePlan(
+        { model: node.model, where: { type: "all" }, groupBy: [{ type: "field", path: RELATED_KEY }], aggregates: [{ name: "v", op: node.op, value: node.value }] },
+        rows as JsonObject[]
+      );
+      const none: JsonValue = node.op === "count" || node.op === "sum" ? 0 : null;
+      const branches = groups
+        .filter((group) => group.key[0] !== null && group.key[0] !== undefined)
+        .map((group) => ({
+          when: { type: "vcompare" as const, op: "=" as const, left: { type: "field" as const, path: node.local }, right: { type: "lit" as const, value: group.key[0]! } },
+          then: { type: "lit" as const, value: (node.op === "min" || node.op === "max") && !groupHasValues(rows, group.key[0]!, node.value) ? null : (group.values.v as JsonValue) }
+        }));
+      return branches.length ? { type: "switch", branches, otherwise: { type: "lit", value: none } } : { type: "lit", value: none };
+    }
+    if (!JSON.stringify(node).includes('"relatedAggregate"')) return node;
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (Array.isArray(value)) out[key] = await Promise.all(value.map((item) => (isValueNodeLike(item) ? this.resolveValue(item as ValueNode) : resolveBranch(this, item))));
+      else out[key] = isValueNodeLike(value) ? await this.resolveValue(value as ValueNode) : value;
+    }
+    return out as ValueNode;
+  }
+
+  /** `order` with every related aggregate in a sort key's expression resolved (`resolveValue`). */
+  private async resolveOrder(order: readonly SortKey[]): Promise<SortKey[]> {
+    return Promise.all(order.map(async (key) => (key.expr && hasRelatedAggregate(key.expr) ? { ...key, expr: await this.resolveValue(key.expr) } : key)));
+  }
+
+  /**
    * The values of `node.remote` over the records of `node.model` that match `node.where`, read through
    * that model's repository (its soft-delete filter, renamed fields and the backend's every layer apply),
    * in stored form, without duplicates — an array's elements each. `local` is held to this model.
@@ -1737,15 +1827,33 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return target.storedValues(node.where, node.remote);
   }
 
+  /**
+   * This model's live records matching `where`, in stored form, with only `fields` (and `uuid`) read —
+   * the other side of a join (`relatedFilter`, `resolveValue`).
+   */
+  private async storedRows(where: ExpressionNode, fields: readonly string[]): Promise<JsonObject[]> {
+    for (const field of fields) {
+      if (this.computedFields.has(field.split(".")[0]!)) throw new Error(`Cannot join on "${this.modelName}.${field}": a computed field is not stored.`);
+    }
+    const pre = await this.preprocessWhere(where);
+    const project = [...new Set(fields.map((field) => this.mirrors.get(field.split(".")[0]!) ?? field.split(".")[0]!))];
+    const plan: QueryPlan = { model: this.modelName, where: substituteNode(this.liveWhere(pre.node), this.mirrors), order: [], paging: { start: 0 }, project };
+    const rows = await this.backend.query(plan, this.ctx);
+    if (this.mirrors.size === 0) return rows;
+    // Read a renamed field under the name the model declares.
+    return rows.map((row) => {
+      const out: JsonObject = { ...row };
+      for (const [canonical, legacy] of this.mirrors) if (legacy in row) out[canonical] = row[legacy]!;
+      return out;
+    });
+  }
+
   /** The distinct stored values of `field` over this model's live records matching `where` (see `relatedValues`). */
   private async storedValues(where: ExpressionNode, field: string): Promise<JsonValue[]> {
-    if (this.computedFields.has(field.split(".")[0]!)) throw new Error(`Cannot join on "${this.modelName}.${field}": a computed field is not stored.`);
-    const pre = await this.preprocessWhere(where);
-    const plan: QueryPlan = { model: this.modelName, where: substituteNode(this.liveWhere(pre.node), this.mirrors), order: [], paging: { start: 0 }, project: [this.mirrors.get(field) ?? field] };
-    const rows = await this.backend.query(plan, this.ctx);
+    const rows = await this.storedRows(where, [field]);
     const seen = new Map<string, JsonValue>();
     for (const row of rows) {
-      const value = getPath(row, this.mirrors.get(field) ?? field);
+      const value = getPath(row, field);
       for (const item of Array.isArray(value) ? value : [value]) {
         if (item === undefined || item === null) continue;
         seen.set(JSON.stringify(item), item as JsonValue);
@@ -2656,4 +2764,94 @@ function groupUuids(batch: ReadonlyArray<{ model: string; uuid: Uuid }>): Map<st
     groups.set(model, uuids);
   }
   return groups;
+}
+
+/** The key a related aggregate groups the other model's rows by (`resolveValue`). */
+const RELATED_KEY = "\u0000related";
+
+/** Whether a node (a value or a comparison of values) holds an aggregate of another model. */
+function hasRelatedAggregate(node: ValueNode | ExpressionNode): boolean {
+  return JSON.stringify(node).includes('"type":"relatedAggregate"');
+}
+
+/** Whether a filter reads a field of the outer record (`outer(…)`). */
+function readsOuter(node: ExpressionNode): boolean {
+  return JSON.stringify(node).includes('"type":"outer"');
+}
+
+/** The fields of the other model a correlated conjunct reads (`field(…)`, not `outer(…)`). */
+function innerPaths(node: ExpressionNode): string[] {
+  const paths: string[] = [];
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) value.forEach(walk);
+    else if (value !== null && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      if (record.type === "lit") return;
+      if (record.type === "field" && typeof record.path === "string") paths.push(record.path);
+      else Object.values(record).forEach(walk);
+    }
+  };
+  walk(node);
+  return paths;
+}
+
+/**
+ * A correlated conjunct of an `existsIn` filter with one of the other model's rows put in: its fields
+ * become that row's values, and `outer(…)` this model's fields. Only comparisons of value expressions
+ * (and `and`/`or`/`not` of them) can read `outer`.
+ */
+function correlate(node: ExpressionNode, row: JsonObject, model: string): ExpressionNode {
+  const value = (v: ValueNode): ValueNode => {
+    if (v.type === "field") return { type: "lit", value: getPath(row, v.path) ?? null };
+    if (v.type === "outer") return { type: "field", path: v.path };
+    if (v.type === "lit") return v;
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(v)) {
+      if (Array.isArray(item)) out[key] = item.map((x) => (isValueNodeLike(x) ? value(x as ValueNode) : mapBranch(x, value)));
+      else out[key] = isValueNodeLike(item) ? value(item as ValueNode) : item;
+    }
+    return out as ValueNode;
+  };
+  switch (node.type) {
+    case "expr":
+      return { ...node, left: value(node.left), right: value(node.right) };
+    case "and":
+    case "or":
+      return { type: node.type, expressions: node.expressions.map((child) => correlate(child, row, model)) };
+    case "not":
+      return { type: "not", expression: correlate(node.expression, row, model) };
+    default:
+      throw new Error(
+        `existsIn("${model}"): a condition that reads outer(…) can only compare value expressions (compare(field(…), "<", outer(…))); ` +
+          `put a condition on "${model}" alone in a separate conjunct of the filter.`
+      );
+  }
+}
+
+/** Whether `value` is a serialized value node (an object with a `type`). */
+function isValueNodeLike(value: unknown): boolean {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && typeof (value as { type?: unknown }).type === "string";
+}
+
+/** A `switch` branch (`{ when, then }`) with `map` applied to its value nodes. */
+function mapBranch(item: unknown, map: (v: ValueNode) => ValueNode): unknown {
+  if (item === null || typeof item !== "object") return item;
+  return Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([key, v]) => [key, isValueNodeLike(v) ? map(v as ValueNode) : v]));
+}
+
+/** `resolveValue` over a `switch` branch's value nodes. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function resolveBranch(repository: any, item: unknown): Promise<unknown> {
+  if (item === null || typeof item !== "object") return item;
+  const entries = await Promise.all(
+    Object.entries(item as Record<string, unknown>).map(async ([key, v]) => [key, isValueNodeLike(v) ? await repository.resolveValue(v) : v] as const)
+  );
+  return Object.fromEntries(entries);
+}
+
+/** Whether any row grouped under `key` has a value for a min/max (`resolveValue`: none reads as null). */
+function groupHasValues(rows: ReadonlyArray<Record<string, unknown>>, key: JsonValue, value: ValueNode | undefined): boolean {
+  if (!value) return true;
+  const expr = parseValue(value);
+  return rows.some((row) => sameValue(row[RELATED_KEY] as JsonValue, key) && typeof expr.evaluate(row as JsonObject) === "number");
 }

@@ -191,6 +191,10 @@ export class QueryCollection<T> {
   async page(options: { limit: number; after?: string | null }): Promise<Page<T>> {
     const { limit } = options;
     if (!Number.isInteger(limit) || limit <= 0) throw new Error("page(): `limit` must be a positive integer");
+    if (this.order.some((key) => key.expr && JSON.stringify(key.expr).includes('"type":"relatedAggregate"'))) {
+      // The cursor would hold another model's aggregate, which moves as that model is written.
+      throw new Error("page(): keyset paging can't follow a sort by another model's aggregate (relatedCount, …); use offset paging (`.slice(start, end)`), or sort by a stored counter.");
+    }
 
     // Effective order = the declared keys plus a uuid tiebreaker, so the traversal is deterministic.
     const keys: SortKey[] = [...this.order, { property: "uuid", descending: false }];
@@ -362,10 +366,11 @@ export class QueryCollection<T> {
    */
   async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
     key: K,
-    build: (aggregators: Aggregators<T>) => A
+    build: (aggregators: Aggregators<T>) => A,
+    options?: GroupOptions
   ): Promise<Array<{ key: GroupKey<T[K]> } & AggregateResults<A>>> {
     const groups = await this.groupByKeys([field(String(key))], build);
-    return groups.map(({ key: keyValues, values }) => ({ key: keyValues[0] as GroupKey<T[K]>, ...values }));
+    return having(groups.map(({ key: keyValues, values }) => ({ key: keyValues[0] as GroupKey<T[K]>, ...values })), options);
   }
 
   /**
@@ -377,10 +382,11 @@ export class QueryCollection<T> {
    */
   async groupByExpr<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
     keyExpr: ValueExpr,
-    build: (aggregators: Aggregators<T>) => A
+    build: (aggregators: Aggregators<T>) => A,
+    options?: GroupOptions
   ): Promise<Array<{ key: JsonValue | Date } & AggregateResults<A>>> {
     const groups = await this.groupByKeys([keyExpr], build);
-    return groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue | Date, ...values }));
+    return having(groups.map(({ key, values }) => ({ key: (key[0] ?? null) as JsonValue | Date, ...values })), options);
   }
 
   /**
@@ -390,10 +396,11 @@ export class QueryCollection<T> {
    */
   async groupByMany<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
     keys: ValueExpr[],
-    build: (aggregators: Aggregators<T>) => A
+    build: (aggregators: Aggregators<T>) => A,
+    options?: GroupOptions
   ): Promise<Array<{ key: Array<JsonValue | Date> } & AggregateResults<A>>> {
     const groups = await this.groupByKeys(keys, build);
-    return groups.map(({ key, values }) => ({ key: key as Array<JsonValue | Date>, ...values }));
+    return having(groups.map(({ key, values }) => ({ key: key as Array<JsonValue | Date>, ...values })), options);
   }
 
   /**
@@ -499,6 +506,28 @@ function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Ex
     return or(strict, and(tie, build(i + 1)));
   };
   return build(0);
+}
+
+/**
+ * Options of `groupBy`/`groupByExpr`/`groupByMany`. `having` keeps the groups it matches, as SQL's `HAVING`:
+ * a filter over the aggregates by their names (and the group's `key`) —
+ * `groupBy("author", (a) => ({ n: a.count() }), { having: gte("n", 3) })`.
+ */
+export interface GroupOptions {
+  having?: Expression;
+}
+
+/** The groups `options.having` matches (all without one). */
+function having<G extends Record<string, unknown>>(groups: G[], options: GroupOptions | undefined): G[] {
+  const filter = options?.having;
+  if (!filter) return groups;
+  return groups.filter((group) => {
+    // Matched as JSON: a bigint aggregate as a number (precise to 2^53), a Date key as epoch ms.
+    const row = Object.fromEntries(
+      Object.entries(group).map(([name, value]) => [name, typeof value === "bigint" ? Number(value) : value instanceof Date ? value.getTime() : value])
+    );
+    return filter.match(row as JsonObject);
+  });
 }
 
 /** The name of the companion aggregate of the `i`th spec entry (`aggregatePlan`). */

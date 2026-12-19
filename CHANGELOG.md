@@ -19,6 +19,16 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- Correlated `existsIn`: the other model's filter can compare its fields with this record's, `outer(path)` —
+  `existsIn("reads", { id: "topicId" }, compare(field("lastRead"), "<", outer("highest")))`. The
+  conditions that don't read `outer` narrow the other model's rows; each row's values go into the ones
+  that do, under a match of the key (`or` over the rows; `not(or(…))` for `notExistsIn`).
+- `relatedCount(model, { on, where })`, `relatedSum`/`relatedMin`/`relatedMax(model, value, { on, where })`:
+  another model's aggregate per record, to sort or filter by. The repository reduces it per key (through
+  that model's repository) and replaces it with a `switch` over this field, so sorting and offset paging
+  stay in the store. Keyset `page()` over one is refused (the cursor would move as the other model does).
+- `groupBy`/`groupByExpr`/`groupByMany` take `{ having }`: a filter over the aggregates by name and the
+  group's `key`.
 - Semi- and anti-joins: `existsIn(model, { thisField: otherField }, where?)` and `notExistsIn(…)` filters —
   records for which some (no) record of another model matches `where` and holds this record's value (an
   array field by element). The repository runs the inner query through that model's repository, so its

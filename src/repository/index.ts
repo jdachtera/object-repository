@@ -8,7 +8,7 @@ export { RepositoryManager } from "./RepositoryManager.ts";
 export { Sequence, SEQUENCE_MODEL, type SequenceOptions } from "./sequence.ts";
 export { PatchContentionError } from "./returning.ts";
 export type { RepositoryManagerOptions, DefineConfig, TransactionScope } from "./RepositoryManager.ts";
-export { QueryCollection } from "./QueryCollection.ts";
+export { QueryCollection, type GroupOptions } from "./QueryCollection.ts";
 export type { Queryable, Page, ReadOptions, GroupKey, GroupedRow } from "./QueryCollection.ts";
 export { liveQuery } from "./liveQuery.ts";
 export type { LiveQuery, LiveState } from "./liveQuery.ts";

@@ -124,6 +124,9 @@ await users.all().aggregate((a) => ({ total: a.count(), avgAge: a.avg("age") }))
 await users.all().aggregate((a) => ({ oldest: a.max("age", { ifEmpty: null }) })); // null, not 0, over no rows
 await topics.all().filter(hasFlags("flags", ACTIVE | PUBLIC)).list();            // bitAnd/bitOr/bitXor too
 await files.all().filter(notExistsIn("attachments", { id: "fileId" })).list();     // anti-join; existsIn: semi-join
+await topics.all().filter(existsIn("reads", { id: "topicId" }, compare(field("lastRead"), "<", outer("highest")))).list(); // correlated
+await tags.all().sort(relatedCount("postsTags", { on: { uuid: "tagId" } }), { descending: true }).slice(0, 20).list();
+await posts.all().groupBy("authorId", (a) => ({ n: a.count() }), { having: gte("n", 3) });
 await users.all().groupBy("city", (a) => ({ n: a.count(), names: a.countDistinct("name") }));
 await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() }));
 await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ n: w.rowNumber() }));
