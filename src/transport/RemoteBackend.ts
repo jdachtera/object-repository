@@ -11,6 +11,7 @@ import type {
   PatchOp,
   PatchingBackend,
   PersistResult,
+  UpsertingBackend,
   PersistedChange,
   Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
@@ -83,9 +84,20 @@ export class RemoteBackend implements Backend {
    */
   patchMany?: MultiPatchingBackend["patchMany"];
   patch?: PatchingBackend["patch"];
+  /**
+   * Set when the server upserts (its handshake lists `upsert`): `Repository.upsert` is then one
+   * request, which the server runs as a patch or else an insert-only insert, so racing clients on a
+   * unique key end with one record, updated by each.
+   */
+  upsert?: UpsertingBackend["upsert"];
 
   /** Take up the optional methods the server says it answers. */
   private serve(methods: unknown[]): void {
+    if (methods.includes("upsert")) {
+      this.upsert = async (model, where, set, setOnInsert, ctx) => {
+        await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx);
+      };
+    } else delete this.upsert;
     if (!methods.includes("patchMany")) {
       delete this.patchMany;
       delete this.patch;
@@ -97,11 +109,16 @@ export class RemoteBackend implements Backend {
     };
   }
 
-  private async remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  private remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    return this.remoteWrite("patchMany", { model, where, ops }, ctx);
+  }
+
+  /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
+  private async remoteWrite(method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context): Promise<number> {
     this.persisting++;
     let response: WireResponse;
     try {
-      response = await this.send({ method: "patchMany", params: { model, where, ops } }, ctx);
+      response = await this.send({ method, params }, ctx);
     } finally {
       this.persisting--;
     }

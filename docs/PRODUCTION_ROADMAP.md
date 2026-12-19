@@ -28,7 +28,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - Sync and transport: HTTP (a Node listener, or a `fetch` handler for Workers, Deno and Bun),
   WebSocket and byte-stream (NDJSON) transports, a Durable Object host, `RemoteBackend`, offline-first
   `SyncBackend` with server-pushed sync (`watch`), row- and field-level policy, `liveQuery`, the
-  command plane.
+  command plane. `patch`, `patchWhere` and `upsert` are one request each, listed in the handshake and
+  run on the server as checked compare-and-sets (windowed queries stay on the client: they return the
+  same rows a query does, so pushing them down would move nothing less).
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
 - Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
   tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
@@ -41,9 +43,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       WebSocket, a heartbeat) and call `onReconnect`, but a `BackendAdapter` feed does not replay the
       changes made while it was down: that needs a server-side change log a client can resume from by
       cursor. (Sync already resumes: `SyncBackend.watch` pulls from its changelog cursor on reconnect.)
-- [ ] **Wire protocol completeness (S–M).** `patch`/`patchWhere` are one request (`patchMany`, listed
-      in the handshake and run on the server as a checked compare-and-set). `upsert` and windowed
-      queries are still not wire operations: over a transport they read on the client.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
       (several processes need a shared sequence), and the changelog is never compacted.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for

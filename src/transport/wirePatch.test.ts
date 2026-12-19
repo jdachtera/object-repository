@@ -148,3 +148,53 @@ describe("patch over a transport", () => {
     expect((await repo.all().list()).find((row) => row.uuid === "a")!.n).toBe(3);
   });
 });
+
+describe("upsert over a transport", () => {
+  const people = { email: text({ unique: true }), name: text(), visits: integer({ default: 0 }), owner: text() };
+
+  async function upsertSetup(store: Backend, options: { handshake?: boolean; wrap?: (backend: Backend) => Backend } = {}) {
+    const server = new RepositoryManager({ backend: store });
+    const stored = server.define({ name: "person", properties: people });
+    await server.ready();
+    const adapter = new BackendAdapter({ backend: options.wrap ? options.wrap(store) : store, models: server });
+    const client = async (ctx: Context = SYSTEM_CONTEXT) => {
+      const remote = new RemoteBackend(new InProcessTransport(adapter), store.capabilities);
+      const orm = new RepositoryManager({ backend: remote, context: ctx });
+      const repo = orm.define({ name: "person", properties: people });
+      if (options.handshake !== false) await remote.handshake(orm.fingerprint(), ctx);
+      return { repo, remote };
+    };
+    return { stored, client };
+  }
+
+  async function racingUpserts(store: Backend, handshake = true) {
+    const { stored, client } = await upsertSetup(store, { handshake });
+    const clients = await Promise.all(Array.from({ length: 20 }, () => client()));
+    const outcomes = await Promise.allSettled(clients.map(({ repo }, i) => repo.upsert(eq("email", "x@y"), { set: { name: `n${i}` }, setOnInsert: { owner: "ann" } })));
+    const rows = await stored.all().list();
+    return { failed: outcomes.filter((outcome) => outcome.status === "rejected").length, records: rows.length, owner: rows[0]?.owner };
+  }
+
+  it("racing clients on a unique key end with one record, none of them refused", async () => {
+    expect(await racingUpserts(new InMemoryBackend())).toEqual({ failed: 0, records: 1, owner: "ann" });
+    expect(await racingUpserts(new SQLiteBackend(new DatabaseSync(":memory:")))).toEqual({ failed: 0, records: 1, owner: "ann" });
+  });
+
+  it("is listed in the handshake, and checked against the server's model", async () => {
+    const { client } = await upsertSetup(new InMemoryBackend());
+    const { remote } = await client();
+    expect(typeof remote.upsert).toBe("function");
+    await expect(remote.upsert!("person", { type: "all" }, { visits: "many" }, { uuid: "p1", email: "a@b" }, SYSTEM_CONTEXT)).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it("under a policy: a key held by a record the caller can't see is a conflict, not an overwrite", async () => {
+    const policy = { read: (_model: string, ctx: Context) => eq("owner", ctx.identity?.id ?? "-"), write: (_model: string, record: Record<string, unknown>, ctx: Context) => record.owner === ctx.identity?.id };
+    const { stored, client } = await upsertSetup(new InMemoryBackend(), { wrap: (store) => new PolicyBackend(store, policy) });
+    await stored.create({ uuid: "bobs", email: "bob@x", name: "Bob", owner: "bob" });
+    const ann = (await client({ identity: { id: "ann" } })).repo;
+    await expect(ann.upsert(eq("email", "bob@x"), { set: { name: "mine" }, setOnInsert: { owner: "ann" } })).rejects.toThrow(/unique|Unique/);
+    expect((await stored.get("bobs"))!.name).toBe("Bob");
+    const mine = await ann.upsert(eq("email", "ann@x"), { set: { name: "Ann" }, setOnInsert: { owner: "ann" } });
+    expect(mine).toMatchObject({ email: "ann@x", name: "Ann", owner: "ann" });
+  });
+});
