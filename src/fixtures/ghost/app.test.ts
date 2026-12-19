@@ -27,8 +27,10 @@ import {
   notInList,
   isNull,
   isNotNull,
-  includesText
+  includesText,
+  existsIn
 } from "../../expressions/builders.ts";
+import { relatedCount } from "../../expressions/values.ts";
 import { unset } from "../../repository/patch.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { defineGhostModels, objectId, objectIds, type GhostModels, type Post, type Member } from "./models.ts";
@@ -341,29 +343,31 @@ ghCase(
   }
 );
 
-// GAP · Tag.countRelations().posts: `count__posts` = COUNT(DISTINCT posts.id) over posts ⋈ posts_tags (public
-// context: type post + status published) — SUPPORTED as a semi-join + `groupBy("tag_id", countDistinct)`.
-// The GAP is the Tags API `order=count.posts DESC`: ordering one table by an aggregate of another (a join or
-// correlated subquery in ORDER BY). Workaround pinned: compute the counts, sort in the app (tie → name), so
-// the tag list can't be paged in the database.
+// SUPPORTED · Tag.countRelations().posts: `count__posts` = COUNT(DISTINCT posts.id) over posts ⋈ posts_tags (public
+// context: type post + status published) — a semi-join + `groupBy("tag_id", countDistinct)` for the numbers.
+// The Tags API's `order=count.posts DESC` orders one table by an aggregate of another: `sort(relatedCount(
+// "gh_posts_tags", { on: { uuid: "tag_id" }, where }))`, the public context a nested semi-join on the posts.
+// The sort (tie → name) and offset paging run in the store.
 ghCase(
-  "GAP tags browse order=count.posts DESC — counts via groupBy/countDistinct (SUPPORTED), ordering in the app",
+  "SUPPORTED tags browse order=count.posts DESC — sort(relatedCount(…)) in the store, counts via groupBy/countDistinct",
   {
     public: [["news", 4], ["tech", 3], ["hash-feature", 1], ["cafe", 1], ["podcast", 0]],
-    admin: [["news", 6], ["tech", 4], ["hash-feature", 1], ["cafe", 1], ["podcast", 1]]
+    admin: [["news", 6], ["tech", 4], ["hash-feature", 1], ["cafe", 1], ["podcast", 1]],
+    secondPage: ["hash-feature", "cafe"]
   },
   async (backend) => {
     const { g } = await site(backend);
-    const tags = await g.tags.all().list();
-    const ranked = async (postIds: string[] | null) => {
-      const pivots = postIds ? g.postsTags.all().filter(inList("post_id", postIds)) : g.postsTags.all();
+    const browse = (onPublic: boolean) =>
+      g.tags
+        .all()
+        .sort(relatedCount("gh_posts_tags", { on: { uuid: "tag_id" }, ...(onPublic ? { where: existsIn("gh_posts", { post_id: "uuid" }, PUBLIC_POSTS) } : {}) }), { descending: true })
+        .sort("name");
+    const ranked = async (onPublic: boolean) => {
+      const pivots = onPublic ? g.postsTags.all().filter(inList("post_id", await g.posts.all().filter(PUBLIC_POSTS).listUuids())) : g.postsTags.all();
       const counts = new Map((await pivots.groupBy("tag_id", (a) => ({ posts: a.countDistinct("post_id") }))).map((r) => [r.key, r.posts]));
-      return tags
-        .map((t) => ({ slug: t.slug, name: t.name, posts: counts.get(t.uuid) ?? 0 }))
-        .sort((a, b) => b.posts - a.posts || byCode(a.name, b.name))
-        .map((t) => [t.slug, t.posts]);
+      return (await browse(onPublic).list()).map((t) => [t.slug, counts.get(t.uuid) ?? 0]);
     };
-    return { public: await ranked(await g.posts.all().filter(PUBLIC_POSTS).listUuids()), admin: await ranked(null) };
+    return { public: await ranked(true), admin: await ranked(false), secondPage: (await browse(true).slice(2, 4).list()).map((t) => t.slug) };
   }
 );
 

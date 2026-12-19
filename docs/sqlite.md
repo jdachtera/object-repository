@@ -48,7 +48,8 @@ number in your own SQL.
 
 - `ensureSchema` (default `true`): create tables, columns and indexes on first use. Set it to `false` when
   your own migrations own the schema (a wrangler `migrations/d1` folder). The library still creates its
-  own journal and lease tables (`_object_repository_*`).
+  own journal and lease tables (`_object_repository_*`). Nothing is asked of the database on first use
+  then, so a backend built per request (a Worker) costs no extra queries.
 - `maxParams`: the most parameters one statement may bind. The default is 32,766 on SQLite and 100 on
   D1. Multi-row writes are split to stay within it, and `IN` lists bind as one JSON parameter.
 - `convertBlobTables` (default `false`): see [Converting a 3.0.0-rc.3 database](#converting-a-300-rc3-database).
@@ -60,6 +61,12 @@ There is one connection. Statements take turns, and a `persist()` is one `BEGIN 
 (one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
 commits them in one `persist()`. That's why `patch`, `patchWhere`, `upsert` and `create` are refused
 inside a transaction callback.
+
+D1 runs a read and a later write in separate requests, so nothing reads and then writes. A patch of
+`set`, `unset`, `inc` and `mul` on columns is one `UPDATE … RETURNING`, so concurrent increments and
+guards (`patchWhere` with a cap, a version claim) hold. Any other patch (`push`, a computed value, a field
+in `_extra`) is a compare-and-set: the `UPDATE` matches the columns as read, and is tried again when
+another write got in between. `create()` learns of a conflict from its own `INSERT`.
 
 ## What runs in memory
 

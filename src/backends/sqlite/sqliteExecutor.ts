@@ -48,19 +48,38 @@ export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
   };
 
   return {
+    batchOnly: !!db.batchWrite,
     run: (sql, params) => exclusive(() => direct(sql, params)),
     transaction: (fn) =>
       exclusive(async () => {
         if (db.batchWrite) {
           const writes: SqliteWrite[] = [];
-          const result = await fn({
-            run: async (sql, params) => {
-              if (READS.test(sql)) return direct(sql, params);
-              writes.push({ sql, params: bindable(params) });
-              return [];
+          // The `queue`d writes' rows, handed back by position once the batch has run.
+          const waiting = new Map<number, { resolve: (rows: Record<string, unknown>[]) => void; reject: (error: unknown) => void }>();
+          let result: Awaited<ReturnType<typeof fn>>;
+          try {
+            result = await fn({
+              batchOnly: true,
+              run: async (sql, params) => {
+                if (READS.test(sql)) return direct(sql, params);
+                writes.push({ sql, params: bindable(params) });
+                return [];
+              },
+              queue: (sql, params) =>
+                new Promise((resolve, reject) => {
+                  waiting.set(writes.length, { resolve, reject });
+                  writes.push({ sql, params: bindable(params) });
+                })
+            });
+            const results = writes.length ? await db.batchWrite(writes) : [];
+            for (const [index, handlers] of waiting) {
+              const outcome = Array.isArray(results) ? (results[index] as { results?: unknown } | undefined) : undefined;
+              handlers.resolve(Array.isArray(outcome?.results) ? (outcome.results as Record<string, unknown>[]) : Array.isArray(outcome) ? (outcome as Record<string, unknown>[]) : []);
             }
-          });
-          if (writes.length) await db.batchWrite(writes);
+          } catch (error) {
+            for (const handlers of waiting.values()) handlers.reject(error);
+            throw error;
+          }
           return result;
         }
         await db.exec("BEGIN IMMEDIATE");

@@ -21,10 +21,10 @@ class FakeD1 implements D1Database {
     return new FakeStmt(this.db, sql);
   }
   async batch(statements: D1PreparedStatement[]): Promise<unknown[]> {
+    // One transaction, run without yielding: as on D1, no other statement lands inside a batch.
     this.db.exec("BEGIN");
     try {
-      const out: unknown[] = [];
-      for (const s of statements) out.push(await s.run());
+      const out = statements.map((s) => (s as FakeStmt).runNow());
       this.db.exec("COMMIT");
       return out;
     } catch (error) {
@@ -49,9 +49,16 @@ class FakeStmt implements D1PreparedStatement {
     return { results: this.db.prepare(this.sql).all(...(this.params as never[])) as T[] };
   }
   async run(): Promise<unknown> {
+    return this.runNow();
+  }
+  runNow(): unknown {
+    // D1's real result shape: a `RETURNING` statement's rows under `results`, the row count under `meta`.
+    if (/\bRETURNING\b/i.test(this.sql)) {
+      const results = this.db.prepare(this.sql).all(...(this.params as never[]));
+      return { success: true, results, meta: { changes: results.length } };
+    }
     const { changes } = this.db.prepare(this.sql).run(...(this.params as never[]));
-    // D1's real result shape: the row count lives under `meta`, not at the top level.
-    return { success: true, meta: { changes: Number(changes) } };
+    return { success: true, results: [], meta: { changes: Number(changes) } };
   }
 }
 
@@ -171,5 +178,104 @@ describe("D1Backend (async, batch-based SQLite over a fake D1)", () => {
     expect((await users.create({ uuid: "u1", name: "second" }, { onConflict: "ignore" })).inserted).toBe(false);
     expect((await users.get("u1"))!.name).toBe("first");
     await expect(users.create({ uuid: "u1", name: "third" })).rejects.toThrow();
+  });
+});
+
+/**
+ * D1 has no interactive transaction: what a backend reads is outside the batch that writes, so a write
+ * built on a read loses to a concurrent writer. Each case here races 20 callers (two managers on one
+ * database, as two Worker requests are) and holds the result to what a real transaction gives.
+ */
+describe("D1Backend under concurrent writers", () => {
+  const setup = async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const open = async () => {
+      const orm = new RepositoryManager({ backend: new D1Backend(d1) });
+      const shares = orm.define({ name: "Share", properties: { opened: integer(), used: integer(), ver: integer(), owner: text({ required: false }), seen: array<string>() } });
+      await orm.ready();
+      return shares;
+    };
+    const a = await open();
+    const b = await open();
+    a.save(a.createInstance({ uuid: "s", opened: 0, used: 0, ver: 0, seen: [] }));
+    await a.persist();
+    return { d1, a, b, open };
+  };
+  const twenty = <T>(fn: (i: number) => Promise<T>) => Promise.all(Array.from({ length: 20 }, (_, i) => fn(i)));
+
+  it("counts 20 parallel incs as 20", async () => {
+    const { a, b } = await setup();
+    await twenty((i) => (i % 2 ? a : b).patch("s", { opened: inc(1) }));
+    expect((await a.all().filter(eq("uuid", "s")).select({ opened: true }))[0]!.opened).toBe(20);
+  });
+
+  it("lets a guarded spend cap through exactly as often as it fits", async () => {
+    const { a, b } = await setup();
+    // $10 reservations under a $60 cap: 6 fit.
+    const won = await twenty((i) => (i % 2 ? a : b).patch("s", { used: inc(10) }, { where: lte("used", 60 - 10) }));
+    expect(won.filter(Boolean)).toHaveLength(6);
+    expect((await a.all().filter(eq("uuid", "s")).select({ used: true }))[0]!.used).toBe(60);
+  });
+
+  it("gives a version-guarded claim to one caller", async () => {
+    const { a, b } = await setup();
+    const won = await twenty((i) => (i % 2 ? a : b).patch("s", { owner: `w${i}`, ver: 1 }, { where: eq("ver", 0) }));
+    expect(won.filter(Boolean)).toHaveLength(1);
+  });
+
+  it("applies 20 parallel array pushes (compare-and-set) without losing one", async () => {
+    const { a, b } = await setup();
+    await twenty((i) => (i % 2 ? a : b).patch("s", { seen: push(`u${i}`) }));
+    const [row] = await a.all().filter(eq("uuid", "s")).select({ seen: true });
+    expect([...row!.seen].sort()).toEqual(Array.from({ length: 20 }, (_, i) => `u${i}`).sort());
+  });
+
+  it("refuses all but one racing create({ onConflict: 'fail' }), and reports an ignored one as not inserted", async () => {
+    const { open } = await setup();
+    // One manager per request, as Worker requests are.
+    const requests = await Promise.all(Array.from({ length: 20 }, () => open()));
+    const outcomes = await Promise.all(
+      requests.map((shares, i) =>
+        shares.create({ uuid: "new", opened: i, used: 0, ver: 0, seen: [] }).then(
+          (r) => (r.inserted ? "inserted" : "not inserted"),
+          (error: Error) => error.name
+        )
+      )
+    );
+    expect(outcomes.filter((o) => o === "inserted")).toHaveLength(1);
+    expect(new Set(outcomes.filter((o) => o !== "inserted"))).toEqual(new Set(["UniqueConstraintError"]));
+    const ignored = await Promise.all(requests.map((shares, i) => shares.create({ uuid: "other", opened: i, used: 0, ver: 0, seen: [] }, { onConflict: "ignore" })));
+    expect(ignored.filter((r) => r.inserted)).toHaveLength(1);
+    const stored = await requests[0]!.all().filter(eq("uuid", "other")).select({ opened: true });
+    expect(stored).toHaveLength(1);
+    expect(ignored.findIndex((r) => r.inserted)).toBe(stored[0]!.opened); // the one told it inserted is the one stored
+  });
+});
+
+describe("D1Backend per request", () => {
+  it("asks nothing about the layout with ensureSchema: false", async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const setup = new RepositoryManager({ backend: new D1Backend(d1) });
+    setup.define({ name: "Note", properties: { body: text() } });
+    await setup.ready();
+    const prepared: string[] = [];
+    const counting: D1Database = { prepare: (sql) => (prepared.push(sql), d1.prepare(sql)), batch: (s) => d1.batch(s), exec: (sql) => d1.exec(sql) };
+    const orm = new RepositoryManager({ backend: new D1Backend(counting, { ensureSchema: false }) });
+    const notes = orm.define({ name: "Note", properties: { body: text() } });
+    await orm.ready();
+    await notes.all().list();
+    expect(prepared.filter((sql) => /pragma_table_info|PRAGMA/i.test(sql))).toEqual([]);
+  });
+
+  it("reads a model it wasn't given the fields of as its stored columns", async () => {
+    const d1 = new FakeD1(new DatabaseSync(":memory:"));
+    const orm = new RepositoryManager({ backend: new D1Backend(d1) });
+    const notes = orm.define({ name: "Note", properties: { body: text(), n: integer() } });
+    await orm.ready();
+    notes.save(notes.createInstance({ uuid: "n1", body: "hello", n: 2 }));
+    await notes.persist();
+    const bare = new D1Backend(d1);
+    const rows = await bare.query({ model: "Note", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    expect(rows).toEqual([{ uuid: "n1", body: "hello", n: 2 }]);
   });
 });

@@ -115,6 +115,9 @@ export function valueNodePaths(root: ValueNode): string[] {
         }
         walk(node.otherwise);
         break;
+      case "outer":
+      case "relatedAggregate":
+        break; // another record's fields, not this one's
       default: {
         const unknown: never = node;
         throw new Error(`valueFieldPaths: unhandled value node type "${(unknown as { type: string }).type}"`);

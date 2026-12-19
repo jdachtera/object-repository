@@ -19,6 +19,16 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- Correlated `existsIn`: the other model's filter can compare its fields with this record's, `outer(path)` —
+  `existsIn("reads", { id: "topicId" }, compare(field("lastRead"), "<", outer("highest")))`. The
+  conditions that don't read `outer` narrow the other model's rows; each row's values go into the ones
+  that do, under a match of the key (`or` over the rows; `not(or(…))` for `notExistsIn`).
+- `relatedCount(model, { on, where })`, `relatedSum`/`relatedMin`/`relatedMax(model, value, { on, where })`:
+  another model's aggregate per record, to sort or filter by. The repository reduces it per key (through
+  that model's repository) and replaces it with a `switch` over this field, so sorting and offset paging
+  stay in the store. Keyset `page()` over one is refused (the cursor would move as the other model does).
+- `groupBy`/`groupByExpr`/`groupByMany` take `{ having }`: a filter over the aggregates by name and the
+  group's `key`.
 - Semi- and anti-joins: `existsIn(model, { thisField: otherField }, where?)` and `notExistsIn(…)` filters —
   records for which some (no) record of another model matches `where` and holds this record's value (an
   array field by element). The repository runs the inner query through that model's repository, so its
@@ -156,6 +166,21 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - Repairs of indexes a 2.x release built on Mongo and Postgres.
 
 ### Fixed
+
+- D1: `patch`/`patchWhere` read the record and then wrote it in a separate `batch()`, so two concurrent
+  writers lost an `inc`, and a guard (a spend cap, a `ver` claim) could let both through. A patch of
+  `set`/`unset`/`inc`/`mul` on columns is now one `UPDATE … RETURNING`. Any other patch is a
+  compare-and-set: the write matches the columns as read, and is tried again when another write got in
+  between.
+- D1: `create()` looked for the uuid before inserting it, so a racing insert was dropped without an error
+  (`onConflict: "fail"`) or reported as inserted (`"ignore"`). The conflict now comes from the `INSERT`
+  itself: a plain `INSERT` that throws `UniqueConstraintError`, or `ON CONFLICT DO NOTHING RETURNING uuid`.
+- SQLite/D1 with `ensureSchema: false`: no longer asks the database about every model's columns (looking
+  for an rc.3 blob table) the first time it is used, once per backend. On D1, where a backend is built
+  per request, that was one extra query per model per request. A blob table is still refused: when a
+  row of it is read, or a write to it fails.
+- SQL: a backend that was never told a model's fields (no `registerModel`, a bare `D1Backend`) read only
+  `uuid` and `_extra`. It now reads the stored columns as they are.
 
 - Keyset `page()` over a key that can be null: a descending key lost the records without a value, and
   a page after one of them seeked past the rest.

@@ -35,9 +35,10 @@ import {
   contains,
   size,
   notExistsIn,
-  existsIn
+  existsIn,
+  compare
 } from "../../expressions/builders.ts";
-import { field, add, cond, cmp, allOf, coalesce, dateToString, lower } from "../../expressions/values.ts";
+import { field, add, cond, cmp, allOf, coalesce, dateToString, lower, outer } from "../../expressions/values.ts";
 import { inc, unset } from "../../repository/patch.ts";
 import { useEngines, onEveryEngine } from "../../testing/engines.testutil.ts";
 import { defineDiscourseModels, NL, REASON, POST_TYPE, PA, FLAG_TYPES, UA, UA_ORDER, NT, LIKE_TYPES, type DiscourseModels } from "./models.ts";
@@ -673,21 +674,23 @@ describe("discourse", () => {
   // Topic lists — lib/topic_query.rb
   // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-  // GAP — TopicQuery.unread_filter / .new_filter: `LEFT OUTER JOIN topic_users AS tu ON (topics.id = tu.topic_id
-  // AND tu.user_id = :user)` then `tu.last_read_post_number < topics.highest_post_number AND tu.notification_level
-  // >= :tracking` (unread) and `topics.created_at >= :since AND tu.last_read_post_number IS NULL AND
-  // COALESCE(tu.notification_level, :tracking) >= :tracking` (new). A comparison between columns of two tables
-  // can't be expressed (no join). Workaround: load the user's topic_users (one query), the candidate topics
-  // (`inList`), compare in JS. "new" is SUPPORTED: the anti-join `notExistsIn("dc_topic_users", …)` of the
-  // topics the user has a non-new row for.
-  onEveryEngine(engines, "GAP: TopicQuery unread — cross-table column comparison as two queries + a JS compare; new as notExistsIn", async (backend) => {
+  // SUPPORTED — TopicQuery.unread_filter / .new_filter: `LEFT OUTER JOIN topic_users AS tu ON (topics.id =
+  // tu.topic_id AND tu.user_id = :user)` then `tu.last_read_post_number < topics.highest_post_number AND
+  // tu.notification_level >= :tracking` (unread) and `topics.created_at >= :since AND tu.last_read_post_number IS
+  // NULL AND COALESCE(tu.notification_level, :tracking) >= :tracking` (new). "unread" is a correlated semi-join —
+  // the row's column compared with the topic's, `outer("highest_post_number")`; "new" the anti-join
+  // `notExistsIn("dc_topic_users", …)` of the topics the user has a non-new row for.
+  onEveryEngine(engines, "TopicQuery unread/new — correlated existsIn (outer) and notExistsIn", async (backend) => {
     const { m } = await forum(backend);
     const lists = async (userId: number, since: Date) => {
-      const tus = await m.topicUsers.all().filter(eq("user_id", userId)).list();
-      const tracked = tus.filter((tu) => tu.notification_level >= NL.tracking && tu.last_read_post_number != null);
-      const candidates = await m.topics.all().filter(and(listable(), inList("id", tracked.map((tu) => tu.topic_id)))).list();
-      const lastRead = new Map(tracked.map((tu) => [tu.topic_id, tu.last_read_post_number]));
-      const unread = candidates.filter((t) => lastRead.get(t.id)! < t.highest_post_number);
+      // "unread": a tracked row of the user read to below the topic's own highest post — correlated.
+      const unreadRow = and(
+        eq("user_id", userId),
+        gte("notification_level", NL.tracking),
+        isNotNull("last_read_post_number"),
+        compare(field("last_read_post_number"), "<", outer("highest_post_number"))
+      );
+      const unread = await m.topics.all().filter(and(listable(), existsIn("dc_topic_users", { id: "topic_id" }, unreadRow))).list();
       // "new": no row of the user that makes it not new — the anti-join, run by the repository.
       const notNewRow = and(eq("user_id", userId), or(isNotNull("last_read_post_number"), lt("notification_level", NL.tracking)));
       const fresh = await m.topics

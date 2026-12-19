@@ -84,6 +84,11 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   3.0.0-rc.3, is refused with `SqliteBlobLayoutError` until it is converted. Open the backend with
   `convertBlobTables: true`, or run the SQL `sqliteColumnsSql()` prints in your own migrations
   ([sqlite.md](sqlite.md#converting-a-300-rc3-database)). Run the checks below first: they read `data`.
+- With `ensureSchema: false`, a blob table isn't looked for up front: it is refused when a row of it is
+  read or a write to it fails. An empty one reads as empty.
+- A bare backend (one no `RepositoryManager` registered the model on) decodes no field types: it returns
+  each stored column as the driver hands it (a `date()` as its stored text or number, an array as JSON
+  text). Read through `orm.define(…)` to get typed records.
 - Indexes are named `<model>_<index>` (they were `<model>_<index>_idx`). With `ensureSchema: false`,
   rename yours, or let `sqliteColumnsSql()` rebuild them.
 - A stored `null` in a scalar field that isn't `nullable()` reads back as absent, as on Postgres and MySQL.

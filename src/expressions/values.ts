@@ -1,3 +1,4 @@
+import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
 import { compareJson } from "./nodes.ts";
@@ -129,6 +130,37 @@ export function applyFn(name: ValueFn, value: JsonValue | undefined): JsonValue 
       if (n === 0 && typeof value === "string" && /[1-9]/.test(value.split(/[eE]/)[0]!)) return null;
       return name === "toInt" ? Math.trunc(n) + 0 : n; // + 0: no -0
     }
+  }
+}
+
+/**
+ * A field of the outer record, inside an `existsIn` filter's own filter (`outer`). The repository
+ * replaces it before anything evaluates or compiles the plan.
+ */
+class Outer implements ValueExpr {
+  constructor(readonly path: string) {}
+  evaluate(): JsonValue {
+    throw new Error(`outer("${this.path}") is resolved by the repository, inside an existsIn filter.`);
+  }
+  serialize(): ValueNode {
+    return { type: "outer", path: this.path };
+  }
+  compile<R>(): R {
+    throw new Error(`outer("${this.path}") is resolved by the repository, inside an existsIn filter.`);
+  }
+}
+
+/** An aggregate of another model's records that reference this one (`relatedCount`, …), resolved by the repository. */
+class RelatedAggregate implements ValueExpr {
+  constructor(readonly node: Extract<ValueNode, { type: "relatedAggregate" }>) {}
+  evaluate(): JsonValue {
+    throw new Error(`An aggregate of "${this.node.model}" is resolved by the repository before the query runs.`);
+  }
+  serialize(): ValueNode {
+    return this.node;
+  }
+  compile<R>(): R {
+    throw new Error(`An aggregate of "${this.node.model}" is resolved by the repository before the query runs.`);
   }
 }
 
@@ -487,9 +519,57 @@ export const switchExpr = (
     toValueExpr(otherwise)
   );
 
+/**
+ * The outer record's field `path`, in the filter of an `existsIn` — a correlated subquery:
+ * `existsIn("topic_users", { id: "topic_id" }, compare(field("last_read"), "<", outer("highest_post_number")))` is
+ * the topics with a row whose `last_read` is below the topic's own `highest_post_number`. A conjunct that
+ * reads `outer(…)` may only compare value expressions (`compare(field(…), "<", outer(…))` and the like); the
+ * repository reads the other model's rows and puts their values into it.
+ */
+export const outer = (path: string): ValueExpr => new Outer(path);
+
+/** On whom a related aggregate is taken: `{ thisField: otherField }`, and which of the other model's records. */
+export interface RelatedOn {
+  on: Record<string, string>;
+  where?: Expression;
+}
+
+function relatedAggregate(op: "count" | "sum" | "min" | "max", model: string, options: RelatedOn, value?: ValueInput): ValueExpr {
+  const pairs = Object.entries(options.on);
+  if (pairs.length !== 1) throw new Error(`An aggregate of "${model}": \`on\` names exactly one pair of fields, { thisField: otherField }.`);
+  const [local, remote] = pairs[0]!;
+  return new RelatedAggregate({
+    type: "relatedAggregate",
+    model,
+    local,
+    remote,
+    op,
+    ...(value === undefined ? {} : { value: toValueExpr(value).serialize() }),
+    where: options.where?.serialize() ?? { type: "all" }
+  });
+}
+
+/**
+ * How many records of `model` reference this one (`{ on: { thisField: otherField }, where? }`) — to sort by
+ * (`sort(relatedCount("posts_tags", { on: { uuid: "tag_id" } }), { descending: true })`) or compare in a
+ * filter. The repository counts them per value (one grouped query on `model`) and replaces it with a
+ * `switch` over this field, so sorting and paging still happen in the store. 0 where none does.
+ */
+export const relatedCount = (model: string, options: RelatedOn): ValueExpr => relatedAggregate("count", model, options);
+/** The sum of `value` over the records of `model` that reference this one (0 where none does); see `relatedCount`. */
+export const relatedSum = (model: string, value: ValueInput, options: RelatedOn): ValueExpr => relatedAggregate("sum", model, options, value);
+/** The least `value` over the records of `model` that reference this one (null where none does); see `relatedCount`. */
+export const relatedMin = (model: string, value: ValueInput, options: RelatedOn): ValueExpr => relatedAggregate("min", model, options, value);
+/** The greatest `value` over the records of `model` that reference this one (null where none does); see `relatedCount`. */
+export const relatedMax = (model: string, value: ValueInput, options: RelatedOn): ValueExpr => relatedAggregate("max", model, options, value);
+
 /** Rehydrate a value expression from its serialized node (used by `Expression.parse`). */
 export function parseValue(node: ValueNode): ValueExpr {
   switch (node.type) {
+    case "outer":
+      return new Outer(node.path);
+    case "relatedAggregate":
+      return new RelatedAggregate(node);
     case "field":
       return new Field(node.path);
     case "lit":
