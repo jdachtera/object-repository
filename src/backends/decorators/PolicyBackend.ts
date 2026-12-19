@@ -8,16 +8,21 @@ import type {
   InsertMode,
   PersistResult,
   PersistedChange,
+  MultiPatchingBackend,
+  PatchOp,
+  PatchingBackend,
   RawQueryable,
   SchemaAwareBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isCounting, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
+import { isCounting, isMultiPatching, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
+import { applyPatch } from "../../repository/patch.ts";
+import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
-import type { QueryPlan } from "../../core/QueryPlan.ts";
+import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
-import { and, inList } from "../../expressions/builders.ts";
+import { and, eq, inList } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
@@ -84,6 +89,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly capabilities: Capabilities;
 
   private pending: PendingWrite[] = [];
+  /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
+  private readonly fields = new Map<string, string[]>();
   /** Weak, so a server minting a context per request doesn't accumulate them. */
   private readonly contextKeys = new WeakMap<Context, number>();
   private nextContextKey = 0;
@@ -95,9 +102,65 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
+    // A patch in the store, policed — only where the store can patch at all; else the Repository reads
+    // and writes it back through `save`, as before.
+    if (isMultiPatching(inner)) {
+      this.patchMany = (model, where, ops, ctx) => this.policedPatch(inner, model, where, ops, ctx);
+      this.patch = async (model, uuid, ops, ctx) => {
+        await this.policedPatch(inner, model, eq("uuid", uuid).serialize(), ops, ctx);
+      };
+    }
+  }
+
+  /** Set when the wrapped store patches in place (`policedPatch`). */
+  readonly patchMany?: MultiPatchingBackend["patchMany"];
+  readonly patch?: PatchingBackend["patch"];
+
+  /**
+   * `patchMany` under the policy: only rows the context can read are patched, it may neither filter by
+   * nor write a hidden field, and with a `write` rule each row is judged as `persist` judges a save —
+   * as stored, and as it would be after the patch. A row judged is written only while it is still as
+   * judged: the write is a compare-and-set on its fields, tried again on the row as it now stands when
+   * another write got in between.
+   */
+  private async policedPatch(
+    inner: Backend & MultiPatchingBackend,
+    model: string,
+    where: ExpressionNode,
+    ops: Record<string, PatchOp>,
+    ctx: Context
+  ): Promise<number> {
+    const hidden = this.hidden(model, ctx);
+    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    this.refuseHiddenReads(plan, hidden);
+    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!));
+    if (named) throw new PolicyError(`Write to "${model}.${named.split(".")[0]}" denied for the current context.`);
+    const readable = this.rewrite(plan, ctx);
+    if (!this.policy.write) return inner.patchMany(model, readable.where, ops, ctx);
+    const declared = this.fields.get(model) ?? [];
+    let rows = await inner.query(readable, ctx);
+    let count = 0;
+    for (let attempt = 0; rows.length > 0; attempt++) {
+      if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it; try again.`);
+      const moved: string[] = [];
+      for (const row of rows) {
+        this.authorizeWrite(model, row, ctx);
+        const after = structuredClone(row);
+        applyPatch(after, ops);
+        this.authorizeWrite(model, after, ctx);
+        const fields = [...declared, ...Object.keys(row)].filter((name) => name !== "uuid");
+        const guard = and(parse(readable.where), eq("uuid", String(row.uuid)), unchanged(row, fields));
+        if ((await inner.patchMany(model, guard.serialize(), ops, ctx)) > 0) count++;
+        else moved.push(String(row.uuid));
+      }
+      // Moved since it was read: judged again as it now stands, if it still matches.
+      rows = moved.length ? await inner.query({ ...readable, where: and(parse(readable.where), inList("uuid", moved)).serialize() }, ctx) : [];
+    }
+    return count;
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
+    if (fields) this.fields.set(model, fields.map((field) => field.name));
     const mirrors = new Map<string, string>();
     for (const field of fields ?? []) if (field.mirroredBy) mirrors.set(field.name, field.mirroredBy);
     if (mirrors.size) this.mirrors.set(model, mirrors);
@@ -380,11 +443,14 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 }
 
+/** How often a policed patch tries a row that keeps changing under it before giving up. */
+const PATCH_ATTEMPTS = 64;
+
 /**
  * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element
  * predicate (whose paths are relative to the element, under the `any`'s own property).
  */
-function namedPaths(node: unknown): string[] {
+export function namedPaths(node: unknown): string[] {
   const paths: string[] = [];
   const walk = (value: unknown, inElement: boolean): void => {
     if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));

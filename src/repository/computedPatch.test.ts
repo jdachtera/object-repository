@@ -149,7 +149,9 @@ describe("SQLite keeps the atomic native patch where the result is sure to fit",
     await lines.patch("1", { n: div(field("n"), 3) }); // 39 / 3: not sure to be an integer → read, check, write
     await lines.patch("1", { stock: inc(1) }); // a schema of its own: only a check in JS can apply it
     await lines.patch("1", { flag: cmp(field("a"), ">", 1) }); // SQLite would store 1, not true
-    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 4]);
+    // Each checked value is then written as a compare-and-set: a `set` of it, guarded by what was read.
+    expect([patch.mock.calls.length, patchMany.mock.calls.length]).toEqual([1, 7]);
+    expect(patchMany.mock.calls.slice(4).map(([, , ops]) => Object.values(ops).map((op) => op.kind))).toEqual([["set"], ["set"], ["set"]]);
     expect(await stored(backend)).toEqual([{ uuid: "1", n: 13, f: 2 / 3, label: "x!!", flag: true, stock: 4, meta: null }]);
   });
 });

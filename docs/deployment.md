@@ -78,6 +78,9 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
   is saved back. Hide a field in every model that embeds it, too.
+- A patch (`patch`, `patchWhere`) touches only rows the caller can read and no hidden field. With a
+  `write` rule, each row is judged as stored and as it would be after the patch, and written only while
+  it is still as judged.
 - Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
   through the backend they're given, so pass them the secured one.
 - `orm.raw()` is not covered by any policy: don't expose it to callers.
@@ -92,6 +95,19 @@ rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth
 old, modified or hostile. `expose` keeps internal models off the wire. `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. `maxBodyBytes` bounds a request body.
+
+## Patches
+
+A client that has called `remote.handshake(orm.fingerprint(), ctx)` sends a `patch` or `patchWhere`
+as one request, when the server's store patches in place (every built-in store does, and a
+`PolicyBackend` over one). The server reads each matching record, applies the ops, checks the result
+against its model as it checks a persisted record, and writes it as a compare-and-set: only while the
+record still matches the filter and the fields the ops read are unchanged, else it reads and tries
+again. So concurrent `inc`s from many clients all count, and a guard such as
+`patch(id, { used: inc(10) }, { where: lte("used", cap - 10) })` lets only as many through as fit.
+Without the handshake, or against an older server, a patch is read on the client and written back in
+a second request, which two clients at once can interleave. `upsert` and window functions are not
+wire operations yet: they read on the client.
 
 ## Errors
 

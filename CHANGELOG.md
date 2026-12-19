@@ -167,6 +167,24 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- `create()` and `persist()` called at once on one manager: each flush took the whole write queue, so
+  of two concurrent `create()`s the second resolved `{ inserted: false }` though its record was stored,
+  one whose batch another create's conflict refused resolved the same without being stored, and a
+  second `persist()` resolved while the first was still writing its records. Flushes of one queue now
+  run one at a time, and a `create()` is queued and flushed on its own turn.
+- A patch whose result is checked in JS (a field with a schema of its own, a computed value the store
+  can't be trusted to compute alike) read the record and wrote it back whole, so two writers at once
+  lost one's change and a guard could let both through, on every engine. It is now a compare-and-set
+  through the store's `patchMany`: written only while the record still matches and the fields it read
+  are unchanged, else read and tried again (`PatchContentionError` after 64 tries).
+- Over a transport, `patch` and `patchWhere` read on the client and wrote back in a second request.
+  A server whose store patches in place now lists `patchMany` in its handshake, and the client sends
+  the patch as one request, run on the server as a compare-and-set and checked against the server's
+  model (as a persisted record is) and policy.
+- `PolicyBackend` had no `patch`/`patchMany`, so a Repository over it read and wrote back. Over a store
+  that patches in place it now patches too: only readable rows, no hidden fields, and the `write` rule
+  judging each row as stored and as patched, written only while it is still as judged.
+
 - D1: `patch`/`patchWhere` read the record and then wrote it in a separate `batch()`, so two concurrent
   writers lost an `inc`, and a guard (a spend cap, a `ver` claim) could let both through. A patch of
   `set`/`unset`/`inc`/`mul` on columns is now one `UPDATE … RETURNING`. Any other patch is a

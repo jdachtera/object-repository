@@ -41,10 +41,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       WebSocket, a heartbeat) and call `onReconnect`, but a `BackendAdapter` feed does not replay the
       changes made while it was down: that needs a server-side change log a client can resume from by
       cursor. (Sync already resumes: `SyncBackend.watch` pulls from its changelog cursor on reconnect.)
-- [ ] **Wire protocol completeness (M).** `patch`, `upsert` and windowed queries are not wire
-      operations (the protocol has `query`, `queryUuids`, `count`, `aggregate`, `persist`, `command`), so
-      over a transport they fall back to read-then-write or to the reference on the client. Add them,
-      with capability negotiation in the handshake.
+- [ ] **Wire protocol completeness (S–M).** `patch`/`patchWhere` are one request (`patchMany`, listed
+      in the handshake and run on the server as a checked compare-and-set). `upsert` and windowed
+      queries are still not wire operations: over a transport they read on the client.
 - [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
       (several processes need a shared sequence), and the changelog is never compacted.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
@@ -60,9 +59,10 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Queries and storage
 
-- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): 20
-      gaps from the ten fixtures. Next: the common features (case-insensitive keys, sorting by an
-      expression, decimals, 64-bit integers, cascades on relations). Joins and recursive queries come later.
+- [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
+      common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
+      integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
+      recursive queries, string functions, non-numeric aggregates, full-text search.
 - [ ] **Deeper push-down on Postgres/MySQL (M).** The compilable parts of a filter already narrow the
       rows read; `exists`, array-of-object filters (`any`, `size`), comparators on nested JSON paths
       and JSON paths into `json()` columns are still evaluated in memory over those rows (they push
@@ -79,7 +79,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.2` is on npm under `next`, published by `release.yml`. Once the
+- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.5` is on npm under `next`, published by `release.yml`. Once the
       release candidates have been used in a real application, set the version to `3.0.0` and tag `v3.0.0`.
 - [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
       which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores

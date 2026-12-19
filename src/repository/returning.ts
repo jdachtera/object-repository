@@ -25,7 +25,7 @@ export class PatchContentionError extends ObjectRepositoryError {
     readonly model: string,
     readonly attempts: number
   ) {
-    super(`A returning patch on "${model}" lost to concurrent writes of the record ${attempts} times in a row; nothing was written.`, "PATCH_CONTENTION");
+    super(`A patch on "${model}" lost to concurrent writes of the record ${attempts} times in a row; nothing was written.`, "PATCH_CONTENTION");
     this.name = "PatchContentionError";
   }
 }

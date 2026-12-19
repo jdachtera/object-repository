@@ -1,12 +1,21 @@
 import {
   isAggregating,
   isCounting,
+  isMultiPatching,
   type Backend,
   type ChangeEvent,
+  type MultiPatchingBackend,
+  type PatchOp,
   type PersistedChange,
   type Unsubscribe
 } from "../core/Backend.ts";
-import type { Context, SchemaVersioning } from "../core/types.ts";
+import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
+import type { ExpressionNode } from "../core/QueryPlan.ts";
+import { and, eq, inList } from "../expressions/builders.ts";
+import { parse } from "../expressions/parse.ts";
+import { parseValue } from "../expressions/values.ts";
+import { applyPatch } from "../repository/patch.ts";
+import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
@@ -15,7 +24,7 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
+import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
 import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
@@ -169,7 +178,9 @@ export class BackendAdapter implements TransportAdapter {
           };
           const verdict = checkSchemaCompatibility(client, server);
           if (!verdict.compatible) return err(verdict.code, verdict.message);
-          return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}) });
+          // The optional methods this server answers, so a client uses them only where they are served.
+          const methods = isMultiPatching(this.backend) ? ["patchMany"] : [];
+          return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}), methods });
         }
         case "query": {
           const { plan } = request.params as unknown as { plan: QueryPlan };
@@ -235,6 +246,15 @@ export class BackendAdapter implements TransportAdapter {
           }
           return ok(await this.backend.persist(ctx));
         }
+        case "patchMany": {
+          if (!isMultiPatching(this.backend)) return err("UNSUPPORTED_METHOD", "This server's store can't patch in place.");
+          const { model, where, ops } = (request.params ?? {}) as { model?: unknown; where?: unknown; ops?: unknown };
+          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
+          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "patchMany takes a filter.");
+          const refused = this.refuseOps(model, ops);
+          if (refused) return err("INVALID_REQUEST", refused);
+          return ok(await this.patchMany(this.backend, model, where as ExpressionNode, ops as Record<string, PatchOp>, ctx));
+        }
         case "command":
           return this.command(request.params, ctx);
         case "migrationState":
@@ -246,6 +266,87 @@ export class BackendAdapter implements TransportAdapter {
       if (error instanceof InvalidRequest) return err("INVALID_REQUEST", error.message);
       return this.failure("BACKEND_ERROR", error, request, ctx);
     }
+  }
+
+  /** Why a client's patch ops can't be run, or `null` when they are well-formed for `model`. */
+  private refuseOps(model: string, ops: unknown): string | null {
+    if (typeof ops !== "object" || ops === null || Array.isArray(ops) || Object.keys(ops).length === 0) return "patchMany takes ops by field.";
+    const declared = this.lookup(model);
+    for (const [name, op] of Object.entries(ops as Record<string, unknown>)) {
+      if (name === "uuid" || name.startsWith("_") || name.includes(".") || name in Object.prototype) return `"${name}" can't be patched.`;
+      const property = declared?.[name] as { kind?: string } | undefined;
+      if (this.models && (!property || property.kind === "computed")) return `"${model}.${name}" isn't a stored field of the model.`;
+      const { kind, value, by, values } = (op ?? {}) as { kind?: unknown; value?: unknown; by?: unknown; values?: unknown };
+      if (kind === "set" || kind === "unset") continue;
+      if (kind === "inc" || kind === "mul") {
+        if ((typeof by === "number" && Number.isFinite(by)) || (typeof by === "string" && by !== "")) continue;
+        return `${kind} on "${name}" takes a finite number.`;
+      }
+      if (kind === "push" || kind === "addToSet" || kind === "pull") {
+        if (Array.isArray(values)) continue;
+        return `${kind} on "${name}" takes a list of values.`;
+      }
+      if (kind === "setExpr") {
+        try {
+          parseValue(value as never);
+          continue;
+        } catch {
+          return `The value expression for "${name}" is malformed.`;
+        }
+      }
+      return `"${String(kind)}" isn't a patch op.`;
+    }
+    return null;
+  }
+
+  /**
+   * A client's patch, run here as a compare-and-set: each matching record is read, the ops are applied
+   * to it, and the result is checked against the model as a `persist` would check the record. What is
+   * written is the checked values, only while the fields the ops read still hold what was read (and the
+   * record still matches the filter) — else the record is read and tried again. So an `inc` from two
+   * clients at once counts both, a guard such as `used + 10 <= cap` lets only as many through as fit,
+   * and a value the model refuses is never stored. The store's own `patchMany` does each write, so a
+   * `PolicyBackend` judges it as it judges any patch. Resolves the records written, as they now read.
+   */
+  private async patchMany(
+    backend: Backend & MultiPatchingBackend,
+    model: string,
+    where: ExpressionNode,
+    ops: Record<string, PatchOp>,
+    ctx: Context
+  ): Promise<{ count: number; saved: PersistedChange[] }> {
+    const hidden = this.hiddenFrom(model, ctx);
+    // The fields whose current values the result depends on: set and unset depend on none.
+    const reads = Object.entries(ops).flatMap(([name, op]) =>
+      op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
+    );
+    const filter = parse(where);
+    const saved: PersistedChange[] = [];
+    let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
+    for (let attempt = 0; rows.length > 0; attempt++) {
+      if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it.`);
+      const moved: string[] = [];
+      for (const row of rows) {
+        const after = structuredClone(row);
+        applyPatch(after, ops);
+        const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden) : after;
+        // Built with `Object.fromEntries`, which defines each client-chosen name as an own property: no
+        // name can reach a prototype setter (`refuseOps` refuses those names besides).
+        const writes: Record<string, PatchOp> = Object.fromEntries(
+          Object.keys(ops).map((name): [string, PatchOp] => [name, record[name] === undefined ? { kind: "unset" } : { kind: "set", value: record[name]! }])
+        );
+        const guard = and(filter, eq("uuid", String(row.uuid)), unchanged(row, reads));
+        if ((await backend.patchMany(model, guard.serialize(), writes, ctx)) === 0) {
+          moved.push(String(row.uuid));
+          continue;
+        }
+        const kept = Object.entries(row).filter(([name]) => !Object.prototype.hasOwnProperty.call(writes, name));
+        const set = Object.entries(writes).flatMap(([name, op]) => (op.kind === "set" ? [[name, op.value] as [string, JsonValue]] : []));
+        saved.push({ model, record: Object.fromEntries([...kept, ...set]) as JsonObject });
+      }
+      rows = moved.length ? await backend.query({ model, where: and(filter, inList("uuid", moved)).serialize(), order: [], paging: { start: 0 } }, ctx) : [];
+    }
+    return { count: saved.length, saved };
   }
 
   /** A uuid query's window under `maxRows`: as asked, and well-formed. */
@@ -352,6 +453,9 @@ export class BackendAdapter implements TransportAdapter {
     }, ctx);
   }
 }
+
+/** How often a patch tries a record that keeps changing under it before giving up. */
+const PATCH_ATTEMPTS = 64;
 
 /** A malformed request: the client's mistake, answered as such. */
 class InvalidRequest extends Error {}

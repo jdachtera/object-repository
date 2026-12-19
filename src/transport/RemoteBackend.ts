@@ -7,12 +7,15 @@ import type {
   ChangeEvent,
   ChangeListener,
   InsertMode,
+  MultiPatchingBackend,
+  PatchOp,
+  PatchingBackend,
   PersistResult,
   PersistedChange,
   Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
-import type { AggregatePlan, AggregateResultRow, QueryPlan } from "../core/QueryPlan.ts";
+import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
@@ -59,7 +62,8 @@ export class RemoteBackend implements Backend {
   async handshake(fingerprint: string, ctx: Context, schema?: SchemaVersioning): Promise<void> {
     const params: SchemaAdvertisement = { fingerprint, ...(schema ?? {}) };
     this.advertisement = params;
-    expect(await this.transport.request({ method: "handshake", params: { ...params } }, ctx));
+    const reply = expect(await this.transport.request({ method: "handshake", params: { ...params } }, ctx)) as { methods?: unknown } | null;
+    this.serve(Array.isArray(reply?.methods) ? reply.methods : []);
     for (const listener of [...this.advertisedListeners]) listener();
     // A change feed opened before this (a repository subscribes when it is defined, and the fingerprint
     // needs every model defined) went out without the advertisement, and a versioned server refused
@@ -70,6 +74,40 @@ export class RemoteBackend implements Backend {
       this.subscription = undefined;
       this.openFeed(ctx);
     }
+  }
+
+  /**
+   * Set when the server patches in place (its handshake lists `patchMany`): a Repository then patches
+   * through it — an `inc` or a guarded `patchWhere` is one request, run on the server as a compare-and-
+   * set. Without it (before the handshake, or an older server) a patch is read here and written back.
+   */
+  patchMany?: MultiPatchingBackend["patchMany"];
+  patch?: PatchingBackend["patch"];
+
+  /** Take up the optional methods the server says it answers. */
+  private serve(methods: unknown[]): void {
+    if (!methods.includes("patchMany")) {
+      delete this.patchMany;
+      delete this.patch;
+      return;
+    }
+    this.patchMany = (model, where, ops, ctx) => this.remotePatch(model, where, ops, ctx);
+    this.patch = async (model, uuid, ops, ctx) => {
+      await this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
+    };
+  }
+
+  private async remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+    this.persisting++;
+    let response: WireResponse;
+    try {
+      response = await this.send({ method: "patchMany", params: { model, where, ops } }, ctx);
+    } finally {
+      this.persisting--;
+    }
+    const result = expect(response) as { count: number; saved: PersistedChange[] };
+    this.report(result.saved, []);
+    return result.count;
   }
 
   private send(request: WireRequest, ctx: Context): Promise<WireResponse> {
@@ -138,6 +176,12 @@ export class RemoteBackend implements Backend {
       this.persisting--;
     }
     const result = expect(response) as PersistResult;
+    this.report(result.saved, result.removed);
+    return result;
+  }
+
+  /** Announce this client's own writes, from a reply (see `persist`). */
+  private report(saved: PersistedChange[], removed: PersistedChange[]): void {
     // This client's own write is reported from the reply, before `persist` resolves — the
     // `Backend.changes` contract — whether or not a feed is open: a feed can be refused or not served
     // (HttpTransport's subscribe returns a handle either way), and an open one delivers on another
@@ -145,14 +189,13 @@ export class RemoteBackend implements Backend {
     // already delivered while the persist was in flight is not reported again, and one it will deliver
     // later is skipped when it arrives (`echoes`).
     const events: ChangeEvent[] = [
-      ...result.saved.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record })),
-      ...result.removed.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "removed" }))
+      ...saved.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record })),
+      ...removed.map((change): ChangeEvent => ({ model: change.model, uuid: String(change.record.uuid), kind: "removed" }))
     ];
     const unreported = events.filter((event) => !take(this.fedDuringPersist, echoKey(event)));
     if (this.persisting === 0) this.fedDuringPersist.clear(); // only this window's feed events count
     if (this.subscription) for (const event of unreported) expectEcho(this.echoes, event);
     for (const event of unreported) this.fanout(event);
-    return result;
   }
 
   discardPending(): void {
