@@ -9,7 +9,7 @@ import {
   type PersistedChange,
   type Unsubscribe
 } from "../core/Backend.ts";
-import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
+import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { and, eq, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
@@ -330,19 +330,19 @@ export class BackendAdapter implements TransportAdapter {
         const after = structuredClone(row);
         applyPatch(after, ops);
         const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden) : after;
-        const writes: Record<string, PatchOp> = {};
-        for (const name of Object.keys(ops)) writes[name] = record[name] === undefined ? { kind: "unset" } : { kind: "set", value: record[name]! };
+        // Built with `Object.fromEntries`, which defines each client-chosen name as an own property: no
+        // name can reach a prototype setter (`refuseOps` refuses those names besides).
+        const writes: Record<string, PatchOp> = Object.fromEntries(
+          Object.keys(ops).map((name): [string, PatchOp] => [name, record[name] === undefined ? { kind: "unset" } : { kind: "set", value: record[name]! }])
+        );
         const guard = and(filter, eq("uuid", String(row.uuid)), unchanged(row, reads));
         if ((await backend.patchMany(model, guard.serialize(), writes, ctx)) === 0) {
           moved.push(String(row.uuid));
           continue;
         }
-        const written = { ...row };
-        for (const [name, op] of Object.entries(writes)) {
-          if (op.kind === "set") written[name] = op.value;
-          else delete written[name];
-        }
-        saved.push({ model, record: written });
+        const kept = Object.entries(row).filter(([name]) => !Object.prototype.hasOwnProperty.call(writes, name));
+        const set = Object.entries(writes).flatMap(([name, op]) => (op.kind === "set" ? [[name, op.value] as [string, JsonValue]] : []));
+        saved.push({ model, record: Object.fromEntries([...kept, ...set]) as JsonObject });
       }
       rows = moved.length ? await backend.query({ model, where: and(filter, inList("uuid", moved)).serialize(), order: [], paging: { start: 0 } }, ctx) : [];
     }

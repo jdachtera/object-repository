@@ -112,6 +112,8 @@ describe("patch over a transport", () => {
     const patch = (ops: Record<string, unknown>) => remote.patchMany!("acct", { type: "all" }, ops as never, SYSTEM_CONTEXT).then(() => "ok", (error: Error) => error.message);
     expect(await patch({ nope: { kind: "set", value: 1 } })).toMatch(/isn't a stored field/);
     expect(await patch({ uuid: { kind: "set", value: "x" } })).toMatch(/can't be patched/);
+    expect(await patch(JSON.parse('{"__proto__":{"kind":"set","value":{"polluted":true}}}'))).toMatch(/can't be patched/);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(await patch({ n: { kind: "inc", by: "abc" } })).not.toBe("ok");
     expect(await patch({ n: { kind: "frobnicate" } })).toMatch(/isn't a patch op/);
     expect(await patch({})).toMatch(/ops by field/);
