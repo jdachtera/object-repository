@@ -1,7 +1,11 @@
 name: CI
 
 on:
+  # Branches only: a release tag is tested by the release workflow, which runs this suite on the tagged
+  # commit itself (`workflow_call`). Run here as well, the two would share a concurrency group and the
+  # release would wait for this run to finish, then test the same commit again.
   push:
+    branches: ["**"]
   pull_request:
   schedule:
     - cron: "43 3 * * *" # nightly: the soak job
@@ -9,8 +13,8 @@ on:
   # The release workflow runs this whole suite on the tagged commit before it publishes.
   workflow_call:
 
-# A new push to a branch or PR cancels its run still in progress. A tag's run (the release gate) and
-# the nightly run are never cancelled.
+# A new push to a branch or PR cancels its run still in progress. A tag's run (the release gate, called by
+# the release workflow) and the nightly run are never cancelled.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
@@ -83,9 +87,6 @@ jobs:
         run: |
           { grep -aE "ERROR|Unhandled|FAIL |Error:|Counterexample|seed:" vitest.log | head -40; echo ---; tail -n 40 vitest.log; } > summary.txt || true
           echo "::error title=vitest output::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' summary.txt | cut -c1-60000)"
-      # The suite the nightly mutation job runs per mutant (no live engines): Stryker refuses to start
-      # if any of it fails, so a test that breaks it fails here, on the push.
-      - run: pnpm exec vitest run -c vitest.stryker.config.ts
       - run: pnpm run build
       # The package as a consumer installs it: every export resolves (types under node16 and bundler
       # resolution) and loads, and publint finds nothing wrong with package.json.
@@ -160,6 +161,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Stryker runs its suite (vitest.stryker.config.ts: no live engines) once unmutated first and refuses
+      # to start if any of it fails, so a test that breaks it fails this job, by name.
       - run: pnpm run test:mutation
       - uses: actions/upload-artifact@v7
         if: always()
