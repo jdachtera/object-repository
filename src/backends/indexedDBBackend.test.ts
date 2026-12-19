@@ -128,12 +128,12 @@ describe("IndexedDBBackend", () => {
 });
 
 describe("a write a unique index refuses", () => {
-  it("rejects with the cause, not a bare 'transaction failed'", async () => {
+  it("rejects with UniqueConstraintError, the cause kept, not a bare 'transaction failed'", async () => {
     const backend = makeBackend();
     backend.registerModel("User", [{ name: "email", fields: [{ path: "email" }], unique: true }]);
     backend.save("User", { uuid: "u1", email: "a@x" }, ctx);
     await backend.persist(ctx);
     backend.save("User", { uuid: "u2", email: "a@x" }, ctx);
-    await expect(backend.persist(ctx)).rejects.toMatchObject({ name: "ConstraintError" });
+    await expect(backend.persist(ctx)).rejects.toMatchObject({ name: "UniqueConstraintError", model: "User", fields: ["email"], cause: { name: "ConstraintError" } });
   });
 });

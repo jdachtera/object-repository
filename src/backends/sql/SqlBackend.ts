@@ -1008,13 +1008,11 @@ export class SqlBackend
   }
 
   /**
-   * SQLite's unique violation as the driver-agnostic `UniqueConstraintError`, as the reference raises it
-   * (the server engines' drivers keep their own errors; `uniquePreCheck` gives them this one). The index
-   * is told by its physical name in the message (`UNIQUE constraint failed: index 'X'`), or the column by
-   * `Table.column`.
+   * The store's unique violation as the driver-agnostic `UniqueConstraintError`, as the reference raises it
+   * (`mapUniqueError`): the index is told by its physical name in the driver's error, the primary key as
+   * `uuid`.
    */
   private uniqueViolation(error: unknown): UniqueConstraintError | undefined {
-    if (this.dialect.name !== "sqlite") return undefined;
     const indexes = new Map<string, UniqueIndexInfo>();
     for (const [model, specs] of this.indexes) {
       for (const spec of specs) {
@@ -1042,8 +1040,13 @@ export class SqlBackend
         );
         for (const row of rows) existing.add(String(row.uuid));
       }
+      // Against the table and the batch's earlier inserts: the first insert of a uuid wins.
       const fresh = changes.filter((change) => {
-        if (!existing.has(String(change.record.uuid))) return true;
+        const uuid = String(change.record.uuid);
+        if (!existing.has(uuid)) {
+          existing.add(uuid);
+          return true;
+        }
         if (change.insert === "fail") throw new UniqueConstraintError(model, ["uuid"]);
         return false;
       });

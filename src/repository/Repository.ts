@@ -250,6 +250,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         // back over the committed ones. The instance's own echo is a no-op here (see `adoptCommitted`).
         const cached = this.cache.getInstance(event.uuid) as Record_ | undefined;
         if (cached && previous) this.adoptCommitted(cached, previous, event.record);
+        // An instance never stored before whose values aren't what was stored lost to another write of its
+        // uuid — an insert-only write ignored for an earlier one in the batch, say. Kept against this
+        // baseline, its values would read as edits and a later save would write them over the stored ones.
+        if (cached && !previous) {
+          const mine = this.serialize(cached);
+          if (Object.keys(mine).some((name) => !sameValue(mine[name], event.record![name]))) this.cache.deleteInstance(event.uuid);
+        }
         this.cache.setBaseline(event.uuid, event.record);
         // A soft-delete lands as a `saved` with the marker set — evict it from the identity map so the
         // next `get()`/relation load re-queries and the default live filter excludes it.

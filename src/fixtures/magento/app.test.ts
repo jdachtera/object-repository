@@ -1042,20 +1042,11 @@ describe("URL rewrites", () => {
     return result;
   });
 
-  // GAP — DbStorage::insertMultiple catches error code 1062 (duplicate entry) to raise UrlAlreadyExistsException;
+  // DbStorage::insertMultiple catches error code 1062 (duplicate entry) to raise UrlAlreadyExistsException;
   // Customer/Model/ResourceModel/Customer::_beforeSave raises AlreadyExistsException. A port needs ONE error type for
-  // "unique key violated". Documented: only in-memory and SQLite map to UniqueConstraintError (Postgres/MySQL/Mongo
-  // only with the opt-in `uniquePreCheck` backend flag; IndexedDB never). Pinned: the class each engine throws.
-  it("GAP duplicate-key error is engine-specific (UniqueConstraintError only on reference/SQLite)", async () => {
-    const expected: Record<string, string> = {
-      reference: "UniqueConstraintError",
-      SQLite: "UniqueConstraintError",
-      IndexedDB: "ConstraintError",
-      "Postgres (pg-mem)": "QueryError",
-      Postgres: "DatabaseError",
-      MySQL: "Error",
-      Mongo: "MongoBulkWriteError"
-    };
+  // "unique key violated": every engine raises UniqueConstraintError (the driver's error as its `cause`).
+  it("duplicate-key error is UniqueConstraintError on every engine", async () => {
+    const expected = (_name: string) => "UniqueConstraintError";
     const thrown: Record<string, string> = {};
     const candidates: Array<{ name: string; open: () => Promise<Backend | null> }> = [{ name: "reference", open: async () => engines.reference() }, ...engines.list];
     for (const engine of candidates) {
@@ -1070,7 +1061,7 @@ describe("URL rewrites", () => {
         (backend as Partial<{ close(): void }>).close?.();
       }
     }
-    for (const name of Object.keys(thrown)) expect([name, thrown[name]]).toEqual([name, expected[name]]);
+    for (const name of Object.keys(thrown)) expect([name, thrown[name]]).toEqual([name, expected(name)]);
     expect(Object.keys(thrown)).toContain("reference");
   }, 120_000);
 });

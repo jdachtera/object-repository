@@ -7,12 +7,6 @@ result. The gaps below are what those applications need and the library can't ex
 the applications that need it; effort assumes tests on every engine. The build order is in
 [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md) under "Queries and storage".
 
-## Correctness under concurrency
-
-| Gap | Apps | Effort |
-|---|---|---|
-| No portable insert-if-absent: `create({ onConflict })` works on in-memory and the SQL backends, not on IndexedDB or Mongo, where `save()` with a natural uuid overwrites. No single unique-violation error from every engine. | 4 | 1 week. |
-
 ## Common application features
 
 | Gap | Apps | Effort |
@@ -52,4 +46,6 @@ the applications that need it; effort assumes tests on every engine. The build o
   in the persist that carries the removal.
 - `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on every engine,
   reading the transaction's own writes and committing with it.
+- Insert-if-absent: `create(data, { onConflict: "fail" | "ignore" })` on every engine, and a unique
+  violation is `UniqueConstraintError` on every engine.
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

@@ -19,6 +19,16 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- Insert-only writes (`create`/`queueCreate` with `onConflict`) on IndexedDB and Mongo too, so on every
+  engine. A Mongo insert-only write is a `$setOnInsert` upsert: it never overwrites, even a document a
+  concurrent writer inserted between the check and the write. Two inserts of one uuid in a batch: the
+  first wins on every engine (the SQL backends let the second overwrite).
+- A unique index's violation is `UniqueConstraintError` on every engine: Postgres (23505), MySQL (1062),
+  Mongo (11000) and IndexedDB (`ConstraintError`) map theirs, with the index's model and fields and the
+  driver's error as `cause` — through `persist`, `patch`/`patchWhere` and `upsert`.
+  `uniquePreCheck` is no longer needed for the error type.
+- An instance whose insert lost to an earlier write of its uuid (an ignored insert-only write) is dropped
+  from the identity map: kept, its values read as edits and a later save wrote them over the stored ones.
 - `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` inside `orm.transaction` on the
   write-batching engines (in-memory, IndexedDB, SQLite/D1, a standalone Mongo), where they were refused:
   read-then-write into the transaction's unit of work, seeing its earlier writes, committed or rolled

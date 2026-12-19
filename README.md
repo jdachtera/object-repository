@@ -283,9 +283,10 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 ```
 
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
-`"ignore"` resolves `{ inserted: false }`. They need a backend with `capabilities.insertOnly`
-(in-memory, SQLite/D1, Postgres and MySQL) and throw on IndexedDB and Mongo; use `save` or `upsert` there. Unique violations
-surface as `UniqueConstraintError`, exported from the core entry.
+`"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
+`MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
+`model` and `fields` name the index (`["uuid"]` for the primary key), the driver's error is its `cause` —
+exported from the core entry.
 
 SQLite and D1 store a column per scalar field, as Postgres and MySQL do ([docs/sqlite.md](docs/sqlite.md)).
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your

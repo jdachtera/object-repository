@@ -15,7 +15,9 @@ import type {
   PersistResult,
   PersistedChange,
   Unsubscribe,
-  UpsertingBackend, PendingQueue
+  UpsertingBackend,
+  PendingQueue,
+  InsertMode
 } from "../../core/Backend.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
@@ -498,7 +500,8 @@ const CAPABILITIES: Capabilities = {
   transactions: false,
   changeFeed: true,
   // A database server: other app instances write to it too, and nothing here hears of their writes.
-  sharedStore: true
+  sharedStore: true,
+  insertOnly: true
 };
 
 /**
@@ -950,7 +953,9 @@ export class MongoBackend
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
     const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    await collection.updateOne(key, update);
+    await collection.updateOne(key, update).catch((error: unknown) => {
+      throw this.uniqueViolation(error) ?? error;
+    });
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
   }
@@ -1060,7 +1065,11 @@ export class MongoBackend
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
       const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
-      matched += matchedCount(await collection.updateMany({ $and: [filter, byKey] }, update));
+      matched += matchedCount(
+        await collection.updateMany({ $and: [filter, byKey] }, update).catch((error: unknown) => {
+          throw this.uniqueViolation(error) ?? error;
+        })
+      );
       if (after) await collection.updateMany(byKey, after);
       await this.emitWritten(model, byKey);
     }
@@ -1121,10 +1130,14 @@ export class MongoBackend
     const upsertOnce = async () => (await collection.updateOne(sent, update, { upsert: true })) as { upsertedId?: unknown } | null | undefined;
     let result: { upsertedId?: unknown } | null | undefined;
     try {
-      result = await upsertOnce();
+      try {
+        result = await upsertOnce();
+      } catch (error) {
+        if (!seeds || (error as { code?: unknown }).code !== 11000) throw error;
+        result = await upsertOnce();
+      }
     } catch (error) {
-      if (!seeds || (error as { code?: unknown }).code !== 11000) throw error;
-      result = await upsertOnce();
+      throw this.uniqueViolation(error) ?? error;
     }
     // An insert reports the new document's `_id` (the driver's `upsertedId`).
     if (result?.upsertedId != null) await this.emitWritten(model, { _id: result.upsertedId });
@@ -1140,8 +1153,8 @@ export class MongoBackend
     }
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
-    this.saveQueue.push({ model, record, dirty });
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
+    this.saveQueue.push({ model, record, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -1248,7 +1261,7 @@ export class MongoBackend
    * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise.
    */
   async persist(_ctx: Context): Promise<PersistResult> {
-    const saved = this.saveQueue;
+    let saved = this.saveQueue;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
@@ -1260,6 +1273,7 @@ export class MongoBackend
     }
 
     await this.ensureAll([...saved, ...removed].map((change) => change.model));
+    if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(saved);
     for (const change of saved) this.refuseArrayKeys(change.model, change.record);
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
 
@@ -1293,8 +1307,10 @@ export class MongoBackend
         else unset[copyShadow(copy)] = "";
       }
       const update: Record<string, object> = {};
-      if (Object.keys(stored).length) update.$set = stored;
-      if (Object.keys(unset).length) update.$unset = unset;
+      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
+      if (change.insert) update.$setOnInsert = stored;
+      else if (Object.keys(stored).length) update.$set = stored;
+      if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
       push(change.model, id, {
         updateOne: { filter: keyFilter(id, this.identityFor(change.model)), update, upsert: true }
@@ -1304,7 +1320,11 @@ export class MongoBackend
       const id = String(change.record.uuid);
       push(change.model, id, { deleteOne: { filter: keyFilter(id, this.identityFor(change.model)) } });
     }
-    await this.flush(writes);
+    try {
+      await this.flush(writes);
+    } catch (error) {
+      throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
+    }
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -1313,6 +1333,60 @@ export class MongoBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /**
+   * A duplicate-key error (code 11000) as the driver-agnostic `UniqueConstraintError`, with the driver's
+   * error as `cause`: the model by the collection named in the message, the fields by the registered index
+   * named there (the identity field's index or `_id_` as `uuid`), else by the error's `keyPattern`.
+   */
+  private uniqueViolation(error: unknown, models: readonly string[] = []): UniqueConstraintError | undefined {
+    const failed = error as { code?: unknown; message?: unknown; keyPattern?: unknown; writeErrors?: unknown } | null;
+    const first = Array.isArray(failed?.writeErrors) ? (failed!.writeErrors[0] as { code?: unknown; errmsg?: unknown } | undefined) : undefined;
+    if (failed?.code !== 11000 && first?.code !== 11000) return undefined;
+    const text = String(failed?.message ?? first?.errmsg ?? "");
+    const model = /collection: [^.\s]+\.(\S+)/.exec(text)?.[1] ?? (models.length === 1 ? models[0]! : "unknown");
+    const indexName = /index: (\S+)/.exec(text)?.[1];
+    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName);
+    const keys = failed?.keyPattern && typeof failed.keyPattern === "object" ? Object.keys(failed.keyPattern) : [];
+    const identity = this.identityFor(model).field;
+    const fields = spec
+      ? spec.fields.map((field) => field.path)
+      : indexName === "_id_" || keys.includes(identity)
+        ? ["uuid"]
+        : keys.map((key) => key.replace(/^__ci\./, ""));
+    const mapped = new UniqueConstraintError(model, fields);
+    (mapped as { cause?: unknown }).cause = error;
+    return mapped;
+  }
+
+  /**
+   * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier insert
+   * in the batch, already holds: "ignore" drops such a write, "fail" refuses the whole persist before
+   * anything is written. Read before the write, so a concurrent insert of the same key in between is not
+   * seen here; the write itself (`$setOnInsert`) still never overwrites it.
+   */
+  private async applyInsertModes(queued: PersistedChange[]): Promise<PersistedChange[]> {
+    const existing = new Map<string, Set<string>>();
+    for (const model of new Set(queued.filter((change) => change.insert).map((change) => change.model))) {
+      const ids = queued.filter((change) => change.insert && change.model === model).map((change) => String(change.record.uuid));
+      existing.set(model, new Set((await this.readByKey(model, ids)).keys()));
+    }
+    const claimed = new Set<string>();
+    const kept: PersistedChange[] = [];
+    for (const change of queued) {
+      if (change.insert) {
+        const uuid = String(change.record.uuid);
+        const key = `${change.model}\u0000${uuid}`;
+        if (claimed.has(key) || existing.get(change.model)!.has(uuid)) {
+          if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
+          continue;
+        }
+        claimed.add(key);
+      }
+      kept.push(change);
+    }
+    return kept;
   }
 
   /**

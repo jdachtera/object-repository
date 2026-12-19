@@ -20,7 +20,7 @@ import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
-import type { PatchOp } from "../../core/Backend.ts";
+import type { InsertMode, PatchOp } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -31,7 +31,8 @@ const CAPABILITIES: Capabilities = {
   sortPushdown: false, // ordering/paging are applied in memory after fetch
   joins: false,
   transactions: true,
-  changeFeed: true
+  changeFeed: true,
+  insertOnly: true
 };
 
 /** `DOMStringList` predates the iteration protocol and isn't spreadable under this package's lib set. */
@@ -189,9 +190,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return null;
   }
 
-  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[]): void {
+  save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
     this.registerModel(model, []);
-    this.saveQueue.push({ model, record, dirty });
+    this.saveQueue.push({ model, record, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, _ctx: Context): void {
@@ -200,7 +201,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const saved = this.saveQueue;
+    let saved = this.saveQueue;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
@@ -218,6 +219,10 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
+        // Insert-only writes, decided inside the write transaction (which IndexedDB serializes against every
+        // other writer of these stores): against the store and the batch's earlier inserts, before anything
+        // is written, so "fail" aborts the lot and "ignore" drops the write.
+        if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
         // Only a batch a unique index has to be checked for in JS awaits anything before its writes are issued.
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
@@ -238,6 +243,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           this.saveQueue = [...saved, ...this.saveQueue];
           this.removeQueue = [...removed, ...this.removeQueue];
         }
+        if (writing && (error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
         throw error;
       }
     }
@@ -255,6 +261,69 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     }
 
     return { saved, removed };
+  }
+
+  /**
+   * A native unique index's `ConstraintError` as `UniqueConstraintError`, with the error as `cause`. The
+   * error names no index, so the batch's saves are checked again (the write was rolled back): the first
+   * whose key a stored record, or an earlier save in the batch, holds names the model and the fields.
+   */
+  private async blameUnique(saved: PersistedChange[], error: unknown): Promise<UniqueConstraintError | unknown> {
+    const blame = (model: string, fields: string[]) => {
+      const mapped = new UniqueConstraintError(model, fields);
+      (mapped as { cause?: unknown }).cause = error;
+      return mapped;
+    };
+    try {
+      const models = unique(saved.map((change) => change.model));
+      const db = await this.ensureOpen(...models);
+      const tx = db.transaction(models, "readonly");
+      const claimed = new Map<string, string>();
+      for (const change of saved) {
+        const uuid = String(change.record.uuid);
+        for (const index of this.uniqueIndexes(change.model)) {
+          const spec = uniqueKeySpec(index);
+          const key = uniqueKey(change.record, spec);
+          if (key === null) continue;
+          const fields = index.fields.map((field) => field.path);
+          const at = `${change.model}\u0000${index.name}\u0000${key}`;
+          if (claimed.has(at) && claimed.get(at) !== uuid) return blame(change.model, fields);
+          claimed.set(at, uuid);
+          const store = tx.objectStore(change.model);
+          if (!store.indexNames.contains(index.name)) continue;
+          const values = spec.fields.map((field) => uniqueKeyValue(change.record, field, spec));
+          if (!values.every(isValidKey)) continue;
+          const holders = await requestResult<JsonObject[]>(store.index(index.name).getAll((values.length === 1 ? values[0] : values) as IDBValidKey));
+          if (holders.some((holder) => holder.uuid !== uuid && uniqueKey(holder, spec) === key)) return blame(change.model, fields);
+        }
+      }
+      return models.length === 1 ? blame(models[0]!, []) : error;
+    } catch {
+      return error;
+    }
+  }
+
+  /** The batch's saves without the insert-only ones the store (or an earlier insert in it) already holds. */
+  private async applyInsertModes(tx: IDBTransaction, queued: PersistedChange[]): Promise<PersistedChange[]> {
+    const claimed = new Set<string>();
+    const kept: PersistedChange[] = [];
+    for (const change of queued) {
+      if (change.insert) {
+        const uuid = String(change.record.uuid);
+        const key = `${change.model}\u0000${uuid}`;
+        const taken = claimed.has(key) || (await requestResult<number>(tx.objectStore(change.model).count(uuid))) > 0;
+        if (taken) {
+          if (change.insert === "fail") {
+            tx.abort();
+            throw new UniqueConstraintError(change.model, ["uuid"]);
+          }
+          continue;
+        }
+        claimed.add(key);
+      }
+      kept.push(change);
+    }
+    return kept;
   }
 
   /**
@@ -392,9 +461,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       applyPatch(record, ops);
       return { model, record };
     });
-    if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
-    for (const change of saved) store.put(change.record);
-    await transactionDone(tx);
+    try {
+      if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
+      for (const change of saved) store.put(change.record);
+      await transactionDone(tx);
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
+      throw error;
+    }
     for (const change of saved) {
       this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: structuredClone(change.record) });
     }
