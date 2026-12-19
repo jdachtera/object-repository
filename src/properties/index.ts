@@ -54,7 +54,7 @@ export {
 } from "./schema.ts";
 
 export type { Codec, ScalarOptions } from "./types.ts";
-export type { AnyProperty, PropertyMap, InferModel, StorableKeys } from "./infer.ts";
+export type { AnyProperty, PropertyMap, InferModel, StorableKeys, ScalarKeys, Snapshot } from "./infer.ts";
 export { schemaFingerprint, schemaDescriptor } from "./fingerprint.ts";
 
 import {

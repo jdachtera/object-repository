@@ -1218,18 +1218,17 @@ wpCase(
   }
 );
 
-// GAP · AUTO_INCREMENT. Every WordPress insert takes its id from the table's AUTO_INCREMENT ($wpdb->
-// insert_id); the ORM has no sequence/identity column and keys records by a caller-supplied string. The
-// workaround pinned: a counter row per table bumped with an atomic `inc`, whose new value `patch()`
-// returns. Cost: an extra round trip per insert, and `patch()` reads the row back in a second statement
-// (no UPDATE … RETURNING), so two concurrent writers can read back the same value — unlike AUTO_INCREMENT
-// it is only safe with a single writer or a unique index on the id column as the backstop.
+// SUPPORTED · AUTO_INCREMENT. Every WordPress insert takes its id from the table's AUTO_INCREMENT ($wpdb->
+// insert_id). The port keeps a counter row per table and bumps it with an increment-and-return —
+// `patch(table, { next_id: inc(1) }, { returning: true })`, whose `after` is the value *this* write left,
+// so two concurrent writers never read back the same id (`orm.sequence(name)` wraps the same step). A
+// table with no counter row yet returns null, not 1.
 wpCase(
-  "GAP AUTO_INCREMENT: no sequence — counter row + atomic inc (read-back is a second statement)",
+  "SUPPORTED AUTO_INCREMENT: counter row + increment-and-return (patch … { returning: true })",
   { created: [100, 2000, 101, 2001], missing: null, rows: [["100", 100, "Imported A"], ["101", 101, "Imported B"]] },
   async (backend) => {
     const { wp } = await site(backend);
-    const nextId = async (table: string) => (await wp.sequences.patch(table, { next_id: inc(1) }))!.next_id;
+    const nextId = async (table: string) => (await wp.sequences.patch(table, { next_id: inc(1) }, { returning: true }))!.after.next_id;
     const created: number[] = [];
     for (const title of ["Imported A", "Imported B"]) {
       const ID = await nextId("wp_posts");
@@ -1239,7 +1238,7 @@ wpCase(
       created.push(ID, meta_id);
     }
     await wp.posts.persist();
-    const missing = await wp.sequences.patch("wp_comments", { next_id: inc(1) }); // no row yet → null, not 1
+    const missing = await wp.sequences.patch("wp_comments", { next_id: inc(1) }, { returning: true }); // no row yet → null, not 1
     const rows = await wp.posts.all().filter(gte("ID", 100)).sort("ID").list();
     return { created, missing, rows: rows.map((p) => [p.uuid, p.ID, p.post_title]) };
   }

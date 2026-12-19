@@ -14,7 +14,8 @@ import { generateUuid } from "../core/uuid.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
-import type { AnyProperty, InferModel, PropertyMap } from "../properties/infer.ts";
+import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
+import { patchReturning } from "./returning.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalKey, decimalSpec, decimalText, decimalUnits, isDecimalKey } from "../core/decimal.ts";
@@ -717,7 +718,25 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * revoke). Elsewhere, or when a computed write has to be checked in JS, it is read-then-write:
    * correct, but not atomic against another writer.
    */
-  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression }): Promise<InferModel<P> | null> {
+  async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression; returning?: false }): Promise<InferModel<P> | null>;
+  /**
+   * With `{ returning: true }`, the record's scalar fields just before and just after *this* write, as
+   * detached snapshots — the portable `UPDATE … RETURNING`, for increment-and-return: of two concurrent
+   * `patch(id, { n: inc(1) }, { returning: true })`, each gets its own `after.n`. A compare-and-set over
+   * the atomic guarded update (`patchReturning`), tried again while another write gets in between;
+   * `null` when the record is missing or the guard fails. In a write-batching transaction it reads and
+   * queues as the transaction's other writes do.
+   */
+  async patch(
+    uuid: Uuid,
+    spec: PatchSpecFor<InferModel<P>>,
+    options: { where?: Expression; returning: true }
+  ): Promise<{ before: Snapshot<P>; after: Snapshot<P> } | null>;
+  async patch(
+    uuid: Uuid,
+    spec: PatchSpecFor<InferModel<P>>,
+    options?: { where?: Expression; returning?: boolean }
+  ): Promise<InferModel<P> | { before: Snapshot<P>; after: Snapshot<P> } | null> {
     this.assertImmediateWriteAllowed("patch()");
     if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
     // Which windows are open decides the fields written — and a model declaring one is registered only
@@ -725,6 +744,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
     this.stampUpdatedAt(ops);
+    if (options?.returning) return this.patchReturningOne(uuid, ops, options.where);
     // The cached instance stays the record's one instance: the write brings it up to the patched values
     // (keeping fields edited here and not yet saved), so an object reached through a relation, or held
     // from an earlier read, never holds the old ones. Saved, those would be written back over the patch.
@@ -740,6 +760,40 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.cache.invalidateResults();
     await this.catchUp(seen);
     return this.get(uuid);
+  }
+
+  /** `patch(…, { returning: true })`: see there. */
+  private async patchReturningOne(uuid: Uuid, ops: Record<string, PatchOp>, guard: Expression | undefined): Promise<{ before: Snapshot<P>; after: Snapshot<P> } | null> {
+    const where = guard ? and(eq("uuid", uuid), guard) : eq("uuid", uuid);
+    const pre = await this.preprocessWhere(where.serialize());
+    const node = substituteNode(pre.node, this.mirrors);
+    let result: { before: JsonObject; after: JsonObject } | null;
+    if (this.batching()) {
+      const [before] = await this.rowsInTransaction({ model: this.modelName, where: node, order: [], paging: { start: 0, end: 1 } });
+      const [after] = before ? await this.patchInTransaction(eq("uuid", uuid).serialize(), ops) : [];
+      result = before && after ? { before, after } : null;
+    } else {
+      const seen = this.baselinesOf([uuid]);
+      result = await patchReturning(this.backend, this.ctx, this.modelName, node, (row) => {
+        applyPatch(row, ops);
+        this.checkComputed(row, ops);
+        return row;
+      });
+      this.cache.invalidateResults();
+      await this.catchUp(seen);
+    }
+    return result && { before: this.snapshot(result.before), after: this.snapshot(result.after) };
+  }
+
+  /** A stored row's scalar fields, decoded, in a new object (`Snapshot`). */
+  private snapshot(row: JsonObject): Snapshot<P> {
+    const out: Record_ = { uuid: row.uuid };
+    for (const [name, property] of Object.entries(this.properties) as Array<[string, AnyProperty]>) {
+      if (property.kind !== "scalar") continue;
+      const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
+      if (value !== undefined) out[name] = property.decode(value);
+    }
+    return out as Snapshot<P>;
   }
 
   /** Whether a write to `uuid` is queued here (by this repository's queue, or its transaction's) and not yet stored. */

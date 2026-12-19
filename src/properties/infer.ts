@@ -55,3 +55,14 @@ export type InferModel<P extends PropertyMap> = Prettify<
 export type StorableKeys<P extends PropertyMap> = {
   [K in keyof P]: P[K] extends ComputedProperty<any> ? never : K;
 }[keyof P];
+
+/** The keys of `P` that are scalar fields (stored, not computed, not relations). */
+export type ScalarKeys<P extends PropertyMap> = {
+  [K in keyof P]: P[K] extends ComputedProperty<any> ? never : P[K] extends ScalarProperty<any, any> ? K : never;
+}[keyof P];
+
+/**
+ * A record's scalar fields (and `uuid`) at one moment, detached from the identity map: what a returning
+ * patch (`patch(…, { returning: true })`) gives for the record before and after its write.
+ */
+export type Snapshot<P extends PropertyMap> = Prettify<Pick<InferModel<P>, ScalarKeys<P> | "uuid">>;

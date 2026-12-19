@@ -11,7 +11,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Sequences and increment-and-return: no auto-increment, no `UPDATE … RETURNING`. | 6 | 2–3 weeks: `patch(…, { returning })` plus a `sequence()` helper. |
 
 ## Larger extensions to the query model
 
@@ -49,4 +48,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Soft-deleted rows behind a reference: `get(uuid, { includeDeleted: true })`, and a relation declared
   `includeDeleted: true` resolves a soft-deleted target.
 - Bitwise flags: `bitAnd`/`bitOr`/`bitXor` and `hasFlags("flags", mask)`, pushed down on every engine.
+- Increment-and-return and sequences: `patch(id, { n: inc(1) }, { returning: true })` (the values this
+  write read and left) and `orm.sequence(name).next()` / `reserve(n)` (AUTO_INCREMENT across processes).
 - Counter updates: `patchWhere(…, inc(n))`, atomic on every engine.

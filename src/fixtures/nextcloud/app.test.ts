@@ -894,20 +894,30 @@ describe("locking, mounts and tags", () => {
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
 
 describe("cross-cutting gaps", () => {
-  // GAP — AUTO_INCREMENT. Every Nextcloud insert into filecache, share, mounts, storages, systemtag …
-  // reads `$qb->getLastInsertId()`. There is no sequence/auto-increment: the port allocates `MAX(id) +
-  // 1` (one aggregate per insert). Two processes allocating at the same time get the same id; the
-  // second insert then fails on the unique id index (pinned below: both callers computed the same
-  // fileid), so every insert needs a retry loop.
-  onEveryEngine(engines, "GAP AUTO_INCREMENT — MAX(id)+1 allocation collides between processes", async (backend) => {
-    const { nc } = await nextcloud(backend);
-    const [a, b] = await Promise.all([nextId(nc.filecache, "fileid"), nextId(nc.filecache, "fileid")]);
-    const save = (fileid: number, path: string) => async () => {
-      nc.filecache.save(nc.filecache.createInstance({ uuid: `n${path}`, fileid, storage: 1, path, path_hash: md5(path), parent: 2, name: path }));
-      await nc.filecache.persist();
-    };
-    return { a, b, first: await outcome(save(a, "files/a.txt")), second: await outcome(save(b, "files/b.txt")) };
-  });
+  // AUTO_INCREMENT. Every Nextcloud insert into filecache, share, mounts, storages, systemtag … reads
+  // `$qb->getLastInsertId()`. Allocating `MAX(id) + 1` (one aggregate per insert) collides: two processes
+  // allocating at the same time get the same id, and the second insert fails on the unique id index.
+  // `orm.sequence(…)` hands out each id once, across processes — both inserts go through.
+  onEveryEngine(
+    engines,
+    "AUTO_INCREMENT — MAX(id)+1 collides between processes; orm.sequence() does not",
+    async (backend) => {
+      const { orm, nc } = await nextcloud(backend);
+      const [naiveA, naiveB] = await Promise.all([nextId(nc.filecache, "fileid"), nextId(nc.filecache, "fileid")]);
+      const fileids = orm.sequence("oc_filecache.fileid", { start: naiveA });
+      const other = new RepositoryManager({ backend }).sequence("oc_filecache.fileid", { start: naiveA }); // a second process
+      const [a, b] = await Promise.all([fileids.next(), other.next()]);
+      const save = (fileid: number, path: string) => async () => {
+        nc.filecache.save(nc.filecache.createInstance({ uuid: `n${path}`, fileid, storage: 1, path, path_hash: md5(path), parent: 2, name: path }));
+        await nc.filecache.persist();
+      };
+      expect(naiveA).toBe(naiveB);
+      expect(a).not.toBe(b);
+      return { naiveCollides: naiveA === naiveB, ids: [a, b].sort((x, y) => x - y), first: await outcome(save(a, "files/a.txt")), second: await outcome(save(b, "files/b.txt")) };
+    },
+    undefined,
+    { "Postgres (pg-mem)": "pg-mem has no row locks: two concurrent guarded updates both win (real Postgres locks the row)" }
+  );
 
   // Insert-only writes and a portable unique-violation error. Nextcloud's idiom is "INSERT, and on
   // REASON_UNIQUE_CONSTRAINT_VIOLATION do something else" (Cache::insert, Storage, createGroup, assignTags,

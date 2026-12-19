@@ -1,3 +1,4 @@
+import { Sequence, type SequenceOptions } from "./sequence.ts";
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
@@ -376,6 +377,16 @@ export class RepositoryManager {
    * A batching backend must be able to drop its queue (`Backend.discardPending`), or the rolled-back
    * writes would be committed by the next `persist()`; a backend without it is refused.
    */
+  /**
+   * A sequence: numbers handed out once each, across every process on this store — the portable
+   * AUTO_INCREMENT. `await orm.sequence("posts").next()` takes the next one; `reserve(n)` a block.
+   * Not transactional, like a database sequence: a number taken inside a transaction that rolls back is
+   * not given back (see `Sequence`).
+   */
+  sequence(name: string, options?: SequenceOptions): Sequence {
+    return new Sequence(this.backend, this.ctx, name, options);
+  }
+
   async transaction<T>(fn: (tx: TransactionScope) => Promise<T>): Promise<T> {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
     // So no write inside `fn` has to wait for the journal to be read, and saves held until it was are

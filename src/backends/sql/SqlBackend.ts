@@ -1051,15 +1051,30 @@ export class SqlBackend
         return false;
       });
       const columns = this.columns(model);
+      const insertSql = (rows: number) =>
+        this.dialect.name === "mysql"
+          ? `INSERT INTO ${this.dialect.ref(model)} (${columns.map((column) => this.dialect.column(column)).join(", ")}) VALUES ${Array.from({ length: rows }, () => `(${columns.map(() => "?").join(", ")})`).join(", ")}`
+          : this.dialect.upsertMany(model, columns, rows, []);
+      const lost = new Set<PersistedChange>();
       for (const chunk of chunked(fresh, this.rowsPer(columns.length))) {
-        const params = chunk.flatMap((change) => this.encodeRow(model, change.record));
-        const sql =
-          this.dialect.name === "mysql"
-            ? `INSERT INTO ${this.dialect.ref(model)} (${columns.map((column) => this.dialect.column(column)).join(", ")}) VALUES ${chunk.map(() => `(${columns.map(() => "?").join(", ")})`).join(", ")}`
-            : this.dialect.upsertMany(model, columns, chunk.length, []);
-        await exec.run(sql, params);
+        try {
+          await exec.run(insertSql(chunk.length), chunk.flatMap((change) => this.encodeRow(model, change.record)));
+        } catch (error) {
+          // MySQL: another writer inserted one of these uuids since the read. A failed statement writes
+          // none of its rows (the transaction goes on), so insert them one by one: an "ignore" insert
+          // that meets the other row gives way, a "fail" one fails the persist.
+          if (!isPrimaryKeyDuplicate(error) || !chunk.some((change) => change.insert === "ignore")) throw error;
+          for (const change of chunk) {
+            try {
+              await exec.run(insertSql(1), this.encodeRow(model, change.record));
+            } catch (rowError) {
+              if (!isPrimaryKeyDuplicate(rowError) || change.insert !== "ignore") throw rowError;
+              lost.add(change);
+            }
+          }
+        }
       }
-      kept.push(...fresh);
+      kept.push(...fresh.filter((change) => !lost.has(change)));
     }
     return kept;
   }

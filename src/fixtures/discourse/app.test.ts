@@ -279,13 +279,13 @@ describe("discourse", () => {
     return { error, afterRollback, topicId, committed };
   });
 
-  describe("GAP: next_post_number's UPDATE … RETURNING inside the transaction (natural port)", () => {
+  describe("next_post_number's UPDATE … RETURNING inside the transaction (natural port)", () => {
     const naturalPort = async (backend: Backend) => {
       const { orm, m } = await forum(backend);
       return orm.transaction(async (tx) => {
         const topics = tx.repository<typeof m.topics>("dc_topics");
-        const topic = await topics.patch("11", { highest_post_number: inc(1), posts_count: inc(1) });
-        return topic?.highest_post_number;
+        const bumped = await topics.patch("11", { highest_post_number: inc(1), posts_count: inc(1) }, { returning: true });
+        return bumped?.after.highest_post_number;
       });
     };
     it("joins the transaction on the write-batching reference", async () => {

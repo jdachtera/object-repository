@@ -130,9 +130,17 @@ await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) =
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
 await wallets.patch(id, { used: op.inc(n) }, { where: lte("used", cap - n) }); // null if the guard fails
+const { after } = (await counters.patch(id, { n: op.inc(1) }, { returning: true }))!;  // UPDATE … RETURNING
+const postId = await orm.sequence("posts").next();                               // AUTO_INCREMENT, across processes
 await sessions.removeWhere(lt("expiresAt", Date.now()));
 await users.patchWhere(eq("active", false), { archived: true });               // returns the count changed
 ```
+
+`patch(…, { returning: true })` resolves the record's scalar fields just before and just after *this*
+write (detached snapshots), so of two concurrent `inc(1)`s each gets its own value. `orm.sequence(name,
+{ start, step })` builds on it: `next()` and `reserve(n)` never hand out a number twice, across processes.
+Like a database sequence it is not transactional — a number taken in a transaction that rolls back is not
+given back.
 
 Filters, sorts, paging, counts and aggregates compile to native SQL or Mongo queries where the
 backend supports them, and run in memory otherwise, with the same results. Group keys come back as

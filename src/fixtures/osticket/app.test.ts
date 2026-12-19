@@ -181,20 +181,18 @@ ostCase(
   }
 );
 
-// GAP · Sequence::__next() runs `db_autocommit(false); SELECT … FOR UPDATE; next += increment; save` so
-// concurrent requests can never hand out the same number. The ORM has no row lock (`FOR UPDATE`) and no
-// atomic increment-and-return; a straight port (read next, write next+1) issues the same number to two
-// interleaved requests. Pinned below with a deterministic interleaving of two "requests" (two managers on
-// one store): the naive port duplicates; the workaround — compare-and-set with a conditional patch
-// `patch(uuid, { next }, { where: eq("next", seen) })` and retry — hands out distinct numbers on every
-// engine. Cost: a retry loop.
+// SUPPORTED · Sequence::__next() runs `db_autocommit(false); SELECT … FOR UPDATE; next += increment; save`
+// so concurrent requests can never hand out the same number. A straight port (read next, write next+1)
+// issues the same number to two interleaved requests — pinned with a deterministic interleaving of two
+// "requests" (two managers on one store). The increment-and-return `patch(uuid, { next: inc(increment) },
+// { returning: true })` is the port of the locked step: each request gets the `before.next` its own write
+// advanced from, so two concurrent requests get distinct numbers on every engine.
 // The two managers share one backend object, and so its change feed: when A commits, B's loaded (and not yet
-// edited) sequence takes A's `next` before B increments it, so the counter ends at 1002 rather than losing A's
-// increment. Both requests were still issued 1000. Between two real processes, which share no feed, B writes
-// 1001 over A's 1001 and A's increment is lost as well.
+// edited) sequence takes A's `next` before B increments it, so the naive counter ends at 1002 rather than
+// losing A's increment. Both requests were still issued 1000.
 ostCase(
-  "GAP Sequence::__next without SELECT … FOR UPDATE: naive port duplicates, compare-and-set recovers",
-  { naive: { a: 1000, b: 1000, stored: 1002 }, cas: { a: 1002, b: 1003, bAttempts: 2, stored: 1004 } },
+  "SUPPORTED Sequence::__next: naive port duplicates, increment-and-return doesn't",
+  { naive: { a: 1000, b: 1000, stored: 1002 }, returning: { issued: [1002, 1003], stored: 1004 } },
   async (backend) => {
     const a = await helpdesk(backend);
     const b = await open(backend); // a second PHP request on the same database
@@ -214,22 +212,15 @@ ostCase(
     await b.m.sequence.persist();
     naive.stored = (await read(a.m)).next;
 
-    // compare-and-set: request B's first attempt fails its guard and retries
-    const cas = async (m: OsticketModels, before?: () => Promise<void>) => {
-      for (let attempt = 1; attempt <= 5; attempt++) {
-        const seq = await fresh(m);
-        if (attempt === 1 && before) await before();
-        const won = await m.sequence.patch(seq.uuid, { next: seq.next + seq.increment }, { where: eq("next", seq.next) });
-        if (won) return { issued: seq.next, attempts: attempt };
-      }
-      return { issued: -1, attempts: 5 };
+    // increment-and-return: both requests at once
+    const next = async (m: OsticketModels) => {
+      const seq = await fresh(m);
+      return (await m.sequence.patch(seq.uuid, { next: inc(seq.increment) }, { returning: true }))!.before.next;
     };
-    let issuedA = 0;
-    const bResult = await cas(b.m, async () => {
-      issuedA = (await cas(a.m)).issued; // A completes a whole next() between B's read and B's write
-    });
-    return { naive, cas: { a: issuedA, b: bResult.issued, bAttempts: bResult.attempts, stored: (await fresh(b.m)).next } };
-  }
+    const issued = (await Promise.all([next(a.m), next(b.m)])).sort((x, y) => x - y);
+    return { naive, returning: { issued, stored: (await fresh(b.m)).next } };
+  },
+  { "Postgres (pg-mem)": "pg-mem has no row locks: two concurrent guarded updates both win (real Postgres locks the row)" }
 );
 
 // GAP · bigint(20) unsigned `sequence.next` (and `file.size`): the ORM's `integer()` is a JS number, so a

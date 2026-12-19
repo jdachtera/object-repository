@@ -19,6 +19,15 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `INTEGER` on SQLite, `NumberLong` on Mongo) and exact in filters, sorts, unique keys, keyset paging,
   `inc`/`mul` and `sum`/`min`/`max` (typed `bigint`). IndexedDB and the in-memory store keep a key that
   sorts in numeric order. `integer` → `bigint` is a widening retype.
+- `patch(uuid, spec, { returning: true })` — increment-and-return: resolves `{ before, after }`, the
+  record's scalar fields (`Snapshot<P>`) just before and after this write. A compare-and-set over the
+  atomic guarded update every engine has, tried again while another write gets in between
+  (`PatchContentionError` after 64 lost attempts). Works with `where` guards and inside transactions.
+- `orm.sequence(name, { start, step })`: `next()`, `reserve(n)` and `current()` — numbers handed out once
+  each across processes, stored in the reserved `_object_repository_sequences` model. Not transactional,
+  like `nextval`.
+- MySQL: an insert-only `"ignore"` write that races another writer's insert of the same uuid gives way
+  instead of failing the persist.
 - `sum`/`avg`/`min`/`max` take `{ ifEmpty: null }`: `null` instead of 0 when no row has a numeric value,
   typed `R | null`. Numeric aggregates also accept `nullable()` and optional number fields in their types.
 - `get(uuid, { includeDeleted: true })` and `getMany(uuids, { includeDeleted: true })` read soft-deleted
