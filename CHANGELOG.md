@@ -8,6 +8,14 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `BackendSyncTarget` runs in several processes over one store: sequence numbers come from a sequence
+  in the store, and a pull cursor asks again for the numbers below it another process hadn't committed
+  yet (`gapTimeoutMs`). `compact()` removes the changes later whole-record changes make obsolete.
+- Change-feed resume: a `BackendAdapter` keeps a dropped subscriber's session for a while
+  (`feedResume`, default 30 s and the last 500 events), and a reconnect that names the last event it got
+  (`Last-Event-ID` over SSE, `resume` over a WebSocket, both sent by the library's transports) receives
+  what it missed, through its own read policy, without `onReconnect`. Every event carries its id; a
+  WebSocket `subscribe` is answered with `{ type: "subscribed", resumed }`.
 - `fold(value)` and `{ fold: true }` on `includesText`/`startsWith`/`endsWith`: Unicode- and
   accent-insensitive matching (NFKD, combining marks dropped, lowercased), on every engine. It runs in
   memory over the rows the rest of the filter narrows to in the store. Mongo now answers a condition
@@ -132,6 +140,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- A live query filtered across relations follows every hop (`customer.address.country`), and a related
+  model wakes it only for a record that matches the filter's part on it before or after the write (or,
+  on the way, whose relation changed). Before, it followed one hop and woke on any change to the related
+  model. A live query doesn't re-run for a change to a related record's other fields: make that model's
+  records live too where you show them.
 - A dotted patch key under an `embedded()` field (`{ "address.city": set("Bonn") }`, `{ "stats.views":
   inc(1) }`) patches inside the field's value on every engine, creating the objects on the way, and the
   result is held to the field's schema. Before, every engine but Mongo stored a top-level property
@@ -186,6 +199,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Field-level sync after a restart: a `SyncBackend` that hadn't seen a record yet in its session treated
+  the next save of it as an insert and versioned every field anew, so a peer's concurrent edit to
+  another field was lost. The save now reads the versions the local store holds (at `persist`), and
+  bumps only the fields it changed. The replica's clock moves past those versions first, so a clock
+  that restarted behind them doesn't lose the edit to its own past.
 - `windowed()` on pg-mem failed (it has no `OVER`): it now ranks in memory there.
 - `create()` and `persist()` called at once on one manager: each flush took the whole write queue, so
   of two concurrent `create()`s the second resolved `{ inserted: false }` though its record was stored,

@@ -4,7 +4,7 @@ import type { TransportAdapter, WireError } from "../../core/Transport.ts";
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
+import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /**
  * The server socket as the Workers hibernation API hands it out. Structural, so the library needs
@@ -147,7 +147,10 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       if (refusal) {
         this.unsubscribe(attachment.id);
         this.trySend(socket, errorFrame(refusal));
-      } else this.ensureFeed(socket);
+        return;
+      }
+      if (subscribe.resume) this.unsubscribe(attachment.id); // the resumed feed replaces this one
+      this.trySend(socket, subscribedFrame(this.ensureFeed(socket, subscribe.resume)));
       return;
     }
     this.ensureFeed(socket);
@@ -201,17 +204,23 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     return this.adapter.admitSubscriber?.(schema) ?? null;
   }
 
-  private ensureFeed(socket: S): void {
+  /** Open the socket's feed if it has none; resolves whether it resumed the subscription `resume` names. */
+  private ensureFeed(socket: S, resume?: string): boolean {
     const attachment = this.attachmentOf(socket);
-    if (!attachment || this.feeds.has(attachment.id)) return;
-    if (this.refusal(attachment.schema)) return; // not admitted (yet): a `subscribe` frame may admit it
-    if (!this.adapter.subscribe) return;
+    if (!attachment || this.feeds.has(attachment.id)) return false;
+    if (this.refusal(attachment.schema)) return false; // not admitted (yet): a `subscribe` frame may admit it
+    if (!this.adapter.subscribe) return false;
     const { id } = attachment;
-    const unsubscribe = this.adapter.subscribe((event: unknown) => {
-      // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
-      if (!this.trySend(socket, eventFrame(event))) this.unsubscribe(id);
-    }, attachment.ctx);
-    this.feeds.set(id, unsubscribe);
+    const subscription = this.adapter.subscribe(
+      (event: unknown, eventId?: string) => {
+        // A failed send means the socket is gone without a close event reaching us yet; stop feeding it.
+        if (!this.trySend(socket, eventFrame(event, eventId))) this.unsubscribe(id);
+      },
+      attachment.ctx,
+      resume
+    );
+    this.feeds.set(id, subscription);
+    return !!subscription.resumed;
   }
 
   private drop(socket: S): void {

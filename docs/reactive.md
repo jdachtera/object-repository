@@ -38,12 +38,17 @@ const unsubscribe = todos.all().subscribe(
 ```
 
 A live query re-runs only when the changed record matches its filter before or after the write, so a
-write to a row outside the filter never wakes it. A query on `orders` filtered by `customer.country`
-also re-runs when a customer changes. Coarser cases:
+write to a row outside the filter never wakes it. A filter across relations is followed hop by hop:
+`orders` filtered by `customer.address.country` re-runs when an address's `country` moves to or from
+the value, and when a customer's `address` changes — not for other customers or addresses, nor for a
+customer field the filter doesn't read. Coarser cases:
 
 - An unfiltered query (`all()`) re-runs on every write to its model.
-- A query with a relation filter re-runs on any change to either model.
-- Only one relation hop is followed: `order.customer.region.name` tracks `customer`, not `region`.
+- A query with a relation filter re-runs on every write to its own model.
+- A correlated `existsIn` (one using `outer()`) re-runs on every write to the other model.
+
+A live query follows what decides *which* records it returns. To show fields of related records that
+can change (`order.customer.name`), make a live query of those too.
 
 ## Optimistic writes
 

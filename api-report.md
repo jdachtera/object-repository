@@ -546,7 +546,7 @@ class Repository
   new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean) => Repository<P>
   readonly modelName: string
   readonly properties: P
-  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; } | undefined) => () => void
+  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; viaRelation?: boolean | undefined; } | undefined) => () => void
   createInstance(data?: Partial<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }>) => { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }
   all() => QueryCollection<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }>
   get(uuid: string, options?: ReadOptions | undefined) => Promise<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; } | null>
@@ -747,7 +747,7 @@ interface Transport
   subscribe?: ((op: WireRequest, onEvent: (event: unknown) => void, ctx: Context, onEnd?: (() => void) | undefined) => WireUnsubscribe) | undefined
 interface TransportAdapter
   handle(request: WireRequest, ctx: Context) => Promise<WireResponse>
-  subscribe?: ((onEvent: (event: unknown) => void, ctx: Context) => WireUnsubscribe) | undefined
+  subscribe?: ((onEvent: (event: unknown, id?: string | undefined) => void, ctx: Context, resume?: string | undefined) => WireUnsubscribe & { resumed?: boolean | undefined; }) | undefined
   admitSubscriber?: ((schema: SchemaAdvertisement | undefined) => WireError | null) | undefined
 class UniqueConstraintError
   new(model: string, fields: string[]) => UniqueConstraintError
@@ -1788,8 +1788,10 @@ class BackendSyncTarget
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
   push(changes: SyncChange[], _ctx: Context) => Promise<SyncPushResult>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
+  compact() => Promise<number>
 interface BackendSyncTargetOptions
   changelogModel?: string | undefined
+  gapTimeoutMs?: number | undefined
 class HybridLogicalClock
   new(nodeId: string) => HybridLogicalClock
   now() => string
@@ -2001,7 +2003,8 @@ class BackendAdapter
   new(options: BackendAdapterOptions) => BackendAdapter
   handle(request: WireRequest, ctx: Context) => Promise<WireResponse>
   admitSubscriber(schema: SchemaAdvertisement | undefined) => { code: string; message: string; } | null
-  subscribe(onEvent: (event: ChangeEvent) => void, ctx: Context) => Unsubscribe
+  subscribe(onEvent: (event: ChangeEvent, id?: string | undefined) => void, ctx: Context, resume?: string | undefined) => FeedSubscription
+  close() => void
 interface BackendAdapterOptions
   backend: Backend<JsonObject>
   models: ModelSource | null
@@ -2011,6 +2014,7 @@ interface BackendAdapterOptions
   fingerprint?: string | undefined
   schema?: SchemaVersioning | undefined
   onError?: ((error: unknown, request: WireRequest, ctx: Context) => void) | undefined
+  feedResume?: false | FeedResumeOptions | undefined
 class DurableObjectSocketHost
   new<S extends HibernatableSocket>(state: DurableObjectStateLike<S>, adapter: TransportAdapter, options?: DurableObjectSocketHostOptions) => DurableObjectSocketHost<S>
   upgrade(request: Request) => Promise<Response>
@@ -2659,7 +2663,7 @@ class Repository
   new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean) => Repository<P>
   readonly modelName: string
   readonly properties: P
-  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; } | undefined) => () => void
+  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; viaRelation?: boolean | undefined; } | undefined) => () => void
   createInstance(data?: Partial<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }>) => { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }
   all() => QueryCollection<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }>
   get(uuid: string, options?: ReadOptions | undefined) => Promise<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; } | null>
@@ -2895,7 +2899,7 @@ interface Transport
   subscribe?: ((op: WireRequest, onEvent: (event: unknown) => void, ctx: Context, onEnd?: (() => void) | undefined) => WireUnsubscribe) | undefined
 interface TransportAdapter
   handle(request: WireRequest, ctx: Context) => Promise<WireResponse>
-  subscribe?: ((onEvent: (event: unknown) => void, ctx: Context) => WireUnsubscribe) | undefined
+  subscribe?: ((onEvent: (event: unknown, id?: string | undefined) => void, ctx: Context, resume?: string | undefined) => WireUnsubscribe & { resumed?: boolean | undefined; }) | undefined
   admitSubscriber?: ((schema: SchemaAdvertisement | undefined) => WireError | null) | undefined
 type Unsubscribe = () => void
 interface UpsertingBackend

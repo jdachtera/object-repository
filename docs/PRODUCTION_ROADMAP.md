@@ -41,16 +41,15 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Transport and sync
 
-- [ ] **Change-feed resume (M).** Both transports reconnect a dropped feed (with backoff and, on
-      WebSocket, a heartbeat) and call `onReconnect`, but a `BackendAdapter` feed does not replay the
-      changes made while it was down: that needs a server-side change log a client can resume from by
-      cursor. (Sync already resumes: `SyncBackend.watch` pulls from its changelog cursor on reconnect.)
-- [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
-      (several processes need a shared sequence), and the changelog is never compacted.
-- [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
-      one session, and merges are per top-level field only.
-- [ ] **Multi-hop `liveQuery` (S).** Relation-filtered live queries follow one hop, and wake on any
-      change to either model.
+- [ ] **Change-feed resume across processes (S–M).** A dropped feed resumes from the adapter's
+      in-process sessions (`feedResume`); a reconnect that lands on another process starts over. A
+      shared session store (or sticky sessions) would close that.
+- [ ] **Tombstone retention (S).** `compact()` keeps every removal's tombstone, since a client that
+      hasn't pulled it would keep the record; dropping old ones needs a cursor floor below which a
+      client resyncs from scratch.
+- [ ] **Nested field-level merges (M).** `fieldLevel` merges per top-level field: two devices editing
+      different keys of one `embedded()` value concurrently keep one device's value. Per-path versions
+      change what a change carries, so every client has to understand them before any sends them.
 
 ### Migrations
 

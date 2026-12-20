@@ -104,11 +104,15 @@ through the same instance by itself. On Cloudflare, see
 
 ## Guarantees & limits
 
-- **Durable.** A restarted server re-seeds its append cursor from the persisted log, so sequence
-  numbers never collide.
-- **Run one hub process.** `push` is serialized within one process. Several server processes sharing
-  one store can assign the same sequence number to concurrent pushes.
-- **The log only grows.** Compaction is not built.
+- **Durable, and several processes.** Sequence numbers come from a sequence in the store
+  (`orm.sequence`), so processes sharing one store never hand out the same one, and a restart carries
+  on. One process can commit a later number before another commits an earlier one: a pull cursor
+  remembers the numbers below it it hasn't seen and asks for them again until they turn up, or for
+  `gapTimeoutMs` (default 60 s), so no change is skipped. Two processes may both accept a push of the
+  same record; every client still ends on the higher version.
+- **Compaction.** `target.compact()` removes the changes a later whole-record change of the same record
+  makes obsolete, and keeps each record's latest change (a removal's tombstone too) and field-level
+  changes. Run it from a scheduled job; pulls and pushes can go on meanwhile.
 - **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
   server's notices. A notice carries no data: what it says is only that a pull would return something.
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out

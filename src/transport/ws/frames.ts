@@ -6,9 +6,14 @@ import type { TransportAdapter, WireError, WireRequest } from "../../core/Transp
  * Object) so they cannot drift apart: the client (`WebSocketTransport`) speaks exactly one protocol.
  */
 
-/** Encode a pushed change-feed event. */
-export function eventFrame(event: unknown): string {
-  return JSON.stringify({ type: "event", event });
+/** Encode a pushed change-feed event, with its position in the subscription (`id`) when it has one. */
+export function eventFrame(event: unknown, id?: string): string {
+  return JSON.stringify(id ? { type: "event", event, id } : { type: "event", event });
+}
+
+/** Answer a `subscribe` frame: whether the feed took up where the client's `resume` id left it. */
+export function subscribedFrame(resumed: boolean): string {
+  return JSON.stringify({ type: "subscribed", resumed });
 }
 
 /** Encode a refusal that answers no request (a `subscribe` the server will not admit). */
@@ -20,10 +25,11 @@ export function errorFrame(error: WireError): string {
  * A `{ type: "subscribe", schema }` frame — the client (re)opening its change feed with its schema
  * advertisement, sent on every new socket — or `null` for anything else.
  */
-export function subscribeMessage(data: string): { schema: WireRequest["schema"] } | null {
+export function subscribeMessage(data: string): { schema: WireRequest["schema"]; resume?: string } | null {
   try {
-    const message = JSON.parse(data) as { type?: string; schema?: WireRequest["schema"] };
-    return message?.type === "subscribe" ? { schema: message.schema } : null;
+    const message = JSON.parse(data) as { type?: string; schema?: WireRequest["schema"]; resume?: unknown };
+    if (message?.type !== "subscribe") return null;
+    return typeof message.resume === "string" && message.resume ? { schema: message.schema, resume: message.resume } : { schema: message.schema };
   } catch {
     return null;
   }

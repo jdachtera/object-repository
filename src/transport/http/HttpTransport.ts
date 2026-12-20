@@ -116,10 +116,14 @@ export class HttpTransport implements Transport {
     void (async () => {
       let delayMs = 0;
       let opened = false;
+      // The id of the last event delivered: sent on a reconnect (`Last-Event-ID`) so a server that kept
+      // the subscription replays what was missed instead of starting over.
+      const feed = { lastId: undefined as string | undefined };
       for (;;) {
         const started = Date.now();
-        const outcome = await this.stream(controller.signal, onEvent, op.schema, () => {
-          if (opened) {
+        const outcome = await this.stream(controller.signal, onEvent, op.schema, feed, (resumed) => {
+          // Taken up where it dropped, nothing missed: no refetch needed.
+          if (opened && !resumed) {
             try {
               this.options.onReconnect?.();
             } catch {
@@ -151,11 +155,17 @@ export class HttpTransport implements Transport {
     signal: AbortSignal,
     onEvent: (event: unknown) => void,
     schema: WireRequest["schema"],
-    onOpen: () => void
+    feed: { lastId: string | undefined },
+    onOpen: (resumed: boolean) => void
   ): Promise<"refused" | "ended"> {
     try {
       const response = await this.fetchImpl(this.baseUrl + this.changesPath, {
-        headers: { ...(await this.headers()), accept: "text/event-stream", ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}) },
+        headers: {
+          ...(await this.headers()),
+          accept: "text/event-stream",
+          ...(schema ? { [SCHEMA_HEADER]: JSON.stringify(schema) } : {}),
+          ...(feed.lastId ? { "last-event-id": feed.lastId } : {})
+        },
         signal
       });
       // Refused for good: a stale client's schema (409), or no feed served here (404, 405, 410, 501). Any
@@ -166,7 +176,13 @@ export class HttpTransport implements Transport {
       }
       const body = response.body;
       if (!body) return "refused";
-      onOpen();
+      // Opened once the server's first frame tells whether it resumed (`:resumed`) or started over.
+      let announced = false;
+      const announce = (resumed: boolean) => {
+        if (announced) return;
+        announced = true;
+        onOpen(resumed);
+      };
 
       const reader = body.getReader();
       const decoder = new TextDecoder();
@@ -180,8 +196,14 @@ export class HttpTransport implements Transport {
         while ((boundary = buffer.indexOf("\n\n")) >= 0) {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
+          announce(frame.trim() === ":resumed");
+          let id: string | undefined;
           for (const line of frame.split("\n")) {
-            if (line.startsWith("data:")) onEvent(JSON.parse(line.slice(5).trim()));
+            if (line.startsWith("id:")) id = line.slice(3).trim();
+            else if (line.startsWith("data:")) {
+              onEvent(JSON.parse(line.slice(5).trim()));
+              if (id) feed.lastId = id;
+            }
           }
         }
       }

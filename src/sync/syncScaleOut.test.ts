@@ -1,0 +1,209 @@
+/**
+ * Several sync hub processes over one store: two `BackendSyncTarget`s on separate connections to one
+ * SQLite file. Sequence numbers come from the store, so they never collide; a pull that sees a later
+ * number committed before an earlier one asks for the earlier one again until it turns up, so no change
+ * is skipped; `compact()` drops what later whole-record changes make obsolete.
+ */
+import { describe, it, expect } from "vitest";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { BackendSyncTarget } from "./BackendSyncTarget.js";
+import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import type { Backend } from "../core/Backend.js";
+import type { SyncChange } from "../core/SyncTarget.js";
+import pg from "pg";
+import { createPool } from "mysql2/promise";
+import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
+import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
+import { requireLiveDb } from "../testing/liveDb.testutil.js";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+const { mkdtempSync, rmSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const { tmpdir } = process.getBuiltinModule("node:os") as typeof import("node:os");
+const { join } = process.getBuiltinModule("node:path") as typeof import("node:path");
+
+function file() {
+  const dir = mkdtempSync(join(tmpdir(), "sync-scale-"));
+  return { path: join(dir, "hub.db"), done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/** A connection of its own, as another process would have; `hold` delays its commits until released. */
+function connection(path: string) {
+  const db = new DatabaseSync(path);
+  db.exec("PRAGMA busy_timeout = 5000");
+  const backend = new SQLiteBackend(db);
+  let gate: Promise<void> | null = null;
+  let release = () => {};
+  const held = new Proxy(backend, {
+    get(target, prop, receiver) {
+      if (prop === "persist") {
+        return async (c: never) => {
+          if (gate) await gate;
+          return target.persist(c);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  }) as Backend;
+  return {
+    backend: held,
+    hold: () => (gate = new Promise((resolve) => (release = () => ((gate = null), resolve())))),
+    release: () => release(),
+    close: () => db.close()
+  };
+}
+
+const change = (uuid: string, version: string, extra: Partial<SyncChange> = {}): SyncChange => ({ model: "note", uuid, kind: "saved", record: { uuid, v: version }, version, ...extra });
+
+async function pullAll(target: BackendSyncTarget, cursor: string | null) {
+  const seen: SyncChange[] = [];
+  for (;;) {
+    const page = await target.pull(cursor, ctx, { limit: 100 });
+    seen.push(...page.changes);
+    cursor = page.cursor;
+    if (!page.hasMore) return { seen, cursor };
+  }
+}
+
+describe("sync hubs in several processes", () => {
+  it("deliver a change committed after a later one, on the next pull", async () => {
+    const { path, done } = file();
+    const [a, b] = [connection(path), connection(path)];
+    try {
+      const [hubA, hubB] = [new BackendSyncTarget(a.backend), new BackendSyncTarget(b.backend)];
+      await hubA.push([change("warm", "v000")], ctx); // both hubs' sequences exist
+      await hubB.push([change("warm2", "v000")], ctx);
+      const reader = new BackendSyncTarget(connection(path).backend);
+      let { cursor } = await pullAll(reader, null);
+      a.hold();
+      const slow = hubA.push([change("slow", "v001")], ctx); // takes its number, then waits to commit
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await hubB.push([change("fast", "v002")], ctx); // a later number, committed first
+      const first = await pullAll(reader, cursor);
+      expect(first.seen.map((c) => c.uuid)).toEqual(["fast"]);
+      a.release();
+      await slow;
+      const second = await pullAll(reader, first.cursor);
+      expect(second.seen.map((c) => c.uuid)).toEqual(["slow"]);
+      cursor = second.cursor;
+      expect(cursor).not.toContain("|"); // nothing awaited any more
+    } finally {
+      a.release();
+      a.close();
+      b.close();
+      done();
+    }
+  });
+
+  it("stop waiting for a number no change ever takes", async () => {
+    const { path, done } = file();
+    const a = connection(path);
+    try {
+      const hub = new BackendSyncTarget(a.backend, { gapTimeoutMs: 30 });
+      await hub.push([change("x", "v1")], ctx);
+      // A cursor that was told 1 is missing below 3 (a push that failed after taking its number).
+      const stale = `3|1@${Date.now() - 1_000}`;
+      const page = await hub.pull(stale, ctx);
+      expect(page.cursor).toBe("3");
+    } finally {
+      a.close();
+      done();
+    }
+  });
+});
+
+describe("compact()", () => {
+  it("drops obsolete changes and keeps what a client from scratch needs", async () => {
+    const { path, done } = file();
+    const a = connection(path);
+    try {
+      const hub = new BackendSyncTarget(a.backend);
+      await hub.push([change("a", "v1")], ctx);
+      await hub.push([change("a", "v2")], ctx);
+      await hub.push([change("b", "v1")], ctx);
+      await hub.push([{ model: "note", uuid: "b", kind: "removed", version: "v2" }], ctx);
+      await hub.push([change("c", "v1"), change("c", "v2", { record: { uuid: "c", t: "x" }, fieldVersions: { t: "v2" } })], ctx);
+      await hub.push([change("a", "v3")], ctx);
+      const before = await pullAll(hub, null);
+      expect(await hub.compact()).toBe(3); // a@v1, a@v2, b@v1
+      const after = await pullAll(hub, null);
+      expect(after.seen.map((c) => `${c.uuid}@${c.version}:${c.kind}`)).toEqual(["b@v2:removed", "c@v1:saved", "c@v2:saved", "a@v3:saved"]);
+      // A client that had pulled everything before carries on from its cursor.
+      await hub.push([change("d", "v1")], ctx);
+      expect((await pullAll(hub, before.cursor)).seen.map((c) => c.uuid)).toEqual(["d"]);
+    } finally {
+      a.close();
+      done();
+    }
+  });
+});
+
+/**
+ * Concurrent pushes from separate processes need separate connections that wait on each other's locks:
+ * two pools on a live Postgres and MySQL (SQLite's synchronous driver would block the one thread).
+ */
+describe("sync hubs in several processes, on live servers", () => {
+  const PG_URL = process.env.PG_URL ?? "postgres://test:test@127.0.0.1:5432/test";
+  const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://test:test@127.0.0.1:3306/test";
+  const engines: Array<[string, () => Promise<{ open: () => Backend; end: () => Promise<void> } | null>]> = [
+    [
+      "Postgres",
+      async () => {
+        const pools: pg.Pool[] = [];
+        try {
+          const probe = new pg.Pool({ connectionString: PG_URL, connectionTimeoutMillis: 2000 });
+          await probe.query('DROP TABLE IF EXISTS "scale_changes", "_object_repository_sequences"');
+          pools.push(probe);
+        } catch (error) {
+          requireLiveDb(error);
+          return null;
+        }
+        return {
+          open: () => {
+            const pool = new pg.Pool({ connectionString: PG_URL });
+            pools.push(pool);
+            return new PostgresBackend(pool);
+          },
+          end: async () => void (await Promise.all(pools.map((pool) => pool.end())))
+        };
+      }
+    ],
+    [
+      "MySQL",
+      async () => {
+        const pools: Array<ReturnType<typeof createPool>> = [];
+        try {
+          const probe = createPool({ uri: MYSQL_URL, connectTimeout: 2000 });
+          await probe.query("DROP TABLE IF EXISTS `scale_changes`, `_object_repository_sequences`");
+          pools.push(probe);
+        } catch (error) {
+          requireLiveDb(error);
+          return null;
+        }
+        return {
+          open: () => {
+            const pool = createPool({ uri: MYSQL_URL });
+            pools.push(pool);
+            return new MySqlBackend(pool);
+          },
+          end: async () => void (await Promise.all(pools.map((pool) => pool.end())))
+        };
+      }
+    ]
+  ];
+  for (const [name, setup] of engines) {
+    it(`never hand out one sequence number twice [${name}]`, async (context) => {
+      const engine = await setup();
+      if (!engine) return context.skip();
+      try {
+        const hubs = [0, 1, 2].map(() => new BackendSyncTarget(engine.open(), { changelogModel: "scale_changes" }));
+        await Promise.all(Array.from({ length: 30 }, (_, i) => hubs[i % 3]!.push([change(`n${i}`, `v${String(i).padStart(3, "0")}`)], ctx)));
+        const { seen } = await pullAll(new BackendSyncTarget(engine.open(), { changelogModel: "scale_changes" }), null);
+        expect(seen.length).toBe(30);
+        expect(new Set(seen.map((c) => c.uuid)).size).toBe(30);
+      } finally {
+        await engine.end();
+      }
+    }, 60_000);
+  }
+});

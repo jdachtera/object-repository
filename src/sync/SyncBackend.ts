@@ -121,6 +121,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * landed (they would outrank a peer's real edit of those fields).
    */
   private unflushed = new Map<string, Record<string, string> | undefined>();
+  /**
+   * Field-level saves of records whose versions aren't cached (a record not seen since this session
+   * started): stamped at `persist`, once the versions the local store holds for them are read — so a
+   * save after a restart bumps only the fields it changed, not every field as an insert would.
+   */
+  private unstamped: Array<{ model: string; record: JsonObject; dirty: readonly string[] | undefined; version: string; ctx: Context }> = [];
 
   private cursor: SyncCursor | null = null;
   /** The handshake is a per-session check, not a per-reconcile one. */
@@ -179,6 +185,26 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
     if (this.fieldLevel) {
       const key = `${model}\0${uuid}`;
+      if (!this.fieldVersions.has(key) || this.unstamped.some((entry) => entry.model === model && entry.record.uuid === uuid)) {
+        this.unstamped.push({ model, record, dirty, version, ctx });
+        return;
+      }
+      this.stamp(model, record, dirty, version, ctx);
+      return;
+    }
+
+    const stamped: JsonObject = { ...record, [VERSION_FIELD]: version };
+    // `_version` isn't a Repository-declared field, so it never appears in `dirty` — but it changes
+    // on every save. Widen the hint so a scoped write downstream still persists the new version.
+    this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD]);
+    this.enqueue({ model, uuid, kind: "saved", record: stamped, version }, ctx);
+  }
+
+  /** Stamp a field-level save with its per-field versions (from the cache) and queue it with its outbox entry. */
+  private stamp(model: string, record: JsonObject, dirty: readonly string[] | undefined, version: string, ctx: Context): void {
+    const uuid = String(record.uuid);
+    {
+      const key = `${model}\0${uuid}`;
       const prior = this.fieldVersions.get(key);
       if (!this.unflushed.has(key)) this.unflushed.set(key, prior);
       // No prior versions cached → treat as an insert and version every present field. With a prior,
@@ -192,14 +218,36 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const stamped: JsonObject = { ...record, [VERSION_FIELD]: maxVersion, [FIELD_VERSIONS_FIELD]: fv };
       this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD, FIELD_VERSIONS_FIELD]);
       this.enqueue({ model, uuid, kind: "saved", record: stamped, version: maxVersion, fieldVersions: fv }, ctx);
-      return;
     }
+  }
 
-    const stamped: JsonObject = { ...record, [VERSION_FIELD]: version };
-    // `_version` isn't a Repository-declared field, so it never appears in `dirty` — but it changes
-    // on every save. Widen the hint so a scoped write downstream still persists the new version.
-    this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD]);
-    this.enqueue({ model, uuid, kind: "saved", record: stamped, version }, ctx);
+  /** Stamp the saves waiting for their records' stored versions (`unstamped`), in the order they were made. */
+  private async stampWaiting(): Promise<void> {
+    const waiting = this.unstamped;
+    this.unstamped = [];
+    if (!waiting.length) return;
+    const byModel = new Map<string, Set<string>>();
+    for (const entry of waiting) {
+      const key = `${entry.model}\0${String(entry.record.uuid)}`;
+      if (!this.fieldVersions.has(key)) (byModel.get(entry.model) ?? byModel.set(entry.model, new Set()).get(entry.model)!).add(String(entry.record.uuid));
+    }
+    for (const [model, uuids] of byModel) {
+      const rows = await this.local.query({ model, where: inList("uuid", [...uuids]).serialize(), order: [], paging: { start: 0 } }, waiting[0]!.ctx);
+      for (const row of rows) {
+        const stored = row[FIELD_VERSIONS_FIELD];
+        const key = `${model}\0${String(row.uuid)}`;
+        // A tombstone, or a record stored without field versions: its next save versions every field.
+        if (stored && typeof stored === "object" && !Array.isArray(stored) && row[TOMBSTONE_FIELD] !== true) {
+          if (!this.unflushed.has(key)) this.unflushed.set(key, undefined);
+          this.fieldVersions.set(key, { ...(stored as Record<string, string>) });
+          // This replica's own clock may have restarted behind what it stored: move it past.
+          const highest = maxOf(stored as Record<string, string>);
+          if (highest) this.hlc.update(highest);
+        }
+      }
+    }
+    // Stamped now, past the versions just read: a clock behind them would lose the edit to its own past.
+    for (const entry of waiting) this.stamp(entry.model, entry.record, entry.dirty, this.hlc.now(), entry.ctx);
   }
 
   remove(model: string, record: JsonObject, ctx: Context): void {
@@ -222,6 +270,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   async persist(ctx: Context): Promise<PersistResult> {
+    try {
+      await this.stampWaiting();
+    } catch (error) {
+      this.discardPending();
+      throw error;
+    }
     const unflushed = this.unflushed;
     this.unflushed = new Map();
     try {
@@ -237,6 +291,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * store's queue — so a rolled-back transaction neither lands locally nor replicates.
    */
   discardPending(): void {
+    this.unstamped = [];
     this.local.discardPending?.();
     this.restoreFieldVersions(this.unflushed);
     this.unflushed = new Map();
@@ -246,14 +301,20 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   takePending(): PendingQueue | undefined {
     const local = this.local.takePending?.();
     if (local === undefined) return undefined;
-    const taken = { local, unflushed: this.unflushed };
+    const taken = { local, unflushed: this.unflushed, unstamped: this.unstamped };
     this.unflushed = new Map();
+    this.unstamped = [];
     return taken as unknown as PendingQueue;
   }
 
   restorePending(taken: PendingQueue): void {
-    const { local, unflushed } = taken as unknown as { local: PendingQueue; unflushed: Map<string, Record<string, string> | undefined> };
+    const { local, unflushed, unstamped } = taken as unknown as {
+      local: PendingQueue;
+      unflushed: Map<string, Record<string, string> | undefined>;
+      unstamped: SyncBackend["unstamped"];
+    };
     this.local.restorePending?.(local);
+    this.unstamped = [...unstamped, ...this.unstamped];
     // The versions from before those writes are the earlier ones.
     for (const [key, prior] of this.unflushed) if (!unflushed.has(key)) unflushed.set(key, prior);
     this.unflushed = unflushed;

@@ -74,7 +74,11 @@ describe("the change feed judges a subscriber's schema as a request would be jud
       await store.persist(SYSTEM_CONTEXT);
       await settle();
       expect(stale.frames).toEqual([{ type: "error", error: expect.objectContaining({ code: "SCHEMA_TOO_OLD" }) }]);
-      expect(current.frames).toEqual([{ type: "event", event: expect.objectContaining({ model: "Note", uuid: "n1" }) }]);
+      // The `subscribe` is answered (`resumed`: whether it took up a dropped feed), and each event carries its id.
+      expect(current.frames).toEqual([
+        { type: "subscribed", resumed: false },
+        { type: "event", event: expect.objectContaining({ model: "Note", uuid: "n1" }), id: expect.any(String) }
+      ]);
       stale.client.close();
       current.client.close();
     } finally {

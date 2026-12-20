@@ -154,7 +154,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * that filter before or after the write (see `subscribeChanges` / the change-feed handler). A listener
    * with no `matcher` (an unfiltered query) fires on every change.
    */
-  private readonly liveListeners = new Set<{ notify: () => void; matcher: () => Expression | null }>();
+  private readonly liveListeners = new Set<{ notify: () => void; affects: (previous?: JsonObject, next?: JsonObject) => boolean }>();
   private readonly txState: TransactionState;
   private readonly scoped: boolean;
   /**
@@ -276,7 +276,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // always re-runs. This is conservative-correct — a row outside a query's filter both before and
       // after a change cannot alter that query's result set (membership, order, count, or aggregate).
       for (const listener of this.liveListeners) {
-        if (this.changeAffects(listener.matcher(), previous, next)) listener.notify();
+        if (listener.affects(previous, next)) listener.notify();
       }
     }, ctx);
   }
@@ -390,9 +390,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * an `orders` query filtered by customer fields. Fires on local writes and on changes over the feed
    * (cascades, remote/sync writes). Returns an unsubscribe that detaches every registration.
    */
-  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode }): () => void {
+  subscribeChanges(listener: () => void, options?: { where?: ExpressionNode; viaRelation?: boolean }): () => void {
     const where = options?.where;
-    const relatedModels = new Set<string>();
+    const relatedModels = new Map<string, ExpressionNode[] | "all">();
     if (where) this.collectRelationTargets(where, relatedModels);
 
     // Own-model relevance: precise only for a plain filter. A ref-relation path (`customer.country`)
@@ -410,17 +410,31 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (built?.version !== version) built = { version, matcher: parse(substituteNode(where!, this.mirrors)) };
       return built.matcher;
     };
-    const entry = { notify: listener, matcher };
+    // A filter of only relation paths (`address.country`, as the next hop of `customer.address.country`
+    // registers it here) depends on a record of this model only through those relations: a write that
+    // leaves them as they were can't change what the filter sees.
+    // Only for a hop on the way (`viaRelation`): the query's own records are in its result, so any change to
+    // one that matches can change what it shows.
+    const heads = options?.viaRelation && where && !precise ? this.relationHeads(where) : null;
+    const affects = (previous?: JsonObject, next?: JsonObject): boolean => {
+      if (heads) return !previous || !next || heads.some((head) => JSON.stringify(previous[head] ?? null) !== JSON.stringify(next[head] ?? null));
+      return this.changeAffects(matcher(), previous, next);
+    };
+    const entry = { notify: listener, affects };
     this.liveListeners.add(entry);
 
     const unsubscribes: Array<() => void> = [() => this.liveListeners.delete(entry)];
-    // Cross-model: re-run on any change to a referenced relation target (coarse on that model — we
-    // can't cheaply tell which target rows a given query depends on). Self-relations are already
-    // covered by the own-model registration above, which is conservative for them.
-    for (const model of relatedModels) {
+    // Cross-model: re-run on a change to a referenced relation target that matches, before or after it,
+    // the part of the filter on that target (`customer.country` → `country` on customers), registered on
+    // the target the same way — so a path across several relations (`customer.address.country`) is
+    // followed hop by hop. A part that can't be matched there (a correlated semi-join) wakes on every
+    // change to the target. Self-relations are already covered by the own-model registration above,
+    // which is conservative for them.
+    for (const [model, filters] of relatedModels) {
       const target = this.resolve(model);
       if (target && target !== (this as unknown as Repository<PropertyMap>)) {
-        unsubscribes.push(target.subscribeChanges(listener));
+        const targetWhere: ExpressionNode | undefined = filters === "all" ? undefined : filters.length === 1 ? filters[0] : { type: "or", expressions: filters };
+        unsubscribes.push(target.subscribeChanges(listener, targetWhere ? { where: targetWhere, viaRelation: true } : undefined));
       }
     }
     return () => {
@@ -429,12 +443,52 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * The reference relations a filter reads, when it reads nothing else: every condition is on a path
+   * across one (`address.country`). `null` when any condition reads this record's own fields, an
+   * embedded value, or another model through a semi-join.
+   */
+  private relationHeads(node: ExpressionNode): string[] | null {
+    switch (node.type) {
+      case "compare":
+      case "in":
+      case "nin":
+      case "contains":
+      case "between": {
+        const dot = node.property.indexOf(".");
+        if (dot < 0) return null;
+        const head = node.property.slice(0, dot);
+        const relation = this.properties[head] as AnyProperty | undefined;
+        return relation && (relation.kind === "relationToOne" || relation.kind === "relationToMany") && relation.storage !== "embed" ? [head] : null;
+      }
+      case "and":
+      case "or": {
+        const all: string[] = [];
+        for (const child of node.expressions) {
+          const heads = this.relationHeads(child);
+          if (!heads) return null;
+          all.push(...heads);
+        }
+        return all.length ? [...new Set(all)] : null;
+      }
+      case "not":
+        return this.relationHeads(node.expression);
+      default:
+        return null;
+    }
+  }
+
+  /**
    * Collect the target models of every **reference relation** a filter reaches across (the head of a
    * dotted `compare`/`in`/`contains`/`between` path that is a `relationToOne`/`relationToMany`, not an
    * embedded or scalar field) — mirrors `preprocessWhere`'s relation rewrite. Embedded-relation and
    * plain nested paths resolve on the record itself, so they add nothing here.
    */
-  private collectRelationTargets(node: ExpressionNode, acc: Set<string>): void {
+  private collectRelationTargets(node: ExpressionNode, acc: Map<string, ExpressionNode[] | "all">): void {
+    const add = (model: string, filter: ExpressionNode | "all") => {
+      const known = acc.get(model);
+      if (known === "all") return;
+      acc.set(model, filter === "all" ? "all" : [...(known ?? []), filter]);
+    };
     switch (node.type) {
       case "compare":
       case "in":
@@ -449,7 +503,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           (relation.kind === "relationToOne" || relation.kind === "relationToMany") &&
           relation.storage !== "embed"
         ) {
-          acc.add(relation.targetModel);
+          // The rest of the path, on the target: `customer.address.country` → `address.country`.
+          add(relation.targetModel, { ...node, property: node.property.slice(dot + 1) } as ExpressionNode);
         }
         return;
       }
@@ -461,10 +516,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.collectRelationTargets(node.expression, acc);
         return;
       case "related": {
-        // A semi-join depends on the other model's records (and on whatever its own filter reaches).
-        acc.add(node.model);
-        const target = this.resolve(node.model);
-        if (target) target.collectRelationTargets(node.where, acc);
+        // A semi-join depends on the other model's records that its own filter matches (and on whatever that
+        // filter reaches, which the target's registration follows); a correlated one, on all of them.
+        add(node.model, JSON.stringify(node.where).includes('"type":"outer"') ? "all" : node.where);
         return;
       }
       case "any":

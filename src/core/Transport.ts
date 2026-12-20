@@ -92,7 +92,13 @@ export interface TransportAdapter {
    * request/response adapter (e.g. one fronting a `SyncTarget`, which is pull/push only) leaves it
    * undefined, and transports that need it check for its presence.
    */
-  subscribe?(onEvent: (event: unknown) => void, ctx: Context): WireUnsubscribe;
+  /**
+   * `id`, when given, is the event's position in this subscription: a transport sends it with the event
+   * and, after a dropped connection, passes the last one it delivered as `resume`. The subscription it
+   * returns tells, as `resumed`, whether it took up from there (the events after `resume` are delivered
+   * first) or starts over — when the client has to refetch, as after any reconnect.
+   */
+  subscribe?(onEvent: (event: unknown, id?: string) => void, ctx: Context, resume?: string): WireUnsubscribe & { resumed?: boolean };
   /**
    * Judge a change-feed subscriber's schema advertisement as a request would be judged: the refusal
    * to send it, or `null` to admit it. A feed carries the same records a query returns, so a client
