@@ -1,0 +1,77 @@
+/**
+ * `search(query, { index })`: through a declared `text` index, Postgres (`tsvector`) and Mongo (`$text`)
+ * search with their own full-text search; every other engine runs the portable search over the same
+ * fields. On words both match the same way, the results agree, so they are held to the reference on
+ * every engine. What only the engine's search does — stemming by the index's language — is pinned on
+ * the two engines that have it.
+ */
+import { describe, expect, it } from "vitest";
+import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
+import { RepositoryManager } from "./RepositoryManager.js";
+import { integer, text } from "../properties/factories.js";
+import { gte } from "../expressions/index.js";
+import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import type { Backend } from "../core/Backend.js";
+
+const engines = useEngines("nts_");
+
+async function setup(backend: Backend, language?: string) {
+  const orm = new RepositoryManager({ backend });
+  const posts = orm.define({
+    name: "nts_posts",
+    properties: { title: text(), body: text(), year: integer() },
+    indexes: [{ name: "posts_text", fields: ["title", "body"], text: true, ...(language ? { language } : {}) }]
+  });
+  await orm.ready();
+  for (const [uuid, title, body, year] of [
+    ["p1", "cream soup", "a soup with cream and cream", 2020],
+    ["p2", "bread", "fresh bread with cream cheese", 2021],
+    ["p3", "tomato soup", "no dairy here", 2022],
+    ["p4", "notes", "running every morning", 2023]
+  ] as const) posts.save(posts.createInstance({ uuid, title, body, year }));
+  await posts.persist();
+  return posts;
+}
+
+const ids = (hits: Array<{ record: { uuid: string } }>) => hits.map((hit) => hit.record.uuid).sort();
+
+onEveryEngine(engines, "search through a text index finds the same records as the portable search", async (backend) => {
+  const posts = await setup(backend);
+  const fields = ["title", "body"];
+  return {
+    cream: ids(await posts.all().search("cream", { fields, index: "posts_text" })),
+    soup: ids(await posts.all().search("soup", { fields, index: "posts_text" })),
+    both: ids(await posts.all().search("cream soup", { fields, index: "posts_text" })),
+    excluded: ids(await posts.all().search("cream -bread", { fields, index: "posts_text" })),
+    filtered: ids(await posts.all().filter(gte("year", 2021)).search("cream", { fields, index: "posts_text" })),
+    limited: (await posts.all().search("cream", { fields, index: "posts_text", limit: 1 })).length
+  };
+});
+
+describe("the engine's own full-text search", () => {
+  for (const name of ["Postgres", "Mongo"]) {
+    it(`stems by the index's language and ranks by the engine's score [${name}]`, async (ctx) => {
+      const engine = engines.list.find((candidate) => candidate.name === name)!;
+      await engines.exclusive(name, async () => {
+        const backend = await engine.open();
+        if (!backend) return ctx.skip();
+        try {
+          const posts = await setup(backend, "english");
+          // "runs" finds "running" only by stemming, which the portable search doesn't do.
+          expect(ids(await posts.all().search("runs", { fields: ["title", "body"], index: "posts_text" }))).toEqual(["p4"]);
+          const ranked = await posts.all().search("cream", { fields: ["title", "body"], index: "posts_text" });
+          expect(ranked[0]!.record.uuid).toBe("p1"); // three mentions beat one
+          expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score);
+        } finally {
+          (backend as Partial<{ close(): void }>).close?.();
+        }
+      });
+    });
+  }
+
+  it("is the portable search behind a PolicyBackend, its read rule applied", async () => {
+    const posts = await setup(new PolicyBackend(new InMemoryBackend(), { read: () => gte("year", 2021) }));
+    expect(ids(await posts.all().search("cream", { fields: ["title", "body"], index: "posts_text" }))).toEqual(["p2"]);
+  });
+});

@@ -18,7 +18,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 |---|---|---|
 | Native push-down of the rest of the joins: an uncorrelated `existsIn` over two columns runs as one `EXISTS` statement on SQL, but `join`, correlated `existsIn` and related aggregates run one query per model (a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side), and `recurse` one per level. | 7 | 1–2 weeks. |
 | Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
-| Full-text search from an index: `textSearch`/`search` match folded substrings in memory over the narrowed rows, with no stemming (use `orm.raw` per engine for `tsvector`, `FULLTEXT` or Atlas Search). | 4 | 2–4 weeks per engine. |
+| Full-text search from an index on MySQL and SQLite: `search(query, { index })` runs Postgres's `tsvector` and Mongo's `$text` through a declared `text` index, but MySQL's `FULLTEXT` would match case-sensitively under the binary collation the text columns use, and SQLite's FTS5 needs a table of its own; both run the portable search (folded substrings in memory over the narrowed rows). | 4 | 1–2 weeks each. |
 
 ## Expressible today
 

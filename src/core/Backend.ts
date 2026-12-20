@@ -164,8 +164,13 @@ export interface IndexSpec {
    * over several fields or over a field declared with another type.
    */
   ttlSeconds?: number;
-  /** Mongo text index over the fields. */
+  /**
+   * A full-text index over the fields: Mongo's text index, Postgres's GIN index over their `tsvector`.
+   * `search(query, { index })` reads through it where the engine has one (`TextSearchingBackend`).
+   */
   text?: boolean;
+  /** A text index's language: Postgres's text search configuration, Mongo's `default_language`. Default: none (no stemming, no stop words). */
+  language?: string;
   /**
    * Partial index predicate. On a `unique` index, only a record it matches — as the reference evaluates
    * a filter — holds the key; any number of the others may share the values. Mongo builds a
@@ -422,6 +427,22 @@ export interface RelatedPushdownBackend {
 /** Narrow a backend to the semi-join push-down interface. */
 export function isRelatedPushdown(backend: object): backend is RelatedPushdownBackend {
   return typeof (backend as Partial<RelatedPushdownBackend>).compilesRelated === "function";
+}
+
+/**
+ * Optional capability: search a declared `text` index with the engine's own full-text search — Postgres
+ * `tsvector @@ websearch_to_tsquery`, Mongo `$text` — ranked best first, under the plan's filter.
+ * Matching and ranking are the engine's (stemming, stop words, its own score), so results differ between
+ * engines; `null` where it can't (no such index, or a filter it can't compile), and `search` falls back
+ * to the portable one. Not offered through a `PolicyBackend`, so a read rule always applies.
+ */
+export interface TextSearchingBackend {
+  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null>;
+}
+
+/** Narrow a backend to the native text search interface. */
+export function isTextSearching(backend: object): backend is TextSearchingBackend {
+  return typeof (backend as Partial<TextSearchingBackend>).textSearch === "function";
 }
 
 /** Narrow a backend to the counting interface. */

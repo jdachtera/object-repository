@@ -812,6 +812,47 @@ export class SqlBackend
   }
 
   /**
+   * The GIN index of a `text` index (Postgres). Skipped where the engine has none, or a field isn't a
+   * text column: `search` then reads without it, the portable way.
+   */
+  private async provisionTextIndex(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+    const fullText = (await this.alterDialect()).fullText;
+    if (!fullText || !index.fields.every((field) => types.get(field.path) === "text")) return;
+    const columns = index.fields.map((field) => this.dialect.column(field.path));
+    await this.exec.run(fullText.index(model, physicalIndexName(model, index.name, this.dialect.maxIdentifierLength), columns, index.language ?? "simple"), []);
+  }
+
+  /**
+   * Search a declared `text` index with the engine's own full-text search (`TextSearchingBackend`):
+   * under the plan's filter, best `ts_rank` first, ties by uuid, cut to the plan's page. `null` where it
+   * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
+   * compile.
+   */
+  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    await this.ensure(plan.model);
+    const index = this.indexes.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
+    if (!index || !this.schemas.has(plan.model)) return null;
+    const dialect = await this.alterDialect();
+    const fullText = dialect.fullText;
+    const cols = this.columnTypes(plan.model);
+    if (!fullText || !index.fields.every((field) => cols.get(field.path) === "text")) return null;
+    const where = compileWhere(plan.where, dialect, cols);
+    if (!where) return null;
+    const columns = index.fields.map((field) => dialect.column(field.path));
+    const config = index.language ?? "simple";
+    const sql = dialect.finalize(
+      `SELECT *, ${fullText.rank(columns, config)} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${fullText.match(columns, config)}` +
+        ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
+        this.pagingClause(plan)
+    );
+    const rows = await this.exec.run(sql, coerce([query, ...where.params, query]));
+    return rows.map((raw) => {
+      const { __score: score, ...row } = raw;
+      return { row: this.decodeRow(plan.model, row), score: Number(score) };
+    });
+  }
+
+  /**
    * Whether `plan` runs whole in one statement, its semi-joins (`related`) as `EXISTS`
    * (`RelatedPushdownBackend`): the filter, and for a list the order, compile, each semi-join
    * included. Asked by the repository before it sends a `related` node, so a plan holding one never
@@ -1761,7 +1802,11 @@ export class SqlBackend
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];
     for (const index of indexes) {
-      if (index.text || index.ttlSeconds !== undefined) continue; // TTL and text indexes are Mongo's
+      if (index.text) {
+        await this.provisionTextIndex(model, index, types);
+        continue;
+      }
+      if (index.ttlSeconds !== undefined) continue; // TTL indexes are Mongo's
       const keys = indexKeys(index, types, present);
       if (keys === "retired") continue;
       if (keys === "unkeyable") {
@@ -2212,6 +2257,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     caseFold: undefined,
     stringFn: undefined, // no `substr`: the string functions run in memory
     json: undefined, // no `jsonb_typeof`: JSON tests run in memory
+    fullText: undefined, // no `tsvector`: search is the portable one
     bitwise: false,
     collation: undefined
   };

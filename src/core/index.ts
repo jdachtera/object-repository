@@ -59,6 +59,7 @@ export type {
   MigrationLoweringBackend,
   MigrationTargeting,
   RelatedPushdownBackend,
+  TextSearchingBackend,
   ChangeEvent,
   ChangeListener,
   Unsubscribe
@@ -69,6 +70,7 @@ export {
   isSchemaAware,
   isCounting,
   isRelatedPushdown,
+  isTextSearching,
   isAggregating,
   isWindowing,
   isPatching,

@@ -8,6 +8,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `search(query, { fields, index })` searches a declared `text` index with the engine's own full-text
+  search: `tsvector @@ websearch_to_tsquery` over a GIN index on Postgres, `$text` on Mongo, ranked by
+  the engine's score, under the collection's filter. A text index takes a `language` (stemming, stop
+  words). Elsewhere, and behind a `PolicyBackend`, it is the portable search (`TextSearchingBackend`).
 - An uncorrelated `existsIn` / `notExistsIn` over two columns runs as `EXISTS (…)` inside the list's or
   count's statement on Postgres, MySQL and SQLite, instead of reading the other model and sending an
   `IN` list. A backend offers it with `compilesRelated` (`RelatedPushdownBackend`); `PolicyBackend`

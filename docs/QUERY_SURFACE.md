@@ -62,6 +62,10 @@ for application-level gaps.
   `{ parent: "uuid" }`, ancestors) breadth first with each record's depth, one read per level.
 - **Search:** `search(query, { fields, limit })` and the filter `textSearch(fields, query)`: words,
   `"phrases"` and `-exclusions`, folded, ranked by `textScore`; matched in memory over the narrowed rows.
+  With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
+  (`tsvector @@ websearch_to_tsquery`, a GIN index) and Mongo (`$text`) search through it with their own
+  matching and ranking (stemming by `language`), under the collection's filter. Results then differ by
+  engine; elsewhere, and behind a `PolicyBackend`, it is the portable search.
 - **JSON tests:** `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite.
 
 ## Gaps and caveats

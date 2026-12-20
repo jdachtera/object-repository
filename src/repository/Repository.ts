@@ -1,5 +1,5 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isRelatedPushdown, isUpserting, isWindowing } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isRelatedPushdown, isTextSearching, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
@@ -1632,7 +1632,24 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** Run a (already-preprocessed) plan: fetch, materialize into the identity map, load relations. */
   private async execute(plan: QueryPlan): Promise<InferModel<P>[]> {
     if (this.mirrors.size > 0) await this.windows?.ready; // registered, and decoding the right fields
-    const rows = await this.backend.query(plan, this.ctx);
+    return this.hydrate(await this.backend.query(plan, this.ctx));
+  }
+
+  /**
+   * A search of the declared `text` index `index` by the engine's own full-text search, under the plan's
+   * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
+   */
+  async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
+    if (!isTextSearching(this.backend)) return null;
+    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx);
+    if (!hits) return null;
+    const records = await this.hydrate(hits.map((hit) => hit.row));
+    return records.map((record, i) => ({ record, score: hits[i]!.score }));
+  }
+
+  /** Stored rows as tracked instances, their relations loaded. */
+  private async hydrate(rows: JsonObject[]): Promise<InferModel<P>[]> {
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
     const instances = rows.map((row) => this.materialize(row, this.readThrough));

@@ -84,8 +84,11 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
 - **Queries:** pushed down to SQL:
   - filters, sorts, keyset paging and counts;
   - grouped aggregates, windows and `topPerGroup`;
-  - JSON tests (`exists`, `size`, `contains`).
-  The rest runs in memory over the narrowed rows (see `onScan`).
+  - JSON tests (`exists`, `size`, `contains`);
+  - an uncorrelated `existsIn` over two columns, as `EXISTS (…)`.
+  The rest runs in memory over the narrowed rows (see `onScan`). A `text` index is a GIN index over the
+  fields' `tsvector`, which `search(query, { index })` reads through (`language` picks the text search
+  configuration; `simple`, without stemming, by default).
 - **Limits:** a value in `_extra` or in an `array()`/`embedded()` column is JSON text, so a range or a
   sort over it runs in memory. Declare a column for a field you sort or range over.
 
