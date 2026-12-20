@@ -5,6 +5,11 @@
  *   PG_URL=… MYSQL_URL=… MONGO_URL=… pnpm bench
  *   BENCH_ROWS=20000 pnpm bench      # more rows (default 5000)
  *
+ * A local MySQL 8 without TLS needs `?allowPublicKeyRetrieval=true` on MYSQL_URL (mysql2 3.27+).
+ *
+ * Sync is timed with each engine as the server's store (`BackendSyncTarget`): one device pushes its
+ * writes, a second pulls them, then a round trip of 100 edits.
+ *
  * It imports the built package, as an application would (`pnpm bench` builds first). Each engine gets
  * fresh tables, prefixed `bench_`, which it drops at the end. Reads go to the store every time
  * (`readThrough: true`), so a repeated query is timed, not the cache. Numbers depend on the machine and on the
@@ -13,8 +18,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
-import { RepositoryManager, InMemoryBackend, text, integer, relationToOne, eq, gt, between, op } from "../dist/index.js";
+import { RepositoryManager, InMemoryBackend, SYSTEM_CONTEXT, text, integer, relationToOne, eq, gt, between, op } from "../dist/index.js";
 import { SQLiteBackend } from "../dist/backends/sqlite/index.js";
+import { SyncBackend, BackendSyncTarget } from "../dist/sync/index.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const ROWS = Number(process.env.BENCH_ROWS ?? 5000);
@@ -76,7 +82,7 @@ if (process.env.MONGO_URL) {
 }
 
 async function dropTables(run: (sql: string) => Promise<unknown>): Promise<void> {
-  for (const table of ["bench_orders", "bench_users"]) await run(`DROP TABLE IF EXISTS ${table}`);
+  for (const table of ["bench_orders", "bench_users", "__sync_changes__", "_object_repository_sequences"]) await run(`DROP TABLE IF EXISTS ${table}`);
 }
 
 async function time(fn: () => Promise<unknown>): Promise<number> {
@@ -125,6 +131,29 @@ async function bench(engine: Engine): Promise<Record<string, string>> {
     out["groupBy + sum"] = per(await time(async () => { for (let i = 0; i < 20; i++) await orders.all().groupBy("buyer", (a) => ({ n: a.count(), total: a.sum("total") })); }), 20);
     out["patch inc"] = per(await time(async () => { for (let i = 0; i < READS; i++) await orders.patch(`o${i}`, { total: op.inc(1) }); }), READS);
     out["join 100 users × orders"] = per(await time(async () => { for (let i = 0; i < 10; i++) await users.all().filter(gt("age", -1)).slice(0, 100).join(orders.all(), { uuid: "buyer" }); }), 10);
+
+    // Sync, with this engine as the server's store: one device pushes its writes, another pulls them.
+    const target = new BackendSyncTarget(backend as never);
+    const device = (nodeId: string) => {
+      const sync = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId });
+      const deviceOrm = new RepositoryManager({ backend: sync });
+      return { sync, notes: deviceOrm.define({ name: "bench_notes", properties: { text: text(), n: integer() } }) };
+    };
+    const a = device("A");
+    const b = device("B");
+    const SYNC_ROWS = Math.min(ROWS, 2000);
+    for (let i = 0; i < SYNC_ROWS; i++) a.notes.save(a.notes.createInstance({ uuid: `s${i}`, text: `note ${i}`, n: i }));
+    await a.notes.persist();
+    out["sync push (changes)"] = rate(await time(() => a.sync.reconcile(SYSTEM_CONTEXT)), SYNC_ROWS);
+    out["sync pull (changes)"] = rate(await time(() => b.sync.reconcile(SYSTEM_CONTEXT)), SYNC_ROWS);
+    for (let i = 0; i < 100; i++) await a.notes.patch(`s${i}`, { n: i + 1 });
+    out["sync round trip, 100 edits"] = per(
+      await time(async () => {
+        await a.sync.reconcile(SYSTEM_CONTEXT);
+        await b.sync.reconcile(SYSTEM_CONTEXT);
+      }),
+      1
+    );
     return out;
   } finally {
     await close();

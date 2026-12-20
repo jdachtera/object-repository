@@ -37,6 +37,9 @@ interface Cursor {
 }
 
 /** A stored changelog row — one per accepted change (append-only). */
+/** How many records one read of the stored latest changes covers (`latestRows`). */
+const LATEST_BATCH = 500;
+
 interface ChangeRow {
   uuid: string;
   seq: number;
@@ -150,7 +153,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
     await this.ensureReady();
-    const row = await this.latestRow(model, uuid);
+    const row = (await this.latestRows([{ model, uuid } as SyncChange])).get(`${model}\u0000${uuid}`);
     return row ? toChange(row) : null;
   }
 
@@ -170,11 +173,13 @@ export class BackendSyncTarget implements SyncTarget {
 
     // The latest version per record so far, including this batch's own accepted changes.
     const latest = new Map<string, string>();
+    // The stored latest change of every record a whole-record change names, read in one query per model.
+    const stored = await this.latestRows(changes.filter((change) => !change.fieldVersions));
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must survive. Append + acknowledge; clients merge per-field on pull (matches the reference).
       const key = `${change.model}\u0000${change.uuid}`;
-      const current = change.fieldVersions ? null : await this.latestRow(change.model, change.uuid);
+      const current = change.fieldVersions ? null : stored.get(key);
       const version = latest.get(key) ?? current?.version;
       if (change.fieldVersions || version === undefined || change.version > version) {
         if (!change.fieldVersions) latest.set(key, change.version);
@@ -247,13 +252,30 @@ export class BackendSyncTarget implements SyncTarget {
   }
 
   /** The most recent logged change for a record (highest HLC version), if any. */
-  private async latestRow(model: string, uuid: string): Promise<ChangeRow | undefined> {
-    const page = await this.changes
-      .all()
-      .filter(and(eq("srcModel", model), eq("srcUuid", uuid)))
-      .sort("version", true)
-      .page({ limit: 1 });
-    return page.items[0] as ChangeRow | undefined;
+  /**
+   * The stored change with the highest version of each record `changes` name, by `model\0uuid`: one
+   * read per model and 500 records (the newest row per record, cut in the store where it can).
+   */
+  private async latestRows(changes: readonly SyncChange[]): Promise<Map<string, ChangeRow>> {
+    const byModel = new Map<string, Set<string>>();
+    for (const change of changes) {
+      const uuids = byModel.get(change.model) ?? new Set<string>();
+      uuids.add(change.uuid);
+      byModel.set(change.model, uuids);
+    }
+    const out = new Map<string, ChangeRow>();
+    for (const [model, set] of byModel) {
+      const uuids = [...set];
+      for (let at = 0; at < uuids.length; at += LATEST_BATCH) {
+        const rows = (await this.changes
+          .all()
+          .filter(and(eq("srcModel", model), inList("srcUuid", uuids.slice(at, at + LATEST_BATCH))))
+          .sort("version", true)
+          .topPerGroup(1, { partitionBy: "srcUuid" })) as unknown as ChangeRow[];
+        for (const row of rows) out.set(`${model}\u0000${row.srcUuid}`, row);
+      }
+    }
+    return out;
   }
 }
 

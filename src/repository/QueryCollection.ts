@@ -71,6 +71,8 @@ export interface Queryable<T> {
   runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]>;
   /** Push a ranking window down to the backend (rows + window columns); `null` if it can't. */
   runWindow(plan: WindowPlan, options?: ReadOptions): Promise<unknown[] | null>;
+  /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
+  runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
   encodeKey(property: string, value: unknown): JsonValue;
   /**
@@ -545,8 +547,18 @@ export class QueryCollection<T> {
    * The records matching a search-box `query` over `fields` (`textSearch`), best first by `textScore`,
    * ties in this collection's order; `limit` keeps the best ones. Every match is read and scored in
    * memory: narrow the collection first where the set is large.
+   *
+   * With `index`, the name of a declared `text` index over those fields, an engine with full-text search
+   * (Postgres, Mongo) runs it instead, through the index, under this collection's filter: then matching
+   * and ranking are the engine's (stemming and stop words by the index's `language`, its own score), not
+   * the portable ones. Elsewhere, and behind a `PolicyBackend`, it is the portable search.
    */
-  async search(query: string, options: { fields: TextFields; limit?: number }): Promise<Array<{ record: T; score: number }>> {
+  async search(query: string, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }>> {
+    if (options.index !== undefined && this.source.runTextSearch) {
+      const paging: Paging = options.limit === undefined ? { start: 0 } : { start: 0, end: options.limit };
+      const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, options.index, query, this.opts());
+      if (native) return native;
+    }
     const parsed = parseTextQuery(query);
     const rows = await this.filter(textSearch(options.fields, query)).list();
     const scored = rows.map((record, index) => ({ record, score: textScore(record as object, options.fields, parsed), index }));

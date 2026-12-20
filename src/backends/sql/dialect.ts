@@ -10,6 +10,7 @@
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -145,6 +146,23 @@ export interface SqlDialect {
    * of `length` elements; `contains` — the value is an array with an element equal to a JSON scalar,
    * type-exactly (1 is not `true`, nor `"1"`). `column` is already quoted; `path` segments are identifiers.
    */
+  /**
+   * A semi-join `related` node as an `EXISTS (…)` over the other model's table, or `null` where it
+   * can't be one. Set by the backend for one read (it knows the other model's columns), never by a
+   * dialect itself: a filter compiled without it falls back to the repository's two reads.
+   */
+  related?(node: Extract<ExpressionNode, { type: "related" }>): { sql: string; params: JsonValue[] } | null;
+  /**
+   * Full-text search over text columns (Postgres): the GIN index over their `tsvector`, and the match and
+   * rank of a `websearch_to_tsquery` (one `?` each, the query). `config` is a text search configuration
+   * name. Absent where the engine has none the library uses (MySQL's FULLTEXT under a binary collation
+   * would match case-sensitively; SQLite's FTS5 needs a table of its own).
+   */
+  fullText?: {
+    index(model: string, name: string, columns: readonly string[], config: string): string;
+    match(columns: readonly string[], config: string): string;
+    rank(columns: readonly string[], config: string): string;
+  };
   json?: {
     has(column: string, path: readonly string[]): string;
     size(column: string, length: number): string;
@@ -493,6 +511,11 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
     // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
+    fullText: {
+      index: (model, name, columns, config) => `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING GIN (${tsDocument(columns, config)})`,
+      match: (columns, config) => `${tsDocument(columns, config)} @@ websearch_to_tsquery('${tsConfig(config)}', ?)`,
+      rank: (columns, config) => `ts_rank(${tsDocument(columns, config)}, websearch_to_tsquery('${tsConfig(config)}', ?))`
+    },
     json: {
       has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,
       size: (column, length) => `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN jsonb_array_length((${column})::jsonb) END) = ${Number(length)}`,
@@ -711,4 +734,15 @@ export function fieldTypeOfColumn(dataType: string): string {
   if (type.startsWith("double") || type === "real" || type === "float" || type === "numeric" || type === "decimal") return "float";
   if (type === "boolean" || type === "tinyint") return "boolean";
   return "text";
+}
+
+/** A text search configuration name as SQL text: a plain identifier only (`english`, `simple`). */
+function tsConfig(config: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/.test(config)) throw new Error(`A text index's language must be a text search configuration name such as "english"; got ${JSON.stringify(config)}.`);
+  return config;
+}
+
+/** The `tsvector` of text columns (already quoted), the expression the GIN index is built over and matched against. */
+function tsDocument(columns: readonly string[], config: string): string {
+  return `to_tsvector('${tsConfig(config)}', ${columns.map((column) => `coalesce(${column}, '')`).join(" || ' ' || ")})`;
 }

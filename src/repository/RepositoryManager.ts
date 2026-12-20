@@ -147,8 +147,14 @@ export interface IndexDecl {
   sparse?: boolean;
   /** Mongo TTL — expire documents `ttlSeconds` after the date in the index's one `date()` field. */
   ttlSeconds?: number;
-  /** Mongo text index over the fields. */
+  /**
+   * A full-text index over the (text) fields: Mongo's text index, a GIN index over their `tsvector` on
+   * Postgres. `search(query, { index })` reads through it where the engine has one; elsewhere it is the
+   * portable search over the same fields.
+   */
   text?: boolean;
+  /** A text index's language (`"english"`, `"german"`, …): stemming and stop words on Postgres and Mongo. */
+  language?: string;
   /**
    * Partial-index predicate. With `unique`, the key is held only by the records it matches: `{ fields:
    * ["slug"], unique: true, where: eq("status", "published") }` keeps published slugs unique and lets
@@ -1042,6 +1048,7 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       sparse: decl.sparse,
       ttlSeconds: decl.ttlSeconds,
       text: decl.text,
+      ...(decl.language !== undefined ? { language: decl.language } : {}),
       // A mistyped comparison in the predicate gets the reference's answer, as in a filter.
       where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });

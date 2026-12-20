@@ -19,6 +19,7 @@ import type {
   PendingQueue,
   InsertMode
 } from "../../core/Backend.ts";
+import { parseTextQuery } from "../../expressions/textSearch.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, ValueNode, TextMode } from "../../core/QueryPlan.ts";
@@ -907,6 +908,9 @@ export class MongoBackend
     if (index.unique) options.unique = true;
     if (index.sparse) options.sparse = true;
     if (index.ttlSeconds !== undefined) options.expireAfterSeconds = index.ttlSeconds;
+    // Only when asked: a text index built before kept Mongo's default (english), and another option would
+    // be another index under the same name.
+    if (index.text && index.language !== undefined) options.default_language = index.language;
     const where = index.where ? compilePartialFilter(index.where, identity, model, index.name, this.natives(model)) : undefined;
     // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record leaving an
     // optional unique field out would be refused. Every other store (and the migration runner's check)
@@ -943,6 +947,37 @@ export class MongoBackend
       : await this.db.collection(plan.model).find(filter, options).toArray();
     const natives = this.natives(plan.model);
     return docs.map((doc) => fromStored(doc, plan.model, identity, natives));
+  }
+
+  /**
+   * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
+   * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
+   * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
+   * would match any of several words, and a phrase isn't stemmed. A `-` one excludes. `null` where it can't:
+   * no such index, a query with nothing to look for, a filter with a condition Mongo can't compute.
+   */
+  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    const index = this.indexSpecs.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
+    if (!index) return null;
+    const parsed = parseTextQuery(query);
+    if (parsed.include.length === 0) return null;
+    const { filter, residual } = this.split(plan.model, plan.where);
+    if (residual) return null;
+    await this.ensureAll([plan.model]);
+    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
+    // `$text` matches any of several words; as phrases each is required, but a phrase matches as written
+    // (no stemming). So one word goes as a word, stemmed, and several as phrases.
+    const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
+    const required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
+    const search = [...required, ...parsed.exclude.map((term) => `-${phrase(term)}`)].join(" ");
+    const score = { $meta: "textScore" };
+    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
+    if (plan.paging.start) options.skip = plan.paging.start;
+    if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
+    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: search } }] }, options as never).toArray();
+    const identity = this.identityFor(plan.model);
+    const natives = this.natives(plan.model);
+    return docs.map(({ __score, ...doc }) => ({ row: fromStored(doc, plan.model, identity, natives), score: Number(__score) }));
   }
 
   /**

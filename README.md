@@ -133,6 +133,7 @@ await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) =
 await users.all().join(orders.all(), { uuid: "buyer" }, { left: true });       // [user, order | null] pairs
 await comments.all().filter(eq("uuid", rootId)).recurse({ uuid: "parent" });   // a thread, with depths
 await posts.all().search('creme -"no bread"', { fields: { title: 3, body: 1 }, limit: 20 }); // folded, ranked
+await posts.all().search("running", { fields: ["title", "body"], index: "posts_text" });    // tsvector / $text
 
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed

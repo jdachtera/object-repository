@@ -25,7 +25,9 @@ import type {
   PatchingBackend,
   PersistResult,
   RawQueryable,
+  RelatedPushdownBackend,
   SchemaAwareBackend,
+  TextSearchingBackend,
   TransactionalBackend,
   UpsertingBackend
 } from "../../core/Backend.ts";
@@ -36,7 +38,9 @@ import {
   isMultiPatching,
   isPatching,
   isRawQueryable,
+  isRelatedPushdown,
   isSchemaAware,
+  isTextSearching,
   isTransactional,
   isUpserting
 } from "../../core/Backend.ts";
@@ -147,6 +151,16 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   if (isCounting(backend)) {
     const inner = backend;
     wrapped.count = (plan: QueryPlan, ctx: Context) => timed("count", plan.model, (n: number) => n, () => inner.count(plan, ctx));
+  }
+  if (isRelatedPushdown(backend)) {
+    // Timing changes no result: a semi-join may still run inside the store.
+    const inner = backend;
+    (wrapped as Partial<RelatedPushdownBackend>).compilesRelated = (plan: QueryPlan, kind: "query" | "count") => inner.compilesRelated(plan, kind);
+  }
+  if (isTextSearching(backend)) {
+    const inner = backend;
+    (wrapped as Partial<TextSearchingBackend>).textSearch = (plan: QueryPlan, index: string, query: string, ctx: Context) =>
+      timed("query", plan.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.textSearch(plan, index, query, ctx));
   }
   if (isAggregating(backend)) {
     const inner = backend;
