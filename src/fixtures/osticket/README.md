@@ -55,8 +55,14 @@ difference.
 
 ## Gaps
 
-Cases labelled **GAP** in `app.test.ts` pin the workaround that works. See also
-[REAL_WORLD_GAPS.md](../../../docs/REAL_WORLD_GAPS.md).
+Cases labelled **GAP** in `app.test.ts` pin the workaround that works.
+The list records the state when the port was written, and the port keeps its workarounds, which
+still work. Several of these gaps have since been built: `bigint()` and `decimal()`, sorting by an
+expression with `nulls` placement, case-insensitive unique keys, `fold()` matching, string functions
+and text aggregates, `topPerGroup`, correlated `existsIn` and related aggregates, `HAVING`, `join`
+(both sides), `recurse` (trees and threads), `search` / `textSearch`, `removeWhere`, sequences and
+`inc` with `returning`. [REAL_WORLD_GAPS.md](../../../docs/REAL_WORLD_GAPS.md) lists what is
+expressible today and what is still missing.
 
 - **Bitwise operators.** `flags__hasbit` appears in nearly every osTicket query. "Has bit" uses IN-lists,
   and set and clear use `patchWhere(bit filter, flags ± B)`.

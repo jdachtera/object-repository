@@ -54,8 +54,14 @@ REQUIRE_LIVE_DBS=1 pnpm exec vitest run src/fixtures/discourse
 
 ## Gaps
 
-Cases labelled **GAP** in `app.test.ts` pin the workaround that does work. See also
-[REAL_WORLD_GAPS.md](../../../docs/REAL_WORLD_GAPS.md).
+Cases labelled **GAP** in `app.test.ts` pin the workaround that does work.
+The list records the state when the port was written, and the port keeps its workarounds, which
+still work. Several of these gaps have since been built: `bigint()` and `decimal()`, sorting by an
+expression with `nulls` placement, case-insensitive unique keys, `fold()` matching, string functions
+and text aggregates, `topPerGroup`, correlated `existsIn` and related aggregates, `HAVING`, `join`
+(both sides), `recurse` (trees and threads), `search` / `textSearch`, `removeWhere`, sequences and
+`inc` with `returning`. [REAL_WORLD_GAPS.md](../../../docs/REAL_WORLD_GAPS.md) lists what is
+expressible today and what is still missing.
 
 - **Joins.** TopicQuery's unread and new lists compare `topic_users.last_read_post_number` with
   `topics.highest_post_number`. The port does this as two queries and a comparison in JS.
