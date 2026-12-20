@@ -8,6 +8,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- [docs/STABILITY.md](docs/STABILITY.md): what 3.x releases may change, and how a public name is
+  deprecated. `api-report.md` lists every entry point's exports with their signatures; a test fails
+  when the code no longer matches it (`pnpm api:report` rewrites it).
 - `createFetchHandler(adapter)`: the HTTP server as a WHATWG `(Request) => Promise<Response>` handler,
   for Cloudflare Workers, Deno and Bun. Same protocol and options as `createRequestListener`.
 - SQLite/D1: `convertBlobTables`, `sqliteColumnsSql()` and `sqliteLibraryModels` to convert an earlier

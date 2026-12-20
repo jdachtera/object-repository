@@ -114,6 +114,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:fixtures": "tsc --noEmit -p tsconfig.fixtures.json",
     "docs:api": "typedoc",
+    "api:report": "UPDATE_API_REPORT=1 vitest run src/apiReport.test.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
