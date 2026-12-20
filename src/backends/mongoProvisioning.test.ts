@@ -56,6 +56,31 @@ const mongo = (database: Db): MongoDatabase => database as unknown as MongoDatab
 /** The stored documents of `collection`, by `uuid` (raw: what the driver reads). */
 const raw = async (collection: string) => Object.fromEntries((await db!.collection(collection).find({}).toArray()).map((doc) => [String(doc.uuid), doc]));
 
+describe("MongoBackend key index", () => {
+  it("builds a unique index on uuid, so a write, get or delete by key doesn't scan the collection", async (ctx) => {
+    if (!db) return ctx.skip();
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db)) });
+    const items = orm.define({ name: "keyed", properties: { label: text() } });
+    await orm.ready();
+    const index = (await db.collection("keyed").listIndexes().toArray()).find((ix) => ix.name === "uuid_1");
+    expect(index).toMatchObject({ key: { uuid: 1 }, unique: true, sparse: true });
+    items.save(items.createInstance({ uuid: "a", label: "x" }));
+    await items.persist();
+    const plan = (await db.collection("keyed").find({ uuid: "a" }).explain()) as { queryPlanner: { winningPlan: unknown } };
+    expect(JSON.stringify(plan.queryPlanner.winningPlan)).toContain("IXSCAN");
+  });
+
+  it("builds none over an _id key, which has its own", async (ctx) => {
+    if (!db) return ctx.skip();
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(db), objectIdIdentity(ObjectId)), generateId: () => new ObjectId().toHexString() });
+    const adopted = orm.define({ name: "adopted", properties: { label: text() } });
+    await orm.ready();
+    adopted.save(adopted.createInstance({ label: "x" }));
+    await adopted.persist();
+    expect((await db.collection("adopted").listIndexes().toArray()).map((ix) => ix.name)).toEqual(["_id_"]);
+  });
+});
+
 describe("MongoBackend TTL indexes", () => {
   const define = (orm: RepositoryManager) =>
     orm.define({

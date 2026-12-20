@@ -18,9 +18,21 @@ import { afterAll } from "vitest";
 // The URLs as the run was started with: a worker process that runs several files keeps its environment,
 // and each file's own URLs are put back when it ends (below), but take no chances.
 process.env.LIVE_BASE_PG_URL ??= process.env.PG_URL ?? "";
-process.env.LIVE_BASE_MYSQL_URL ??= process.env.MYSQL_URL ?? "";
+process.env.LIVE_BASE_MYSQL_URL ??= withPublicKeyRetrieval(process.env.MYSQL_URL ?? "");
 const PG_URL = process.env.LIVE_BASE_PG_URL || "postgres://test:test@127.0.0.1:5432/test";
-const MYSQL_URL = process.env.LIVE_BASE_MYSQL_URL || "mysql://test:test@127.0.0.1:3306/test";
+const MYSQL_URL = process.env.LIVE_BASE_MYSQL_URL || withPublicKeyRetrieval("mysql://test:test@127.0.0.1:3306/test");
+
+/**
+ * The test servers run without TLS, and MySQL 8's default `caching_sha2_password` then needs the
+ * server's RSA key, which mysql2 3.27 no longer fetches unless asked. A test server on localhost (or a
+ * CI service container) is the case the option is for; a production URL should use TLS instead.
+ */
+function withPublicKeyRetrieval(url: string): string {
+  if (!url) return url;
+  const parsed = new URL(url);
+  if (!parsed.searchParams.has("allowPublicKeyRetrieval")) parsed.searchParams.set("allowPublicKeyRetrieval", "true");
+  return parsed.toString();
+}
 
 /** A name no other file (or concurrent run) uses: this process, the time, and some randomness. */
 const name = `zt_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -77,6 +89,7 @@ async function isolateMySql(): Promise<void> {
 
 // Only where a live run was asked for: the offline (pre-commit) run sets no URL and skips these suites.
 if (process.env.PG_URL || process.env.MYSQL_URL || process.env.REQUIRE_LIVE_DBS) {
+  if (process.env.MYSQL_URL) process.env.MYSQL_URL = MYSQL_URL; // with the key option, isolated or not
   await Promise.all([isolatePostgres(), isolateMySql()]);
   afterAll(async () => {
     await Promise.all(cleanups.map((cleanup) => cleanup().catch(() => {})));

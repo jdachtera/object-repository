@@ -723,7 +723,11 @@ export class MongoBackend
     }
     // The builds are issued at once; the listing runs beside them.
     const listing = this.listIndexes(model);
-    const [existing] = await Promise.all([listing, this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing)]);
+    const [existing] = await Promise.all([
+      listing,
+      this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing),
+      this.provisionKeyIndex(model, notices)
+    ]);
     const declared = new Set(this.declaredTtlPaths(indexes));
     const stale = existing.flatMap((index) => {
       const path = ttlCopyPath(index);
@@ -741,6 +745,43 @@ export class MongoBackend
     // A build a write started (an earlier one failed: duplicates under a unique index, say) has no
     // registration to report what it found; say it here rather than drop it.
     if (notices.length && !this.registering.has(model)) console.warn(`[object-repository] ${new ProvisionWarning(model, notices.join("\n")).message}`);
+  }
+
+  /**
+   * The unique index on the key field, unless the key is `_id` (which has one already). Every `get`,
+   * write and delete looks a record up by it; without it each one reads the whole collection, so a
+   * batched persist of n records costs n collection scans.
+   *
+   * Sparse, so documents without the field (another application's, in a shared collection) don't
+   * collide as `null`. A unique index on the field that is already there (the lease code's, built
+   * without `sparse`) serves as well. Duplicate keys already stored stop the build: then writes go on
+   * without it, as before, and the operator is told (`ProvisionWarning`).
+   */
+  private async provisionKeyIndex(model: string, notices: string[]): Promise<void> {
+    const { field } = this.identityFor(model);
+    if (field === "_id") return;
+    try {
+      await this.keyIndex(model);
+    } catch (error) {
+      if ((error as { code?: number } | null)?.code !== 11000) throw error;
+      notices.push(
+        `"${model}" holds documents with the same ${field}, so the unique index on it can't be built, and every lookup by key reads the ` +
+          `whole collection. Remove the duplicates, then register the model again.`
+      );
+    }
+  }
+
+  /** Build the key's unique index; one on the key that is already there under other options serves. */
+  private async keyIndex(model: string): Promise<void> {
+    const { field } = this.identityFor(model);
+    if (field === "_id") return;
+    await this.db
+      .collection(model)
+      .createIndex({ [field]: 1 }, { unique: true, sparse: true })
+      .catch((error: unknown) => {
+        const code = (error as { code?: number } | null)?.code;
+        if (code !== 85 && code !== 86) throw error;
+      });
   }
 
   /** The fields of `model` the backend keeps a copy of on every write: TTL dates, case-insensitive keys. */
@@ -1307,7 +1348,7 @@ export class MongoBackend
    */
   async acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context): Promise<boolean> {
     const collection = this.db.collection(model);
-    if (this.identityFor(model).field !== "_id") await collection.createIndex({ [this.identityFor(model).field]: 1 }, { unique: true });
+    await this.keyIndex(model);
     try {
       await collection.updateOne(
         { ...keyFilter(key, this.identityFor(model)), $or: [{ expiresAt: { $lte: now } }, { expiresAt: null }, { owner }] },
