@@ -1560,9 +1560,10 @@ export class SqlBackend
     const serialized = JSON.stringify(plan);
     // Nor `substr` (the string functions).
     const foldsCase = !!this.dialect.collation && (!!this.dialect.caseFold || !!this.dialect.stringFn) && FOLDS_CASE.test(serialized);
-    // Nor bitwise operators.
+    // Nor bitwise operators, nor `jsonb_typeof` / `#>` (the JSON tests).
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
-    if (!longList && !foldsCase && !bitwise) return this.dialect;
+    const json = !!this.dialect.collation && !!this.dialect.json && JSON_TEST.test(serialized);
+    if (!longList && !foldsCase && !bitwise && !json) return this.dialect;
     return this.alterDialect();
   }
 
@@ -2164,6 +2165,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     anyOf: undefined,
     caseFold: undefined,
     stringFn: undefined, // no `substr`: the string functions run in memory
+    json: undefined, // no `jsonb_typeof`: JSON tests run in memory
     bitwise: false,
     collation: undefined
   };
@@ -2174,6 +2176,9 @@ const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)
 
 /** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
 const BITWISE = /"type":"arith","op":"[&|^]"/;
+
+/** A serialized plan with a JSON test (`exists`/`size`/`contains`). */
+const JSON_TEST = /"type":"(exists|size|contains)"/;
 
 function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

@@ -90,6 +90,23 @@ export const sqliteDialect: SqlDialect = {
   decimalHole: () => "?",
   // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
   caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
+  json: {
+    // `json_type` is 'null' for a JSON null and SQL NULL only where the path is missing.
+    has: (column, path) => `json_type(${column}, '$.${path.join(".")}') IS NOT NULL`,
+    size: (column, length) => `(json_type(${column}) = 'array' AND json_array_length(${column}) = ${Number(length)})`,
+    // `json_each` gives each element's JSON type beside its value: matched by both, as the reference does.
+    contains: (column, value) => {
+      const match =
+        value === null
+          ? { sql: "type = 'null'", params: [] }
+          : typeof value === "boolean"
+            ? { sql: `type = '${value ? "true" : "false"}'`, params: [] }
+            : typeof value === "number"
+              ? { sql: "type IN ('integer', 'real') AND value = ?", params: [value] }
+              : { sql: "type = 'text' AND value = ?", params: [value] };
+      return { sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE ${match.sql}))`, params: match.params };
+    }
+  },
   // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
     if (fn === "md5") return null; // no md5 in SQLite: computed in memory

@@ -62,13 +62,14 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
       integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
       recursive queries, full-text search (string functions, text aggregates, top-N per group and folded matching are built).
-- [ ] **Deeper push-down on Postgres/MySQL (M).** The compilable parts of a filter already narrow the
-      rows read; `exists`, array-of-object filters (`any`, `size`), comparators on nested JSON paths
-      and JSON paths into `json()` columns are still evaluated in memory over those rows (they push
-      down on SQLite and Mongo).
+- [ ] **Deeper push-down on SQL (M, in part).** `exists` (declared columns, embedded paths, the `_extra`
+      overflow), `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite. Still
+      evaluated in memory over the rows the rest of the filter narrows to: `any` over arrays of objects,
+      ordering comparators on nested JSON paths, and `contains` of an object or array element.
 - [ ] **Single-query relation filters (M).** A to-one relation filter resolves the target predicate
-      with a second query; a correlated `EXISTS` (or a `JOIN`) needs cross-model resolution in the
-      SQL compiler.
+      with a second query. That query goes through the target model's own read policy and decorators,
+      which a correlated `EXISTS` compiled into the source's SQL would skip; a single query is only safe
+      where the target has no policy, so it needs the stack to say so first.
 - [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md §4](CLOUD_DATABASES.md#4-works-with-small-changes)): a Mongo
       option to drop the `$type` partial filter on unique indexes (DocumentDB, Firestore), a
       Turso/libSQL preset, a `transactionalDdl` override (CockroachDB), a PlanetScale executor, a
