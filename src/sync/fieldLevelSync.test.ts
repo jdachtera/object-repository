@@ -109,3 +109,30 @@ describe("SyncBackend — field-level deltas", () => {
     expect((await row(a)).body).toBe("world");
   });
 });
+
+describe("SyncBackend — field-level deltas across a restart", () => {
+  it("bumps only the changed field after a restart, so a peer's edit to another field survives", async () => {
+    const server = new InMemorySyncTarget();
+    const storeA = new InMemoryBackend();
+    let a = new SyncBackend({ local: storeA, remote: server, nodeId: "A", fieldLevel: true });
+    const b = device(server, "B");
+    a.save("Note", { uuid: "n1", title: "t0", body: "b0" }, ctx);
+    await a.persist(ctx);
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+
+    // B edits `body`; A restarts (a new SyncBackend over the same local store) and edits `title` offline.
+    b.save("Note", { uuid: "n1", title: "t0", body: "from-B" }, ctx, ["body"]);
+    await b.persist(ctx);
+    await new Promise((resolve) => setTimeout(resolve, 5)); // A's edit is later than B's, by the clock too
+    a = new SyncBackend({ local: storeA, remote: server, nodeId: "A", fieldLevel: true });
+    a.save("Note", { uuid: "n1", title: "from-A", body: "b0" }, ctx, ["title"]);
+    await a.persist(ctx);
+
+    for (let i = 0; i < 2; i++) {
+      await a.reconcile(ctx);
+      await b.reconcile(ctx);
+    }
+    for (const be of [a, b]) expect(await row(be)).toMatchObject({ title: "from-A", body: "from-B" });
+  });
+});

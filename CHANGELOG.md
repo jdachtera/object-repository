@@ -199,6 +199,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Field-level sync after a restart: a `SyncBackend` that hadn't seen a record yet in its session treated
+  the next save of it as an insert and versioned every field anew, so a peer's concurrent edit to
+  another field was lost. The save now reads the versions the local store holds (at `persist`), and
+  bumps only the fields it changed. The replica's clock moves past those versions first, so a clock
+  that restarted behind them doesn't lose the edit to its own past.
 - `windowed()` on pg-mem failed (it has no `OVER`): it now ranks in memory there.
 - `create()` and `persist()` called at once on one manager: each flush took the whole write queue, so
   of two concurrent `create()`s the second resolved `{ inserted: false }` though its record was stored,

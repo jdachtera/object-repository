@@ -47,8 +47,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Tombstone retention (S).** `compact()` keeps every removal's tombstone, since a client that
       hasn't pulled it would keep the record; dropping old ones needs a cursor floor below which a
       client resyncs from scratch.
-- [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
-      one session, and merges are per top-level field only.
+- [ ] **Nested field-level merges (M).** `fieldLevel` merges per top-level field: two devices editing
+      different keys of one `embedded()` value concurrently keep one device's value. Per-path versions
+      change what a change carries, so every client has to understand them before any sends them.
 
 ### Migrations
 
