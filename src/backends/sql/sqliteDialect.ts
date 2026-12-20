@@ -90,6 +90,16 @@ export const sqliteDialect: SqlDialect = {
   decimalHole: () => "?",
   // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
   caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
+  // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
+  stringFn: (fn, operand, args) => {
+    const call =
+      fn === "length"
+        ? { sql: `length(${operand})`, params: [] }
+        : fn === "substr"
+          ? { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
+          : { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
+    return { sql: `CASE typeof(${operand}) WHEN 'text' THEN ${call.sql} END`, params: call.params };
+  },
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).
   likeMatch: (column) => `${column} LIKE ?`,
   textMatch: (column, value, mode, caseInsensitive) => {

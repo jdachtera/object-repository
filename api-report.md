@@ -58,7 +58,7 @@ class Any
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type AnyProperty = | ScalarProperty<any, any> | ComputedProperty<any> | RelationToOneProperty<any> | RelationToManyProperty<any>
+type AnyProperty = ScalarProperty<any, any> | ComputedProperty<any> | RelationToOneProperty<any> | RelationToManyProperty<any>
 type ArithOp = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
 interface ArrayOptions
   schema?: StandardSchemaV1<unknown, T[]> | undefined
@@ -166,7 +166,7 @@ interface DateOptions
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
 type DatePart = "year" | "month" | "dayOfMonth" | "dayOfWeek" | "hour" | "minute" | "second"
-type Decimal = string & { readonly __decimal?: true }
+type Decimal = string & { readonly __decimal?: true; }
 interface DecimalOptions
   scale: number
   precision?: number | undefined
@@ -213,7 +213,7 @@ interface Expression
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type ExpressionNode = | { type: "all" } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue } | { type: "in"; property: string; values: JsonValue[] } // The value at `property` is NOT one of `values` (an absent/missing field matches, like Mongo `$nin`). | { type: "nin"; property: string; values: JsonValue[] } | { type: "contains"; property: string; value: JsonValue } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue } // Field presence: `shouldExist` true matches when the path is present (a null value counts as // present, matching Mongo `$exists`), false matches when it is absent. Compiles to Mongo // `$exists` / SQL `json_type(...) IS [NOT] NULL`, or a presence check in memory. | { type: "exists"; property: string; shouldExist: boolean } // Null-or-absent test: `negated` false matches when the value at `property` is null OR the path is // absent (the reference's `getPath(...) == null`); `negated` true matches a present, non-null value. // The one predicate that agrees across engines for null-or-absent — compiles to SQL `IS [NOT] NULL` // on a real column, Mongo `{field:null}` / `{$ne:null}`, or a `== null` check in memory. | { type: "isNull"; property: string; negated: boolean } // Array-length predicate: the value at `property` is an array of exactly `length` elements. // Compiles to Mongo `$size` / SQL `json_array_length`, or an array-length check in memory. | { type: "size"; property: string; length: number } // String match: the string at `property` starts with / ends with / contains `value`. Case // insensitivity is ASCII-only by design, so every engine agrees exactly — in memory (ASCII-lower), // SQL (`instr`/`substr` over `lower()`, which is ASCII in stock SQLite), and Mongo (an ASCII // character-class regex, not Unicode `$options:"i"`). Full Unicode/diacritic folding is a raw escape. | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean } // A comparison between two *computed* value expressions (ARCHITECTURE.md §11), e.g. // `price * qty > 100`. Compiles to Mongo `$expr` / SQL arithmetic, or evaluates in memory. | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode } // "any element of the array at `property` matches `predicate`" — for embedded/array fields. // Compiles to Mongo `$elemMatch` / SQL `json_each` EXISTS, or any-element evaluation in memory. | { type: "any"; property: string; predicate: ExpressionNode } | { type: "not"; expression: ExpressionNode } // A semi-join: a record of `model` exists whose `remote` field holds this record's `local` value (or, // for an array, holds it among its elements) and that matches `where` — SQL `EXISTS (…)`; under `not`, // the anti-join. The repository resolves it before a backend sees the plan (`existsIn`). | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode } | { type: "and"; expressions: ExpressionNode[] } | { type: "or"; expressions: ExpressionNode[] }
+type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
 interface ExpressionVisitor
   all() => R
   compare(property: string, comparator: Comparator, value: JsonValue) => R
@@ -237,7 +237,7 @@ interface Factory
   createMany(count: number, overrides?: FactoryInput<M> | ((index: number) => FactoryInput<M>) | undefined) => Promise<M[]>
   reset() => void
 type FactoryField = T | ((ctx: BuildContext) => T)
-type FactoryInput = { [K in keyof M]?: FactoryField<M[K]> }
+type FactoryInput = { [K in keyof M]?: FactoryField<M[K]>; }
 interface FactoryOptions
   defaults?: FactoryInput<M> | undefined
   onBuild?: ((instance: M, ctx: BuildContext) => void) | undefined
@@ -245,7 +245,7 @@ interface FieldSpec
   name: string
   type: string
   mirroredBy?: string | undefined
-type GroupKey = V extends Date ? V : V extends ReadonlyArray<infer E> ? E extends { uuid: string } ? string[] : V : V extends { uuid: string } ? string : V
+type GroupKey = V extends Date ? V : V extends ReadonlyArray<infer E> ? E extends { uuid: string; } ? string[] : V : V extends { uuid: string; } ? string : V
 interface GroupOptions
   having?: Expression | undefined
 interface GroupedRow
@@ -292,8 +292,8 @@ interface IndexSpec
   ttlSeconds?: number | undefined
   text?: boolean | undefined
   where?: ExpressionNode | undefined
-type InferModel = Prettify< { // The computed arm must come first: a `ComputedProperty<R>` is structurally distinct, but // ordering it ahead of the scalar arm keeps it from ever being shadowed. [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string } >
-type InferSelection = [D] extends [never] ? unknown : Prettify<{ [K in keyof S]: S[K] extends ValueExpr ? JsonValue // computed field : S[K] extends true ? K extends keyof T ? T[K] : unknown : K extends keyof T // nested selection ? NonNullable<T[K]> extends ReadonlyArray<infer U> ? Array<InferSelection<U, S[K], Decr[D]>> : null extends T[K] ? InferSelection<NonNullable<T[K]>, S[K], Decr[D]> | null : InferSelection<NonNullable<T[K]>, S[K], Decr[D]> : unknown; }>
+type InferModel = Prettify<{ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; }>
+type InferSelection = [ D ] extends [ never ] ? unknown : Prettify<{ [K in keyof S]: S[K] extends ValueExpr ? JsonValue : S[K] extends true ? K extends keyof T ? T[K] : unknown : K extends keyof T ? NonNullable<T[K]> extends ReadonlyArray<infer U> ? Array<InferSelection<U, S[K], Decr[D]>> : null extends T[K] ? InferSelection<NonNullable<T[K]>, S[K], Decr[D]> | null : InferSelection<NonNullable<T[K]>, S[K], Decr[D]> : unknown; }>
 type InsertMode = "fail" | "ignore"
 class IsNull
   new(property: string, negated: boolean) => IsNull
@@ -303,7 +303,7 @@ class IsNull
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type JsonObject = { [key: string]: JsonValue }
+type JsonObject = { [key: string]: JsonValue; }
 interface JsonOptions
   schema?: StandardSchemaV1<unknown, T> | undefined
   unique?: boolean | undefined
@@ -312,7 +312,7 @@ interface JsonOptions
   default?: T | (() => T) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
-type JsonValue = | string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue; }
 interface LeasingBackend
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, ctx: Context) => Promise<boolean>
   releaseLease(model: string, key: string, owner: string, ctx: Context) => Promise<void>
@@ -358,7 +358,7 @@ interface NumberOptions
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
 type NumericInput = NumericKey<T> | ValueExpr
-type NumericKey = { [K in keyof T]-?: [NonNullable<T[K]>] extends [never] ? never : NonNullable<T[K]> extends number ? K : never }[keyof T]
+type NumericKey = { [K in keyof T]-?: [ NonNullable<T[K]> ] extends [ never ] ? never : NonNullable<T[K]> extends number ? K : never; }[keyof T]
 class ObjectRepositoryError
   new(message: string, code: string) => ObjectRepositoryError
   readonly code: string
@@ -395,11 +395,11 @@ class PatchContentionError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
-type PatchOp = | { kind: "set"; value: JsonValue } // Set a field to a *computed* value expression evaluated server-side (Mongo update pipeline, // SQL `SET x = <expr>`). All expressions in one patch see the pre-update record (snapshot). | { kind: "setExpr"; value: ValueNode } | { kind: "unset" } // `by` is a number, or a `bigint()` field's stored key (`core/bigint.ts`): then the sum is exact. | { kind: "inc"; by: number | string } | { kind: "mul"; by: number | string } // Array mutations (Mongo `$push`/`$addToSet`/`$pullAll`). `push` appends; `addToSet` appends only // values not already present; `pull` removes every element equal to any of `values`. | { kind: "push"; values: JsonValue[] } | { kind: "addToSet"; values: JsonValue[] } | { kind: "pull"; values: JsonValue[] }
+type PatchOp = { kind: "set"; value: JsonValue; } | { kind: "setExpr"; value: ValueNode; } | { kind: "unset"; } | { kind: "inc"; by: number | string; } | { kind: "mul"; by: number | string; } | { kind: "push"; values: JsonValue[]; } | { kind: "addToSet"; values: JsonValue[]; } | { kind: "pull"; values: JsonValue[]; }
 type PatchSpec = Record<string, PatchOp | ValueInput>
 interface PatchingBackend
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
-type PendingQueue = { readonly __pendingQueue: unique symbol }
+type PendingQueue = { readonly __pendingQueue: unique symbol; }
 interface PersistResult
   saved: PersistedChange[]
   removed: PersistedChange[]
@@ -648,12 +648,12 @@ interface SchemaAwareBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   readonly columnar?: boolean | undefined
   registeredIndexes?: ((model: string) => IndexSpec[] | undefined) | undefined
-type SchemaCompatibility = | { compatible: true; basis: "version" | "fingerprint" | "unchecked" } | { compatible: false; code: SchemaRefusalCode; message: string }
+type SchemaCompatibility = { compatible: true; basis: "version" | "fingerprint" | "unchecked"; } | { compatible: false; code: SchemaRefusalCode; message: string; }
 type SchemaRefusalCode = "SCHEMA_TOO_OLD" | "SCHEMA_TOO_NEW" | "SCHEMA_MISMATCH" | "SCHEMA_INVALID"
 interface SchemaVersioning
   readonly schemaVersion: number
   readonly minSupportedSchemaVersion?: number | undefined
-type Selection = { [key: string]: true | ValueExpr | Selection }
+type Selection = { [key: string]: true | ValueExpr | Selection; }
 class Sequence
   new(backend: Backend<JsonObject>, ctx: Context, name: string, options?: SequenceOptions) => Sequence
   readonly name: string
@@ -674,7 +674,7 @@ class Size
 type Snapshot = Prettify<Pick<InferModel<P>, ScalarKeys<P> | "uuid">>
 interface SoftDeleteConfig
   field: string
-type SoftDeleteProperties = string extends F ? {} : { [K in F]: ScalarProperty<Date | null, number | null> }
+type SoftDeleteProperties = string extends F ? {} : { [K in F]: ScalarProperty<Date | null, number | null>; }
 interface SortKey
   property: string
   descending: boolean
@@ -732,7 +732,7 @@ interface TextOptions
   default?: string | (() => string) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
-type TimestampProperties = { // A name only known as `string` adds no key: the type can't say which one the runtime uses. [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
+type TimestampProperties = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
 interface TransactionalBackend
@@ -780,7 +780,7 @@ interface ValueExpr
   serialize() => ValueNode
   compile<R>(visitor: ValueVisitor<R>) => R
 type ValueInput = ValueExpr | JsonValue | Date | bigint
-type ValueNode = | { type: "field"; path: string } | { type: "lit"; value: JsonValue } | { type: "arith"; op: ArithOp; operands: ValueNode[] } | { type: "neg"; operand: ValueNode } | { type: "concat"; operands: ValueNode[] } | { type: "coalesce"; operands: ValueNode[] } // Boolean-valued nodes — usable as the condition of `cond`/`switch`. They evaluate to a boolean // and compile to aggregation booleans (`$eq`/`$and`/…) / SQL boolean expressions, so a condition // can live *inside* a value expression (which the query-filter `Expression` form cannot). | { type: "vcompare"; op: Comparator; left: ValueNode; right: ValueNode } | { type: "vand"; operands: ValueNode[] } | { type: "vor"; operands: ValueNode[] } | { type: "vnot"; operand: ValueNode } // Conditional value selection: `cond` is if/then/else; `switch` is the first matching branch's // value, else `otherwise`. Compile to Mongo `$cond`/`$switch` / SQL `CASE WHEN`. | { type: "cond"; test: ValueNode; then: ValueNode; otherwise: ValueNode } | { type: "switch"; branches: { when: ValueNode; then: ValueNode }[]; otherwise: ValueNode } // A date component (UTC) extracted from an epoch-ms operand. Compiles to Mongo `$year`/… over // `$toDate` / SQL `strftime`, or `new Date(ms).getUTC*()` in memory. | { type: "datepart"; part: DatePart; operand: ValueNode; timezone?: string } // Format an epoch-ms date (UTC) with a strftime-style pattern restricted to the tokens common to // Mongo `$dateToString` and SQL `strftime` (`%Y %m %d %H %M %S %%`), so all engines agree. | { type: "datestring"; format: string; operand: ValueNode; timezone?: string } // A one-operand function: ASCII case folding (`lower`/`upper`, other values → null) and strict // text-to-number casts (`toNumber`, `toInt` truncating toward zero; unparseable → null). | { type: "fn"; fn: ValueFn; operand: ValueNode } // Resolved by the repository before a backend sees the plan: a field of the record an `existsIn` // filter's own filter is correlated with (`outer`), and an aggregate of another model's records that // reference this one (`relatedAggregate`). | { type: "outer"; path: string } | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode }
+type ValueNode = { type: "field"; path: string; } | { type: "lit"; value: JsonValue; } | { type: "arith"; op: ArithOp; operands: ValueNode[]; } | { type: "neg"; operand: ValueNode; } | { type: "concat"; operands: ValueNode[]; } | { type: "coalesce"; operands: ValueNode[]; } | { type: "vcompare"; op: Comparator; left: ValueNode; right: ValueNode; } | { type: "vand"; operands: ValueNode[]; } | { type: "vor"; operands: ValueNode[]; } | { type: "vnot"; operand: ValueNode; } | { type: "cond"; test: ValueNode; then: ValueNode; otherwise: ValueNode; } | { type: "switch"; branches: { when: ValueNode; then: ValueNode; }[]; otherwise: ValueNode; } | { type: "datepart"; part: DatePart; operand: ValueNode; timezone?: string; } | { type: "datestring"; format: string; operand: ValueNode; timezone?: string; } | { type: "fn"; fn: ValueFn; operand: ValueNode; args?: JsonValue[]; } | { type: "outer"; path: string; } | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode; }
 interface ValueVisitor
   field(path: string) => R
   lit(value: JsonValue) => R
@@ -796,7 +796,7 @@ interface ValueVisitor
   vnot(operand: ValueExpr) => R
   cond(test: ValueExpr, then: ValueExpr, otherwise: ValueExpr) => R
   switch(branches: readonly { when: ValueExpr; then: ValueExpr; }[], otherwise: ValueExpr) => R
-  fn(name: ValueFn, operand: ValueExpr) => R
+  fn(name: ValueFn, operand: ValueExpr, args: readonly JsonValue[]) => R
 interface WindowFn
   name: string
   kind: WindowFnKind
@@ -813,7 +813,7 @@ interface WireError
   code: string
   message: string
   details?: Record<string, unknown> | undefined
-type WireMethod = | "handshake" | "query" | "queryUuids" | "count" | "aggregate" | "save" | "remove" | "persist" | "patchMany" | "upsert" | "changes" | "command" | "pull" | "push" | "migrationState"
+type WireMethod = "handshake" | "query" | "queryUuids" | "count" | "aggregate" | "save" | "remove" | "persist" | "patchMany" | "upsert" | "changes" | "command" | "pull" | "push" | "migrationState"
 interface WireRequest
   method: WireMethod
   schema?: SchemaAdvertisement | undefined
@@ -830,7 +830,7 @@ const and: (...expressions: Expression[]) => Expression
 const any: (property: string, predicate: Expression) => Expression
 const anyOf: (...conditions: ValueInput[]) => ValueExpr
 const anySchema: <T = unknown>() => StandardSchemaV1<unknown, T>
-function applyFn(name: ValueFn, value: JsonValue | undefined) => JsonValue
+function applyFn(name: ValueFn, value: JsonValue | undefined, args?: readonly JsonValue[]) => JsonValue
 function applyOrder(records: JsonObject[], order: SortKey[]) => JsonObject[]
 function applyPaging(records: JsonObject[], paging: Paging) => JsonObject[]
 function applyPatch(record: JsonObject, ops: Record<string, PatchOp>) => void
@@ -945,6 +945,7 @@ const relatedMin: (model: string, value: ValueInput, options: RelatedOn) => Valu
 const relatedSum: (model: string, value: ValueInput, options: RelatedOn) => ValueExpr
 function relationToMany<M = unknown>(config: RelationConfig) => RelationToManyProperty<M>
 function relationToOne<M = unknown>(config: RelationConfig) => RelationToOneProperty<M>
+const replaceAll: (operand: ValueInput, find: string, replacement: string) => ValueExpr
 function sameBatchConflict(changes: PersistedChange[], keys: readonly (string[] | UniqueKeySpec)[]) => string[] | null
 function scalar<Runtime, Stored extends JsonValue>(schema: StandardSchemaV1<unknown, Runtime>, codec: Codec<Runtime, Stored>, options?: ScalarOptions<Runtime>) => ScalarProperty<Runtime, Stored>
 function scan(records: JsonObject[], plan: QueryPlan) => JsonObject[]
@@ -953,8 +954,10 @@ function schemaFingerprint(models: Record<string, PropertyMap>) => string
 function sequence<T = number>(fn?: ((n: number) => T) | undefined, start?: number) => () => T
 const size: (property: string, length: number) => Expression
 const startsWith: (property: string, value: string, options?: TextMatchOptions) => Expression
+const strLen: (operand: ValueInput) => ValueExpr
 const stringSchema: () => StandardSchemaV1<unknown, string>
 const sub: (a: ValueInput, b: ValueInput) => ValueExpr
+const substr: (operand: ValueInput, start: number, count?: number | undefined) => ValueExpr
 const switchExpr: (branches: readonly [when: ValueInput, then: ValueInput][], otherwise: ValueInput) => ValueExpr
 function text<S extends StandardSchemaV1<unknown, string>>(options: TextOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, string>
 function text(options?: TextOptions | undefined) => ScalarProperty<string, string>
@@ -1183,6 +1186,7 @@ interface SqlDialect
   bigintHole: string
   decimalHole(precision: number, scale: number) => string
   caseFold?: ((operand: string, upper: boolean, text: boolean) => string | null) | undefined
+  stringFn?: ((fn: "length" | "substr" | "replaceAll", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
   bitwise?: boolean | undefined
   likeMatch(column: string) => string
   textMatch?: ((column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean) => { sql: string; params: string[]; }) | undefined
@@ -1440,7 +1444,7 @@ interface ObservabilityOptions
   slowThresholdMs?: number | undefined
   onSlowQuery?: ((event: OperationEvent) => void) | undefined
   now?: (() => number) | undefined
-type Operation = | "query" | "queryUuids" | "count" | "aggregate" | "window" | "persist" | "patch" | "patchMany" | "upsert" | "raw" | "transaction"
+type Operation = "query" | "queryUuids" | "count" | "aggregate" | "window" | "persist" | "patch" | "patchMany" | "upsert" | "raw" | "transaction"
 interface OperationEvent
   operation: Operation
   model?: string | undefined
@@ -1496,7 +1500,7 @@ class BackendJournal
   remove(name: string, phase: Phase) => Promise<void>
   readSchemaState() => Promise<SchemaState | null>
   writeSchemaState(state: SchemaState) => Promise<void>
-type ContractAction = | "none" /** Withheld: the gate hasn't reached this migration's version. */ | "deferred" /** The gate permits it, but the caller didn't pass `applyContracts`. */ | "releasable" /** Runs now. */ | "run"
+type ContractAction = "none" | "deferred" | "releasable" | "run"
 interface DeferredContract
   migration: string
   gate: number
@@ -1571,7 +1575,7 @@ interface MigrationBlocker
   code: MigrationBlockerCode
   migration?: string | undefined
   message: string
-type MigrationBlockerCode = | "STILL_DECLARED" | "CHECKSUM_DRIFT" | "VERSION_REGRESSION" | "SCHEMA_UNKNOWN" | "NARROWING_RETYPE" | "PHASE_REORDER" | "INVALID_SCHEMA_VERSION" | "JOURNAL_INCONSISTENT" | "UNRECOVERABLE_CONTRACT" | "ROLLBACK_REFUSED" | "ROLLBACK_INTERRUPTED"
+type MigrationBlockerCode = "STILL_DECLARED" | "CHECKSUM_DRIFT" | "VERSION_REGRESSION" | "SCHEMA_UNKNOWN" | "NARROWING_RETYPE" | "PHASE_REORDER" | "INVALID_SCHEMA_VERSION" | "JOURNAL_INCONSISTENT" | "UNRECOVERABLE_CONTRACT" | "ROLLBACK_REFUSED" | "ROLLBACK_INTERRUPTED"
 interface MigrationBuilder
   createModel(model: string, fields: FieldSpec[], indexes?: IndexSpec[] | undefined) => void
   dropModel(model: string) => void
@@ -1639,7 +1643,7 @@ class MigrationNotSupportedError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
-type MigrationOp = | { kind: "createModel"; model: string; fields: FieldSpec[]; indexes?: IndexSpec[] } | { kind: "dropModel"; model: string } | { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue } | { kind: "dropField"; model: string; field: string; closes?: { renamedTo: string } } | { kind: "copyField"; model: string; from: string; to: string; type: StoredType; overwrite: boolean; /** * Leave the target exactly equal to the source — cleared where the source is absent. A rename's * closing re-copy: the legacy field is authoritative until then, and an older build clearing it * must not leave the canonical field holding the value it cleared. */ exact?: boolean; /** The source's type, for a source nothing else declares (see `MigrationBuilder.copyField`). */ fromType?: StoredType; } | { kind: "renameField"; model: string; from: string; to: string; type: StoredType } | { kind: "retypeField"; model: string; field: string; from: StoredType; to: StoredType } // `phase` is the author's claim about what the transform does. Absent means `contract`: a transform // can delete a record or overwrite a value, and nothing short of running it can tell which it does. | { kind: "transform"; model: string; transform: string; fields: string[]; where?: ExpressionNode; phase?: Phase } | { kind: "addIndex"; model: string; index: IndexSpec } | { kind: "dropIndex"; model: string; index: string } | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase }
+type MigrationOp = { kind: "createModel"; model: string; fields: FieldSpec[]; indexes?: IndexSpec[]; } | { kind: "dropModel"; model: string; } | { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue; } | { kind: "dropField"; model: string; field: string; closes?: { renamedTo: string; }; } | { kind: "copyField"; model: string; from: string; to: string; type: StoredType; overwrite: boolean; exact?: boolean; fromType?: StoredType; } | { kind: "renameField"; model: string; from: string; to: string; type: StoredType; } | { kind: "retypeField"; model: string; field: string; from: StoredType; to: StoredType; } | { kind: "transform"; model: string; transform: string; fields: string[]; where?: ExpressionNode; phase?: Phase; } | { kind: "addIndex"; model: string; index: IndexSpec; } | { kind: "dropIndex"; model: string; index: string; } | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase; }
 interface MigrationPlan
   schema: { schemaVersion: number; minSupportedSchemaVersion: number; }
   stored: { schemaVersion: number; minSupportedSchemaVersion: number; } | null
@@ -1664,7 +1668,7 @@ interface MigrationWarning
   code: MigrationWarningCode
   migration?: string | undefined
   message: string
-type MigrationWarningCode = | "COMPAT_WINDOW_OPEN" | "LEGACY_COLUMN_AUTHORITATIVE" | "RAW_SQL_NOT_PORTABLE" | "DEFERRED_CONTRACT_AGING" | "SCHEMA_STILL_DECLARED"
+type MigrationWarningCode = "COMPAT_WINDOW_OPEN" | "LEGACY_COLUMN_AUTHORITATIVE" | "RAW_SQL_NOT_PORTABLE" | "DEFERRED_CONTRACT_AGING" | "SCHEMA_STILL_DECLARED"
 class OpRecorder
   new() => OpRecorder
   readonly ops: MigrationOp[]
@@ -2176,7 +2180,7 @@ class Any
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type AnyProperty = | ScalarProperty<any, any> | ComputedProperty<any> | RelationToOneProperty<any> | RelationToManyProperty<any>
+type AnyProperty = ScalarProperty<any, any> | ComputedProperty<any> | RelationToOneProperty<any> | RelationToManyProperty<any>
 type ArithOp = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
 interface ArrayOptions
   schema?: StandardSchemaV1<unknown, T[]> | undefined
@@ -2284,7 +2288,7 @@ interface DateOptions
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
 type DatePart = "year" | "month" | "dayOfMonth" | "dayOfWeek" | "hour" | "minute" | "second"
-type Decimal = string & { readonly __decimal?: true }
+type Decimal = string & { readonly __decimal?: true; }
 interface DecimalOptions
   scale: number
   precision?: number | undefined
@@ -2331,7 +2335,7 @@ interface Expression
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type ExpressionNode = | { type: "all" } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue } | { type: "in"; property: string; values: JsonValue[] } // The value at `property` is NOT one of `values` (an absent/missing field matches, like Mongo `$nin`). | { type: "nin"; property: string; values: JsonValue[] } | { type: "contains"; property: string; value: JsonValue } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue } // Field presence: `shouldExist` true matches when the path is present (a null value counts as // present, matching Mongo `$exists`), false matches when it is absent. Compiles to Mongo // `$exists` / SQL `json_type(...) IS [NOT] NULL`, or a presence check in memory. | { type: "exists"; property: string; shouldExist: boolean } // Null-or-absent test: `negated` false matches when the value at `property` is null OR the path is // absent (the reference's `getPath(...) == null`); `negated` true matches a present, non-null value. // The one predicate that agrees across engines for null-or-absent — compiles to SQL `IS [NOT] NULL` // on a real column, Mongo `{field:null}` / `{$ne:null}`, or a `== null` check in memory. | { type: "isNull"; property: string; negated: boolean } // Array-length predicate: the value at `property` is an array of exactly `length` elements. // Compiles to Mongo `$size` / SQL `json_array_length`, or an array-length check in memory. | { type: "size"; property: string; length: number } // String match: the string at `property` starts with / ends with / contains `value`. Case // insensitivity is ASCII-only by design, so every engine agrees exactly — in memory (ASCII-lower), // SQL (`instr`/`substr` over `lower()`, which is ASCII in stock SQLite), and Mongo (an ASCII // character-class regex, not Unicode `$options:"i"`). Full Unicode/diacritic folding is a raw escape. | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean } // A comparison between two *computed* value expressions (ARCHITECTURE.md §11), e.g. // `price * qty > 100`. Compiles to Mongo `$expr` / SQL arithmetic, or evaluates in memory. | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode } // "any element of the array at `property` matches `predicate`" — for embedded/array fields. // Compiles to Mongo `$elemMatch` / SQL `json_each` EXISTS, or any-element evaluation in memory. | { type: "any"; property: string; predicate: ExpressionNode } | { type: "not"; expression: ExpressionNode } // A semi-join: a record of `model` exists whose `remote` field holds this record's `local` value (or, // for an array, holds it among its elements) and that matches `where` — SQL `EXISTS (…)`; under `not`, // the anti-join. The repository resolves it before a backend sees the plan (`existsIn`). | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode } | { type: "and"; expressions: ExpressionNode[] } | { type: "or"; expressions: ExpressionNode[] }
+type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
 interface ExpressionVisitor
   all() => R
   compare(property: string, comparator: Comparator, value: JsonValue) => R
@@ -2355,7 +2359,7 @@ interface Factory
   createMany(count: number, overrides?: FactoryInput<M> | ((index: number) => FactoryInput<M>) | undefined) => Promise<M[]>
   reset() => void
 type FactoryField = T | ((ctx: BuildContext) => T)
-type FactoryInput = { [K in keyof M]?: FactoryField<M[K]> }
+type FactoryInput = { [K in keyof M]?: FactoryField<M[K]>; }
 interface FactoryOptions
   defaults?: FactoryInput<M> | undefined
   onBuild?: ((instance: M, ctx: BuildContext) => void) | undefined
@@ -2363,7 +2367,7 @@ interface FieldSpec
   name: string
   type: string
   mirroredBy?: string | undefined
-type GroupKey = V extends Date ? V : V extends ReadonlyArray<infer E> ? E extends { uuid: string } ? string[] : V : V extends { uuid: string } ? string : V
+type GroupKey = V extends Date ? V : V extends ReadonlyArray<infer E> ? E extends { uuid: string; } ? string[] : V : V extends { uuid: string; } ? string : V
 interface GroupOptions
   having?: Expression | undefined
 interface GroupedRow
@@ -2392,8 +2396,8 @@ interface IndexSpec
   ttlSeconds?: number | undefined
   text?: boolean | undefined
   where?: ExpressionNode | undefined
-type InferModel = Prettify< { // The computed arm must come first: a `ComputedProperty<R>` is structurally distinct, but // ordering it ahead of the scalar arm keeps it from ever being shadowed. [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string } >
-type InferSelection = [D] extends [never] ? unknown : Prettify<{ [K in keyof S]: S[K] extends ValueExpr ? JsonValue // computed field : S[K] extends true ? K extends keyof T ? T[K] : unknown : K extends keyof T // nested selection ? NonNullable<T[K]> extends ReadonlyArray<infer U> ? Array<InferSelection<U, S[K], Decr[D]>> : null extends T[K] ? InferSelection<NonNullable<T[K]>, S[K], Decr[D]> | null : InferSelection<NonNullable<T[K]>, S[K], Decr[D]> : unknown; }>
+type InferModel = Prettify<{ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; }>
+type InferSelection = [ D ] extends [ never ] ? unknown : Prettify<{ [K in keyof S]: S[K] extends ValueExpr ? JsonValue : S[K] extends true ? K extends keyof T ? T[K] : unknown : K extends keyof T ? NonNullable<T[K]> extends ReadonlyArray<infer U> ? Array<InferSelection<U, S[K], Decr[D]>> : null extends T[K] ? InferSelection<NonNullable<T[K]>, S[K], Decr[D]> | null : InferSelection<NonNullable<T[K]>, S[K], Decr[D]> : unknown; }>
 type InsertMode = "fail" | "ignore"
 class IsNull
   new(property: string, negated: boolean) => IsNull
@@ -2403,7 +2407,7 @@ class IsNull
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type JsonObject = { [key: string]: JsonValue }
+type JsonObject = { [key: string]: JsonValue; }
 interface JsonOptions
   schema?: StandardSchemaV1<unknown, T> | undefined
   unique?: boolean | undefined
@@ -2412,7 +2416,7 @@ interface JsonOptions
   default?: T | (() => T) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
-type JsonValue = | string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
+type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue; }
 interface LeasingBackend
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, ctx: Context) => Promise<boolean>
   releaseLease(model: string, key: string, owner: string, ctx: Context) => Promise<void>
@@ -2458,7 +2462,7 @@ interface NumberOptions
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
 type NumericInput = NumericKey<T> | ValueExpr
-type NumericKey = { [K in keyof T]-?: [NonNullable<T[K]>] extends [never] ? never : NonNullable<T[K]> extends number ? K : never }[keyof T]
+type NumericKey = { [K in keyof T]-?: [ NonNullable<T[K]> ] extends [ never ] ? never : NonNullable<T[K]> extends number ? K : never; }[keyof T]
 class ObjectRepositoryError
   new(message: string, code: string) => ObjectRepositoryError
   readonly code: string
@@ -2495,11 +2499,11 @@ class PatchContentionError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
-type PatchOp = | { kind: "set"; value: JsonValue } // Set a field to a *computed* value expression evaluated server-side (Mongo update pipeline, // SQL `SET x = <expr>`). All expressions in one patch see the pre-update record (snapshot). | { kind: "setExpr"; value: ValueNode } | { kind: "unset" } // `by` is a number, or a `bigint()` field's stored key (`core/bigint.ts`): then the sum is exact. | { kind: "inc"; by: number | string } | { kind: "mul"; by: number | string } // Array mutations (Mongo `$push`/`$addToSet`/`$pullAll`). `push` appends; `addToSet` appends only // values not already present; `pull` removes every element equal to any of `values`. | { kind: "push"; values: JsonValue[] } | { kind: "addToSet"; values: JsonValue[] } | { kind: "pull"; values: JsonValue[] }
+type PatchOp = { kind: "set"; value: JsonValue; } | { kind: "setExpr"; value: ValueNode; } | { kind: "unset"; } | { kind: "inc"; by: number | string; } | { kind: "mul"; by: number | string; } | { kind: "push"; values: JsonValue[]; } | { kind: "addToSet"; values: JsonValue[]; } | { kind: "pull"; values: JsonValue[]; }
 type PatchSpec = Record<string, PatchOp | ValueInput>
 interface PatchingBackend
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
-type PendingQueue = { readonly __pendingQueue: unique symbol }
+type PendingQueue = { readonly __pendingQueue: unique symbol; }
 interface PersistResult
   saved: PersistedChange[]
   removed: PersistedChange[]
@@ -2776,12 +2780,12 @@ interface SchemaAwareBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   readonly columnar?: boolean | undefined
   registeredIndexes?: ((model: string) => IndexSpec[] | undefined) | undefined
-type SchemaCompatibility = | { compatible: true; basis: "version" | "fingerprint" | "unchecked" } | { compatible: false; code: SchemaRefusalCode; message: string }
+type SchemaCompatibility = { compatible: true; basis: "version" | "fingerprint" | "unchecked"; } | { compatible: false; code: SchemaRefusalCode; message: string; }
 type SchemaRefusalCode = "SCHEMA_TOO_OLD" | "SCHEMA_TOO_NEW" | "SCHEMA_MISMATCH" | "SCHEMA_INVALID"
 interface SchemaVersioning
   readonly schemaVersion: number
   readonly minSupportedSchemaVersion?: number | undefined
-type Selection = { [key: string]: true | ValueExpr | Selection }
+type Selection = { [key: string]: true | ValueExpr | Selection; }
 class Sequence
   new(backend: Backend<JsonObject>, ctx: Context, name: string, options?: SequenceOptions) => Sequence
   readonly name: string
@@ -2802,7 +2806,7 @@ class Size
 type Snapshot = Prettify<Pick<InferModel<P>, ScalarKeys<P> | "uuid">>
 interface SoftDeleteConfig
   field: string
-type SoftDeleteProperties = string extends F ? {} : { [K in F]: ScalarProperty<Date | null, number | null> }
+type SoftDeleteProperties = string extends F ? {} : { [K in F]: ScalarProperty<Date | null, number | null>; }
 interface SortKey
   property: string
   descending: boolean
@@ -2867,7 +2871,7 @@ interface TextOptions
   default?: string | (() => string) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
-type TimestampProperties = { // A name only known as `string` adds no key: the type can't say which one the runtime uses. [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
+type TimestampProperties = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
 interface TransactionalBackend
@@ -2899,7 +2903,7 @@ interface ValueExpr
   serialize() => ValueNode
   compile<R>(visitor: ValueVisitor<R>) => R
 type ValueInput = ValueExpr | JsonValue | Date | bigint
-type ValueNode = | { type: "field"; path: string } | { type: "lit"; value: JsonValue } | { type: "arith"; op: ArithOp; operands: ValueNode[] } | { type: "neg"; operand: ValueNode } | { type: "concat"; operands: ValueNode[] } | { type: "coalesce"; operands: ValueNode[] } // Boolean-valued nodes — usable as the condition of `cond`/`switch`. They evaluate to a boolean // and compile to aggregation booleans (`$eq`/`$and`/…) / SQL boolean expressions, so a condition // can live *inside* a value expression (which the query-filter `Expression` form cannot). | { type: "vcompare"; op: Comparator; left: ValueNode; right: ValueNode } | { type: "vand"; operands: ValueNode[] } | { type: "vor"; operands: ValueNode[] } | { type: "vnot"; operand: ValueNode } // Conditional value selection: `cond` is if/then/else; `switch` is the first matching branch's // value, else `otherwise`. Compile to Mongo `$cond`/`$switch` / SQL `CASE WHEN`. | { type: "cond"; test: ValueNode; then: ValueNode; otherwise: ValueNode } | { type: "switch"; branches: { when: ValueNode; then: ValueNode }[]; otherwise: ValueNode } // A date component (UTC) extracted from an epoch-ms operand. Compiles to Mongo `$year`/… over // `$toDate` / SQL `strftime`, or `new Date(ms).getUTC*()` in memory. | { type: "datepart"; part: DatePart; operand: ValueNode; timezone?: string } // Format an epoch-ms date (UTC) with a strftime-style pattern restricted to the tokens common to // Mongo `$dateToString` and SQL `strftime` (`%Y %m %d %H %M %S %%`), so all engines agree. | { type: "datestring"; format: string; operand: ValueNode; timezone?: string } // A one-operand function: ASCII case folding (`lower`/`upper`, other values → null) and strict // text-to-number casts (`toNumber`, `toInt` truncating toward zero; unparseable → null). | { type: "fn"; fn: ValueFn; operand: ValueNode } // Resolved by the repository before a backend sees the plan: a field of the record an `existsIn` // filter's own filter is correlated with (`outer`), and an aggregate of another model's records that // reference this one (`relatedAggregate`). | { type: "outer"; path: string } | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode }
+type ValueNode = { type: "field"; path: string; } | { type: "lit"; value: JsonValue; } | { type: "arith"; op: ArithOp; operands: ValueNode[]; } | { type: "neg"; operand: ValueNode; } | { type: "concat"; operands: ValueNode[]; } | { type: "coalesce"; operands: ValueNode[]; } | { type: "vcompare"; op: Comparator; left: ValueNode; right: ValueNode; } | { type: "vand"; operands: ValueNode[]; } | { type: "vor"; operands: ValueNode[]; } | { type: "vnot"; operand: ValueNode; } | { type: "cond"; test: ValueNode; then: ValueNode; otherwise: ValueNode; } | { type: "switch"; branches: { when: ValueNode; then: ValueNode; }[]; otherwise: ValueNode; } | { type: "datepart"; part: DatePart; operand: ValueNode; timezone?: string; } | { type: "datestring"; format: string; operand: ValueNode; timezone?: string; } | { type: "fn"; fn: ValueFn; operand: ValueNode; args?: JsonValue[]; } | { type: "outer"; path: string; } | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode; }
 interface ValueVisitor
   field(path: string) => R
   lit(value: JsonValue) => R
@@ -2915,7 +2919,7 @@ interface ValueVisitor
   vnot(operand: ValueExpr) => R
   cond(test: ValueExpr, then: ValueExpr, otherwise: ValueExpr) => R
   switch(branches: readonly { when: ValueExpr; then: ValueExpr; }[], otherwise: ValueExpr) => R
-  fn(name: ValueFn, operand: ValueExpr) => R
+  fn(name: ValueFn, operand: ValueExpr, args: readonly JsonValue[]) => R
 interface WindowFn
   name: string
   kind: WindowFnKind
@@ -2932,7 +2936,7 @@ interface WireError
   code: string
   message: string
   details?: Record<string, unknown> | undefined
-type WireMethod = | "handshake" | "query" | "queryUuids" | "count" | "aggregate" | "save" | "remove" | "persist" | "patchMany" | "upsert" | "changes" | "command" | "pull" | "push" | "migrationState"
+type WireMethod = "handshake" | "query" | "queryUuids" | "count" | "aggregate" | "save" | "remove" | "persist" | "patchMany" | "upsert" | "changes" | "command" | "pull" | "push" | "migrationState"
 interface WireRequest
   method: WireMethod
   schema?: SchemaAdvertisement | undefined
@@ -2949,7 +2953,7 @@ const and: (...expressions: Expression[]) => Expression
 const any: (property: string, predicate: Expression) => Expression
 const anyOf: (...conditions: ValueInput[]) => ValueExpr
 const anySchema: <T = unknown>() => StandardSchemaV1<unknown, T>
-function applyFn(name: ValueFn, value: JsonValue | undefined) => JsonValue
+function applyFn(name: ValueFn, value: JsonValue | undefined, args?: readonly JsonValue[]) => JsonValue
 function applyPatch(record: JsonObject, ops: Record<string, PatchOp>) => void
 function array<T extends JsonValue = JsonValue>(options?: ArrayOptions<T>) => ScalarProperty<T[], T[]>
 const between: (property: string, lowerEnd: Comparand, upperEnd: Comparand) => Expression
@@ -3061,14 +3065,17 @@ const relatedMin: (model: string, value: ValueInput, options: RelatedOn) => Valu
 const relatedSum: (model: string, value: ValueInput, options: RelatedOn) => ValueExpr
 function relationToMany<M = unknown>(config: RelationConfig) => RelationToManyProperty<M>
 function relationToOne<M = unknown>(config: RelationConfig) => RelationToOneProperty<M>
+const replaceAll: (operand: ValueInput, find: string, replacement: string) => ValueExpr
 function scalar<Runtime, Stored extends JsonValue>(schema: StandardSchemaV1<unknown, Runtime>, codec: Codec<Runtime, Stored>, options?: ScalarOptions<Runtime>) => ScalarProperty<Runtime, Stored>
 function schemaDescriptor(models: Record<string, PropertyMap>) => Record<string, Record<string, unknown>>
 function schemaFingerprint(models: Record<string, PropertyMap>) => string
 function sequence<T = number>(fn?: ((n: number) => T) | undefined, start?: number) => () => T
 const size: (property: string, length: number) => Expression
 const startsWith: (property: string, value: string, options?: TextMatchOptions) => Expression
+const strLen: (operand: ValueInput) => ValueExpr
 const stringSchema: () => StandardSchemaV1<unknown, string>
 const sub: (a: ValueInput, b: ValueInput) => ValueExpr
+const substr: (operand: ValueInput, start: number, count?: number | undefined) => ValueExpr
 const switchExpr: (branches: readonly [when: ValueInput, then: ValueInput][], otherwise: ValueInput) => ValueExpr
 function text<S extends StandardSchemaV1<unknown, string>>(options: TextOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, string>
 function text(options?: TextOptions | undefined) => ScalarProperty<string, string>

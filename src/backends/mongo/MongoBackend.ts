@@ -2258,9 +2258,17 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     datestring: (format, operand, timezone) => ({
       $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
     }),
-    fn: (name, operand) => {
+    fn: (name, operand, args) => {
       const value = operand.compile(values);
       const isString = { $eq: [{ $type: value }, "string"] };
+      // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
+      if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };
+      if (name === "substr") {
+        const start = Number(args[0]);
+        const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: value }, start] }, 0] } : Number(args[1]);
+        return { $cond: [isString, { $substrCP: [value, start, count] }, null] };
+      }
+      if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: value, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
       if (name === "lower" || name === "upper") {
         // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
         return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: value }, null] };

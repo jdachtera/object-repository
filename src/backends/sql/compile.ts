@@ -465,6 +465,14 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     case "fn": {
       const operand = value(node.operand);
       if (!operand) return null;
+      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll") {
+        if (!textOperand(node.operand, columns)) return null;
+        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
+        if (!compiled) return null;
+        // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
+        const uses = compiled.sql.split(operand.sql).length - 1;
+        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+      }
       if (node.fn === "lower" || node.fn === "upper") {
         const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
         if (!sql) return null;
@@ -496,7 +504,7 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
     case "datestring":
       return true;
     case "fn":
-      return node.fn === "lower" || node.fn === "upper";
+      return node.fn === "lower" || node.fn === "upper" || node.fn === "substr" || node.fn === "replaceAll";
     case "coalesce":
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":

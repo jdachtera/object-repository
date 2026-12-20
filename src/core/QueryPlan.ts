@@ -92,15 +92,17 @@ export type ValueNode =
   | { type: "datestring"; format: string; operand: ValueNode; timezone?: string }
   // A one-operand function: ASCII case folding (`lower`/`upper`, other values → null) and strict
   // text-to-number casts (`toNumber`, `toInt` truncating toward zero; unparseable → null).
-  | { type: "fn"; fn: ValueFn; operand: ValueNode }
+  // `args` are the literal arguments after the operand: `substr`'s start and length, `replaceAll`'s
+  // text to find and its replacement.
+  | { type: "fn"; fn: ValueFn; operand: ValueNode; args?: JsonValue[] }
   // Resolved by the repository before a backend sees the plan: a field of the record an `existsIn`
   // filter's own filter is correlated with (`outer`), and an aggregate of another model's records that
   // reference this one (`relatedAggregate`).
   | { type: "outer"; path: string }
   | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode };
 
-/** The one-operand value functions (`ValueNode` `fn`). */
-export type ValueFn = "lower" | "upper" | "toNumber" | "toInt";
+/** The value functions of one operand and literal arguments (`ValueNode` `fn`). */
+export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll";
 
 /**
  * A fully-described read request. Sorting and paging are first-class so they are either

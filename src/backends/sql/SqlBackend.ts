@@ -1553,7 +1553,8 @@ export class SqlBackend
     const longList = !!this.dialect.anyOf && longestList(plan.where) > (this.dialect.inlineListMax ?? INLINE_LIST_MAX);
     // pg-mem has no function that folds ASCII only (`translate`): it evaluates `lower`/`upper` in memory.
     const serialized = JSON.stringify(plan);
-    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(serialized);
+    // Nor `substr` (the string functions).
+    const foldsCase = !!this.dialect.collation && (!!this.dialect.caseFold || !!this.dialect.stringFn) && FOLDS_CASE.test(serialized);
     // Nor bitwise operators.
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
     if (!longList && !foldsCase && !bitwise) return this.dialect;
@@ -2156,13 +2157,14 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
     anyOf: undefined,
     caseFold: undefined,
+    stringFn: undefined, // no `substr`: the string functions run in memory
     bitwise: false,
     collation: undefined
   };
 }
 
-/** A serialized plan that folds case (`lower`/`upper` value functions). */
-const FOLDS_CASE = /"type":"fn","fn":"(lower|upper)"/;
+/** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
+const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll)"/;
 
 /** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
 const BITWISE = /"type":"arith","op":"[&|^]"/;

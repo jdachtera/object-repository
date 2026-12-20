@@ -33,6 +33,10 @@ for application-level gaps.
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
   engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
+- **String functions:** `strLen`, `substr(value, start, count?)` and `replaceAll(value, find, replacement)`,
+  counting and cutting in code points (an emoji is one character, as `char_length` and `$strLenCP`
+  count) and matching exactly. Anything but text is null. Usable wherever a value expression is, and
+  pushed down on SQLite, Postgres, MySQL and Mongo (4.4 or later for `replaceAll`) over a text value.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 

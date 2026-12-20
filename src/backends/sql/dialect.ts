@@ -132,6 +132,13 @@ export interface SqlDialect {
    * (return `null` otherwise). A non-text value must come out NULL.
    */
   caseFold?(operand: string, upper: boolean, text: boolean): string | null;
+  /**
+   * `strLen`, `substr` and `replaceAll` over text (the compiler asks only for an operand that is text
+   * on every row), counting code points as the reference does. `args` are the function's literal
+   * arguments, checked by its builder: `substr`'s start and count are non-negative integers, inlined;
+   * `replaceAll`'s texts are bound. `null` where the engine can't.
+   */
+  stringFn?(fn: "length" | "substr" | "replaceAll", operand: string, args: readonly JsonValue[]): { sql: string; params: JsonValue[] } | null;
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
   /**
@@ -475,6 +482,12 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
     // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
+    stringFn: (fn, operand, args) =>
+      fn === "length"
+        ? { sql: `char_length(${operand})`, params: [] }
+        : fn === "substr"
+          ? { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
+          : { sql: `replace(${operand}, CAST(? AS text), CAST(? AS text))`, params: [args[0]!, args[1]!] },
     likeMatch: (column) => `${column} LIKE ?`,
     finalize: (sql) => {
       let i = 0;
@@ -556,6 +569,13 @@ export const mysqlDialect: SqlDialect = {
   // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
   caseFold: (operand, upper, text) =>
     text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
+  // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
+  stringFn: (fn, operand, args) =>
+    fn === "length"
+      ? { sql: `CHAR_LENGTH(${operand})`, params: [] }
+      : fn === "substr"
+        ? { sql: `SUBSTRING(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
+        : { sql: `REPLACE(${operand}, ?, ?)`, params: [args[0]!, args[1]!] },
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,
