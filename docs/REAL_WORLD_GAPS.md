@@ -18,7 +18,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 |---|---|---|
 | Joins that return columns of both tables (a row per pair), and native push-down of the joins below: they run one query per model, and a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side. | 7 | 1–2 weeks; native SQL `EXISTS` needs the inner model's read rules applied. |
 | Recursive queries for trees and threads. | 3 | 3–5 weeks for a `recurse()` stage. |
-| Conditional insert (insert only if another row exists). | 1 | 2–4 days. |
 | Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
 | Full-text search with ranking (use `orm.raw` per engine today). | 4 | 2–4 weeks for a portable `textSearch()`. |
 
@@ -41,6 +40,15 @@ the applications that need it; effort assumes tests on every engine. The build o
   reading the transaction's own writes and committing with it.
 - Insert-if-absent: `create(data, { onConflict: "fail" | "ignore" })` on every engine, and a unique
   violation is `UniqueConstraintError` on every engine.
+- Insert only if another record exists: declare the reference as a relation with `onDelete: "restrict"`
+  (or `"cascade"`), then `if (await posts.get(postId)) await votes.create({ post: postId })`. A removal
+  of the post that races the insert is refused while the vote exists (or takes the vote with it), so no
+  vote outlives its post.
+- Patching inside an embedded value: `patch(id, { "address.city": set("Bonn") })`.
+- Unicode- and accent-insensitive matching: `includesText("name", "zoe", { fold: true })`,
+  `eq(fold(field("name")), fold(q))` (in memory over the rows the rest of the filter reads).
+- Text functions and aggregates: `strLen`, `substr`, `replaceAll`, `md5`; `minText`/`maxText`/`collect`;
+  `topPerGroup(n, { partitionBy })`.
 - `null` for an aggregate of nothing: `a.max("n", { ifEmpty: null })` (`sum`/`avg`/`min`/`max`).
 - Soft-deleted rows behind a reference: `get(uuid, { includeDeleted: true })`, and a relation declared
   `includeDeleted: true` resolves a soft-deleted target.
