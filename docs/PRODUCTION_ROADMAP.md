@@ -63,7 +63,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
       integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
-      recursive queries, non-numeric aggregates, full-text search (string functions are built).
+      recursive queries, full-text search (string functions, text aggregates and top-N per group are built).
 - [ ] **Deeper push-down on Postgres/MySQL (M).** The compilable parts of a filter already narrow the
       rows read; `exists`, array-of-object filters (`any`, `size`), comparators on nested JSON paths
       and JSON paths into `json()` columns are still evaluated in memory over those rows (they push

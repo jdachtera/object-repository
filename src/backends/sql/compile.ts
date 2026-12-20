@@ -564,7 +564,7 @@ export interface AggregateSql {
    * absent or `undefined` is the column itself; `"values"` a group's values, summed (or averaged) with
    * the reference's compensated sum; `"ratio"` an exact `SUM` (`a<i>`) over a `COUNT` (`c<i>`).
    */
-  finish?: Array<"values" | "ratio" | undefined>;
+  finish?: Array<"values" | "ratio" | "text" | undefined>;
 }
 
 /**
@@ -670,11 +670,23 @@ export function compileAggregate(
   }
   const aggParams: JsonValue[] = [];
   const aggCols: string[] = [];
-  const finish: Array<"values" | "ratio" | undefined> = [];
+  const finish: Array<"values" | "ratio" | "text" | undefined> = [];
   for (let i = 0; i < plan.aggregates.length; i++) {
     const agg = plan.aggregates[i]!;
     if (agg.op === "count") {
       aggCols.push(`COUNT(*) AS a${i}`);
+      continue;
+    }
+    if (agg.op === "collect") return null; // a sorted set: reduced in memory
+    if (agg.op === "minText" || agg.op === "maxText") {
+      // A text column's own collation is code-point order on every engine (COLLATE "C", utf8mb4_bin,
+      // BINARY), as the reference compares; a computed value would take the server's default collation.
+      if (agg.value?.type !== "field" || columns?.get(agg.value.path) !== "text") return null;
+      const v = compileValue(agg.value, d, columns);
+      if (!v) return null;
+      aggParams.push(...v.params);
+      aggCols.push(`${agg.op === "minText" ? "MIN" : "MAX"}(${v.sql}) AS a${i}`);
+      finish[i] = "text";
       continue;
     }
     if (agg.op !== "countDistinct" && !numericOperand(agg.value!, fieldType)) return null;
@@ -702,7 +714,7 @@ export function compileAggregate(
       finish[i] = "ratio";
       continue;
     }
-    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
+    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op as keyof typeof AGG]}(${v.sql}), 0) AS a${i}`);
   }
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.

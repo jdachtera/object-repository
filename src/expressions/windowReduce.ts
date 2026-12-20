@@ -78,5 +78,7 @@ export function computeWindow(plan: WindowPlan, rows: readonly JsonObject[]): Js
   }
 
   // Emit in input order with the window columns merged (leave the source rows untouched).
-  return rows.map((row) => ({ ...row, ...values.get(row) }));
+  const out = rows.map((row) => ({ ...row, ...values.get(row) }));
+  const keep = plan.keep;
+  return keep ? out.filter((row) => (row[keep.name] as number) <= keep.max) : out;
 }

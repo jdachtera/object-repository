@@ -75,6 +75,19 @@ export interface Aggregators<T> {
   max<O extends AggregateOptions = object>(value: BigintKey<T>, options?: O): AggregateExpr<T, OrEmpty<bigint, O>>;
   max<O extends AggregateOptions = object>(value: DecimalKey<T>, options?: O): AggregateExpr<T, OrEmpty<Decimal, O>>;
   max<O extends AggregateOptions = object>(value: NumericInput<T>, options?: O): AggregateExpr<T, OrEmpty<number, O>>;
+  /**
+   * The least text value in code-point order (`MIN` over a text column; Mongo `$min`), or null where the
+   * group has none. Anything but text is left out.
+   */
+  minText(value: AnyInput<T>): AggregateExpr<T, string | null>;
+  /** The greatest text value in code-point order, or null where the group has none (see `minText`). */
+  maxText(value: AnyInput<T>): AggregateExpr<T, string | null>;
+  /**
+   * The group's distinct text, number and boolean values, as an array in a fixed order: numbers
+   * ascending, then text in code-point order, then false before true. Null, objects and arrays are left
+   * out. Pushed down on Mongo (`$addToSet`); the SQL engines reduce it in memory.
+   */
+  collect(value: AnyInput<T>): AggregateExpr<T, Array<string | number | boolean>>;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -95,6 +108,9 @@ export const AGGREGATORS: Aggregators<any> = {
   sum: (value: any, options?: AggregateOptions) => makeExpr("sum", value, options),
   avg: (value: any, options?: AggregateOptions) => makeExpr("avg", value, options),
   min: (value: any, options?: AggregateOptions) => makeExpr("min", value, options),
-  max: (value: any, options?: AggregateOptions) => makeExpr("max", value, options)
+  max: (value: any, options?: AggregateOptions) => makeExpr("max", value, options),
+  minText: (value) => makeExpr("minText", value),
+  maxText: (value) => makeExpr("maxText", value),
+  collect: (value) => makeExpr("collect", value)
 };
 /* eslint-enable @typescript-eslint/no-explicit-any */

@@ -1444,10 +1444,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           return spec ? [[stage.name, spec.scale] as const] : [];
         })
     );
-    const decodeValues = (values: Record<string, number | string>): Record<string, number | bigint | string> =>
+    const decodeValues = (values: AggregateResultRow["values"]): Record<string, AggregateResultRow["values"][string] | bigint> =>
       Object.fromEntries(
         Object.entries(values).map(([name, value]) => {
-          if (bigints.has(name)) return [name, BigInt(value)];
+          if (bigints.has(name)) return [name, BigInt(value as string | number)];
           if (decimals.has(name)) return [name, typeof value === "number" && value === 0 ? decimalText(0n, decimals.get(name)!) : String(value)];
           return [name, value];
         })

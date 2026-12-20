@@ -33,7 +33,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
-import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -931,6 +931,8 @@ export class MongoBackend
             const set = (result as unknown[] | undefined) ?? [];
             return [agg.name, set.filter((v) => v !== null && v !== undefined).length];
           }
+          if (agg.op === "collect") return [agg.name, collectValues(((result as unknown[] | undefined) ?? []).map((v) => (typeof v === "object" && v !== null && typeof (v as { toNumber?: unknown }).toNumber === "function" ? (v as { toNumber(): number }).toNumber() : v)))];
+          if (agg.op === "minText" || agg.op === "maxText") return [agg.name, typeof result === "string" ? result : null];
           // A sum/min/max over a bigint() field is the exact integer, as decimal digits (`AggregateResultRow`).
           if (bigintReduction(agg, natives)) return [agg.name, result === null || result === undefined ? "0" : bigintOfKey(bigintKeyOf(result)!).toString()];
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
@@ -2056,7 +2058,7 @@ function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<Mongo
 
 // --- Aggregation ($group) compilation (ARCHITECTURE.md §11) ---------------------------------
 
-const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDistinct">, string> = {
+const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDistinct" | "minText" | "maxText" | "collect">, string> = {
   sum: "$sum",
   avg: "$avg",
   min: "$min",
@@ -2117,6 +2119,9 @@ function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExp
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
   if (agg.op === "countDistinct") return { $addToSet: value };
+  // Text only: Mongo's simple collation orders strings by code point, and `$min`/`$max` skip null.
+  if (agg.op === "minText" || agg.op === "maxText") return { [agg.op === "minText" ? "$min" : "$max"]: { $cond: [{ $eq: [{ $type: value }, "string"] }, value, null] } };
+  if (agg.op === "collect") return { $addToSet: value }; // ordered and filtered on the way out (`collectValues`)
   return { [AGG_ACCUMULATOR[agg.op]]: { $cond: [{ $in: [{ $type: value }, BSON_NUMBERS] }, value, null] } };
 }
 

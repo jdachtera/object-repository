@@ -126,7 +126,7 @@ export interface QueryPlan {
 }
 
 /** The reductions an aggregate stage can request (ARCHITECTURE.md §11). */
-export type AggregateOp = "count" | "countDistinct" | "sum" | "avg" | "min" | "max";
+export type AggregateOp = "count" | "countDistinct" | "sum" | "avg" | "min" | "max" | "minText" | "maxText" | "collect";
 
 /** One named reduction in an `AggregatePlan`: `op` over the (optional) value expression. */
 export interface AggregateStage {
@@ -164,7 +164,7 @@ export interface AggregateResultRow {
    * integers (`bigint()` keys), which is the exact integer as decimal digits (a sum may pass 2^63), or
    * over exact decimals (`decimal()` keys), which is the amount as canonical text at the field's scale.
    */
-  values: Record<string, number | string>;
+  values: Record<string, number | string | null | JsonValue[]>;
 }
 
 /** A ranking window function evaluated per partition (SQL `OVER (…)`, Mongo `$setWindowFields`). */
@@ -192,4 +192,6 @@ export interface WindowPlan {
   /** Order within each partition — the ranking order (ties share a rank). */
   order: SortKey[];
   functions: WindowFn[];
+  /** Keep only the rows whose window column `name` is at most `max` (`topPerGroup`); all rows without it. */
+  keep?: { name: string; max: number };
 }

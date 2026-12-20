@@ -26,8 +26,11 @@ export function warnIfUnbounded(model: string, rowCount: number): void {
 export interface GroupedRow {
   /** The group-key values, parallel to the plan's `groupBy` (see `groupBy` for their form). */
   key: unknown[];
-  /** A number; a bigint for a `sum`/`min`/`max` over a `bigint()` field, a `Decimal` over a `decimal()` one. */
-  values: Record<string, number | bigint | string>;
+  /**
+   * A number; a bigint for a `sum`/`min`/`max` over a `bigint()` field, a `Decimal` over a `decimal()` one;
+   * text or null for `minText`/`maxText`, an array for `collect`.
+   */
+  values: Record<string, number | bigint | string | null | JsonValue[]>;
 }
 
 /**
@@ -344,7 +347,7 @@ export class QueryCollection<T> {
    * form, as the store holds them: `max(field("createdAt"))` of a `date()` is epoch ms, a codec'd field
    * sums its stored values. A computed (virtual) field can't be reduced (no store holds it).
    */
-  async aggregate<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
+  async aggregate<A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     build: (aggregators: Aggregators<T>) => A
   ): Promise<AggregateResults<A>> {
     const spec = build(AGGREGATORS as Aggregators<T>);
@@ -364,7 +367,7 @@ export class QueryCollection<T> {
    * to-one (`null` where it is unset), the array of uuids for a to-many — not a loaded instance: load
    * the records you need with `getMany(keys)`. (`GroupKey` types it.)
    */
-  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
+  async groupBy<K extends keyof T, A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     key: K,
     build: (aggregators: Aggregators<T>) => A,
     options?: GroupOptions
@@ -380,7 +383,7 @@ export class QueryCollection<T> {
    * result type on every engine: a comparison or `allOf` a boolean, arithmetic or a date part a number.
    * A bare `field(…)` key is decoded as `groupBy`'s is (so a `date()` field gives a `Date`).
    */
-  async groupByExpr<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
+  async groupByExpr<A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     keyExpr: ValueExpr,
     build: (aggregators: Aggregators<T>) => A,
     options?: GroupOptions
@@ -394,7 +397,7 @@ export class QueryCollection<T> {
    * field("plan")], …)` or `[year(field("ts")), month(field("ts"))]` for month buckets. The `key` of
    * each group is the array of key values, parallel to the inputs, each as `groupByExpr` gives it.
    */
-  async groupByMany<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
+  async groupByMany<A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A,
     options?: GroupOptions
@@ -439,8 +442,35 @@ export class QueryCollection<T> {
     return computeWindow(plan, rows as unknown as JsonObject[]) as unknown as Array<T & { [N in keyof W]: number }>;
   }
 
+  /**
+   * The first `count` records of each group, in the collection's order — the three newest posts per
+   * author: `posts.all().sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`. A tie in that
+   * order is broken by uuid, so the cut is the same on every engine. Pushed down as `ROW_NUMBER() OVER
+   * (PARTITION BY … ORDER BY …)` under a filter on SQL, so the records past the cut never leave the
+   * store; elsewhere the filtered set is ranked in memory. The result is in no particular order: sort it
+   * if you need one.
+   */
+  async topPerGroup(count: number, spec: { partitionBy: string | readonly string[] }): Promise<T[]> {
+    if (!Number.isSafeInteger(count) || count < 1) throw new RangeError(`topPerGroup(${count}): count must be a positive integer.`);
+    const partitionFields = Array.isArray(spec.partitionBy) ? [...spec.partitionBy] : [spec.partitionBy as string];
+    const name = "__topPerGroup";
+    const order: SortKey[] = this.order.some((key) => key.property === "uuid" && !key.expr) ? [...this.order] : [...this.order, { property: "uuid", descending: false }];
+    const plan: WindowPlan = {
+      model: this.source.modelName,
+      where: this.expression.serialize(),
+      partitionBy: partitionFields.map((f) => field(f).serialize()),
+      order,
+      functions: [{ name, kind: "rowNumber" }],
+      keep: { name, max: count }
+    };
+    const pushed = await this.source.runWindow(plan, this.opts());
+    const rows = pushed ?? (computeWindow(plan, (await this.fetchAll()) as unknown as JsonObject[]) as unknown as T[]);
+    for (const row of rows) delete (row as Record<string, unknown>)[name];
+    return rows as T[];
+  }
+
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
-  private async groupByKeys<A extends Record<string, AggregateExpr<T, number | bigint | string | null>>>(
+  private async groupByKeys<A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     keys: ValueExpr[],
     build: (aggregators: Aggregators<T>) => A
   ): Promise<Array<{ key: unknown[]; values: AggregateResults<A> }>> {
@@ -450,7 +480,7 @@ export class QueryCollection<T> {
   }
 
   /** Build the push-down plan from this collection's filter + group keys + an aggregate spec. */
-  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T, number | bigint | string | null>>): AggregatePlan {
+  private aggregatePlan(groupBy: ValueExpr[], spec: Record<string, AggregateExpr<T, AggregateValue>>): AggregatePlan {
     const entries = Object.entries(spec);
     return {
       model: this.source.modelName,
@@ -561,16 +591,23 @@ function numericCount(value: ValueNode): ValueNode {
 }
 
 /** Shape a result row's values into the typed results the spec promises. */
-function pickValues<A extends Record<string, unknown>>(spec: A, values: Record<string, number | bigint | string>): AggregateResults<A> {
-  const result = {} as Record<keyof A, number | bigint | string | null>;
+function pickValues<A extends Record<string, unknown>>(spec: A, values: GroupedRow["values"]): AggregateResults<A> {
+  const result = {} as Record<keyof A, GroupedRow["values"][string]>;
   (Object.keys(spec) as Array<keyof A>).forEach((name, i) => {
     const expr = spec[name] as AggregateExpr<unknown, unknown>;
     // `{ ifEmpty: null }`: nothing numeric to reduce (no row at all for a store with none).
     if (expr.ifEmpty === null && expr.value && Number(values[emptyCountName(i)] ?? 0) === 0) result[name] = null;
-    else result[name] = values[name as string] ?? 0;
+    else {
+      const value = values[name as string];
+      // No row at all (a store with none): what an empty group reduces to.
+      result[name] = value !== undefined ? value : expr.op === "minText" || expr.op === "maxText" ? null : expr.op === "collect" ? [] : 0;
+    }
   });
   return result as AggregateResults<A>;
 }
+
+/** What an aggregate reduces to: a number, bigint or `Decimal`, text (or null), or `collect`'s array. */
+export type AggregateValue = number | bigint | string | null | Array<string | number | boolean>;
 
 /** What each named aggregate of a spec reduces to: a number, or a bigint over a `bigint()` field. */
 export type AggregateResults<A> = { [K in keyof A]: A[K] extends AggregateExpr<unknown, infer R> ? R : number };

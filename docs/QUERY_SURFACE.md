@@ -39,6 +39,13 @@ for application-level gaps.
   pushed down on SQLite, Postgres, MySQL and Mongo (4.4 or later for `replaceAll`) over a text value.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
+- **Top-N per group:** `sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`, the first
+  records of each group in the collection's order (ties broken by uuid). On SQL the cut happens in the
+  store (`ROW_NUMBER()` under a filter), so the other records never leave it.
+- **Text aggregates:** `minText`/`maxText` (code-point order, text only, `null` for none) and `collect`
+  (the distinct text, number and boolean values, in a fixed order). `minText`/`maxText` over a text
+  column push down as `MIN`/`MAX` on SQL and `$min`/`$max` on Mongo; `collect` is `$addToSet` on Mongo
+  and reduced in memory on SQL.
 
 ## Gaps and caveats
 

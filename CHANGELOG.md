@@ -8,6 +8,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- Text aggregates: `minText`/`maxText` (the least and greatest text in code-point order, or `null`) and
+  `collect` (a group's distinct text, number and boolean values, in a fixed order), on every engine.
+- `topPerGroup(n, { partitionBy })`: the first `n` records of each group in the collection's order,
+  cut in the store on SQL (`ROW_NUMBER()` under a filter).
 - String functions in value expressions: `strLen`, `substr(value, start, count?)` and
   `replaceAll(value, find, replacement)`, counting and cutting in code points and matching exactly, on
   every engine. They push down on SQLite, Postgres, MySQL and Mongo over a text value.
@@ -173,6 +177,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- `windowed()` on pg-mem failed (it has no `OVER`): it now ranks in memory there.
 - `create()` and `persist()` called at once on one manager: each flush took the whole write queue, so
   of two concurrent `create()`s the second resolved `{ inserted: false }` though its record was stored,
   one whose batch another create's conflict refused resolved the same without being stored, and a

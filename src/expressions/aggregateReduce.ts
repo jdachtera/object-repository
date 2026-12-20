@@ -20,6 +20,7 @@
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { parseValue, type ValueExpr } from "./values.ts";
+import { compareText } from "./nodes.ts";
 import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalOfKey, decimalText, isDecimalKey } from "../core/decimal.ts";
 
@@ -41,7 +42,7 @@ function decimalValues(rows: readonly JsonObject[], value: ValueExpr): { units: 
 }
 
 /** A reduction over exact amounts: `sum`/`min`/`max` as canonical text at the scale, `avg` a number. */
-function reduceDecimals(op: Exclude<AggregateOp, "count" | "countDistinct">, units: readonly bigint[], scale: number): number | string {
+function reduceDecimals(op: Exclude<AggregateOp, "count" | "countDistinct" | "minText" | "maxText" | "collect">, units: readonly bigint[], scale: number): number | string {
   switch (op) {
     case "sum":
       return decimalText(units.reduce((a, b) => a + b, 0n), scale);
@@ -72,7 +73,7 @@ function bigintValues(rows: readonly JsonObject[], value: ValueExpr): bigint[] |
 }
 
 /** A reduction over 64-bit integers, exact: `sum`/`min`/`max` as decimal digits, `avg` a number. */
-function reduceBigints(op: Exclude<AggregateOp, "count" | "countDistinct">, values: readonly bigint[]): number | string {
+function reduceBigints(op: Exclude<AggregateOp, "count" | "countDistinct" | "minText" | "maxText" | "collect">, values: readonly bigint[]): number | string {
   if (values.length === 0) return op === "avg" ? 0 : "0";
   switch (op) {
     case "sum":
@@ -115,8 +116,20 @@ export function compensatedSum(nums: readonly number[]): number {
 }
 
 /** Apply one reduction over a row set. `value` is undefined for `count`. */
-export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, rows: readonly JsonObject[]): number | string {
+export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, rows: readonly JsonObject[]): number | string | null | JsonValue[] {
   if (op === "count") return rows.length;
+  if (op === "minText" || op === "maxText") {
+    // The least (greatest) text in code-point order, as each engine's MIN/MAX over its text collation;
+    // anything but text is left out, and none at all is null.
+    let best: string | null = null;
+    for (const row of rows) {
+      const v = value!.evaluate(row);
+      if (typeof v !== "string") continue;
+      if (best === null || (op === "minText" ? compareText(v, best) < 0 : compareText(v, best) > 0)) best = v;
+    }
+    return best;
+  }
+  if (op === "collect") return collectValues(rows.map((row) => value!.evaluate(row)));
   if (op === "countDistinct") {
     // Distinct count of present (non-null) values — Mongo's `$size` of `$addToSet`, and SQL's
     // `COUNT(DISTINCT x)` (which likewise skips NULL). Objects/arrays compare by structure.
@@ -150,6 +163,22 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
       return m;
     }
   }
+}
+
+/**
+ * The distinct text, number and boolean values of a list, in a fixed order — numbers ascending, then
+ * text in code-point order, then false before true — so every engine's set (`$addToSet`) reads the same.
+ * Null, absent, object and array values are left out.
+ */
+export function collectValues(values: readonly unknown[]): JsonValue[] {
+  const seen = new Map<string, number | string | boolean>();
+  for (const v of values) {
+    if (typeof v === "number" ? Number.isFinite(v) : typeof v === "string" || typeof v === "boolean") seen.set(`${typeof v}:${String(v)}`, v as number | string | boolean);
+  }
+  const rank = (v: unknown) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : 2);
+  return [...seen.values()].sort((a, b) =>
+    rank(a) !== rank(b) ? rank(a) - rank(b) : typeof a === "number" ? a - (b as number) : typeof a === "string" ? compareText(a, b as string) : Number(a) - Number(b)
+  );
 }
 
 /**
