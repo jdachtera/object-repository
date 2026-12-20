@@ -27,6 +27,7 @@ import type {
   RawQueryable,
   RelatedPushdownBackend,
   RecursingBackend,
+  JoiningBackend,
   SchemaAwareBackend,
   TextSearchingBackend,
   TransactionalBackend,
@@ -41,6 +42,7 @@ import {
   isRawQueryable,
   isRelatedPushdown,
   isRecursing,
+  isJoining,
   isSchemaAware,
   isTextSearching,
   isTransactional,
@@ -158,6 +160,11 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
     // Timing changes no result: a semi-join may still run inside the store.
     const inner = backend;
     (wrapped as Partial<RelatedPushdownBackend>).compilesRelated = (plan: QueryPlan, kind: "query" | "count") => inner.compilesRelated(plan, kind);
+  }
+  if (isJoining(backend)) {
+    const inner = backend;
+    (wrapped as Partial<JoiningBackend>).join = (left: QueryPlan, right: QueryPlan, on: { local: string; remote: string }, kind: "inner" | "left", ctx: Context) =>
+      timed("query", left.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.join(left, right, on, kind, ctx));
   }
   if (isRecursing(backend)) {
     const inner = backend;

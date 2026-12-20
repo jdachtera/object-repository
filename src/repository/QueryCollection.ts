@@ -71,6 +71,16 @@ export interface Queryable<T> {
   runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]>;
   /** Push a ranking window down to the backend (rows + window columns); `null` if it can't. */
   runWindow(plan: WindowPlan, options?: ReadOptions): Promise<unknown[] | null>;
+  /** `join` in one query of the store, or `null` where it has none for it. */
+  runJoin?(
+    plan: QueryPlan,
+    other: unknown,
+    otherPlan: QueryPlan,
+    on: { local: string; remote: string },
+    left: boolean,
+    options?: ReadOptions,
+    otherOptions?: ReadOptions
+  ): Promise<Array<[T, unknown]> | null>;
   /** `recurse` in one query of the store, or `null` where it has none for it. */
   runRecurse?(
     plan: QueryPlan,
@@ -494,6 +504,10 @@ export class QueryCollection<T> {
     if (pairs.length !== 1) throw new Error(`join("${other.source.modelName}"): \`on\` names exactly one pair of fields, { thisField: otherField }.`);
     if (other.paging.start !== 0 || other.paging.end !== undefined) throw new Error(`join("${other.source.modelName}"): the other collection takes no slice — slice the joined pairs instead.`);
     const [local, remote] = pairs[0]!;
+    if (this.source.runJoin) {
+      const joined = await this.source.runJoin(this.toPlan(), other.source, other.toPlan(), { local, remote }, !!options.left, this.opts(), other.opts());
+      if (joined) return joined as Array<[T, U | null]>;
+    }
     const left = await this.list();
     const byKey = await other.matching(remote, left.flatMap((row) => joinKeys(this.source, row, local)));
     const out: Array<[T, U | null]> = [];

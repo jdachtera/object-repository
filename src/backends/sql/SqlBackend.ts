@@ -853,6 +853,55 @@ export class SqlBackend
   }
 
   /**
+   * Pairs of two models' rows in one statement (`JoiningBackend`): each side numbered by its own order
+   * (`ROW_NUMBER()`, uuid last) under its own filter, `left`'s page cut by that number, joined on the two
+   * keys, ordered by the left number and then the right one. The columns come back by position, so long
+   * or shared names don't collide. `null` where it can't: keys that aren't columns of one type, a filter
+   * or order that doesn't compile, a page on `right`, pg-mem (no window functions).
+   */
+  async join(
+    left: QueryPlan,
+    right: QueryPlan,
+    on: { local: string; remote: string },
+    kind: "inner" | "left",
+    _ctx: Context
+  ): Promise<Array<{ left: JsonObject; right: JsonObject | null }> | null> {
+    await Promise.all([this.ensure(left.model), this.ensure(right.model)]);
+    if (!this.schemas.has(left.model) || !this.schemas.has(right.model)) return null;
+    if (right.paging.start !== 0 || right.paging.end !== undefined) return null;
+    if (this.dialect.collation && (await this.alterDialect()) !== this.dialect) return null;
+    const dialect = await this.readDialect({ where: { type: "and", expressions: [left.where, right.where] } });
+    const lcols = this.columnTypes(left.model);
+    const rcols = this.columnTypes(right.model);
+    if (!joinable(keyType(lcols, on.local), keyType(rcols, on.remote))) return null;
+    const lw = compileWhere(left.where, dialect, lcols);
+    const rw = compileWhere(right.where, dialect, rcols);
+    const lo = compileOrder(left.order, dialect, lcols);
+    const ro = compileOrder(right.order, dialect, rcols);
+    if (!lw || !rw || !lo || !ro) return null;
+    const q = (name: string) => dialect.column(name);
+    const [l, r, ln, rn] = ["__l", "__r", "__ln", "__rn"].map(q) as [string, string, string, string];
+    const numbered = (model: string, order: string[], where: string, as: string) =>
+      `(SELECT *, ROW_NUMBER() OVER (ORDER BY ${[...order, `${q("uuid")} ASC`].join(", ")}) AS ${as} FROM ${dialect.ref(model)} WHERE ${where})`;
+    const lnames = this.columns(left.model);
+    const rnames = this.columns(right.model);
+    const select = [...lnames.map((c, i) => `${l}.${q(c)} AS ${q(`l${i}`)}`), ...rnames.map((c, i) => `${r}.${q(c)} AS ${q(`r${i}`)}`)].join(", ");
+    const { start, end } = left.paging;
+    const page = [`${l}.${ln} > ${Math.max(0, Math.floor(start))}`, ...(end !== undefined ? [`${l}.${ln} <= ${Math.max(0, Math.floor(end))}`] : [])].join(" AND ");
+    const sql = dialect.finalize(
+      `SELECT ${select} FROM ${numbered(left.model, lo.keys, lw.sql, ln)} ${l} ` +
+        `${kind === "left" ? "LEFT JOIN" : "JOIN"} ${numbered(right.model, ro.keys, rw.sql, rn)} ${r} ON ${r}.${q(on.remote)} = ${l}.${q(on.local)} ` +
+        `WHERE ${page} ORDER BY ${l}.${ln} ASC, ${r}.${rn} ASC`
+    );
+    const rows = await this.exec.run(sql, coerce([...lo.params, ...lw.params, ...ro.params, ...rw.params]));
+    const side = (row: Record<string, unknown>, names: string[], prefix: string) => Object.fromEntries(names.map((c, i) => [c, row[`${prefix}${i}`]]));
+    return rows.map((row) => {
+      const rightRow = side(row, rnames, "r");
+      return { left: this.decodeRow(left.model, side(row, lnames, "l")), right: rightRow.uuid == null ? null : this.decodeRow(right.model, rightRow) };
+    });
+  }
+
+  /**
    * A tree or thread walked in one statement (`RecursingBackend`): `WITH RECURSIVE` from the plan's rows,
    * each step joining the rows whose `remote` equals a reached row's `local` and that match the step's
    * filter, then each row once at its least depth, by depth, the plan's order and uuid. The walk stops

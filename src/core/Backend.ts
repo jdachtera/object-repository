@@ -460,6 +460,27 @@ export interface RecursingBackend {
   ): Promise<Array<{ row: JsonObject; depth: number }> | null>;
 }
 
+/**
+ * Optional capability: pairs of two models' rows (`join`) in one query — a SQL `JOIN` — instead of a read
+ * of each side. Both plans are as their repositories read them; `left`'s page cuts its rows, `right` has
+ * none. Pairs come in `left`'s order, then `right`'s; with `kind: "left"`, a `left` row nothing matches
+ * comes once with `right: null`. `null` where the backend can't. Not offered through a `PolicyBackend`.
+ */
+export interface JoiningBackend {
+  join(
+    left: QueryPlan,
+    right: QueryPlan,
+    on: { local: string; remote: string },
+    kind: "inner" | "left",
+    ctx: Context
+  ): Promise<Array<{ left: JsonObject; right: JsonObject | null }> | null>;
+}
+
+/** Narrow a backend to the join interface. */
+export function isJoining(backend: object): backend is JoiningBackend {
+  return typeof (backend as Partial<JoiningBackend>).join === "function";
+}
+
 /** Narrow a backend to the recursive walk interface. */
 export function isRecursing(backend: object): backend is RecursingBackend {
   return typeof (backend as Partial<RecursingBackend>).recurse === "function";
