@@ -281,7 +281,11 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
 - **`PolicyBackend`, `HooksBackend`, `observe()`** unwrap to what they wrap: no row policy, no hooks.
 - **`SyncBackend`** unwraps to its local store. Records keep their `_version` and nothing is queued for
   push. Each replica migrates its own store, and the server its own. The journal, schema state and
-  lease (`_object_repository_*`) never sync.
+  lease (`_object_repository_*`) never sync. A client migrates on open, before it syncs:
+  `await orm.migrate(clientMigrations)`. The changes still queued in its outbox, made in the old shape,
+  are brought to the new one as each phase applies (a renamed field renamed, a copy copied, a dropped
+  field or model dropped), so a later push doesn't send what the server has renamed or dropped.
+  Retypes and transforms leave queued changes alone; the server converts what it receives.
 - **`multiWriteBackend`** refuses. Migrate each store through its own manager.
 
 ## What this does not protect you from

@@ -8,6 +8,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- A client's own migrations reach its sync outbox: `orm.migrate` over a `SyncBackend` brings the
+  changes still queued for push to the new shape as each phase applies (renamed, copied and dropped
+  fields; dropped models). `MigrationObservingBackend.migrationApplied(ops)` is the hook.
 - `BackendSyncTarget` runs in several processes over one store: sequence numbers come from a sequence
   in the store, and a pull cursor asks again for the numbers below it another process hadn't committed
   yet (`gapTimeoutMs`). `compact()` removes the changes later whole-record changes make obsolete.

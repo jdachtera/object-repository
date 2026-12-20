@@ -1814,6 +1814,7 @@ class SyncBackend
   readonly capabilities: Capabilities
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   migrationTarget() => Backend<JsonObject>
+  migrationApplied(ops: MigrationOp[], ctx: Context) => Promise<void>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>

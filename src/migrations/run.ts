@@ -11,7 +11,7 @@
  * Contracts whose gate has cleared are reported as `releasable` and wait for someone to say so.
  */
 import type { Backend, FieldSpec, IndexSpec, TransactionalBackend } from "../core/Backend.ts";
-import { isMigrationLowering, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
+import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
@@ -81,8 +81,10 @@ export async function runMigrations(
   const journal = options.journal ?? new BackendJournal(store, ctx);
 
   const models = { ...(options.models ?? {}) }; // followed as ops run; the caller's copy is untouched
+  // The backend itself (a sync layer over the store) hears about each phase applied to the store.
+  const observer = backend !== store && isMigrationObserving(backend) ? backend : undefined;
   return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
-    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, registered, built: new Set() })
+    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, registered, built: new Set(), observer })
   );
 }
 
@@ -198,6 +200,7 @@ async function applyAll(
             : row(migration, "contract", "applied", [], bodyHash, now())
         ]
       });
+      await options.observer?.migrationApplied(decision.expand, options.ctx);
       report.expanded.push(migration.name);
       report.applied.push(migration.name);
       if (decision.whole && destroysInWholePass(decision.expand)) report.contracted.push(migration.name);
@@ -220,6 +223,7 @@ async function applyAll(
           progress: (point) => row(migration, "contract", "pending", decision.owed, bodyHash, now(), encodeResume(point)),
           done: () => [row(migration, "contract", "applied", decision.owed, bodyHash, now())]
         });
+        await options.observer?.migrationApplied(decision.owed, options.ctx);
         report.contracted.push(migration.name);
         if (!report.applied.includes(migration.name)) report.applied.push(migration.name);
         break;
@@ -344,6 +348,8 @@ type Running = RunnerOptions & {
   registered: Set<string>;
   /** Unique indexes an op of this run has built (`model\0name`): see `ExecuteOptions.built`. */
   built: Set<string>;
+  /** Told of each phase once it is applied (`MigrationObservingBackend`). */
+  observer?: { migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void> };
 };
 
 /**

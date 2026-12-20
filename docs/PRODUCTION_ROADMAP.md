@@ -53,9 +53,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Migrations
 
-- [ ] **Client-side lazy migration (M).** A client cannot migrate its own local store on open, or
-      rewrite outbox entries queued in an older shape (the capability reserves `applySchemaOps` as a
-      batch so this stays additive).
+- [ ] **Outbox transforms (S).** A client migration's `transform` doesn't reach the changes queued
+      in the outbox (renames, copies and drops do): the server converts what it receives instead.
 
 ### Queries and storage
 
