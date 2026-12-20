@@ -1788,8 +1788,10 @@ class BackendSyncTarget
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
   push(changes: SyncChange[], _ctx: Context) => Promise<SyncPushResult>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
+  compact() => Promise<number>
 interface BackendSyncTargetOptions
   changelogModel?: string | undefined
+  gapTimeoutMs?: number | undefined
 class HybridLogicalClock
   new(nodeId: string) => HybridLogicalClock
   now() => string

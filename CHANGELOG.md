@@ -8,6 +8,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `BackendSyncTarget` runs in several processes over one store: sequence numbers come from a sequence
+  in the store, and a pull cursor asks again for the numbers below it another process hadn't committed
+  yet (`gapTimeoutMs`). `compact()` removes the changes later whole-record changes make obsolete.
 - Change-feed resume: a `BackendAdapter` keeps a dropped subscriber's session for a while
   (`feedResume`, default 30 s and the last 500 events), and a reconnect that names the last event it got
   (`Last-Event-ID` over SSE, `resume` over a WebSocket, both sent by the library's transports) receives

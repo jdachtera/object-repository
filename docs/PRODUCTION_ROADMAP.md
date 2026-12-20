@@ -44,8 +44,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Change-feed resume across processes (S–M).** A dropped feed resumes from the adapter's
       in-process sessions (`feedResume`); a reconnect that lands on another process starts over. A
       shared session store (or sticky sessions) would close that.
-- [ ] **Sync server scale-out (M).** `BackendSyncTarget`'s append `seq` is assigned in one process
-      (several processes need a shared sequence), and the changelog is never compacted.
+- [ ] **Tombstone retention (S).** `compact()` keeps every removal's tombstone, since a client that
+      hasn't pulled it would keep the record; dropping old ones needs a cursor floor below which a
+      client resyncs from scratch.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
       one session, and merges are per top-level field only.
 - [ ] **Multi-hop `liveQuery` (S).** Relation-filtered live queries follow one hop, and wake on any

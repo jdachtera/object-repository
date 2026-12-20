@@ -148,5 +148,6 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   `onReconnect` is where the client refetches. Sessions live in the process: behind a load balancer, a
   reconnect that lands on another process starts over.
 - **Several server processes.** Caches read through to Postgres, MySQL and Mongo by default, so a
-  write by one process is seen by the others. A `BackendSyncTarget` assigns its change sequence in one
-  process: run one sync hub, or see [sync.md](sync.md).
+  write by one process is seen by the others. Several `BackendSyncTarget` processes can share one
+  store ([sync.md](sync.md)); each tells only its own subscribers of a push, so notify the others
+  (`adapter.notify()`) from whatever learns of it.

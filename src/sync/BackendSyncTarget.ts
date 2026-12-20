@@ -13,11 +13,27 @@ import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json } from "../properties/factories.ts";
-import { and, eq, gt } from "../expressions/builders.ts";
+import { and, eq, gt, inList, lt, or } from "../expressions/builders.ts";
+import type { Sequence } from "../repository/sequence.ts";
 
 export interface BackendSyncTargetOptions {
   /** Model/table name for the durable changelog (default `"__sync_changes__"`). */
   changelogModel?: string;
+  /**
+   * How long a pull keeps asking for a sequence number below its cursor that no change holds yet
+   * (default 60 s): one another process took and hasn't committed. Past it, the number is taken to be
+   * one a failed push never used.
+   */
+  gapTimeoutMs?: number;
+}
+
+/** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`). */
+const MAX_GAPS = 1_000;
+
+/** A pull cursor: the highest sequence delivered, and the numbers below it no change held yet (with when first seen). */
+interface Cursor {
+  seq: number;
+  gaps: Array<{ seq: number; since: number }>;
 }
 
 /** A stored changelog row — one per accepted change (append-only). */
@@ -44,19 +60,30 @@ interface ChangeRow {
  * delivered to every client, exactly as the in-memory reference does. `version` is used only for LWW
  * conflict arbitration.
  *
- * Concurrency: `push` is serialized (one batch at a time) so `seq` assignment and the read-then-append
- * conflict check are atomic within this process. Across *multiple* server processes sharing one store,
- * put a real sequence/lock in front (or run a single hub); the single-process guarantee holds otherwise.
+ * Several processes can serve one store. Sequence numbers come from a sequence in the store itself
+ * (`orm.sequence`), so no two processes hand out the same one. A process may commit a later number before
+ * another commits an earlier one; a pull cursor therefore remembers the numbers below it it hasn't seen
+ * yet, and the next pulls ask for them again until they turn up (or `gapTimeoutMs` passes). Within a
+ * process `push` is serialized; across processes two pushes of one record can both be accepted, and
+ * every client still ends on the higher version (last-write-wins on pull).
+ *
+ * `compact()` removes the changes a later whole-record change of the same record makes obsolete.
  */
 export class BackendSyncTarget implements SyncTarget {
   private readonly changes: Repository<never>;
-  private seq = 0;
+  private readonly orm: RepositoryManager;
+  private readonly sequenceName: string;
+  private readonly gapTimeoutMs: number;
+  private sequence: Sequence | null = null;
   private ready: Promise<void> | null = null;
   private pushChain: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<SyncChangesListener>();
 
   constructor(backend: Backend, options: BackendSyncTargetOptions = {}) {
     const orm = new RepositoryManager({ backend });
+    this.orm = orm;
+    this.sequenceName = `${options.changelogModel ?? "__sync_changes__"}.seq`;
+    this.gapTimeoutMs = options.gapTimeoutMs ?? 60_000;
     this.changes = orm.define({
       name: options.changelogModel ?? "__sync_changes__",
       properties: {
@@ -71,23 +98,34 @@ export class BackendSyncTarget implements SyncTarget {
     }) as unknown as Repository<never>;
   }
 
-  /** Seed the in-memory `seq` counter from the persisted max, once — so it survives a restart. */
+  /**
+   * The shared sequence, started past the persisted log's highest number — so a log a build before this
+   * one wrote (which counted in the process) continues where it ended.
+   */
   private ensureReady(): Promise<void> {
     if (!this.ready) {
       this.ready = (async () => {
         const top = await this.changes.all().sort("seq", true).page({ limit: 1 });
         const row = top.items[0] as ChangeRow | undefined;
-        this.seq = row ? row.seq : 0;
+        this.sequence = this.orm.sequence(this.sequenceName, { start: (row ? row.seq : 0) + 1 });
       })();
+      this.ready.catch(() => (this.ready = null));
     }
     return this.ready;
   }
 
   async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
     await this.ensureReady();
-    const from = cursor ? Number(cursor) : 0;
+    const position = readCursor(cursor);
+    const from = position.seq;
+    const now = Date.now();
+    const waiting = position.gaps.filter((gap) => now - gap.since < this.gapTimeoutMs);
     const limit = options?.limit;
-    const query = this.changes.all().filter(gt("seq", from)).sort("seq");
+    const after = gt("seq", from);
+    const query = this.changes
+      .all()
+      .filter(waiting.length ? or(after, inList("seq", waiting.map((gap) => gap.seq))) : after)
+      .sort("seq");
     let rows: ChangeRow[];
     let hasMore = false;
     if (limit !== undefined && limit > 0) {
@@ -97,8 +135,17 @@ export class BackendSyncTarget implements SyncTarget {
     } else {
       rows = (await query.list()) as unknown as ChangeRow[];
     }
-    const next = rows.length ? rows[rows.length - 1]!.seq : from;
-    return { changes: rows.map(toChange), cursor: String(next), ...(hasMore ? { hasMore: true } : {}) };
+    // The numbers past the cursor no change holds yet (another process hasn't committed them), and the
+    // waiting ones that still don't turn up, are asked for again by the next pull.
+    const found = new Set(rows.map((row) => row.seq));
+    let next = from;
+    const gaps = waiting.filter((gap) => !found.has(gap.seq));
+    for (const row of rows) {
+      if (row.seq <= from) continue;
+      for (let missing = next + 1; missing < row.seq && gaps.length < MAX_GAPS; missing++) gaps.push({ seq: missing, since: now });
+      next = row.seq;
+    }
+    return { changes: rows.map(toChange), cursor: writeCursor({ seq: next, gaps }), ...(hasMore ? { hasMore: true } : {}) };
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
@@ -121,18 +168,27 @@ export class BackendSyncTarget implements SyncTarget {
     const conflicts: SyncChange[] = [];
     const accepted: SyncChange[] = [];
 
+    // The latest version per record so far, including this batch's own accepted changes.
+    const latest = new Map<string, string>();
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must survive. Append + acknowledge; clients merge per-field on pull (matches the reference).
+      const key = `${change.model}\u0000${change.uuid}`;
       const current = change.fieldVersions ? null : await this.latestRow(change.model, change.uuid);
-      if (!current || change.version > current.version) {
-        this.append(change);
+      const version = latest.get(key) ?? current?.version;
+      if (change.fieldVersions || version === undefined || change.version > version) {
+        if (!change.fieldVersions) latest.set(key, change.version);
         acknowledged.push(change.uuid);
         accepted.push(change);
       } else {
-        conflicts.push(toChange(current));
+        // Beaten by the stored change, or by one earlier in this batch.
+        const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
+        conflicts.push(winner);
       }
     }
+    // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
+    const numbers = accepted.length ? await this.sequence!.reserve(accepted.length) : [];
+    accepted.forEach((change, i) => this.append(change, numbers[i]!));
     await this.changes.persist();
     if (accepted.length) notifyAll(this.listeners, accepted);
     return { acknowledged, conflicts };
@@ -147,11 +203,39 @@ export class BackendSyncTarget implements SyncTarget {
     return () => this.listeners.delete(listener);
   }
 
-  /** Queue an appended changelog row with a fresh server sequence (persisted by the caller). */
-  private append(change: SyncChange): void {
+  /**
+   * Remove the changes a later change of the same record makes obsolete: an earlier change is dropped
+   * once a whole-record change with a higher sequence and at least its version follows it (a client
+   * behind both still gets the later one; one between them already has the earlier). Field-level
+   * changes, and the latest change of every record — a removal's tombstone included — are kept.
+   * Resolves how many changes it removed. Safe while pushes and pulls go on.
+   */
+  async compact(): Promise<number> {
+    await this.ensureReady();
+    // Newest first, one page at a time: per record, the version of the latest whole-record change seen.
+    const superseding = new Map<string, string>();
+    const obsolete: string[] = [];
+    let before = Number.MAX_SAFE_INTEGER;
+    for (;;) {
+      const page = (await this.changes.all().filter(gt("seq", -1)).filter(lt("seq", before)).sort("seq", true).page({ limit: 1_000 })).items as unknown as ChangeRow[];
+      if (!page.length) break;
+      for (const row of page) {
+        const key = `${row.srcModel}\u0000${row.srcUuid}`;
+        const later = superseding.get(key);
+        if (later !== undefined && later >= row.version) obsolete.push(row.uuid);
+        else if (!row.fieldVersions) superseding.set(key, row.version);
+      }
+      before = page[page.length - 1]!.seq;
+    }
+    for (let i = 0; i < obsolete.length; i += 500) await this.changes.removeWhere(inList("uuid", obsolete.slice(i, i + 500)));
+    return obsolete.length;
+  }
+
+  /** Queue an appended changelog row with its sequence number (persisted by the caller). */
+  private append(change: SyncChange, seq: number): void {
     const row: ChangeRow = {
-      uuid: `${++this.seq}`,
-      seq: this.seq,
+      uuid: `${seq}`,
+      seq,
       srcModel: change.model,
       srcUuid: change.uuid,
       kind: change.kind,
@@ -182,4 +266,24 @@ function toChange(row: ChangeRow): SyncChange {
     version: row.version,
     fieldVersions: row.fieldVersions ?? undefined
   };
+}
+
+/** A cursor as `pull` hands it out: the sequence alone, or `<seq>|<gap>@<since>,…` while numbers below it are awaited. */
+function readCursor(cursor: SyncCursor | null): Cursor {
+  if (!cursor) return { seq: 0, gaps: [] };
+  const [head, rest] = String(cursor).split("|");
+  const seq = Number(head);
+  const gaps = (rest ?? "")
+    .split(",")
+    .filter(Boolean)
+    .map((entry) => {
+      const [gap, since] = entry.split("@");
+      return { seq: Number(gap), since: Number(since) };
+    })
+    .filter((gap) => Number.isSafeInteger(gap.seq) && Number.isFinite(gap.since) && gap.seq < seq);
+  return { seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0, gaps: gaps.slice(0, MAX_GAPS) };
+}
+
+function writeCursor(cursor: Cursor): SyncCursor {
+  return cursor.gaps.length ? `${cursor.seq}|${cursor.gaps.map((gap) => `${gap.seq}@${gap.since}`).join(",")}` : String(cursor.seq);
 }
