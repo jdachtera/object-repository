@@ -8,6 +8,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `join(other, { thisField: otherField }, { left })` returns `[record, other]` pairs (`null` on the
+  right of an unmatched record with `left: true`); `recurse({ uuid: "parent" }, { maxDepth, where })`
+  walks a tree or thread breadth first with each record's depth, cycle-safe; `search(query, { fields,
+  limit })` and `textSearch(fields, query)` are a search box (words, `"phrases"`, `-exclusions`, folded)
+  ranked by `textScore`. Each reads through the repositories, on every engine and over the wire.
 - `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite (JSON path tests
   on the stored JSON text), instead of running in memory over the narrowed rows. Partial unique
   indexes still refuse them in their `where`.

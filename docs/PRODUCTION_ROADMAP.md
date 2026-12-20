@@ -60,8 +60,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
-      integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
-      recursive queries, full-text search (string functions, text aggregates, top-N per group and folded matching are built).
+      integers, cascades, semi-joins and related aggregates, joins returning both sides, recursive walks,
+      a portable search box). Left: native push-down of joins and walks, and search from an engine's own
+      full-text index.
 - [ ] **Deeper push-down on SQL (M, in part).** `exists` (declared columns, embedded paths, the `_extra`
       overflow), `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite. Still
       evaluated in memory over the rows the rest of the filter narrows to: `any` over arrays of objects,

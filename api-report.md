@@ -463,6 +463,10 @@ class QueryCollection
   groupByMany<A extends Record<string, AggregateExpr<T, AggregateValue>>>(keys: ValueExpr[], build: (aggregators: Aggregators<T>) => A, options?: GroupOptions | undefined) => Promise<({ key: (JsonValue | Date)[]; } & AggregateResults<A>)[]>
   windowed<W extends Record<string, WindowFnDescriptor>>(spec: { partitionBy?: string | readonly string[] | undefined; }, build: (fns: WindowFunctions) => W) => Promise<(T & { [N in keyof W]: number; })[]>
   topPerGroup(count: number, spec: { partitionBy: string | readonly string[]; }) => Promise<T[]>
+  join<U>(other: QueryCollection<U>, on: Record<string, string>) => Promise<[T, U][]>
+  join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left: true; }) => Promise<[T, U | null][]>
+  recurse(on: Record<string, string>, options?: { maxDepth?: number | undefined; where?: Expression | undefined; }) => Promise<{ record: T; depth: number; }[]>
+  search(query: string, options: { fields: TextFields; limit?: number | undefined; }) => Promise<{ record: T; score: number; }[]>
 interface QueryPlan
   model: string
   where: ExpressionNode
@@ -716,6 +720,7 @@ interface SyncTarget
   handshake?: ((client: SchemaAdvertisement, ctx: Context) => Promise<SchemaCompatibility>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
+type TextFields = readonly string[] | Readonly<Record<string, number>>
 class TextMatch
   new(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean) => TextMatch
   readonly property: string
@@ -737,6 +742,9 @@ interface TextOptions
   default?: string | (() => string) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
+interface TextQuery
+  include: string[]
+  exclude: string[]
 type TimestampProperties = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
@@ -947,6 +955,7 @@ namespace op
 const or: (...expressions: Expression[]) => Expression
 const outer: (path: string) => ValueExpr
 function parse(node: ExpressionNode) => Expression
+function parseTextQuery(query: string) => TextQuery
 function parseValue(node: ValueNode) => ValueExpr
 const relatedCount: (model: string, options: RelatedOn) => ValueExpr
 const relatedMax: (model: string, value: ValueInput, options: RelatedOn) => ValueExpr
@@ -970,6 +979,8 @@ const substr: (operand: ValueInput, start: number, count?: number | undefined) =
 const switchExpr: (branches: readonly [when: ValueInput, then: ValueInput][], otherwise: ValueInput) => ValueExpr
 function text<S extends StandardSchemaV1<unknown, string>>(options: TextOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, string>
 function text(options?: TextOptions | undefined) => ScalarProperty<string, string>
+function textScore(record: object, fields: TextFields, query: string | TextQuery) => number
+function textSearch(fields: TextFields, query: string) => Expression
 const toInt: (operand: ValueInput) => ValueExpr
 const toNumber: (operand: ValueInput) => ValueExpr
 function toValueExpr(input: ValueInput) => ValueExpr
@@ -2582,6 +2593,10 @@ class QueryCollection
   groupByMany<A extends Record<string, AggregateExpr<T, AggregateValue>>>(keys: ValueExpr[], build: (aggregators: Aggregators<T>) => A, options?: GroupOptions | undefined) => Promise<({ key: (JsonValue | Date)[]; } & AggregateResults<A>)[]>
   windowed<W extends Record<string, WindowFnDescriptor>>(spec: { partitionBy?: string | readonly string[] | undefined; }, build: (fns: WindowFunctions) => W) => Promise<(T & { [N in keyof W]: number; })[]>
   topPerGroup(count: number, spec: { partitionBy: string | readonly string[]; }) => Promise<T[]>
+  join<U>(other: QueryCollection<U>, on: Record<string, string>) => Promise<[T, U][]>
+  join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left: true; }) => Promise<[T, U | null][]>
+  recurse(on: Record<string, string>, options?: { maxDepth?: number | undefined; where?: Expression | undefined; }) => Promise<{ record: T; depth: number; }[]>
+  search(query: string, options: { fields: TextFields; limit?: number | undefined; }) => Promise<{ record: T; score: number; }[]>
 interface QueryPlan
   model: string
   where: ExpressionNode
@@ -2870,6 +2885,7 @@ interface SyncTarget
   handshake?: ((client: SchemaAdvertisement, ctx: Context) => Promise<SchemaCompatibility>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
+type TextFields = readonly string[] | Readonly<Record<string, number>>
 class TextMatch
   new(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean) => TextMatch
   readonly property: string
@@ -2891,6 +2907,9 @@ interface TextOptions
   default?: string | (() => string) | undefined
   deprecatedSince?: number | undefined
   mirrors?: string | undefined
+interface TextQuery
+  include: string[]
+  exclude: string[]
 type TimestampProperties = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
@@ -3082,6 +3101,7 @@ namespace op
 const or: (...expressions: Expression[]) => Expression
 const outer: (path: string) => ValueExpr
 function parse(node: ExpressionNode) => Expression
+function parseTextQuery(query: string) => TextQuery
 function parseValue(node: ValueNode) => ValueExpr
 const relatedCount: (model: string, options: RelatedOn) => ValueExpr
 const relatedMax: (model: string, value: ValueInput, options: RelatedOn) => ValueExpr
@@ -3103,6 +3123,8 @@ const substr: (operand: ValueInput, start: number, count?: number | undefined) =
 const switchExpr: (branches: readonly [when: ValueInput, then: ValueInput][], otherwise: ValueInput) => ValueExpr
 function text<S extends StandardSchemaV1<unknown, string>>(options: TextOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, string>
 function text(options?: TextOptions | undefined) => ScalarProperty<string, string>
+function textScore(record: object, fields: TextFields, query: string | TextQuery) => number
+function textSearch(fields: TextFields, query: string) => Expression
 const toInt: (operand: ValueInput) => ValueExpr
 const toNumber: (operand: ValueInput) => ValueExpr
 function toValueExpr(input: ValueInput) => ValueExpr

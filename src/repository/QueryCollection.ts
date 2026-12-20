@@ -1,7 +1,8 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, or, not, eq, gt, lt, isNull } from "../expressions/builders.ts";
+import { all, and, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
+import { parseTextQuery, textScore, textSearch, type TextFields } from "../expressions/textSearch.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
 import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
@@ -469,6 +470,110 @@ export class QueryCollection<T> {
     return rows as T[];
   }
 
+  /**
+   * Pairs of this collection's records and `other`'s, joined on one pair of fields —
+   * `orders.all().join(lines.all(), { uuid: "order" })` gives each order with each of its lines, `[order,
+   * line]`, in this collection's order and, within one record, in `other`'s. `{ left: true }` keeps a
+   * record no record of `other` matches, paired with `null`. An array field matches on any element, a
+   * relation on the related record's uuid. Two reads, each through its own repository (its filters,
+   * soft-delete and read rules apply): this collection, then `other` narrowed to the keys found, in
+   * batches. `other` takes no `slice`.
+   */
+  join<U>(other: QueryCollection<U>, on: Record<string, string>): Promise<Array<[T, U]>>;
+  join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left: true }): Promise<Array<[T, U | null]>>;
+  async join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left?: boolean } = {}): Promise<Array<[T, U | null]>> {
+    const pairs = Object.entries(on);
+    if (pairs.length !== 1) throw new Error(`join("${other.source.modelName}"): \`on\` names exactly one pair of fields, { thisField: otherField }.`);
+    if (other.paging.start !== 0 || other.paging.end !== undefined) throw new Error(`join("${other.source.modelName}"): the other collection takes no slice — slice the joined pairs instead.`);
+    const [local, remote] = pairs[0]!;
+    const left = await this.list();
+    const byKey = await other.matching(remote, left.flatMap((row) => joinKeys(this.source, row, local)));
+    const out: Array<[T, U | null]> = [];
+    for (const row of left) {
+      const seen = new Set<U>();
+      for (const key of joinKeys(this.source, row, local)) {
+        for (const match of byKey.get(key.id) ?? []) {
+          if (seen.has(match)) continue;
+          seen.add(match);
+          out.push([row, match]);
+        }
+      }
+      if (seen.size === 0 && options.left) out.push([row, null]);
+    }
+    return out;
+  }
+
+  /**
+   * A tree or thread walked from this collection's records: each record with its depth (0 for the
+   * collection's own), breadth first, each level in the collection's order (per
+   * 1000 keys of the level before). `on` names the step, as in
+   * `join`: `{ uuid: "parent" }` goes down to the children (records whose `parent` is a record of the
+   * level before), `{ parent: "uuid" }` up to the ancestors. A record is visited once, so a cycle ends
+   * the walk. `maxDepth` bounds it; `where` narrows the records a step may reach (the start is this
+   * collection, whatever its filter). One read per level, through the repository.
+   */
+  async recurse(on: Record<string, string>, options: { maxDepth?: number; where?: Expression } = {}): Promise<Array<{ record: T; depth: number }>> {
+    const pairs = Object.entries(on);
+    if (pairs.length !== 1) throw new Error(`recurse(): \`on\` names exactly one pair of fields, { thisField: nextField }.`);
+    const maxDepth = options.maxDepth ?? Infinity;
+    if (!(maxDepth >= 0)) throw new RangeError(`recurse(): maxDepth must be 0 or more.`);
+    const [local, remote] = pairs[0]!;
+    const step = new QueryCollection(this.source, options.where ?? all(), this.order, { start: 0 }, this.includeDeletedFlag);
+    const out: Array<{ record: T; depth: number }> = [];
+    const visited = new Set<string>();
+    const uuidOf = (row: T) => String((row as { uuid?: unknown }).uuid);
+    let frontier = (await this.list()).filter((row) => !visited.has(uuidOf(row)) && visited.add(uuidOf(row)));
+    for (let depth = 0; frontier.length > 0; depth++) {
+      for (const record of frontier) out.push({ record, depth });
+      if (depth >= maxDepth) break;
+      const keys = new Map(frontier.flatMap((row) => joinKeys(this.source, row, local)).map((key) => [key.id, key.value]));
+      const values = [...keys.values()];
+      const next: T[] = [];
+      for (let at = 0; at < values.length; at += JOIN_BATCH) {
+        for (const row of await step.filter(inList(remote, values.slice(at, at + JOIN_BATCH) as Comparand[])).list()) {
+          if (visited.has(uuidOf(row))) continue;
+          visited.add(uuidOf(row));
+          next.push(row);
+        }
+      }
+      frontier = next;
+    }
+    return out;
+  }
+
+  /**
+   * The records matching a search-box `query` over `fields` (`textSearch`), best first by `textScore`,
+   * ties in this collection's order; `limit` keeps the best ones. Every match is read and scored in
+   * memory: narrow the collection first where the set is large.
+   */
+  async search(query: string, options: { fields: TextFields; limit?: number }): Promise<Array<{ record: T; score: number }>> {
+    const parsed = parseTextQuery(query);
+    const rows = await this.filter(textSearch(options.fields, query)).list();
+    const scored = rows.map((record, index) => ({ record, score: textScore(record as object, options.fields, parsed), index }));
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+    const kept = options.limit === undefined ? scored : scored.slice(0, options.limit);
+    return kept.map(({ record, score }) => ({ record, score }));
+  }
+
+  /** This collection's records whose `property` is one of `keys` (deduplicated), by key id, in batches. */
+  private async matching(property: string, keys: readonly JoinKey[]): Promise<Map<string, T[]>> {
+    const unique = new Map(keys.map((key) => [key.id, key.value]));
+    const byKey = new Map<string, T[]>();
+    const values = [...unique.values()];
+    for (let at = 0; at < values.length; at += JOIN_BATCH) {
+      const rows = await this.filter(inList(property, values.slice(at, at + JOIN_BATCH) as Comparand[])).list();
+      for (const row of rows) {
+        for (const key of joinKeys(this.source, row, property)) {
+          if (!unique.has(key.id)) continue;
+          const list = byKey.get(key.id) ?? [];
+          if (list[list.length - 1] !== row) list.push(row);
+          byKey.set(key.id, list);
+        }
+      }
+    }
+    return byKey;
+  }
+
   /** Shared engine for all the group-by variants (the repository pushes down or reduces stored rows). */
   private async groupByKeys<A extends Record<string, AggregateExpr<T, AggregateValue>>>(
     keys: ValueExpr[],
@@ -617,4 +722,31 @@ export interface SortOptions {
   descending?: boolean;
   /** Default: first ascending, last descending. */
   nulls?: "first" | "last";
+}
+
+/** How many keys one read of a join's other side takes. */
+const JOIN_BATCH = 1000;
+
+/** A join key: the value to look it up by, and its identity across the two models. */
+interface JoinKey {
+  value: unknown;
+  id: string;
+}
+
+/**
+ * The keys `row` joins on at `property`: its value, an array's elements each, a related record's uuid;
+ * none for a missing or null one. The id is the stored form, so a Date or a bigint matches its equal.
+ */
+function joinKeys<T>(source: Queryable<T>, row: T, property: string): JoinKey[] {
+  const raw = property.split(".").reduce<unknown>((at, key) => (at !== null && typeof at === "object" ? (at as Record<string, unknown>)[key] : undefined), row);
+  const items = Array.isArray(raw) ? raw : [raw];
+  return items.flatMap((item): JoinKey[] => {
+    if (item === null || item === undefined) return [];
+    if (typeof item === "object" && !(item instanceof Date) && typeof (item as { uuid?: unknown }).uuid === "string") {
+      const uuid = (item as { uuid: string }).uuid;
+      return [{ value: uuid, id: JSON.stringify(uuid) }];
+    }
+    const stored = Array.isArray(raw) ? (item as JsonValue) : source.encodeKey(property, item);
+    return [{ value: item, id: JSON.stringify(stored) }];
+  });
 }

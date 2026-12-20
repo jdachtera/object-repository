@@ -87,4 +87,5 @@ export {
 } from "./builders.ts";
 
 export type { Comparand } from "./builders.ts";
+export { textSearch, textScore, parseTextQuery, type TextQuery, type TextFields } from "./textSearch.ts";
 export { default } from "./builders.ts";

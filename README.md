@@ -130,6 +130,9 @@ await posts.all().groupBy("authorId", (a) => ({ n: a.count() }), { having: gte("
 await users.all().groupBy("city", (a) => ({ n: a.count(), names: a.countDistinct("name") }));
 await users.all().groupByExpr(year(field("createdAt")), (a) => ({ signups: a.count() }));
 await payments.all().sort("createdAt").windowed({ partitionBy: "userId" }, (w) => ({ n: w.rowNumber() }));
+await users.all().join(orders.all(), { uuid: "buyer" }, { left: true });       // [user, order | null] pairs
+await comments.all().filter(eq("uuid", rootId)).recurse({ uuid: "parent" });   // a thread, with depths
+await posts.all().search('creme -"no bread"', { fields: { title: 3, body: 1 }, limit: 20 }); // folded, ranked
 
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
