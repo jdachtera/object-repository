@@ -16,9 +16,9 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Native push-down of the rest of the joins: an uncorrelated `existsIn` over two columns runs as one `EXISTS` statement on SQL, but `join`, correlated `existsIn` and related aggregates run one query per model (a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side), and `recurse` one per level. | 7 | 1–2 weeks. |
+| Native push-down of correlated joins: on SQL, an uncorrelated `existsIn` is one `EXISTS` statement, `join` one `JOIN` and `recurse` one `WITH RECURSIVE`, but a correlated `existsIn` (`outer(…)`) and related aggregates run one query per model (becoming a filter or `switch` the size of the other side), and keys in `_extra` (to-one relations) aren't pushed. | 7 | 1–2 weeks. |
 | Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
-| Full-text search from an index on MySQL and SQLite: `search(query, { index })` runs Postgres's `tsvector` and Mongo's `$text` through a declared `text` index, but MySQL's `FULLTEXT` would match case-sensitively under the binary collation the text columns use, and SQLite's FTS5 needs a table of its own; both run the portable search (folded substrings in memory over the narrowed rows). | 4 | 1–2 weeks each. |
+| Full-text search from an index on MySQL: `search(query, { index })` runs Postgres's `tsvector`, Mongo's `$text` and SQLite's FTS5 through a declared `text` index, but MySQL's `FULLTEXT` would match case-sensitively under the binary collation its text columns use (a folded copy would be a generated column added to the application's table), so MySQL runs the portable search. | 2 | 1 week. |
 
 ## Expressible today
 

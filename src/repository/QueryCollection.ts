@@ -493,9 +493,10 @@ export class QueryCollection<T> {
    * `orders.all().join(lines.all(), { uuid: "order" })` gives each order with each of its lines, `[order,
    * line]`, in this collection's order and, within one record, in `other`'s. `{ left: true }` keeps a
    * record no record of `other` matches, paired with `null`. An array field matches on any element, a
-   * relation on the related record's uuid. Two reads, each through its own repository (its filters,
-   * soft-delete and read rules apply): this collection, then `other` narrowed to the keys found, in
-   * batches. `other` takes no `slice`.
+   * relation on the related record's uuid. Each side is read through its own repository (its filters,
+   * soft-delete and read rules apply): on SQL, keys that are columns of one type make it one `JOIN`
+   * statement; otherwise this collection, then `other` narrowed to the keys found, in batches. `other`
+   * takes no `slice`.
    */
   join<U>(other: QueryCollection<U>, on: Record<string, string>): Promise<Array<[T, U]>>;
   join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left: true }): Promise<Array<[T, U | null]>>;

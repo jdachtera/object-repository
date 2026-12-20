@@ -8,6 +8,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- On SQL, `join` runs as one `JOIN` statement (each side numbered by its own order) and `recurse` as one
+  `WITH RECURSIVE` statement, instead of a read per side or level (`JoiningBackend`, `RecursingBackend`;
+  not offered through a `PolicyBackend`, so read rules still apply).
+- SQLite and D1: a `text` index is an FTS5 table kept in step by triggers, which `search(query, { index })`
+  reads through (whole words, case and accents folded, `bm25` ranking).
 - `search(query, { fields, index })` searches a declared `text` index with the engine's own full-text
   search: `tsvector @@ websearch_to_tsquery` over a GIN index on Postgres, `$text` on Mongo, ranked by
   the engine's score, under the collection's filter. A text index takes a `language` (stemming, stop
