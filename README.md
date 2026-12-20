@@ -435,7 +435,8 @@ pnpm typecheck          # tsc --noEmit
 pnpm typecheck:fixtures # type-level tests in the fixtures
 pnpm build              # tsup -> dist/
 pnpm check:package      # pack, install and import every export as a consumer would; publint
-pnpm docs:api           # TypeDoc -> docs/api/
+pnpm docs:api           # TypeDoc -> docs/api/ (hosted: https://jsr.io/@jdachtera/object-repository/doc)
+pnpm bench              # build + time common operations on each reachable engine
 pnpm demo               # build + run examples/multi-backend.ts
 pnpm demo:chat          # realtime chat over WebSocket
 pnpm demo:stats         # aggregate push-down over HTTP
