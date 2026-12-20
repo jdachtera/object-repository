@@ -52,6 +52,14 @@ for application-level gaps.
   (the distinct text, number and boolean values, in a fixed order). `minText`/`maxText` over a text
   column push down as `MIN`/`MAX` on SQL and `$min`/`$max` on Mongo; `collect` is `$addToSet` on Mongo
   and reduced in memory on SQL.
+- **Joins returning both sides:** `users.all().join(orders.all(), { uuid: "buyer" }, { left: true })`
+  gives `[user, order | null]` pairs: one read of each side (the other in batches of keys), each
+  through its own repository.
+- **Trees and threads:** `recurse({ uuid: "parent" }, { maxDepth, where })` walks descendants (or, with
+  `{ parent: "uuid" }`, ancestors) breadth first with each record's depth, one read per level.
+- **Search:** `search(query, { fields, limit })` and the filter `textSearch(fields, query)`: words,
+  `"phrases"` and `-exclusions`, folded, ranked by `textScore`; matched in memory over the narrowed rows.
+- **JSON tests:** `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite.
 
 ## Gaps and caveats
 
