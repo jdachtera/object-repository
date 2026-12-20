@@ -13,6 +13,7 @@
  * change feed. `patchMany` runs natively under row locks; upserts use the repository's
  * read-modify-write fallback.
  */
+import { parseTextQuery } from "../../expressions/textSearch.ts";
 import type {
   AggregatingBackend,
   LeasingBackend,
@@ -308,6 +309,21 @@ export class SqlBackend
    * and a runner that journals it as done in that same transaction guarantees it can't.
    */
   private async lowerRecorded(
+    op: MigrationOp,
+    ctx: Context,
+    record: ((tx: Backend) => Promise<void>) | null
+  ): Promise<{ rows: number } | null> {
+    // SQLite: the model's FTS5 triggers name its columns; down for the step, up again after it.
+    const fts = this.dialect.name === "sqlite" && "model" in op ? [op.model] : [];
+    if (fts.length) await this.dropFts5(fts[0]!);
+    try {
+      return await this.lowerRecordedSteps(op, ctx, record);
+    } finally {
+      for (const model of fts) await this.rebuildFts5(model).catch(() => {});
+    }
+  }
+
+  private async lowerRecordedSteps(
     op: MigrationOp,
     ctx: Context,
     record: ((tx: Backend) => Promise<void>) | null
@@ -816,10 +832,97 @@ export class SqlBackend
    * text column: `search` then reads without it, the portable way.
    */
   private async provisionTextIndex(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+    if (this.dialect.name === "sqlite") return this.provisionFts5(model, index, types);
     const fullText = (await this.alterDialect()).fullText;
     if (!fullText || !index.fields.every((field) => types.get(field.path) === "text")) return;
     const columns = index.fields.map((field) => this.dialect.column(field.path));
     await this.exec.run(fullText.index(model, physicalIndexName(model, index.name, this.dialect.maxIdentifierLength), columns, index.language ?? "simple"), []);
+  }
+
+  /**
+   * A `text` index on SQLite: an FTS5 table over the fields (`<model>__fts_<index>`, the model's table as
+   * its content, `unicode61` folding case and accents), kept in step by triggers on the model's table, and
+   * filled from it when first built. Skipped where a field isn't a text column, or the build has no FTS5.
+   */
+  private async provisionFts5(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+    if (!index.fields.every((field) => types.get(field.path) === "text")) return;
+    const q = (name: string) => this.dialect.column(name);
+    const table = `${model}__fts_${index.name}`;
+    const cols = index.fields.map((field) => q(field.path));
+    const existing = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
+    if (existing.length === 0) {
+      try {
+        await this.exec.run(
+          `CREATE VIRTUAL TABLE ${q(table)} USING fts5(${cols.join(", ")}, content=${sqlText(model)}, content_rowid='rowid', tokenize='unicode61 remove_diacritics 2')`,
+          []
+        );
+      } catch {
+        return; // a build without FTS5: search stays the portable one
+      }
+    }
+    const values = (row: "new" | "old") => cols.map((col) => `${row}.${col}`).join(", ");
+    const remove = `INSERT INTO ${q(table)} (${q(table)}, rowid, ${cols.join(", ")}) VALUES ('delete', old.rowid, ${values("old")});`;
+    const add = `INSERT INTO ${q(table)} (rowid, ${cols.join(", ")}) VALUES (new.rowid, ${values("new")});`;
+    const ref = this.dialect.ref(model);
+    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_ai`)} AFTER INSERT ON ${ref} BEGIN ${add} END`, []);
+    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_ad`)} AFTER DELETE ON ${ref} BEGIN ${remove} END`, []);
+    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_au`)} AFTER UPDATE ON ${ref} BEGIN ${remove} ${add} END`, []);
+    if (existing.length === 0) await this.exec.run(`INSERT INTO ${q(table)} (${q(table)}) VALUES ('rebuild')`, []);
+  }
+
+  /**
+   * Take `model`'s FTS5 tables and their triggers down (SQLite), before a migration step changes the
+   * table: a dropped or rebuilt column would break a trigger naming it. The step's end builds them again
+   * from the table as it then is (`provisionFts5`).
+   */
+  private async dropFts5(model: string): Promise<void> {
+    const prefix = `${model}__fts_`;
+    const found = await this.exec.run(
+      `SELECT type, name FROM sqlite_master WHERE (type = 'table' OR type = 'trigger') AND substr(name, 1, ?) = ?`,
+      [prefix.length, prefix]
+    );
+    for (const { type, name } of found as Array<{ type: string; name: string }>) {
+      if (type === "trigger") await this.exec.run(`DROP TRIGGER IF EXISTS ${this.dialect.column(name)}`, []);
+    }
+    for (const { type, name } of found as Array<{ type: string; name: string }>) {
+      if (type === "table" && !/_(data|idx|content|docsize|config)$/.test(name)) await this.exec.run(`DROP TABLE IF EXISTS ${this.dialect.column(name)}`, []);
+    }
+  }
+
+  /** `model`'s FTS5 tables built again, for its text indexes as they now are (after a migration step). */
+  private async rebuildFts5(model: string): Promise<void> {
+    if (!this.schemas.has(model)) return;
+    const types = this.columnTypes(model);
+    for (const index of this.indexes.get(model) ?? []) if (index.text) await this.provisionFts5(model, index, types);
+  }
+
+  /**
+   * An FTS5 search (SQLite): every word and phrase required, `-` ones excluded, case- and accent-folded,
+   * best `bm25` first (its score negated, so higher is better), under the plan's filter.
+   */
+  private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    const table = `${plan.model}__fts_${index.name}`;
+    const exists = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
+    if (exists.length === 0) return null;
+    const parsed = parseTextQuery(query);
+    if (parsed.include.length === 0) return null;
+    const cols = this.columnTypes(plan.model);
+    const where = compileWhere(plan.where, this.dialect, cols);
+    if (!where) return null;
+    const phrase = (term: string) => `"${term.replace(/"/g, '""')}"`;
+    const match = `(${parsed.include.map(phrase).join(" AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
+    const q = (name: string) => this.dialect.column(name);
+    const [t, f] = [q("__t"), q(table)];
+    const sql = this.dialect.finalize(
+      `SELECT ${t}.*, -bm25(${f}) AS ${q("__score")} FROM ${f} JOIN (SELECT rowid AS ${q("__rowid")}, * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}) ${t} ` +
+        `ON ${t}.${q("__rowid")} = ${f}.rowid WHERE ${f} MATCH ? ORDER BY ${q("__score")} DESC, ${t}.${q("uuid")} ASC` +
+        this.pagingClause(plan)
+    );
+    const rows = await this.exec.run(sql, coerce([...where.params, match]));
+    return rows.map((raw) => {
+      const { __score: score, __rowid: _rowid, ...row } = raw;
+      return { row: this.decodeRow(plan.model, row), score: Number(score) };
+    });
   }
 
   /**
@@ -832,6 +935,7 @@ export class SqlBackend
     await this.ensure(plan.model);
     const index = this.indexes.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index || !this.schemas.has(plan.model)) return null;
+    if (this.dialect.name === "sqlite") return this.searchFts5(plan, index, query);
     const dialect = await this.alterDialect();
     const fullText = dialect.fullText;
     const cols = this.columnTypes(plan.model);
@@ -2371,6 +2475,11 @@ const BITWISE = /"type":"arith","op":"[&|^]"/;
 
 /** A serialized plan with a JSON test (`exists`/`size`/`contains`). */
 const JSON_TEST = /"type":"(exists|size|contains)"/;
+
+/** `text` as a single-quoted SQL string literal. */
+function sqlText(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
+}
 
 /** The models the semi-joins of `node` read. */
 function collectRelatedModels(node: ExpressionNode, into: Set<string>): void {

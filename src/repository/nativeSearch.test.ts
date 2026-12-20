@@ -12,7 +12,10 @@ import { integer, text } from "../properties/factories.js";
 import { gte } from "../expressions/index.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
 const engines = useEngines("nts_");
 
@@ -73,5 +76,35 @@ describe("the engine's own full-text search", () => {
   it("is the portable search behind a PolicyBackend, its read rule applied", async () => {
     const posts = await setup(new PolicyBackend(new InMemoryBackend(), { read: () => gte("year", 2021) }));
     expect(ids(await posts.all().search("cream", { fields: ["title", "body"], index: "posts_text" }))).toEqual(["p2"]);
+  });
+
+  it("keeps SQLite's FTS5 table in step with writes, deletes and a migration step [SQLite]", async () => {
+    const db = new DatabaseSync(":memory:");
+    const before = new RepositoryManager({ backend: new SQLiteBackend(db) });
+    const posts = before.define({
+      name: "fts_posts",
+      properties: { title: text(), body: text(), legacy: text() },
+      indexes: [{ name: "posts_text", fields: ["title", "body"], text: true }]
+    });
+    await before.ready();
+    await posts.create({ uuid: "p1", title: "Crème brûlée", body: "dessert" });
+    await posts.create({ uuid: "p2", title: "bread", body: "with cream", legacy: "x" });
+    type Searchable = { all(): { search: (typeof posts)["all"] extends () => infer C ? C extends { search: infer S } ? S : never : never } };
+    const search = async (repo: Searchable, query: string) => ids(await repo.all().search(query, { fields: ["title", "body"], index: "posts_text" }));
+    expect(await search(posts, "CREME")).toEqual(["p1"]); // case and accents folded
+    expect(await search(posts, "rea")).toEqual([]); // whole words: the portable search would find "bread"
+    await posts.patch("p1", { body: "now with cream" });
+    expect(await search(posts, "cream")).toEqual(["p1", "p2"]);
+    await posts.remove((await posts.get("p2"))!);
+    await posts.persist();
+    expect(await search(posts, "cream")).toEqual(["p1"]);
+
+    // Build 2 drops a column, which SQLite does by rebuilding the table: the FTS5 table follows.
+    const after = new RepositoryManager({ backend: new SQLiteBackend(db) });
+    const migrated = after.define({ name: "fts_posts", properties: { title: text(), body: text() }, indexes: [{ name: "posts_text", fields: ["title", "body"], text: true }] });
+    await after.migrate([{ name: "0001_drop_legacy", up: (m) => m.dropField("fts_posts", "legacy") }]);
+    expect(await search(migrated as unknown as Searchable, "cream")).toEqual(["p1"]);
+    await migrated.create({ uuid: "p3", title: "cream soup", body: "" });
+    expect(await search(migrated as unknown as Searchable, "cream")).toEqual(["p1", "p3"]);
   });
 });
