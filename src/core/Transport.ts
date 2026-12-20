@@ -37,6 +37,7 @@ export type WireMethod =
   | "remove"
   | "persist"
   | "patchMany"
+  | "upsert"
   | "changes"
   | "command"
   | "pull"

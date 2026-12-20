@@ -181,6 +181,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   A server whose store patches in place now lists `patchMany` in its handshake, and the client sends
   the patch as one request, run on the server as a compare-and-set and checked against the server's
   model (as a persisted record is) and policy.
+- Over a transport, `upsert` read on the client and then inserted or wrote back: of racing clients on
+  a unique key, all but one failed with `UniqueConstraintError`. A server that patches in place and
+  inserts insert-only lists `upsert` in its handshake, and runs it as a patch of the matching record,
+  else an insert-only insert, patching again when another writer's insert got in first.
 - `PolicyBackend` had no `patch`/`patchMany`, so a Repository over it read and wrote back. Over a store
   that patches in place it now patches too: only readable rows, no hidden fields, and the `write` rule
   judging each row as stored and as patched, written only while it is still as judged.

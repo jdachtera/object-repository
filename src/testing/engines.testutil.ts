@@ -33,8 +33,12 @@ const PG_URL = process.env.PG_URL ?? "postgres://test:test@127.0.0.1:5432/test";
 const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://test:test@127.0.0.1:3306/test";
 const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
 
-/** The library's own bookkeeping tables, emptied with the fixture's. */
-const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state"];
+/**
+ * The library's own bookkeeping tables, emptied with the fixture's. On a run without its own schema per
+ * file (no live URL set), a table left out here keeps its rows from the last run: the sequences did, so
+ * a sequence started where the previous run's had stopped.
+ */
+const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state", "_object_repository_sequences"];
 
 /**
  * A pg-mem database with the Postgres functions the backend's DDL needs and pg-mem lacks: `translate`,

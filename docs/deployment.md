@@ -105,9 +105,12 @@ against its model as it checks a persisted record, and writes it as a compare-an
 record still matches the filter and the fields the ops read are unchanged, else it reads and tries
 again. So concurrent `inc`s from many clients all count, and a guard such as
 `patch(id, { used: inc(10) }, { where: lte("used", cap - 10) })` lets only as many through as fit.
-Without the handshake, or against an older server, a patch is read on the client and written back in
-a second request, which two clients at once can interleave. `upsert` and window functions are not
-wire operations yet: they read on the client.
+`upsert` is one request too (where the store also inserts insert-only, as every built-in store does):
+the server patches the matching record, or else inserts the new one as `create()` would, and patches
+again if another writer's insert got in first. Racing clients on a unique key end with one record,
+none of them refused; a key held by a record the caller can't see is a `UniqueConstraintError`, not an
+overwrite. Without the handshake, or against an older server, a patch or upsert is read on the client
+and written back in a second request, which two clients at once can interleave.
 
 ## Errors
 

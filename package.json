@@ -1,6 +1,6 @@
 {
   "name": "object-repository",
-  "version": "3.0.0-rc.5",
+  "version": "3.0.0-rc.6",
   "description": "Composable, isomorphic ORM with pluggable storage backends, query compilation and offline sync.",
   "type": "module",
   "license": "MIT",

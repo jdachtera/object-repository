@@ -179,7 +179,7 @@ export class BackendAdapter implements TransportAdapter {
           const verdict = checkSchemaCompatibility(client, server);
           if (!verdict.compatible) return err(verdict.code, verdict.message);
           // The optional methods this server answers, so a client uses them only where they are served.
-          const methods = isMultiPatching(this.backend) ? ["patchMany"] : [];
+          const methods = isMultiPatching(this.backend) ? (this.backend.capabilities.insertOnly ? ["patchMany", "upsert"] : ["patchMany"]) : [];
           return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}), methods });
         }
         case "query": {
@@ -254,6 +254,24 @@ export class BackendAdapter implements TransportAdapter {
           const refused = this.refuseOps(model, ops);
           if (refused) return err("INVALID_REQUEST", refused);
           return ok(await this.patchMany(this.backend, model, where as ExpressionNode, ops as Record<string, PatchOp>, ctx));
+        }
+        case "upsert": {
+          if (!isMultiPatching(this.backend) || !this.backend.capabilities.insertOnly) return err("UNSUPPORTED_METHOD", "This server's store can't upsert atomically.");
+          const { model, where, set, setOnInsert } = (request.params ?? {}) as { model?: unknown; where?: unknown; set?: unknown; setOnInsert?: unknown };
+          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
+          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "upsert takes a filter.");
+          if (!isRecord(set) || !isRecord(setOnInsert)) return err("INVALID_REQUEST", "upsert takes set and setOnInsert records.");
+          const ops: Record<string, PatchOp> = Object.fromEntries(Object.entries(set).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
+          if (Object.keys(ops).length) {
+            const refused = this.refuseOps(model, ops);
+            if (refused) return err("INVALID_REQUEST", refused);
+          }
+          try {
+            return ok(await this.upsert(this.backend, model, where as ExpressionNode, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
+          } catch (error) {
+            if (error instanceof ValidationError) return errorResponse(error);
+            throw error;
+          }
         }
         case "command":
           return this.command(request.params, ctx);
@@ -347,6 +365,44 @@ export class BackendAdapter implements TransportAdapter {
       rows = moved.length ? await backend.query({ model, where: and(filter, inList("uuid", moved)).serialize(), order: [], paging: { start: 0 } }, ctx) : [];
     }
     return { count: saved.length, saved };
+  }
+
+  /**
+   * A client's upsert, race-free where the match is unique: the matching records are patched
+   * (`patchMany`, a checked compare-and-set); when none matches, the record is inserted as a
+   * `create()` would insert it (`onConflict: "fail"`, checked as a persisted record is). An insert
+   * another writer beat is answered by patching again, now that its record is there. One that still
+   * matches nothing (a record the caller can't see holds the key) fails with the conflict.
+   */
+  private async upsert(
+    backend: Backend & MultiPatchingBackend,
+    model: string,
+    where: ExpressionNode,
+    ops: Record<string, PatchOp>,
+    insert: JsonObject,
+    ctx: Context
+  ): Promise<{ count: number; saved: PersistedChange[] }> {
+    let conflict: unknown;
+    for (let attempt = 0; attempt < PATCH_ATTEMPTS; attempt++) {
+      if (Object.keys(ops).length) {
+        const patched = await this.patchMany(backend, model, where, ops, ctx);
+        if (patched.count > 0) return patched;
+      } else if ((await backend.query({ model, where, order: [], paging: { start: 0, end: 1 } }, ctx)).length) {
+        return { count: 0, saved: [] }; // nothing to set on a record that is there
+      }
+      if (conflict) throw conflict;
+      const change = this.models ? this.checkSave({ model, record: insert, insert: "fail" }, ctx) : { model, record: insert, insert: "fail" as const };
+      try {
+        backend.save(model, change.record, ctx, undefined, "fail");
+        const result = await backend.persist(ctx);
+        return { count: result.saved.length, saved: result.saved };
+      } catch (error) {
+        backend.discardPending?.();
+        if (!(error instanceof UniqueConstraintError)) throw error;
+        conflict = error;
+      }
+    }
+    throw new Error(`upsert on "${model}": the records kept changing under it.`);
   }
 
   /** A uuid query's window under `maxRows`: as asked, and well-formed. */
@@ -456,6 +512,10 @@ export class BackendAdapter implements TransportAdapter {
 
 /** How often a patch tries a record that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /** A malformed request: the client's mistake, answered as such. */
 class InvalidRequest extends Error {}
