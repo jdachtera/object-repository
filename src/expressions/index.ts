@@ -36,6 +36,7 @@ export {
   toInt,
   strLen,
   fold,
+  md5,
   substr,
   replaceAll,
   applyFn,

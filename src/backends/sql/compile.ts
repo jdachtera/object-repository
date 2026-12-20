@@ -465,7 +465,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     case "fn": {
       const operand = value(node.operand);
       if (!operand) return null;
-      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll") {
+      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
         const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
         if (!compiled) return null;
@@ -504,7 +504,7 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
     case "datestring":
       return true;
     case "fn":
-      return node.fn === "lower" || node.fn === "upper" || node.fn === "substr" || node.fn === "replaceAll";
+      return node.fn === "lower" || node.fn === "upper" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5";
     case "coalesce":
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":

@@ -18,7 +18,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   cut in the store on SQL (`ROW_NUMBER()` under a filter).
 - String functions in value expressions: `strLen`, `substr(value, start, count?)` and
   `replaceAll(value, find, replacement)`, counting and cutting in code points and matching exactly, on
-  every engine. They push down on SQLite, Postgres, MySQL and Mongo over a text value.
+  every engine. They push down on SQLite, Postgres, MySQL and Mongo over a text value. `md5(value)`
+  hashes text's UTF-8 bytes (pushed down on Postgres and MySQL).
 - [docs/STABILITY.md](docs/STABILITY.md): what 3.x releases may change, and how a public name is
   deprecated. `api-report.md` lists every entry point's exports with their signatures; a test fails
   when the code no longer matches it (`pnpm api:report` rewrites it).

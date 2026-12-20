@@ -915,6 +915,7 @@ function liveQuery<T, R = T[]>(collection: QueryCollection<T>, run?: (c: QueryCo
 const lower: (operand: ValueInput) => ValueExpr
 const lt: (left: string | ValueExpr, right: ValueInput) => Expression
 const lte: (left: string | ValueExpr, right: ValueInput) => Expression
+const md5: (operand: ValueInput) => ValueExpr
 function migrationTarget(backend: Backend<JsonObject>) => Backend<JsonObject>
 const mod: (a: ValueInput, b: ValueInput) => ValueExpr
 const month: (operand: ValueInput, timezone?: string | undefined) => ValueExpr
@@ -1194,7 +1195,7 @@ interface SqlDialect
   bigintHole: string
   decimalHole(precision: number, scale: number) => string
   caseFold?: ((operand: string, upper: boolean, text: boolean) => string | null) | undefined
-  stringFn?: ((fn: "length" | "substr" | "replaceAll", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
+  stringFn?: ((fn: "length" | "substr" | "replaceAll" | "md5", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
   bitwise?: boolean | undefined
   likeMatch(column: string) => string
   textMatch?: ((column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean) => { sql: string; params: string[]; }) | undefined
@@ -3043,6 +3044,7 @@ function liveQuery<T, R = T[]>(collection: QueryCollection<T>, run?: (c: QueryCo
 const lower: (operand: ValueInput) => ValueExpr
 const lt: (left: string | ValueExpr, right: ValueInput) => Expression
 const lte: (left: string | ValueExpr, right: ValueInput) => Expression
+const md5: (operand: ValueInput) => ValueExpr
 function migrationTarget(backend: Backend<JsonObject>) => Backend<JsonObject>
 const mod: (a: ValueInput, b: ValueInput) => ValueExpr
 const month: (operand: ValueInput, timezone?: string | undefined) => ValueExpr

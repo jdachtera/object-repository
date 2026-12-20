@@ -103,7 +103,7 @@ export type ValueNode =
   | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode };
 
 /** The value functions of one operand and literal arguments (`ValueNode` `fn`). */
-export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll" | "fold";
+export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll" | "fold" | "md5";
 
 /**
  * A fully-described read request. Sorting and paging are first-class so they are either

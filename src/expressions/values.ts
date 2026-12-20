@@ -2,6 +2,7 @@ import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
 import { compareJson, foldText } from "./nodes.ts";
+import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
 import { bigintKey } from "../core/bigint.ts";
 
@@ -125,6 +126,8 @@ export function applyFn(name: ValueFn, value: JsonValue | undefined, args: reado
       return typeof value === "string" ? [...value].length : null;
     case "fold":
       return typeof value === "string" ? foldText(value) : null;
+    case "md5":
+      return typeof value === "string" ? md5Hex(value) : null;
     case "substr": {
       if (typeof value !== "string") return null;
       const [start, count] = args as [number, number | undefined];
@@ -504,6 +507,13 @@ export const toInt = (operand: ValueInput): ValueExpr => new Fn("toInt", toValue
  * other conditions still narrow those rows in the store. Anything but text is null.
  */
 export const fold = (operand: ValueInput): ValueExpr => new Fn("fold", toValueExpr(operand));
+
+/**
+ * The MD5 of text's UTF-8 bytes, as 32 lowercase hex digits (Postgres `md5`, MySQL `MD5`) — for the keys
+ * and fingerprints legacy schemas store, not for security. Pushed down on Postgres and MySQL; computed in
+ * memory elsewhere. Anything but text is null.
+ */
+export const md5 = (operand: ValueInput): ValueExpr => new Fn("md5", toValueExpr(operand));
 
 /** The number of characters (code points) in text — `strLen(field("title"))`; anything but text is null. */
 export const strLen = (operand: ValueInput): ValueExpr => new Fn("length", toValueExpr(operand));

@@ -41,6 +41,8 @@ for application-level gaps.
   counting and cutting in code points (an emoji is one character, as `char_length` and `$strLenCP`
   count) and matching exactly. Anything but text is null. Usable wherever a value expression is, and
   pushed down on SQLite, Postgres, MySQL and Mongo (4.4 or later for `replaceAll`) over a text value.
+  `md5(value)` hashes text's UTF-8 bytes to 32 lowercase hex digits, pushed down on Postgres and MySQL
+  and computed in memory elsewhere.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 - **Top-N per group:** `sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`, the first

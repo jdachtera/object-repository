@@ -2334,7 +2334,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
     }),
     fn: (name, operand, args) => {
-      if (name === "fold") throw new NotPushable("fold() has no Mongo operator that folds as the reference does.");
+      if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
       const value = operand.compile(values);
       const isString = { $eq: [{ $type: value }, "string"] };
       // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.

@@ -2170,7 +2170,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
 }
 
 /** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
-const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll)"/;
+const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)"/;
 
 /** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
 const BITWISE = /"type":"arith","op":"[&|^]"/;

@@ -92,6 +92,7 @@ export const sqliteDialect: SqlDialect = {
   caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
   // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
+    if (fn === "md5") return null; // no md5 in SQLite: computed in memory
     const call =
       fn === "length"
         ? { sql: `length(${operand})`, params: [] }

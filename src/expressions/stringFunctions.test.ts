@@ -8,7 +8,7 @@ import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";
 import { eq, gt, inList } from "./builders.js";
-import { field, strLen, substr, replaceAll, applyFn, concat } from "./values.js";
+import { field, strLen, substr, replaceAll, applyFn, concat, md5 } from "./values.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
@@ -97,5 +97,23 @@ describe("SQLite computes them in the store", () => {
     expect(uuids(await rows.all().filter(eq(replaceAll(field("sku"), "AB", "x"), "x-x-x")).list())).toEqual(["d"]);
     expect(uuids(await rows.all().filter(eq(strLen(field("name")), 7)).list())).toEqual(["c"]);
     expect(scans).toEqual([]);
+  });
+});
+
+describe("md5 on every engine", () => {
+  const { createHash } = process.getBuiltinModule("node:crypto") as typeof import("node:crypto");
+  const hex = (s: string) => createHash("md5").update(s, "utf8").digest("hex");
+
+  it("the reference hashes the UTF-8 bytes", () => {
+    for (const s of ["", "abc", "Zoë 🙂", "x".repeat(56), "y".repeat(1000)]) expect(applyFn("md5", s)).toBe(hex(s));
+    expect(applyFn("md5", 5 as never)).toBeNull();
+  });
+
+  onEveryEngine(engines, "in filters, projections and patches", async (backend) => {
+    const rows = await seed(backend);
+    const projected = await rows.all().sort("uuid").select({ h: md5(field("name")) } as never);
+    const found = uuids(await rows.all().filter(eq(md5(field("name")), hex("Zoë"))).list());
+    await rows.patch("a", { sku: md5(field("name")) });
+    return { projected, found, patched: (await rows.get("a"))!.sku };
   });
 });
