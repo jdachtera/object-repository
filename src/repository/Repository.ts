@@ -806,7 +806,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     } else {
       const seen = this.baselinesOf([uuid]);
       result = await patchReturning(this.backend, this.ctx, this.modelName, node, (row) => {
-        applyPatch(row, ops);
+        this.applyOps(row, ops);
         this.checkComputed(row, ops);
         return row;
       });
@@ -909,7 +909,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
     const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
-    const inPlace = isMultiPatching(this.backend) && Object.keys(ops).every((name) => (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
+    const written = [...new Set(Object.keys(ops).map((name) => this.embeddedHead(name) ?? name))];
+    const inPlace = isMultiPatching(this.backend) && written.every((name) => (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
     const reads = Object.entries(ops).flatMap(([name, op]) =>
       op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
     );
@@ -917,7 +918,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const [row] = await this.backend.query(plan, this.ctx);
       if (!row) return false;
       const before = structuredClone(row);
-      applyPatch(row, ops);
+      this.applyOps(row, ops);
       this.checkComputed(row, ops);
       if (!inPlace || !isMultiPatching(this.backend)) {
         this.backend.save(this.modelName, row, this.ctx);
@@ -925,11 +926,62 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         return true;
       }
       const writes: Record<string, PatchOp> = {};
-      for (const name of Object.keys(ops)) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
+      for (const name of written) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
       const guard = and(parse(where), eq("uuid", String(row.uuid)), unchanged(before, reads));
       if ((await this.backend.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) > 0) return true;
     }
     throw new PatchContentionError(this.modelName, CHECKED_ATTEMPTS);
+  }
+
+  /**
+   * The declared `embedded()` field a dotted patch key reaches into (`"address.city"` → `"address"`), or
+   * undefined for any other key. Such a key patches inside the field's value on every engine.
+   */
+  private embeddedHead(name: string): string | undefined {
+    const dot = name.indexOf(".");
+    if (dot <= 0) return undefined;
+    const head = name.slice(0, dot);
+    const property = this.properties[head] as AnyProperty | undefined;
+    return property?.kind === "scalar" && property.type === "embedded" ? head : undefined;
+  }
+
+  /**
+   * `applyPatch`, with a dotted key under an `embedded()` field (`embeddedHead`) applied at that path
+   * inside a copy of the field's value — `{ "address.city": set("Bonn") }`, `{ "stats.views": inc(1) }` —
+   * creating the objects on the way that aren't there. Every op reads the record as it was before any.
+   */
+  private applyOps(row: JsonObject, ops: Record<string, PatchOp>): void {
+    const nested = Object.keys(ops).filter((name) => this.embeddedHead(name));
+    if (!nested.length) return applyPatch(row, ops);
+    const before = structuredClone(row);
+    applyPatch(row, Object.fromEntries(Object.entries(ops).filter(([name]) => !nested.includes(name))));
+    for (const name of nested) {
+      const path = name.split(".");
+      const head = path[0]!;
+      const value = row[head];
+      const root: JsonObject = typeof value === "object" && value !== null && !Array.isArray(value) ? structuredClone(value) : {};
+      let target = root;
+      let source: JsonValue | undefined = before[head];
+      for (const segment of path.slice(1, -1)) {
+        const next = target[segment];
+        target = target[segment] = typeof next === "object" && next !== null && !Array.isArray(next) ? next : {};
+        source = typeof source === "object" && source !== null && !Array.isArray(source) ? (source as JsonObject)[segment] : undefined;
+      }
+      const last = path[path.length - 1]!;
+      // The op sees the value at its path as it was, as `applyPatch` has every op see the record before.
+      const scope: JsonObject = typeof source === "object" && source !== null && !Array.isArray(source) ? { ...(source as JsonObject) } : {};
+      const op = ops[name]!;
+      // A value expression reads the record, not the object it writes into.
+      applyPatch(scope, { [last]: op.kind === "setExpr" ? { kind: "set", value: parseValue(op.value).evaluate(before) } : op });
+      if (scope[last] === undefined) delete target[last];
+      else target[last] = scope[last]!;
+      row[head] = root;
+    }
+    // The patched value is held to the field's schema, as a whole value written to it would be.
+    for (const head of new Set(nested.map((name) => this.embeddedHead(name)!))) {
+      const property = this.properties[head] as Extract<AnyProperty, { kind: "scalar" }>;
+      row[head] = property.encode(property.validate(property.decode(row[head] as never))) as JsonValue;
+    }
   }
 
   /** Count the stored rows a (preprocessed) plan matches. */
@@ -1049,7 +1101,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const rows = await this.backend.query(plan, this.ctx);
       // Every row is computed and checked before any is queued: one refused value writes nothing.
       for (const row of rows) {
-        applyPatch(row, ops);
+        this.applyOps(row, ops);
         this.checkComputed(row, ops);
       }
       uuids = rows.map((row) => String(row.uuid));
@@ -1258,6 +1310,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * written, where the reference writes none.
    */
   private nativePatchable(ops: Record<string, PatchOp>): boolean {
+    // A path inside an embedded() value is applied here (`applyOps`), as one write of the whole value.
+    if (Object.keys(ops).some((name) => this.embeddedHead(name))) return false;
     return Object.entries(ops).every(([name, op]) => {
       if (op.kind !== "setExpr" && op.kind !== "inc" && op.kind !== "mul") return true;
       // `fold` has no store operator that computes it alike: computed here and written as a value.
@@ -2613,7 +2667,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async patchInTransaction(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<JsonObject[]> {
     const rows = await this.rowsInTransaction({ model: this.modelName, where, order: [], paging: { start: 0 } });
     for (const row of rows) {
-      applyPatch(row, ops);
+      this.applyOps(row, ops);
       this.checkComputed(row, ops);
     }
     const target = this.writeTarget();

@@ -131,6 +131,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- A dotted patch key under an `embedded()` field (`{ "address.city": set("Bonn") }`, `{ "stats.views":
+  inc(1) }`) patches inside the field's value on every engine, creating the objects on the way, and the
+  result is held to the field's schema. Before, every engine but Mongo stored a top-level property
+  literally named `"address.city"`. Concurrent increments of one path all count.
 - The HTTP handlers no longer send an error's text to the client: a body that isn't JSON answers 400
   with a fixed message, and an adapter that throws answers 500 `INTERNAL` (it answered 400 with the
   error's text).

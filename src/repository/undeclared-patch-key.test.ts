@@ -1,8 +1,8 @@
 /**
- * A computed patch whose key is not a declared property takes the native path (`nativePatchable` only
- * checks declared scalars). It must store what the reference stores: a comparison result as `true`, not
- * json_set's integer 1, and a dotted key as a top-level property literally named "meta.on", not a nested
- * path. Such keys are outside `PatchSpecFor<T>` (reached here through an untyped repository handle).
+ * A computed patch whose key is not a declared property must store what the reference stores: a
+ * comparison result as `true`, not json_set's integer 1. A dotted key under a declared `embedded()` field
+ * patches inside its value (`meta.on`), on every engine. Such keys are outside `PatchSpecFor<T>`
+ * (reached here through an untyped repository handle).
  */
 import { describe, it, expect } from "vitest";
 import "fake-indexeddb/auto";
@@ -29,7 +29,7 @@ async function scenario(backend: Backend) {
   const undeclared = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
   await repo.patch("1", { "meta.on": set(cmp(field("a"), ">", field("b"))) });
   const dotted = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
-  // A plain set and an inc on a dotted key write the same literal key (SQLite's native patch included).
+  // A plain set and an inc at a path inside the embedded value.
   await repo.patch("1", { "meta.on": set(false) });
   await repo.patch("1", { "meta.n": inc(2) });
   const plain = (await backend.query({ model: "zlv11_cb", where: { type: "all" }, order: [], paging: { start: 0 } } as never, ctx))[0];
@@ -45,7 +45,9 @@ describe("L11: computed patch on a key that is not a declared property", () => {
     it(`stores what the reference stores [${name}]`, async () => {
       const expected = await scenario(new InMemoryBackend());
       expect(expected.undeclaredExtra).toBe(true);
-      expect(expected.plainRow).toMatchObject({ meta: { on: false }, "meta.on": false, "meta.n": 2 });
+      expect(expected.dottedRow).toMatchObject({ meta: { on: true } });
+      expect(expected.plainRow).toMatchObject({ meta: { on: false, n: 2 } });
+      expect(Object.keys(expected.plainRow as object).filter((key) => key.includes("."))).toEqual([]);
       expect(await scenario(open())).toEqual(expected);
     });
   }

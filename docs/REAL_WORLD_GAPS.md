@@ -19,7 +19,6 @@ the applications that need it; effort assumes tests on every engine. The build o
 | Joins that return columns of both tables (a row per pair), and native push-down of the joins below: they run one query per model, and a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side. | 7 | 1–2 weeks; native SQL `EXISTS` needs the inner model's read rules applied. |
 | Recursive queries for trees and threads. | 3 | 3–5 weeks for a `recurse()` stage. |
 | Hashing in value expressions (`md5`): IndexedDB and the in-memory reference have no synchronous hash, and Mongo has none. `substr`, `strLen` and `replaceAll` are built. | 1 | 2–3 days. |
-| Dotted-path updates inside `embedded()` values: a dotted `patch` key is a literal top-level key everywhere except Mongo. Patch the whole value instead. | 1 | 2–4 days. |
 | Conditional insert (insert only if another row exists). | 1 | 2–4 days. |
 | Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
 | Full-text search with ranking (use `orm.raw` per engine today). | 4 | 2–4 weeks for a portable `textSearch()`. |

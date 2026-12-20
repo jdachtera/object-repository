@@ -69,8 +69,9 @@ value matches an element equal to it, never the whole field.
 
 ### 3. Nested filters into a subdocument (supported via `embedded()`)
 A `json()` field is stored as an opaque string, so a dotted path can't traverse it. Declare the field
-`embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine. Dotted-path
-*updates* into a nested key are not supported (§5).
+`embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine, as does a
+dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` writes inside the value
+(the Mongo facade still refuses a dotted `$set`, §5).
 
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,
