@@ -8,6 +8,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- [docs/backends.md](docs/backends.md): a guide per backend (driver, options, provisioning, limits).
+  `pnpm bench` times the common operations on each engine it can reach, locally.
 - `join(other, { thisField: otherField }, { left })` returns `[record, other]` pairs (`null` on the
   right of an unmatched record with `left: true`); `recurse({ uuid: "parent" }, { maxDepth, where })`
   walks a tree or thread breadth first with each record's depth, cycle-safe; `search(query, { fields,

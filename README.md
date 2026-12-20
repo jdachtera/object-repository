@@ -277,6 +277,7 @@ new RepositoryManager({ backend: new RemoteBackend(transport, capabilities) });
 const device = new SyncBackend({ local: new IndexedDBBackend(), remote: syncTarget });
 ```
 
+Each backend's driver, options, provisioning and limits are in [docs/backends.md](docs/backends.md).
 Postgres and MySQL map each model to a table with one typed column per scalar field plus a JSON
 overflow column. MySQL needs 8.0.17 or later; MariaDB is not supported. Mongo can adopt existing
 ObjectId-keyed collections with `objectIdIdentity`. `observe()` from `object-repository/decorators`

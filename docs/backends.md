@@ -1,0 +1,153 @@
+# Backends
+
+One guide per store: which driver to install, what the backend builds in your database, and where the
+store's limits are. Every backend runs the same models and queries and returns the same results. Where
+the store can't answer part of a query itself, the library answers that part in memory, over the rows
+the rest of the query narrowed to. The [README](../README.md#engine-differences) lists the few
+differences an application can see.
+
+The library imports no database driver: you install the one you use and hand the backend its client.
+
+| Backend | Import | Driver you pass | Transactions |
+|---|---|---|---|
+| `InMemoryBackend` | `object-repository` | none | yes |
+| `IndexedDBBackend` | `object-repository/indexeddb` | the browser's `indexedDB` (or `fake-indexeddb`) | yes (one IDB transaction) |
+| `SQLiteBackend` | `object-repository/sqlite` | `node:sqlite` `DatabaseSync`, better-sqlite3 | batched (see below) |
+| `D1Backend` | `object-repository/sqlite` | a Cloudflare D1 binding | batched |
+| `PostgresBackend` | `object-repository/postgres` | `pg` `Pool`/`Client`, Neon, any `query(text, params)` client | yes |
+| `MySqlBackend` | `object-repository/mysql` | `mysql2/promise` pool or connection | yes |
+| `MongoBackend` | `object-repository/mongo` | the `mongodb` driver's `Db` | on a replica set |
+
+Every backend creates what a model needs the first time the model is used: tables or collections,
+columns, and the declared indexes. A change to a model that already holds data goes through a
+migration ([MIGRATIONS.md](MIGRATIONS.md)). A new unique index is gated the same way: the library
+refuses to build it over rows that would violate it.
+
+## In memory
+
+```ts
+import { RepositoryManager, InMemoryBackend } from "object-repository";
+const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+```
+
+The reference implementation: every other backend is tested against its answers. Data lives in the
+process and is gone when it exits. Use it for tests, prototypes and as a cache layer. Every query is a
+scan over the model's records.
+
+## IndexedDB (browser)
+
+```ts
+import { IndexedDBBackend } from "object-repository/indexeddb";
+const orm = new RepositoryManager({ backend: new IndexedDBBackend({ name: "app" }) });
+```
+
+- **Options:** `name` (the database name), `factory` and `keyRange` (inject `fake-indexeddb` in Node tests).
+- **Provisioning:** one object store per model, with an IDB index per declared index. A new model or
+  index bumps the database version, so an `upgradeneeded` runs. Another open tab blocks it until that
+  tab closes its connection.
+- **Queries:** a filter on an indexed field becomes a key range; the rest of the filter, the sort and
+  the paging run in memory over the range.
+- **Limits:** the browser's storage quota. A tab cannot see another tab's writes until it reads again,
+  so use `liveQuery` or `SyncBackend` for that ([reactive.md](reactive.md), [sync.md](sync.md)).
+
+## SQLite and D1
+
+See [sqlite.md](sqlite.md): column layout, `ensureSchema: false` for schemas you own, `maxParams`
+(D1 binds at most 100 parameters), and converting a database written by 3.0.0-rc.3 or earlier.
+
+- **Transactions:** SQLite and D1 have one connection and no interactive transaction, so
+  `orm.transaction` collects the callback's writes and commits them as one batch (sqlite.md has the details).
+- **Limits:** D1 returns every integer as a JavaScript number, so a `bigint()` past 2^53 fails to read
+  instead of being rounded.
+
+## Postgres
+
+```ts
+import { Pool } from "pg";
+import { PostgresBackend } from "object-repository/postgres";
+const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ connectionString }), { timeoutMs: 5000, retries: 3 }) });
+```
+
+- **Driver:** anything with `query(text, params) => { rows }`. With a `Pool`, a transaction checks
+  out one connection.
+- **Options:**
+  - The second argument, `{ timeoutMs, retries }`, adds a per-call timeout. Reads and whole
+    transactions retry; a write only times out, because retrying it could apply it twice.
+  - The third argument takes `SqlBackendOptions`:
+    - `uniquePreCheck` checks unique keys before writing, for a friendlier error;
+    - `onScan` reports the queries answered in memory;
+    - `ensureSchema: false` issues no DDL.
+- **Provisioning:** each model is a table in `current_schema()`. It has one typed column per scalar
+  field and a `_extra` JSON column for the rest. Text columns are `COLLATE "C"`, so text sorts by code
+  point, as on every other engine. Indexes are named `<model>_<index>`. A partial unique index's `where`
+  becomes the index's `WHERE`.
+- **Queries:** pushed down to SQL:
+  - filters, sorts, keyset paging and counts;
+  - grouped aggregates, windows and `topPerGroup`;
+  - JSON tests (`exists`, `size`, `contains`).
+  The rest runs in memory over the narrowed rows (see `onScan`).
+- **Limits:** a value in `_extra` or in an `array()`/`embedded()` column is JSON text, so a range or a
+  sort over it runs in memory. Declare a column for a field you sort or range over.
+
+## MySQL
+
+```ts
+import { createPool } from "mysql2/promise";
+import { MySqlBackend } from "object-repository/mysql";
+const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri })) });
+```
+
+- **Version:** MySQL 8.0.17 or later (for `MEMBER OF`). MariaDB is not supported.
+- **Options:** the same as Postgres.
+- **Provisioning:** the same layout as Postgres, with `longtext` for JSON columns.
+  - DDL is not transactional on MySQL. A migration's phases each commit on their own, and an
+    interrupted one resumes from its journal ([MIGRATIONS.md](MIGRATIONS.md)).
+  - Text columns use `utf8mb4_0900_bin`: text compares and sorts by code point, as on the other engines,
+    so `"a"` and `"A"` are different unique keys. Declare `caseInsensitive: true` on the index to treat
+    them as the same key.
+- **Limits:** the backend reads `DOUBLE` and `BIGINT` exactly, working around mysql2's rounding.
+  MySQL has no partial indexes: a partial unique index is emulated with key parts that are `NULL`
+  where its predicate doesn't hold, and a `NULL` key is never a duplicate.
+
+## Mongo
+
+```ts
+import { MongoClient, Decimal128 } from "mongodb";
+import { MongoBackend } from "object-repository/mongo";
+const client = await new MongoClient(url).connect();
+const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), { decimal128: Decimal128 }) });
+```
+
+- **Options:**
+  - `transactions`: a persist of several records runs as one multi-document transaction. It defaults to
+    whether the server is a replica set or a sharded cluster; a standalone server has none, and the
+    backend then puts back what it had written when a persist fails.
+  - `uniquePreCheck`: check unique keys before writing, for a friendlier error.
+  - `decimal128`: the driver's class, needed for `decimal()` fields.
+- **Provisioning:** one collection per model, keyed by `uuid`, with an index per declared index. A
+  unique index takes a partial filter on the field's type, so records without the field don't collide.
+  To use an existing collection keyed by ObjectId, see `objectIdIdentity`.
+- **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation
+  pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to.
+- **Limits:**
+  - A unique index over an `array()` field is refused, because Mongo would enforce it per element.
+  - TTL expiry (`expiresAt`) is the server's background job, which runs about once a minute.
+  - Services with only partial Mongo compatibility (DocumentDB, Cosmos DB, Firestore) are listed in
+    [CLOUD_DATABASES.md](CLOUD_DATABASES.md).
+
+## Over the network, and around any backend
+
+- `RemoteBackend` runs the same API over HTTP or a WebSocket against a server's `BackendAdapter`
+  ([deployment.md](deployment.md)). `SyncBackend` keeps an offline replica ([sync.md](sync.md)).
+- Decorators wrap any backend and keep its push-down:
+  - `PolicyBackend` for access rules;
+  - `observe()` for timings;
+  - `HooksBackend`;
+  - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill.
+
+## Measuring
+
+`pnpm bench` times the common operations on each engine it can reach: inserts, `get`, filtered and
+sorted reads, keyset pages, counts, aggregates, patches and `join`. It always runs in memory and on
+SQLite, and adds Postgres, MySQL and Mongo when `PG_URL`, `MYSQL_URL` or `MONGO_URL` is set. Compare
+runs on the same machine; the numbers aren't portable across machines.
