@@ -60,8 +60,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
-      integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
-      recursive queries, full-text search (string functions, text aggregates, top-N per group and folded matching are built).
+      integers, cascades, semi-joins and related aggregates, joins returning both sides, recursive walks,
+      a portable search box). Left: native push-down of joins and walks, and search from an engine's own
+      full-text index.
 - [ ] **Deeper push-down on SQL (M, in part).** `exists` (declared columns, embedded paths, the `_extra`
       overflow), `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite. Still
       evaluated in memory over the rows the rest of the filter narrows to: `any` over arrays of objects,
@@ -91,14 +92,17 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd, Bun and Deno smoke
       tests, and the Mongo replica-set suite (TTL expiry and multi-document transactions run locally
       only). Pin actions by SHA.
-- [ ] **Benchmarks (M).** No performance baseline exists: per-engine read/write/persist throughput,
-      relation loading, sync pull/push, tracked across releases.
+- [ ] **Benchmarks (M, in part).** `pnpm bench` times inserts, reads, paging, counts, aggregates,
+      patches and joins on every engine it can reach (run locally, not in CI;
+      [backends.md](backends.md#measuring)). Left: sync pull/push, and tracking the numbers across
+      releases on one machine.
 
 ### Docs
 
-- [ ] **Guides (M).** The README, [deployment.md](deployment.md), [MIGRATIONS.md](MIGRATIONS.md) and
-      [sync.md](sync.md) are the guides. Missing: a guide per backend (driver setup, provisioning,
-      limits) and publishing the API reference (it builds in CI but isn't hosted).
+- [ ] **Guides (M, in part).** [backends.md](backends.md) covers each backend: driver, options,
+      provisioning, limits. Left: hosting the API reference (`pnpm docs:api` builds it into `docs/api`).
+      A Pages job or a `jsr publish` step in the release workflow would do it; both are CI changes, so
+      they wait.
 
 ## Already strong (keep the edge)
 

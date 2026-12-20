@@ -16,10 +16,9 @@ the applications that need it; effort assumes tests on every engine. The build o
 
 | Gap | Apps | Effort |
 |---|---|---|
-| Joins that return columns of both tables (a row per pair), and native push-down of the joins below: they run one query per model, and a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side. | 7 | 1–2 weeks; native SQL `EXISTS` needs the inner model's read rules applied. |
-| Recursive queries for trees and threads. | 3 | 3–5 weeks for a `recurse()` stage. |
+| Native push-down of joins: `join`, `existsIn` and related aggregates run one query per model (a correlated `existsIn` or a related aggregate becomes a filter or `switch` the size of the other side), and `recurse` one per level. | 7 | 1–2 weeks; native SQL `EXISTS` needs the inner model's read rules applied. |
 | Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
-| Full-text search with ranking (use `orm.raw` per engine today). | 4 | 2–4 weeks for a portable `textSearch()`. |
+| Full-text search from an index: `textSearch`/`search` match folded substrings in memory over the narrowed rows, with no stemming (use `orm.raw` per engine for `tsvector`, `FULLTEXT` or Atlas Search). | 4 | 2–4 weeks per engine. |
 
 ## Expressible today
 
@@ -55,6 +54,12 @@ the applications that need it; effort assumes tests on every engine. The build o
 - Bitwise flags: `bitAnd`/`bitOr`/`bitXor` and `hasFlags("flags", mask)`, pushed down on every engine.
 - Increment-and-return and sequences: `patch(id, { n: inc(1) }, { returning: true })` (the values this
   write read and left) and `orm.sequence(name).next()` / `reserve(n)` (AUTO_INCREMENT across processes).
+- Joins returning both sides: `users.all().join(orders.all(), { uuid: "buyer" }, { left: true })` gives
+  `[user, order | null]` pairs, through both models' repositories.
+- Trees and threads: `comments.all().filter(eq("uuid", root)).recurse({ uuid: "parent" }, { maxDepth })`
+  (descendants; `{ parent: "uuid" }` for ancestors), each record with its depth, cycle-safe.
+- A search box: `posts.all().search('cream -"no bread"', { fields: { title: 3, body: 1 } })`, folded,
+  best first; `textSearch(fields, query)` as a plain filter.
 - Correlated semi-joins: `existsIn("reads", { id: "topicId" }, compare(field("lastRead"), "<", outer("highest")))`.
 - Sorting or filtering by another model's aggregate: `sort(relatedCount("postsTags", { on: { uuid: "tagId" } }))`,
   `relatedSum`/`relatedMin`/`relatedMax`, with the sort and offset paging in the store.
