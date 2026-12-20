@@ -445,6 +445,26 @@ export function isTextSearching(backend: object): backend is TextSearchingBacken
   return typeof (backend as Partial<TextSearchingBackend>).textSearch === "function";
 }
 
+/**
+ * Optional capability: walk a tree or thread (`recurse`) in one query — SQL `WITH RECURSIVE` — instead of
+ * one read per level. `plan` is the start (filter and order, no page); a step goes from a record to the
+ * records whose `remote` equals its `local` and that match `where` (both as the repository reads them).
+ * Each record comes once, at its least depth, by depth and then the plan's order; `null` where the
+ * backend can't, and the repository walks level by level. Not offered through a `PolicyBackend`.
+ */
+export interface RecursingBackend {
+  recurse(
+    plan: QueryPlan,
+    step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
+    ctx: Context
+  ): Promise<Array<{ row: JsonObject; depth: number }> | null>;
+}
+
+/** Narrow a backend to the recursive walk interface. */
+export function isRecursing(backend: object): backend is RecursingBackend {
+  return typeof (backend as Partial<RecursingBackend>).recurse === "function";
+}
+
 /** Narrow a backend to the counting interface. */
 export function isCounting(backend: object): backend is CountingBackend {
   return typeof (backend as Partial<CountingBackend>).count === "function";

@@ -853,6 +853,57 @@ export class SqlBackend
   }
 
   /**
+   * A tree or thread walked in one statement (`RecursingBackend`): `WITH RECURSIVE` from the plan's rows,
+   * each step joining the rows whose `remote` equals a reached row's `local` and that match the step's
+   * filter, then each row once at its least depth, by depth, the plan's order and uuid. The walk stops
+   * at `maxDepth` or, without one, at as many steps as the table has rows (no record is further away),
+   * so a cycle ends. `null` where it can't: keys that aren't columns of one type, a filter or order that
+   * doesn't compile, a page on the start, pg-mem, and on MySQL a walk past its recursion limit.
+   */
+  async recurse(
+    plan: QueryPlan,
+    step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
+    _ctx: Context
+  ): Promise<Array<{ row: JsonObject; depth: number }> | null> {
+    await this.ensure(plan.model);
+    if (!this.schemas.has(plan.model) || plan.paging.start !== 0 || plan.paging.end !== undefined) return null;
+    if (this.dialect.collation && (await this.alterDialect()) !== this.dialect) return null;
+    const dialect = await this.readDialect(plan);
+    const cols = this.columnTypes(plan.model);
+    if (!joinable(keyType(cols, step.local), keyType(cols, step.remote))) return null;
+    const start = compileWhere(plan.where, dialect, cols);
+    const next = compileWhere(step.where, dialect, cols);
+    const order = compileOrder(plan.order, dialect, cols);
+    if (!start || !next || !order) return null;
+    let bound = step.maxDepth ?? Infinity;
+    if (!Number.isFinite(bound)) {
+      const [row] = await this.exec.run(`SELECT COUNT(*) AS n FROM ${dialect.ref(plan.model)}`, []);
+      bound = Number((row as { n: unknown } | undefined)?.n ?? 0);
+    }
+    bound = Math.max(0, Math.floor(bound));
+    if (dialect.name === "mysql" && bound >= 1000) return null; // cte_max_recursion_depth
+    const t = dialect.ref(plan.model);
+    const q = (name: string) => dialect.column(name);
+    const [walk, id, depth, w, p, n, m] = ["__walk", "__id", "__depth", "__w", "__p", "__n", "__m"].map(q) as [string, string, string, string, string, string, string];
+    const sql = dialect.finalize(
+      `WITH RECURSIVE ${walk}(${id}, ${depth}) AS (` +
+        `SELECT ${q("uuid")}, 0 FROM ${t} WHERE ${start.sql} ` +
+        `UNION SELECT ${n}.${q("uuid")}, ${w}.${depth} + 1 FROM ${walk} ${w} ` +
+        `JOIN ${t} ${p} ON ${p}.${q("uuid")} = ${w}.${id} ` +
+        `JOIN (SELECT * FROM ${t} WHERE ${next.sql}) ${n} ON ${n}.${q(step.remote)} = ${p}.${q(step.local)} ` +
+        `WHERE ${w}.${depth} < ?) ` +
+        `SELECT ${t}.*, ${m}.${depth} AS ${depth} FROM ${t} ` +
+        `JOIN (SELECT ${id}, MIN(${depth}) AS ${depth} FROM ${walk} GROUP BY ${id}) ${m} ON ${t}.${q("uuid")} = ${m}.${id} ` +
+        `ORDER BY ${[`${m}.${depth} ASC`, ...order.keys, `${t}.${q("uuid")} ASC`].join(", ")}`
+    );
+    const rows = await this.exec.run(sql, coerce([...start.params, ...next.params, bound, ...order.params]));
+    return rows.map((raw) => {
+      const { __depth, ...row } = raw;
+      return { row: this.decodeRow(plan.model, row), depth: Number(__depth) };
+    });
+  }
+
+  /**
    * Whether `plan` runs whole in one statement, its semi-joins (`related`) as `EXISTS`
    * (`RelatedPushdownBackend`): the filter, and for a list the order, compile, each semi-join
    * included. Asked by the repository before it sends a `related` node, so a plan holding one never
