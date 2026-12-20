@@ -40,10 +40,10 @@ the applications that need it; effort assumes tests on every engine. The build o
   reading the transaction's own writes and committing with it.
 - Insert-if-absent: `create(data, { onConflict: "fail" | "ignore" })` on every engine, and a unique
   violation is `UniqueConstraintError` on every engine.
-- Insert only if another record exists: declare the reference as a relation with `onDelete: "restrict"`
-  (or `"cascade"`), then `if (await posts.get(postId)) await votes.create({ post: postId })`. A removal
-  of the post that races the insert is refused while the vote exists (or takes the vote with it), so no
-  vote outlives its post.
+- Insert only if another record exists: `if (await posts.get(postId)) await votes.create({ post: postId })`.
+  Not atomic: a removal of the post between the read and the insert leaves the vote behind, and a
+  relation's `onDelete` doesn't close that gap (it sees the referrers at the removal). Where that
+  matters, a foreign key in your own SQL schema does.
 - Patching inside an embedded value: `patch(id, { "address.city": set("Bonn") })`.
 - Unicode- and accent-insensitive matching: `includesText("name", "zoe", { fold: true })`,
   `eq(fold(field("name")), fold(q))` (in memory over the rows the rest of the filter reads).
