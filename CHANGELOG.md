@@ -212,6 +212,12 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Mongo: the `uuid` key had no index, so every write, `get` and delete by key read the whole
+  collection (a batched persist of n records made n collection scans). Provisioning now builds a unique,
+  sparse `uuid_1` index; inserts on the benchmark run about five times faster. An `_id` key needs none.
+  Duplicate keys already stored don't block writes: the build is skipped with a `ProvisionWarning`.
+- mysql2 3.27 refuses to fetch MySQL 8's RSA key over a connection without TLS. The test setup asks for
+  it (`allowPublicKeyRetrieval`) on its local servers; docs/backends.md says what to do in production.
 - Mongo: `contains(field, null)` also matched documents without the field. It now takes only an
   array holding a null.
 - Field-level sync after a restart: a `SyncBackend` that hadn't seen a record yet in its session treated

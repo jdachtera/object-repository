@@ -98,6 +98,10 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
 ```
 
 - **Version:** MySQL 8.0.17 or later (for `MEMBER OF`). MariaDB is not supported.
+- **Authentication:** MySQL 8's default `caching_sha2_password` over a connection without TLS needs the
+  server's RSA key, and mysql2 3.27 and later refuse to fetch it unless told to. Connect over TLS (`ssl`),
+  pass the key (`serverPublicKey`), or, for a local server, `allowPublicKeyRetrieval: true` (or
+  `?allowPublicKeyRetrieval=true` in the URL).
 - **Options:** the same as Postgres.
 - **Provisioning:** the same layout as Postgres, with `longtext` for JSON columns.
   - DDL is not transactional on MySQL. A migration's phases each commit on their own, and an
@@ -124,7 +128,8 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
     backend then puts back what it had written when a persist fails.
   - `uniquePreCheck`: check unique keys before writing, for a friendlier error.
   - `decimal128`: the driver's class, needed for `decimal()` fields.
-- **Provisioning:** one collection per model, keyed by `uuid`, with an index per declared index. A
+- **Provisioning:** one collection per model, keyed by `uuid` under a unique sparse index (`uuid_1`), with an
+  index per declared index. A
   unique index takes a partial filter on the field's type, so records without the field don't collide.
   To use an existing collection keyed by ObjectId, see `objectIdIdentity`.
 - **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation
