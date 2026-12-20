@@ -21,7 +21,7 @@ the applications that need it; effort assumes tests on every engine. The build o
 | Hashing in value expressions (`md5`): IndexedDB and the in-memory reference have no synchronous hash, and Mongo has none. `substr`, `strLen` and `replaceAll` are built. | 1 | 2–3 days. |
 | Dotted-path updates inside `embedded()` values: a dotted `patch` key is a literal top-level key everywhere except Mongo. Patch the whole value instead. | 1 | 2–4 days. |
 | Conditional insert (insert only if another row exists). | 1 | 2–4 days. |
-| Unicode and accent-insensitive text matching (ASCII only today). | 5 | 1–2 days in memory; 1–2 weeks pushed down. |
+| Unicode and accent-insensitive matching pushed down: `fold()` and `{ fold: true }` are built, but run in memory over the rows the rest of the filter reads (an index needs a stored folded copy, e.g. a computed column). | 5 | 1–2 weeks. |
 | Full-text search with ranking (use `orm.raw` per engine today). | 4 | 2–4 weeks for a portable `textSearch()`. |
 
 ## Expressible today

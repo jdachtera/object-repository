@@ -32,7 +32,7 @@ export function parse(node: ExpressionNode): Expression {
     case "size":
       return new Size(node.property, node.length);
     case "textmatch":
-      return new TextMatch(node.property, node.value, node.mode, node.caseInsensitive);
+      return new TextMatch(node.property, node.value, node.mode, node.caseInsensitive, node.fold === true);
     case "expr":
       return new Expr(parseValue(node.left), node.comparator, parseValue(node.right));
     case "any":

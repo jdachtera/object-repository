@@ -8,6 +8,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `fold(value)` and `{ fold: true }` on `includesText`/`startsWith`/`endsWith`: Unicode- and
+  accent-insensitive matching (NFKD, combining marks dropped, lowercased), on every engine. It runs in
+  memory over the rows the rest of the filter narrows to in the store. Mongo now answers a condition
+  it can't compute that way too, instead of failing.
 - Text aggregates: `minText`/`maxText` (the least and greatest text in code-point order, or `null`) and
   `collect` (a group's distinct text, number and boolean values, in a fixed order), on every engine.
 - `topPerGroup(n, { partitionBy })`: the first `n` records of each group in the collection's order,

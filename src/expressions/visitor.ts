@@ -32,7 +32,7 @@ export interface ExpressionVisitor<R> {
   /** Array-length predicate — the value at `property` is an array of exactly `length` elements. */
   size(property: string, length: number): R;
   /** String prefix/suffix/substring match (ASCII-only case folding when `caseInsensitive`). */
-  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean): R;
+  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): R;
   and(expressions: readonly Expression[]): R;
   or(expressions: readonly Expression[]): R;
   not(expression: Expression): R;

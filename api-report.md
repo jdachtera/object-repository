@@ -216,7 +216,7 @@ interface Expression
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
+type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; fold?: true; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
 interface ExpressionVisitor
   all() => R
   compare(property: string, comparator: Comparator, value: JsonValue) => R
@@ -229,7 +229,7 @@ interface ExpressionVisitor
   exists(property: string, shouldExist: boolean) => R
   isNull(property: string, negated: boolean) => R
   size(property: string, length: number) => R
-  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean) => R
+  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean | undefined) => R
   and(expressions: readonly Expression[]) => R
   or(expressions: readonly Expression[]) => R
   not(expression: Expression) => R
@@ -717,11 +717,12 @@ interface SyncTarget
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
 class TextMatch
-  new(property: string, value: string, mode: TextMode, caseInsensitive: boolean) => TextMatch
+  new(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean) => TextMatch
   readonly property: string
   readonly value: string
   readonly mode: TextMode
   readonly caseInsensitive: boolean
+  readonly fold: boolean
   match(record: JsonObject) => boolean
   serialize() => ExpressionNode
   hash() => string
@@ -875,6 +876,8 @@ const existsIn: (model: string, on: Record<string, string>, where?: Expression) 
 const field: (path: string) => ValueExpr
 function float<S extends StandardSchemaV1<unknown, number>>(options: NumberOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, number>
 function float(options?: NumberOptions | undefined) => ScalarProperty<number, number>
+const fold: (operand: ValueInput) => ValueExpr
+function foldText(value: string) => string
 function generateUuid() => string
 function getPath(record: JsonObject, path: string) => JsonValue | undefined
 const gt: (left: string | ValueExpr, right: ValueInput) => Expression
@@ -1327,10 +1330,10 @@ class MongoBackend
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: MongoRawQuery, _ctx: Context) => Promise<R[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
-  aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
+  aggregate(plan: AggregatePlan, ctx: Context) => Promise<AggregateResultRow[]>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, _ctx: Context) => Promise<void>
   lowerMigrationOp(op: MigrationOp, _ctx: Context) => Promise<{ rows: number; } | null>
-  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context) => Promise<number>
+  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
   upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context) => Promise<void>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context) => void
@@ -2343,7 +2346,7 @@ interface Expression
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
-type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
+type ExpressionNode = { type: "all"; } | { type: "compare"; property: string; comparator: Comparator; value: JsonValue; } | { type: "in"; property: string; values: JsonValue[]; } | { type: "nin"; property: string; values: JsonValue[]; } | { type: "contains"; property: string; value: JsonValue; } | { type: "between"; property: string; lowerEnd: JsonValue; upperEnd: JsonValue; } | { type: "exists"; property: string; shouldExist: boolean; } | { type: "isNull"; property: string; negated: boolean; } | { type: "size"; property: string; length: number; } | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; fold?: true; } | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode; } | { type: "any"; property: string; predicate: ExpressionNode; } | { type: "not"; expression: ExpressionNode; } | { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; } | { type: "and"; expressions: ExpressionNode[]; } | { type: "or"; expressions: ExpressionNode[]; }
 interface ExpressionVisitor
   all() => R
   compare(property: string, comparator: Comparator, value: JsonValue) => R
@@ -2356,7 +2359,7 @@ interface ExpressionVisitor
   exists(property: string, shouldExist: boolean) => R
   isNull(property: string, negated: boolean) => R
   size(property: string, length: number) => R
-  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean) => R
+  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean | undefined) => R
   and(expressions: readonly Expression[]) => R
   or(expressions: readonly Expression[]) => R
   not(expression: Expression) => R
@@ -2861,11 +2864,12 @@ interface SyncTarget
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
 class TextMatch
-  new(property: string, value: string, mode: TextMode, caseInsensitive: boolean) => TextMatch
+  new(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean) => TextMatch
   readonly property: string
   readonly value: string
   readonly mode: TextMode
   readonly caseInsensitive: boolean
+  readonly fold: boolean
   match(record: JsonObject) => boolean
   serialize() => ExpressionNode
   hash() => string
@@ -3001,6 +3005,8 @@ const existsIn: (model: string, on: Record<string, string>, where?: Expression) 
 const field: (path: string) => ValueExpr
 function float<S extends StandardSchemaV1<unknown, number>>(options: NumberOptions & { schema: S; }) => ScalarProperty<InferOutput<S>, number>
 function float(options?: NumberOptions | undefined) => ScalarProperty<number, number>
+const fold: (operand: ValueInput) => ValueExpr
+function foldText(value: string) => string
 function generateUuid() => string
 function getPath(record: JsonObject, path: string) => JsonValue | undefined
 const gt: (left: string | ValueExpr, right: ValueInput) => Expression

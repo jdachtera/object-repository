@@ -33,6 +33,10 @@ for application-level gaps.
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
   engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
+- **Folded text:** `fold(value)` and `includesText`/`startsWith`/`endsWith` with `{ fold: true }` drop case,
+  accents and compatibility forms across Unicode ("Zoë", "ZOE" and "Ｚｏｅ" all match "zoe"). No engine
+  computes that alike, so the folded condition runs in memory over the rows the rest of the filter reads
+  in the store, on every engine; `onScan` reports it on SQL.
 - **String functions:** `strLen`, `substr(value, start, count?)` and `replaceAll(value, find, replacement)`,
   counting and cutting in code points (an emoji is one character, as `char_length` and `$strLenCP`
   count) and matching exactly. Anything but text is null. Usable wherever a value expression is, and

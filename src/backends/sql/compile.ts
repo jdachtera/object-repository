@@ -138,7 +138,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "isNull":
       return compileIsNull(node.property, node.negated, d, columns);
     case "textmatch":
-      return compileTextMatch(node, d, columns);
+      return node.fold ? null : compileTextMatch(node, d, columns); // `fold`: in memory
     case "expr":
       // A comparison against a number near the float range's end (`Repository.rangeGuard`'s
       // `x * 10 <= 1.79e308`) is computed in memory: the database overflows on such arithmetic and

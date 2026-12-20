@@ -30,7 +30,8 @@ export type ExpressionNode =
   // insensitivity is ASCII-only by design, so every engine agrees exactly — in memory (ASCII-lower),
   // SQL (`instr`/`substr` over `lower()`, which is ASCII in stock SQLite), and Mongo (an ASCII
   // character-class regex, not Unicode `$options:"i"`). Full Unicode/diacritic folding is a raw escape.
-  | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean }
+  // `fold`: both sides compared as `fold()` makes them (Unicode, accents and case dropped).
+  | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; fold?: true }
   // A comparison between two *computed* value expressions (ARCHITECTURE.md §11), e.g.
   // `price * qty > 100`. Compiles to Mongo `$expr` / SQL arithmetic, or evaluates in memory.
   | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode }
@@ -102,7 +103,7 @@ export type ValueNode =
   | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode };
 
 /** The value functions of one operand and literal arguments (`ValueNode` `fn`). */
-export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll";
+export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll" | "fold";
 
 /**
  * A fully-described read request. Sorting and paging are first-class so they are either

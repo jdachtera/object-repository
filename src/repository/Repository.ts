@@ -1260,6 +1260,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private nativePatchable(ops: Record<string, PatchOp>): boolean {
     return Object.entries(ops).every(([name, op]) => {
       if (op.kind !== "setExpr" && op.kind !== "inc" && op.kind !== "mul") return true;
+      // `fold` has no store operator that computes it alike: computed here and written as a value.
+      if (op.kind === "setExpr" && JSON.stringify(op.value).includes('"fn":"fold"')) return false;
       const property = this.properties[name] as AnyProperty | undefined;
       // An undeclared key (a dotted path, say) is the reference's own to write, as a literal top-level
       // property: a native patch would set the nested path, and store a comparison as 1 on SQLite.

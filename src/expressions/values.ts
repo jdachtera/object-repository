@@ -1,7 +1,7 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { compareJson } from "./nodes.ts";
+import { compareJson, foldText } from "./nodes.ts";
 import { getPath } from "./path.ts";
 import { bigintKey } from "../core/bigint.ts";
 
@@ -123,6 +123,8 @@ export function applyFn(name: ValueFn, value: JsonValue | undefined, args: reado
   switch (name) {
     case "length":
       return typeof value === "string" ? [...value].length : null;
+    case "fold":
+      return typeof value === "string" ? foldText(value) : null;
     case "substr": {
       if (typeof value !== "string") return null;
       const [start, count] = args as [number, number | undefined];
@@ -494,6 +496,15 @@ export const upper = (operand: ValueInput): ValueExpr => new Fn("upper", toValue
 export const toNumber = (operand: ValueInput): ValueExpr => new Fn("toNumber", toValueExpr(operand));
 /** `toNumber`, truncated toward zero: `toInt("-2.7")` is -2. */
 export const toInt = (operand: ValueInput): ValueExpr => new Fn("toInt", toValueExpr(operand));
+/**
+ * Text with case, accents and compatibility forms dropped, for matching as people read it —
+ * `eq(fold(field("name")), fold("Zoe"))` finds "Zoë", "ZOE" and "Ｚｏｅ". Unicode-wide (NFKD, combining
+ * marks removed, then lowercased), unlike the ASCII-only `lower`. No engine computes this alike, so a
+ * filter, sort or group key over it runs in memory over the rows the rest of the query reads; the
+ * other conditions still narrow those rows in the store. Anything but text is null.
+ */
+export const fold = (operand: ValueInput): ValueExpr => new Fn("fold", toValueExpr(operand));
+
 /** The number of characters (code points) in text — `strLen(field("title"))`; anything but text is null. */
 export const strLen = (operand: ValueInput): ValueExpr => new Fn("length", toValueExpr(operand));
 /**
