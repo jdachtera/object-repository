@@ -99,10 +99,10 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Docs
 
-- [ ] **Guides (M, in part).** [backends.md](backends.md) covers each backend: driver, options,
-      provisioning, limits. Left: hosting the API reference (`pnpm docs:api` builds it into `docs/api`).
-      A Pages job or a `jsr publish` step in the release workflow would do it; both are CI changes, so
-      they wait.
+- [x] **Guides (M).** [backends.md](backends.md) covers each backend: driver, options, provisioning,
+      limits. The API reference is hosted on JSR, which builds it from each release that `release.yml`
+      publishes there: <https://jsr.io/@jdachtera/object-repository/doc>. `pnpm docs:api` builds the
+      same reference locally as Markdown in `docs/api`.
 
 ## Already strong (keep the edge)
 
