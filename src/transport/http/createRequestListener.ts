@@ -92,10 +92,23 @@ export function createRequestListener(
               "cache-control": "no-cache",
               connection: "keep-alive"
             });
-            res.write(":ok\n\n"); // comment frame so the client knows the stream is open
-            const unsubscribe = subscribe((event) => {
-              res.write(`data: ${JSON.stringify(event)}\n\n`);
-            }, ctx);
+            // Comment frame so the client knows the stream is open: `:resumed` when it continues the
+            // subscription whose last event the client names (`Last-Event-ID`), with nothing missed.
+            const lastId = req.headers["last-event-id"];
+            const frames: string[] = [];
+            let open = false;
+            const unsubscribe = subscribe(
+              (event, id) => {
+                const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
+                if (open) res.write(frame);
+                else frames.push(frame); // a resume replays before `subscribe` returns
+              },
+              ctx,
+              typeof lastId === "string" && lastId ? lastId : undefined
+            );
+            res.write(unsubscribe.resumed ? ":resumed\n\n" : ":ok\n\n");
+            for (const frame of frames) res.write(frame);
+            open = true;
             req.on("close", unsubscribe);
           },
           () => unauthorized(res)

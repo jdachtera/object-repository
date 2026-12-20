@@ -1,7 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
-import { errorFrame, eventFrame, replyToFrame, subscribeMessage } from "./frames.ts";
+import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
 interface SocketLike {
@@ -58,24 +58,38 @@ export function attachWebSocketServer(
     // schema advertisement, else from a `subscribe` message carrying one it accepts. Every such message
     // is judged afresh, so a client that goes on to advertise a version the server refuses loses the
     // feed, just as its requests are refused.
-    const admit = (schema: WireRequest["schema"], resolved: Context): WireError | null => {
+    let resumed = false;
+    const admit = (schema: WireRequest["schema"], resolved: Context, resume?: string): WireError | null => {
       const refusal = adapter.admitSubscriber?.(schema) ?? null;
       if (refusal) {
         unsubscribe?.();
         unsubscribe = null;
         return refusal;
       }
-      unsubscribe ??=
-        adapter.subscribe?.((event: unknown) => {
-          socket.send(eventFrame(event));
-        }, resolved) ?? null;
+      // A resume replaces the feed this connection started with: the events it delivered meanwhile are
+      // delivered again by the resumed one, which the client's listeners take as they take any event.
+      if (resume) {
+        unsubscribe?.();
+        unsubscribe = null;
+      }
+      if (!unsubscribe && adapter.subscribe) {
+        const subscription = adapter.subscribe(
+          (event: unknown, id?: string) => {
+            socket.send(eventFrame(event, id));
+          },
+          resolved,
+          resume
+        );
+        resumed = !!subscription.resumed;
+        unsubscribe = subscription;
+      }
       return null;
     };
     const receive = (data: string, resolved: Context): void => {
       const subscribe = subscribeMessage(data);
       if (subscribe) {
-        const error = admit(subscribe.schema, resolved);
-        if (error) socket.send(errorFrame(error));
+        const error = admit(subscribe.schema, resolved, subscribe.resume);
+        socket.send(error ? errorFrame(error) : subscribedFrame(!!subscribe.resume && resumed));
         return;
       }
       // Never let a malformed frame or a failed send become an unhandled rejection. Contain it.

@@ -46,6 +46,8 @@ interface ResponseMessage {
 interface EventMessage {
   type: "event";
   event: unknown;
+  /** The event's position in the subscription, sent back as `resume` after a reconnect. */
+  id?: string;
 }
 
 /**
@@ -115,11 +117,28 @@ export class WebSocketTransport implements Transport {
   }
 
   private sendSubscribe(socket: WebSocketLike): void {
-    if (this.feedSchema) socket.send(JSON.stringify({ type: "subscribe", schema: this.feedSchema }));
+    // `resume`: the last event delivered, so a server that kept the subscription replays what was missed.
+    if (!this.feedSchema && !this.lastEventId) return;
+    socket.send(JSON.stringify({ type: "subscribe", schema: this.feedSchema, ...(this.lastEventId ? { resume: this.lastEventId } : {}) }));
+  }
+
+  /** The id of the last change event delivered (`resume`). */
+  private lastEventId: string | undefined;
+  /** After a reconnect that asked to resume: `onReconnect` waits for the server's answer (or its absence). */
+  private awaitingResume: ReturnType<typeof setTimeout> | null = null;
+
+  private reconnected(): void {
+    try {
+      this.options.onReconnect?.();
+    } catch {
+      // the app's callback must not break the connection
+    }
   }
 
   close(): void {
     this.closed = true;
+    if (this.awaitingResume) clearTimeout(this.awaitingResume);
+    this.awaitingResume = null;
     this.cancelReconnect();
     this.stopHeartbeat();
     this.socket?.close();
@@ -245,14 +264,20 @@ export class WebSocketTransport implements Transport {
       this.socket = socket;
       this.reconnectDelay = 0;
       this.startHeartbeat(socket);
+      const resuming = !!this.lastEventId;
       if (this.listeners.size > 0) this.sendSubscribe(socket);
       if (this.lostFeed && this.listeners.size > 0) {
         this.lostFeed = false;
-        try {
-          this.options.onReconnect?.();
-        } catch {
-          // the app's callback must not break the connection
-        }
+        // Asked to resume: the server's `subscribed` answer says whether anything was missed. A server
+        // that doesn't answer (an older one) can't have resumed: the app refetches as before.
+        if (resuming) {
+          if (this.awaitingResume) clearTimeout(this.awaitingResume);
+          this.awaitingResume = setTimeout(() => {
+            this.awaitingResume = null;
+            this.reconnected();
+          }, 3_000);
+          (this.awaitingResume as { unref?: () => void }).unref?.();
+        } else this.reconnected();
       }
       resolve(socket);
     };
@@ -296,6 +321,11 @@ export class WebSocketTransport implements Transport {
       }
     } else if (message.type === "event") {
       for (const listener of this.listeners) listener(message.event);
+      if (message.id) this.lastEventId = message.id;
+    } else if ((message as { type?: string }).type === "subscribed" && this.awaitingResume) {
+      clearTimeout(this.awaitingResume);
+      this.awaitingResume = null;
+      if (!(message as { resumed?: boolean }).resumed) this.reconnected();
     }
   }
 }

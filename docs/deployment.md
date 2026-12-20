@@ -141,8 +141,12 @@ See [MIGRATIONS.md](MIGRATIONS.md).
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.
-- **Clients.** Both transports reopen a dropped change feed with backoff; `onReconnect` is where a
-  client refetches what changed while it was down (missed changes aren't replayed).
+- **Clients.** Both transports reopen a dropped change feed with backoff, and resume it: the adapter
+  keeps a dropped subscriber's session (30 s and its last 500 events by default, `feedResume`), so a
+  reconnect within that gets the events it missed — filtered by its own read policy, for the same
+  identity only — and no `onReconnect`. Later, or past those events, the feed starts over and
+  `onReconnect` is where the client refetches. Sessions live in the process: behind a load balancer, a
+  reconnect that lands on another process starts over.
 - **Several server processes.** Caches read through to Postgres, MySQL and Mongo by default, so a
   write by one process is seen by the others. A `BackendSyncTarget` assigns its change sequence in one
   process: run one sync hub, or see [sync.md](sync.md).

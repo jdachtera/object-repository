@@ -28,6 +28,7 @@ import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
 import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
+import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
 export interface ModelSource {
@@ -74,6 +75,12 @@ export interface BackendAdapterOptions {
    * told about in full (validation, unique keys, the access policy, schema checks) don't come here.
    */
   onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
+  /**
+   * Let a client whose change feed dropped resume it without a gap (default: on, for 30 s and the last
+   * 500 events of each subscriber; `false` turns it off). The events a dropped subscriber misses are
+   * kept for it as its own context sees them, so the read policy applies to the replay too.
+   */
+  feedResume?: FeedResumeOptions | false;
 }
 
 const DEFAULT_MAX_ROWS = 10_000;
@@ -98,9 +105,20 @@ export class BackendAdapter implements TransportAdapter {
   /** The server's models, when writes are validated against them. */
   private readonly models?: ModelSource;
   private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
+  /** The change-feed sessions a dropped subscriber can resume (`feedResume`). */
+  private readonly feeds?: FeedSessions;
 
   constructor(options: BackendAdapterOptions) {
     this.backend = options.backend;
+    if (options.feedResume !== false) {
+      this.feeds = new FeedSessions(
+        (listener, ctx) =>
+          this.backend.changes((event) => {
+            if (this.modelAllowed(event.model)) listener(event);
+          }, ctx),
+        options.feedResume ?? {}
+      );
+    }
     this.schemaFingerprint = options.fingerprint;
     this.commands = options.commands;
     this.schema = options.schema;
@@ -503,10 +521,16 @@ export class BackendAdapter implements TransportAdapter {
     return refusal && !refusal.compatible ? { code: refusal.code, message: refusal.message } : null;
   }
 
-  subscribe(onEvent: (event: ChangeEvent) => void, ctx: Context): Unsubscribe {
+  subscribe(onEvent: (event: ChangeEvent, id?: string) => void, ctx: Context, resume?: string): FeedSubscription {
+    if (this.feeds) return this.feeds.subscribe(onEvent, ctx, resume);
     return this.backend.changes((event) => {
       if (this.modelAllowed(event.model)) onEvent(event);
     }, ctx);
+  }
+
+  /** Stop the change-feed sessions kept for subscribers to resume. */
+  close(): void {
+    this.feeds?.close();
   }
 }
 

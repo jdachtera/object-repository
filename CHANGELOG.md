@@ -8,6 +8,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- Change-feed resume: a `BackendAdapter` keeps a dropped subscriber's session for a while
+  (`feedResume`, default 30 s and the last 500 events), and a reconnect that names the last event it got
+  (`Last-Event-ID` over SSE, `resume` over a WebSocket, both sent by the library's transports) receives
+  what it missed, through its own read policy, without `onReconnect`. Every event carries its id; a
+  WebSocket `subscribe` is answered with `{ type: "subscribed", resumed }`.
 - `fold(value)` and `{ fold: true }` on `includesText`/`startsWith`/`endsWith`: Unicode- and
   accent-insensitive matching (NFKD, combining marks dropped, lowercased), on every engine. It runs in
   memory over the rows the rest of the filter narrows to in the store. Mongo now answers a condition

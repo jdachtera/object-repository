@@ -116,14 +116,29 @@ function changeStream(
         controller.close();
         return;
       }
-      controller.enqueue(encoder.encode(":ok\n\n"));
-      unsubscribe = subscribe((event) => {
+      // `:resumed` when the subscription continues the one whose last event the client names.
+      const frames: string[] = [];
+      let open = false;
+      const send = (frame: string) => {
         try {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          controller.enqueue(encoder.encode(frame));
         } catch {
           stop(); // the stream is already closed: the client is gone
         }
-      }, ctx);
+      };
+      const subscription = subscribe(
+        (event, id) => {
+          const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
+          if (open) send(frame);
+          else frames.push(frame); // a resume replays before `subscribe` returns
+        },
+        ctx,
+        request.headers.get("last-event-id") || undefined
+      );
+      unsubscribe = subscription;
+      send(subscription.resumed ? ":resumed\n\n" : ":ok\n\n");
+      for (const frame of frames) send(frame);
+      open = true;
       signal.addEventListener(
         "abort",
         () => {
