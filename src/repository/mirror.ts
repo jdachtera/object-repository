@@ -96,6 +96,8 @@ export function substituteValue(value: ValueNode, mirrors: Mirrors): ValueNode {
 function rewrite(node: unknown, mirrors: Mirrors): unknown {
   if (mirrors.size === 0 || !isNode(node)) return node;
   const source = node as Record<string, unknown>;
+  // A pushed-down semi-join names the other model's fields, already in their stored names.
+  if (source.type === "related") return node;
   const out: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(source)) {

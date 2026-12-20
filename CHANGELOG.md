@@ -8,6 +8,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- An uncorrelated `existsIn` / `notExistsIn` over two columns runs as `EXISTS (…)` inside the list's or
+  count's statement on Postgres, MySQL and SQLite, instead of reading the other model and sending an
+  `IN` list. A backend offers it with `compilesRelated` (`RelatedPushdownBackend`); `PolicyBackend`
+  doesn't, so behind a read rule the other model is still read through the rule.
+- `pnpm bench` times sync too: push, pull and a round trip of edits, each engine as the server's store.
 - [docs/backends.md](docs/backends.md): a guide per backend (driver, options, provisioning, limits).
   `pnpm bench` times the common operations on each engine it can reach, locally.
 - `join(other, { thisField: otherField }, { left })` returns `[record, other]` pairs (`null` on the
@@ -212,6 +217,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- `BackendSyncTarget.push` read the stored latest change of each record with its own query; it reads
+  them in one query per model now. Pushes run 3–10 times faster on the server engines.
 - Mongo: the `uuid` key had no index, so every write, `get` and delete by key read the whole
   collection (a batched persist of n records made n collection scans). Provisioning now builds a unique,
   sparse `uuid_1` index; inserts on the benchmark run about five times faster. An `_id` key needs none.

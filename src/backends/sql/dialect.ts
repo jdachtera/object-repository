@@ -10,6 +10,7 @@
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -145,6 +146,12 @@ export interface SqlDialect {
    * of `length` elements; `contains` — the value is an array with an element equal to a JSON scalar,
    * type-exactly (1 is not `true`, nor `"1"`). `column` is already quoted; `path` segments are identifiers.
    */
+  /**
+   * A semi-join `related` node as an `EXISTS (…)` over the other model's table, or `null` where it
+   * can't be one. Set by the backend for one read (it knows the other model's columns), never by a
+   * dialect itself: a filter compiled without it falls back to the repository's two reads.
+   */
+  related?(node: Extract<ExpressionNode, { type: "related" }>): { sql: string; params: JsonValue[] } | null;
   json?: {
     has(column: string, path: readonly string[]): string;
     size(column: string, length: number): string;

@@ -52,6 +52,9 @@ for application-level gaps.
   (the distinct text, number and boolean values, in a fixed order). `minText`/`maxText` over a text
   column push down as `MIN`/`MAX` on SQL and `$min`/`$max` on Mongo; `collect` is `$addToSet` on Mongo
   and reduced in memory on SQL.
+- **Semi-joins in the store:** an `existsIn` / `notExistsIn` without `outer(…)`, keyed on two columns of one
+  type (or the uuid and a text column), is `EXISTS (…)` in the same statement on Postgres, MySQL and SQLite,
+  for a list or a count. Elsewhere, behind a `PolicyBackend`, and on pg-mem, the other model is read first.
 - **Joins returning both sides:** `users.all().join(orders.all(), { uuid: "buyer" }, { left: true })`
   gives `[user, order | null]` pairs: one read of each side (the other in batches of keys), each
   through its own repository.

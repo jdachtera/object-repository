@@ -797,7 +797,7 @@ export class SqlBackend
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan);
+    const dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
@@ -809,6 +809,52 @@ export class SqlBackend
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
     // plan in memory over it (filter + order + paging).
     return this.project(scan(await this.scanRows(plan.model, plan.where, dialect, cols), plan), plan.project);
+  }
+
+  /**
+   * Whether `plan` runs whole in one statement, its semi-joins (`related`) as `EXISTS`
+   * (`RelatedPushdownBackend`): the filter, and for a list the order, compile, each semi-join
+   * included. Asked by the repository before it sends a `related` node, so a plan holding one never
+   * reaches the scan fallback, which can't evaluate it.
+   */
+  async compilesRelated(plan: QueryPlan, kind: "query" | "count"): Promise<boolean> {
+    const models = new Set<string>([plan.model]);
+    collectRelatedModels(plan.where, models);
+    await Promise.all([...models].map((model) => this.ensure(model)));
+    if (![...models].every((model) => this.schemas.has(model))) return false;
+    // pg-mem (the Postgres engine without collations) resolves no outer column in a subquery.
+    if (this.dialect.collation && (await this.alterDialect()) !== this.dialect) return false;
+    const dialect = this.withRelated(await this.readDialect(plan), plan.model);
+    const cols = this.columnTypes(plan.model);
+    if (!compileWhere(plan.where, dialect, cols)) return false;
+    return kind === "count" || compileOrder(plan.order, dialect, cols) !== null;
+  }
+
+  /**
+   * `dialect` with semi-joins from `outer`'s table: `EXISTS (SELECT 1 FROM other AS __r WHERE
+   * __r.remote = outer.local AND …)`. The two key fields must be columns of one comparable type (or the
+   * uuid and a text column), not arrays or JSON, so `=` is the reference's equality; anything else is
+   * `null`, and the repository reads the other model instead. The other model's filter compiles over its
+   * own columns, its unqualified names resolving to `__r`; a semi-join inside it is not pushed.
+   */
+  private withRelated(dialect: SqlDialect, outer: string): SqlDialect {
+    if (!this.schemas.has(outer)) return dialect;
+    return {
+      ...dialect,
+      related: (node) => {
+        if (!this.schemas.has(node.model)) return null;
+        const outerCols = this.columnTypes(outer);
+        const innerCols = this.columnTypes(node.model);
+        if (!joinable(keyType(outerCols, node.local), keyType(innerCols, node.remote))) return null;
+        const inner = compileWhere(node.where, { ...dialect, related: undefined }, innerCols);
+        if (!inner) return null;
+        const alias = dialect.column("__r");
+        const sql =
+          `EXISTS (SELECT 1 FROM ${dialect.ref(node.model)} ${alias} WHERE ${alias}.${dialect.column(node.remote)} = ` +
+          `${dialect.ref(outer)}.${dialect.column(node.local)} AND ${inner.sql})`;
+        return { sql, params: inner.params };
+      }
+    };
   }
 
   /**
@@ -836,7 +882,7 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan);
+    const dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
       const sql = dialect.finalize(`SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
@@ -2179,6 +2225,25 @@ const BITWISE = /"type":"arith","op":"[&|^]"/;
 
 /** A serialized plan with a JSON test (`exists`/`size`/`contains`). */
 const JSON_TEST = /"type":"(exists|size|contains)"/;
+
+/** The models the semi-joins of `node` read. */
+function collectRelatedModels(node: ExpressionNode, into: Set<string>): void {
+  if (node.type === "related") into.add(node.model);
+  else if (node.type === "and" || node.type === "or") for (const child of node.expressions) collectRelatedModels(child, into);
+  else if (node.type === "not") collectRelatedModels(node.expression, into);
+}
+
+/** The stored type of a join key: the uuid's is text; `undefined` for a field without a column. */
+function keyType(columns: ReadonlyMap<string, string>, field: string): string | undefined {
+  return field === "uuid" ? "text" : columns.get(field);
+}
+
+/** Column types whose SQL `=` is the reference's equality, and so may key a pushed-down semi-join. */
+const JOIN_KEY_TYPES = new Set(["text", "integer", "bigint", "float", "date", "boolean"]);
+
+function joinable(a: string | undefined, b: string | undefined): boolean {
+  return a !== undefined && a === b && JOIN_KEY_TYPES.has(a);
+}
 
 function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

@@ -58,6 +58,7 @@ export type {
   LeasingBackend,
   MigrationLoweringBackend,
   MigrationTargeting,
+  RelatedPushdownBackend,
   ChangeEvent,
   ChangeListener,
   Unsubscribe
@@ -67,6 +68,7 @@ export {
   isProvisionWarning,
   isSchemaAware,
   isCounting,
+  isRelatedPushdown,
   isAggregating,
   isWindowing,
   isPatching,

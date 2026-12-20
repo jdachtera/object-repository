@@ -147,6 +147,8 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
       return compileComparison(node.comparator, node.left, node.right, d, columns);
     case "exists":
       return compileExists(node.property, node.shouldExist, d, columns);
+    case "related":
+      return d.related ? d.related(node) : null;
     case "size":
     case "contains": {
       if (!d.json || !TOP.test(node.property) || columns?.get(node.property) !== "array") return null;

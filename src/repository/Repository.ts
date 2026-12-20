@@ -1,5 +1,5 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isUpserting, isWindowing } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isRelatedPushdown, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
@@ -1471,6 +1471,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return this.execute(substitutePlan({ ...resolved, where: pre.node }, this.mirrors));
     }
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    const pushed = await this.pushedPlan(plan, "query");
+    if (pushed) return this.execute(pushed); // relational: not result-cached
     const pre = await this.preprocessWhere(plan.where);
     if (pre.rewritten) {
       return this.execute(substitutePlan({ ...plan, where: pre.node }, this.mirrors)); // relational: not result-cached
@@ -1496,11 +1498,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async runQueryUuids(plan: QueryPlan, options?: ReadOptions): Promise<Uuid[]> {
     this.guardOrder(plan.order);
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) };
-    return this.backend.queryUuids(await this.effectivePlan(plan), this.ctx);
+    return this.backend.queryUuids((await this.pushedPlan(plan, "query")) ?? (await this.effectivePlan(plan)), this.ctx);
   }
 
   async runCount(plan: QueryPlan, options?: ReadOptions): Promise<number> {
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    if (isCounting(this.backend)) {
+      const pushed = await this.pushedPlan(plan, "count");
+      if (pushed) return this.backend.count(pushed, this.ctx);
+    }
     const effective = await this.effectivePlan(plan);
     if (isCounting(this.backend)) return this.backend.count(effective, this.ctx);
     return (await this.backend.query(effective, this.ctx)).length; // fallback: count without hydrating
@@ -1753,7 +1759,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   private async preprocessWhere(
-    node: ExpressionNode
+    node: ExpressionNode,
+    /** Keep each uncorrelated semi-join as a `related` node over stored fields (`pushedPlan`), not resolved. */
+    keepRelated = false
   ): Promise<{ node: ExpressionNode; rewritten: boolean }> {
     // Every read that substitutes window names passes through here: wait until this process knows
     // which windows are still open.
@@ -1846,17 +1854,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
       case "and":
       case "or": {
-        const children = await Promise.all(node.expressions.map((child) => this.preprocessWhere(child)));
+        const children = await Promise.all(node.expressions.map((child) => this.preprocessWhere(child, keepRelated)));
         if (!children.some((child) => child.rewritten)) return { node, rewritten: false };
         return { node: { type: node.type, expressions: children.map((child) => child.node) }, rewritten: true };
       }
-      case "related":
+      case "related": {
+        if (keepRelated && !readsOuter(node.where)) return { node: await this.storedRelated(node), rewritten: true };
         // A semi-join: this field's value among the other model's (`relatedFilter`).
         return { node: await this.relatedFilter(node, false), rewritten: true };
+      }
       case "not": {
         // The anti-join: `nin`, which a record without the field matches (no record names a missing value).
-        if (node.expression.type === "related") return { node: await this.relatedFilter(node.expression, true), rewritten: true };
-        const inner = await this.preprocessWhere(node.expression);
+        // Kept, it is `NOT EXISTS`, which a record without the field matches too.
+        if (node.expression.type === "related" && !(keepRelated && !readsOuter(node.expression.where))) {
+          return { node: await this.relatedFilter(node.expression, true), rewritten: true };
+        }
+        const inner = await this.preprocessWhere(node.expression, keepRelated);
         return inner.rewritten
           ? { node: { type: "not", expression: inner.node }, rewritten: true }
           : { node, rewritten: false };
@@ -1916,6 +1929,37 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     const matched: ExpressionNode = branches.size ? { type: "or", expressions: [...branches.values()] } : { type: "in", property: "uuid", values: [] };
     return (await this.preprocessWhere(negated ? { type: "not", expression: matched } : matched)).node;
+  }
+
+  /**
+   * A semi-join as the store would run it (`RelatedPushdownBackend`): the other model's filter as its
+   * repository reads it (its soft-delete filter, renamed fields), and both key fields under their
+   * stored names. Only for the same backend; another one gets the two reads.
+   */
+  private async storedRelated(node: Extract<ExpressionNode, { type: "related" }>): Promise<ExpressionNode> {
+    const target = this.relatedTarget(node.model, node.local);
+    if (target.backend !== this.backend) return this.relatedFilter(node, false);
+    const pre = await target.preprocessWhere(node.where);
+    return {
+      type: "related",
+      model: node.model,
+      local: this.mirrors.get(node.local) ?? node.local,
+      remote: target.mirrors.get(node.remote) ?? node.remote,
+      where: substituteNode(target.liveWhere(pre.node), target.mirrors)
+    };
+  }
+
+  /**
+   * `plan` (a list's or a count's, its soft-delete filter applied) with its semi-joins left for the
+   * store to run, when the backend runs the whole of it in one query (`compilesRelated`); otherwise
+   * `null`, and the semi-joins are read here as before.
+   */
+  private async pushedPlan(plan: QueryPlan, kind: "query" | "count"): Promise<QueryPlan | null> {
+    if (!isRelatedPushdown(this.backend) || !JSON.stringify(plan.where).includes('"type":"related"')) return null;
+    const pre = await this.preprocessWhere(plan.where, true);
+    if (!JSON.stringify(pre.node).includes('"type":"related"')) return null;
+    const pushed = substitutePlan({ ...plan, where: pre.node }, this.mirrors);
+    return (await this.backend.compilesRelated(pushed, kind)) ? pushed : null;
   }
 
   /** The repository of `model`, for a join from this model's `local` field. */

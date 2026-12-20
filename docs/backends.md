@@ -153,6 +153,7 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
 ## Measuring
 
 `pnpm bench` times the common operations on each engine it can reach: inserts, `get`, filtered and
-sorted reads, keyset pages, counts, aggregates, patches and `join`. It always runs in memory and on
+sorted reads, keyset pages, counts, aggregates, patches, `join` and sync (push, pull and a round
+trip, with the engine as the server's store). It always runs in memory and on
 SQLite, and adds Postgres, MySQL and Mongo when `PG_URL`, `MYSQL_URL` or `MONGO_URL` is set. Compare
 runs on the same machine; the numbers aren't portable across machines.

@@ -403,6 +403,27 @@ export interface CountingBackend {
   count(plan: QueryPlan, ctx: Context): Promise<number>;
 }
 
+/**
+ * Optional capability: answer a semi-join (`existsIn` / `notExistsIn`, a `related` node in the plan's
+ * `where`) inside one query of the store, instead of the repository reading the other model first. The
+ * repository asks per read (`compilesRelated`) and sends the node only on a yes: the node's `where`
+ * is then the other model's filter as its repository would read it (soft-delete, renamed fields), and
+ * `local`/`remote` name stored fields.
+ *
+ * A method, not a `Capabilities` flag, on purpose: a decorator that changes what a read returns (a
+ * `PolicyBackend` filtering rows by the caller) doesn't implement it, so a semi-join through it keeps
+ * reading the other model through the whole stack, its rules applied.
+ */
+export interface RelatedPushdownBackend {
+  /** Whether `plan` (a `list` when `kind` is "query", a `count` when "count") runs whole in one query, its semi-joins included. */
+  compilesRelated(plan: QueryPlan, kind: "query" | "count"): Promise<boolean>;
+}
+
+/** Narrow a backend to the semi-join push-down interface. */
+export function isRelatedPushdown(backend: object): backend is RelatedPushdownBackend {
+  return typeof (backend as Partial<RelatedPushdownBackend>).compilesRelated === "function";
+}
+
 /** Narrow a backend to the counting interface. */
 export function isCounting(backend: object): backend is CountingBackend {
   return typeof (backend as Partial<CountingBackend>).count === "function";

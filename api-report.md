@@ -511,6 +511,8 @@ class Related
   serialize() => ExpressionNode
   hash() => string
   compile<R>() => R
+interface RelatedPushdownBackend
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
 interface RelationConfig
   model: string
   remoteProperty?: string | undefined
@@ -909,6 +911,7 @@ function isObjectRepositoryError(error: unknown) => error is ObjectRepositoryErr
 function isPatching(backend: object) => backend is PatchingBackend
 function isProvisionWarning(error: unknown) => error is ProvisionWarning
 function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Record<string, unknown>>
+function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
@@ -1053,6 +1056,7 @@ class D1Backend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -1092,6 +1096,7 @@ class SQLiteBackend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -1168,6 +1173,7 @@ class SqlBackend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -1207,6 +1213,7 @@ interface SqlDialect
   decimalHole(precision: number, scale: number) => string
   caseFold?: ((operand: string, upper: boolean, text: boolean) => string | null) | undefined
   stringFn?: ((fn: "length" | "substr" | "replaceAll" | "md5", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
+  related?: ((node: { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; }) => { sql: string; params: JsonValue[]; } | null) | undefined
   json?: { has(column: string, path: readonly string[]): string; size(column: string, length: number): string; contains(column: string, value: JsonValue): { sql: string; params: JsonValue[]; }; } | undefined
   bitwise?: boolean | undefined
   likeMatch(column: string) => string
@@ -1275,6 +1282,7 @@ class PostgresBackend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -1308,6 +1316,7 @@ class MySqlBackend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -2641,6 +2650,8 @@ class Related
   serialize() => ExpressionNode
   hash() => string
   compile<R>() => R
+interface RelatedPushdownBackend
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
 interface RelationConfig
   model: string
   remoteProperty?: string | undefined
@@ -2750,6 +2761,7 @@ class SQLiteBackend
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
+  compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
   aggregate(plan: AggregatePlan, _ctx: Context) => Promise<AggregateResultRow[]>
@@ -3055,6 +3067,7 @@ function isObjectRepositoryError(error: unknown) => error is ObjectRepositoryErr
 function isPatching(backend: object) => backend is PatchingBackend
 function isProvisionWarning(error: unknown) => error is ProvisionWarning
 function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Record<string, unknown>>
+function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
