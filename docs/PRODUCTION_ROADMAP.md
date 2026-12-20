@@ -49,8 +49,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       client resyncs from scratch.
 - [ ] **Field-level sync limits (S–M).** The version cache that tells an insert from a no-op lives for
       one session, and merges are per top-level field only.
-- [ ] **Multi-hop `liveQuery` (S).** Relation-filtered live queries follow one hop, and wake on any
-      change to either model.
 
 ### Migrations
 

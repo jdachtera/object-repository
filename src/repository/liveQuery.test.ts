@@ -194,6 +194,54 @@ describe("liveQuery", () => {
     expect((live.getSnapshot().data![0] as { ref: string }).ref).toBe("o1");
   });
 
+  it("follows a filter across two relations, and wakes only for records it can depend on", async () => {
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    const addresses = orm.define({ name: "Address", properties: { country: text() } });
+    const customers = orm.define({
+      name: "Customer",
+      properties: { name: text(), address: relationToOne<{ uuid: string; country: string }>({ model: "Address" }) }
+    });
+    const orders = orm.define({
+      name: "Order",
+      properties: { ref: text(), customer: relationToOne<{ uuid: string; name: string }>({ model: "Customer" }) }
+    });
+    const home = addresses.createInstance({ country: "GB" });
+    const other = addresses.createInstance({ country: "FR" });
+    addresses.save(home);
+    addresses.save(other);
+    await addresses.persist();
+    const ada = customers.createInstance({ name: "Ada", address: home } as never);
+    customers.save(ada);
+    await customers.persist();
+    orders.save(orders.createInstance({ ref: "o1", customer: ada } as never));
+    await orders.persist();
+
+    let runs = 0;
+    const live = liveQuery(orders.all().filter(eq("customer.address.country", "DE")), (c) => (runs++, c.list()));
+    live.subscribe(() => {});
+    await until(() => live.getSnapshot().data !== undefined);
+    expect(live.getSnapshot().data!.length).toBe(0);
+    const settled = runs;
+
+    // Two hops away: the address moving to DE wakes the orders query.
+    home.country = "DE";
+    addresses.save(home);
+    await addresses.persist();
+    await until(() => (live.getSnapshot().data?.length ?? 0) === 1);
+    const afterMove = runs;
+    expect(afterMove).toBeGreaterThan(settled);
+
+    // An address no filter value is near (FR → ES), and a customer field the filter doesn't read, wake nothing.
+    other.country = "ES";
+    addresses.save(other);
+    await addresses.persist();
+    ada.name = "Ada L.";
+    customers.save(ada);
+    await customers.persist();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(runs).toBe(afterMove);
+  });
+
   it("QueryCollection.subscribe streams rows imperatively", async () => {
     const { todos } = setup();
     const seen: string[][] = [];

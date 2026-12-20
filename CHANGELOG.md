@@ -140,6 +140,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- A live query filtered across relations follows every hop (`customer.address.country`), and a related
+  model wakes it only for a record that matches the filter's part on it before or after the write (or,
+  on the way, whose relation changed). Before, it followed one hop and woke on any change to the related
+  model. A live query doesn't re-run for a change to a related record's other fields: make that model's
+  records live too where you show them.
 - A dotted patch key under an `embedded()` field (`{ "address.city": set("Bonn") }`, `{ "stats.views":
   inc(1) }`) patches inside the field's value on every engine, creating the objects on the way, and the
   result is held to the field's schema. Before, every engine but Mongo stored a top-level property
