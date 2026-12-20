@@ -239,7 +239,7 @@ function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | und
     case "datestring":
       return "string";
     case "fn":
-      return node.fn === "lower" || node.fn === "upper" ? "string" : "number";
+      return node.fn === "lower" || node.fn === "upper" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "fold" || node.fn === "md5" ? "string" : "number";
     case "vcompare":
     case "vand":
     case "vor":

@@ -138,7 +138,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "isNull":
       return compileIsNull(node.property, node.negated, d, columns);
     case "textmatch":
-      return compileTextMatch(node, d, columns);
+      return node.fold ? null : compileTextMatch(node, d, columns); // `fold`: in memory
     case "expr":
       // A comparison against a number near the float range's end (`Repository.rangeGuard`'s
       // `x * 10 <= 1.79e308`) is computed in memory: the database overflows on such arithmetic and
@@ -465,6 +465,14 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     case "fn": {
       const operand = value(node.operand);
       if (!operand) return null;
+      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
+        if (!textOperand(node.operand, columns)) return null;
+        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
+        if (!compiled) return null;
+        // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
+        const uses = compiled.sql.split(operand.sql).length - 1;
+        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+      }
       if (node.fn === "lower" || node.fn === "upper") {
         const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
         if (!sql) return null;
@@ -496,7 +504,7 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
     case "datestring":
       return true;
     case "fn":
-      return node.fn === "lower" || node.fn === "upper";
+      return node.fn === "lower" || node.fn === "upper" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5";
     case "coalesce":
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":
@@ -556,7 +564,7 @@ export interface AggregateSql {
    * absent or `undefined` is the column itself; `"values"` a group's values, summed (or averaged) with
    * the reference's compensated sum; `"ratio"` an exact `SUM` (`a<i>`) over a `COUNT` (`c<i>`).
    */
-  finish?: Array<"values" | "ratio" | undefined>;
+  finish?: Array<"values" | "ratio" | "text" | undefined>;
 }
 
 /**
@@ -662,11 +670,23 @@ export function compileAggregate(
   }
   const aggParams: JsonValue[] = [];
   const aggCols: string[] = [];
-  const finish: Array<"values" | "ratio" | undefined> = [];
+  const finish: Array<"values" | "ratio" | "text" | undefined> = [];
   for (let i = 0; i < plan.aggregates.length; i++) {
     const agg = plan.aggregates[i]!;
     if (agg.op === "count") {
       aggCols.push(`COUNT(*) AS a${i}`);
+      continue;
+    }
+    if (agg.op === "collect") return null; // a sorted set: reduced in memory
+    if (agg.op === "minText" || agg.op === "maxText") {
+      // A text column's own collation is code-point order on every engine (COLLATE "C", utf8mb4_bin,
+      // BINARY), as the reference compares; a computed value would take the server's default collation.
+      if (agg.value?.type !== "field" || columns?.get(agg.value.path) !== "text") return null;
+      const v = compileValue(agg.value, d, columns);
+      if (!v) return null;
+      aggParams.push(...v.params);
+      aggCols.push(`${agg.op === "minText" ? "MIN" : "MAX"}(${v.sql}) AS a${i}`);
+      finish[i] = "text";
       continue;
     }
     if (agg.op !== "countDistinct" && !numericOperand(agg.value!, fieldType)) return null;
@@ -694,7 +714,7 @@ export function compileAggregate(
       finish[i] = "ratio";
       continue;
     }
-    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op]}(${v.sql}), 0) AS a${i}`);
+    aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op as keyof typeof AGG]}(${v.sql}), 0) AS a${i}`);
   }
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.

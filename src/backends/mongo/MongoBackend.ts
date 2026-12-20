@@ -33,17 +33,25 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
-import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { scan } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
-import { all } from "../../expressions/builders.ts";
+import { all, inList } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
 const ALL_RECORDS: ExpressionNode = all().serialize();
+
+/**
+ * A condition or value Mongo has no operator to compute as the reference does (`fold`). Compiling one
+ * throws this, and the backend answers the query in memory over the documents the rest of its filter
+ * matches (`split`), with the reference's own evaluation.
+ */
+class NotPushable extends Error {}
 
 /** Backend-level options for `MongoBackend`. */
 export interface MongoBackendOptions {
@@ -581,6 +589,39 @@ export class MongoBackend
     return compileMongoFilter(where, this.identityFor(model), model, this.natives(model));
   }
 
+  /**
+   * `where` as the filter Mongo runs and what it leaves to memory: the conditions of a top-level `and`
+   * Mongo can't compute (`NotPushable`) become the `residual`, and the rest still narrows the read.
+   */
+  private split(model: string, where: ExpressionNode): { filter: MongoFilter; residual: ExpressionNode | null } {
+    try {
+      return { filter: this.filter(model, where), residual: null };
+    } catch (error) {
+      if (!(error instanceof NotPushable)) throw error;
+    }
+    const parts = where.type === "and" ? where.expressions : [where];
+    const pushed: ExpressionNode[] = [];
+    const rest: ExpressionNode[] = [];
+    for (const part of parts) {
+      try {
+        this.filter(model, part);
+        pushed.push(part);
+      } catch (error) {
+        if (!(error instanceof NotPushable)) throw error;
+        rest.push(part);
+      }
+    }
+    return { filter: this.filter(model, pushed.length ? { type: "and", expressions: pushed } : ALL_RECORDS), residual: rest.length === 1 ? rest[0]! : { type: "and", expressions: rest } };
+  }
+
+  /** The records a plan matches, filtered, sorted and paged in memory over what Mongo can narrow them to. */
+  private async inMemory(plan: QueryPlan, filter: MongoFilter, residual: ExpressionNode | null): Promise<JsonObject[]> {
+    const identity = this.identityFor(plan.model);
+    const natives = this.natives(plan.model);
+    const docs = await this.db.collection(plan.model).find(filter).toArray();
+    return scan(docs.map((doc) => fromStored(doc, plan.model, identity, natives)), { ...plan, where: residual ?? ALL_RECORDS });
+  }
+
   /** The model's fields stored as native numbers: `bigint()` as NumberLong, `decimal(p,s)` as Decimal128. */
   private natives(model: string): NativeFields {
     const types = this.fieldTypes.get(model);
@@ -847,9 +888,17 @@ export class MongoBackend
     if (plan.paging.end !== undefined && plan.paging.end <= plan.paging.start) return [];
     const identity = this.identityFor(plan.model);
     const options = findOptions(plan, identity);
-    const filter = this.filter(plan.model, plan.where);
-    const docs = plan.order.some((key) => key.expr || key.nulls !== undefined)
-      ? await this.db.collection(plan.model).aggregate(computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity)).toArray()
+    const { filter, residual } = this.split(plan.model, plan.where);
+    if (residual) return this.inMemory(plan, filter, residual);
+    let pipeline: unknown[] | undefined;
+    try {
+      pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined) ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity) : undefined;
+    } catch (error) {
+      if (!(error instanceof NotPushable)) throw error;
+      return this.inMemory(plan, filter, null); // a sort key Mongo can't compute
+    }
+    const docs = pipeline
+      ? await this.db.collection(plan.model).aggregate(pipeline as never).toArray()
       : await this.db.collection(plan.model).find(filter, options).toArray();
     const natives = this.natives(plan.model);
     return docs.map((doc) => fromStored(doc, plan.model, identity, natives));
@@ -897,10 +946,23 @@ export class MongoBackend
   }
 
   count(plan: QueryPlan, _ctx: Context): Promise<number> {
-    return this.db.collection(plan.model).countDocuments(this.filter(plan.model, plan.where));
+    const { filter, residual } = this.split(plan.model, plan.where);
+    if (residual) return this.inMemory({ ...plan, order: [], paging: { start: 0 } }, filter, residual).then((rows) => rows.length);
+    return this.db.collection(plan.model).countDocuments(filter);
   }
 
-  async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
+  async aggregate(plan: AggregatePlan, ctx: Context): Promise<AggregateResultRow[]> {
+    try {
+      return await this.nativeAggregate(plan);
+    } catch (error) {
+      if (!(error instanceof NotPushable)) throw error;
+      // A filter, key or value Mongo can't compute: the reference's reduction over the matching records.
+      const { filter, residual } = this.split(plan.model, plan.where);
+      return reduceAggregatePlan(plan, await this.inMemory({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, filter, residual));
+    }
+  }
+
+  private async nativeAggregate(plan: AggregatePlan): Promise<AggregateResultRow[]> {
     const values = this.valuesFor(plan.model);
     const natives = this.natives(plan.model);
     // Over a decimal() field the reference's exact reduction, on the matching documents: a Decimal128
@@ -931,6 +993,8 @@ export class MongoBackend
             const set = (result as unknown[] | undefined) ?? [];
             return [agg.name, set.filter((v) => v !== null && v !== undefined).length];
           }
+          if (agg.op === "collect") return [agg.name, collectValues(((result as unknown[] | undefined) ?? []).map((v) => (typeof v === "object" && v !== null && typeof (v as { toNumber?: unknown }).toNumber === "function" ? (v as { toNumber(): number }).toNumber() : v)))];
+          if (agg.op === "minText" || agg.op === "maxText") return [agg.name, typeof result === "string" ? result : null];
           // A sum/min/max over a bigint() field is the exact integer, as decimal digits (`AggregateResultRow`).
           if (bigintReduction(agg, natives)) return [agg.name, result === null || result === undefined ? "0" : bigintOfKey(bigintKeyOf(result)!).toString()];
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
@@ -1054,12 +1118,19 @@ export class MongoBackend
    * a conditional patch is still checked by the update itself. The keys go `KEY_CHUNK` at a time, so a
    * command stays well inside Mongo's 16 MB.
    */
-  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
-    const filter = this.filter(model, where);
+    const split = this.split(model, where);
+    if (split.residual) {
+      // Matched in memory, then patched by uuid: the part of `where` Mongo can't compute isn't re-checked
+      // in the update, so a write in between can still move a record out of it.
+      const rows = await this.inMemory({ model, where, order: [], paging: { start: 0 } }, split.filter, split.residual);
+      return rows.length ? this.patchMany(model, inList("uuid", rows.map((row) => String(row.uuid))).serialize(), ops, ctx) : 0;
+    }
+    const filter = split.filter;
     const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
@@ -1768,7 +1839,8 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   size(property: string, length: number): MongoFilter {
     return { [this.prop(property)]: { $size: length } };
   }
-  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean): MongoFilter {
+  textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
+    if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
     if (value === "") return { [this.prop(property)]: { $type: "string" } }; // empty matches any string
     // Case folding is baked into the pattern (ASCII char classes), not `$options: "i"` (Unicode) —
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
@@ -2056,7 +2128,7 @@ function pipelineUpdate(ops: Record<string, PatchOp>, values: ValueVisitor<Mongo
 
 // --- Aggregation ($group) compilation (ARCHITECTURE.md §11) ---------------------------------
 
-const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDistinct">, string> = {
+const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDistinct" | "minText" | "maxText" | "collect">, string> = {
   sum: "$sum",
   avg: "$avg",
   min: "$min",
@@ -2117,6 +2189,9 @@ function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExp
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
   if (agg.op === "countDistinct") return { $addToSet: value };
+  // Text only: Mongo's simple collation orders strings by code point, and `$min`/`$max` skip null.
+  if (agg.op === "minText" || agg.op === "maxText") return { [agg.op === "minText" ? "$min" : "$max"]: { $cond: [{ $eq: [{ $type: value }, "string"] }, value, null] } };
+  if (agg.op === "collect") return { $addToSet: value }; // ordered and filtered on the way out (`collectValues`)
   return { [AGG_ACCUMULATOR[agg.op]]: { $cond: [{ $in: [{ $type: value }, BSON_NUMBERS] }, value, null] } };
 }
 
@@ -2258,9 +2333,18 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     datestring: (format, operand, timezone) => ({
       $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
     }),
-    fn: (name, operand) => {
+    fn: (name, operand, args) => {
+      if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
       const value = operand.compile(values);
       const isString = { $eq: [{ $type: value }, "string"] };
+      // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
+      if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };
+      if (name === "substr") {
+        const start = Number(args[0]);
+        const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: value }, start] }, 0] } : Number(args[1]);
+        return { $cond: [isString, { $substrCP: [value, start, count] }, null] };
+      }
+      if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: value, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
       if (name === "lower" || name === "upper") {
         // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
         return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: value }, null] };

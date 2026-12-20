@@ -347,6 +347,11 @@ export class Size implements Expression {
   }
 }
 
+/** What `fold` makes of text: NFKD, without combining marks, lowercased. */
+export function foldText(value: string): string {
+  return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
 /** ASCII-only lowercasing — A–Z → a–z, everything else untouched (matches stock SQLite `lower()`). */
 export function asciiLower(value: string): string {
   return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -357,14 +362,15 @@ export class TextMatch implements Expression {
     readonly property: string,
     readonly value: string,
     readonly mode: TextMode,
-    readonly caseInsensitive: boolean
+    readonly caseInsensitive: boolean,
+    readonly fold = false
   ) {}
 
   match(record: JsonObject): boolean {
     const value = getPath(record, this.property);
     if (typeof value !== "string") return false;
-    const haystack = this.caseInsensitive ? asciiLower(value) : value;
-    const needle = this.caseInsensitive ? asciiLower(this.value) : this.value;
+    const haystack = this.fold ? foldText(value) : this.caseInsensitive ? asciiLower(value) : value;
+    const needle = this.fold ? foldText(this.value) : this.caseInsensitive ? asciiLower(this.value) : this.value;
     switch (this.mode) {
       case "prefix":
         return haystack.startsWith(needle);
@@ -380,14 +386,15 @@ export class TextMatch implements Expression {
       property: this.property,
       value: this.value,
       mode: this.mode,
-      caseInsensitive: this.caseInsensitive
+      caseInsensitive: this.caseInsensitive,
+      ...(this.fold ? { fold: true as const } : {})
     };
   }
   hash(): string {
     return JSON.stringify(this.serialize());
   }
   compile<R>(visitor: ExpressionVisitor<R>): R {
-    return visitor.textmatch(this.property, this.value, this.mode, this.caseInsensitive);
+    return visitor.textmatch(this.property, this.value, this.mode, this.caseInsensitive, this.fold);
   }
 }
 

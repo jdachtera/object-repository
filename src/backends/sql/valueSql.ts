@@ -47,7 +47,7 @@ export function numericOperand(node: ValueNode, fieldType: (path: string) => str
     case "switch":
       return node.branches.every((branch) => numeric(branch.then)) && numeric(node.otherwise);
     case "fn":
-      return node.fn === "toNumber" || node.fn === "toInt";
+      return node.fn === "toNumber" || node.fn === "toInt" || node.fn === "length";
     default:
       return false; // concat / datestring (text), vcompare / vand / vor / vnot (boolean)
   }

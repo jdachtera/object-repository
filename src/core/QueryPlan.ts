@@ -30,7 +30,8 @@ export type ExpressionNode =
   // insensitivity is ASCII-only by design, so every engine agrees exactly — in memory (ASCII-lower),
   // SQL (`instr`/`substr` over `lower()`, which is ASCII in stock SQLite), and Mongo (an ASCII
   // character-class regex, not Unicode `$options:"i"`). Full Unicode/diacritic folding is a raw escape.
-  | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean }
+  // `fold`: both sides compared as `fold()` makes them (Unicode, accents and case dropped).
+  | { type: "textmatch"; property: string; value: string; mode: TextMode; caseInsensitive: boolean; fold?: true }
   // A comparison between two *computed* value expressions (ARCHITECTURE.md §11), e.g.
   // `price * qty > 100`. Compiles to Mongo `$expr` / SQL arithmetic, or evaluates in memory.
   | { type: "expr"; left: ValueNode; comparator: Comparator; right: ValueNode }
@@ -92,15 +93,17 @@ export type ValueNode =
   | { type: "datestring"; format: string; operand: ValueNode; timezone?: string }
   // A one-operand function: ASCII case folding (`lower`/`upper`, other values → null) and strict
   // text-to-number casts (`toNumber`, `toInt` truncating toward zero; unparseable → null).
-  | { type: "fn"; fn: ValueFn; operand: ValueNode }
+  // `args` are the literal arguments after the operand: `substr`'s start and length, `replaceAll`'s
+  // text to find and its replacement.
+  | { type: "fn"; fn: ValueFn; operand: ValueNode; args?: JsonValue[] }
   // Resolved by the repository before a backend sees the plan: a field of the record an `existsIn`
   // filter's own filter is correlated with (`outer`), and an aggregate of another model's records that
   // reference this one (`relatedAggregate`).
   | { type: "outer"; path: string }
   | { type: "relatedAggregate"; model: string; local: string; remote: string; op: "count" | "sum" | "min" | "max"; value?: ValueNode; where: ExpressionNode };
 
-/** The one-operand value functions (`ValueNode` `fn`). */
-export type ValueFn = "lower" | "upper" | "toNumber" | "toInt";
+/** The value functions of one operand and literal arguments (`ValueNode` `fn`). */
+export type ValueFn = "lower" | "upper" | "toNumber" | "toInt" | "length" | "substr" | "replaceAll" | "fold" | "md5";
 
 /**
  * A fully-described read request. Sorting and paging are first-class so they are either
@@ -124,7 +127,7 @@ export interface QueryPlan {
 }
 
 /** The reductions an aggregate stage can request (ARCHITECTURE.md §11). */
-export type AggregateOp = "count" | "countDistinct" | "sum" | "avg" | "min" | "max";
+export type AggregateOp = "count" | "countDistinct" | "sum" | "avg" | "min" | "max" | "minText" | "maxText" | "collect";
 
 /** One named reduction in an `AggregatePlan`: `op` over the (optional) value expression. */
 export interface AggregateStage {
@@ -162,7 +165,7 @@ export interface AggregateResultRow {
    * integers (`bigint()` keys), which is the exact integer as decimal digits (a sum may pass 2^63), or
    * over exact decimals (`decimal()` keys), which is the amount as canonical text at the field's scale.
    */
-  values: Record<string, number | string>;
+  values: Record<string, number | string | null | JsonValue[]>;
 }
 
 /** A ranking window function evaluated per partition (SQL `OVER (…)`, Mongo `$setWindowFields`). */
@@ -190,4 +193,6 @@ export interface WindowPlan {
   /** Order within each partition — the ranking order (ties share a rank). */
   order: SortKey[];
   functions: WindowFn[];
+  /** Keep only the rows whose window column `name` is at most `max` (`topPerGroup`); all rows without it. */
+  keep?: { name: string; max: number };
 }

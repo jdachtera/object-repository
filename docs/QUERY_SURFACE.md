@@ -33,8 +33,25 @@ for application-level gaps.
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
   engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
+- **Folded text:** `fold(value)` and `includesText`/`startsWith`/`endsWith` with `{ fold: true }` drop case,
+  accents and compatibility forms across Unicode ("Zoë", "ZOE" and "Ｚｏｅ" all match "zoe"). No engine
+  computes that alike, so the folded condition runs in memory over the rows the rest of the filter reads
+  in the store, on every engine; `onScan` reports it on SQL.
+- **String functions:** `strLen`, `substr(value, start, count?)` and `replaceAll(value, find, replacement)`,
+  counting and cutting in code points (an emoji is one character, as `char_length` and `$strLenCP`
+  count) and matching exactly. Anything but text is null. Usable wherever a value expression is, and
+  pushed down on SQLite, Postgres, MySQL and Mongo (4.4 or later for `replaceAll`) over a text value.
+  `md5(value)` hashes text's UTF-8 bytes to 32 lowercase hex digits, pushed down on Postgres and MySQL
+  and computed in memory elsewhere.
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
+- **Top-N per group:** `sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`, the first
+  records of each group in the collection's order (ties broken by uuid). On SQL the cut happens in the
+  store (`ROW_NUMBER()` under a filter), so the other records never leave it.
+- **Text aggregates:** `minText`/`maxText` (code-point order, text only, `null` for none) and `collect`
+  (the distinct text, number and boolean values, in a fixed order). `minText`/`maxText` over a text
+  column push down as `MIN`/`MAX` on SQL and `$min`/`$max` on Mongo; `collect` is `$addToSet` on Mongo
+  and reduced in memory on SQL.
 
 ## Gaps and caveats
 
@@ -54,8 +71,9 @@ value matches an element equal to it, never the whole field.
 
 ### 3. Nested filters into a subdocument (supported via `embedded()`)
 A `json()` field is stored as an opaque string, so a dotted path can't traverse it. Declare the field
-`embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine. Dotted-path
-*updates* into a nested key are not supported (§5).
+`embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine, as does a
+dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` writes inside the value
+(the Mongo facade still refuses a dotted `$set`, §5).
 
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,

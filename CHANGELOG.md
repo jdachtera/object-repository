@@ -8,6 +8,21 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `fold(value)` and `{ fold: true }` on `includesText`/`startsWith`/`endsWith`: Unicode- and
+  accent-insensitive matching (NFKD, combining marks dropped, lowercased), on every engine. It runs in
+  memory over the rows the rest of the filter narrows to in the store. Mongo now answers a condition
+  it can't compute that way too, instead of failing.
+- Text aggregates: `minText`/`maxText` (the least and greatest text in code-point order, or `null`) and
+  `collect` (a group's distinct text, number and boolean values, in a fixed order), on every engine.
+- `topPerGroup(n, { partitionBy })`: the first `n` records of each group in the collection's order,
+  cut in the store on SQL (`ROW_NUMBER()` under a filter).
+- String functions in value expressions: `strLen`, `substr(value, start, count?)` and
+  `replaceAll(value, find, replacement)`, counting and cutting in code points and matching exactly, on
+  every engine. They push down on SQLite, Postgres, MySQL and Mongo over a text value. `md5(value)`
+  hashes text's UTF-8 bytes (pushed down on Postgres and MySQL).
+- [docs/STABILITY.md](docs/STABILITY.md): what 3.x releases may change, and how a public name is
+  deprecated. `api-report.md` lists every entry point's exports with their signatures; a test fails
+  when the code no longer matches it (`pnpm api:report` rewrites it).
 - `createFetchHandler(adapter)`: the HTTP server as a WHATWG `(Request) => Promise<Response>` handler,
   for Cloudflare Workers, Deno and Bun. Same protocol and options as `createRequestListener`.
 - SQLite/D1: `convertBlobTables`, `sqliteColumnsSql()` and `sqliteLibraryModels` to convert an earlier
@@ -117,6 +132,10 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- A dotted patch key under an `embedded()` field (`{ "address.city": set("Bonn") }`, `{ "stats.views":
+  inc(1) }`) patches inside the field's value on every engine, creating the objects on the way, and the
+  result is held to the field's schema. Before, every engine but Mongo stored a top-level property
+  literally named `"address.city"`. Concurrent increments of one path all count.
 - The HTTP handlers no longer send an error's text to the client: a body that isn't JSON answers 400
   with a fixed message, and an adapter that throws answers 500 `INTERNAL` (it answered 400 with the
   error's text).
@@ -167,6 +186,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- `windowed()` on pg-mem failed (it has no `OVER`): it now ranks in memory there.
 - `create()` and `persist()` called at once on one manager: each flush took the whole write queue, so
   of two concurrent `create()`s the second resolved `{ inserted: false }` though its record was stored,
   one whose batch another create's conflict refused resolved the same without being stored, and a

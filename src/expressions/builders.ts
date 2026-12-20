@@ -112,19 +112,26 @@ export const isNotNull = (property: string): Expression => new IsNull(property, 
 /** Match when the array at `property` has exactly `length` elements. */
 export const size = (property: string, length: number): Expression => new Size(property, length);
 
-/** Options for the string-match predicates. Case folding, when on, is ASCII-only (use a raw query for Unicode). */
+/** Options for the string-match predicates. */
 export interface TextMatchOptions {
+  /** Fold A–Z to a–z on both sides (ASCII only, pushed down on every engine). */
   caseInsensitive?: boolean;
+  /**
+   * Compare both sides as `fold()` makes them: case, accents and compatibility forms dropped, across
+   * Unicode — `includesText("name", "zoe", { fold: true })` finds "Zoë". Runs in memory over the rows the
+   * rest of the filter reads.
+   */
+  fold?: boolean;
 }
 /** The string at `property` starts with `value`. */
 export const startsWith = (property: string, value: string, options: TextMatchOptions = {}): Expression =>
-  new TextMatch(property, value, "prefix", options.caseInsensitive ?? false);
+  new TextMatch(property, value, "prefix", options.caseInsensitive ?? false, options.fold ?? false);
 /** The string at `property` ends with `value`. */
 export const endsWith = (property: string, value: string, options: TextMatchOptions = {}): Expression =>
-  new TextMatch(property, value, "suffix", options.caseInsensitive ?? false);
+  new TextMatch(property, value, "suffix", options.caseInsensitive ?? false, options.fold ?? false);
 /** The string at `property` contains `value` as a substring (named to avoid the array `contains`). */
 export const includesText = (property: string, value: string, options: TextMatchOptions = {}): Expression =>
-  new TextMatch(property, value, "substring", options.caseInsensitive ?? false);
+  new TextMatch(property, value, "substring", options.caseInsensitive ?? false, options.fold ?? false);
 
 /** Ergonomic namespace: `import expr from ".../expressions"; expr.eq("x", 1)`. */
 export default {

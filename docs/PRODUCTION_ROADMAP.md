@@ -32,6 +32,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
   run on the server as checked compare-and-sets (windowed queries stay on the client: they return the
   same rows a query does, so pushing them down would move nothing less).
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
+- API stability: a written policy ([STABILITY.md](STABILITY.md)) and an API report (`api-report.md`)
+  a test holds the code to, so a change to the public API is a reviewed one.
 - Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
   tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
 
@@ -61,7 +63,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
       integers, cascades, semi-joins and related aggregates). Left: joins that return both sides' columns,
-      recursive queries, string functions, non-numeric aggregates, full-text search.
+      recursive queries, full-text search (string functions, text aggregates, top-N per group and folded matching are built).
 - [ ] **Deeper push-down on Postgres/MySQL (M).** The compilable parts of a filter already narrow the
       rows read; `exists`, array-of-object filters (`any`, `size`), comparators on nested JSON paths
       and JSON paths into `json()` columns are still evaluated in memory over those rows (they push
@@ -83,8 +85,6 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
       which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores
       TypeScript majors until then).
-- [ ] **API stability (S–M).** A written stability and deprecation policy, and an API report
-      (api-extractor or similar) checked in CI so an accidental public change fails the build.
 
 ### CI and testing
 

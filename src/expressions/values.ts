@@ -1,7 +1,8 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { compareJson } from "./nodes.ts";
+import { compareJson, foldText } from "./nodes.ts";
+import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
 import { bigintKey } from "../core/bigint.ts";
 
@@ -36,7 +37,7 @@ export interface ValueVisitor<R> {
   cond(test: ValueExpr, then: ValueExpr, otherwise: ValueExpr): R;
   switch(branches: ReadonlyArray<{ when: ValueExpr; then: ValueExpr }>, otherwise: ValueExpr): R;
   /** A one-operand function (`lower`, `upper`, `toNumber`, `toInt`); see `applyFn` for its meaning. */
-  fn(name: ValueFn, operand: ValueExpr): R;
+  fn(name: ValueFn, operand: ValueExpr, args: readonly JsonValue[]): R;
 }
 
 class Field implements ValueExpr {
@@ -115,9 +116,25 @@ class Concat implements ValueExpr {
 export const NUMERIC_TEXT_SOURCE = "^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?$";
 const NUMERIC_TEXT = new RegExp(NUMERIC_TEXT_SOURCE);
 
-/** The reference meaning of each `fn`. */
-export function applyFn(name: ValueFn, value: JsonValue | undefined): JsonValue {
+/**
+ * The reference meaning of each `fn`. Text is counted and cut in code points, as every engine's own
+ * functions do (`length`, `char_length`, `$strLenCP`): an emoji is one, not two UTF-16 units.
+ */
+export function applyFn(name: ValueFn, value: JsonValue | undefined, args: readonly JsonValue[] = []): JsonValue {
   switch (name) {
+    case "length":
+      return typeof value === "string" ? [...value].length : null;
+    case "fold":
+      return typeof value === "string" ? foldText(value) : null;
+    case "md5":
+      return typeof value === "string" ? md5Hex(value) : null;
+    case "substr": {
+      if (typeof value !== "string") return null;
+      const [start, count] = args as [number, number | undefined];
+      return [...value].slice(start, count === undefined || count === null ? undefined : start + count).join("");
+    }
+    case "replaceAll":
+      return typeof value === "string" ? value.split(args[0] as string).join(args[1] as string) : null;
     case "lower":
       return typeof value === "string" ? value.replace(/[A-Z]/g, (c) => c.toLowerCase()) : null;
     case "upper":
@@ -167,16 +184,19 @@ class RelatedAggregate implements ValueExpr {
 class Fn implements ValueExpr {
   constructor(
     readonly name: ValueFn,
-    readonly operand: ValueExpr
-  ) {}
+    readonly operand: ValueExpr,
+    readonly args: readonly JsonValue[] = []
+  ) {
+    checkFnArgs(name, args);
+  }
   evaluate(record: JsonObject): JsonValue {
-    return applyFn(this.name, this.operand.evaluate(record));
+    return applyFn(this.name, this.operand.evaluate(record), this.args);
   }
   serialize(): ValueNode {
-    return { type: "fn", fn: this.name, operand: this.operand.serialize() };
+    return this.args.length ? { type: "fn", fn: this.name, operand: this.operand.serialize(), args: [...this.args] } : { type: "fn", fn: this.name, operand: this.operand.serialize() };
   }
   compile<R>(visitor: ValueVisitor<R>): R {
-    return visitor.fn(this.name, this.operand);
+    return visitor.fn(this.name, this.operand, this.args);
   }
 }
 
@@ -479,6 +499,49 @@ export const upper = (operand: ValueInput): ValueExpr => new Fn("upper", toValue
 export const toNumber = (operand: ValueInput): ValueExpr => new Fn("toNumber", toValueExpr(operand));
 /** `toNumber`, truncated toward zero: `toInt("-2.7")` is -2. */
 export const toInt = (operand: ValueInput): ValueExpr => new Fn("toInt", toValueExpr(operand));
+/**
+ * Text with case, accents and compatibility forms dropped, for matching as people read it —
+ * `eq(fold(field("name")), fold("Zoe"))` finds "Zoë", "ZOE" and "Ｚｏｅ". Unicode-wide (NFKD, combining
+ * marks removed, then lowercased), unlike the ASCII-only `lower`. No engine computes this alike, so a
+ * filter, sort or group key over it runs in memory over the rows the rest of the query reads; the
+ * other conditions still narrow those rows in the store. Anything but text is null.
+ */
+export const fold = (operand: ValueInput): ValueExpr => new Fn("fold", toValueExpr(operand));
+
+/**
+ * The MD5 of text's UTF-8 bytes, as 32 lowercase hex digits (Postgres `md5`, MySQL `MD5`) — for the keys
+ * and fingerprints legacy schemas store, not for security. Pushed down on Postgres and MySQL; computed in
+ * memory elsewhere. Anything but text is null.
+ */
+export const md5 = (operand: ValueInput): ValueExpr => new Fn("md5", toValueExpr(operand));
+
+/** The number of characters (code points) in text — `strLen(field("title"))`; anything but text is null. */
+export const strLen = (operand: ValueInput): ValueExpr => new Fn("length", toValueExpr(operand));
+/**
+ * `count` characters of text from `start` (0-based, in code points), or to the end without `count` —
+ * `substr(field("sku"), 0, 3)`. Past the end it is shorter, or empty; anything but text is null.
+ */
+export const substr = (operand: ValueInput, start: number, count?: number): ValueExpr =>
+  new Fn("substr", toValueExpr(operand), count === undefined ? [start] : [start, count]);
+/** Text with every occurrence of `find` replaced by `replacement`, matched exactly (case-sensitive); anything but text is null. */
+export const replaceAll = (operand: ValueInput, find: string, replacement: string): ValueExpr =>
+  new Fn("replaceAll", toValueExpr(operand), [find, replacement]);
+
+/** Refuse a function's literal arguments that no engine reads alike. */
+function checkFnArgs(name: ValueFn, args: readonly JsonValue[]): void {
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (name === "substr") {
+    if (!(args.length === 1 || args.length === 2) || !args.every(count)) {
+      throw new TypeError("substr(value, start, count?): start and count must be non-negative integers.");
+    }
+  } else if (name === "replaceAll") {
+    if (args.length !== 2 || typeof args[0] !== "string" || typeof args[1] !== "string" || args[0] === "") {
+      throw new TypeError("replaceAll(value, find, replacement): find must be non-empty text, and replacement text.");
+    }
+  } else if (args.length) {
+    throw new TypeError(`${name}() takes no arguments besides its value.`);
+  }
+}
 
 /**
  * Extract a date component (`year`, `month`, …) from an epoch-ms value expression. UTC by default;
@@ -602,7 +665,7 @@ export function parseValue(node: ValueNode): ValueExpr {
         parseValue(node.otherwise)
       );
     case "fn":
-      return new Fn(node.fn, parseValue(node.operand));
+      return new Fn(node.fn, parseValue(node.operand), node.args ?? []);
   }
 }
 

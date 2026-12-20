@@ -5,7 +5,7 @@
  */
 export type { Expression } from "./Expression.ts";
 export type { ExpressionVisitor } from "./visitor.ts";
-export { All, Compare, Expr, Any, In, Nin, Contains, Between, Exists, IsNull, Size, TextMatch, And, Or, Not, Related } from "./nodes.ts";
+export { All, Compare, Expr, Any, In, Nin, Contains, Between, Exists, IsNull, Size, TextMatch, And, Or, Not, Related, foldText } from "./nodes.ts";
 export { parse } from "./parse.ts";
 export { getPath } from "./path.ts";
 
@@ -34,6 +34,11 @@ export {
   upper,
   toNumber,
   toInt,
+  strLen,
+  fold,
+  md5,
+  substr,
+  replaceAll,
   applyFn,
   datePart,
   year,

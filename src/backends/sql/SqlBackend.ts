@@ -882,13 +882,18 @@ export class SqlBackend
   async window(plan: WindowPlan, _ctx: Context): Promise<JsonObject[] | null> {
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
+    // pg-mem (the Postgres engine without collations) has no `OVER`: ranked in memory.
+    if (this.dialect.collation && (await this.alterDialect()) !== this.dialect) return null;
     const dialect = await this.readDialect(plan);
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, dialect, cols);
     const win = compileWindow(plan, dialect, cols);
     if (!where || !win) return null;
     // Window columns are in the SELECT list, so their params bind before the WHERE params.
-    const sql = dialect.finalize(`SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`);
+    const ranked = `SELECT *, ${win.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`;
+    // `topPerGroup`: the rows past the cut never leave the store.
+    const kept = plan.keep ? plan.functions.findIndex((fn) => fn.name === plan.keep!.name) : -1;
+    const sql = dialect.finalize(kept >= 0 ? `SELECT * FROM (${ranked}) ranked WHERE w${kept} <= ${Number(plan.keep!.max)}` : ranked);
     const rows = await this.exec.run(sql, coerce([...win.params, ...where.params]));
     return rows.map((r) => {
       const decoded = this.decodeRow(plan.model, r);
@@ -1553,7 +1558,8 @@ export class SqlBackend
     const longList = !!this.dialect.anyOf && longestList(plan.where) > (this.dialect.inlineListMax ?? INLINE_LIST_MAX);
     // pg-mem has no function that folds ASCII only (`translate`): it evaluates `lower`/`upper` in memory.
     const serialized = JSON.stringify(plan);
-    const foldsCase = !!this.dialect.collation && !!this.dialect.caseFold && FOLDS_CASE.test(serialized);
+    // Nor `substr` (the string functions).
+    const foldsCase = !!this.dialect.collation && (!!this.dialect.caseFold || !!this.dialect.stringFn) && FOLDS_CASE.test(serialized);
     // Nor bitwise operators.
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
     if (!longList && !foldsCase && !bitwise) return this.dialect;
@@ -1943,8 +1949,9 @@ function decodeValue(type: string, value: unknown): JsonValue {
  * group); a group's values summed or averaged with the reference's compensated sum — Postgres hands back
  * an array (an int8 or numeric one as strings), MySQL a JSON array; or an exact `SUM` over a `COUNT`.
  */
-function finishAggregate(op: string, finish: "values" | "ratio" | undefined, row: Record<string, unknown>, i: number): number {
+function finishAggregate(op: string, finish: "values" | "ratio" | "text" | undefined, row: Record<string, unknown>, i: number): number | string | null {
   const raw = row[`a${i}`];
+  if (finish === "text") return raw === null || raw === undefined ? null : String(raw);
   if (finish === "ratio") {
     const count = Number(row[`c${i}`] ?? 0);
     return count ? Number(raw) / count : 0;
@@ -2156,13 +2163,14 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
     anyOf: undefined,
     caseFold: undefined,
+    stringFn: undefined, // no `substr`: the string functions run in memory
     bitwise: false,
     collation: undefined
   };
 }
 
-/** A serialized plan that folds case (`lower`/`upper` value functions). */
-const FOLDS_CASE = /"type":"fn","fn":"(lower|upper)"/;
+/** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
+const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)"/;
 
 /** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
 const BITWISE = /"type":"arith","op":"[&|^]"/;
