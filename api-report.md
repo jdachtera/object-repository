@@ -1196,6 +1196,7 @@ interface SqlDialect
   decimalHole(precision: number, scale: number) => string
   caseFold?: ((operand: string, upper: boolean, text: boolean) => string | null) | undefined
   stringFn?: ((fn: "length" | "substr" | "replaceAll" | "md5", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
+  json?: { has(column: string, path: readonly string[]): string; size(column: string, length: number): string; contains(column: string, value: JsonValue): { sql: string; params: JsonValue[]; }; } | undefined
   bitwise?: boolean | undefined
   likeMatch(column: string) => string
   textMatch?: ((column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean) => { sql: string; params: string[]; }) | undefined
@@ -1814,6 +1815,7 @@ class SyncBackend
   readonly capabilities: Capabilities
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   migrationTarget() => Backend<JsonObject>
+  migrationApplied(ops: MigrationOp[], ctx: Context) => Promise<void>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>

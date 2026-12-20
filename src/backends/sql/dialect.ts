@@ -139,6 +139,17 @@ export interface SqlDialect {
    * `replaceAll`'s texts are bound. `null` where the engine can't.
    */
   stringFn?(fn: "length" | "substr" | "replaceAll" | "md5", operand: string, args: readonly JsonValue[]): { sql: string; params: JsonValue[] } | null;
+  /**
+   * JSON tests over a column holding JSON text (an `array()`/`embedded()` column, `_extra`), each as the
+   * reference has it: `has` — the path is present, a JSON `null` included; `size` — the value is an array
+   * of `length` elements; `contains` — the value is an array with an element equal to a JSON scalar,
+   * type-exactly (1 is not `true`, nor `"1"`). `column` is already quoted; `path` segments are identifiers.
+   */
+  json?: {
+    has(column: string, path: readonly string[]): string;
+    size(column: string, length: number): string;
+    contains(column: string, value: JsonValue): { sql: string; params: JsonValue[] };
+  };
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
   /**
@@ -482,6 +493,12 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
     // `lower` folds Unicode under a literal's default collation; `translate` maps exactly A–Z (or a–z).
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
+    json: {
+      has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,
+      size: (column, length) => `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN jsonb_array_length((${column})::jsonb) END) = ${Number(length)}`,
+      // `@>` of a one-element array: equal elements, type-exactly; the CASE keeps a non-array out.
+      contains: (column, value) => ({ sql: `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN (${column})::jsonb @> jsonb_build_array(CAST(? AS jsonb)) END)`, params: [JSON.stringify(value)] })
+    },
     stringFn: (fn, operand, args) =>
       fn === "md5"
         ? { sql: `md5(${operand})`, params: [] }
@@ -571,6 +588,11 @@ export const mysqlDialect: SqlDialect = {
   // MySQL's `LOWER` folds Unicode, and it has no `translate`: one case-sensitive `REPLACE` per letter.
   caseFold: (operand, upper, text) =>
     text ? [...(upper ? LOWER_ASCII : UPPER_ASCII)].reduce((sql, letter) => `REPLACE(${sql}, '${letter}', '${upper ? letter.toUpperCase() : letter.toLowerCase()}')`, operand) : null,
+  json: {
+    has: (column, path) => `JSON_CONTAINS_PATH(${column}, 'one', '$.${path.join(".")}')`,
+    size: (column, length) => `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_LENGTH(${column}) = ${Number(length)})`,
+    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] })
+  },
   // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
   stringFn: (fn, operand, args) =>
     fn === "md5"

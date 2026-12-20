@@ -145,9 +145,38 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
       // raises where the reference just compares Infinity, and pg-mem can't parse the literal.
       if (hasHugeLiteral(node.left) || hasHugeLiteral(node.right)) return null;
       return compileComparison(node.comparator, node.left, node.right, d, columns);
+    case "exists":
+      return compileExists(node.property, node.shouldExist, d, columns);
+    case "size":
+    case "contains": {
+      if (!d.json || !TOP.test(node.property) || columns?.get(node.property) !== "array") return null;
+      if (node.type === "size") return Number.isSafeInteger(node.length) && node.length >= 0 ? { sql: d.json.size(d.column(node.property), node.length), params: [] } : null;
+      // Scalars only: an object or array element would need deep equality the engines don't share.
+      const value = node.value;
+      if (value !== null && typeof value === "object") return null;
+      if (typeof value === "number" && !Number.isFinite(value)) return null;
+      return d.json.contains(d.column(node.property), value);
+    }
     default:
-      return null; // exists / size / contains / any → scan fallback
+      return null; // any → scan fallback
   }
+}
+
+/**
+ * A presence test, as the reference has it: present means not absent, a stored JSON `null` included. A
+ * declared column stores an absent field as SQL `NULL` and reads `NULL` back as absent, so it is
+ * `IS NOT NULL`; a path into an embedded column or the `_extra` overflow is a JSON path test.
+ */
+function compileExists(property: string, shouldExist: boolean, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (property === "uuid") return { sql: shouldExist ? "1=1" : "0=1", params: [] };
+  let present: string | null = null;
+  if (TOP.test(property) && columns?.has(property)) present = `${d.column(property)} IS NOT NULL`;
+  else {
+    const json = jsonSource(property, columns);
+    if (json && d.json) present = d.json.has(d.column(json.column), json.path);
+  }
+  if (!present) return null;
+  return { sql: shouldExist ? `COALESCE((${present}), FALSE)` : `NOT COALESCE((${present}), FALSE)`, params: [] };
 }
 
 /** Whether a value expression holds a numeric literal past 1e300 (see the `expr` case of `compileWhere`). */

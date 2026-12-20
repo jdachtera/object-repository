@@ -8,6 +8,12 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite (JSON path tests
+  on the stored JSON text), instead of running in memory over the narrowed rows. Partial unique
+  indexes still refuse them in their `where`.
+- A client's own migrations reach its sync outbox: `orm.migrate` over a `SyncBackend` brings the
+  changes still queued for push to the new shape as each phase applies (renamed, copied and dropped
+  fields; dropped models). `MigrationObservingBackend.migrationApplied(ops)` is the hook.
 - `BackendSyncTarget` runs in several processes over one store: sequence numbers come from a sequence
   in the store, and a pull cursor asks again for the numbers below it another process hadn't committed
   yet (`gapTimeoutMs`). `compact()` removes the changes later whole-record changes make obsolete.
@@ -199,6 +205,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Mongo: `contains(field, null)` also matched documents without the field. It now takes only an
+  array holding a null.
 - Field-level sync after a restart: a `SyncBackend` that hadn't seen a record yet in its session treated
   the next save of it as an insert and versioned every field anew, so a peer's concurrent edit to
   another field was lost. The save now reads the versions the local store holds (at `persist`), and

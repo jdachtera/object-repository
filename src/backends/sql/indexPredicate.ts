@@ -47,6 +47,12 @@ export function compileIndexPredicate(node: ExpressionNode, d: SqlDialect, colum
         return { sql: node.comparator === "=" ? `${col} = ${literal}` : `(${col} <> ${literal} OR ${col} IS NULL)`, params: [] };
       }
       return compileWhere(node, d, columns);
+    // Not in an index: a JSON test's SQL (a `::jsonb` cast, `json_each`, `MEMBER OF`) isn't one an index
+    // predicate takes on every engine, nor is presence one the Mongo and in-memory indexes share.
+    case "exists":
+    case "size":
+    case "contains":
+      return null;
     default:
       return compileWhere(node, d, columns);
   }

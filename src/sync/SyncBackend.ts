@@ -8,7 +8,8 @@ import type {
   Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
 import { isCounting, isReservedModel, isSchemaAware } from "../core/Backend.ts";
-import type { CountingBackend, MigrationTargeting } from "../core/Backend.ts";
+import type { CountingBackend, MigrationTargeting, MigrationObservingBackend } from "../core/Backend.ts";
+import type { MigrationOp } from "../migrations/types.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { SchemaAdvertisement, SchemaRefusalCode } from "../core/schema.ts";
 import {
@@ -103,7 +104,7 @@ export interface SyncBackendOptions {
  * Removals are stored as versioned tombstones, so a remove-vs-edit conflict is arbitrated by version
  * like any other.
  */
-export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting {
+export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting, MigrationObservingBackend {
   readonly capabilities: Capabilities;
 
   private readonly local: Backend;
@@ -156,6 +157,69 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    */
   migrationTarget(): Backend {
     return this.local;
+  }
+
+  /**
+   * A migration ran on the local store (`migrationTarget`): bring the changes still queued in the
+   * outbox to the new shape, so they don't push fields the server has renamed or dropped. A renamed
+   * field is renamed in the queued record (and its field version), a copy is copied, a dropped field is
+   * dropped, and the changes of a dropped model are dropped. Retypes and transforms leave queued changes
+   * as they are: the server converts what it receives as it converts any write.
+   */
+  async migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void> {
+    const shaping = ops.filter((op) => op.kind === "renameField" || op.kind === "copyField" || op.kind === "dropField" || op.kind === "dropModel");
+    if (!shaping.length) return;
+    const rows = await this.local.query({ model: OUTBOX_MODEL, where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
+    for (const row of rows) {
+      const change = structuredClone(row.change) as unknown as SyncChange;
+      let touched = false;
+      let dropped = false;
+      for (const op of shaping) {
+        if (op.model !== change.model) continue;
+        const record = change.record;
+        const versions = change.fieldVersions;
+        switch (op.kind) {
+          case "dropModel":
+            dropped = true;
+            break;
+          case "renameField":
+            if (record && op.from in record) {
+              record[op.to] = record[op.from]!;
+              delete record[op.from];
+              touched = true;
+            }
+            if (versions && op.from in versions) {
+              versions[op.to] = versions[op.from]!;
+              delete versions[op.from];
+              touched = true;
+            }
+            break;
+          case "copyField":
+            if (record && op.from in record && (op.overwrite || !(op.to in record))) {
+              record[op.to] = record[op.from]!;
+              if (versions && op.from in versions) versions[op.to] = versions[op.from]!;
+              touched = true;
+            } else if (record && op.exact && !(op.from in record) && op.to in record) {
+              delete record[op.to];
+              touched = true;
+            }
+            break;
+          case "dropField":
+            if (record && op.field in record) {
+              delete record[op.field];
+              touched = true;
+            }
+            if (versions && op.field in versions) {
+              delete versions[op.field];
+              touched = true;
+            }
+            break;
+        }
+      }
+      if (dropped) this.local.remove(OUTBOX_MODEL, row, ctx);
+      else if (touched) this.local.save(OUTBOX_MODEL, { ...row, change } as unknown as JsonObject, ctx);
+    }
+    await this.local.persist(ctx);
   }
 
   // Reads are offline-first: always local, with tombstones filtered out by query rewriting.

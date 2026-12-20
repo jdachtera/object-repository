@@ -1819,6 +1819,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // the same reason as `compare`: an object value is data, not an operator.
     const prop = this.prop(property);
     const v = this.val(property, value);
+    // A null is an element too: `{f: null}` also takes a document without the field. `$elemMatch` takes
+    // only an array with an element equal to it.
+    if (v === null && this.topLevel) return { [prop]: { $elemMatch: { $eq: null } } };
     if (!Array.isArray(v) || !this.topLevel) return { [prop]: { $eq: v } };
     // An array value is an element, never the whole field (`$eq` takes `xs` equal to it too): `$eq`
     // narrows (and can use an index), `$in` over the array keeps an element equal to it whole.

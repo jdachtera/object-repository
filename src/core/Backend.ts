@@ -283,6 +283,20 @@ export interface MigrationLoweringBackend {
   applySchemaOps?(ops: MigrationOp[], ctx: Context): Promise<void>;
 }
 
+/**
+ * Optional capability: hear about each migration phase the runner has applied to this backend's store
+ * (`migrationTarget`), with the phase's ops. A layer that keeps records of the store's models in a form
+ * of its own — a sync outbox's queued changes — brings them to the new shape here.
+ */
+export interface MigrationObservingBackend {
+  migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void>;
+}
+
+/** Narrow a backend to the migration-observing interface. */
+export function isMigrationObserving(backend: object): backend is MigrationObservingBackend {
+  return typeof (backend as Partial<MigrationObservingBackend>).migrationApplied === "function";
+}
+
 /** Narrow a backend to the migration-lowering interface. */
 export function isMigrationLowering(backend: object): backend is MigrationLoweringBackend {
   return typeof (backend as Partial<MigrationLoweringBackend>).lowerMigrationOp === "function";
