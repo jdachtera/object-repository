@@ -28,10 +28,33 @@ import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
 const OUTBOX_MODEL = "_outbox";
+/** Reserved model of the bases in based mode: per record, the server version the local copy was made from. */
+const BASE_MODEL = "_sync_base";
 
-/** Models that belong to this replica alone: the outbox, and the library's migration bookkeeping. */
+/** One record's base (based mode), stored under `model\0uuid`. */
+interface BaseRow {
+  uuid: string;
+  /** The server's version the local copy descends from (`null`: none, the record was made here). */
+  version: string | null;
+  /** A conflict is open: the local copy differs from the server's and a pull must not replace it. */
+  held: boolean;
+}
+
+/** Models that belong to this replica alone: the outbox, the bases, and the library's migration bookkeeping. */
 function isLocalOnly(model: string): boolean {
-  return model === OUTBOX_MODEL || isReservedModel(model);
+  return model === OUTBOX_MODEL || model === BASE_MODEL || isReservedModel(model);
+}
+
+const keyOf = (model: string, uuid: string): string => `${model}\0${uuid}`;
+
+/** A push the server refused because the record moved on since its base, and couldn't merge (based mode). */
+export interface SyncConflict {
+  model: string;
+  uuid: Uuid;
+  /** The record as it stays here (`null`: removed here). */
+  local: JsonObject | null;
+  /** What the server holds now (`null`: nothing this client may see, or a removal). */
+  theirs: SyncChange | null;
 }
 
 /** Thrown when the server declines to sync with this client's schema version. */
@@ -90,6 +113,18 @@ export interface SyncBackendOptions {
    * judged as version 0.
    */
   schema?: SchemaAdvertisement;
+  /**
+   * **Based mode**: no edit is overwritten by one it never saw. Every pushed change names its base, the
+   * server version the local copy was made from (`SyncChange.base`), and a target that compares and sets
+   * (`BackendSyncTarget` with `compareAndSet`) takes it only while the record still stands there; it
+   * merges the two otherwise, or refuses. A pull never replaces a record with local changes still to
+   * push. A refused change stays here as it is, the record is held (pulls leave it alone) and
+   * `onConflict` hears of it; the next local save of the record pushes from the server's version, which
+   * resolves it. Queued changes of one record go as one, the latest. Not with `fieldLevel`.
+   */
+  based?: boolean;
+  /** Called for a change the server refused as `STALE_BASE` (based mode): the place to keep theirs. */
+  onConflict?: (conflict: SyncConflict) => void | Promise<void>;
 }
 
 /**
@@ -114,6 +149,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
   private readonly schema: SchemaAdvertisement | undefined;
+  private readonly based: boolean;
+  private readonly onConflict: SyncBackendOptions["onConflict"];
   /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
   /**
@@ -141,8 +178,14 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.hlc = new HybridLogicalClock(options.nodeId ?? generateUuid().slice(0, 8));
     this.fieldLevel = options.fieldLevel ?? false;
     this.schema = options.schema;
+    this.based = options.based ?? false;
+    this.onConflict = options.onConflict;
+    if (this.based && this.fieldLevel) throw new Error("SyncBackend: based mode and field-level sync don't combine.");
     this.capabilities = this.local.capabilities;
-    if (isSchemaAware(this.local)) this.local.registerModel(OUTBOX_MODEL, []);
+    if (isSchemaAware(this.local)) {
+      this.local.registerModel(OUTBOX_MODEL, []);
+      if (this.based) this.local.registerModel(BASE_MODEL, []);
+    }
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
@@ -475,6 +518,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** Pull pages until the remote says nothing more follows (a server caps each pull). */
   private async pull(ctx: Context): Promise<void> {
+    // Based mode tells a record with local changes by its outbox entry: the queued ones count too.
+    if (this.based) await this.local.persist(ctx);
     for (;;) {
       const before = this.cursor;
       const more = await this.pullPage(ctx);
@@ -488,6 +533,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // instead of a query per change. Local writes here only queue (they persist after the loop), so
     // every `applyIncoming` sees the same pre-pull state whether read one-by-one or in a batch.
     const localByKey = await this.loadLocalRecords(changes, ctx);
+    if (this.based) {
+      await this.pullBased(changes, localByKey, ctx);
+      this.cursor = cursor;
+      return hasMore === true;
+    }
     let applied = 0;
     for (const incoming of changes) {
       if (isLocalOnly(incoming.model)) continue; // a peer's bookkeeping is never ours to adopt
@@ -518,7 +568,122 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return records;
   }
 
+  /**
+   * Based mode: the server's order is the order. A record with local changes to push, or a held conflict,
+   * stays as it is (the push names the base it was made from); every other record takes the change, and
+   * its base moves to it.
+   */
+  private async pullBased(changes: SyncChange[], localByKey: Map<string, JsonObject>, ctx: Context): Promise<void> {
+    const ours = changes.filter((change) => !isLocalOnly(change.model));
+    if (!ours.length) return;
+    const pending = new Set((await this.outbox(ctx)).map((entry) => keyOf(entry.change.model, entry.change.uuid)));
+    const bases = await this.bases(ours.map((change) => keyOf(change.model, change.uuid)), ctx);
+    for (const incoming of ours) {
+      this.hlc.update(incoming.version);
+      const key = keyOf(incoming.model, incoming.uuid);
+      if (pending.has(key) || bases.get(key)?.held) continue;
+      const local = localByKey.get(key);
+      if (local?.[VERSION_FIELD] !== incoming.version) {
+        if (incoming.record) this.local.save(incoming.model, incoming.record, ctx);
+        else if (incoming.kind === "removed") this.local.remove(incoming.model, { uuid: incoming.uuid }, ctx);
+        // Several changes of one record in a page: the next sees this one.
+        if (incoming.record) localByKey.set(key, incoming.record);
+        else localByKey.delete(key);
+      }
+      this.setBase(key, incoming.version, false, ctx);
+    }
+    await this.local.persist(ctx);
+  }
+
+  /** The outbox entries, as stored. */
+  private async outbox(ctx: Context): Promise<Array<{ uuid: string; change: SyncChange }>> {
+    const rows = await this.local.query({ model: OUTBOX_MODEL, where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
+    return rows as unknown as Array<{ uuid: string; change: SyncChange }>;
+  }
+
+  /** The stored bases of these records, by `model\0uuid`. */
+  private async bases(keys: string[], ctx: Context): Promise<Map<string, BaseRow>> {
+    const out = new Map<string, BaseRow>();
+    const unique = [...new Set(keys)];
+    for (let at = 0; at < unique.length; at += 500) {
+      const rows = await this.local.query(
+        { model: BASE_MODEL, where: inList("uuid", unique.slice(at, at + 500)).serialize(), order: [], paging: { start: 0 } },
+        ctx
+      );
+      for (const row of rows) out.set(String(row.uuid), row as unknown as BaseRow);
+    }
+    return out;
+  }
+
+  private setBase(key: string, version: string | null, held: boolean, ctx: Context): void {
+    this.local.save(BASE_MODEL, { uuid: key, version, held } as unknown as JsonObject, ctx);
+  }
+
+  /**
+   * Based mode: one change per record (its latest), each naming its base. Taken: the base moves to it.
+   * Merged or restamped: the server's record replaces the local one. Refused as stale: the local copy
+   * stays, held, with the server's version as its base, and `onConflict` hears of it.
+   */
+  private async pushBased(ctx: Context): Promise<void> {
+    await this.local.persist(ctx);
+    const entries = await this.outbox(ctx);
+    if (!entries.length) return;
+    const latest = new Map<string, SyncChange>();
+    const entriesOf = new Map<string, string[]>();
+    for (const entry of entries) {
+      const key = keyOf(entry.change.model, entry.change.uuid);
+      const seen = latest.get(key);
+      if (!seen || entry.change.version > seen.version) latest.set(key, entry.change);
+      (entriesOf.get(key) ?? entriesOf.set(key, []).get(key)!).push(String(entry.uuid));
+    }
+    const keys = [...latest.keys()];
+    for (let i = 0; i < keys.length; i += PUSH_CHUNK) {
+      const chunkKeys = keys.slice(i, i + PUSH_CHUNK);
+      const bases = await this.bases(chunkKeys, ctx);
+      const chunk = chunkKeys.map((key) => ({ ...latest.get(key)!, base: bases.get(key)?.version ?? null }));
+      const { acknowledged, conflicts, rejected, merged } = await this.remote.push(chunk, ctx);
+      const taken = new Set(acknowledged);
+      for (const change of chunk) if (taken.has(change.uuid)) this.setBase(keyOf(change.model, change.uuid), change.version, false, ctx);
+      for (const change of merged ?? []) {
+        this.hlc.update(change.version);
+        if (change.record) this.local.save(change.model, change.record, ctx);
+        else if (change.kind === "removed") this.local.remove(change.model, { uuid: change.uuid }, ctx);
+        this.setBase(keyOf(change.model, change.uuid), change.version, false, ctx);
+      }
+      // A target that doesn't compare and set answers last-write-wins conflicts: adopt the winner as such.
+      for (const conflict of conflicts) {
+        if (await this.applyIncoming(conflict, await this.localRecord(conflict.model, conflict.uuid, ctx), ctx)) {
+          this.setBase(keyOf(conflict.model, conflict.uuid), conflict.version, false, ctx);
+        }
+      }
+      const stale: SyncConflict[] = [];
+      for (const rejection of rejected ?? []) {
+        const key = keyOf(rejection.model, rejection.uuid);
+        if (rejection.code !== "STALE_BASE") {
+          await this.adoptRejected(rejection, ctx);
+          if (rejection.current !== undefined) this.setBase(key, rejection.current?.version ?? null, false, ctx);
+          continue;
+        }
+        const theirs = rejection.current ?? null;
+        if (theirs) this.hlc.update(theirs.version);
+        this.setBase(key, rejection.current === undefined ? (bases.get(key)?.version ?? null) : (theirs?.version ?? null), true, ctx);
+        const local = await this.localRecord(rejection.model, rejection.uuid, ctx);
+        stale.push({ model: rejection.model, uuid: rejection.uuid, local: local && local[TOMBSTONE_FIELD] !== true ? local : null, theirs });
+      }
+      for (const key of chunkKeys) for (const uuid of entriesOf.get(key) ?? []) this.local.remove(OUTBOX_MODEL, { uuid }, ctx);
+      await this.local.persist(ctx);
+      for (const conflict of stale) {
+        try {
+          await this.onConflict?.(conflict);
+        } catch {
+          // a notification hook must not stop the sync
+        }
+      }
+    }
+  }
+
   private async push(ctx: Context): Promise<void> {
+    if (this.based) return this.pushBased(ctx);
     // Flush any pending local writes (including just-enqueued outbox entries) so the durable
     // outbox is the source of truth, then read it back.
     await this.local.persist(ctx);

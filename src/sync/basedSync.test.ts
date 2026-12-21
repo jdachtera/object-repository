@@ -1,0 +1,228 @@
+/**
+ * Based mode: every pushed change names the server version it was made from, a compare-and-set target
+ * takes it only while the record still stands there, and merges or refuses otherwise. No client
+ * overwrites an edit it never saw; a refused edit stays on its client, held, until it saves again.
+ */
+import { describe, it, expect } from "vitest";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import type { Backend } from "../core/Backend.js";
+import type { JsonObject } from "../core/types.js";
+import { RESERVED_RECORD_FIELDS, SYSTEM_CONTEXT } from "../core/types.js";
+import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
+import { SyncBackend, type SyncConflict } from "./SyncBackend.js";
+import { BackendSyncTarget, type SyncMerge } from "./BackendSyncTarget.js";
+import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
+import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { all } from "../expressions/index.js";
+import type { QueryPlan } from "../core/QueryPlan.js";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+
+const ctx = SYSTEM_CONTEXT;
+const allNotes: QueryPlan = { model: "Note", where: all().serialize(), order: [], paging: { start: 0 } };
+
+const data = (record: JsonObject | null | undefined): JsonObject =>
+  Object.fromEntries(Object.entries(record ?? {}).filter(([key]) => !RESERVED_RECORD_FIELDS.has(key)));
+
+/** Three-way per field: a field one side left as it was takes the other's; both changed it differently: no merge. */
+const byField: SyncMerge = ({ base, ours, theirs }) => {
+  if (ours.kind === "removed" || theirs.kind === "removed") return null;
+  const b = data(base), o = data(ours.record), t = data(theirs.record);
+  const out: JsonObject = {};
+  for (const field of new Set([...Object.keys(b), ...Object.keys(o), ...Object.keys(t)])) {
+    const [bv, ov, tv] = [JSON.stringify(b[field]), JSON.stringify(o[field]), JSON.stringify(t[field])];
+    if (ov === tv || ov === bv) { if (t[field] !== undefined) out[field] = t[field]!; }
+    else if (tv === bv) { if (o[field] !== undefined) out[field] = o[field]!; }
+    else return null;
+  }
+  return out;
+};
+
+function server(options: { merge?: SyncMerge; store?: Backend; wire?: boolean } = {}) {
+  const target = new BackendSyncTarget(options.store ?? new InMemoryBackend(), { compareAndSet: true, merge: options.merge });
+  const remote: SyncTarget = options.wire === false ? target : new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null })));
+  return { target, remote };
+}
+
+function device(remote: SyncTarget, nodeId: string, conflicts: SyncConflict[] = []) {
+  return new SyncBackend({ local: new InMemoryBackend(), remote, nodeId, based: true, onConflict: (c) => void conflicts.push(c) });
+}
+
+const note = async (d: SyncBackend, uuid = "n1") => data((await d.query(allNotes, ctx)).find((n) => n.uuid === uuid));
+const write = async (d: SyncBackend, record: JsonObject) => {
+  d.save("Note", { ...record }, ctx);
+  await d.persist(ctx);
+};
+
+/** A and B both hold n1 = { title: "t", body: "b" } from the server. */
+async function shared(remote: SyncTarget, conflicts: SyncConflict[] = []) {
+  const a = device(remote, "A");
+  const b = device(remote, "B", conflicts);
+  await write(a, { uuid: "n1", title: "t", body: "b" });
+  await a.reconcile(ctx);
+  await b.reconcile(ctx);
+  return { a, b };
+}
+
+describe("based sync (compare and set)", () => {
+  it("merges two edits of one record made from the same base; both clients end on the merge", async () => {
+    const { remote } = server({ merge: byField });
+    const { a, b } = await shared(remote);
+    await write(a, { uuid: "n1", title: "A's title", body: "b" });
+    await write(b, { uuid: "n1", title: "t", body: "B's body" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx); // B's push missed A's: the server merges them and answers the merge
+    expect(await note(b)).toEqual({ uuid: "n1", title: "A's title", body: "B's body" });
+    await a.reconcile(ctx);
+    expect(await note(a)).toEqual({ uuid: "n1", title: "A's title", body: "B's body" });
+  });
+
+  it("refuses an edit that missed one and does not merge; it stays on its client, held, until saved again", async () => {
+    const conflicts: SyncConflict[] = [];
+    const { remote } = server({ merge: byField });
+    const { a, b } = await shared(remote, conflicts);
+    await write(a, { uuid: "n1", title: "A", body: "b" });
+    await write(b, { uuid: "n1", title: "B", body: "b" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    expect(await note(b)).toEqual({ uuid: "n1", title: "B", body: "b" }); // kept, not overwritten
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]!.local?.title).toBe("B");
+    expect(data(conflicts[0]!.theirs?.record).title).toBe("A");
+    expect(await note(a)).toEqual({ uuid: "n1", title: "A", body: "b" }); // A's edit stands on the server
+
+    // A edits again: B's held copy is left alone by the pull.
+    await write(a, { uuid: "n1", title: "A2", body: "b" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    expect((await note(b)).title).toBe("B");
+
+    // B resolves and saves: pushed from the server's version it last heard of (A), which moved on to A2 —
+    // the per-field merge of base A, ours, theirs A2 still conflicts on the title.
+    await write(b, { uuid: "n1", title: "B resolved", body: "b" });
+    await b.reconcile(ctx);
+    expect(conflicts).toHaveLength(2);
+    expect(data(conflicts[1]!.theirs?.record).title).toBe("A2");
+
+    // Saved again from A2: taken.
+    await write(b, { uuid: "n1", title: "B final", body: "b" });
+    await b.reconcile(ctx);
+    await a.reconcile(ctx);
+    expect((await note(a)).title).toBe("B final");
+    expect((await note(b)).title).toBe("B final");
+    expect(conflicts).toHaveLength(2);
+  });
+
+  it("without a merge hook, every edit that missed one is refused", async () => {
+    const conflicts: SyncConflict[] = [];
+    const { remote } = server();
+    const { a, b } = await shared(remote, conflicts);
+    await write(a, { uuid: "n1", title: "A", body: "b" });
+    await write(b, { uuid: "n1", title: "t", body: "B" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    expect(conflicts).toHaveLength(1);
+    expect(await note(b)).toEqual({ uuid: "n1", title: "t", body: "B" });
+  });
+
+  it("a pull never replaces a record with local changes still to push", async () => {
+    const { remote } = server();
+    const { a, b } = await shared(remote);
+    await write(a, { uuid: "n1", title: "A", body: "b" });
+    await a.reconcile(ctx);
+    await write(b, { uuid: "n1", title: "t", body: "B" });
+    await b.reconcile(ctx); // pulls A's change first, then pushes (refused: no merge hook)
+    expect((await note(b)).body).toBe("B");
+  });
+
+  it("takes an edit from the current version even when its client's clock is behind, restamped past the stored one", async () => {
+    const { remote } = server();
+    const { a, b } = await shared(remote);
+    await write(a, { uuid: "n1", title: "A", body: "b" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    // A clock far in the past on B: its version sorts below A's, but its base is A's version.
+    const slow = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "S", based: true });
+    await slow.reconcile(ctx);
+    const realNow = Date.now;
+    Date.now = () => realNow() - 3_600_000;
+    try {
+      (slow as unknown as { hlc: { reset(): void } }).hlc.reset();
+      await write(slow, { uuid: "n1", title: "slow", body: "b" });
+    } finally {
+      Date.now = realNow;
+    }
+    await slow.reconcile(ctx);
+    await a.reconcile(ctx);
+    expect((await note(a)).title).toBe("slow");
+    expect((await note(slow)).title).toBe("slow");
+  });
+
+  it("refuses a removal that missed an edit, and an edit that missed a removal", async () => {
+    const conflicts: SyncConflict[] = [];
+    const { remote } = server({ merge: byField });
+    const { a, b } = await shared(remote, conflicts);
+    a.remove("Note", { uuid: "n1" }, ctx);
+    await a.persist(ctx);
+    await write(b, { uuid: "n1", title: "B", body: "b" });
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]!.theirs?.kind).toBe("removed");
+    expect((await note(b)).title).toBe("B");
+    expect(await a.query(allNotes, ctx)).toHaveLength(0);
+  });
+
+  it("pushes the latest of several queued changes of one record, from its base", async () => {
+    const pushed: SyncChange[][] = [];
+    const { target } = server({ wire: false });
+    const spy: SyncTarget = {
+      pull: (c, x, o) => target.pull(c, x, o),
+      push: (changes, x) => { pushed.push(changes); return target.push(changes, x); },
+    };
+    const a = device(spy, "A");
+    await write(a, { uuid: "n1", title: "1" });
+    await write(a, { uuid: "n1", title: "2" });
+    await write(a, { uuid: "n1", title: "3" });
+    await a.reconcile(ctx);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]!.map((c) => [data(c.record).title, c.base])).toEqual([["3", null]]);
+    await write(a, { uuid: "n1", title: "4" });
+    await a.reconcile(ctx);
+    expect(pushed[1]![0]!.base).toBe(pushed[0]![0]!.version);
+  });
+
+  it("keeps a client without bases last-write-wins on the same target", async () => {
+    const { remote } = server();
+    const { a } = await shared(remote);
+    const lww = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "L" });
+    await lww.reconcile(ctx);
+    lww.save("Note", { uuid: "n1", title: "lww", body: "b" }, ctx);
+    await lww.persist(ctx);
+    await lww.reconcile(ctx);
+    await a.reconcile(ctx);
+    expect((await note(a)).title).toBe("lww");
+  });
+
+  it("works over a durable SQLite store, and a fresh target over it still merges from the logged base", async () => {
+    const db = new DatabaseSync(":memory:");
+    const first = server({ merge: byField, store: new SQLiteBackend(db) });
+    const { a, b } = await shared(first.remote);
+    await write(a, { uuid: "n1", title: "A", body: "b" });
+    await write(b, { uuid: "n1", title: "t", body: "B" });
+    await a.reconcile(ctx);
+    // The server restarts between A's push and B's.
+    const second = server({ merge: byField, store: new SQLiteBackend(db) });
+    const b2 = b as unknown as { remote: SyncTarget };
+    b2.remote = second.remote;
+    await b.reconcile(ctx);
+    expect(await note(b)).toEqual({ uuid: "n1", title: "A", body: "B" });
+  });
+
+  it("refuses based mode with field-level sync", () => {
+    const { remote } = server();
+    expect(() => new SyncBackend({ local: new InMemoryBackend(), remote, based: true, fieldLevel: true })).toThrow(/based/);
+  });
+});

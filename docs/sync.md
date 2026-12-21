@@ -76,6 +76,33 @@ await backend.reconcile(ctx);
 (ephemeral; re-downloads the log each session). `fieldLevel: true` gives per-field last-write-wins, so
 concurrent edits to different fields of one record both survive. **Set it the same on every client.**
 
+## No overwritten edits (based mode)
+
+Last-write-wins keeps the later edit of a record and drops the other. Where an edit must never be lost
+(a document, a file), run the clients in based mode and the server with compare and set:
+
+```ts
+const target = new BackendSyncTarget(store, {
+  compareAndSet: true,
+  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE).
+  merge: ({ base, ours, theirs }) => mergeThreeWay(base, ours.record, theirs.record),
+});
+
+const backend = new SyncBackend({
+  local, remote, nodeId: deviceId, based: true,
+  onConflict: ({ model, uuid, local, theirs }) => keepTheirsAside(model, uuid, theirs),
+});
+```
+
+Each pushed change names its base, the server version its client last had. The server takes it while
+the record still stands there, merges it with what it missed (the merged record comes back in the push
+result and every client pulls it), or refuses it. A refused edit is not dropped: it stays on its client,
+held, and pulls leave it alone; `onConflict` hears what the server has instead. The client's next save of
+the record pushes from that version and settles it. A pull never replaces a record with local changes
+still to push. Queued changes of one record are pushed as one, the latest. Merging reads the base from
+the server's log, so don't `compact()` such a store. Clients without `based` stay last-write-wins on the
+same server. Based mode and `fieldLevel` don't combine.
+
 ## Server-pushed sync
 
 `backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a

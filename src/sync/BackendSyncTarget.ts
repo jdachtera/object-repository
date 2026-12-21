@@ -15,6 +15,27 @@ import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json } from "../properties/factories.ts";
 import { and, eq, gt, inList, lt, or } from "../expressions/builders.ts";
 import type { Sequence } from "../repository/sequence.ts";
+import type { SyncRejection } from "../core/SyncTarget.ts";
+import { TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
+import { HybridLogicalClock } from "./hlc.ts";
+
+/** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
+export interface SyncMergeInput {
+  model: string;
+  uuid: string;
+  /** The record as it stood at the pushed change's `base` (`null`: the change created it, or the base was a removal). */
+  base: JsonObject | null;
+  /** The pushed change. */
+  ours: SyncChange;
+  /** The change the record stands at now, made since `base` by someone else. */
+  theirs: SyncChange;
+}
+
+/**
+ * Merge a pushed change with the one it missed (`compareAndSet`): the merged record to store, or `null`
+ * when the two don't merge (the push is then refused as `STALE_BASE`, with the stored change).
+ */
+export type SyncMerge = (input: SyncMergeInput) => JsonObject | null | Promise<JsonObject | null>;
 
 export interface BackendSyncTargetOptions {
   /** Model/table name for the durable changelog (default `"__sync_changes__"`). */
@@ -25,6 +46,17 @@ export interface BackendSyncTargetOptions {
    * one a failed push never used.
    */
   gapTimeoutMs?: number;
+  /**
+   * Compare and set: a pushed change that names its `base` (a client in based mode) is accepted only
+   * while the record still stands at that version. One that missed a change is merged with it (`merge`)
+   * or refused as `STALE_BASE`, so no client overwrites an edit it never saw. Changes without a base
+   * stay last-write-wins. Merging needs the base's record, so `compact()` must not run on such a store.
+   */
+  compareAndSet?: boolean;
+  /** Merges a pushed change with the one it missed (`compareAndSet`); without it such a push is refused. */
+  merge?: SyncMerge;
+  /** The node id in the versions this target stamps (merged or restamped changes; default `"server"`). */
+  nodeId?: string;
 }
 
 /** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`). */
@@ -81,8 +113,14 @@ export class BackendSyncTarget implements SyncTarget {
   private ready: Promise<void> | null = null;
   private pushChain: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<SyncChangesListener>();
+  private readonly compareAndSet: boolean;
+  private readonly merge: SyncMerge | undefined;
+  private readonly clock: HybridLogicalClock;
 
   constructor(backend: Backend, options: BackendSyncTargetOptions = {}) {
+    this.compareAndSet = options.compareAndSet ?? false;
+    this.merge = options.merge;
+    this.clock = new HybridLogicalClock(options.nodeId ?? "server");
     const orm = new RepositoryManager({ backend });
     this.orm = orm;
     this.sequenceName = `${options.changelogModel ?? "__sync_changes__"}.seq`;
@@ -169,22 +207,43 @@ export class BackendSyncTarget implements SyncTarget {
     await this.ensureReady();
     const acknowledged: string[] = [];
     const conflicts: SyncChange[] = [];
+    const rejected: SyncRejection[] = [];
+    const merged: SyncChange[] = [];
     const accepted: SyncChange[] = [];
 
     // The latest version per record so far, including this batch's own accepted changes.
     const latest = new Map<string, string>();
+    // The change each record stands at after this batch's accepted changes (compare and set).
+    const standing = new Map<string, SyncChange>();
     // The stored latest change of every record a whole-record change names, read in one query per model.
     const stored = await this.latestRows(changes.filter((change) => !change.fieldVersions));
     for (const change of changes) {
+      const key = `${change.model}\u0000${change.uuid}`;
+      if (this.compareAndSet && change.base !== undefined && !change.fieldVersions) {
+        const row = stored.get(key);
+        const current = standing.get(key) ?? (row ? toChange(row) : null);
+        const outcome = await this.compareAndSetOne(change, current);
+        if (outcome.kind === "refused") {
+          rejected.push({ model: change.model, uuid: change.uuid, code: "STALE_BASE", message: outcome.message, current });
+          continue;
+        }
+        const { base: _base, ...entry } = outcome.change;
+        accepted.push(entry);
+        standing.set(key, entry);
+        latest.set(key, entry.version);
+        if (outcome.kind === "as-is") acknowledged.push(change.uuid);
+        else merged.push(entry);
+        continue;
+      }
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must survive. Append + acknowledge; clients merge per-field on pull (matches the reference).
-      const key = `${change.model}\u0000${change.uuid}`;
       const current = change.fieldVersions ? null : stored.get(key);
       const version = latest.get(key) ?? current?.version;
       if (change.fieldVersions || version === undefined || change.version > version) {
         if (!change.fieldVersions) latest.set(key, change.version);
         acknowledged.push(change.uuid);
         accepted.push(change);
+        if (!change.fieldVersions) standing.set(key, change);
       } else {
         // Beaten by the stored change, or by one earlier in this batch.
         const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
@@ -196,7 +255,52 @@ export class BackendSyncTarget implements SyncTarget {
     accepted.forEach((change, i) => this.append(change, numbers[i]!));
     await this.changes.persist();
     if (accepted.length) notifyAll(this.listeners, accepted);
-    return { acknowledged, conflicts };
+    return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
+  }
+
+  /**
+   * A change that names its base, against the change the record stands at: taken as it is (its base is
+   * the current version, or it creates a record that isn't there), restamped (it is, but its clock is
+   * behind the stored version, which would otherwise keep standing), merged with what it missed, or
+   * refused.
+   */
+  private async compareAndSetOne(
+    change: SyncChange,
+    current: SyncChange | null
+  ): Promise<{ kind: "as-is" | "restamped" | "merged"; change: SyncChange } | { kind: "refused"; message: string }> {
+    const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
+    if ((current?.version ?? null) === change.base || (change.base === null && gone)) {
+      if (!current || change.version > current.version) return { kind: "as-is", change };
+      return { kind: "restamped", change: this.stamped(change, change.record, current) };
+    }
+    const missed = `${change.model} ${JSON.stringify(change.uuid)} changed since version ${JSON.stringify(change.base)}`;
+    if (!this.merge || !current) return { kind: "refused", message: `${missed}; push again from ${JSON.stringify(current?.version ?? null)}.` };
+    let base: JsonObject | null = null;
+    if (change.base !== null) {
+      const rows = (await this.changes
+        .all()
+        .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), eq("version", change.base as string)))
+        .list()) as unknown as ChangeRow[];
+      const row = rows[0];
+      if (!row) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
+      base = row.kind === "saved" && row.record && row.record[TOMBSTONE_FIELD] !== true ? row.record : null;
+    }
+    const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current });
+    if (!record) return { kind: "refused", message: `${missed}, and the two don't merge.` };
+    return { kind: "merged", change: this.stamped(change, record, current) };
+  }
+
+  /** `change` with `record` (a removal's tombstone when `undefined`), under a version past it and `current`. */
+  private stamped(change: SyncChange, record: JsonObject | undefined, current: SyncChange): SyncChange {
+    this.clock.update(current.version);
+    this.clock.update(change.version);
+    const version = this.clock.now();
+    const removed = change.kind === "removed" && record === change.record;
+    const body: JsonObject = removed
+      ? { uuid: change.uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true }
+      : { ...(record ?? {}), uuid: change.uuid, [VERSION_FIELD]: version };
+    if (!removed) delete body[TOMBSTONE_FIELD];
+    return { model: change.model, uuid: change.uuid, kind: removed ? "removed" : "saved", record: body, version };
   }
 
   /**

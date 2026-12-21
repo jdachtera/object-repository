@@ -71,6 +71,14 @@ export interface SyncChange {
    * ordering, tombstone arbitration, and the whole-record fallback when a peer isn't field-level.
    */
   fieldVersions?: Record<string, string>;
+  /**
+   * The version of the record this change was made from, as the client last had it from the server
+   * (`null`: the client had none, so the change creates the record). Sent by a client in based mode
+   * (`SyncBackendOptions.based`). A target that compares and sets (`BackendSyncTarget`'s
+   * `compareAndSet`) accepts the change only while the record still stands at that version; otherwise
+   * it merges the two (`merge`) or refuses the change as `STALE_BASE`. Absent: last-write-wins.
+   */
+  base?: string | null;
 }
 
 export interface SyncPullResult {
@@ -93,13 +101,22 @@ export interface SyncPushResult {
    * of the record (`current`), or drops its own copy where the server has none it may see.
    */
   rejected?: SyncRejection[];
+  /**
+   * Changes the server accepted in another form than they were pushed: merged with a change another
+   * client made since the change's base, or restamped past the record's current version. The client
+   * stores each as the record (the server's log holds it as such) and drops its own change.
+   */
+  merged?: SyncChange[];
 }
 
 /** One change a server refused (see `SyncPushResult.rejected`). */
 export interface SyncRejection {
   model: string;
   uuid: Uuid;
-  /** Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, … */
+  /**
+   * Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, or `STALE_BASE` (the record moved on past
+   * the change's `base`, and the server could not merge the two; `current` is what it stands at now).
+   */
   code: string;
   message: string;
   /**

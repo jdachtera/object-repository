@@ -276,7 +276,22 @@ export class SyncTargetAdapter implements TransportAdapter {
       const visible = this.visibleChange(change, ctx);
       if (visible) conflicts.push(visible);
     }
-    return { ...result, conflicts };
+    const scoped: SyncPushResult = { ...result, conflicts };
+    // A target that compares and sets answers merged changes and refusals with the stored record: as the client may see it.
+    if (result.merged) {
+      const merged: SyncChange[] = [];
+      for (const change of result.merged) {
+        const visible = this.visibleChange(change, ctx);
+        if (visible) merged.push(visible);
+      }
+      scoped.merged = merged;
+    }
+    if (result.rejected) {
+      scoped.rejected = result.rejected.map((rejection) =>
+        rejection.current ? { ...rejection, current: this.visibleChange(rejection.current, ctx) } : rejection
+      );
+    }
+    return scoped;
   }
 
   /**
@@ -317,6 +332,9 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (kind !== "saved" && kind !== "removed") throw new ValidationError([{ message: `A change's kind must be "saved" or "removed".` }]);
       if (typeof change.version !== "string") throw new ValidationError([{ message: "A change's version must be a string." }]);
       this.checkVersion(change.version);
+      if (change.base !== undefined && change.base !== null && typeof change.base !== "string") {
+        throw new ValidationError([{ message: "A change's base must be a version string or null." }]);
+      }
       for (const stamp of Object.values(change.fieldVersions ?? {})) this.checkVersion(stamp);
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);

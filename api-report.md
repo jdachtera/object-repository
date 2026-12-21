@@ -709,6 +709,7 @@ interface SyncChange
   record?: JsonObject | undefined
   version: string
   fieldVersions?: Record<string, string> | undefined
+  base?: string | null | undefined
 type SyncChangesListener = (changes: readonly SyncChange[]) => void
 type SyncCursor = string
 interface SyncPullOptions
@@ -721,6 +722,7 @@ interface SyncPushResult
   acknowledged: string[]
   conflicts: SyncChange[]
   rejected?: SyncRejection[] | undefined
+  merged?: SyncChange[] | undefined
 interface SyncRejection
   model: string
   uuid: string
@@ -1846,6 +1848,9 @@ class BackendSyncTarget
 interface BackendSyncTargetOptions
   changelogModel?: string | undefined
   gapTimeoutMs?: number | undefined
+  compareAndSet?: boolean | undefined
+  merge?: SyncMerge | undefined
+  nodeId?: string | undefined
 class HybridLogicalClock
   new(nodeId: string) => HybridLogicalClock
   now() => string
@@ -1889,6 +1894,20 @@ interface SyncBackendOptions
   onRejected?: ((rejection: SyncRejection) => void) | undefined
   fieldLevel?: boolean | undefined
   schema?: SchemaAdvertisement | undefined
+  based?: boolean | undefined
+  onConflict?: ((conflict: SyncConflict) => void | Promise<void>) | undefined
+interface SyncConflict
+  model: string
+  uuid: string
+  local: JsonObject | null
+  theirs: SyncChange | null
+type SyncMerge = (input: SyncMergeInput) => JsonObject | null | Promise<JsonObject | null>
+interface SyncMergeInput
+  model: string
+  uuid: string
+  base: JsonObject | null
+  ours: SyncChange
+  theirs: SyncChange
 class SyncSchemaError
   new(code: SchemaRefusalCode, message: string) => SyncSchemaError
   readonly code: SchemaRefusalCode
@@ -2921,6 +2940,7 @@ interface SyncChange
   record?: JsonObject | undefined
   version: string
   fieldVersions?: Record<string, string> | undefined
+  base?: string | null | undefined
 type SyncChangesListener = (changes: readonly SyncChange[]) => void
 type SyncCursor = string
 interface SyncPullOptions
@@ -2933,6 +2953,7 @@ interface SyncPushResult
   acknowledged: string[]
   conflicts: SyncChange[]
   rejected?: SyncRejection[] | undefined
+  merged?: SyncChange[] | undefined
 interface SyncRejection
   model: string
   uuid: string
