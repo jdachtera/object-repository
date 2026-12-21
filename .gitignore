@@ -6,5 +6,6 @@ dist
 docs/api
 *.tsbuildinfo
 reports/
+blobs/
 .stryker-tmp/
 *.tgz

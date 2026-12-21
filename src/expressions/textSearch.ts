@@ -18,6 +18,11 @@ export interface TextQuery {
   exclude: string[];
 }
 
+/** The words of `text` as a `portable` text index records them: runs of letters, marks and digits, folded. */
+export function textWords(text: string): string[] {
+  return foldText(text).match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
+}
+
 /** Fields to search: a list, or a weight per field for `textScore` (default 1). */
 export type TextFields = readonly string[] | Readonly<Record<string, number>>;
 
@@ -60,6 +65,41 @@ function occurrences(text: string, term: string): { all: number; words: number }
   return { all, words };
 }
 
+function textAt(record: object, path: string): string {
+  const value = path.split(".").reduce<unknown>((at, key) => (at !== null && typeof at === "object" ? (at as Record<string, unknown>)[key] : undefined), record);
+  return typeof value === "string" ? value : "";
+}
+
+/** How often the word sequence `term` occurs in `words`. */
+function sequences(words: readonly string[], term: readonly string[]): number {
+  let count = 0;
+  for (let at = 0; at + term.length <= words.length; at++) if (term.every((word, i) => words[at + i] === word)) count++;
+  return count;
+}
+
+/**
+ * `textScore` by whole words, as an engine's text index matches: a term counts where its words follow one
+ * another in a field. 0 when an included term is nowhere, or an excluded one is somewhere.
+ */
+export function wordScore(record: object, fields: TextFields, query: TextQuery): number {
+  const texts = (Array.isArray(fields) ? fields.map((name): [string, number] => [name as string, 1]) : Object.entries(fields as Record<string, number>)).map(
+    ([name, weight]) => ({ words: textWords(textAt(record, name)), weight })
+  );
+  const scoreOf = (term: string) => {
+    const words = textWords(term);
+    return words.length === 0 ? null : texts.reduce((sum, text) => sum + sequences(text.words, words) * text.weight, 0);
+  };
+  if (query.exclude.some((term) => (scoreOf(term) ?? 0) > 0)) return 0;
+  let score = 0;
+  for (const term of query.include) {
+    const found = scoreOf(term);
+    if (found === null) continue; // nothing but punctuation: no word to look for
+    if (found === 0) return 0;
+    score += found;
+  }
+  return score;
+}
+
 /**
  * How well `record` matches `query` over `fields`: per included term and field, its occurrences (a
  * whole-word one counts twice) times the field's weight. 0 when an included term is missing everywhere
@@ -68,10 +108,7 @@ function occurrences(text: string, term: string): { all: number; words: number }
 export function textScore(record: object, fields: TextFields, query: string | TextQuery): number {
   const weights: Record<string, number> = Array.isArray(fields) ? Object.fromEntries(fields.map((name) => [name, 1])) : { ...(fields as Record<string, number>) };
   const parsed = typeof query === "string" ? parseTextQuery(query) : query;
-  const texts = Object.keys(weights).map((name) => {
-    const value = name.split(".").reduce<unknown>((at, key) => (at !== null && typeof at === "object" ? (at as Record<string, unknown>)[key] : undefined), record);
-    return { text: typeof value === "string" ? foldText(value) : "", weight: weights[name]! };
-  });
+  const texts = Object.keys(weights).map((name) => ({ text: foldText(textAt(record, name)), weight: weights[name]! }));
   if (parsed.exclude.some((term) => texts.some(({ text }) => text.includes(term)))) return 0;
   let score = 0;
   for (const term of parsed.include) {

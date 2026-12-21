@@ -8,6 +8,30 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- Vector search on every engine: a `vector({ dimensions })` property and
+  `nearest(field, vector, { limit, metric })`, under the collection's filter and read rules. Postgres with
+  pgvector searches in the database, through HNSW with a declared `vector` index
+  (`VectorSearchingBackend`); elsewhere matching records are compared in the application, up to `maxScan`
+  (`ScanLimitError`). See [docs/VECTOR_SEARCH.md](docs/VECTOR_SEARCH.md).
+- `portable` indexes, opt-in: a `vector` index with `portable: "compact"` stores a small copy of each
+  vector, and a `text` index with `portable: true` each record's words, which `nearest` and `search` go
+  through on engines without a search of their own. Written with every save, patch and upsert; a
+  migration's `addIndex` fills them for stored records (`fillIndex`).
+- `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
+  rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
+  whole table, a read rule still means the portable search.
+- A projected read on SQL selects only the columns it needs.
+- Sync without overwritten edits: a `SyncBackend` with `based: true` names each pushed change's base (the
+  server version it was made from, `SyncChange.base`), and a `BackendSyncTarget` with `compareAndSet: true`
+  takes it only while the record still stands there. It merges it with what it missed (`merge`, answered as
+  `SyncPushResult.merged`) or refuses it as `STALE_BASE`; the refused edit stays on its client, held from
+  pulls, and `onConflict` hears of it. See [docs/sync.md](docs/sync.md).
+  Such a target can `stamp` what only the server sets, commit a table kept from the log with it
+  (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
+  change, and stays compare-and-set across hubs in several processes over one store.
+  `atomic` pushes are all or nothing, and `history(model, uuid)` reads a record's logged changes.
+  Edits made while a push or pull is under way, answers that get lost, and reconciles started at once
+  neither overwrite an unseen edit nor conflict with the client's own.
 - A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
   the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
   its conflicts without a second call.
@@ -21,7 +45,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - `search(query, { fields, index })` searches a declared `text` index with the engine's own full-text
   search: `tsvector @@ websearch_to_tsquery` over a GIN index on Postgres, `$text` on Mongo, ranked by
   the engine's score, under the collection's filter. A text index takes a `language` (stemming, stop
-  words). Elsewhere, and behind a `PolicyBackend`, it is the portable search (`TextSearchingBackend`).
+  words). Elsewhere it is the portable search (`TextSearchingBackend`).
 - An uncorrelated `existsIn` / `notExistsIn` over two columns runs as `EXISTS (…)` inside the list's or
   count's statement on Postgres, MySQL and SQLite, instead of reading the other model and sending an
   `IN` list. A backend offers it with `compilesRelated` (`RelatedPushdownBackend`); `PolicyBackend`

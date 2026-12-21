@@ -10,6 +10,7 @@
  * `applyContracts` defaults to **false**, so a bare `migrate()` in a deploy script can only ever add.
  * Contracts whose gate has cleared are reported as `releasable` and wait for someone to say so.
  */
+import { withDerivedFields } from "../repository/derived.ts";
 import type { Backend, FieldSpec, IndexSpec, TransactionalBackend } from "../core/Backend.ts";
 import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
@@ -654,7 +655,7 @@ function followLayout(options: Running, op: MigrationOp): void {
   } else if (op.kind === "dropField") {
     options.models[op.model] = { ...layout, fields: layout.fields.filter((field) => field.name !== op.field) };
   } else if (op.kind === "addIndex") {
-    options.models[op.model] = { ...layout, indexes: [...layout.indexes.filter((i) => i.name !== op.index.name), op.index] };
+    options.models[op.model] = { ...layout, fields: withDerivedFields(layout.fields, [op.index]), indexes: [...layout.indexes.filter((i) => i.name !== op.index.name), op.index] };
   } else if (op.kind === "dropIndex") {
     options.models[op.model] = { ...layout, indexes: layout.indexes.filter((i) => i.name !== op.index) };
   } else if (op.kind === "renameField") {

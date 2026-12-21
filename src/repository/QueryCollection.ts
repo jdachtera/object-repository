@@ -1,8 +1,11 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
-import { parseTextQuery, textScore, textSearch, type TextFields } from "../expressions/textSearch.ts";
+import { all, and, contains, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
+import type { IndexSpec } from "../core/Backend.ts";
+import { parseTextQuery, textScore, textSearch, textWords, wordScore, type TextFields } from "../expressions/textSearch.ts";
+import { derivedFieldName } from "./derived.ts";
+import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
 import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
@@ -50,6 +53,9 @@ export type GroupKey<V> = V extends Date
       ? string
       : V;
 
+/** The names of a model's fields holding a `number[]`: what `nearest()` can search. */
+export type VectorKeys<T> = { [K in keyof T & string]-?: NonNullable<T[K]> extends number[] ? K : never }[keyof T & string];
+
 /** Per-read options that stay off the serializable `QueryPlan` (a Repository-execution concern). */
 export interface ReadOptions {
   /** Include soft-deleted rows (default: excluded on a soft-delete model). */
@@ -89,6 +95,10 @@ export interface Queryable<T> {
   ): Promise<Array<{ record: T; depth: number }> | null>;
   /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
   runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
+  /** The records whose vector is nearest to a given one (`nearest`), best first. */
+  runNearest?(plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
+  /** The model's indexes, for what a `portable` one keeps. */
+  readonly indexes?: readonly IndexSpec[];
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
   encodeKey(property: string, value: unknown): JsonValue;
   /**
@@ -577,7 +587,8 @@ export class QueryCollection<T> {
    * With `index`, the name of a declared `text` index over those fields, an engine with full-text search
    * (Postgres, Mongo) runs it instead, through the index, under this collection's filter: then matching
    * and ranking are the engine's (stemming and stop words by the index's `language`, its own score), not
-   * the portable ones. Elsewhere, and behind a `PolicyBackend`, it is the portable search.
+   * the portable ones. Elsewhere it is the portable search, over the records holding every word of the
+   * query where the index is `portable`: that one matches whole words, and `fields` must be the index's.
    */
   async search(query: string, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }>> {
     if (options.index !== undefined && this.source.runTextSearch) {
@@ -586,11 +597,49 @@ export class QueryCollection<T> {
       if (native) return native;
     }
     const parsed = parseTextQuery(query);
+    const byWords = await this.searchWords(parsed, options);
+    if (byWords) return byWords;
     const rows = await this.filter(textSearch(options.fields, query)).list();
     const scored = rows.map((record, index) => ({ record, score: textScore(record as object, options.fields, parsed), index }));
     scored.sort((a, b) => b.score - a.score || a.index - b.index);
     const kept = options.limit === undefined ? scored : scored.slice(0, options.limit);
     return kept.map(({ record, score }) => ({ record, score }));
+  }
+
+  /**
+   * `search` through the word lists a `portable` text index keeps: the store finds the records holding every
+   * word of the query (and those without a list yet), which are matched by whole word and scored here.
+   */
+  private async searchWords(parsed: ReturnType<typeof parseTextQuery>, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }> | null> {
+    const index = options.index === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === options.index && spec.text);
+    const kept = index && derivedFieldName(index);
+    const words = [...new Set(parsed.include.flatMap(textWords))];
+    if (!index || !kept || words.length === 0) return null;
+    const names: readonly string[] = Array.isArray(options.fields) ? options.fields : Object.keys(options.fields);
+    const outside = names.find((name) => !index.fields.some((field) => field.path === name));
+    if (outside !== undefined) throw new Error(`search(): "${outside}" is not covered by the index "${index.name}".`);
+    const rows = await this.filter(or(isNull(kept), and(...words.map((word) => contains(kept, word))))).list();
+    const scored = rows.map((record, at) => ({ record, score: wordScore(record as object, options.fields, parsed), at })).filter(({ score }) => score > 0);
+    scored.sort((a, b) => b.score - a.score || a.at - b.at);
+    return (options.limit === undefined ? scored : scored.slice(0, options.limit)).map(({ record, score }) => ({ record, score }));
+  }
+
+  /**
+   * This collection's records whose vector in `property`, a `vector()` field, is closest to `vector`, best
+   * first: `chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 })`. A higher score is
+   * better: cosine similarity, the dot product, or the negated euclidean distance; ties go by uuid. Records
+   * without a vector don't match. The collection's order doesn't apply, and it can't have a page.
+   *
+   * On Postgres with pgvector the database searches, through a declared vector index where there is one.
+   * Elsewhere matching records are compared here: by the compact copies a `portable: "compact"` index keeps,
+   * then in full for the best of them, or all in full. Past `maxScan` records that fails (`ScanLimitError`).
+   * An index makes the result approximate: `exact: true` compares every matching vector.
+   */
+  async nearest(property: VectorKeys<T>, vector: readonly number[] | Float32Array, options: NearestOptions = {}): Promise<Array<{ record: T; score: number }>> {
+    const plan = this.toPlan();
+    if (plan.paging.start !== 0 || plan.paging.end !== undefined) throw new Error("nearest(): the collection has a page; use the `limit` option instead.");
+    if (!this.source.runNearest) throw new Error("nearest(): this collection's source has no vector search.");
+    return this.source.runNearest(plan, property, vector as readonly number[], options, this.opts());
   }
 
   /** This collection's records whose `property` is one of `keys` (deduplicated), by key id, in batches. */

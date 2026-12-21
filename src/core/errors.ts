@@ -29,6 +29,21 @@ export class RemoteError extends ObjectRepositoryError {
 }
 
 /**
+ * A search refused because it would have to read more than `maxScan` records: the engine has no index that
+ * answers it. Narrow the collection, declare an index the engine can use, or raise `maxScan`.
+ */
+export class ScanLimitError extends ObjectRepositoryError {
+  constructor(
+    readonly model: string,
+    readonly maxScan: number,
+    advice: string
+  ) {
+    super(`nearest() on "${model}" would read more than ${maxScan} records. ${advice}`, "SCAN_LIMIT");
+    this.name = "ScanLimitError";
+  }
+}
+
+/**
  * A removal refused because records still reference the removed one through a relation declared
  * `onDelete: "restrict"`: `referrers` records of `model` hold it in `relation`. Nothing of the persist that
  * carried the removal was written.

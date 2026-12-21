@@ -13,10 +13,13 @@ import type {
   PatchingBackend,
   RawQueryable,
   SchemaAwareBackend,
+  TextSearchingBackend,
+  VectorSearchingBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isCounting, isMultiPatching, isRawQueryable, isSchemaAware } from "../../core/Backend.ts";
+import { isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching } from "../../core/Backend.ts";
 import { applyPatch } from "../../repository/patch.ts";
+import { applyDerived, derivedFields, type DerivedField } from "../../repository/derived.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
@@ -91,6 +94,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private pending: PendingWrite[] = [];
   /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
   private readonly fields = new Map<string, string[]>();
+  /** Per model, its declared indexes, and the fields its portable ones keep. */
+  private readonly indexes = new Map<string, IndexSpec[]>();
+  private readonly derived = new Map<string, DerivedField[]>();
   /** Weak, so a server minting a context per request doesn't accumulate them. */
   private readonly contextKeys = new WeakMap<Context, number>();
   private nextContextKey = 0;
@@ -110,7 +116,35 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         await this.policedPatch(inner, model, eq("uuid", uuid).serialize(), ops, ctx);
       };
     }
+    // The store's own searches, with the read filter in the plan: never applied to finished hits, which
+    // would leave fewer than asked for, or none.
+    if (isTextSearching(inner)) {
+      this.textSearch = async (plan, index, query, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        this.refuseHiddenReads(plan, hidden);
+        const spec = this.indexes.get(plan.model)?.find((candidate) => candidate.name === index);
+        this.refuseHidden(plan.model, spec?.fields.map((field) => field.path) ?? [], hidden);
+        const readable = this.rewrite(plan, ctx);
+        // Its scores would tell how common the words are among the records the filter leaves out.
+        if (readable !== plan && inner.textScoresSpanTable) return null;
+        const hits = await inner.textSearch(readable, index, query, ctx);
+        return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
+      };
+    }
+    if (isVectorSearching(inner)) {
+      this.vectorSearch = async (plan, search, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        this.refuseHiddenReads(plan, hidden);
+        this.refuseHidden(plan.model, [search.field], hidden);
+        const hits = await inner.vectorSearch(this.rewrite(plan, ctx), search, ctx);
+        return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
+      };
+    }
   }
+
+  /** Set when the wrapped store has a text or vector search of its own. */
+  readonly textSearch?: TextSearchingBackend["textSearch"];
+  readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */
   readonly patchMany?: MultiPatchingBackend["patchMany"];
@@ -133,7 +167,11 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const hidden = this.hidden(model, ctx);
     const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
     this.refuseHiddenReads(plan, hidden);
-    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!));
+    // What a portable index keeps of a field this context can't see was computed without it: cleared, so
+    // the record is searched in full until it is next saved or filled.
+    for (const { name } of this.derived.get(model) ?? []) if (hidden?.has(name) && name in ops) ops = { ...ops, [name]: { kind: "unset" } };
+    const kept = new Set((this.derived.get(model) ?? []).map((field) => field.name));
+    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!) && !kept.has(path));
     if (named) throw new PolicyError(`Write to "${model}.${named.split(".")[0]}" denied for the current context.`);
     const readable = this.rewrite(plan, ctx);
     if (!this.policy.write) return inner.patchMany(model, readable.where, ops, ctx);
@@ -161,6 +199,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     if (fields) this.fields.set(model, fields.map((field) => field.name));
+    this.indexes.set(model, indexes);
+    this.derived.set(model, derivedFields(indexes));
     const mirrors = new Map<string, string>();
     for (const field of fields ?? []) if (field.mirroredBy) mirrors.set(field.name, field.mirroredBy);
     if (mirrors.size) this.mirrors.set(model, mirrors);
@@ -186,6 +226,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         hidden.add(legacy);
       }
     }
+    for (const field of this.derived.get(model) ?? []) {
+      if (field.sources.some((source) => hidden.has(source.split(".")[0]!))) hidden.add(field.name);
+    }
     hidden.delete("uuid");
     return hidden;
   }
@@ -207,6 +250,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         throw new PolicyError(`Reading "${plan.model}" by "${head}" is denied for the current context.`);
       }
     }
+  }
+
+  /** Refuse a search through fields hidden from the context: its hits would tell their values. */
+  private refuseHidden(model: string, paths: readonly string[], hidden: ReadonlySet<string> | null): void {
+    const head = paths.map((path) => path.split(".")[0]!).find((name) => hidden?.has(name));
+    if (head) throw new PolicyError(`Searching "${model}" by "${head}" is denied for the current context.`);
   }
 
   /**
@@ -288,6 +337,11 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       throw new PolicyError(`Write to "${model}" denied: a record's uuid must be a string.`);
     }
     const hidden = this.hidden(model, ctx);
+    // What a portable index keeps of a hidden field: the context's own value was computed without that
+    // field, so it is dropped here and computed again once the hidden values are back (`keepHidden`).
+    if (hidden && (this.derived.get(model) ?? []).some(({ name }) => hidden.has(name) && name in record)) {
+      record = Object.fromEntries(Object.entries(record).filter(([key]) => !hidden.has(key) || !this.derived.get(model)!.some(({ name }) => name === key)));
+    }
     const written = hidden && Object.keys(record).find((key) => hidden.has(key));
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
@@ -344,9 +398,11 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private keepHidden(change: PendingWrite, stored: Map<string, JsonObject>): JsonObject {
     const hidden = this.hidden(change.model, change.ctx);
     const row = hidden && typeof change.record.uuid === "string" ? stored.get(`${change.model}\0${change.record.uuid}`) : undefined;
-    if (!hidden || !row) return change.record;
+    const recomputed = hidden ? (this.derived.get(change.model) ?? []).filter((field) => hidden.has(field.name)) : [];
+    if (!hidden || (!row && !recomputed.length)) return change.record;
     const record = { ...change.record };
-    for (const name of hidden) if (row[name] !== undefined) record[name] = row[name]!;
+    if (row) for (const name of hidden) if (row[name] !== undefined) record[name] = row[name]!;
+    for (const field of recomputed) applyDerived(record, field);
     return record;
   }
 

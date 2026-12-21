@@ -26,6 +26,7 @@ import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import { cloneValue, coerce, fitsStored } from "./coerce.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
+import { applyDerived, derivedField, withDerivedFields } from "../repository/derived.ts";
 import type { MigrationOp, MigrationProgress, Phase, RecordTransform, StoredType } from "./types.ts";
 
 export interface ExecuteOptions {
@@ -208,8 +209,19 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
       }
       const kept = (options.indexesNow ?? schema.indexes).filter((index) => index.name !== named);
       options.registered?.add(op.model);
-      await register(backend, op.model, schema.fields, op.kind === "addIndex" ? [...kept, op.index] : kept);
+      const fields = op.kind === "addIndex" ? withDerivedFields(schema.fields, [op.index]) : schema.fields;
+      await register(backend, op.model, fields, op.kind === "addIndex" ? [...kept, op.index] : kept);
       return { rows: 0 };
+    }
+
+    case "fillIndex": {
+      const field = derivedField(op.index);
+      if (!field) return { rows: 0 };
+      return rewrite(backend, op, options, [field.name], (record) => {
+        const next = { ...record };
+        applyDerived(next, field);
+        return JSON.stringify(next[field.name] ?? null) === JSON.stringify(record[field.name] ?? null) ? null : next;
+      });
     }
 
     case "rawSql":
@@ -358,6 +370,8 @@ function fieldsWritten(op: MigrationOp): FieldSpec[] {
       return [{ name: op.field, type: op.type }];
     case "retypeField":
       return [{ name: op.field, type: op.to }];
+    case "fillIndex":
+      return withDerivedFields([], [op.index]);
     default:
       return [];
   }

@@ -1,5 +1,6 @@
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
+import { applyDerived, isDerivedName, type DerivedField } from "../repository/derived.ts";
 import type { AnyProperty } from "../properties/infer.ts";
 import type { PropertyMap } from "../properties/infer.ts";
 import { ValidationError } from "../properties/schema.ts";
@@ -60,7 +61,9 @@ export function validateWireRecord(
   record: unknown,
   path: (string | number)[] = [],
   /** Fields hidden from the writer: neither required nor defaulted when absent (the store keeps them). */
-  hidden?: ReadonlySet<string>
+  hidden?: ReadonlySet<string>,
+  /** What the server's `portable` indexes keep: computed here, whatever the client sent. */
+  derived?: readonly DerivedField[]
 ): JsonObject {
   const properties = lookup(model);
   if (!properties) refuse(model, path, "this model is not defined on the server.");
@@ -83,6 +86,8 @@ export function validateWireRecord(
       continue;
     }
     if (Object.prototype.hasOwnProperty.call(properties, key)) continue; // declared: checked below
+    // What a portable index keeps: the client's own copy is never taken.
+    if (isDerivedName(key)) continue;
     if (!isFieldName(key)) {
       refuse(model, [...path, key], "this field name is reserved or can't be written.");
     }
@@ -132,7 +137,9 @@ export function validateWireRecord(
         break;
     }
   }
-  return { ...Object.fromEntries(undeclared), ...out };
+  const checked: JsonObject = { ...Object.fromEntries(undeclared), ...out };
+  for (const field of derived ?? []) if (!hidden?.has(field.name)) applyDerived(checked, field);
+  return checked;
 }
 
 /** Decode, validate and re-encode one stored scalar; any failure is the client's input, refused. */

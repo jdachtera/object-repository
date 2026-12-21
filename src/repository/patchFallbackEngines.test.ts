@@ -36,6 +36,8 @@ function define(backend: Backend) {
   const notes = orm.define({
     name: "pfb_notes",
     timestamps: true,
+    // Keeps the words of both fields in one of its own: a patch of either has to store that too.
+    indexes: [{ name: "words", fields: ["title", "body"], text: true, portable: true }],
     properties: { title: text(), body: text(), n: integer(), meta: embedded<{ a?: number; b?: number }>(), owner: relationToOne({ model: "pfb_owners" }) }
   });
   orm.define({ name: "pfb_owners", properties: { name: text() } });

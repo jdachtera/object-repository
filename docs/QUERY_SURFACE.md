@@ -66,8 +66,14 @@ for application-level gaps.
   With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
   (`tsvector @@ websearch_to_tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
-  Postgres and Mongo), under the collection's filter. Results then differ by engine; on MySQL, and
-  behind a `PolicyBackend`, it is the portable search.
+  Postgres and Mongo), under the collection's filter and a `PolicyBackend`'s read rule. Results
+  then differ by engine; on MySQL, IndexedDB, and SQLite under a read rule, it is the portable search. An
+  index declared `portable: true` also stores each record's words, so that search reads only the records
+  holding them ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)).
+- **Nearest vectors:** `nearest(field, vector, { limit, metric })` over a `vector({ dimensions })` field, best
+  first with scores, under the collection's filter and read rules: pgvector on Postgres, compared in the
+  application elsewhere, faster with an index declared `portable: "compact"`. See
+  [VECTOR_SEARCH.md](VECTOR_SEARCH.md).
 - **JSON tests:** `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite.
 
 ## Gaps and caveats

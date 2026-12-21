@@ -9,6 +9,7 @@ import { decimalSpec } from "../core/decimal.ts";
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
+import { derivedFieldName, withDerivedFields } from "../repository/derived.ts";
 import { MigrationBlockedError } from "./errors.ts";
 import type { Migration, MigrationBlocker, MigrationBuilder, MigrationOp, PhasedOps, Phase, StoredType } from "./types.ts";
 
@@ -17,7 +18,7 @@ export class OpRecorder implements MigrationBuilder {
   readonly ops: MigrationOp[] = [];
 
   createModel(model: string, fields: FieldSpec[], indexes?: IndexSpec[]): void {
-    this.ops.push({ kind: "createModel", model, fields, ...(indexes ? { indexes } : {}) });
+    this.ops.push({ kind: "createModel", model, fields: withDerivedFields(fields, indexes), ...(indexes ? { indexes } : {}) });
   }
   dropModel(model: string): void {
     this.ops.push({ kind: "dropModel", model });
@@ -47,6 +48,7 @@ export class OpRecorder implements MigrationBuilder {
   }
   addIndex(model: string, index: IndexSpec): void {
     this.ops.push({ kind: "addIndex", model, index });
+    if (derivedFieldName(index)) this.ops.push({ kind: "fillIndex", model, index, phase: "expand" });
   }
   dropIndex(model: string, name: string): void {
     this.ops.push({ kind: "dropIndex", model, index: name });
@@ -121,6 +123,8 @@ export function classify(op: MigrationOp): Phase {
       return op.overwrite ? "contract" : "expand";
     case "transform":
       return op.phase ?? "contract";
+    case "fillIndex":
+      return op.phase;
     case "retypeField":
       return isWidening(op.from, op.to) ? "expand" : "contract";
     case "addIndex":
@@ -200,6 +204,8 @@ function desugar(ops: MigrationOp[]): PhasedOps {
       continue;
     }
     (classify(op) === "expand" ? expand : contract).push(op);
+    // Older builds write the indexed field without what the index keeps of it, for as long as they run.
+    if (op.kind === "fillIndex" && op.phase === "expand") contract.push({ ...op, phase: "contract" });
   }
   return { expand, contract };
 }
@@ -261,6 +267,7 @@ function touched(op: MigrationOp): string[] {
     case "copyField":
       return [key(op.from), key(op.to)];
     case "addIndex":
+    case "fillIndex":
       return [...op.index.fields.map((field) => key(field.path)), key(`#${op.index.name}`)];
     case "dropIndex":
       return [key(`#${op.index}`)];
@@ -286,6 +293,8 @@ function describeOp(op: MigrationOp): string {
       return `${op.kind}(${op.model}.${op.from} → ${op.to})`;
     case "addIndex":
       return `addIndex(${op.model}.${op.index.name})`;
+    case "fillIndex":
+      return `fillIndex(${op.model}.${op.index.name})`;
     case "dropIndex":
       return `dropIndex(${op.model}.${op.index})`;
     case "transform":

@@ -1,3 +1,4 @@
+import { derivedFieldName, WORDS_RECORDED } from "../../repository/derived.ts";
 import type {
   Backend,
   LeasingBackend,
@@ -140,6 +141,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
 
     const tx = db.transaction(plan.model, "readonly");
     const store = tx.objectStore(plan.model);
+    if (!hint) {
+      const listed = await this.byWord(store, plan.where);
+      if (listed) {
+        await transactionDone(tx);
+        const result = scan(listed, plan);
+        return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
+      }
+    }
     const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
     const candidates = await requestResult<JsonObject[]>(
       hint ? source.getAll(hint.range) : store.getAll()
@@ -149,6 +158,24 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     // Push-down only narrows; re-apply the full filter, then order + page.
     const result = scan(candidates, plan);
     return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
+  }
+
+  /**
+   * The records a `portable` text search has to look at (`QueryCollection.search`: no word list yet, or every
+   * word of the query in it), through the multi-entry index over the lists. An index holds no entry for a
+   * record without a list, so it answers only once every record has one, which counting tells: each list
+   * holds `WORDS_RECORDED`. `null` for any other filter, or before then.
+   */
+  private async byWord(store: IDBObjectStore, where: ExpressionNode): Promise<JsonObject[] | null> {
+    const search = wordSearch(where);
+    if (!search || !store.indexNames.contains(search.field) || !store.index(search.field).multiEntry) return null;
+    const index = store.index(search.field);
+    const [all, listed, ...counts] = await Promise.all(
+      [store.count(), index.count(this.keyRange.only(WORDS_RECORDED)), ...search.words.map((word) => index.count(this.keyRange.only(word)))].map((request) => requestResult<number>(request))
+    );
+    if (all !== listed) return null;
+    const rarest = search.words[counts.indexOf(Math.min(...counts))]!;
+    return requestResult<JsonObject[]>(index.getAll(this.keyRange.only(rarest)));
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -434,6 +461,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     if (op.kind !== "dropIndex") return null;
     this.models.set(op.model, (this.models.get(op.model) ?? []).filter((index) => index.name !== op.index));
     this.droppedIndexes.add(`${op.model}\0${op.index}`);
+    this.droppedIndexes.add(`${op.model}\0${derivedFieldName({ name: op.index, text: true, portable: true })}`);
     await this.ensureOpen(op.model);
     return { rows: 0 };
   }
@@ -515,6 +543,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   private indexedProperties(model: string): Set<string> {
     const set = new Set<string>(["uuid"]); // primary key is always range-queryable
     for (const index of this.models.get(model) ?? []) {
+      if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not built here
       // Only single-field indexes whose name matches the field push down a range (`store.index(field)`);
       // compound / custom-named indexes are still built but not used for range narrowing.
       if (index.fields.length === 1 && index.fields[0]!.path === index.name) set.add(index.name);
@@ -550,8 +579,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       if (!db.objectStoreNames.contains(model)) return false;
       const present = this.presentIndexes.get(model);
       for (const name of present?.keys() ?? []) if (this.droppedIndexes.has(`${model}\0${name}`)) return false;
+      for (const { name } of wordIndexes(indexes)) if (present?.get(name) !== WORD_SIGNATURE) return false;
       for (const index of indexes) {
-        if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
+        if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
         // A definition changed under the same name (`unique` switched on) counts as missing, so the
         // index is rebuilt rather than left enforcing the old definition.
         const signature = indexSignature(indexKeyPath(index), nativeUnique(index));
@@ -575,7 +605,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         new Map(
           nameList(objectStore.indexNames).map((name) => {
             const index = objectStore.index(name);
-            return [name, indexSignature(index.keyPath, index.unique)];
+            return [name, index.multiEntry ? WORD_SIGNATURE : indexSignature(index.keyPath, index.unique)];
           })
         )
       );
@@ -663,8 +693,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           for (const name of nameList(store.indexNames)) {
             if (this.droppedIndexes.has(`${model}\0${name}`)) store.deleteIndex(name);
           }
+          for (const { name } of wordIndexes(indexes)) {
+            if (!store.indexNames.contains(name)) store.createIndex(name, name, { multiEntry: true });
+          }
           for (const index of indexes) {
-            if (index.text || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
+            if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
             const keyPath = indexKeyPath(index);
             const signature = indexSignature(keyPath, nativeUnique(index));
             const key = `${model}\0${index.name}\0${signature}`;
@@ -946,6 +979,33 @@ function indexKeyPath(index: IndexSpec): string | string[] {
 function nativeUnique(index: IndexSpec): boolean {
   // A case-insensitive key is checked in JS (`checkUniqueInJs`): the native index holds raw values.
   return !!index.unique && uniqueScope(index) === undefined && !index.fields.some((field) => field.caseInsensitive);
+}
+
+/** The multi-entry indexes over the word lists of `portable` text indexes, each named as its field. */
+function wordIndexes(indexes: readonly IndexSpec[]): Array<{ name: string }> {
+  return indexes.flatMap((index) => (index.text && index.portable ? [{ name: derivedFieldName(index)! }] : []));
+}
+
+const WORD_SIGNATURE = "words";
+
+/** The word list and words an `or(isNull(list), contains(list, word)…)` among a filter's conjuncts asks for. */
+function wordSearch(node: ExpressionNode): { field: string; words: string[] } | null {
+  if (node.type === "and") {
+    for (const child of node.expressions) {
+      const found = wordSearch(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (node.type !== "or" || node.expressions.length !== 2) return null;
+  const [missing, holds] = node.expressions as [ExpressionNode, ExpressionNode];
+  if (missing.type !== "isNull" || missing.negated) return null;
+  const words: string[] = [];
+  for (const child of holds.type === "and" ? holds.expressions : [holds]) {
+    if (child.type !== "contains" || child.property !== missing.property || typeof child.value !== "string") return null;
+    words.push(child.value);
+  }
+  return words.length ? { field: missing.property, words } : null;
 }
 
 /** What makes two index definitions the same index: the key path and uniqueness. */

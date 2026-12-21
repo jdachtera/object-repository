@@ -1,6 +1,8 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isWindowing } from "../core/Backend.ts";
-import type { PatchOp } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
+import type { IndexSpec, PatchOp } from "../core/Backend.ts";
+import { applyDerived, derivedFieldName, derivedFields, derivedTouched, deriveOps, type DerivedField } from "./derived.ts";
+import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
@@ -186,6 +188,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * opens with a size check so nothing pays for a window that isn't there.
    */
   private readonly declaredMirrors: Mirrors;
+  /** The model's indexes, as the backend is told them. */
+  readonly indexes: readonly IndexSpec[];
+  /** The stored fields its `portable` indexes keep beside the ones they cover; never on an instance. */
+  readonly derived: readonly DerivedField[];
   /** Which declared windows the store has closed; shared with the manager. */
   private readonly windows: WindowState | null;
   private activeMirrors: { version: number; mirrors: Mirrors } | null = null;
@@ -201,8 +207,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     generateId: () => string = generateUuid,
     txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites },
     windows: WindowState | null = null,
-    readThrough = false
+    readThrough = false,
+    indexes: readonly IndexSpec[] = []
   ) {
+    this.indexes = indexes;
+    this.derived = derivedFields(indexes);
     this.readThrough = readThrough;
     this.modelName = modelName;
     this.properties = properties;
@@ -827,7 +836,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
+    const ops = deriveOps(this.derived, this.mirrorOps(this.encodePatchOps(normalizePatch(spec))));
     this.stampUpdatedAt(ops);
     if (options?.returning) return this.patchReturningOne(uuid, ops, options.where);
     // The cached instance stays the record's one instance: the write brings it up to the patched values
@@ -963,11 +972,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
     const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
+    const kept = derivedTouched(this.derived, Object.keys(ops));
+    const hidden = kept.length ? (this.backend as Backend & { hiddenFields?(model: string, ctx: Context): ReadonlySet<string> | null }).hiddenFields?.(this.modelName, this.ctx) : null;
+    const keptNames = kept.map((field) => field.name);
     const written = this.patchedFields(ops);
-    const inPlace = isMultiPatching(this.backend) && written.every((name) => (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
-    const reads = Object.entries(ops).flatMap(([name, op]) =>
-      op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
-    );
+    const inPlace =
+      isMultiPatching(this.backend) && written.every((name) => keptNames.includes(name) || (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
+    const reads = [
+      ...Object.entries(ops).flatMap(([name, op]) => (op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name])),
+      // (Not one an access policy hides: it computes what the index keeps of that itself.)
+      ...kept.flatMap((field) => field.sources.filter((source) => !hidden?.has(source.split(".")[0]!)))
+    ];
     for (let attempt = 0; attempt < CHECKED_ATTEMPTS; attempt++) {
       const [row] = await this.backend.query(plan, this.ctx);
       if (!row) return false;
@@ -1001,10 +1016,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * The top-level fields `ops` write: a key into an `embedded()` field counts as that field, which is
-   * written back whole. What `stampUpdatedAt` and `mirrorOps` added is among the ops already.
+   * written back whole. What `stampUpdatedAt` and `mirrorOps` added is among the ops already; what a
+   * portable index keeps of a patched field (`checkComputed` recomputes it) is added here.
    */
   private patchedFields(ops: Record<string, PatchOp>): string[] {
-    return [...new Set(Object.keys(ops).map((name) => this.embeddedHead(name) ?? name))];
+    const names = Object.keys(ops);
+    return [...new Set([...names.map((name) => this.embeddedHead(name) ?? name), ...derivedTouched(this.derived, names).map((field) => field.name)])];
   }
 
   /**
@@ -1133,7 +1150,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     this.assertImmediateWriteAllowed("patchWhere()");
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = this.mirrorOps(this.encodePatchOps(normalizePatch(spec)));
+    const ops = deriveOps(this.derived, this.mirrorOps(this.encodePatchOps(normalizePatch(spec))));
     this.stampUpdatedAt(ops);
     const pre = await this.preprocessWhere(filter.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
@@ -1305,10 +1322,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.applyTimestamps(instance);
       if (this.mirrors.size > 0) this.syncMirrors(instance);
       this.enforceScalars(instance);
-      insert = this.serialize(instance);
+      insert = this.storedRecord(instance);
     } catch (error) {
       if (error instanceof ValidationError) return null;
       throw error;
+    }
+    // A portable index over several fields, not all of them set: what it keeps needs the whole record.
+    const setOps = Object.fromEntries(Object.entries(encodedSet).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
+    const derivedOps = deriveOps(this.derived, setOps);
+    for (const field of derivedTouched(this.derived, Object.keys(encodedSet))) {
+      const op = derivedOps[field.name];
+      if (!op) return null;
+      encodedSet[field.name] = op.kind === "set" ? (op.value as JsonValue) : null;
     }
     if (this.timestamps) encodedSet[this.timestamps.updatedAt] = insert[this.timestamps.updatedAt]!;
     for (const key of Object.keys(encodedSet)) delete insert[key];
@@ -1332,6 +1357,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private encodePatchOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     for (const [name, op] of Object.entries(ops)) {
       const property = this.properties[name] as AnyProperty | undefined;
+      if (property?.kind === "scalar" && property.dimensions !== undefined && op.kind !== "set" && op.kind !== "unset" && op.kind !== "setExpr") {
+        throw new ValidationError([{ message: `${op.kind} on a vector() field: set it whole`, path: [name] }]);
+      }
       if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
       } else if (op.kind === "inc" && property?.kind === "scalar" && decimalSpec(property.type) && !isDecimalKey(op.by as unknown)) {
@@ -1375,6 +1403,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private nativePatchable(ops: Record<string, PatchOp>): boolean {
     // A path inside an embedded() value is applied here (`applyOps`), as one write of the whole value.
     if (Object.keys(ops).some((name) => this.embeddedHead(name))) return false;
+    // What a portable index keeps has to be computed from the record as patched, unless `ops` says it.
+    if (derivedTouched(this.derived, Object.keys(ops)).some((field) => !(field.name in ops))) return false;
     return Object.entries(ops).every(([name, op]) => {
       if (op.kind !== "setExpr" && op.kind !== "inc" && op.kind !== "mul") return true;
       // `fold` has no store operator that computes it alike: computed here and written as a value.
@@ -1407,6 +1437,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Hold each value `applyPatch` computed (`setExpr`, `inc`, `mul`) to its field's schema, as
    * `encodePatchOps` holds a literal `set`: decode, validate, encode back — throwing `ValidationError`
    * for a value refused. A computed null stays: it clears the field, as a stored null reads as absent.
+   * Then recompute what a portable index keeps of the patched fields.
    */
   private checkComputed(row: JsonObject, ops: Record<string, PatchOp>): void {
     for (const [name, op] of Object.entries(ops)) {
@@ -1422,6 +1453,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
       row[name] = property.encode(property.validate(decoded)) as JsonValue;
     }
+    for (const field of derivedTouched(this.derived, Object.keys(ops))) applyDerived(row, field);
   }
 
   /** Validate + encode the provided scalar fields to their stored JSON form. */
@@ -1653,6 +1685,45 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx);
     if (!hits) return null;
+    const records = await this.hydrate(hits.map((hit) => hit.row));
+    return records.map((record, i) => ({ record, score: hits[i]!.score }));
+  }
+
+  /**
+   * The records `plan` matches whose vector in `property` is nearest to `query` (`QueryCollection.nearest`):
+   * by the store's own search (`VectorSearchingBackend`), else by the portable one (`nearestRows`).
+   */
+  async runNearest(plan: QueryPlan, property: string, query: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: InferModel<P>; score: number }>> {
+    const declared = this.properties[property] as AnyProperty | undefined;
+    if (declared?.kind !== "scalar" || declared.dimensions === undefined) throw new Error(`nearest(): "${this.modelName}.${property}" is not a vector() field.`);
+    const vector = declared.validate(query) as number[];
+    const { limit = 10, exact = false } = options;
+    for (const [name, value] of [["limit", limit], ["candidates", options.candidates], ["maxScan", options.maxScan]] as const) {
+      if (value !== undefined && !(Number.isInteger(value) && value >= 1)) throw new RangeError(`nearest(): ${name} must be a whole number of 1 or more.`);
+    }
+    const over = this.indexes.filter((index) => index.vector && index.fields[0]!.path === property);
+    const index = options.index !== undefined ? over.find(({ name }) => name === options.index) : over.find((spec) => !options.metric || spec.vector!.metric === options.metric);
+    if (options.index !== undefined && !index) throw new Error(`nearest(): "${this.modelName}" declares no vector index "${options.index}" over "${property}".`);
+    const metric = options.metric ?? index?.vector!.metric ?? "cosine";
+    if (index && index.vector!.metric !== metric) throw new Error(`nearest(): the index "${index.name}" compares by ${index.vector!.metric}, not ${metric}.`);
+    if (metric === "cosine" && vector.every((value) => Math.fround(value) === 0)) throw new RangeError("nearest(): an all-zero vector has no direction to compare by cosine.");
+
+    if (this.mirrors.size > 0) await this.windows?.ready;
+    const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, read?.includeDeleted), order: [], paging: { start: 0 } });
+    const field = this.mirrors.get(property) ?? property;
+    const native = isVectorSearching(this.backend) ? await this.backend.vectorSearch(effective, { field, vector, metric, limit, exact }, this.ctx) : null;
+    const hits =
+      native ??
+      (await nearestRows(this.backend, this.ctx, this.modelName, effective.where, {
+        field,
+        // During a rename's window an older build writes only the old field: the copy can't be trusted.
+        compact: exact || !index || field !== property ? null : derivedFieldName(index),
+        vector,
+        metric,
+        limit,
+        candidates: options.candidates ?? Math.max(200, limit * 20),
+        maxScan: options.maxScan
+      }));
     const records = await this.hydrate(hits.map((hit) => hit.row));
     return records.map((record, i) => ({ record, score: hits[i]!.score }));
   }
@@ -2639,6 +2710,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (baseline) {
       for (const key of Object.keys(baseline)) {
         if (key === "uuid" || key in this.properties || RESERVED_RECORD_FIELDS.has(key)) continue;
+        if (this.derived.some((field) => field.name === key)) continue; // computed afresh (`storedRecord`)
         json[key] = baseline[key] as JsonValue;
       }
     }
@@ -2676,6 +2748,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return json;
   }
 
+  /** `serialize` as a record of this model is written: with the fields its portable indexes keep. */
+  private storedRecord(instance: Record_): JsonObject {
+    const record = this.serialize(instance);
+    for (const field of this.derived) applyDerived(record, field);
+    return record;
+  }
+
   // --- writes (with inverse maintenance) -----------------------------------------------------
 
   /** Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. */
@@ -2707,7 +2786,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   private write(instance: Record_, backend: Backend, insert?: InsertMode): void {
     const uuid = instance.uuid as Uuid;
-    const record = this.serialize(instance);
+    const record = this.storedRecord(instance);
     backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
   }
 

@@ -8,6 +8,7 @@ import {
   type RelationConfig
 } from "./RelationProperty.ts";
 import { ComputedProperty } from "./ComputedProperty.ts";
+import { formatVector, parseVector } from "../core/vector.ts";
 import { bigintKey, bigintKeyOf, bigintOfKey } from "../core/bigint.ts";
 import { decimalKey, decimalKeyOf, decimalKeyText, decimalType, decimalUnits } from "../core/decimal.ts";
 import {
@@ -18,7 +19,8 @@ import {
   integerSchema,
   booleanSchema,
   dateSchema,
-  anySchema
+  anySchema,
+  vectorSchema
 } from "./schema.ts";
 
 // --- codecs -------------------------------------------------------------------------------
@@ -331,6 +333,38 @@ export function array<T extends JsonValue = JsonValue>(options: ArrayOptions<T> 
     deprecatedSince: options.deprecatedSince,
     mirrors: options.mirrors,
     type: "array"
+  });
+}
+
+export interface VectorOptions extends Pick<ScalarOptions<number[]>, "required" | "deprecatedSince" | "mirrors"> {
+  /** How many numbers a value has: the embedding model's output size (1 to 16,000). */
+  dimensions: number;
+}
+
+/**
+ * An embedding: `number[]` of exactly `dimensions` finite numbers, searched with `nearest()`. Kept at 32-bit
+ * precision, stored as text (`[0.1,0.2,…]`, pgvector's format) on every engine (docs/VECTOR_SEARCH.md).
+ */
+export function vector(options: VectorOptions): ScalarProperty<number[], string> {
+  const { dimensions } = options;
+  if (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 16_000) {
+    throw new Error(`vector(): dimensions must be an integer from 1 to 16000, got ${String(dimensions)}.`);
+  }
+  return new ScalarProperty<number[], string>({
+    schema: vectorSchema(dimensions),
+    codec: {
+      encode: formatVector,
+      decode: (stored) => {
+        const value = parseVector(stored);
+        if (!value) throw new Error(`Not a stored vector: ${JSON.stringify(stored)?.slice(0, 40)}`);
+        return value;
+      }
+    },
+    required: options.required,
+    deprecatedSince: options.deprecatedSince,
+    mirrors: options.mirrors,
+    type: "text",
+    dimensions
   });
 }
 

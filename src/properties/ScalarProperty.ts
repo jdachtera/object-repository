@@ -37,6 +37,8 @@ export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   mirrors?: string;
   /** `null` is a value of this field (see `nullable()`). */
   nullable?: boolean;
+  /** Set on a `vector()` field: how many numbers its value has. */
+  dimensions?: number;
 }
 
 /**
@@ -62,6 +64,8 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
   readonly mirrors: string | undefined;
   /** `null` is a value of this field: validated, stored and read back as `null` on every engine. */
   readonly nullable: boolean;
+  /** How many numbers a `vector()` field's value has; undefined for any other field. */
+  readonly dimensions: number | undefined;
   /** What this property was built from, so `nullable()` can build the same one taking `null`. */
   readonly config: ScalarPropertyConfig<Runtime, Stored>;
 
@@ -82,6 +86,7 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
     this.type = config.type ?? "scalar";
     this.deprecatedSince = config.deprecatedSince;
     this.mirrors = config.mirrors;
+    this.dimensions = config.dimensions;
   }
 
   /** Produce this property's default (calling the factory if it is one) and validate it. */
@@ -111,7 +116,8 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
   }
 
   private checkStored(value: Runtime): Runtime {
-    if (value === null || value === undefined || !STORED_CHECKS.has(this.type)) return value;
+    // (A vector's text is its codec's own: digits and commas.)
+    if (value === null || value === undefined || this.dimensions !== undefined || !STORED_CHECKS.has(this.type)) return value;
     const issue = STORED_CHECKS.get(this.type)!(this.codec.encode(value));
     if (issue) throw new ValidationError([{ message: issue }]);
     return value;
