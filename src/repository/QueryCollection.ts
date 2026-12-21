@@ -71,6 +71,22 @@ export interface Queryable<T> {
   runAggregate(plan: AggregatePlan, options?: ReadOptions): Promise<GroupedRow[]>;
   /** Push a ranking window down to the backend (rows + window columns); `null` if it can't. */
   runWindow(plan: WindowPlan, options?: ReadOptions): Promise<unknown[] | null>;
+  /** `join` in one query of the store, or `null` where it has none for it. */
+  runJoin?(
+    plan: QueryPlan,
+    other: unknown,
+    otherPlan: QueryPlan,
+    on: { local: string; remote: string },
+    left: boolean,
+    options?: ReadOptions,
+    otherOptions?: ReadOptions
+  ): Promise<Array<[T, unknown]> | null>;
+  /** `recurse` in one query of the store, or `null` where it has none for it. */
+  runRecurse?(
+    plan: QueryPlan,
+    step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
+    options?: ReadOptions
+  ): Promise<Array<{ record: T; depth: number }> | null>;
   /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
   runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
@@ -477,9 +493,10 @@ export class QueryCollection<T> {
    * `orders.all().join(lines.all(), { uuid: "order" })` gives each order with each of its lines, `[order,
    * line]`, in this collection's order and, within one record, in `other`'s. `{ left: true }` keeps a
    * record no record of `other` matches, paired with `null`. An array field matches on any element, a
-   * relation on the related record's uuid. Two reads, each through its own repository (its filters,
-   * soft-delete and read rules apply): this collection, then `other` narrowed to the keys found, in
-   * batches. `other` takes no `slice`.
+   * relation on the related record's uuid. Each side is read through its own repository (its filters,
+   * soft-delete and read rules apply): on SQL, keys that are columns of one type make it one `JOIN`
+   * statement; otherwise this collection, then `other` narrowed to the keys found, in batches. `other`
+   * takes no `slice`.
    */
   join<U>(other: QueryCollection<U>, on: Record<string, string>): Promise<Array<[T, U]>>;
   join<U>(other: QueryCollection<U>, on: Record<string, string>, options: { left: true }): Promise<Array<[T, U | null]>>;
@@ -488,6 +505,10 @@ export class QueryCollection<T> {
     if (pairs.length !== 1) throw new Error(`join("${other.source.modelName}"): \`on\` names exactly one pair of fields, { thisField: otherField }.`);
     if (other.paging.start !== 0 || other.paging.end !== undefined) throw new Error(`join("${other.source.modelName}"): the other collection takes no slice — slice the joined pairs instead.`);
     const [local, remote] = pairs[0]!;
+    if (this.source.runJoin) {
+      const joined = await this.source.runJoin(this.toPlan(), other.source, other.toPlan(), { local, remote }, !!options.left, this.opts(), other.opts());
+      if (joined) return joined as Array<[T, U | null]>;
+    }
     const left = await this.list();
     const byKey = await other.matching(remote, left.flatMap((row) => joinKeys(this.source, row, local)));
     const out: Array<[T, U | null]> = [];
@@ -520,6 +541,11 @@ export class QueryCollection<T> {
     const maxDepth = options.maxDepth ?? Infinity;
     if (!(maxDepth >= 0)) throw new RangeError(`recurse(): maxDepth must be 0 or more.`);
     const [local, remote] = pairs[0]!;
+    if (this.source.runRecurse) {
+      const step = { local, remote, where: (options.where ?? all()).serialize(), ...(Number.isFinite(maxDepth) ? { maxDepth } : {}) };
+      const walked = await this.source.runRecurse(this.toPlan(), step, this.opts());
+      if (walked) return walked;
+    }
     const step = new QueryCollection(this.source, options.where ?? all(), this.order, { start: 0 }, this.includeDeletedFlag);
     const out: Array<{ record: T; depth: number }> = [];
     const visited = new Set<string>();

@@ -1,5 +1,5 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isRelatedPushdown, isTextSearching, isUpserting, isWindowing } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isWindowing } from "../core/Backend.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
@@ -1646,6 +1646,67 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (!hits) return null;
     const records = await this.hydrate(hits.map((hit) => hit.row));
     return records.map((record, i) => ({ record, score: hits[i]!.score }));
+  }
+
+  /**
+   * `join` in one query of the store (`JoiningBackend`), or `null` where the backend has none for it or
+   * `other` isn't a model of the same backend. Each side is read as its own list would read it.
+   */
+  async runJoin(
+    plan: QueryPlan,
+    other: unknown,
+    otherPlan: QueryPlan,
+    on: { local: string; remote: string },
+    left: boolean,
+    options?: ReadOptions,
+    otherOptions?: ReadOptions
+  ): Promise<Array<[InferModel<P>, unknown]> | null> {
+    if (!isJoining(this.backend) || !(other instanceof Repository) || other.backend !== this.backend) return null;
+    if (this.computedFields.has(on.local.split(".")[0]!) || other.computedFields.has(on.remote.split(".")[0]!)) return null;
+    const mine = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) });
+    const theirs = await other.effectivePlan({
+      ...otherPlan,
+      where: other.liveWhere(otherPlan.where, otherOptions?.includeDeleted),
+      order: await other.resolveOrder(otherPlan.order)
+    });
+    const hits = await this.backend.join(
+      mine,
+      theirs,
+      { local: this.mirrors.get(on.local) ?? on.local, remote: other.mirrors.get(on.remote) ?? on.remote },
+      left ? "left" : "inner",
+      this.ctx
+    );
+    if (!hits) return null;
+    const lefts = await this.hydrate(hits.map((hit) => hit.left));
+    const matched = hits.flatMap((hit) => (hit.right ? [hit.right] : []));
+    const rights = await other.hydrate(matched);
+    let at = 0;
+    return hits.map((hit, i) => [lefts[i]!, hit.right ? rights[at++]! : null]);
+  }
+
+  /**
+   * `recurse` in one query of the store (`RecursingBackend`), or `null` where the backend has none for
+   * it. The start is this plan as a list reads it; a step's filter is the model's own, soft-delete
+   * included; both keys under their stored names.
+   */
+  async runRecurse(
+    plan: QueryPlan,
+    step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
+    options?: ReadOptions
+  ): Promise<Array<{ record: InferModel<P>; depth: number }> | null> {
+    if (!isRecursing(this.backend)) return null;
+    if (this.computedFields.has(step.local.split(".")[0]!) || this.computedFields.has(step.remote.split(".")[0]!)) return null;
+    plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
+    const start = await this.effectivePlan(plan);
+    const where = (await this.effectivePlan({ ...plan, where: this.liveWhere(step.where, options?.includeDeleted) })).where;
+    const hits = await this.backend.recurse(
+      start,
+      { local: this.mirrors.get(step.local) ?? step.local, remote: this.mirrors.get(step.remote) ?? step.remote, where, maxDepth: step.maxDepth },
+      this.ctx
+    );
+    if (!hits) return null;
+    const records = await this.hydrate(hits.map((hit) => hit.row));
+    return records.map((record, i) => ({ record, depth: hits[i]!.depth }));
   }
 
   /** Stored rows as tracked instances, their relations loaded. */

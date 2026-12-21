@@ -85,7 +85,8 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   - filters, sorts, keyset paging and counts;
   - grouped aggregates, windows and `topPerGroup`;
   - JSON tests (`exists`, `size`, `contains`);
-  - an uncorrelated `existsIn` over two columns, as `EXISTS (…)`.
+  - an uncorrelated `existsIn` over two columns, as `EXISTS (…)`; `join` as one `JOIN`; `recurse` as one
+    `WITH RECURSIVE`.
   The rest runs in memory over the narrowed rows (see `onScan`). A `text` index is a GIN index over the
   fields' `tsvector`, which `search(query, { index })` reads through (`language` picks the text search
   configuration; `simple`, without stemming, by default).

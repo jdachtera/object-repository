@@ -307,6 +307,8 @@ class IsNull
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
+interface JoiningBackend
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
 type JsonObject = { [key: string]: JsonValue; }
 interface JsonOptions
   schema?: StandardSchemaV1<unknown, T> | undefined
@@ -482,6 +484,8 @@ interface Queryable
   runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions | undefined) => Promise<unknown[]>
   runAggregate(plan: AggregatePlan, options?: ReadOptions | undefined) => Promise<GroupedRow[]>
   runWindow(plan: WindowPlan, options?: ReadOptions | undefined) => Promise<unknown[] | null>
+  runJoin?: ((plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[T, unknown][] | null>) | undefined
+  runRecurse?: ((plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: T; depth: number; }[] | null>) | undefined
   runTextSearch?: ((plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[] | null>) | undefined
   encodeKey(property: string, value: unknown) => JsonValue
   subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; } | undefined) => () => void
@@ -489,6 +493,8 @@ interface RawQueryable
   raw(query: Q, ctx: Context) => Promise<R[]>
 interface ReadOptions
   includeDeleted?: boolean | undefined
+interface RecursingBackend
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
 class ReferenceRestrictError
   new(removedModel: string, model: string, relation: string, referrers: number) => ReferenceRestrictError
   readonly removedModel: string
@@ -578,6 +584,8 @@ class Repository
   runWindow(plan: WindowPlan, options?: ReadOptions | undefined) => Promise<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }[] | null>
   encodeKey(property: string, value: unknown) => JsonValue
   runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[] | null>
+  runJoin(plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }, unknown][] | null>
+  runRecurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; depth: number; }[] | null>
   runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions | undefined) => Promise<unknown[]>
   storeChanged(op: MigrationOp) => void
   snapshotBaselines() => Map<string, JsonObject>
@@ -907,6 +915,7 @@ function integer(options?: NumberOptions | undefined) => ScalarProperty<number, 
 const integerSchema: () => StandardSchemaV1<unknown, number>
 function isAggregating(backend: object) => backend is AggregatingBackend
 function isCounting(backend: object) => backend is CountingBackend
+function isJoining(backend: object) => backend is JoiningBackend
 function isLeasing(backend: object) => backend is LeasingBackend
 function isMigrationLowering(backend: object) => backend is MigrationLoweringBackend
 function isMultiPatching(backend: object) => backend is MultiPatchingBackend
@@ -916,6 +925,7 @@ function isObjectRepositoryError(error: unknown) => error is ObjectRepositoryErr
 function isPatching(backend: object) => backend is PatchingBackend
 function isProvisionWarning(error: unknown) => error is ProvisionWarning
 function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Record<string, unknown>>
+function isRecursing(backend: object) => backend is RecursingBackend
 function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
@@ -1063,6 +1073,8 @@ class D1Backend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -1104,6 +1116,8 @@ class SQLiteBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -1182,6 +1196,8 @@ class SqlBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -1293,6 +1309,8 @@ class PostgresBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -1328,6 +1346,8 @@ class MySqlBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -2459,6 +2479,8 @@ class IsNull
   serialize() => ExpressionNode
   hash() => string
   compile<R>(visitor: ExpressionVisitor<R>) => R
+interface JoiningBackend
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
 type JsonObject = { [key: string]: JsonValue; }
 interface JsonOptions
   schema?: StandardSchemaV1<unknown, T> | undefined
@@ -2634,6 +2656,8 @@ interface Queryable
   runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions | undefined) => Promise<unknown[]>
   runAggregate(plan: AggregatePlan, options?: ReadOptions | undefined) => Promise<GroupedRow[]>
   runWindow(plan: WindowPlan, options?: ReadOptions | undefined) => Promise<unknown[] | null>
+  runJoin?: ((plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[T, unknown][] | null>) | undefined
+  runRecurse?: ((plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: T; depth: number; }[] | null>) | undefined
   runTextSearch?: ((plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[] | null>) | undefined
   encodeKey(property: string, value: unknown) => JsonValue
   subscribeChanges(listener: () => void, options?: { where?: ExpressionNode | undefined; } | undefined) => () => void
@@ -2641,6 +2665,8 @@ interface RawQueryable
   raw(query: Q, ctx: Context) => Promise<R[]>
 interface ReadOptions
   includeDeleted?: boolean | undefined
+interface RecursingBackend
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
 class ReferenceRestrictError
   new(removedModel: string, model: string, relation: string, referrers: number) => ReferenceRestrictError
   readonly removedModel: string
@@ -2730,6 +2756,8 @@ class Repository
   runWindow(plan: WindowPlan, options?: ReadOptions | undefined) => Promise<{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }[] | null>
   encodeKey(property: string, value: unknown) => JsonValue
   runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[] | null>
+  runJoin(plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }, unknown][] | null>
+  runRecurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; depth: number; }[] | null>
   runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions | undefined) => Promise<unknown[]>
   storeChanged(op: MigrationOp) => void
   snapshotBaselines() => Map<string, JsonObject>
@@ -2778,6 +2806,8 @@ class SQLiteBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
+  recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -3077,6 +3107,7 @@ function integer(options?: NumberOptions | undefined) => ScalarProperty<number, 
 const integerSchema: () => StandardSchemaV1<unknown, number>
 function isAggregating(backend: object) => backend is AggregatingBackend
 function isCounting(backend: object) => backend is CountingBackend
+function isJoining(backend: object) => backend is JoiningBackend
 function isLeasing(backend: object) => backend is LeasingBackend
 function isMigrationLowering(backend: object) => backend is MigrationLoweringBackend
 function isMultiPatching(backend: object) => backend is MultiPatchingBackend
@@ -3086,6 +3117,7 @@ function isObjectRepositoryError(error: unknown) => error is ObjectRepositoryErr
 function isPatching(backend: object) => backend is PatchingBackend
 function isProvisionWarning(error: unknown) => error is ProvisionWarning
 function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Record<string, unknown>>
+function isRecursing(backend: object) => backend is RecursingBackend
 function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend

@@ -56,16 +56,18 @@ for application-level gaps.
   type (or the uuid and a text column), is `EXISTS (…)` in the same statement on Postgres, MySQL and SQLite,
   for a list or a count. Elsewhere, behind a `PolicyBackend`, and on pg-mem, the other model is read first.
 - **Joins returning both sides:** `users.all().join(orders.all(), { uuid: "buyer" }, { left: true })`
-  gives `[user, order | null]` pairs: one read of each side (the other in batches of keys), each
-  through its own repository.
+  gives `[user, order | null]` pairs. On SQL one `JOIN` statement when the keys are columns of one type;
+  elsewhere, and behind a `PolicyBackend`, one read of each side (the other in batches of keys).
 - **Trees and threads:** `recurse({ uuid: "parent" }, { maxDepth, where })` walks descendants (or, with
-  `{ parent: "uuid" }`, ancestors) breadth first with each record's depth, one read per level.
+  `{ parent: "uuid" }`, ancestors) breadth first with each record's depth: one `WITH RECURSIVE` statement
+  on SQL, one read per level elsewhere and behind a `PolicyBackend`.
 - **Search:** `search(query, { fields, limit })` and the filter `textSearch(fields, query)`: words,
   `"phrases"` and `-exclusions`, folded, ranked by `textScore`; matched in memory over the narrowed rows.
   With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
-  (`tsvector @@ websearch_to_tsquery`, a GIN index) and Mongo (`$text`) search through it with their own
-  matching and ranking (stemming by `language`), under the collection's filter. Results then differ by
-  engine; elsewhere, and behind a `PolicyBackend`, it is the portable search.
+  (`tsvector @@ websearch_to_tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
+  and accents folded) search through it with their own matching and ranking (stemming by `language` on
+  Postgres and Mongo), under the collection's filter. Results then differ by engine; on MySQL, and
+  behind a `PolicyBackend`, it is the portable search.
 - **JSON tests:** `exists`, `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite.
 
 ## Gaps and caveats

@@ -61,8 +61,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **What real applications can't express yet** ([REAL_WORLD_GAPS.md](REAL_WORLD_GAPS.md)): the
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
       integers, cascades, semi-joins and related aggregates, joins returning both sides, recursive walks,
-      a portable search box, full-text search through a `text` index on Postgres and Mongo). Left: native
-      push-down of `join` and `recurse`, and full-text search on MySQL and SQLite.
+      a portable search box, full-text search through a `text` index on Postgres, Mongo and SQLite). Left:
+      native full-text search on MySQL (see REAL_WORLD_GAPS).
 - [ ] **Deeper push-down on SQL (M, in part).** `exists` (declared columns, embedded paths, the `_extra`
       overflow), `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite. Still
       evaluated in memory over the rows the rest of the filter narrows to: `any` over arrays of objects,
@@ -71,8 +71,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       columns of one type runs as `EXISTS (…)` inside the list's or count's statement on Postgres, MySQL and
       SQLite (`RelatedPushdownBackend`). The stack says when that is safe: the method is one a
       `PolicyBackend` doesn't implement, so behind a read rule the other model is still read through it.
-      Left: correlated semi-joins (`outer(…)`), to-one relation filters and keys in `_extra`, related
-      aggregates, `join` and `recurse` (one query per side or level today).
+      `join` is one `JOIN` statement and `recurse` one `WITH RECURSIVE` statement on SQL too
+      (`JoiningBackend`, `RecursingBackend`, offered the same way). Left: correlated semi-joins (`outer(…)`),
+      to-one relation filters and keys in `_extra`, and related aggregates.
 - [ ] **Cloud database compatibility (S each)** ([CLOUD_DATABASES.md §4](CLOUD_DATABASES.md#4-works-with-small-changes)): a Mongo
       option to drop the `$type` partial filter on unique indexes (DocumentDB, Firestore), a
       Turso/libSQL preset, a `transactionalDdl` override (CockroachDB), a PlanetScale executor, a

@@ -16,6 +16,14 @@ const orm = new RepositoryManager({ backend: new D1Backend(env.DB) });
 
 SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qualify.
 
+## Full-text search
+
+A `text` index is an FTS5 table, `<model>__fts_<index>`, over the index's text fields, with the model's
+table as its content (`unicode61`, case and accents folded, no stemming). Triggers on the model's table
+keep it in step; it is filled from the table when first built, and built again after each migration step
+on the model. `search(query, { fields, index })` reads through it, best `bm25` first. A build of SQLite
+without FTS5 keeps the portable search.
+
 ## Layout
 
 | Stored type                     | Column                                                  |
