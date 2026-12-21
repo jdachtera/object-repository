@@ -12,8 +12,9 @@ import type {
 import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
-import { text, integer, json } from "../properties/factories.ts";
-import { and, eq, gt, inList, lt, or } from "../expressions/builders.ts";
+import { text, integer, json, nullable } from "../properties/factories.ts";
+import { and, eq, gt, inList, isNotNull, lt, lte, or } from "../expressions/builders.ts";
+import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
@@ -57,7 +58,39 @@ export interface BackendSyncTargetOptions {
   merge?: SyncMerge;
   /** The node id in the versions this target stamps (merged or restamped changes; default `"server"`). */
   nodeId?: string;
+  /**
+   * The record to store for a change it takes by compare and set (after a merge too): the place to set
+   * what only the server may set, such as who wrote it, when, or a revision number. The stored record is
+   * answered as `merged`, so the client holds it as the log does.
+   */
+  stamp?: (input: SyncStampInput) => JsonObject | Promise<JsonObject>;
+  /**
+   * Called with the changes a push takes, before they are stored. Writes it queues on the same backend
+   * go out in the same commit as the log, so a table kept from the log (the current records, one row
+   * per push) never disagrees with it. Throwing refuses the whole push.
+   */
+  beforeCommit?: (accepted: readonly SyncChange[], ctx: Context) => void | Promise<void>;
+  /**
+   * Splits the log into partitions (a tenant, a project): `of` names a change's partition, stored with
+   * it, and a pull reads only the partition `scope` names for its context (`null`: every partition).
+   * A partition scope is no access rule: put one in the `SyncTargetAdapter`'s policy as well.
+   */
+  partition?: { of: (change: SyncChange) => string | null; scope: (ctx: Context) => string | null };
 }
+
+/** What a `stamp` hook is given. */
+export interface SyncStampInput {
+  /** The pushed change. */
+  ours: SyncChange;
+  /** The record about to be stored: the pushed one, or the merge. */
+  record: JsonObject;
+  /** The change the record stood at before (`null`: none). */
+  current: SyncChange | null;
+  ctx: Context;
+}
+
+/** How often a push is tried again when another process took a record's next version first. */
+const MAX_TRIES = 8;
 
 /** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`). */
 const MAX_GAPS = 1_000;
@@ -81,6 +114,10 @@ interface ChangeRow {
   record: JsonObject | null;
   version: string;
   fieldVersions: Record<string, string> | null;
+  /** The version this change replaced, for a change taken by compare and set (`""`: it created the record). */
+  parent?: string | null;
+  /** Its partition (`partition`). */
+  part?: string | null;
 }
 
 /**
@@ -116,11 +153,21 @@ export class BackendSyncTarget implements SyncTarget {
   private readonly compareAndSet: boolean;
   private readonly merge: SyncMerge | undefined;
   private readonly clock: HybridLogicalClock;
+  private readonly stamp: BackendSyncTargetOptions["stamp"];
+  private readonly beforeCommit: BackendSyncTargetOptions["beforeCommit"];
+  private readonly partition: BackendSyncTargetOptions["partition"];
+  private readonly backend: Backend;
+  private readonly changelogModel: string;
 
   constructor(backend: Backend, options: BackendSyncTargetOptions = {}) {
     this.compareAndSet = options.compareAndSet ?? false;
     this.merge = options.merge;
     this.clock = new HybridLogicalClock(options.nodeId ?? "server");
+    this.stamp = options.stamp;
+    this.beforeCommit = options.beforeCommit;
+    this.partition = options.partition;
+    this.backend = backend;
+    this.changelogModel = options.changelogModel ?? "__sync_changes__";
     const orm = new RepositoryManager({ backend });
     this.orm = orm;
     this.sequenceName = `${options.changelogModel ?? "__sync_changes__"}.seq`;
@@ -134,8 +181,13 @@ export class BackendSyncTarget implements SyncTarget {
         kind: text(),
         record: json<JsonObject | null>(),
         version: text(),
-        fieldVersions: json<Record<string, string> | null>()
-      }
+        fieldVersions: json<Record<string, string> | null>(),
+        parent: nullable(text()),
+        part: nullable(text({ index: true }))
+      },
+      // Two processes taking a change from the same version of one record: the second commit fails and
+      // that push is tried again against what the first stored (compare and set across processes).
+      indexes: [{ name: "parent", fields: ["srcModel", "srcUuid", "parent"], unique: true, where: isNotNull("parent") }]
     }) as unknown as Repository<never>;
   }
 
@@ -155,17 +207,22 @@ export class BackendSyncTarget implements SyncTarget {
     return this.ready;
   }
 
-  async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
+  async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
     await this.ensureReady();
+    const scope = this.partition ? this.partition.scope(ctx) : null;
+    const inScope = scope === null ? null : eq("part", scope);
+    // A first pull of a compare-and-set log: each record's current change, not its whole history.
+    if (!cursor && this.compareAndSet) return this.snapshot(inScope);
     const position = readCursor(cursor);
     const from = position.seq;
     const now = Date.now();
     const waiting = position.gaps.filter((gap) => now - gap.since < this.gapTimeoutMs);
     const limit = options?.limit;
     const after = gt("seq", from);
+    const wanted = waiting.length ? or(after, inList("seq", waiting.map((gap) => gap.seq))) : after;
     const query = this.changes
       .all()
-      .filter(waiting.length ? or(after, inList("seq", waiting.map((gap) => gap.seq))) : after)
+      .filter(inScope ? and(wanted, inScope) : wanted)
       .sort("seq");
     let rows: ChangeRow[];
     let hasMore = false;
@@ -177,16 +234,39 @@ export class BackendSyncTarget implements SyncTarget {
       rows = (await query.list()) as unknown as ChangeRow[];
     }
     // The numbers past the cursor no change holds yet (another process hasn't committed them), and the
-    // waiting ones that still don't turn up, are asked for again by the next pull.
+    // waiting ones that still don't turn up, are asked for again by the next pull. In a partition, the
+    // numbers other partitions hold are no gap: those are read as numbers alone (up to the page's end).
     const found = new Set(rows.map((row) => row.seq));
+    if (inScope) {
+      const end = hasMore && rows.length ? lte("seq", rows[rows.length - 1]!.seq) : null;
+      const seqs = await this.backend.queryUuids(
+        { model: this.changelogModel, where: (end ? and(wanted, end) : wanted).serialize(), order: [], paging: { start: 0 } },
+        ctx
+      );
+      for (const seq of seqs) found.add(Number(seq));
+    }
     let next = from;
     const gaps = waiting.filter((gap) => !found.has(gap.seq));
-    for (const row of rows) {
-      if (row.seq <= from) continue;
-      for (let missing = next + 1; missing < row.seq && gaps.length < MAX_GAPS; missing++) gaps.push({ seq: missing, since: now });
-      next = row.seq;
+    for (const seq of [...found].sort((x, y) => x - y)) {
+      if (seq <= from) continue;
+      for (let missing = next + 1; missing < seq && gaps.length < MAX_GAPS; missing++) gaps.push({ seq: missing, since: now });
+      next = seq;
     }
     return { changes: rows.map(toChange), cursor: writeCursor({ seq: next, gaps }), ...(hasMore ? { hasMore: true } : {}) };
+  }
+
+  /** Each record's current change (in a partition), and a cursor past the log as it stands. */
+  private async snapshot(inScope: ReturnType<typeof eq> | null): Promise<SyncPullResult> {
+    const top = (await this.changes.all().sort("seq", true).page({ limit: 1 })).items[0] as ChangeRow | undefined;
+    const high = top ? top.seq : 0;
+    const upTo = lte("seq", high);
+    const rows = (await this.changes
+      .all()
+      .filter(inScope ? and(upTo, inScope) : upTo)
+      .sort("version", true)
+      .topPerGroup(1, { partitionBy: ["srcModel", "srcUuid"] })) as unknown as ChangeRow[];
+    rows.sort((a, b) => a.seq - b.seq);
+    return { changes: rows.map(toChange), cursor: writeCursor({ seq: high, gaps: [] }) };
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
@@ -195,21 +275,36 @@ export class BackendSyncTarget implements SyncTarget {
     return row ? toChange(row) : null;
   }
 
-  async push(changes: SyncChange[], _ctx: Context): Promise<SyncPushResult> {
+  async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
-    const run = this.pushChain.then(() => this.applyPush(changes));
+    const run = this.pushChain.then(() => this.applyPushTrying(changes, ctx));
     // Keep the chain alive even if this batch throws, so a later push isn't blocked forever.
     this.pushChain = run.catch(() => undefined);
     return run;
   }
 
-  private async applyPush(changes: SyncChange[]): Promise<SyncPushResult> {
+  /** A push, again from a fresh read when another process took a record's next version first. */
+  private async applyPushTrying(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.applyPush(changes, ctx);
+      } catch (error) {
+        // Only the log's own guard: a unique key of the application's (beforeCommit) fails as it is.
+        if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel || attempt >= MAX_TRIES) throw error;
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 15 * attempt));
+      }
+    }
+  }
+
+  private async applyPush(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     await this.ensureReady();
     const acknowledged: string[] = [];
     const conflicts: SyncChange[] = [];
     const rejected: SyncRejection[] = [];
     const merged: SyncChange[] = [];
     const accepted: SyncChange[] = [];
+    // The version each compare-and-set change replaced, by its place in `accepted`.
+    const parents = new Map<number, string>();
 
     // The latest version per record so far, including this batch's own accepted changes.
     const latest = new Map<string, string>();
@@ -227,11 +322,17 @@ export class BackendSyncTarget implements SyncTarget {
           rejected.push({ model: change.model, uuid: change.uuid, code: "STALE_BASE", message: outcome.message, current });
           continue;
         }
-        const { base: _base, ...entry } = outcome.change;
+        const { base: _base, ...taken } = outcome.change;
+        let entry: SyncChange = taken;
+        if (this.stamp && entry.kind === "saved" && entry.record) {
+          const record = await this.stamp({ ours: change, record: entry.record, current, ctx });
+          entry = { ...entry, record: { ...record, uuid: entry.uuid, [VERSION_FIELD]: entry.version } };
+        }
+        parents.set(accepted.length, current?.version ?? "");
         accepted.push(entry);
         standing.set(key, entry);
         latest.set(key, entry.version);
-        if (outcome.kind === "as-is") acknowledged.push(change.uuid);
+        if (outcome.kind === "as-is" && entry === taken) acknowledged.push(change.uuid);
         else merged.push(entry);
         continue;
       }
@@ -251,8 +352,9 @@ export class BackendSyncTarget implements SyncTarget {
       }
     }
     // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
+    if (accepted.length && this.beforeCommit) await this.beforeCommit(accepted, ctx);
     const numbers = accepted.length ? await this.sequence!.reserve(accepted.length) : [];
-    accepted.forEach((change, i) => this.append(change, numbers[i]!));
+    accepted.forEach((change, i) => this.append(change, numbers[i]!, parents.get(i) ?? null));
     await this.changes.persist();
     if (accepted.length) notifyAll(this.listeners, accepted);
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
@@ -341,7 +443,7 @@ export class BackendSyncTarget implements SyncTarget {
   }
 
   /** Queue an appended changelog row with its sequence number (persisted by the caller). */
-  private append(change: SyncChange, seq: number): void {
+  private append(change: SyncChange, seq: number, parent: string | null): void {
     const row: ChangeRow = {
       uuid: `${seq}`,
       seq,
@@ -350,7 +452,9 @@ export class BackendSyncTarget implements SyncTarget {
       kind: change.kind,
       record: change.record ?? null,
       version: change.version,
-      fieldVersions: change.fieldVersions ?? null
+      fieldVersions: change.fieldVersions ?? null,
+      parent,
+      part: this.partition ? this.partition.of(change) : null
     };
     this.changes.save(this.changes.createInstance(row as never));
   }

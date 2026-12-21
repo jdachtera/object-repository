@@ -221,6 +221,102 @@ describe("based sync (compare and set)", () => {
     expect(await note(b)).toEqual({ uuid: "n1", title: "A", body: "B" });
   });
 
+  it("stamps what only the server sets, and the client holds the stamped record", async () => {
+    const target = new BackendSyncTarget(new InMemoryBackend(), {
+      compareAndSet: true,
+      stamp: ({ record, current, ctx: c }) => ({ ...record, rev: Number(current?.record?.rev ?? 0) + 1, by: String(c.identity?.id ?? "?") }),
+    });
+    const who = { ...ctx, identity: { id: "otto", roles: [] } };
+    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true });
+    await write(a, { uuid: "n1", title: "1", rev: 99, by: "me" });
+    await a.reconcile(who);
+    expect(await note(a)).toMatchObject({ title: "1", rev: 1, by: "otto" });
+    await write(a, { uuid: "n1", title: "2" });
+    await a.reconcile(who);
+    expect(await note(a)).toMatchObject({ title: "2", rev: 2 });
+  });
+
+  it("commits writes queued by beforeCommit with the log, and none of them when the push fails", async () => {
+    const db = new DatabaseSync(":memory:");
+    const store = new SQLiteBackend(db);
+    store.registerModel("Head", [{ name: "title", fields: [{ path: "title" }], unique: true }]);
+    let fail = false;
+    const target = new BackendSyncTarget(store, {
+      compareAndSet: true,
+      beforeCommit: (accepted, c) => {
+        if (fail) store.save("Head", { uuid: "other", title: "kept" }, c); // a unique title taken: the commit fails
+        for (const change of accepted) store.save("Head", { uuid: change.uuid, title: change.record?.title ?? null }, c);
+      },
+    });
+    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true });
+    await write(a, { uuid: "n1", title: "kept" });
+    await a.reconcile(ctx);
+    const heads = () => store.query({ model: "Head", where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+    fail = true; // a write that breaks the commit: neither the log nor the head moves
+    await write(a, { uuid: "n1", title: "lost" });
+    await expect(a.reconcile(ctx)).rejects.toThrow();
+    expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+  });
+
+  it("compares and sets across processes: two hubs over one store never both take a change from one version", async () => {
+    const store = new InMemoryBackend();
+    // Both hubs read the record before either commits: the second commit must fail and be tried again.
+    let waiting: (() => void) | null = null;
+    let gate = false;
+    const barrier = async () => {
+      if (!gate) return;
+      if (waiting) { const release = waiting; waiting = null; gate = false; release(); }
+      else await new Promise<void>((resolve) => (waiting = resolve));
+    };
+    const one = new BackendSyncTarget(store, { compareAndSet: true, beforeCommit: barrier });
+    const two = new BackendSyncTarget(store, { compareAndSet: true, beforeCommit: barrier });
+    const first = await one.push([{ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", title: "t" }, version: "000000000000010:000000:A", base: null }], ctx);
+    expect(first.acknowledged).toEqual(["n1"]);
+    const from = "000000000000010:000000:A";
+    gate = true;
+    const [x, y] = await Promise.all([
+      one.push([{ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", title: "A" }, version: "000000000000020:000000:A", base: from }], ctx),
+      two.push([{ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", title: "B" }, version: "000000000000021:000000:B", base: from }], ctx),
+    ]);
+    const taken = [x, y].filter((r) => r.acknowledged.length);
+    const refused = [x, y].filter((r) => r.rejected?.length);
+    expect(taken).toHaveLength(1);
+    expect(refused).toHaveLength(1);
+    expect(refused[0]!.rejected![0]!.code).toBe("STALE_BASE");
+    const log = await one.pull("0", ctx);
+    expect(log.changes.map((c) => data(c.record).title)).toEqual(["t", taken[0] === x ? "A" : "B"]);
+  });
+
+  it("a first pull gets each record's current change; a partition pulls only its own, without stalling on the others' numbers", async () => {
+    const target = new BackendSyncTarget(new InMemoryBackend(), {
+      compareAndSet: true,
+      partition: { of: (change) => String(change.record?.ad ?? ""), scope: (c) => (c.scope?.ad as string | undefined) ?? null },
+    });
+    const inAd = (ad: string) => ({ ...ctx, scope: { ad } });
+    const x = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "X", based: true });
+    for (const title of ["1", "2", "3"]) {
+      await write(x, { uuid: "x1", ad: "x", title });
+      await x.reconcile(inAd("x"));
+    }
+    const y = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "Y", based: true });
+    await write(y, { uuid: "y1", ad: "y", title: "y" });
+    await y.reconcile(inAd("y"));
+
+    const first = await target.pull(null, inAd("x"), {});
+    expect(first.changes.map((c) => [c.uuid, data(c.record).title])).toEqual([["x1", "3"]]);
+    await write(x, { uuid: "x1", ad: "x", title: "4" });
+    await x.reconcile(inAd("x"));
+    await write(y, { uuid: "y1", ad: "y", title: "y2" });
+    await y.reconcile(inAd("y"));
+    const next = await target.pull(first.cursor, inAd("x"), {});
+    expect(next.changes.map((c) => data(c.record).title)).toEqual(["4"]);
+    expect(next.cursor).not.toContain("|"); // the other partition's numbers are no gaps
+    const fresh = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "F", based: true });
+    await fresh.reconcile(inAd("y"));
+    expect((await fresh.query(allNotes, ctx)).map((n) => n.title)).toEqual(["y2"]);
+  });
+
   it("refuses based mode with field-level sync", () => {
     const { remote } = server();
     expect(() => new SyncBackend({ local: new InMemoryBackend(), remote, based: true, fieldLevel: true })).toThrow(/based/);

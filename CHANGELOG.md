@@ -13,6 +13,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   takes it only while the record still stands there. It merges it with what it missed (`merge`, answered as
   `SyncPushResult.merged`) or refuses it as `STALE_BASE`; the refused edit stays on its client, held from
   pulls, and `onConflict` hears of it. See [docs/sync.md](docs/sync.md).
+  Such a target can `stamp` what only the server sets, commit a table kept from the log with it
+  (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
+  change, and stays compare-and-set across hubs in several processes over one store.
 - A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
   the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
   its conflicts without a second call.

@@ -1840,9 +1840,9 @@ function validateMigrationNames(names: readonly string[]) => void
 ```ts
 class BackendSyncTarget
   new(backend: Backend<JsonObject>, options?: BackendSyncTargetOptions) => BackendSyncTarget
-  pull(cursor: string | null, _ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
+  pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
-  push(changes: SyncChange[], _ctx: Context) => Promise<SyncPushResult>
+  push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
   compact() => Promise<number>
 interface BackendSyncTargetOptions
@@ -1851,6 +1851,9 @@ interface BackendSyncTargetOptions
   compareAndSet?: boolean | undefined
   merge?: SyncMerge | undefined
   nodeId?: string | undefined
+  stamp?: ((input: SyncStampInput) => JsonObject | Promise<JsonObject>) | undefined
+  beforeCommit?: ((accepted: readonly SyncChange[], ctx: Context) => void | Promise<void>) | undefined
+  partition?: { of: (change: SyncChange) => string | null; scope: (ctx: Context) => string | null; } | undefined
 class HybridLogicalClock
   new(nodeId: string) => HybridLogicalClock
   now() => string

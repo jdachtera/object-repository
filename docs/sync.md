@@ -103,6 +103,18 @@ still to push. Queued changes of one record are pushed as one, the latest. Mergi
 the server's log, so don't `compact()` such a store. Clients without `based` stay last-write-wins on the
 same server. Based mode and `fieldLevel` don't combine.
 
+A compare-and-set target also offers:
+
+- `stamp({ ours, record, current, ctx })`: the record to store, for what only the server may set (who
+  wrote it, when, a revision number). The client gets the stamped record back as `merged`.
+- `beforeCommit(accepted, ctx)`: writes it queues on the same backend go out in the same commit as the
+  log, so a table kept from the log (current records, one row per push) never disagrees with it.
+- `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
+  its context names. It is no access rule; scope the adapter's policy as well.
+- A first pull (no cursor) gets each record's current change, not its history.
+- Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
+  two changes from the same version commit; the other push is read again and merged or refused.
+
 ## Server-pushed sync
 
 `backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a
