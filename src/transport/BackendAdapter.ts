@@ -27,7 +27,7 @@ import { ValidationError } from "../properties/schema.ts";
 import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
-import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
+import { isFieldName, validateWireRecord, type ModelLookup } from "./validateWrite.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
@@ -445,7 +445,8 @@ export class BackendAdapter implements TransportAdapter {
   /**
    * A client's save, checked against the server's model (`validateWireRecord`) and in its canonical
    * stored form. A field the check filled (a default) joins the `dirty` hint, so a store that writes
-   * only the changed columns writes it too; a `dirty` entry must be a field name.
+   * only the changed columns writes it too; a `dirty` entry must be a field name. One the record doesn't
+   * hold is a field the save removes, declared or not (a store that writes only `dirty` keeps it otherwise).
    */
   /**
    * Fields the backend hides from `ctx` (a `PolicyBackend`'s `hide`): the context can't set them, so
@@ -465,7 +466,7 @@ export class BackendAdapter implements TransportAdapter {
     const sent = change.record as Record<string, unknown>;
     const filled = Object.keys(record).filter((name) => !(name in sent));
     const declared = this.lookup(change.model) ?? {};
-    const dirty = [...new Set([...change.dirty, ...filled])].filter((name) => Object.prototype.hasOwnProperty.call(record, name) || Object.prototype.hasOwnProperty.call(declared, name));
+    const dirty = [...new Set([...change.dirty, ...filled])].filter((name) => Object.prototype.hasOwnProperty.call(declared, name) || (name !== "uuid" && isFieldName(name)));
     return { ...change, record, dirty };
   }
 

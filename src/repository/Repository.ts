@@ -963,7 +963,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
     const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
-    const written = [...new Set(Object.keys(ops).map((name) => this.embeddedHead(name) ?? name))];
+    const written = this.patchedFields(ops);
     const inPlace = isMultiPatching(this.backend) && written.every((name) => (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
     const reads = Object.entries(ops).flatMap(([name, op]) =>
       op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
@@ -975,7 +975,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.applyOps(row, ops);
       this.checkComputed(row, ops);
       if (!inPlace || !isMultiPatching(this.backend)) {
-        this.backend.save(this.modelName, row, this.ctx);
+        this.backend.save(this.modelName, row, this.ctx, dirtyHint(written));
         await this.flush();
         return true;
       }
@@ -997,6 +997,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const head = name.slice(0, dot);
     const property = this.properties[head] as AnyProperty | undefined;
     return property?.kind === "scalar" && property.type === "embedded" ? head : undefined;
+  }
+
+  /**
+   * The top-level fields `ops` write: a key into an `embedded()` field counts as that field, which is
+   * written back whole. What `stampUpdatedAt` and `mirrorOps` added is among the ops already.
+   */
+  private patchedFields(ops: Record<string, PatchOp>): string[] {
+    return [...new Set(Object.keys(ops).map((name) => this.embeddedHead(name) ?? name))];
   }
 
   /**
@@ -1160,8 +1168,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
       uuids = rows.map((row) => String(row.uuid));
       seen = this.baselinesOf(uuids);
+      const dirty = dirtyHint(this.patchedFields(ops));
       for (const row of rows) {
-        this.backend.save(this.modelName, row, this.ctx);
+        this.backend.save(this.modelName, row, this.ctx, dirty);
       }
       if (rows.length) await this.flush();
       changed = rows.length;
@@ -2847,9 +2856,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.checkComputed(row, ops);
     }
     const target = this.writeTarget();
+    const dirty = dirtyHint(this.patchedFields(ops));
     for (const row of rows) {
       const uuid = String(row.uuid);
-      target.backend.save(this.modelName, row, this.ctx);
+      target.backend.save(this.modelName, row, this.ctx, dirty);
       // Dropped from the identity map if the transaction rolls back.
       target.pending.add(this.holder, uuid);
       // The record's one instance takes the patched values, keeping edits made here and not yet saved.
@@ -2910,7 +2920,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // nullable field read as absent and held as null hasn't changed.
       if (key !== "uuid" && !sameValue(baseline[key] ?? null, record[key] ?? null)) dirty.push(key);
     }
-    return dirty.length ? dirty : undefined;
+    return dirtyHint(dirty);
   }
 
   /**
@@ -3012,6 +3022,11 @@ function resultMatcher(where: ExpressionNode): Expression | null {
   } catch {
     return null;
   }
+}
+
+/** `fields` as `Backend.save`'s `dirty`: none is no hint, as an empty one leaves a scoped UPDATE nothing to set. */
+function dirtyHint(fields: string[]): readonly string[] | undefined {
+  return fields.length ? fields : undefined;
 }
 
 function planHash(plan: QueryPlan): string {
