@@ -13,12 +13,20 @@ const pkg = json("package.json");
 const jsr = json("jsr.json");
 const { version } = pkg;
 
+/** Each registry's document on the package, with every version it has. */
+const REGISTRIES = {
+  npm: { url: "https://registry.npmjs.org/object-repository", name: pkg.name, named: (doc) => doc.name },
+  jsr: { url: "https://jsr.io/@jdachtera/object-repository/meta.json", name: jsr.name, named: (doc) => `@${doc.scope}/${doc.name}` }
+};
+
 async function published(registry) {
-  const url = registry === "npm" ? `https://registry.npmjs.org/${pkg.name.replace("/", "%2f")}/${version}` : `https://jsr.io/${jsr.name}/${version}_meta.json`;
-  const { status } = await fetch(url);
-  if (status === 200) return true;
-  if (status === 404) return false;
-  throw new Error(`${url} answered ${status}: can't tell whether ${version} is published.`);
+  const { url, name, named } = REGISTRIES[registry];
+  const response = await fetch(url);
+  // Not found is no "not published": the package is there, so it would be the wrong address.
+  if (!response.ok) throw new Error(`${url} answered ${response.status}: can't tell whether ${version} is published.`);
+  const doc = await response.json();
+  if (named(doc) !== name) throw new Error(`${url} is about ${named(doc)}, not ${name}: update scripts/release.mjs.`);
+  return Object.hasOwn(doc.versions, version);
 }
 
 async function plan() {
@@ -47,7 +55,7 @@ if (command === "plan") {
   const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}\n`).join("");
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, lines);
   console.log(`${lines}::notice::${note}`);
-} else if (command === "published" && (registry === "npm" || registry === "jsr")) {
+} else if (command === "published" && Object.hasOwn(REGISTRIES, registry ?? "")) {
   process.exitCode = (await published(registry)) ? 0 : 1;
 } else {
   console.error("usage: release.mjs plan | published npm|jsr");
