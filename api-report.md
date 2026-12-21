@@ -1843,6 +1843,7 @@ class BackendSyncTarget
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
   push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
+  history(model: string, uuid: string, options?: { limit?: number | undefined; before?: number | undefined; }) => Promise<(SyncChange & { seq: number; })[]>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
   compact() => Promise<number>
 interface BackendSyncTargetOptions
@@ -1854,6 +1855,7 @@ interface BackendSyncTargetOptions
   stamp?: ((input: SyncStampInput) => JsonObject | Promise<JsonObject>) | undefined
   beforeCommit?: ((accepted: readonly SyncChange[], ctx: Context) => void | Promise<void>) | undefined
   partition?: { of: (change: SyncChange) => string | null; scope: (ctx: Context) => string | null; } | undefined
+  atomic?: ((ctx: Context) => boolean) | undefined
 class HybridLogicalClock
   new(nodeId: string) => HybridLogicalClock
   now() => string

@@ -16,6 +16,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   Such a target can `stamp` what only the server sets, commit a table kept from the log with it
   (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
   change, and stays compare-and-set across hubs in several processes over one store.
+  `atomic` pushes are all or nothing, and `history(model, uuid)` reads a record's logged changes.
 - A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
   the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
   its conflicts without a second call.

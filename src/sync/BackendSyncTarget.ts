@@ -76,6 +76,12 @@ export interface BackendSyncTargetOptions {
    * A partition scope is no access rule: put one in the `SyncTargetAdapter`'s policy as well.
    */
   partition?: { of: (change: SyncChange) => string | null; scope: (ctx: Context) => string | null };
+  /**
+   * Pushes for which it answers `true` are all or nothing: when one of their changes is refused or
+   * beaten, none is stored, and the others come back refused as `NOT_APPLIED` (with the record they
+   * would have replaced). For a server's own multi-record writes; a based client keeps per-record pushes.
+   */
+  atomic?: (ctx: Context) => boolean;
 }
 
 /** What a `stamp` hook is given. */
@@ -156,6 +162,7 @@ export class BackendSyncTarget implements SyncTarget {
   private readonly stamp: BackendSyncTargetOptions["stamp"];
   private readonly beforeCommit: BackendSyncTargetOptions["beforeCommit"];
   private readonly partition: BackendSyncTargetOptions["partition"];
+  private readonly atomic: BackendSyncTargetOptions["atomic"];
   private readonly backend: Backend;
   private readonly changelogModel: string;
 
@@ -166,6 +173,7 @@ export class BackendSyncTarget implements SyncTarget {
     this.stamp = options.stamp;
     this.beforeCommit = options.beforeCommit;
     this.partition = options.partition;
+    this.atomic = options.atomic;
     this.backend = backend;
     this.changelogModel = options.changelogModel ?? "__sync_changes__";
     const orm = new RepositoryManager({ backend });
@@ -352,6 +360,18 @@ export class BackendSyncTarget implements SyncTarget {
       }
     }
     // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
+    if ((rejected.length || conflicts.length) && accepted.length && this.atomic?.(ctx)) {
+      // All or nothing: the changes that would have gone through are refused too, and nothing is stored.
+      const refusedKeys = new Set([...rejected, ...conflicts].map((change) => `${change.model}\u0000${change.uuid}`));
+      for (const change of changes) {
+        const key = `${change.model}\u0000${change.uuid}`;
+        if (refusedKeys.has(key)) continue;
+        refusedKeys.add(key);
+        const row = stored.get(key);
+        rejected.push({ model: change.model, uuid: change.uuid, code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored.", current: row ? toChange(row) : null });
+      }
+      return { acknowledged: [], conflicts, rejected };
+    }
     if (accepted.length && this.beforeCommit) await this.beforeCommit(accepted, ctx);
     const numbers = accepted.length ? await this.sequence!.reserve(accepted.length) : [];
     accepted.forEach((change, i) => this.append(change, numbers[i]!, parents.get(i) ?? null));
@@ -403,6 +423,18 @@ export class BackendSyncTarget implements SyncTarget {
       : { ...(record ?? {}), uuid: change.uuid, [VERSION_FIELD]: version };
     if (!removed) delete body[TOMBSTONE_FIELD];
     return { model: change.model, uuid: change.uuid, kind: removed ? "removed" : "saved", record: body, version };
+  }
+
+  /**
+   * The logged changes of one record, newest first (at most `limit`, before the change numbered
+   * `before` when given): its history, as far as `compact()` has left it.
+   */
+  async history(model: string, uuid: string, options: { limit?: number; before?: number } = {}): Promise<Array<SyncChange & { seq: number }>> {
+    await this.ensureReady();
+    const mine = and(eq("srcModel", model), eq("srcUuid", uuid));
+    const query = this.changes.all().filter(options.before === undefined ? mine : and(mine, lt("seq", options.before))).sort("seq", true);
+    const rows = (options.limit ? (await query.page({ limit: options.limit })).items : await query.list()) as unknown as ChangeRow[];
+    return rows.map((row) => ({ ...toChange(row), seq: row.seq }));
   }
 
   /**

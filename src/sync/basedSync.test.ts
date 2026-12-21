@@ -317,6 +317,22 @@ describe("based sync (compare and set)", () => {
     expect((await fresh.query(allNotes, ctx)).map((n) => n.title)).toEqual(["y2"]);
   });
 
+  it("stores nothing of an atomic push when one of its changes is refused, and keeps every record's history", async () => {
+    const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true, atomic: (c) => c.scope?.atomic === true });
+    const v = (n: number, node = "S") => `${String(n).padStart(15, "0")}:000000:${node}`;
+    const put = (uuid: string, title: string, version: string, base: string | null): SyncChange => ({ model: "Note", uuid, kind: "saved", record: { uuid, title }, version, base });
+    await target.push([put("n1", "1", v(1), null), put("n2", "1", v(1), null)], ctx);
+    const atomic = { ...ctx, scope: { atomic: true } };
+    const r = await target.push([put("n1", "2", v(2), v(1)), put("n2", "2", v(2), v(0))], atomic);
+    expect(r.acknowledged).toEqual([]);
+    expect(r.rejected!.map((x) => [x.uuid, x.code])).toEqual([["n2", "STALE_BASE"], ["n1", "NOT_APPLIED"]]);
+    expect((await target.history("Note", "n1")).map((c) => data(c.record).title)).toEqual(["1"]);
+    await target.push([put("n1", "2", v(2), v(1))], atomic);
+    await target.push([put("n1", "3", v(3), v(2))], ctx);
+    expect((await target.history("Note", "n1")).map((c) => data(c.record).title)).toEqual(["3", "2", "1"]);
+    expect((await target.history("Note", "n1", { limit: 2 })).map((c) => data(c.record).title)).toEqual(["3", "2"]);
+  });
+
   it("refuses based mode with field-level sync", () => {
     const { remote } = server();
     expect(() => new SyncBackend({ local: new InMemoryBackend(), remote, based: true, fieldLevel: true })).toThrow(/based/);

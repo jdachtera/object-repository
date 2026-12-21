@@ -112,6 +112,8 @@ A compare-and-set target also offers:
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. It is no access rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history.
+- `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
+- `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
   two changes from the same version commit; the other push is read again and merged or refused.
 
