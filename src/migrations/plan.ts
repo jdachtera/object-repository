@@ -174,6 +174,8 @@ function describeOp(op: PlanStep["op"]): string {
       return `transform ${op.model} via "${op.transform}"`;
     case "addIndex":
       return `add index ${op.index.name} on ${op.model}${op.index.unique ? " (unique)" : ""}`;
+    case "fillIndex":
+      return `fill index ${op.index.name} on ${op.model}`;
     case "dropIndex":
       return `drop index ${op.index} on ${op.model}`;
     case "rawSql":

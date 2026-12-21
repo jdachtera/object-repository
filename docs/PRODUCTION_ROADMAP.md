@@ -62,7 +62,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
       common features are built (case-insensitive keys, sorting by an expression, decimals, 64-bit
       integers, cascades, semi-joins and related aggregates, joins returning both sides, recursive walks,
       a portable search box, full-text search through a `text` index on Postgres, Mongo and SQLite). Left:
-      native full-text search on MySQL (see REAL_WORLD_GAPS).
+      native full-text search on MySQL (see REAL_WORLD_GAPS); vector search is built, its next steps are
+      in [VECTOR_SEARCH.md](VECTOR_SEARCH.md).
 - [ ] **Deeper push-down on SQL (M, in part).** `exists` (declared columns, embedded paths, the `_extra`
       overflow), `size` and `contains` of a scalar push down on Postgres, MySQL and SQLite. Still
       evaluated in memory over the rows the rest of the filter narrows to: `any` over arrays of objects,

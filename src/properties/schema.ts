@@ -1,3 +1,4 @@
+import { vectorIssue } from "../core/vector.ts";
 import { bigintIssue } from "../core/bigint.ts";
 import { decimalText, decimalUnits } from "../core/decimal.ts";
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
@@ -180,6 +181,18 @@ export const dateSchema = (): StandardSchemaV1<unknown, Date> =>
     (v): v is Date => v instanceof Date && !Number.isNaN(v.getTime()),
     "Expected a valid Date"
   );
+
+/** The validator of `vector()`: exactly `dimensions` finite 32-bit numbers, from an array or a typed one. */
+export const vectorSchema = (dimensions: number): StandardSchemaV1<unknown, number[]> => ({
+  "~standard": {
+    version: 1,
+    vendor: "orm-builtin",
+    validate: (value) => {
+      const message = vectorIssue(value, dimensions);
+      return message === null ? { value: Array.from(value as ArrayLike<number>) } : { issues: [{ message }] };
+    }
+  }
+});
 
 /** Pass-through validator for free-form JSON values (the `json` property default). */
 export const anySchema = <T = unknown>(): StandardSchemaV1<unknown, T> => ({

@@ -53,7 +53,7 @@ export function lowerToSql(
       // and with the field types, so MySQL can prefix-length a TEXT column instead of refusing it.
       const types = new Map(op.fields.map((field) => [field.name, field.type as string]));
       for (const index of op.indexes ?? []) {
-        if (index.text || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
+        if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
         const paths = index.fields.map((f) => f.path);
         // No column to index: provisioning keys a unique one on the field's JSON value once the model is
         // registered (`SqlBackend.provision`), and leaves a non-unique one out.
@@ -109,7 +109,7 @@ export function lowerToSql(
     }
 
     case "addIndex": {
-      if (op.index.text || op.index.ttlSeconds !== undefined) return null; // not expressible here
+      if (op.index.text || op.index.vector || op.index.ttlSeconds !== undefined) return null; // not expressible here
       const paths = op.index.fields.map((field) => field.path);
       // A nested path or a field held in the JSON overflow has no column to index: decline. The reference
       // executor then registers the model with the index, and provisioning keys a unique one on the
@@ -125,6 +125,9 @@ export function lowerToSql(
       // A statement written for another engine is not ours to run.
       if (op.dialect !== "*" && op.dialect !== dialect.name) return null;
       return [{ sql: op.statement, params: op.params }];
+
+    case "fillIndex": // computed by the reference executor, page by page
+      return null;
 
     case "transform":
       // A user-supplied JavaScript function has no SQL form.

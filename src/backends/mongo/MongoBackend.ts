@@ -823,7 +823,7 @@ export class MongoBackend
     notices: string[] = [],
     listed?: Promise<ListedIndex[]>
   ): Promise<void> {
-    const planned = indexes.map((index) => ({ index, ...this.planIndex(model, index, types) }));
+    const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
     let existing = listed;
     // Every request is issued before the first is awaited: they're independent, and deferring the

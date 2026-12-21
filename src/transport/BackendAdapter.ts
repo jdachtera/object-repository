@@ -27,12 +27,13 @@ import { ValidationError } from "../properties/schema.ts";
 import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
+import { isDerivedName as isDerived, derivedTouched, type DerivedField } from "../repository/derived.ts";
 import { validateWireRecord, type ModelLookup } from "./validateWrite.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
 export interface ModelSource {
-  repository(model: string): { readonly properties: PropertyMap } | undefined;
+  repository(model: string): { readonly properties: PropertyMap; readonly derived?: readonly DerivedField[] } | undefined;
 }
 
 /**
@@ -179,6 +180,11 @@ export class BackendAdapter implements TransportAdapter {
     return this.allowedModels ? this.allowedModels.has(model) : true;
   }
 
+  /** What `model`'s portable indexes keep, as the server declares them. */
+  private derivedOf(model: string): readonly DerivedField[] {
+    return this.models?.repository(model)?.derived ?? [];
+  }
+
   private readonly lookup: ModelLookup = (model) => this.models?.repository(model)?.properties;
 
   async handle(request: WireRequest, ctx: Context): Promise<WireResponse> {
@@ -306,9 +312,10 @@ export class BackendAdapter implements TransportAdapter {
 
   /** Why a client's patch ops can't be run, or `null` when they are well-formed for `model`. */
   private refuseOps(model: string, ops: unknown): string | null {
-    if (typeof ops !== "object" || ops === null || Array.isArray(ops) || Object.keys(ops).length === 0) return "patchMany takes ops by field.";
+    if (typeof ops !== "object" || ops === null || Array.isArray(ops) || Object.keys(ops).every(isDerived)) return "patchMany takes ops by field.";
     const declared = this.lookup(model);
     for (const [name, op] of Object.entries(ops as Record<string, unknown>)) {
+      if (isDerived(name)) continue; // computed here (`patchMany`), whatever the client sent
       if (name === "uuid" || name.startsWith("_") || name.includes(".") || name in Object.prototype) return `"${name}" can't be patched.`;
       const property = declared?.[name] as { kind?: string } | undefined;
       if (this.models && (!property || property.kind === "computed")) return `"${model}.${name}" isn't a stored field of the model.`;
@@ -352,10 +359,15 @@ export class BackendAdapter implements TransportAdapter {
     ctx: Context
   ): Promise<{ count: number; saved: PersistedChange[] }> {
     const hidden = this.hiddenFrom(model, ctx);
+    ops = Object.fromEntries(Object.entries(ops).filter(([name]) => !isDerived(name)));
+    // What a portable index keeps of the patched fields, recomputed with them. (Not what a policy hides
+    // from this caller, nor from fields it hides: the policy computes that itself.)
+    const derived = derivedTouched(this.derivedOf(model), Object.keys(ops)).filter((field) => !hidden?.has(field.name));
     // The fields whose current values the result depends on: set and unset depend on none.
     const reads = Object.entries(ops).flatMap(([name, op]) =>
       op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
     );
+    reads.push(...derived.flatMap((field) => field.sources.filter((source) => !hidden?.has(source.split(".")[0]!))));
     const filter = parse(where);
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
@@ -365,11 +377,11 @@ export class BackendAdapter implements TransportAdapter {
       for (const row of rows) {
         const after = structuredClone(row);
         applyPatch(after, ops);
-        const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden) : after;
+        const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden, derived) : after;
         // Built with `Object.fromEntries`, which defines each client-chosen name as an own property: no
         // name can reach a prototype setter (`refuseOps` refuses those names besides).
         const writes: Record<string, PatchOp> = Object.fromEntries(
-          Object.keys(ops).map((name): [string, PatchOp] => [name, record[name] === undefined ? { kind: "unset" } : { kind: "set", value: record[name]! }])
+          [...Object.keys(ops), ...derived.map((field) => field.name)].map((name): [string, PatchOp] => [name, record[name] === undefined ? { kind: "unset" } : { kind: "set", value: record[name]! }])
         );
         const guard = and(filter, eq("uuid", String(row.uuid)), unchanged(row, reads));
         if ((await backend.patchMany(model, guard.serialize(), writes, ctx)) === 0) {
@@ -457,7 +469,8 @@ export class BackendAdapter implements TransportAdapter {
   }
 
   private checkSave(change: PersistedChange, ctx: Context): PersistedChange {
-    const record = validateWireRecord(this.lookup, change.model, change.record, [], this.hiddenFrom(change.model, ctx));
+    const derived = this.derivedOf(change.model);
+    const record = validateWireRecord(this.lookup, change.model, change.record, [], this.hiddenFrom(change.model, ctx), derived);
     if (change.dirty === undefined) return { ...change, record };
     if (!Array.isArray(change.dirty) || change.dirty.some((name) => typeof name !== "string")) {
       throw new ValidationError([{ message: "dirty must be a list of field names." }]);
@@ -465,7 +478,9 @@ export class BackendAdapter implements TransportAdapter {
     const sent = change.record as Record<string, unknown>;
     const filled = Object.keys(record).filter((name) => !(name in sent));
     const declared = this.lookup(change.model) ?? {};
-    const dirty = [...new Set([...change.dirty, ...filled])].filter((name) => Object.prototype.hasOwnProperty.call(record, name) || Object.prototype.hasOwnProperty.call(declared, name));
+    // What a portable index keeps is written with every save: the client may not know to list it.
+    const kept = new Set(derived.map((field) => field.name));
+    const dirty = [...new Set([...change.dirty, ...filled, ...kept])].filter((name) => kept.has(name) || Object.prototype.hasOwnProperty.call(record, name) || Object.prototype.hasOwnProperty.call(declared, name));
     return { ...change, record, dirty };
   }
 

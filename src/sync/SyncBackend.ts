@@ -23,6 +23,7 @@ import type { ConflictPolicy, SyncChange, SyncCursor, SyncRejection, SyncTarget 
 import { generateUuid } from "../core/uuid.ts";
 import { eq, neq, and, all, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
+import { applyDerived, derivedFields, isDerivedName, type DerivedField } from "../repository/derived.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
@@ -116,6 +117,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly schema: SchemaAdvertisement | undefined;
   /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
+  /** What each model's portable indexes keep: each replica's own, never sent (`enqueue`, `saveReceived`). */
+  private readonly derived = new Map<string, DerivedField[]>();
   /**
    * The cached field versions of every record saved since the last flush, as they were before its first
    * such save — so a discarded or failed write doesn't leave versions behind for edits that never
@@ -146,6 +149,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
+    this.derived.set(model, derivedFields(indexes));
     if (isSchemaAware(this.local)) return this.local.registerModel(model, indexes, fields);
   }
 
@@ -276,7 +280,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // the rest forward — so a stale value never re-clobbers a concurrent edit to another field.
       const fv: Record<string, string> = prior ? { ...prior } : {};
       const changed = prior ? (dirty ?? []) : Object.keys(record).filter((k) => !RESERVED.has(k));
-      for (const field of changed) fv[field] = version;
+      for (const field of changed) if (!isDerivedName(field)) fv[field] = version;
       this.fieldVersions.set(key, fv);
       const maxVersion = maxOf(fv) ?? version;
       const stamped: JsonObject = { ...record, [VERSION_FIELD]: maxVersion, [FIELD_VERSIONS_FIELD]: fv };
@@ -324,13 +328,27 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // Store a tombstone (a versioned soft-delete) rather than hard-deleting, so a later
     // remove-vs-edit conflict can be arbitrated by comparing versions.
     const tombstone: JsonObject = { uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true };
-    this.local.save(model, tombstone, ctx);
+    this.saveReceived(model, tombstone, ctx);
     this.enqueue({ model, uuid, kind: "removed", record: tombstone, version }, ctx);
   }
 
   /** Append a change to the durable outbox (a record in the local backend), so it survives restart. */
   private enqueue(change: SyncChange, ctx: Context): void {
+    // What a portable index keeps stays here: a merge would pair it with fields it wasn't computed from.
+    if (change.record && Object.keys(change.record).some(isDerivedName)) {
+      change = { ...change, record: Object.fromEntries(Object.entries(change.record).filter(([key]) => !isDerivedName(key))) as JsonObject };
+    }
     this.local.save(OUTBOX_MODEL, { uuid: generateUuid(), change } as unknown as JsonObject, ctx);
+  }
+
+  /** Store a record as sync has it (received, merged, a tombstone), with what this replica's portable indexes keep of it. */
+  private saveReceived(model: string, record: JsonObject, ctx: Context): void {
+    const derived = this.derived.get(model) ?? [];
+    if (derived.length) {
+      record = { ...record };
+      for (const field of derived) applyDerived(record, field);
+    }
+    this.local.save(model, record, ctx);
   }
 
   async persist(ctx: Context): Promise<PersistResult> {
@@ -575,7 +593,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     const current = rejection.current;
     if (current?.record) {
-      this.local.save(rejection.model, current.record, ctx);
+      this.saveReceived(rejection.model, current.record, ctx);
       if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
     } else if (current === null && rejection.uuid) {
       // The server has nothing for it this client may see: its copy goes too.
@@ -604,7 +622,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const merged = mergeByField(localRecord, localFv, incoming.record, incoming.fieldVersions);
       if (merged === null) return false; // merge is identical to local → nothing to apply
       this.fieldVersions.set(`${incoming.model}\0${incoming.uuid}`, merged[FIELD_VERSIONS_FIELD] as Record<string, string>);
-      this.local.save(incoming.model, merged, ctx);
+      this.saveReceived(incoming.model, merged, ctx);
       return true;
     }
 
@@ -622,7 +640,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (incoming.record) {
       // For both saves and tombstoned removes the record carries the version — store it so future
       // conflicts compare correctly. (A versionless legacy remove falls back to a hard delete.)
-      this.local.save(incoming.model, incoming.record, ctx);
+      this.saveReceived(incoming.model, incoming.record, ctx);
       if (this.fieldLevel && incoming.fieldVersions) {
         this.fieldVersions.set(`${incoming.model}\0${incoming.uuid}`, { ...incoming.fieldVersions });
       }
@@ -669,7 +687,7 @@ function mergeByField(
 ): JsonObject | null {
   const merged: JsonObject = {};
   const mergedFv: Record<string, string> = {};
-  const fields = new Set([...Object.keys(local), ...Object.keys(incoming)].filter((k) => !RESERVED.has(k)));
+  const fields = new Set([...Object.keys(local), ...Object.keys(incoming)].filter((k) => !RESERVED.has(k) && !isDerivedName(k)));
   let changedFromLocal = false;
   for (const field of fields) {
     const lv = localFv[field] ?? "";

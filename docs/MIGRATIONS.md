@@ -166,6 +166,7 @@ Withheld by the version gate (1):
 | `transform` | **contract** by default | it can delete records or overwrite values. Declare `{ phase: "expand" }` for a pure backfill; an expand transform that tries to delete fails the run instead |
 | `retypeField` (widening) | expand | value-preserving by the type lattice |
 | `addIndex` | expand | …unless `unique` |
+| `addIndex` with `portable` | expand, and its fill again as **contract** | also computes what the index keeps for the stored records (`fillIndex`), page by page; the second pass corrects what older builds wrote meanwhile. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) |
 | `addIndex` with `unique: true` | **contract** | rejects writes an older supported build may legitimately make; on IndexedDB a unique index over already-duplicate data aborts the upgrade transaction and bricks the local database |
 | `dropField`, `dropModel`, `dropIndex`, `renameField` | **contract** | destroys the old shape |
 | `retypeField` (narrowing) | **refused** | add a new field of the new type and convert values with a `transform`. A rename's window can't change a type: both halves must match |
@@ -200,7 +201,7 @@ Every operation works everywhere; this is only about how:
 
 | backend | realized natively | falls back to record rewriting |
 |---|---|---|
-| Postgres / MySQL / SQLite / D1 | tables, columns, renames, retypes (SQLite rebuilds the column), indexes, `copyField` (one `UPDATE`), `sql()` | `transform`; any field held in the `_extra` JSON overflow (relations, undeclared fields) |
+| Postgres / MySQL / SQLite / D1 | tables, columns, renames, retypes (SQLite rebuilds the column), indexes, `copyField` (one `UPDATE`), `sql()` | `transform`, `fillIndex`; any field held in the `_extra` JSON overflow (relations, undeclared fields) |
 | Mongo | `dropField` (one `updateMany` with `$unset`), `addIndex`, `dropIndex` | everything else |
 | IndexedDB | `dropIndex` (in a version-change upgrade) | everything else |
 | in-memory | none | everything: it is the reference |
