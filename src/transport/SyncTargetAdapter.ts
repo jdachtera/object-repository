@@ -196,9 +196,9 @@ export class SyncTargetAdapter implements TransportAdapter {
           const { accepted, rejected } = await this.checkPush(list, ctx);
           const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
           // A target that reports its own pushes notifies through `targetFeed` instead.
-          if (!this.target.subscribe && result.acknowledged.length) {
+          if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
             const acknowledged = new Set(result.acknowledged);
-            this.notify(accepted.filter((change) => acknowledged.has(change.uuid)));
+            this.notify([...accepted.filter((change) => acknowledged.has(change.uuid)), ...(result.merged ?? [])]);
           }
           const scoped = this.scopeConflicts(result, ctx);
           return { ok: true, result: rejected.length ? { ...scoped, rejected: [...(scoped.rejected ?? []), ...rejected] } : scoped };
@@ -339,29 +339,32 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
-      let record: JsonObject | undefined;
-      if (kind === "saved") {
-        const sent = change.record;
-        if (typeof sent !== "object" || sent === null || Array.isArray(sent)) {
-          throw new ValidationError([{ message: `A saved change of "${model}" needs its record.` }]);
-        }
+      const hidden = this.hidden(model, ctx);
+      const checkRecord = (sent: unknown, missing: string): JsonObject => {
+        if (typeof sent !== "object" || sent === null || Array.isArray(sent)) throw new ValidationError([{ message: missing }]);
         // The sync layer's own bookkeeping rides in the record; the rest is the model's data.
-        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = sent;
-        const hiddenHere = this.hidden(model, ctx) ?? undefined;
-        record = this.models ? validateWireRecord((name) => this.models!.repository(name)?.properties, model, data, [], hiddenHere) : { ...data };
-        if (record.uuid !== undefined && record.uuid !== null && record.uuid !== "" && record.uuid !== uuid) {
+        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = sent as JsonObject;
+        const checked = this.models ? validateWireRecord((name) => this.models!.repository(name)?.properties, model, data, [], hidden ?? undefined) : { ...data };
+        if (checked.uuid !== undefined && checked.uuid !== null && checked.uuid !== "" && checked.uuid !== uuid) {
           throw new ValidationError([{ message: "A change's record must carry the change's uuid." }]);
         }
+        const set = hidden && Object.keys(checked).find((key) => hidden.has(key));
+        if (set) throw new PolicyError(`Write to "${model}.${set}" denied for the current context.`);
+        return checked;
+      };
+      let record: JsonObject | undefined;
+      // The record the client's edit was made from, where the log doesn't have it: what a merge starts from.
+      let baseRecord: JsonObject | null | undefined;
+      if (change.baseRecord !== undefined) {
+        baseRecord = change.baseRecord === null ? null : { ...checkRecord(change.baseRecord, "A change's baseRecord must be a record or null."), uuid };
+      }
+      if (kind === "saved") {
+        record = checkRecord(change.record, `A saved change of "${model}" needs its record.`);
         // The record's identity and stamps are the change's: a replica compares against what the record
         // carries, so a stamp of the client's own choosing would outrank later changes there.
         record.uuid = uuid;
         record[VERSION_FIELD] = change.version;
         if (change.fieldVersions !== undefined) record[FIELD_VERSIONS_FIELD] = { ...change.fieldVersions };
-      }
-      const hidden = this.hidden(model, ctx);
-      if (hidden && record) {
-        const set = Object.keys(record).find((key) => hidden.has(key));
-        if (set) throw new PolicyError(`Write to "${model}.${set}" denied for the current context.`);
       }
       if (hidden && change.fieldVersions && Object.keys(change.fieldVersions).some((key) => hidden.has(key))) {
         throw new PolicyError(`Write to a hidden field of "${model}" denied for the current context.`);
@@ -372,10 +375,10 @@ export class SyncTargetAdapter implements TransportAdapter {
           if (!this.visible(model, stored.record, ctx) || (this.policy.write && !this.policy.write(model, stored.record, ctx))) {
             throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not writable by it.`);
           }
-          if (hidden && record) {
-            const merged: JsonObject = { ...record };
-            for (const name of hidden) if (stored.record[name] !== undefined) merged[name] = stored.record[name]!;
-            record = merged;
+          for (const name of hidden ?? []) {
+            if (stored.record[name] === undefined) continue;
+            if (record) record[name] = stored.record[name]!;
+            if (baseRecord) baseRecord[name] = stored.record[name]!;
           }
         }
         // A removal is judged by the record it removes (above); one that removes nothing removes nothing.
@@ -385,7 +388,7 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       // A removal's record is only its tombstone: built here, so a client can't slip data in with it.
       const tombstone: JsonObject = { uuid, [VERSION_FIELD]: change.version, [TOMBSTONE_FIELD]: true };
-      return { ...change, record: kind === "saved" ? record : tombstone };
+      return { ...change, record: kind === "saved" ? record : tombstone, ...(baseRecord !== undefined ? { baseRecord } : {}) };
     }
   }
 

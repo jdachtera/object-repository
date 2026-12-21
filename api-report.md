@@ -710,6 +710,7 @@ interface SyncChange
   version: string
   fieldVersions?: Record<string, string> | undefined
   base?: string | null | undefined
+  baseRecord?: JsonObject | null | undefined
 type SyncChangesListener = (changes: readonly SyncChange[]) => void
 type SyncCursor = string
 interface SyncPullOptions
@@ -1923,6 +1924,11 @@ class SyncSchemaError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
+interface SyncStampInput
+  ours: SyncChange
+  record: JsonObject
+  current: SyncChange | null
+  ctx: Context
 interface SyncWatchOptions
   onError?: ((error: unknown) => void) | undefined
   onEnd?: (() => void) | undefined
@@ -2946,6 +2952,7 @@ interface SyncChange
   version: string
   fieldVersions?: Record<string, string> | undefined
   base?: string | null | undefined
+  baseRecord?: JsonObject | null | undefined
 type SyncChangesListener = (changes: readonly SyncChange[]) => void
 type SyncCursor = string
 interface SyncPullOptions

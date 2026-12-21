@@ -6,6 +6,6 @@ export { SyncBackend, SyncSchemaError, lastWriteWins } from "./SyncBackend.ts";
 export type { SyncBackendOptions, SyncConflict, SyncWatchOptions } from "./SyncBackend.ts";
 export { InMemorySyncTarget } from "./InMemorySyncTarget.ts";
 export { BackendSyncTarget } from "./BackendSyncTarget.ts";
-export type { BackendSyncTargetOptions, SyncMerge, SyncMergeInput } from "./BackendSyncTarget.ts";
+export type { BackendSyncTargetOptions, SyncMerge, SyncMergeInput, SyncStampInput } from "./BackendSyncTarget.ts";
 export { RemoteSyncTarget } from "./RemoteSyncTarget.ts";
 export { HybridLogicalClock } from "./hlc.ts";
