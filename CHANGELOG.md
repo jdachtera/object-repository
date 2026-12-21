@@ -17,6 +17,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
   change, and stays compare-and-set across hubs in several processes over one store.
   `atomic` pushes are all or nothing, and `history(model, uuid)` reads a record's logged changes.
+  Edits made while a push or pull is under way, answers that get lost, and reconciles started at once
+  neither overwrite an unseen edit nor conflict with the client's own.
 - A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
   the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
   its conflicts without a second call.

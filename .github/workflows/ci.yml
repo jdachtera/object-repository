@@ -2,22 +2,21 @@ name: CI
 
 on:
   # Branches only: a release tag is tested by the release workflow, which runs this suite on the tagged
-  # commit itself (`workflow_call`). Run here as well, the two would share a concurrency group and the
-  # release would wait for this run to finish, then test the same commit again.
+  # commit itself (`workflow_call`).
   push:
     branches: ["**"]
   pull_request:
   schedule:
     - cron: "43 3 * * *" # nightly: the soak job
   workflow_dispatch:
-  # The release workflow runs this whole suite on the tagged commit before it publishes.
+  # The release workflow runs this whole suite on the commit before it publishes.
   workflow_call:
 
-# A new push to a branch or PR cancels its run still in progress. A tag's run (the release gate, called by
-# the release workflow) and the nightly run are never cancelled.
+# A new push to a branch or PR cancels its run still in progress. The release gate (called by the release
+# workflow, whose name `github.workflow` then is: a group of its own) and the nightly run are never cancelled.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') || github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow == 'CI' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
 
 # Read-only by default: no job here writes to the repository or publishes anything.
 permissions:

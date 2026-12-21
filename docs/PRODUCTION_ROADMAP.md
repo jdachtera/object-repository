@@ -34,8 +34,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
 - API stability: a written policy ([STABILITY.md](STABILITY.md)) and an API report (`api-report.md`)
   a test holds the code to, so a change to the public API is a reviewed one.
-- Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
-  tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
+- Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a new
+  prerelease version merged to `main`, or a tag on `main`, to npm (trusted publishing, provenance) and JSR.
 
 ## Open
 

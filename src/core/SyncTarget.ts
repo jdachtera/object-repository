@@ -77,8 +77,16 @@ export interface SyncChange {
    * (`SyncBackendOptions.based`). A target that compares and sets (`BackendSyncTarget`'s
    * `compareAndSet`) accepts the change only while the record still stands at that version; otherwise
    * it merges the two (`merge`) or refuses the change as `STALE_BASE`. Absent: last-write-wins.
+   * On a change answered as `SyncPushResult.merged`, the version it was made from there: the pushed
+   * change's own `base`, unless it was merged with one that change missed.
    */
   base?: string | null;
+  /**
+   * The record at `base` (`null`: a removal), sent where the server's log doesn't hold that version: a
+   * change of this client's the server stored merged with another, while the client's copy was edited on.
+   * Merged from where the log has no record for `base`, and never stored.
+   */
+  baseRecord?: JsonObject | null;
 }
 
 export interface SyncPullResult {
@@ -103,8 +111,9 @@ export interface SyncPushResult {
   rejected?: SyncRejection[];
   /**
    * Changes the server accepted in another form than they were pushed: merged with a change another
-   * client made since the change's base, or restamped past the record's current version. The client
-   * stores each as the record (the server's log holds it as such) and drops its own change.
+   * client made since the change's base, stamped by the server, or restamped past the record's current
+   * version. The client stores each as the record (the server's log holds it as such) and drops its own
+   * change. Each names the version it was made from (`base`).
    */
   merged?: SyncChange[];
 }
@@ -114,8 +123,9 @@ export interface SyncRejection {
   model: string;
   uuid: Uuid;
   /**
-   * Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, or `STALE_BASE` (the record moved on past
-   * the change's `base`, and the server could not merge the two; `current` is what it stands at now).
+   * Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, `STALE_BASE` (the record moved on past the
+   * change's `base`, and the server could not merge the two; `current` is what it stands at now), or
+   * `NOT_APPLIED` (another change of an all-or-nothing push was refused).
    */
   code: string;
   message: string;

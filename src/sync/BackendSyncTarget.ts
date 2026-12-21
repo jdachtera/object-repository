@@ -1,5 +1,6 @@
-import type { Backend } from "../core/Backend.ts";
-import type { Context, JsonObject } from "../core/types.ts";
+import type { Backend, PendingQueue } from "../core/Backend.ts";
+import type { ExpressionNode } from "../core/QueryPlan.ts";
+import type { Context, JsonObject, JsonValue, SortKey } from "../core/types.ts";
 import type {
   SyncChange,
   SyncCursor,
@@ -13,11 +14,11 @@ import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
-import { and, eq, gt, inList, isNotNull, lt, lte, or } from "../expressions/builders.ts";
+import { all, and, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
-import { TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
+import { SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -67,7 +68,10 @@ export interface BackendSyncTargetOptions {
   /**
    * Called with the changes a push takes, before they are stored. Writes it queues on the same backend
    * go out in the same commit as the log, so a table kept from the log (the current records, one row
-   * per push) never disagrees with it. Throwing refuses the whole push.
+   * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued.
+   * A hook that throws after an `await` drops whatever is queued on the backend by then, as a commit that
+   * fails does: on a server that writes through the same backend object elsewhere, check before the first
+   * `await` or before the first write, or give the target a backend object of its own.
    */
   beforeCommit?: (accepted: readonly SyncChange[], ctx: Context) => void | Promise<void>;
   /**
@@ -98,19 +102,37 @@ export interface SyncStampInput {
 /** How often a push is tried again when another process took a record's next version first. */
 const MAX_TRIES = 8;
 
-/** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`). */
+/** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`): the highest ones. */
 const MAX_GAPS = 1_000;
+
+/** How far below the log's top a number may still be on its way in another process; lower ones are settled (`partition`). */
+const UNSETTLED = 10_000;
+
+/** A first pull of a compare-and-set log looks at this many numbers at first where the pull has no limit … */
+const SPAN = 1_000;
+/** … at more the fewer current changes they hold, up to this many … */
+const MAX_SPAN = 64_000;
+/** … and at most this many times per pull where it has a limit: over a long history it comes back short. */
+const MAX_SPANS = 10;
 
 /** A pull cursor: the highest sequence delivered, and the numbers below it no change held yet (with when first seen). */
 interface Cursor {
   seq: number;
   gaps: Array<{ seq: number; since: number }>;
+  /** A first pull still under way: changes a later one of the same record replaced are left out. */
+  first: boolean;
 }
 
-/** A stored changelog row — one per accepted change (append-only). */
+/** The `fieldVersions` of a whole-record change, as stored: `json()` columns hold JSON text. */
+const NO_VERSIONS = "null";
+
 /** How many records one read of the stored latest changes covers (`latestRows`). */
 const LATEST_BATCH = 500;
 
+/** The filter for the partition a pull is scoped to (`null`: the whole log). */
+type Scope = ReturnType<typeof eq> | null;
+
+/** A stored changelog row — one per accepted change (append-only). */
 interface ChangeRow {
   uuid: string;
   seq: number;
@@ -219,62 +241,99 @@ export class BackendSyncTarget implements SyncTarget {
     await this.ensureReady();
     const scope = this.partition ? this.partition.scope(ctx) : null;
     const inScope = scope === null ? null : eq("part", scope);
+    const limit = options?.limit !== undefined && options.limit > 0 ? options.limit : undefined;
     // A first pull of a compare-and-set log: each record's current change, not its whole history.
-    if (!cursor && this.compareAndSet) return this.snapshot(inScope);
-    const position = readCursor(cursor);
-    const from = position.seq;
+    let at = cursor ? readCursor(cursor) : { seq: 0, gaps: [], first: this.compareAndSet };
+    if (!at.first) {
+      const { rows, hasMore, next } = await this.page(at, limit, inScope, ctx);
+      return { changes: rows.map(toChange), cursor: writeCursor(next), ...(hasMore ? { hasMore } : {}) };
+    }
+    const current: ChangeRow[] = [];
+    let span = limit ?? SPAN;
+    for (let spans = 1; ; spans++) {
+      const room = limit === undefined ? Infinity : limit - current.length;
+      const { rows, hasMore, next } = await this.currentIn(at, span, room, inScope, ctx);
+      current.push(...rows);
+      at = next;
+      if (!hasMore) return { changes: current.map(toChange), cursor: writeCursor({ ...at, first: false }) };
+      if (limit !== undefined && (current.length >= limit || spans === MAX_SPANS)) return { changes: current.map(toChange), cursor: writeCursor(at), hasMore };
+      if (rows.length < span / 2) span = Math.min(span * 4, Math.max(span, MAX_SPAN));
+    }
+  }
+
+  /**
+   * The records' current changes among the `span` numbers past a cursor and those it awaits (at most
+   * `room`), and the cursor after them. A replaced change is left out: the one that replaced it is in the
+   * log, and so on this pull's way.
+   */
+  private async currentIn(from: Cursor, span: number, room: number, inScope: Scope, ctx: Context): Promise<{ rows: ChangeRow[]; hasMore: boolean; next: Cursor }> {
     const now = Date.now();
-    const waiting = position.gaps.filter((gap) => now - gap.since < this.gapTimeoutMs);
-    const limit = options?.limit;
-    const after = gt("seq", from);
+    const waiting = from.gaps.filter((gap) => now - gap.since < this.gapTimeoutMs);
+    const { top, numbers, settled } = await this.numbersTaken(from.seq, waiting, ctx, span);
+    let end = Math.min(from.seq + span, Math.max(top, from.seq));
+    const past = and(gt("seq", from.seq), lte("seq", end));
+    const wanted = waiting.length ? or(past, inList("seq", waiting.map((gap) => gap.seq))) : past;
+    const within = this.changes.all().filter(inScope ? and(wanted, inScope) : wanted);
+    // The newest whole-record change of each record here, picked by the store, and each field-level one:
+    // clients merge those.
+    const newest = (await within
+      .filter(eq("fieldVersions", NO_VERSIONS))
+      .sort("version", true)
+      .topPerGroup(1, { partitionBy: ["srcModel", "srcUuid"] })) as unknown as ChangeRow[];
+    const fieldLevel = (await within.filter(neq("fieldVersions", NO_VERSIONS)).list()) as unknown as ChangeRow[];
+    const highest = await this.highestVersions(newest.map(toChange), inScope);
+    const isCurrent = (row: ChangeRow): boolean => row.version >= (highest.get(`${row.srcModel}\u0000${row.srcUuid}`) ?? "");
+    let rows = [...newest.filter(isCurrent), ...fieldLevel].sort((a, b) => a.seq - b.seq);
+    let hasMore = end < top;
+    const later = new Set<number>();
+    if (rows.length > room) {
+      for (const row of rows.slice(room)) later.add(row.seq);
+      rows = rows.slice(0, room);
+      end = Math.max(from.seq, rows[rows.length - 1]!.seq);
+      hasMore = true;
+    }
+    const found = new Set([...numbers, ...[...newest, ...fieldLevel].map((row) => row.seq)].filter((seq) => !later.has(seq)));
+    return { rows, hasMore, next: { seq: end, gaps: gapsAfter(from.seq, end, settled, found, waiting, now), first: true } };
+  }
+
+  /** The log's changes past a cursor (at most `limit`), those of the numbers it awaits included, and the cursor after them. */
+  private async page(from: Cursor, limit: number | undefined, inScope: Scope, ctx: Context): Promise<{ rows: ChangeRow[]; hasMore: boolean; next: Cursor }> {
+    const now = Date.now();
+    const waiting = from.gaps.filter((gap) => now - gap.since < this.gapTimeoutMs);
+    // In a partition, the numbers the others hold are no gap: read as numbers alone, and before the rows. A
+    // change of this partition committed in between is then a row of this page or an awaited number.
+    const taken = inScope ? await this.numbersTaken(from.seq, waiting, ctx) : { numbers: [], settled: from.seq };
+    const after = gt("seq", from.seq);
     const wanted = waiting.length ? or(after, inList("seq", waiting.map((gap) => gap.seq))) : after;
     const query = this.changes
       .all()
       .filter(inScope ? and(wanted, inScope) : wanted)
       .sort("seq");
-    let rows: ChangeRow[];
-    let hasMore = false;
-    if (limit !== undefined && limit > 0) {
-      const page = await query.page({ limit });
-      rows = page.items as unknown as ChangeRow[];
-      hasMore = page.hasMore;
-    } else {
-      rows = (await query.list()) as unknown as ChangeRow[];
-    }
-    // The numbers past the cursor no change holds yet (another process hasn't committed them), and the
-    // waiting ones that still don't turn up, are asked for again by the next pull. In a partition, the
-    // numbers other partitions hold are no gap: those are read as numbers alone (up to the page's end).
+    const page = limit === undefined ? { items: await query.list(), hasMore: false } : await query.page({ limit });
+    const rows = page.items as unknown as ChangeRow[];
+    // Numbers past a page that was cut are the next page's.
+    const end = page.hasMore && rows.length ? rows[rows.length - 1]!.seq : Infinity;
     const found = new Set(rows.map((row) => row.seq));
-    if (inScope) {
-      const end = hasMore && rows.length ? lte("seq", rows[rows.length - 1]!.seq) : null;
-      const seqs = await this.backend.queryUuids(
-        { model: this.changelogModel, where: (end ? and(wanted, end) : wanted).serialize(), order: [], paging: { start: 0 } },
-        ctx
-      );
-      for (const seq of seqs) found.add(Number(seq));
-    }
-    let next = from;
-    const gaps = waiting.filter((gap) => !found.has(gap.seq));
-    for (const seq of [...found].sort((x, y) => x - y)) {
-      if (seq <= from) continue;
-      for (let missing = next + 1; missing < seq && gaps.length < MAX_GAPS; missing++) gaps.push({ seq: missing, since: now });
-      next = seq;
-    }
-    return { changes: rows.map(toChange), cursor: writeCursor({ seq: next, gaps }), ...(hasMore ? { hasMore: true } : {}) };
+    for (const seq of taken.numbers) if (seq <= end) found.add(seq);
+    let seq = from.seq;
+    for (const number of found) if (number > seq) seq = number;
+    return { rows, hasMore: page.hasMore, next: { seq, gaps: gapsAfter(from.seq, seq, taken.settled, found, waiting, now), first: false } };
   }
 
-  /** Each record's current change (in a partition), and a cursor past the log as it stands. */
-  private async snapshot(inScope: ReturnType<typeof eq> | null): Promise<SyncPullResult> {
-    const top = (await this.changes.all().sort("seq", true).page({ limit: 1 })).items[0] as ChangeRow | undefined;
-    const high = top ? top.seq : 0;
-    const upTo = lte("seq", high);
-    const rows = (await this.changes
-      .all()
-      .filter(inScope ? and(upTo, inScope) : upTo)
-      .sort("version", true)
-      .topPerGroup(1, { partitionBy: ["srcModel", "srcUuid"] })) as unknown as ChangeRow[];
-    rows.sort((a, b) => a.seq - b.seq);
-    return { changes: rows.map(toChange), cursor: writeCursor({ seq: high, gaps: [] }) };
+  /**
+   * The log's highest number, and as far as changes hold them: the numbers past `from` (the next `span`)
+   * that may not be settled yet, and the awaited ones.
+   */
+  private async numbersTaken(from: number, waiting: Cursor["gaps"], ctx: Context, span = Infinity): Promise<{ top: number; numbers: number[]; settled: number }> {
+    const read = (where: { serialize(): ExpressionNode }, order: SortKey[] = [], end?: number): Promise<string[]> =>
+      this.backend.queryUuids({ model: this.changelogModel, where: where.serialize(), order, paging: { start: 0, ...(end === undefined ? {} : { end }) } }, ctx);
+    // A row's uuid is its number.
+    const top = Number((await read(all(), [{ property: "seq", descending: true }], 1))[0] ?? 0);
+    const settled = Math.max(from, top - UNSETTLED);
+    const numbers: string[] = [];
+    if (settled < Math.min(top, from + span)) numbers.push(...(await read(span === Infinity ? gt("seq", settled) : and(gt("seq", settled), lte("seq", from + span)))));
+    if (waiting.length) numbers.push(...(await read(inList("seq", waiting.map((gap) => gap.seq)))));
+    return { top, numbers: numbers.map(Number), settled };
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
@@ -311,6 +370,8 @@ export class BackendSyncTarget implements SyncTarget {
     const rejected: SyncRejection[] = [];
     const merged: SyncChange[] = [];
     const accepted: SyncChange[] = [];
+    // Changes of an earlier push of this client whose answer it didn't get.
+    const known: SyncChange[] = [];
     // The version each compare-and-set change replaced, by its place in `accepted`.
     const parents = new Map<number, string>();
 
@@ -330,7 +391,14 @@ export class BackendSyncTarget implements SyncTarget {
           rejected.push({ model: change.model, uuid: change.uuid, code: "STALE_BASE", message: outcome.message, current });
           continue;
         }
-        const { base: _base, ...taken } = outcome.change;
+        if (outcome.kind === "known") {
+          // Pushed before, and the answer was lost: answered again as it was taken (and stamped) then.
+          if (this.stamp) merged.push({ ...outcome.change, base: change.base });
+          else acknowledged.push(change.uuid);
+          known.push(change);
+          continue;
+        }
+        const { base: _base, baseRecord: _baseRecord, ...taken } = outcome.change;
         let entry: SyncChange = taken;
         if (this.stamp && entry.kind === "saved" && entry.record) {
           const record = await this.stamp({ ours: change, record: entry.record, current, ctx });
@@ -341,7 +409,7 @@ export class BackendSyncTarget implements SyncTarget {
         standing.set(key, entry);
         latest.set(key, entry.version);
         if (outcome.kind === "as-is" && entry === taken) acknowledged.push(change.uuid);
-        else merged.push(entry);
+        else merged.push({ ...entry, base: outcome.kind === "merged" ? current!.version : change.base });
         continue;
       }
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
@@ -359,10 +427,9 @@ export class BackendSyncTarget implements SyncTarget {
         conflicts.push(winner);
       }
     }
-    // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
     if ((rejected.length || conflicts.length) && accepted.length && this.atomic?.(ctx)) {
       // All or nothing: the changes that would have gone through are refused too, and nothing is stored.
-      const refusedKeys = new Set([...rejected, ...conflicts].map((change) => `${change.model}\u0000${change.uuid}`));
+      const refusedKeys = new Set([...rejected, ...conflicts, ...known].map((change) => `${change.model}\u0000${change.uuid}`));
       for (const change of changes) {
         const key = `${change.model}\u0000${change.uuid}`;
         if (refusedKeys.has(key)) continue;
@@ -370,42 +437,98 @@ export class BackendSyncTarget implements SyncTarget {
         const row = stored.get(key);
         rejected.push({ model: change.model, uuid: change.uuid, code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored.", current: row ? toChange(row) : null });
       }
-      return { acknowledged: [], conflicts, rejected };
+      const before = new Set(known.map((change) => `${change.model}\u0000${change.uuid}`));
+      return {
+        acknowledged: this.stamp ? [] : known.map((change) => change.uuid),
+        conflicts,
+        rejected,
+        ...(this.stamp && known.length ? { merged: merged.filter((change) => before.has(`${change.model}\u0000${change.uuid}`)) } : {})
+      };
     }
-    if (accepted.length && this.beforeCommit) await this.beforeCommit(accepted, ctx);
-    const numbers = accepted.length ? await this.sequence!.reserve(accepted.length) : [];
-    accepted.forEach((change, i) => this.append(change, numbers[i]!, parents.get(i) ?? null));
-    await this.changes.persist();
-    if (accepted.length) notifyAll(this.listeners, accepted);
+    if (accepted.length) {
+      // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
+      // Taken before the hook runs, so that nothing is waited for between its last write and the commit.
+      const numbers = await this.sequence!.reserve(accepted.length);
+      await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null)), ctx);
+      notifyAll(this.listeners, accepted);
+    }
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
+  }
+
+  /**
+   * Store the changes with the writes `beforeCommit` queues. The log's rows reach the backend's queue only
+   * in the turn the flush takes it, so a flush another caller starts can't carry them (its failure would
+   * drop them, and this push be answered as stored).
+   */
+  private async commit(accepted: readonly SyncChange[], rows: readonly JsonObject[], ctx: Context): Promise<void> {
+    const { backend } = this;
+    let hooked: PendingQueue | undefined;
+    let running: void | Promise<void> = undefined;
+    if (this.beforeCommit) {
+      // What is queued already isn't the hook's: set aside, in this turn, while it queues its own. Those are
+      // kept off the queue as long as it goes on, so no other caller's flush stores them without the log.
+      const others = backend.takePending?.();
+      try {
+        running = this.beforeCommit(accepted, ctx);
+        hooked = backend.takePending?.();
+      } catch (error) {
+        backend.discardPending?.();
+        throw error;
+      } finally {
+        if (others !== undefined) backend.restorePending?.(others);
+      }
+      try {
+        await running;
+      } catch (error) {
+        backend.discardPending?.();
+        throw error;
+      }
+    }
+    // What a hook queued after an `await` can't be told from other callers' writes: then all go together.
+    const others = running === undefined ? backend.takePending?.() : undefined;
+    let flushing: Promise<unknown>;
+    try {
+      if (hooked !== undefined) backend.restorePending?.(hooked);
+      for (const row of rows) backend.save(this.changelogModel, row, SYSTEM_CONTEXT);
+      flushing = backend.persist(SYSTEM_CONTEXT);
+    } finally {
+      if (others !== undefined) backend.restorePending?.(others);
+    }
+    await flushing;
   }
 
   /**
    * A change that names its base, against the change the record stands at: taken as it is (its base is
    * the current version, or it creates a record that isn't there), restamped (it is, but its clock is
-   * behind the stored version, which would otherwise keep standing), merged with what it missed, or
-   * refused.
+   * behind the stored version, which would otherwise keep standing), merged with what it missed, refused,
+   * or known: the log has it already, from a push whose answer the client didn't get.
    */
   private async compareAndSetOne(
     change: SyncChange,
     current: SyncChange | null
-  ): Promise<{ kind: "as-is" | "restamped" | "merged"; change: SyncChange } | { kind: "refused"; message: string }> {
+  ): Promise<{ kind: "as-is" | "restamped" | "merged" | "known"; change: SyncChange } | { kind: "refused"; message: string }> {
+    if (current?.version === change.version) return { kind: "known", change: current };
     const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
     if ((current?.version ?? null) === change.base || (change.base === null && gone)) {
       if (!current || change.version > current.version) return { kind: "as-is", change };
       return { kind: "restamped", change: this.stamped(change, change.record, current) };
     }
+    const versions = change.base === null ? [change.version] : [change.version, change.base as string];
+    const logged = (await this.changes
+      .all()
+      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), inList("version", versions)))
+      .list()) as unknown as ChangeRow[];
+    const known = logged.find((row) => row.version === change.version);
+    if (known) return { kind: "known", change: toChange(known) };
     const missed = `${change.model} ${JSON.stringify(change.uuid)} changed since version ${JSON.stringify(change.base)}`;
     if (!this.merge || !current) return { kind: "refused", message: `${missed}; push again from ${JSON.stringify(current?.version ?? null)}.` };
     let base: JsonObject | null = null;
     if (change.base !== null) {
-      const rows = (await this.changes
-        .all()
-        .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), eq("version", change.base as string)))
-        .list()) as unknown as ChangeRow[];
-      const row = rows[0];
-      if (!row) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
-      base = row.kind === "saved" && row.record && row.record[TOMBSTONE_FIELD] !== true ? row.record : null;
+      const row = logged.find((candidate) => candidate.version === change.base);
+      // A version the log doesn't hold: one this client pushed that was merged, and edited on meanwhile.
+      const record = row ? (row.kind === "saved" ? row.record : null) : change.baseRecord;
+      if (record === undefined) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
+      base = record && record[TOMBSTONE_FIELD] !== true ? record : null;
     }
     const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current });
     if (!record) return { kind: "refused", message: `${missed}, and the two don't merge.` };
@@ -474,8 +597,8 @@ export class BackendSyncTarget implements SyncTarget {
     return obsolete.length;
   }
 
-  /** Queue an appended changelog row with its sequence number (persisted by the caller). */
-  private append(change: SyncChange, seq: number, parent: string | null): void {
+  /** The log's row for a change, under its sequence number, as its repository stores it. */
+  private toRow(change: SyncChange, seq: number, parent: string | null): JsonObject {
     const row: ChangeRow = {
       uuid: `${seq}`,
       seq,
@@ -490,34 +613,55 @@ export class BackendSyncTarget implements SyncTarget {
       parent,
       part: this.partition ? this.partition.of(change) : null
     };
-    this.changes.save(this.changes.createInstance(row as never));
+    const stored: JsonObject = { uuid: row.uuid };
+    for (const [name, property] of Object.entries(this.changes.properties) as Array<[keyof ChangeRow, { encode(value: unknown): JsonValue }]>) stored[name] = property.encode(row[name]);
+    return stored;
   }
 
-  /** The most recent logged change for a record (highest HLC version), if any. */
   /**
-   * The stored change with the highest version of each record `changes` name, by `model\0uuid`: one
-   * read per model and 500 records (the newest row per record, cut in the store where it can).
+   * The stored change with the highest version of each record `changes` name (in a partition), by
+   * `model\0uuid`: one read per model and 500 records (the newest row per record, cut in the store where
+   * it can).
    */
-  private async latestRows(changes: readonly SyncChange[]): Promise<Map<string, ChangeRow>> {
-    const byModel = new Map<string, Set<string>>();
-    for (const change of changes) {
-      const uuids = byModel.get(change.model) ?? new Set<string>();
-      uuids.add(change.uuid);
-      byModel.set(change.model, uuids);
-    }
+  private async latestRows(changes: readonly SyncChange[], inScope: Scope = null): Promise<Map<string, ChangeRow>> {
     const out = new Map<string, ChangeRow>();
-    for (const [model, set] of byModel) {
-      const uuids = [...set];
-      for (let at = 0; at < uuids.length; at += LATEST_BATCH) {
-        const rows = (await this.changes
-          .all()
-          .filter(and(eq("srcModel", model), inList("srcUuid", uuids.slice(at, at + LATEST_BATCH))))
-          .sort("version", true)
-          .topPerGroup(1, { partitionBy: "srcUuid" })) as unknown as ChangeRow[];
-        for (const row of rows) out.set(`${model}\u0000${row.srcUuid}`, row);
-      }
+    for (const [model, named] of batches(changes, inScope)) {
+      const rows = (await this.changes
+        .all()
+        .filter(named)
+        .sort("version", true)
+        .topPerGroup(1, { partitionBy: "srcUuid" })) as unknown as ChangeRow[];
+      for (const row of rows) out.set(`${model}\u0000${row.srcUuid}`, row);
     }
     return out;
+  }
+
+  /** The highest version among the whole-record changes of each record `changes` name (in a partition), by `model\0uuid`. */
+  private async highestVersions(changes: readonly SyncChange[], inScope: Scope): Promise<Map<string, string>> {
+    const log = this.changes as unknown as Repository<{ srcUuid: ReturnType<typeof text>; version: ReturnType<typeof text> }>;
+    const out = new Map<string, string>();
+    for (const [model, named] of batches(changes, inScope)) {
+      const groups = await log.all().filter(and(named, eq("fieldVersions", NO_VERSIONS))).groupBy("srcUuid", (a) => ({ version: a.maxText("version") }));
+      for (const { key, version } of groups) out.set(`${model}\u0000${key}`, version ?? "");
+    }
+    return out;
+  }
+}
+
+/** Filters for the logged changes of the records `changes` name: per model, and `LATEST_BATCH` records at a time. */
+function* batches(changes: readonly SyncChange[], inScope: Scope): Generator<[model: string, named: ReturnType<typeof and>]> {
+  const byModel = new Map<string, Set<string>>();
+  for (const change of changes) {
+    const uuids = byModel.get(change.model) ?? new Set<string>();
+    uuids.add(change.uuid);
+    byModel.set(change.model, uuids);
+  }
+  for (const [model, set] of byModel) {
+    const uuids = [...set];
+    for (let at = 0; at < uuids.length; at += LATEST_BATCH) {
+      const named = and(eq("srcModel", model), inList("srcUuid", uuids.slice(at, at + LATEST_BATCH)));
+      yield [model, inScope ? and(named, inScope) : named];
+    }
   }
 }
 
@@ -532,10 +676,25 @@ function toChange(row: ChangeRow): SyncChange {
   };
 }
 
-/** A cursor as `pull` hands it out: the sequence alone, or `<seq>|<gap>@<since>,…` while numbers below it are awaited. */
-function readCursor(cursor: SyncCursor | null): Cursor {
-  if (!cursor) return { seq: 0, gaps: [] };
-  const [head, rest] = String(cursor).split("|");
+/**
+ * What the next pull asks for again: the numbers past a cursor (from `settled` on) up to its new end that
+ * no change holds yet (another process hasn't committed them), and the awaited ones that still don't turn up.
+ */
+function gapsAfter(from: number, end: number, settled: number, found: ReadonlySet<number>, waiting: Cursor["gaps"], now: number): Cursor["gaps"] {
+  const fresh: Cursor["gaps"] = [];
+  for (let missing = end; missing > Math.max(from, settled) && fresh.length < MAX_GAPS; missing--) {
+    if (!found.has(missing)) fresh.push({ seq: missing, since: now });
+  }
+  return [...waiting.filter((gap) => !found.has(gap.seq)), ...fresh.reverse()].slice(-MAX_GAPS);
+}
+
+/**
+ * A cursor as `pull` hands it out: the sequence alone, or `<seq>|<gap>@<since>,…` while numbers below it
+ * are awaited; led by a `c` while a first pull is under way.
+ */
+function readCursor(cursor: SyncCursor): Cursor {
+  const first = cursor.startsWith("c");
+  const [head, rest] = (first ? cursor.slice(1) : cursor).split("|");
   const seq = Number(head);
   const gaps = (rest ?? "")
     .split(",")
@@ -544,10 +703,11 @@ function readCursor(cursor: SyncCursor | null): Cursor {
       const [gap, since] = entry.split("@");
       return { seq: Number(gap), since: Number(since) };
     })
-    .filter((gap) => Number.isSafeInteger(gap.seq) && Number.isFinite(gap.since) && gap.seq < seq);
-  return { seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0, gaps: gaps.slice(0, MAX_GAPS) };
+    .filter((gap) => Number.isSafeInteger(gap.seq) && Number.isFinite(gap.since) && gap.seq <= seq);
+  return { seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0, gaps: gaps.slice(-MAX_GAPS), first };
 }
 
 function writeCursor(cursor: Cursor): SyncCursor {
-  return cursor.gaps.length ? `${cursor.seq}|${cursor.gaps.map((gap) => `${gap.seq}@${gap.since}`).join(",")}` : String(cursor.seq);
+  const head = `${cursor.first ? "c" : ""}${cursor.seq}`;
+  return cursor.gaps.length ? `${head}|${cursor.gaps.map((gap) => `${gap.seq}@${gap.since}`).join(",")}` : head;
 }
