@@ -34,8 +34,8 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - Moving data: `copyBackend`, `multiWriteBackend`, `defineFactory`.
 - API stability: a written policy ([STABILITY.md](STABILITY.md)) and an API report (`api-report.md`)
   a test holds the code to, so a change to the public API is a reviewed one.
-- Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a
-  tag on `main` to npm (trusted publishing, provenance) and JSR ([deployment.md](deployment.md)).
+- Packaging: ESM subpath exports, JSR, generated API reference, a release workflow that publishes a new
+  prerelease version merged to `main`, or a tag on `main`, to npm (trusted publishing, provenance) and JSR.
 
 ## Open
 
@@ -84,7 +84,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Release and packaging
 
-- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.8` is on npm under `next`, published by `release.yml`. Once the
+- [ ] **Publish 3.0.0 (S).** `3.0.0-rc.9` is on npm under `next`, published by `release.yml`. Once the
       release candidates have been used in a real application, set the version to `3.0.0` and tag `v3.0.0`.
 - [ ] **TypeScript 7 (S–M).** The build stays on TypeScript 5.9: TypeScript 7 ships no compiler API,
       which tsup's declaration build and TypeDoc need. Move once they support it (Dependabot ignores

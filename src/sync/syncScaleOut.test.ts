@@ -6,10 +6,10 @@
  */
 import { describe, it, expect } from "vitest";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
-import { BackendSyncTarget } from "./BackendSyncTarget.js";
-import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
+import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
-import type { SyncChange } from "../core/SyncTarget.js";
+import type { SyncChange, SyncPullResult } from "../core/SyncTarget.js";
 import pg from "pg";
 import { createPool } from "mysql2/promise";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
@@ -201,6 +201,64 @@ describe("sync hubs in several processes, on live servers", () => {
         const { seen } = await pullAll(new BackendSyncTarget(engine.open(), { changelogModel: "scale_changes" }), null);
         expect(seen.length).toBe(30);
         expect(new Set(seen.map((c) => c.uuid)).size).toBe(30);
+      } finally {
+        await engine.end();
+      }
+    }, 60_000);
+
+    it(`compare and set: every edit made from one version at once is merged in, none twice [${name}]`, async (context) => {
+      const engine = await setup();
+      if (!engine) return context.skip();
+      try {
+        const words = (record: JsonObject | null | undefined): string[] => String(record?.text ?? "").split(" ").filter(Boolean);
+        const options: BackendSyncTargetOptions = {
+          changelogModel: "scale_changes",
+          compareAndSet: true,
+          merge: ({ ours, theirs }) => ({ uuid: ours.uuid, ad: "x", text: [...new Set([...words(theirs.record), ...words(ours.record)])].sort().join(" ") }),
+          partition: { of: (c) => String(c.record?.ad), scope: (c) => (c.scope?.ad as string | undefined) ?? null }
+        };
+        const hubs = [0, 1, 2].map(() => new BackendSyncTarget(engine.open(), options));
+        const v = (n: number, node: string): string => `${String(n).padStart(15, "0")}:000000:${node}`;
+        const put = (uuid: string, ad: string, value: string, version: string, base: string | null): SyncChange => ({
+          model: "Note", uuid, kind: "saved", record: { uuid, ad, text: value }, version, base
+        });
+        await hubs[0]!.push([put("n1", "x", "", v(1, "s"), null), put("n2", "y", "", v(1, "s"), null)], ctx);
+        const edits = Array.from({ length: 12 }, (_, i) => put("n1", "x", `w${String(i).padStart(2, "0")}`, v(2, `c${i}`), v(1, "s")));
+        const x = { ...ctx, scope: { ad: "x" } };
+        const during: string[] = [];
+        let cursor: string | null = null;
+        const pull = async (limit?: number): Promise<void> => {
+          for (;;) {
+            const page: SyncPullResult = await hubs[2]!.pull(cursor, x, limit ? { limit } : undefined);
+            during.push(...page.changes.map((c) => c.version));
+            cursor = page.cursor;
+            if (!page.hasMore) return;
+          }
+        };
+        let pushed = false;
+        const pulling = (async () => { while (!pushed) await pull(2); })();
+        const answers = await Promise.all(edits.map((edit, i) => hubs[i % 3]!.push([edit], ctx))).finally(() => (pushed = true));
+        await pulling;
+        await pull();
+        expect(answers.every((answer) => (answer.acknowledged.length || answer.merged?.length) && !answer.rejected)).toBe(true);
+        const history = await hubs[1]!.history("Note", "n1");
+        expect(words(history[0]!.record)).toEqual(edits.map((edit) => words(edit.record)[0]));
+        expect(history).toHaveLength(13);
+        // The last state reaches one who pulls meanwhile, and a first pull gets it alone.
+        expect(during).toContain(history[0]!.version);
+        expect((await hubs[0]!.pull(null, x, { limit: 5 })).changes.map((c) => c.version)).toEqual([history[0]!.version]);
+        expect((await hubs[0]!.pull(null, ctx)).changes.map((c) => c.uuid).sort()).toEqual(["n1", "n2"]);
+        // … but every field-level change, as clients merge those.
+        for (const [field, n] of [["a", 5], ["b", 6]] as const) {
+          await hubs[1]!.push([{ model: "Note", uuid: "n3", kind: "saved", record: { uuid: "n3", ad: "y", [field]: "1" }, version: v(n, "f"), fieldVersions: { [field]: v(n, "f") } }], ctx);
+        }
+        expect((await hubs[0]!.pull(null, { ...ctx, scope: { ad: "y" } }, { limit: 2 })).changes.map((c) => c.uuid)).toEqual(["n2", "n3"]);
+        expect((await hubs[0]!.pull(null, { ...ctx, scope: { ad: "y" } })).changes.map((c) => c.uuid)).toEqual(["n2", "n3", "n3"]);
+        // The same edits again, their answers lost: nothing new is stored for the one taken as it was.
+        const first = history.at(-2)!;
+        const again = edits.find((edit) => edit.version === first.version)!;
+        expect((await hubs[1]!.push([again], ctx)).acknowledged).toEqual(["n1"]);
+        expect(await hubs[1]!.history("Note", "n1")).toHaveLength(13);
       } finally {
         await engine.end();
       }

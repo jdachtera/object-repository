@@ -502,7 +502,7 @@ export class BackendAdapter implements TransportAdapter {
       const value = await executeCommand(this.commands, name, input, ctx);
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
-      if (error instanceof CommandError) return err(error.code, error.message);
+      if (error instanceof CommandError) return err(error.code, error.message, error.details);
       return safeError("COMMAND_ERROR", error, (internal) => this.report(internal, { method: "command", params: params as never }, ctx));
     } finally {
       unsubscribe();
@@ -563,8 +563,8 @@ function ok(result: unknown): WireResponse {
   return { ok: true, result: result as WireResponse["result"] };
 }
 
-function err(code: string, message: string): WireResponse {
-  return { ok: false, error: { code, message } };
+function err(code: string, message: string, details?: Record<string, unknown>): WireResponse {
+  return { ok: false, error: details ? { code, message, details } : { code, message } };
 }
 
 /**

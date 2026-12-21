@@ -380,6 +380,9 @@ const rpc = orm.commands<typeof commands>(transport);
 const receiptId = await rpc.checkout({ cartId });
 ```
 
+A handler refuses with `throw new CommandError("CONFLICT", "changed meanwhile", { conflicts })`: the
+client's call rejects with a `CommandError` of that `code`, and `details` arrive with it.
+
 The change events from a command's writes come back with its reply, so live queries and caches on the
 client update as they would for a local write.
 

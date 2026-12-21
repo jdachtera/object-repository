@@ -23,6 +23,7 @@ import { everything } from "../migrations/paging.js";
 import { runMigrations } from "../migrations/run.js";
 import { set } from "./patch.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
+import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -255,6 +256,46 @@ describe("replicas", () => {
     getAll.mockRestore();
     const pushed = await server.pull(null, SYSTEM_CONTEXT);
     expect(JSON.stringify(pushed)).not.toMatch(/__words_|__vec_/);
+  });
+});
+
+describe("based replicas", () => {
+  it("recompute them for what the server merged, and leave them out of a conflict", async () => {
+    const hub = new BackendSyncTarget(new InMemoryBackend(), {
+      compareAndSet: true,
+      // Titles merge; an edit of the same title is a conflict.
+      merge: ({ base, ours, theirs }) => {
+        const [mine, other] = [ours.record, theirs.record];
+        if (!base || !mine || !other || (mine.title !== base.title && other.title !== base.title)) return null;
+        return { ...other, title: (mine.title === base.title ? other : mine).title!, body: (mine.body === base.body ? other : mine).body! };
+      }
+    });
+    const conflicts: JsonObject[] = [];
+    const replica = async (nodeId: string) => {
+      const local = new InMemoryBackend();
+      const backend = new SyncBackend({ local, remote: hub, nodeId, based: true, onConflict: ({ local }) => void (local && conflicts.push(local)) });
+      return { local, backend, docs: (await open(backend, [WORDS, COMPACT], false)).docs };
+    };
+    const [a, b] = [await replica("a"), await replica("b")];
+    const edit = async ({ docs }: { docs: Docs }, change: object) => {
+      docs.save(Object.assign((await docs.get("m"))!, change) as never);
+      await docs.persist();
+    };
+    await a.docs.create({ uuid: "m", title: "old", body: "old" });
+    await a.backend.reconcile(SYSTEM_CONTEXT);
+    await b.backend.reconcile(SYSTEM_CONTEXT);
+    await edit(a, { title: "granite" });
+    await edit(b, { body: "marble" });
+    for (const { backend } of [a, b, a]) await backend.reconcile(SYSTEM_CONTEXT);
+    for (const { docs, local } of [a, b]) {
+      await expectInStep(local);
+      expect(await found(docs, "granite marble")).toEqual(["m"]);
+    }
+    await edit(a, { title: "slate" });
+    await edit(b, { title: "basalt" });
+    for (const { backend } of [a, b]) await backend.reconcile(SYSTEM_CONTEXT);
+    expect(conflicts.map((record) => record.title)).toEqual(["basalt"]);
+    expect(Object.keys(conflicts[0]!).filter((key) => key.startsWith("__"))).toEqual([]);
   });
 });
 

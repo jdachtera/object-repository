@@ -21,6 +21,22 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
   whole table, a read rule still means the portable search.
 - A projected read on SQL selects only the columns it needs.
+- Sync without overwritten edits: a `SyncBackend` with `based: true` names each pushed change's base (the
+  server version it was made from, `SyncChange.base`), and a `BackendSyncTarget` with `compareAndSet: true`
+  takes it only while the record still stands there. It merges it with what it missed (`merge`, answered as
+  `SyncPushResult.merged`) or refuses it as `STALE_BASE`; the refused edit stays on its client, held from
+  pulls, and `onConflict` hears of it. See [docs/sync.md](docs/sync.md).
+  Such a target can `stamp` what only the server sets, commit a table kept from the log with it
+  (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
+  change, and stays compare-and-set across hubs in several processes over one store.
+  `atomic` pushes are all or nothing, and `history(model, uuid)` reads a record's logged changes.
+  Edits made while a push or pull is under way, answers that get lost, and reconciles started at once
+  neither overwrite an unseen edit nor conflict with the client's own.
+- A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
+  the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
+  its conflicts without a second call.
+- `HttpTransport` no longer makes an HTML error page (a gateway's or CDN's) the error's message: without a
+  status text, `HTTP <status>` names it; a short plain-text body still does.
 - On SQL, `join` runs as one `JOIN` statement (each side numbered by its own order) and `recurse` as one
   `WITH RECURSIVE` statement, instead of a read per side or level (`JoiningBackend`, `RecursingBackend`;
   not offered through a `PolicyBackend`, so read rules still apply).

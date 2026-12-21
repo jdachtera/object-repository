@@ -76,6 +76,61 @@ await backend.reconcile(ctx);
 (ephemeral; re-downloads the log each session). `fieldLevel: true` gives per-field last-write-wins, so
 concurrent edits to different fields of one record both survive. **Set it the same on every client.**
 
+## No overwritten edits (based mode)
+
+Last-write-wins keeps the later edit of a record and drops the other. Where an edit must never be lost
+(a document, a file), run the clients in based mode and the server with compare and set:
+
+```ts
+const target = new BackendSyncTarget(store, {
+  compareAndSet: true,
+  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE).
+  merge: ({ base, ours, theirs }) => mergeThreeWay(base, ours.record, theirs.record),
+});
+
+const backend = new SyncBackend({
+  local, remote, nodeId: deviceId, based: true,
+  onConflict: ({ model, uuid, local, theirs }) => keepTheirsAside(model, uuid, theirs),
+});
+```
+
+Each pushed change names its base, the server version its client last had. The server takes it while
+the record still stands there, merges it with what it missed (the merged record comes back in the push
+result and every client pulls it), or refuses it. A refused edit is not dropped: it stays on its client,
+held, and pulls leave it alone; `onConflict` hears what the server has instead. The client's next save of
+the record pushes from that version and settles it. A pull never replaces a record with local changes
+still to push. Queued changes of one record are pushed as one, the latest. Merging reads the base from
+the server's log, so don't `compact()` such a store. Clients without `based` stay last-write-wins on the
+same server. Based mode and `fieldLevel` don't combine.
+
+People keep editing while a sync runs:
+
+- An edit made while a push is under way is pushed next, from the change that push carried. Where the
+  server merged that one with another edit, the two are merged from it (`SyncChange.baseRecord`).
+- An edit made before `onConflict` was called belongs to that conflict: `local` has it, and it settles
+  nothing. A save in the hook, or after it was called, does.
+- An edit made while a pull is stored keeps the version it was made from.
+- A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
+  never gets a conflict with its own edit for that.
+- `reconcile()` calls run one after another. `onConflict` may call it.
+
+A compare-and-set target also offers:
+
+- `stamp({ ours, record, current, ctx })`: the record to store, for what only the server may set (who
+  wrote it, when, a revision number). The client gets the stamped record back as `merged`.
+- `beforeCommit(accepted, ctx)`: writes it queues on the same backend go out in the same commit as the
+  log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
+  throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
+  that is queued on that backend object, so give the target one of its own if other code writes through it.
+- `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
+  its context names. It is no access rule; scope the adapter's policy as well.
+- A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
+- `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
+- `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
+- Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
+  two changes from the same version commit; the other push is read again and merged or refused. A
+  changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
+
 ## Server-pushed sync
 
 `backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a

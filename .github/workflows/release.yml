@@ -1,40 +1,60 @@
 name: Release
 
-# Publishes a tagged version to npm (with provenance) and JSR. Push a tag `vX.Y.Z` on a main commit whose version
-# matches package.json and jsr.json, after the CHANGELOG has a section for it. A prerelease such as
-# `vX.Y.Z-rc.1` uses the `X.Y.Z` section and goes to npm under the `next` dist-tag, so `npm install`
-# keeps installing the latest stable version.
+# Publishes package.json's version to npm (with provenance) and JSR:
+#
+# - A prerelease such as `X.Y.Z-rc.1`: merge the version bump (package.json and jsr.json) to main. A push to
+#   main with a prerelease npm doesn't have is released, under the `next` dist-tag, and tagged `vX.Y.Z-rc.1`.
+#   Any other push to main ends after the first job.
+# - A stable `X.Y.Z`: push the tag `vX.Y.Z` on a commit on main. It goes out as `latest`, so it takes the
+#   extra step. (A prerelease can be tagged by hand as well.)
+#
+# Either way the CHANGELOG needs a section for X.Y.Z. A run that failed halfway is finished by re-running its
+# failed jobs: what a registry has already is skipped.
 on:
   push:
+    branches: [main]
     tags: ["v*.*.*"]
 
 permissions:
   contents: read
 
+# One release from main at a time: the next push then finds the version published. Never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  # Only a commit on main is released: a tag on any other branch stops here.
-  on-main:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+      dist-tag: ${{ steps.plan.outputs.dist-tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: The tagged commit is on main
+      # A tag on any other branch stops here.
+      - name: The commit is on main
         run: |
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
             echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; tag a commit on main to release."
             exit 1
           fi
+      - name: Is there a version to release, and do package.json, jsr.json, the CHANGELOG (and the tag) agree?
+        id: plan
+        run: node scripts/release.mjs plan
 
-  # The full CI suite — live Postgres, MySQL and Mongo included — on the tagged commit. Nothing is
+  # The full CI suite — live Postgres, MySQL and Mongo included — on the released commit. Nothing is
   # published unless it passes.
   ci:
-    needs: on-main
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: ci
+    needs: [plan, ci]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -50,24 +70,35 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
       - run: npm install -g npm@11
-      - name: The tag, package.json, jsr.json and the CHANGELOG agree
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          test "$(node -p "require('./package.json').version")" = "$version"
-          test "$(node -p "require('./jsr.json').version")" = "$version"
-          grep -q "^## ${version%%-*}" CHANGELOG.md
       - run: pnpm run typecheck
       - run: pnpm run typecheck:fixtures
       - run: pnpm run build
       - run: node scripts/check-package.mjs
       - run: pnpm dlx publint@0.3.12
       # No token: npm trusts this workflow (package settings on npmjs.com -> Trusted Publisher ->
-      # GitHub Actions, repository jdachtera/object-repository, workflow release.yml).
+      # GitHub Actions, repository jdachtera/object-repository, workflow release.yml). It goes by this
+      # file's name.
       - name: npm publish (a prerelease under `next`, a release under `latest`)
+        env:
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
+        run: node scripts/release.mjs published npm || npm publish --provenance --access public --tag "$DIST_TAG"
+      - name: jsr publish
+        run: node scripts/release.mjs published jsr || pnpm dlx jsr@0.13.4 publish
+
+  # The tag of a release from main. (A tag this token pushes starts no workflow.)
+  tag:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the released commit, unless it is
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.plan.outputs.version }}
         run: |
-          case "$GITHUB_REF_NAME" in
-            *-*) tag=next ;;
-            *) tag=latest ;;
-          esac
-          npm publish --provenance --access public --tag "$tag"
-      - run: pnpm dlx jsr@0.13.4 publish
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            echo "$TAG exists."
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
