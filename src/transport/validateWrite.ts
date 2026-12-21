@@ -27,6 +27,19 @@ function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Whether a client may name a field its model doesn't declare `key`: not reserved, a path, an operator or a method. */
+export function isFieldName(key: string): boolean {
+  return !(
+    STORE_KEYS.has(key) ||
+    key.startsWith("_") ||
+    key.startsWith("$") ||
+    key.includes(".") ||
+    key.includes("\u0000") ||
+    key === "" ||
+    key in Object.prototype // `constructor`, `toString`, `hasOwnProperty`, …: it would shadow a method
+  );
+}
+
 /**
  * Check a record a client sent over the wire against the server's model definition, the way a local
  * `Repository.save` would have built it, and return it in its canonical stored form:
@@ -75,15 +88,7 @@ export function validateWireRecord(
     if (Object.prototype.hasOwnProperty.call(properties, key)) continue; // declared: checked below
     // What a portable index keeps: the client's own copy is never taken.
     if (isDerivedName(key)) continue;
-    if (
-      STORE_KEYS.has(key) ||
-      key.startsWith("_") ||
-      key.startsWith("$") ||
-      key.includes(".") ||
-      key.includes("\u0000") ||
-      key === "" ||
-      key in Object.prototype // `constructor`, `toString`, `hasOwnProperty`, …: it would shadow a method
-    ) {
+    if (!isFieldName(key)) {
       refuse(model, [...path, key], "this field name is reserved or can't be written.");
     }
     undeclared.push([key, value as JsonValue]);

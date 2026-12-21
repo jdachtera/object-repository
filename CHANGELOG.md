@@ -255,6 +255,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- `patch` and `patchWhere` over a `SyncBackend` with `fieldLevel: true` reach the other replicas: their
+  read-modify-write path names the fields it wrote (`dirty`), so those fields' versions move. A
+  `BackendAdapter` also keeps a `dirty` name for an undeclared field the save removes.
 - `BackendSyncTarget.push` read the stored latest change of each record with its own query; it reads
   them in one query per model now. Pushes run 3–10 times faster on the server engines.
 - Mongo: the `uuid` key had no index, so every write, `get` and delete by key read the whole
