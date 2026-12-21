@@ -2,6 +2,7 @@ import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "./types
 import type { QueryPlan, AggregatePlan, AggregateResultRow, WindowPlan, ExpressionNode, ValueNode } from "./QueryPlan.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import type { JournalRow } from "../migrations/journal.ts";
+import type { VectorMetric } from "./vector.ts";
 
 /**
  * The spine of the whole library (ARCHITECTURE.md §2).
@@ -171,6 +172,18 @@ export interface IndexSpec {
   text?: boolean;
   /** A text index's language: Postgres's text search configuration, Mongo's `default_language`. Default: none (no stemming, no stop words). */
   language?: string;
+  /**
+   * On a `text` index: the repository also stores the distinct words of the fields with every record
+   * (`__words_<name>`), which `search(query, { index })` reads through where the engine has no text search
+   * of its own (docs/VECTOR_SEARCH.md).
+   */
+  portable?: boolean;
+  /**
+   * A vector index over the one `vector()` field: HNSW on Postgres with pgvector. `portable: "compact"` also
+   * stores one bit per dimension with every record (`__vec_<name>`), which `nearest` ranks by where the
+   * engine has no vector search of its own. Other engines build nothing for it.
+   */
+  vector?: { metric: VectorMetric; dimensions: number; portable?: "compact" };
   /**
    * Partial index predicate. On a `unique` index, only a record it matches — as the reference evaluates
    * a filter — holds the key; any number of the others may share the values. Mongo builds a
@@ -434,15 +447,48 @@ export function isRelatedPushdown(backend: object): backend is RelatedPushdownBa
  * `tsvector @@ websearch_to_tsquery`, Mongo `$text` — ranked best first, under the plan's filter.
  * Matching and ranking are the engine's (stemming, stop words, its own score), so results differ between
  * engines; `null` where it can't (no such index, or a filter it can't compile), and `search` falls back
- * to the portable one. Not offered through a `PolicyBackend`, so a read rule always applies.
+ * to the portable one. A `PolicyBackend` passes it on with its read filter in the plan.
  */
 export interface TextSearchingBackend {
+  /**
+   * Set where a score depends on records outside the plan's filter (SQLite's `bm25` weighs a word by how
+   * rare it is in the whole table). Under a read filter a `PolicyBackend` then answers `null`, since the
+   * scores would tell something about the records the filter leaves out.
+   */
+  readonly textScoresSpanTable?: boolean;
   textSearch(plan: QueryPlan, index: string, query: string, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null>;
 }
 
 /** Narrow a backend to the native text search interface. */
 export function isTextSearching(backend: object): backend is TextSearchingBackend {
   return typeof (backend as Partial<TextSearchingBackend>).textSearch === "function";
+}
+
+/** What a nearest-vector search asks for (`VectorSearchingBackend`). */
+export interface VectorSearch {
+  /** The stored field holding the vectors. */
+  field: string;
+  vector: readonly number[];
+  metric: VectorMetric;
+  /** How many hits to return. */
+  limit: number;
+  /** Compare every matching vector instead of going through an approximate index. */
+  exact: boolean;
+}
+
+/**
+ * Optional capability: the records whose vector is nearest to a given one, in one query of the store
+ * (Postgres with pgvector), under the plan's filter, best first, with `vectorScore`'s scores. The plan's
+ * order and page don't apply. `null` where it can't (no extension, a filter it can't compile), and
+ * `nearest` falls back to the portable search. A `PolicyBackend` passes it on with its read filter.
+ */
+export interface VectorSearchingBackend {
+  vectorSearch(plan: QueryPlan, search: VectorSearch, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null>;
+}
+
+/** Narrow a backend to the native vector search interface. */
+export function isVectorSearching(backend: object): backend is VectorSearchingBackend {
+  return typeof (backend as Partial<VectorSearchingBackend>).vectorSearch === "function";
 }
 
 /**

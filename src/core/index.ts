@@ -62,6 +62,8 @@ export type {
   RecursingBackend,
   JoiningBackend,
   TextSearchingBackend,
+  VectorSearchingBackend,
+  VectorSearch,
   ChangeEvent,
   ChangeListener,
   Unsubscribe
@@ -75,6 +77,7 @@ export {
   isRecursing,
   isJoining,
   isTextSearching,
+  isVectorSearching,
   isAggregating,
   isWindowing,
   isPatching,
@@ -88,7 +91,8 @@ export {
   migrationTarget
 } from "./Backend.ts";
 
-export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, isObjectRepositoryError } from "./errors.ts";
+export type { VectorMetric } from "./vector.ts";
+export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, ScanLimitError, isObjectRepositoryError } from "./errors.ts";
 
 export type {
   SyncTarget,

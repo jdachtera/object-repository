@@ -23,6 +23,7 @@ export {
   array,
   embedded,
   scalar,
+  vector,
   nullable,
   computed,
   relationToOne,
@@ -38,7 +39,8 @@ export type {
   DateOptions,
   JsonOptions,
   ArrayOptions,
-  EmbeddedOptions
+  EmbeddedOptions,
+  VectorOptions
 } from "./factories.ts";
 
 export {
@@ -66,6 +68,7 @@ import {
   json,
   array,
   embedded,
+  vector,
   computed,
   relationToOne,
   relationToMany
@@ -81,6 +84,7 @@ export default {
   json,
   array,
   embedded,
+  vector,
   computed,
   relationToOne,
   relationToMany

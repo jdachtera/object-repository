@@ -1,5 +1,7 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
+import { DERIVED_PREFIXES, withDerivedFields } from "./derived.ts";
+import type { VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
@@ -156,6 +158,18 @@ export interface IndexDecl {
   /** A text index's language (`"english"`, `"german"`, …): stemming and stop words on Postgres and Mongo. */
   language?: string;
   /**
+   * On a `text` index: also store the fields' distinct words with every record, so `search(query, { index })`
+   * finds matching records in the store on engines without a text search of their own. Whole words only.
+   * Add it to stored records with a migration's `addIndex` (docs/VECTOR_SEARCH.md).
+   */
+  portable?: boolean;
+  /**
+   * A vector index over one `vector()` field, for `nearest()`: HNSW on Postgres with pgvector.
+   * `portable: "compact"` also stores a compact copy of the vector with every record, which `nearest()`
+   * ranks by on engines without a vector search of their own (docs/VECTOR_SEARCH.md).
+   */
+  vector?: { metric?: VectorMetric; portable?: "compact" };
+  /**
    * Partial-index predicate. With `unique`, the key is held only by the records it matches: `{ fields:
    * ["slug"], unique: true, where: eq("status", "published") }` keeps published slugs unique and lets
    * drafts share one. Every backend enforces it so, or refuses the index (`ready()` rejects) where its
@@ -302,7 +316,8 @@ export class RepositoryManager {
       this.generateId,
       { state: this.txState, scoped: false, pending: this.pending },
       this.windows,
-      this.readThrough
+      this.readThrough,
+      searchIndexes(typed, config.indexes)
     );
     // Registered by name so relations resolve their target regardless of definition order.
     this.registry.set(config.name, repository);
@@ -531,7 +546,7 @@ export class RepositoryManager {
     for (const [name, def] of this.defs) {
       registry.set(
         name,
-        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true, pending }, this.windows, this.readThrough)
+        new Repository(name, def.properties, backend, this.ctx, resolve, def.timestamps, def.softDelete, this.generateId, { state: this.txState, scoped: true, pending }, this.windows, this.readThrough, searchIndexes(def.properties, def.indexes))
       );
     }
     const scope: TransactionScope = {
@@ -756,7 +771,7 @@ export class RepositoryManager {
           model,
           // A unique index a pending contract still owes is the contract's to build (`isWithheld`).
           indexSpecs(def.properties, def.indexes).filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
-          fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy))
+          withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy)), indexSpecs(def.properties, def.indexes))
         )
       );
     } catch (error) {
@@ -820,7 +835,7 @@ export class RepositoryManager {
     const models: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> = {};
     for (const [name, def] of this.defs) {
       models[name] = {
-        fields: fieldSpecs(def.properties, (legacy) => this.windows.isClosed(name, legacy)),
+        fields: withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(name, legacy)), indexSpecs(def.properties, def.indexes)),
         indexes: indexSpecs(def.properties, def.indexes)
       };
     }
@@ -936,7 +951,7 @@ function fieldSpecs(properties: PropertyMap, closed: (legacy: string) => boolean
 
 /** Whether an op changes stored values a cached instance may hold stale (not only indexes). */
 function rewritesValues(op: MigrationOp): boolean {
-  return op.kind !== "addIndex" && op.kind !== "dropIndex" && op.kind !== "rawSql" && op.kind !== "createModel";
+  return op.kind !== "addIndex" && op.kind !== "fillIndex" && op.kind !== "dropIndex" && op.kind !== "rawSql" && op.kind !== "createModel";
 }
 
 function declaresWindow(properties: PropertyMap): boolean {
@@ -973,7 +988,9 @@ function assertNoReservedNames(model: string, properties: PropertyMap): void {
         ? `a "." in a property name reads as a path into a subdocument`
         : name.startsWith("$")
           ? `a property name can't start with "$" (Mongo reads it as an operator)`
-          : null;
+          : DERIVED_PREFIXES.some((prefix) => name.toLowerCase().startsWith(prefix))
+            ? `names starting with ${DERIVED_PREFIXES.join(" or ")} are reserved for the fields a portable index keeps`
+            : null;
     if (why) throw new Error(`"${model}.${name}": ${why}. Declare the field under another name.`);
   }
 }
@@ -1041,6 +1058,8 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
         throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
       }
     }
+    const vector = vectorIndex(properties, decl, fields);
+    if (decl.portable && !decl.text) throw new Error(`Index over "${fields.map((f) => f.path).join(", ")}": portable belongs to a text index (a vector index takes vector: { portable: "compact" }).`);
     specs.push({
       name: decl.name ?? `${fields.map((f) => f.path).join("_")}_idx`,
       fields,
@@ -1049,11 +1068,31 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       ttlSeconds: decl.ttlSeconds,
       text: decl.text,
       ...(decl.language !== undefined ? { language: decl.language } : {}),
+      ...(decl.portable ? { portable: true } : {}),
+      ...(vector ? { vector } : {}),
       // A mistyped comparison in the predicate gets the reference's answer, as in a filter.
       where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
   }
   return specs;
+}
+
+/** The indexes a repository itself acts on: what `search` and `nearest` go through, and what they keep. */
+function searchIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
+  return indexSpecs(properties, declared?.filter((index) => index.text || index.vector || index.portable)).filter((index) => index.text || index.vector);
+}
+
+/** A declared vector index's settings, with the dimensions of the field it covers. */
+function vectorIndex(properties: PropertyMap, decl: IndexDecl, fields: IndexField[]): IndexSpec["vector"] {
+  if (!decl.vector) return undefined;
+  const { metric = "cosine", portable } = decl.vector;
+  const property = fields.length === 1 ? (properties[fields[0]!.path] as AnyProperty | undefined) : undefined;
+  const refuse = (why: string) => new Error(`Vector index over "${fields.map((f) => f.path).join(", ")}": ${why}`);
+  if (property?.kind !== "scalar" || property.dimensions === undefined) throw refuse("it takes exactly one vector() field.");
+  if (!["cosine", "dot", "euclidean"].includes(metric)) throw refuse(`unknown metric "${metric}" (cosine, dot or euclidean).`);
+  if (portable !== undefined && portable !== "compact") throw refuse(`portable must be "compact".`);
+  if (decl.unique || decl.text || decl.ttlSeconds !== undefined || decl.where) throw refuse("it can't also be unique, text, TTL or partial.");
+  return { metric, dimensions: property.dimensions, ...(portable ? { portable } : {}) };
 }
 
 /** A journal row's identity across reads: re-applying a phase (after a rollback) is a new event. */

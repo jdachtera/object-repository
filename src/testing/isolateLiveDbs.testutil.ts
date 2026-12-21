@@ -44,6 +44,9 @@ async function isolatePostgres(): Promise<void> {
   try {
     await client.connect();
     await client.query(`CREATE SCHEMA "${name}"`);
+    // Shared by every file's schema: left to the first test needing it, it would live in that file's own
+    // schema and vanish with it. A server without pgvector refuses, and the tests that need it skip.
+    await client.query("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public").catch(() => {});
   } catch {
     await client.end().catch(() => {});
     return; // unreachable, or not allowed: the shared schema, under the lock

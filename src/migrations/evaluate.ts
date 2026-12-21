@@ -285,6 +285,7 @@ function describe(migration: Migration, ops: MigrationOp[], minSupported: number
       if (op.kind === "dropField") return `drops ${op.model}.${op.field}`;
       if (op.kind === "dropModel") return `drops ${op.model}`;
       if (op.kind === "dropIndex") return `drops index ${op.index} on ${op.model}`;
+      if (op.kind === "fillIndex") return `fills index ${op.index.name} on ${op.model} again`;
       if (op.kind === "addIndex") return `adds unique index ${op.index.name} on ${op.model}`;
       if (op.kind === "copyField") return `overwrites ${op.model}.${op.to} from ${op.from}`;
       if (op.kind === "transform") return `rewrites ${op.model} via "${op.transform}"`;

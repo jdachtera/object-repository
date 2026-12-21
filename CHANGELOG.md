@@ -8,6 +8,19 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- Vector search on every engine: a `vector({ dimensions })` property and
+  `nearest(field, vector, { limit, metric })`, under the collection's filter and read rules. Postgres with
+  pgvector searches in the database, through HNSW with a declared `vector` index
+  (`VectorSearchingBackend`); elsewhere matching records are compared in the application, up to `maxScan`
+  (`ScanLimitError`). See [docs/VECTOR_SEARCH.md](docs/VECTOR_SEARCH.md).
+- `portable` indexes, opt-in: a `vector` index with `portable: "compact"` stores a small copy of each
+  vector, and a `text` index with `portable: true` each record's words, which `nearest` and `search` go
+  through on engines without a search of their own. Written with every save, patch and upsert; a
+  migration's `addIndex` fills them for stored records (`fillIndex`).
+- `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
+  rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
+  whole table, a read rule still means the portable search.
+- A projected read on SQL selects only the columns it needs.
 - Sync without overwritten edits: a `SyncBackend` with `based: true` names each pushed change's base (the
   server version it was made from, `SyncChange.base`), and a `BackendSyncTarget` with `compareAndSet: true`
   takes it only while the record still stands there. It merges it with what it missed (`merge`, answered as
@@ -32,7 +45,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - `search(query, { fields, index })` searches a declared `text` index with the engine's own full-text
   search: `tsvector @@ websearch_to_tsquery` over a GIN index on Postgres, `$text` on Mongo, ranked by
   the engine's score, under the collection's filter. A text index takes a `language` (stemming, stop
-  words). Elsewhere, and behind a `PolicyBackend`, it is the portable search (`TextSearchingBackend`).
+  words). Elsewhere it is the portable search (`TextSearchingBackend`).
 - An uncorrelated `existsIn` / `notExistsIn` over two columns runs as `EXISTS (…)` inside the list's or
   count's statement on Postgres, MySQL and SQLite, instead of reading the other model and sending an
   `IN` list. A backend offers it with `compilesRelated` (`RelatedPushdownBackend`); `PolicyBackend`

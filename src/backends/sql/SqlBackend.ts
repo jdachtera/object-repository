@@ -32,6 +32,9 @@ import type {
   RawQueryable,
   SchemaAwareBackend,
   TransactionalBackend,
+  TextSearchingBackend,
+  VectorSearch,
+  VectorSearchingBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
@@ -43,6 +46,7 @@ import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { compareText } from "../../expressions/nodes.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import { compileAggregate, compileOrder, compileSuperset, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn } from "./compile.ts";
@@ -58,13 +62,15 @@ import {
   OVERFLOW_COLUMN,
   physicalIndexName,
   type IndexKey,
+  type VectorColumnType,
   type SqlDialect
 } from "./dialect.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
-import { RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
+import { ProvisionWarning, RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
+import { formatVector, parseVector, vectorScore } from "../../core/vector.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -203,11 +209,15 @@ export class SqlBackend
     TransactionalBackend,
     LeasingBackend,
     PatchingBackend,
-    MultiPatchingBackend
+    MultiPatchingBackend,
+    TextSearchingBackend,
+    VectorSearchingBackend
 {
   readonly capabilities: Capabilities;
   /** Declared fields are real columns: a model's layout decides where its values are stored. */
   readonly columnar = true;
+  /** SQLite's `bm25` weighs a word by its rarity in the whole table; Postgres's `ts_rank` reads only the row. */
+  readonly textScoresSpanTable: boolean;
 
   private readonly dialect: SqlDialect;
   private readonly exec: SqlExecutor;
@@ -234,6 +244,10 @@ export class SqlBackend
   private readonly listeners = new Set<ChangeListener>();
   /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
   private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
+  /** The server's pgvector, `null` without it, once asked — shared with the transaction scopes. */
+  private vectorAnswer: { found?: Promise<PgVector | null> } = {};
+  /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
+  private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
   private held: ChangeEvent[] | null = null;
   /** See `nativePartialIndexes`. */
@@ -241,6 +255,7 @@ export class SqlBackend
 
   constructor(dialect: SqlDialect, executor: SqlExecutor, options: SqlBackendOptions = {}) {
     this.dialect = dialect;
+    this.textScoresSpanTable = dialect.name === "sqlite";
     this.exec = executor;
     this.uniquePreCheck = options.uniquePreCheck ?? false;
     this.ensureSchema = options.ensureSchema ?? true;
@@ -283,6 +298,9 @@ export class SqlBackend
     this.schemas.set(model, fields);
     this.indexes.set(model, indexes);
     await this.ensure(model);
+    const notices = this.notices.get(model);
+    this.notices.delete(model);
+    if (notices?.length) throw new ProvisionWarning(model, notices.join("\n"));
   }
 
   /**
@@ -542,7 +560,7 @@ export class SqlBackend
     rename?: { from: string; to: string }
   ): string | null {
     const spec = (this.indexes.get(model) ?? []).find((index) => physicalIndexName(model, index.name, this.dialect.maxIdentifierLength) === physical);
-    if (!spec || spec.text || spec.ttlSeconds !== undefined) return null;
+    if (!spec || spec.text || spec.vector || spec.ttlSeconds !== undefined) return null;
     const index = rename ? renameInIndex(spec, rename.from, rename.to) : spec;
     // A declaration that names a column the table doesn't have isn't this index's (it has drifted from
     // what was built): building it would key the index on a path that is always NULL.
@@ -818,13 +836,134 @@ export class SqlBackend
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
     if (where && order) {
-      const sql = dialect.finalize(`SELECT * FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan));
+      const sql = dialect.finalize(`SELECT ${this.selected(plan)} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan));
       const rows = await this.exec.run(sql, coerce([...where.params, ...order.params]));
       return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
     }
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
     // plan in memory over it (filter + order + paging).
     return this.project(scan(await this.scanRows(plan.model, plan.where, dialect, cols), plan), plan.project);
+  }
+
+  /**
+   * The columns a read of `plan` needs: a projection's own, and the overflow, where a field without a column
+   * (or one written before it had one) is kept. All of them where a row's columns tell its table's layout
+   * (`decodeRow`'s check for the rc.3 one).
+   */
+  private selected(plan: QueryPlan): string {
+    if (!plan.project || (this.dialect.name === "sqlite" && !this.ensureSchema)) return "*";
+    const wanted = new Set(plan.project);
+    const columns = this.fields(plan.model).filter((field) => field.name !== "uuid" && wanted.has(field.name));
+    return ["uuid", ...columns.map((field) => field.name), OVERFLOW_COLUMN].map((name) => this.dialect.column(name)).join(", ");
+  }
+
+  /** The server's pgvector, or `null` where it has none this role can use (asked once; `again` after creating it). */
+  private pgVector(again = false): Promise<PgVector | null> {
+    const memo = this.vectorAnswer;
+    if (!memo.found || again) {
+      const answer = this.alterDialect().then(async (dialect) => {
+        if (!dialect.vector) return null;
+        const rows = await this.exec.run(
+          `SELECT e.extversion AS "version", n.nspname AS "schema" FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector' AND has_schema_privilege(n.oid, 'USAGE')`,
+          []
+        );
+        const [major = 0, minor = 0] = String(rows[0]?.version ?? "").split(".").map(Number);
+        return rows.length ? { version: major * 1000 + minor, schema: String(rows[0]!.schema) } : null;
+      });
+      memo.found = answer;
+      answer.catch(() => {
+        if (memo.found === answer) delete memo.found;
+      });
+    }
+    return memo.found;
+  }
+
+  /**
+   * A `vector` index: HNSW over the text column cast to pgvector's type (Postgres), creating the extension
+   * where the server allows it. Elsewhere there is nothing to build. What keeps it from being built doesn't
+   * fail the model, which works without: it is reported (`ProvisionWarning`), unless the index is `portable`
+   * and so has another way to be fast.
+   */
+  private async provisionVectorIndex(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+    if (this.dialect.name !== "postgres") return;
+    const { metric, dimensions, portable } = index.vector!;
+    const field = index.fields[0]!.path;
+    const notice = (message: string) => {
+      if (!portable) this.notices.set(model, [...(this.notices.get(model) ?? []), `The vector index "${index.name}" on "${model}" ${message}`]);
+    };
+    if (types.get(field) !== "text") return;
+    let vector = await this.pgVector();
+    if (!vector && (await this.alterDialect()).vector) {
+      // In a block of its own, so a refusal doesn't abort a transaction this runs in.
+      await this.exec.run("DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS vector; EXCEPTION WHEN OTHERS THEN NULL; END $$", []);
+      vector = await this.pgVector(true);
+    }
+    if (!vector) {
+      notice(`wasn't built: the server has no pgvector extension this role can create or use. nearest() reads every matching record; install pgvector, or declare the index portable: "compact".`);
+      return;
+    }
+    const type = indexableVector(vector.version, dimensions);
+    if (!type) {
+      notice(`wasn't built: this version of pgvector has no index for ${dimensions} dimensions. nearest() compares every matching record in the database.`);
+      return;
+    }
+    const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
+    await this.createIndexOnce(model, index.name, name, this.dialect.vector!.index(vector.schema, model, name, this.dialect.column(field), type, dimensions, metric));
+    // `IF NOT EXISTS` keeps an index of the name whatever it is over: one of another metric or size serves nothing.
+    const [built] = await this.exec.run("SELECT indexdef AS \"def\" FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1", [name]);
+    const ops = { cosine: "cosine", dot: "ip", euclidean: "l2" }[metric];
+    const def = String(built?.def ?? "");
+    if (built && !(def.includes(`${type}(${dimensions})`) && def.includes(`${type}_${ops}_ops`))) {
+      notice(`was built with another metric or number of dimensions, so searches don't use it. Drop it and add it again in a migration.`);
+    }
+  }
+
+  /** The records nearest to a vector, by pgvector (`VectorSearchingBackend`). */
+  async vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    if (this.dialect.name !== "postgres") return null;
+    await this.ensure(plan.model);
+    if (!this.schemas.has(plan.model)) return null;
+    const cols = this.columnTypes(plan.model);
+    if (cols.get(search.field) !== "text") return null;
+    const vector = await this.pgVector();
+    if (!vector) return null;
+    const dialect = this.withRelated(await this.alterDialect(), plan.model);
+    const where = compileWhere(plan.where, dialect, cols);
+    if (!where) return null;
+    const dimensions = search.vector.length;
+    const indexed = this.indexes
+      .get(plan.model)
+      ?.some((index) => index.vector?.metric === search.metric && index.vector.dimensions === dimensions && index.fields[0]!.path === search.field);
+    const type = indexed ? indexableVector(vector.version, dimensions) : null;
+    const column = dialect.column(search.field);
+    const read = async (exec: SqlExecutor, approximate: boolean) => {
+      // The stored form is exact to 32 bits, so what is measured without an index is the full vector.
+      const distance = dialect.vector!.distance(vector.schema, column, approximate ? type! : "vector", dimensions, search.metric);
+      const sql = dialect.finalize(
+        // `+ 0` keeps the index out of an exact search.
+        `SELECT *, ${distance}${approximate ? "" : " + 0"} AS "__distance" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${column} IS NOT NULL` +
+          ` ORDER BY "__distance"${approximate ? "" : `, ${dialect.column("uuid")}`}` +
+          dialect.paging(search.limit, 0)
+      );
+      const rows = await exec.run(sql, coerce([formatVector(search.vector), ...where.params]));
+      const hits = rows.flatMap(({ __distance: _distance, ...raw }) => {
+        const row = this.decodeRow(plan.model, raw);
+        // Scored here again, so a record's score is the same number on every engine (pgvector sums in 32 bits).
+        const stored = parseVector(row[search.field]);
+        const score = stored && vectorScore(search.metric, search.vector, stored);
+        return score === null ? [] : [{ row, score }];
+      });
+      return hits.sort((a, b) => b.score - a.score || compareText(String(a.row.uuid), String(b.row.uuid)));
+    };
+    if (search.exact || !type || search.limit > MAX_EF_SEARCH) return read(this.exec, false);
+    const approximate = async (exec: SqlExecutor) => {
+      await exec.run(`SET LOCAL hnsw.ef_search = ${Math.min(MAX_EF_SEARCH, Math.max(100, search.limit * 4))}`, []);
+      if (vector.version >= 8) await exec.run("SET LOCAL hnsw.iterative_scan = relaxed_order", []);
+      return read(exec, true);
+    };
+    const hits = await (this.exec.transaction ? this.exec.transaction(approximate) : approximate(this.exec));
+    // HNSW filters what it found, so a strict filter can leave fewer than match.
+    return hits.length < search.limit ? read(this.exec, false) : hits;
   }
 
   /**
@@ -1752,6 +1891,7 @@ export class SqlBackend
       capabilities: this.capabilities
     });
     scoped.collationAnswer = this.collationAnswer;
+    scoped.vectorAnswer = this.vectorAnswer;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
@@ -2010,6 +2150,10 @@ export class SqlBackend
         await this.provisionTextIndex(model, index, types);
         continue;
       }
+      if (index.vector) {
+        await this.provisionVectorIndex(model, index, types);
+        continue;
+      }
       if (index.ttlSeconds !== undefined) continue; // TTL indexes are Mongo's
       const keys = indexKeys(index, types, present);
       if (keys === "retired") continue;
@@ -2030,29 +2174,33 @@ export class SqlBackend
       // catch below — rather than build a full unique index that refuses the rows it leaves out.
       const where = partialIndexWhere(model, index, this.dialect, types);
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
-      const create = this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
-      // Two processes building the same index at once: Postgres can fail the second
-      // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index (23505) while the first is not yet
-      // committed — inside a transaction that may stay open a while. Running the statement again waits
-      // for that transaction, then skips the index it built (or builds it, if that one rolled back).
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await this.exec.run(create, []);
-          break;
-        } catch (error) {
-          // Only the catalog's own index: a unique index over duplicate rows is 23505 too, and is no race.
-          const { code, constraint } = error as { code?: unknown; constraint?: unknown };
-          const racing = code === "23505" && constraint === "pg_class_relname_nsp_index";
-          if (racing && attempt < 5) {
-            await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
-            continue;
-          }
-          // MySQL has no `IF NOT EXISTS` for an index: one an earlier run (or another process) built is
-          // "Duplicate key name". Whether it is there decides — and a failure to ask is the failure to
-          // report (a lost connection, say), not the duplicate it would hide.
-          if ((await this.indexNames(model, this.dialect.name === "mysql"))?.has(name)) break;
-          throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
+      await this.createIndexOnce(model, index.name, name, this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed));
+    }
+  }
+
+  /** Build one index with `create`; one that is there already counts as built. */
+  private async createIndexOnce(model: string, declared: string, name: string, create: string): Promise<void> {
+    // Two processes building the same index at once: Postgres can fail the second
+    // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index (23505) while the first is not yet
+    // committed — inside a transaction that may stay open a while. Running the statement again waits
+    // for that transaction, then skips the index it built (or builds it, if that one rolled back).
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.exec.run(create, []);
+        break;
+      } catch (error) {
+        // Only the catalog's own index: a unique index over duplicate rows is 23505 too, and is no race.
+        const { code, constraint } = error as { code?: unknown; constraint?: unknown };
+        const racing = code === "23505" && constraint === "pg_class_relname_nsp_index";
+        if (racing && attempt < 5) {
+          await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+          continue;
         }
+        // MySQL has no `IF NOT EXISTS` for an index: one an earlier run (or another process) built is
+        // "Duplicate key name". Whether it is there decides — and a failure to ask is the failure to
+        // report (a lost connection, say), not the duplicate it would hide.
+        if ((await this.indexNames(model, this.dialect.name === "mysql"))?.has(name)) break;
+        throw provisionError(`index "${declared}" could not be created on "${model}"`, error);
       }
     }
   }
@@ -2462,9 +2610,26 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     stringFn: undefined, // no `substr`: the string functions run in memory
     json: undefined, // no `jsonb_typeof`: JSON tests run in memory
     fullText: undefined, // no `tsvector`: search is the portable one
+    vector: undefined, // no pgvector
     bitwise: false,
     collation: undefined
   };
+}
+
+/** pgvector's largest `hnsw.ef_search`, and so the most rows one index scan of it returns. */
+const MAX_EF_SEARCH = 1000;
+
+/** The pgvector extension: its version (major × 1000 + minor) and the schema it is in. */
+interface PgVector {
+  version: number;
+  schema: string;
+}
+
+/** The type an HNSW index over `dimensions` takes, or `null` where this pgvector has none (0.5 brought HNSW, 0.7 `halfvec`). */
+function indexableVector(version: number, dimensions: number): VectorColumnType | null {
+  if (version < 5) return null;
+  if (dimensions <= 2000) return "vector";
+  return version >= 7 && dimensions <= 4000 ? "halfvec" : null;
 }
 
 /** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */

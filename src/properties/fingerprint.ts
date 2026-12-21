@@ -12,7 +12,8 @@ import type { AnyProperty, PropertyMap } from "./infer.ts";
 /** The wire-relevant shape of one property (the parts that affect stored/serialized data). */
 function propertyShape(property: AnyProperty): unknown {
   if (property.kind === "scalar") {
-    const shape = { kind: "scalar", type: property.type, unique: property.unique, index: property.index, length: property.length ?? null };
+    const scalar = { kind: "scalar", type: property.type, unique: property.unique, index: property.index, length: property.length ?? null };
+    const shape = property.dimensions === undefined ? scalar : { ...scalar, dimensions: property.dimensions };
     // Only when set, so a field that isn't nullable fingerprints the same as without the flag.
     return property.nullable ? { ...shape, nullable: true } : shape;
   }

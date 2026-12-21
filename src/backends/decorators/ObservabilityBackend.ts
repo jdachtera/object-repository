@@ -30,6 +30,8 @@ import type {
   JoiningBackend,
   SchemaAwareBackend,
   TextSearchingBackend,
+  VectorSearch,
+  VectorSearchingBackend,
   TransactionalBackend,
   UpsertingBackend
 } from "../../core/Backend.ts";
@@ -45,6 +47,7 @@ import {
   isJoining,
   isSchemaAware,
   isTextSearching,
+  isVectorSearching,
   isTransactional,
   isUpserting
 } from "../../core/Backend.ts";
@@ -175,6 +178,14 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
     const inner = backend;
     (wrapped as Partial<TextSearchingBackend>).textSearch = (plan: QueryPlan, index: string, query: string, ctx: Context) =>
       timed("query", plan.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.textSearch(plan, index, query, ctx));
+  }
+  if (isTextSearching(backend) && backend.textScoresSpanTable) {
+    Object.defineProperty(wrapped, "textScoresSpanTable", { value: true, enumerable: true });
+  }
+  if (isVectorSearching(backend)) {
+    const inner = backend;
+    (wrapped as Partial<VectorSearchingBackend>).vectorSearch = (plan: QueryPlan, search: VectorSearch, ctx: Context) =>
+      timed("query", plan.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.vectorSearch(plan, search, ctx));
   }
   if (isAggregating(backend)) {
     const inner = backend;

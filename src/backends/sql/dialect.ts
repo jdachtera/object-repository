@@ -7,6 +7,7 @@
  * differ between engines: column types, identifier quoting, placeholder style, and the
  * table / index / upsert / paging DDL.
  */
+import type { VectorMetric } from "../../core/vector.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
@@ -56,6 +57,15 @@ export interface FoldIndexKey {
 
 /** Whether an index key part is a case-folded column. */
 export const isFoldKey = (key: IndexKey): key is FoldIndexKey => typeof key !== "string" && "fold" in key;
+
+/** pgvector's column types that an HNSW index can be built over. */
+export type VectorColumnType = "vector" | "halfvec";
+
+const PG_VECTOR: Record<VectorMetric, { operator: string; ops: string }> = {
+  cosine: { operator: "<=>", ops: "cosine" },
+  dot: { operator: "<#>", ops: "ip" },
+  euclidean: { operator: "<->", ops: "l2" }
+};
 
 export interface SqlDialect {
   readonly name: "postgres" | "mysql" | "sqlite";
@@ -162,6 +172,16 @@ export interface SqlDialect {
     index(model: string, name: string, columns: readonly string[], config: string): string;
     match(columns: readonly string[], config: string): string;
     rank(columns: readonly string[], config: string): string;
+  };
+  /**
+   * Nearest-vector search (Postgres with pgvector) over vectors kept as text: `distance` from `column` to a
+   * bound vector's text (smaller is nearer; `vectorScore` is made of it), and the statement of an index that
+   * serves it. `type` is the engine's: `halfvec` indexes up to 4,000 dimensions, `vector` 2,000. `schema` is
+   * the extension's, named throughout: it need not be on the connection's search path.
+   */
+  vector?: {
+    distance(schema: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
+    index(schema: string, model: string, name: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
   };
   json?: {
     has(column: string, path: readonly string[]): string;
@@ -515,6 +535,14 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       index: (model, name, columns, config) => `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING GIN (${tsDocument(columns, config)})`,
       match: (columns, config) => `${tsDocument(columns, config)} @@ websearch_to_tsquery('${tsConfig(config)}', ?)`,
       rank: (columns, config) => `ts_rank(${tsDocument(columns, config)}, websearch_to_tsquery('${tsConfig(config)}', ?))`
+    },
+    vector: {
+      distance: (schema, column, type, dimensions, metric) => {
+        const cast = `"${ident(schema)}".${type}(${Number(dimensions)})`;
+        return `(${column}::${cast} OPERATOR("${ident(schema)}".${PG_VECTOR[metric].operator}) ?::${cast})`;
+      },
+      index: (schema, model, name, column, type, dimensions, metric) =>
+        `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::"${ident(schema)}".${type}(${Number(dimensions)})) "${ident(schema)}".${type}_${PG_VECTOR[metric].ops}_ops)`
     },
     json: {
       has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,

@@ -78,6 +78,11 @@ export type MigrationOp =
   // can delete a record or overwrite a value, and nothing short of running it can tell which it does.
   | { kind: "transform"; model: string; transform: string; fields: string[]; where?: ExpressionNode; phase?: Phase }
   | { kind: "addIndex"; model: string; index: IndexSpec }
+  /**
+   * Compute what a `portable` index keeps, for the records already stored. `addIndex` records one after
+   * itself (expand); a gated migration runs it again as a contract, for what older builds wrote meanwhile.
+   */
+  | { kind: "fillIndex"; model: string; index: IndexSpec; phase: Phase }
   | { kind: "dropIndex"; model: string; index: string }
   | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase };
 
@@ -111,6 +116,7 @@ export interface MigrationBuilder {
    * text: an `array`, `scalar` or `json` value arrives as its JSON text.
    */
   copyField(model: string, from: string, to: string, type: StoredType, options?: { overwrite?: boolean; fromType?: StoredType }): void;
+  /** A `portable` index's field is also computed for the stored records (`fillIndex`), page by page. */
   addIndex(model: string, index: IndexSpec): void;
   dropIndex(model: string, name: string): void;
   /**
