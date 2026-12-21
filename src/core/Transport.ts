@@ -73,7 +73,7 @@ export interface WireError {
   message: string;
   /**
    * Structured detail a client rebuilds a typed error from: `{ issues }` for `VALIDATION_FAILED`,
-   * `{ model, fields }` for `UNIQUE_CONSTRAINT`. Absent for other codes.
+   * `{ model, fields }` for `UNIQUE_CONSTRAINT`, and what a command's `CommandError` carried. Absent otherwise.
    */
   details?: Record<string, unknown>;
 }

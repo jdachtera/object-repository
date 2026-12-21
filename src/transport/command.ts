@@ -80,11 +80,16 @@ export function isChangeDeliverable(backend: object): backend is ChangeDeliverab
   return typeof (backend as Partial<ChangeDeliverable>).deliverChanges === "function";
 }
 
-/** Thrown on the client when a command fails on the server (`code` is the server's error code). */
+/**
+ * Thrown on the client when a command fails on the server (`code` is the server's error code). A handler
+ * throws one to refuse with a code the client can act on; `details` (JSON) travel with it, so the client
+ * gets what it needs to act without a second call (the conflicting records of a refused save, say).
+ */
 export class CommandError extends ObjectRepositoryError {
   constructor(
     readonly code: string,
-    message: string
+    message: string,
+    readonly details?: Record<string, unknown>
   ) {
     super(message, code);
     this.name = "CommandError";
@@ -115,7 +120,7 @@ export async function invokeCommand(
 ): Promise<unknown> {
   const response = await transport.request({ method: "command", params: { name, input }, ...(schema ? { schema } : {}) }, ctx);
   if (!response.ok) {
-    throw new CommandError(response.error?.code ?? "COMMAND_ERROR", response.error?.message ?? "Command failed.");
+    throw new CommandError(response.error?.code ?? "COMMAND_ERROR", response.error?.message ?? "Command failed.", response.error?.details);
   }
   const reply = response.result as CommandReply;
   if (reply.changes.length && onChanges) onChanges(reply.changes);

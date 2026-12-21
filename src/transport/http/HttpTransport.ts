@@ -227,7 +227,10 @@ async function wireResponse(response: Response): Promise<WireResponse> {
   } catch {
     // not JSON: below
   }
-  return { ok: false, error: { code: `HTTP_${response.status}`, message: response.statusText || text.slice(0, 200) || "Unexpected response" } };
+  // An HTML page (a gateway's or a CDN's error page) is no message for a person: its status names it instead.
+  const plain = !/^\s*</.test(text) && !(response.headers.get("content-type") ?? "").includes("html");
+  const message = response.statusText || (plain ? text.trim().slice(0, 200) : "") || `HTTP ${response.status}`;
+  return { ok: false, error: { code: `HTTP_${response.status}`, message } };
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {

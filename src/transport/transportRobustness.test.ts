@@ -71,6 +71,20 @@ describe("HttpTransport", () => {
     });
   });
 
+  it("never makes an HTML error page the message: without a status text the status names it", async () => {
+    const page = '<!DOCTYPE html> <!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->';
+    const html = fakeFetch(() => new Response(page, { status: 522, headers: { "content-type": "text/html; charset=UTF-8" } }));
+    expect(await new HttpTransport("http://x", { fetch: html.impl }).request(persist, ctx)).toEqual({
+      ok: false,
+      error: { code: "HTTP_522", message: "HTTP 522" }
+    });
+    const text = fakeFetch(() => new Response("upstream went away", { status: 520 }));
+    expect(await new HttpTransport("http://x", { fetch: text.impl }).request(persist, ctx)).toEqual({
+      ok: false,
+      error: { code: "HTTP_520", message: "upstream went away" }
+    });
+  });
+
   it("reopens a change feed that ends, and says so", async () => {
     let opened = 0;
     const server: Server = createServer((request, response) => {
