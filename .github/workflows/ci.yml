@@ -23,8 +23,49 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  # Everything but the test suite.
+  checks:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Known-vulnerable dependencies fail the build (production dependencies; dev tooling is audited
+      # nightly by the scheduled job below).
+      - run: pnpm audit --prod --audit-level high
+      - run: pnpm run typecheck
+      # The fixtures hold type-level regression tests that only a type-check catches.
+      - run: pnpm run typecheck:fixtures
+      - run: pnpm run build
+      # The package as a consumer installs it: every export resolves (types under node16 and bundler
+      # resolution) and loads, and publint finds nothing wrong with package.json.
+      - run: node scripts/check-package.mjs
+      - run: pnpm dlx publint@0.3.12
+      - run: pnpm run docs:api
+
+  # The full suite, live engines included, in three jobs of about the same length: the applications replayed
+  # in src/fixtures take two thirds of its time. Locally the pre-push hook runs the live engines only when a
+  # server is reachable, so this is where they always gate.
+  suite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The first two are shell patterns over the directories, each the other's complement.
+          - part: fixtures-a-m
+            files: src/fixtures/[a-m]*/
+          - part: fixtures-n-z
+            files: src/fixtures/[!a-m]*/
+          - part: library
+            files: --exclude 'src/fixtures/**'
+    # The servers keep their data in memory: the suite creates and drops tables and indexes all the time, and
+    # waits for the disk each time otherwise. Their logs are capped, as the runner copies them into the job's
+    # when it stops (Mongo writes some 190 MB).
     services:
       postgres:
         image: postgres:16
@@ -34,6 +75,7 @@ jobs:
           POSTGRES_DB: test
         ports: ["5432:5432"]
         options: >-
+          --tmpfs /var/lib/postgresql/data --log-opt max-size=1m
           --health-cmd "pg_isready -U test" --health-interval 5s --health-timeout 5s --health-retries 20
       mysql:
         image: mysql:8
@@ -44,11 +86,13 @@ jobs:
           MYSQL_DATABASE: test
         ports: ["3306:3306"]
         options: >-
+          --tmpfs /var/lib/mysql --log-opt max-size=1m
           --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot" --health-interval 5s --health-timeout 5s --health-retries 30
       mongo:
         image: mongo:8
         ports: ["27017:27017"]
         options: >-
+          --tmpfs /data/db --log-opt max-size=1m
           --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 })'" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       PG_URL: postgres://test:test@127.0.0.1:5432/test
@@ -67,31 +111,49 @@ jobs:
       # Each test file gets a MySQL database of its own (src/testing/isolateLiveDbs.testutil.ts), so the
       # live-database files run in parallel: let the test user create them.
       - run: docker exec ${{ job.services.mysql.id }} mysql -uroot -proot -e "GRANT ALL PRIVILEGES ON \`zt\_%\`.* TO 'test'@'%'"
-      # Known-vulnerable dependencies fail the build (production dependencies; dev tooling is audited
-      # nightly by the scheduled job below).
-      - run: pnpm audit --prod --audit-level high
-      - run: pnpm run typecheck
-      # The fixtures hold type-level regression tests that only a type-check catches.
-      - run: pnpm run typecheck:fixtures
-      # The full suite, live engines included. Locally the pre-push hook runs them only when a server is
-      # reachable, so this is where they always gate.
       # The github-actions reporter turns each failing test into a check annotation, readable through the
-      # API, where the job log is buried under the service containers' shutdown output.
+      # API, where the job log is buried under the service containers' shutdown output. The blob is this
+      # part's results and coverage for the job below, which holds the whole to the coverage thresholds.
       - run: |
           set -o pipefail
-          pnpm exec vitest run --coverage --coverage.reporter=text --reporter=default --reporter=github-actions 2>&1 | tee vitest.log
-      # What fails outside any one test (a coverage threshold, an unhandled error) gets no annotation of
-      # its own: post vitest's error lines and its tail as one.
+          pnpm exec vitest run ${{ matrix.files }} \
+            --coverage --coverage.reporter=text-summary --coverage.thresholds.lines=0 --coverage.thresholds.statements=0 \
+            --coverage.thresholds.functions=0 --coverage.thresholds.branches=0 \
+            --reporter=default --reporter=github-actions --reporter=blob --outputFile.blob=blobs/${{ matrix.part }}.json 2>&1 | tee vitest.log
+      # What fails outside any one test (an unhandled error) gets no annotation of its own: post vitest's
+      # error lines and its tail as one.
       - if: failure()
         run: |
           { grep -aE "ERROR|Unhandled|FAIL |Error:|Counterexample|seed:" vitest.log | head -40; echo ---; tail -n 40 vitest.log; } > summary.txt || true
           echo "::error title=vitest output::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' summary.txt | cut -c1-60000)"
-      - run: pnpm run build
-      # The package as a consumer installs it: every export resolves (types under node16 and bundler
-      # resolution) and loads, and publint finds nothing wrong with package.json.
-      - run: node scripts/check-package.mjs
-      - run: pnpm dlx publint@0.3.12
-      - run: pnpm run docs:api
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blob-${{ matrix.part }}
+          path: blobs/
+          retention-days: 1
+
+  # The verdict on all of it, and the coverage of the whole suite against its thresholds. Runs, and fails,
+  # when a job above failed: skipped, it would count as passed where a branch requires it.
+  test:
+    needs: [checks, suite]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: The checks and every part of the suite passed
+        run: test "${{ needs.checks.result }} ${{ needs.suite.result }}" = "success success"
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: blob-*
+          path: blobs
+          merge-multiple: true
+      - run: pnpm exec vitest run --merge-reports=blobs --coverage --coverage.reporter=text
 
   # Deeper, slower checks than every push needs: every dependency audited, and the property-based
   # migration suites run far longer than their per-push default, against the same real engines.
