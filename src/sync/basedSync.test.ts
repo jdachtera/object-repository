@@ -333,6 +333,16 @@ describe("based sync (compare and set)", () => {
     expect((await target.history("Note", "n1", { limit: 2 })).map((c) => data(c.record).title)).toEqual(["3", "2"]);
   });
 
+  it("a record pushed into the target in-process (no adapter) reaches a client with its version", async () => {
+    const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true });
+    const version = "000000000000005:000000:imp";
+    await target.push([{ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", title: "old" }, version, base: null }], ctx);
+    expect((await target.history("Note", "n1"))[0]!.record?._version).toBe(version);
+    const a = device(target, "A");
+    await a.reconcile(ctx);
+    expect((await a.query(allNotes, ctx))[0]!._version).toBe(version);
+  });
+
   it("refuses based mode with field-level sync", () => {
     const { remote } = server();
     expect(() => new SyncBackend({ local: new InMemoryBackend(), remote, based: true, fieldLevel: true })).toThrow(/based/);

@@ -482,7 +482,9 @@ export class BackendSyncTarget implements SyncTarget {
       srcModel: change.model,
       srcUuid: change.uuid,
       kind: change.kind,
-      record: change.record ?? null,
+      // in a compare-and-set log a stored record carries its change's version, also one pushed in-process (a client pushing
+      // over the wire has it set by the SyncTargetAdapter)
+      record: change.record ? (this.compareAndSet ? { ...change.record, [VERSION_FIELD]: change.version } : change.record) : null,
       version: change.version,
       fieldVersions: change.fieldVersions ?? null,
       parent,

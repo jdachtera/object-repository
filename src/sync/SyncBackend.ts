@@ -584,7 +584,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (pending.has(key) || bases.get(key)?.held) continue;
       const local = localByKey.get(key);
       if (local?.[VERSION_FIELD] !== incoming.version) {
-        if (incoming.record) this.local.save(incoming.model, incoming.record, ctx);
+        if (incoming.record) this.local.save(incoming.model, { ...incoming.record, [VERSION_FIELD]: incoming.version }, ctx);
         else if (incoming.kind === "removed") this.local.remove(incoming.model, { uuid: incoming.uuid }, ctx);
         // Several changes of one record in a page: the next sees this one.
         if (incoming.record) localByKey.set(key, incoming.record);
@@ -646,7 +646,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const change of chunk) if (taken.has(change.uuid)) this.setBase(keyOf(change.model, change.uuid), change.version, false, ctx);
       for (const change of merged ?? []) {
         this.hlc.update(change.version);
-        if (change.record) this.local.save(change.model, change.record, ctx);
+        if (change.record) this.local.save(change.model, { ...change.record, [VERSION_FIELD]: change.version }, ctx);
         else if (change.kind === "removed") this.local.remove(change.model, { uuid: change.uuid }, ctx);
         this.setBase(keyOf(change.model, change.uuid), change.version, false, ctx);
       }
