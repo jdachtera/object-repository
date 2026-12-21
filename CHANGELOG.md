@@ -8,6 +8,17 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- Sync without overwritten edits: a `SyncBackend` with `based: true` names each pushed change's base (the
+  server version it was made from, `SyncChange.base`), and a `BackendSyncTarget` with `compareAndSet: true`
+  takes it only while the record still stands there. It merges it with what it missed (`merge`, answered as
+  `SyncPushResult.merged`) or refuses it as `STALE_BASE`; the refused edit stays on its client, held from
+  pulls, and `onConflict` hears of it. See [docs/sync.md](docs/sync.md).
+  Such a target can `stamp` what only the server sets, commit a table kept from the log with it
+  (`beforeCommit`), split the log into `partition`s, answers a first pull with each record's current
+  change, and stays compare-and-set across hubs in several processes over one store.
+  `atomic` pushes are all or nothing, and `history(model, uuid)` reads a record's logged changes.
+  Edits made while a push or pull is under way, answers that get lost, and reconciles started at once
+  neither overwrite an unseen edit nor conflict with the client's own.
 - A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
   the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
   its conflicts without a second call.

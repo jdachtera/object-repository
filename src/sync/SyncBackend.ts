@@ -21,17 +21,64 @@ import {
 import type { QueryPlan } from "../core/QueryPlan.ts";
 import type { ConflictPolicy, SyncChange, SyncCursor, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { eq, neq, and, all, inList } from "../expressions/builders.ts";
+import { eq, neq, and, all, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
 const OUTBOX_MODEL = "_outbox";
+/** Reserved model of the bases in based mode: per record, the server version the local copy was made from. */
+const BASE_MODEL = "_sync_base";
 
-/** Models that belong to this replica alone: the outbox, and the library's migration bookkeeping. */
+/** One record's base (based mode), stored under `model\0uuid`. */
+interface BaseRow {
+  uuid: string;
+  /** The server's version the local copy descends from (`null`: none, the record was made here). */
+  version: string | null;
+  /** A conflict is open: the local copy differs from the server's and a pull must not replace it. */
+  held: boolean;
+  /**
+   * The record at `version` (`null`: a removal), where the server's log doesn't hold that version: a pushed
+   * change it stored merged with another, while this copy was edited on. The next push sends it along
+   * (`SyncChange.baseRecord`).
+   */
+  record?: JsonObject | null;
+}
+
+/** Models that belong to this replica alone: the outbox, the bases, and the library's migration bookkeeping. */
 function isLocalOnly(model: string): boolean {
-  return model === OUTBOX_MODEL || isReservedModel(model);
+  return model === OUTBOX_MODEL || model === BASE_MODEL || isReservedModel(model);
+}
+
+const keyOf = (model: string, uuid: string): string => `${model}\0${uuid}`;
+const keyOfChange = (change: { model: string; uuid: string }): string => keyOf(change.model, change.uuid);
+const byKey = <T extends { model: string; uuid: string }>(list: readonly T[] | undefined): Map<string, T> => new Map((list ?? []).map((item) => [keyOfChange(item), item]));
+
+/** An outbox entry, as stored. */
+interface OutboxEntry {
+  uuid: string;
+  change: SyncChange;
+}
+
+/** The outbox entries of each record. */
+type Unsent = ReadonlyMap<string, readonly OutboxEntry[]>;
+
+/** Whether `version` is one of a client's own changes still in its outbox. */
+const isOwn = (entries: readonly OutboxEntry[] | undefined, version: string | undefined): boolean =>
+  version !== undefined && (entries ?? []).some((entry) => entry.change.version === version);
+
+/** Records asked for in one `uuid IN (…)`. */
+const READ_CHUNK = 500;
+
+/** A push the server refused because the record moved on since its base, and couldn't merge (based mode). */
+export interface SyncConflict {
+  model: string;
+  uuid: Uuid;
+  /** The record as it stays here (`null`: removed here). */
+  local: JsonObject | null;
+  /** What the server holds now (`null`: nothing this client may see, or a removal). */
+  theirs: SyncChange | null;
 }
 
 /** Thrown when the server declines to sync with this client's schema version. */
@@ -90,6 +137,23 @@ export interface SyncBackendOptions {
    * judged as version 0.
    */
   schema?: SchemaAdvertisement;
+  /**
+   * **Based mode**: no edit is overwritten by one it never saw. Every pushed change names its base, the
+   * server version the local copy was made from (`SyncChange.base`), and a target that compares and sets
+   * (`BackendSyncTarget` with `compareAndSet`) takes it only while the record still stands there; it
+   * merges the two otherwise, or refuses. A pull never replaces a record with local changes still to
+   * push. A refused change stays here as it is, the record is held (pulls leave it alone) and
+   * `onConflict` hears of it; the next local save of the record pushes from the server's version, which
+   * resolves it. Queued changes of one record go as one, the latest. An edit made while a push or a pull
+   * is under way keeps the base it was made from. Reconciles run one after another. Not with `fieldLevel`.
+   */
+  based?: boolean;
+  /**
+   * Called for a change the server refused as `STALE_BASE` (based mode): the place to keep theirs. Edits
+   * of the record made before this call belong to the conflict (`local` has them); a save after it, or in
+   * it, is the answer to it. `reconcile` resolves once every such call has.
+   */
+  onConflict?: (conflict: SyncConflict) => void | Promise<void>;
 }
 
 /**
@@ -114,6 +178,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
   private readonly schema: SchemaAdvertisement | undefined;
+  private readonly based: boolean;
+  private readonly onConflict: SyncBackendOptions["onConflict"];
   /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
   /**
@@ -129,6 +195,23 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    */
   private unstamped: Array<{ model: string; record: JsonObject; dirty: readonly string[] | undefined; version: string; ctx: Context }> = [];
 
+  /**
+   * Based mode: the version of the latest edit of each record edited since the outbox was last read
+   * (`unsent`). Set in the same turn as the save, so a pull or push under way knows of an edit before the
+   * store can show it.
+   */
+  private readonly edited = new Map<string, string>();
+  /**
+   * Based mode: the last change a pull passed over of each record with a local edit still to push. The
+   * push's answer mostly settles it. It is taken after all where the edit was discarded, or where the
+   * answer shows that the server has it from before.
+   */
+  private readonly deferred = new Map<string, SyncChange>();
+  /** The flushes of the local store under way. */
+  private readonly flushes = new Set<Promise<unknown>>();
+  /** Based mode: the last reconcile, which the next one waits for. */
+  private reconciling: Promise<unknown> = Promise.resolve();
+
   private cursor: SyncCursor | null = null;
   /** The handshake is a per-session check, not a per-reconcile one. */
   private schemaChecked = false;
@@ -141,8 +224,14 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.hlc = new HybridLogicalClock(options.nodeId ?? generateUuid().slice(0, 8));
     this.fieldLevel = options.fieldLevel ?? false;
     this.schema = options.schema;
+    this.based = options.based ?? false;
+    this.onConflict = options.onConflict;
+    if (this.based && this.fieldLevel) throw new Error("SyncBackend: based mode and field-level sync don't combine.");
     this.capabilities = this.local.capabilities;
-    if (isSchemaAware(this.local)) this.local.registerModel(OUTBOX_MODEL, []);
+    if (isSchemaAware(this.local)) {
+      this.local.registerModel(OUTBOX_MODEL, []);
+      if (this.based) this.local.registerModel(BASE_MODEL, []);
+    }
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
@@ -169,57 +258,23 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   async migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void> {
     const shaping = ops.filter((op) => op.kind === "renameField" || op.kind === "copyField" || op.kind === "dropField" || op.kind === "dropModel");
     if (!shaping.length) return;
-    const rows = await this.local.query({ model: OUTBOX_MODEL, where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
-    for (const row of rows) {
-      const change = structuredClone(row.change) as unknown as SyncChange;
-      let touched = false;
-      let dropped = false;
-      for (const op of shaping) {
-        if (op.model !== change.model) continue;
-        const record = change.record;
-        const versions = change.fieldVersions;
-        switch (op.kind) {
-          case "dropModel":
-            dropped = true;
-            break;
-          case "renameField":
-            if (record && op.from in record) {
-              record[op.to] = record[op.from]!;
-              delete record[op.from];
-              touched = true;
-            }
-            if (versions && op.from in versions) {
-              versions[op.to] = versions[op.from]!;
-              delete versions[op.from];
-              touched = true;
-            }
-            break;
-          case "copyField":
-            if (record && op.from in record && (op.overwrite || !(op.to in record))) {
-              record[op.to] = record[op.from]!;
-              if (versions && op.from in versions) versions[op.to] = versions[op.from]!;
-              touched = true;
-            } else if (record && op.exact && !(op.from in record) && op.to in record) {
-              delete record[op.to];
-              touched = true;
-            }
-            break;
-          case "dropField":
-            if (record && op.field in record) {
-              delete record[op.field];
-              touched = true;
-            }
-            if (versions && op.field in versions) {
-              delete versions[op.field];
-              touched = true;
-            }
-            break;
-        }
-      }
-      if (dropped) this.local.remove(OUTBOX_MODEL, row, ctx);
-      else if (touched) this.local.save(OUTBOX_MODEL, { ...row, change } as unknown as JsonObject, ctx);
+    for (const row of await this.outbox(ctx)) {
+      const change = structuredClone(row.change);
+      const reshaped = shaping.filter((op) => op.model === change.model).map((op) => reshape(op, change.record, change.fieldVersions));
+      if (reshaped.includes("dropped")) this.local.remove(OUTBOX_MODEL, row as unknown as JsonObject, ctx);
+      else if (reshaped.includes("changed")) this.local.save(OUTBOX_MODEL, { ...row, change } as unknown as JsonObject, ctx);
     }
-    await this.local.persist(ctx);
+    if (this.based) {
+      // The records kept to merge from are of the old shape too.
+      const kept = await this.local.query({ model: BASE_MODEL, where: isNotNull("record").serialize(), order: [], paging: { start: 0 } }, ctx);
+      for (const row of kept) {
+        const record = structuredClone(row.record) as JsonObject;
+        const model = String(row.uuid).split("\0")[0];
+        const reshaped = shaping.filter((op) => op.model === model).map((op) => reshape(op, record, undefined));
+        if (reshaped.includes("changed")) this.local.save(BASE_MODEL, { ...row, record }, ctx);
+      }
+    }
+    await this.flush(ctx);
   }
 
   // Reads are offline-first: always local, with tombstones filtered out by query rewriting.
@@ -261,6 +316,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // `_version` isn't a Repository-declared field, so it never appears in `dirty` — but it changes
     // on every save. Widen the hint so a scoped write downstream still persists the new version.
     this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD]);
+    if (this.based) this.edited.set(keyOf(model, uuid), version);
     this.enqueue({ model, uuid, kind: "saved", record: stamped, version }, ctx);
   }
 
@@ -325,6 +381,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // remove-vs-edit conflict can be arbitrated by comparing versions.
     const tombstone: JsonObject = { uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true };
     this.local.save(model, tombstone, ctx);
+    if (this.based) this.edited.set(keyOf(model, uuid), version);
     this.enqueue({ model, uuid, kind: "removed", record: tombstone, version }, ctx);
   }
 
@@ -343,11 +400,20 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const unflushed = this.unflushed;
     this.unflushed = new Map();
     try {
-      return await this.local.persist(ctx);
+      return await this.flush(ctx);
     } catch (error) {
       this.restoreFieldVersions(unflushed); // the local store dropped the batch
       throw error;
     }
+  }
+
+  /** `local.persist()`, known to be under way until it settles (`landed`). */
+  private flush(ctx: Context): Promise<PersistResult> {
+    const flushing = this.local.persist(ctx);
+    this.flushes.add(flushing);
+    const settled = (): void => void this.flushes.delete(flushing);
+    flushing.then(settled, settled);
+    return flushing;
   }
 
   /**
@@ -451,9 +517,25 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** Pull remote changes (merging by conflict policy) then push the local outbox. */
   async reconcile(ctx: Context): Promise<void> {
+    if (!this.based) return this.reconcileNow(ctx, []);
+    // One at a time: two pushing the same edit would each take the other's for an edit it missed. The hooks
+    // are waited for outside of that, so one may reconcile itself.
+    const heard: Array<Promise<void>> = [];
+    const run = this.reconciling.then(() => this.reconcileNow(ctx, heard));
+    this.reconciling = run.catch(() => undefined);
+    try {
+      await run;
+    } finally {
+      await Promise.all(heard);
+    }
+  }
+
+  /** `heard` gets the `onConflict` calls started. */
+  private async reconcileNow(ctx: Context, heard: Array<Promise<void>>): Promise<void> {
     await this.assertSchemaCompatible(ctx);
     await this.pull(ctx);
-    await this.push(ctx);
+    if (this.based) await this.pushBased(ctx, heard);
+    else await this.push(ctx);
   }
 
   /**
@@ -475,16 +557,23 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** Pull pages until the remote says nothing more follows (a server caps each pull). */
   private async pull(ctx: Context): Promise<void> {
+    // Based mode tells a record with local changes by its outbox entry, or as `edited` since this read.
+    const unsent: Unsent = this.based ? await this.unsent(ctx) : new Map<string, OutboxEntry[]>();
     for (;;) {
       const before = this.cursor;
-      const more = await this.pullPage(ctx);
+      const more = await this.pullPage(ctx, unsent);
       if (!more || this.cursor === before) return;
     }
   }
 
-  private async pullPage(ctx: Context): Promise<boolean> {
+  private async pullPage(ctx: Context, unsent: Unsent): Promise<boolean> {
     const { changes, cursor, hasMore } = await this.remote.pull(this.cursor, ctx);
-    // Load every incoming change's current local record up front — one `uuid IN (…)` per model
+    if (this.based) {
+      await this.takeTheirs(changes, unsent, ctx);
+      this.cursor = cursor;
+      return hasMore === true;
+    }
+    // Load every incoming change's current local record up front — a `uuid IN (…)` per model
     // instead of a query per change. Local writes here only queue (they persist after the loop), so
     // every `applyIncoming` sees the same pre-pull state whether read one-by-one or in a batch.
     const localByKey = await this.loadLocalRecords(changes, ctx);
@@ -500,7 +589,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /** Batch-load the current local record for every incoming change, keyed by `model\0uuid`. */
-  private async loadLocalRecords(changes: SyncChange[], ctx: Context): Promise<Map<string, JsonObject>> {
+  private async loadLocalRecords(changes: readonly SyncChange[], ctx: Context): Promise<Map<string, JsonObject>> {
     const byModel = new Map<string, Set<Uuid>>();
     for (const change of changes) {
       const set = byModel.get(change.model) ?? new Set<Uuid>();
@@ -508,14 +597,247 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       byModel.set(change.model, set);
     }
     const records = new Map<string, JsonObject>();
-    for (const [model, uuids] of byModel) {
-      const rows = await this.local.query(
-        { model, where: inList("uuid", [...uuids]).serialize(), order: [], paging: { start: 0 } },
-        ctx
-      );
-      for (const row of rows) records.set(`${model}\0${String(row.uuid)}`, row);
+    for (const [model, set] of byModel) {
+      const uuids = [...set];
+      for (let at = 0; at < uuids.length; at += READ_CHUNK) {
+        const rows = await this.local.query(
+          { model, where: inList("uuid", uuids.slice(at, at + READ_CHUNK)).serialize(), order: [], paging: { start: 0 } },
+          ctx
+        );
+        for (const row of rows) records.set(keyOf(model, String(row.uuid)), row);
+      }
     }
     return records;
+  }
+
+  /**
+   * Based mode: the server's order is the order. A record with local changes to push, or a held conflict,
+   * stays as it is (the push names the base it was made from); every other record takes the change. Its
+   * base moves only once the change is in the store, and not if the record was edited meanwhile: that edit
+   * was made from the copy before.
+   *
+   * One of this client's own queued changes in the log was pushed and its answer lost: what was queued
+   * after it was made from it, so the base moves to it.
+   */
+  private async takeTheirs(changes: readonly SyncChange[], unsent: Unsent, ctx: Context): Promise<void> {
+    // Of several changes of one record, the last.
+    const arriving = byKey(changes.filter((change) => !isLocalOnly(change.model)));
+    if (!arriving.size) return;
+    const localByKey = await this.loadLocalRecords([...arriving.values()], ctx);
+    const bases = await this.bases([...arriving.keys()], ctx);
+    const taken: Array<[key: string, version: string]> = [];
+    let applied = false;
+    for (const change of changes) {
+      const key = keyOfChange(change);
+      if (!isOwn(unsent.get(key), change.version)) continue;
+      this.setBase(key, { version: change.version, held: false }, ctx);
+      applied = true;
+    }
+    for (const [key, incoming] of arriving) {
+      this.hlc.update(incoming.version);
+      const base = bases.get(key);
+      if (unsent.has(key) || this.edited.has(key)) {
+        this.deferred.set(key, incoming);
+        continue;
+      }
+      this.deferred.delete(key);
+      if (base?.held) continue;
+      // From before what this copy was made from: what a push was answered with is on the log's way here too.
+      if (base?.version && incoming.version < base.version) continue;
+      if (localByKey.get(key)?.[VERSION_FIELD] !== incoming.version) {
+        this.storeTheirs(incoming, ctx);
+        applied = true;
+      }
+      if (base?.version !== incoming.version) taken.push([key, incoming.version]);
+    }
+    if (applied) await this.flush(ctx);
+    const moved = taken.filter(([key]) => !this.edited.has(key));
+    for (const [key, version] of moved) this.setBase(key, { version, held: false }, ctx);
+    if (moved.length) await this.flush(ctx);
+  }
+
+  /** Queue the server's change as the local record. */
+  private storeTheirs(change: SyncChange, ctx: Context): void {
+    if (change.record) this.local.save(change.model, { ...change.record, [VERSION_FIELD]: change.version }, ctx);
+    else if (change.kind === "removed") this.local.remove(change.model, { uuid: change.uuid }, ctx);
+  }
+
+  /** The outbox entries in the store. */
+  private async outbox(ctx: Context): Promise<OutboxEntry[]> {
+    const rows = await this.local.query({ model: OUTBOX_MODEL, where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
+    return rows as unknown as OutboxEntry[];
+  }
+
+  /** Flush the local store, and wait for the flushes others have under way: every edit made before this call is stored, or was dropped. */
+  private async landed(ctx: Context): Promise<void> {
+    while (this.flushes.size) await Promise.allSettled(this.flushes);
+    await this.flush(ctx);
+  }
+
+  /** Every local change still to push. From here on, `edited` has those made since. */
+  private async unsent(ctx: Context): Promise<Unsent> {
+    while (this.flushes.size) await Promise.allSettled(this.flushes);
+    // In one turn with the flush taking the queue: each edit is in the outbox read below, or in `edited`.
+    this.edited.clear();
+    await this.flush(ctx);
+    const entriesOf = new Map<string, OutboxEntry[]>();
+    for (const entry of await this.outbox(ctx)) {
+      const key = keyOfChange(entry.change);
+      const entries = entriesOf.get(key);
+      if (entries) entries.push(entry);
+      else entriesOf.set(key, [entry]);
+    }
+    return entriesOf;
+  }
+
+  /** Whether the record was edited again after `change`, which a push carries. */
+  private editedSince(change: SyncChange): boolean {
+    const latest = this.edited.get(keyOfChange(change));
+    return latest !== undefined && latest !== change.version;
+  }
+
+  /** The stored bases of these records, by `model\0uuid`. */
+  private async bases(keys: string[], ctx: Context): Promise<Map<string, BaseRow>> {
+    const out = new Map<string, BaseRow>();
+    for (let at = 0; at < keys.length; at += READ_CHUNK) {
+      const rows = await this.local.query(
+        { model: BASE_MODEL, where: inList("uuid", keys.slice(at, at + READ_CHUNK)).serialize(), order: [], paging: { start: 0 } },
+        ctx
+      );
+      for (const row of rows) out.set(String(row.uuid), row as unknown as BaseRow);
+    }
+    return out;
+  }
+
+  private setBase(key: string, base: Omit<BaseRow, "uuid">, ctx: Context): void {
+    this.local.save(BASE_MODEL, { uuid: key, ...base } as unknown as JsonObject, ctx);
+  }
+
+  /** Per record, the latest of its queued changes. */
+  private async latestQueued(entriesOf: Unsent, ctx: Context): Promise<Map<string, SyncChange>> {
+    // The stored record tells which that is. The stamps may not: a clock set back between two sessions
+    // stamps the later edit lower.
+    const several = [...entriesOf.values()].filter((entries) => entries.length > 1).map((entries) => entries[0]!.change);
+    const localByKey = await this.loadLocalRecords(several, ctx);
+    const out = new Map<string, SyncChange>();
+    for (const [key, entries] of entriesOf) {
+      const changes = entries.map((entry) => entry.change);
+      const version = localByKey.get(key)?.[VERSION_FIELD];
+      out.set(key, changes.find((change) => change.version === version) ?? changes.reduce((a, b) => (b.version > a.version ? b : a)));
+    }
+    return out;
+  }
+
+  /**
+   * Based mode: one change per record (its latest), each naming its base. Taken: the base moves to it.
+   * Merged or restamped: the server's record replaces the local one. Refused as stale: the local copy
+   * stays, held, with the server's version as its base, and `onConflict` hears of it. A record edited again
+   * while the push was under way keeps that edit, to be pushed next from what it was made from.
+   */
+  private async pushBased(ctx: Context, heard: Array<Promise<void>>): Promise<void> {
+    const entriesOf = await this.unsent(ctx);
+    const latest = await this.latestQueued(entriesOf, ctx);
+    const keys = [...latest.keys()];
+    for (let i = 0; i < keys.length; i += PUSH_CHUNK) {
+      const chunkKeys = keys.slice(i, i + PUSH_CHUNK);
+      const bases = await this.bases(chunkKeys, ctx);
+      const chunk = chunkKeys.map((key): SyncChange => {
+        const base = bases.get(key);
+        return { ...latest.get(key)!, base: base?.version ?? null, ...(base?.record !== undefined ? { baseRecord: base.record } : {}) };
+      });
+      const answer = await this.remote.push(chunk, ctx);
+      const acknowledged = new Set(answer.acknowledged);
+      const rejected = byKey(answer.rejected);
+      const merged = byKey(answer.merged);
+      const conflicts = byKey(answer.conflicts);
+      const stale: Array<{ change: SyncChange; rejection: SyncRejection }> = [];
+      // What each base moves to once the record it names is in the store (as in `takeTheirs`).
+      const moves: Array<() => void> = [];
+      for (const change of chunk) {
+        const key = keyOfChange(change);
+        const rejection = rejected.get(key);
+        const merge = merged.get(key);
+        const passed = this.deferred.get(key);
+        // The server's log had moved on past this change already: it was pushed before, and the answer lost.
+        if (!passed || rejection || passed.version <= (merge ?? change).version) this.deferred.delete(key);
+        if (rejection?.code === "STALE_BASE") {
+          // What it missed may be this client's own, stored by a push it had given up on: then it goes again, from there.
+          const current = rejection.current?.version;
+          if (current !== undefined && isOwn(entriesOf.get(key), current)) this.setBase(key, { version: current, held: false }, ctx);
+          else stale.push({ change, rejection });
+          continue;
+        }
+        const winner = conflicts.get(key);
+        if (rejection) {
+          await this.adoptRejected(rejection, ctx, () => this.editedSince(change));
+          const current = rejection.current;
+          // Refused for its stamp alone, the edit is queued again, from the same base.
+          if (current !== undefined && rejection.code !== "VERSION_AHEAD") {
+            if (current && this.editedSince(change)) this.deferred.set(key, current);
+            moves.push(() => this.editedSince(change) || this.setBase(key, { version: current?.version ?? null, held: false }, ctx));
+          }
+        } else if (merge) {
+          this.hlc.update(merge.version);
+          if (!this.editedSince(change)) this.storeTheirs(merge, ctx);
+          const missed = merge.version !== change.version && merge.base !== change.base;
+          moves.push(() => {
+            // An edit made since was made from the change as pushed, without what the server merged into it.
+            if (missed && this.editedSince(change)) this.setBase(key, { version: change.version, held: false, record: change.kind === "removed" ? null : (change.record ?? null) }, ctx);
+            else this.setBase(key, { version: merge.version, held: false }, ctx);
+          });
+        } else if (winner) {
+          // A target that doesn't compare and set answers last-write-wins conflicts: adopt the winner as such.
+          const local = await this.localRecord(change.model, change.uuid, ctx);
+          if (this.editedSince(change)) this.deferred.set(key, winner);
+          else if (await this.applyIncoming(winner, local, ctx)) moves.push(() => this.editedSince(change) || this.setBase(key, { version: winner.version, held: false }, ctx));
+        } else if (acknowledged.has(change.uuid)) {
+          this.setBase(key, { version: change.version, held: false }, ctx);
+        }
+        for (const entry of entriesOf.get(key)!) this.local.remove(OUTBOX_MODEL, { uuid: entry.uuid }, ctx);
+      }
+      await this.flush(ctx);
+      for (const move of moves) move();
+      for (const { change, rejection } of stale) {
+        const key = keyOfChange(change);
+        heard.push((await this.openConflict(change, rejection, bases.get(key), entriesOf.get(key)!, ctx)).hook);
+      }
+      if (moves.length || stale.length) await this.flush(ctx);
+    }
+    // Passed over for an edit that was discarded since, or still ahead of what the push was answered.
+    await this.takeTheirs([...this.deferred.values()], new Map(), ctx);
+  }
+
+  /**
+   * Hold a record whose push was refused as stale, and call `onConflict` (its call is what this returns).
+   * Edits made since the push left didn't know of the conflict either, so they are part of it: all of the
+   * record's queued changes go, and only a save after the hook was called pushes from the server's version.
+   */
+  private async openConflict(change: SyncChange, rejection: SyncRejection, base: BaseRow | undefined, entries: readonly OutboxEntry[], ctx: Context): Promise<{ hook: Promise<void> }> {
+    const { model, uuid } = change;
+    const key = keyOf(model, uuid);
+    const theirs = rejection.current ?? null;
+    if (theirs) this.hlc.update(theirs.version);
+    let local: JsonObject | null;
+    for (;;) {
+      const latest = this.edited.get(key);
+      if (this.editedSince(change)) {
+        await this.landed(ctx);
+        entries = (await this.outbox(ctx)).filter((entry) => keyOfChange(entry.change) === key);
+      }
+      local = await this.localRecord(model, uuid, ctx);
+      if (this.edited.get(key) === latest) break;
+    }
+    // From the check above to the hook's call nothing else runs.
+    for (const entry of entries) this.local.remove(OUTBOX_MODEL, { uuid: entry.uuid }, ctx);
+    this.edited.delete(key);
+    this.setBase(key, rejection.current === undefined ? { version: base?.version ?? null, held: true, ...(base?.record !== undefined ? { record: base.record } : {}) } : { version: theirs?.version ?? null, held: true }, ctx);
+    let hook: void | Promise<void> = undefined;
+    try {
+      hook = this.onConflict?.({ model, uuid, local: local && local[TOMBSTONE_FIELD] !== true ? local : null, theirs });
+    } catch {
+      // a notification hook must not stop the sync
+    }
+    return { hook: Promise.resolve(hook).catch(() => undefined) };
   }
 
   private async push(ctx: Context): Promise<void> {
@@ -550,16 +872,19 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * A change the server refused: the server's version replaces the local one whatever the clocks say
    * (the local edit will never be accepted), or the local copy goes where the server has none this
-   * client may see. Then `onRejected` hears of it.
+   * client may see. Then `onRejected` hears of it. The local record is left alone where `edited` says it
+   * was saved again since (based mode): that edit is still to be pushed.
    */
-  private async adoptRejected(rejection: SyncRejection, ctx: Context): Promise<void> {
+  private async adoptRejected(rejection: SyncRejection, ctx: Context, edited: () => boolean = () => false): Promise<void> {
     if (rejection.code === "VERSION_AHEAD") {
       // This replica's clock ran ahead of the server's. The edit is fine; its stamp isn't. Start the clock
       // from real time again and queue the record as it stands here under a new stamp — refused again
       // only while the device clock is still wrong, and never dropped.
       this.hlc.reset();
       const local = await this.localRecord(rejection.model, rejection.uuid, ctx);
-      if (local && local[TOMBSTONE_FIELD] === true) this.remove(rejection.model, { uuid: rejection.uuid }, ctx);
+      if (edited()) {
+        // the newer edit is queued under its own stamp
+      } else if (local && local[TOMBSTONE_FIELD] === true) this.remove(rejection.model, { uuid: rejection.uuid }, ctx);
       else if (local) {
         const record: JsonObject = {};
         for (const [key, value] of Object.entries(local)) if (!RESERVED.has(key)) record[key] = value;
@@ -574,7 +899,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       return;
     }
     const current = rejection.current;
-    if (current?.record) {
+    if (edited()) {
+      // the newer edit is judged on its own
+    } else if (current?.record) {
       this.local.save(rejection.model, current.record, ctx);
       if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
     } else if (current === null && rejection.uuid) {
@@ -645,6 +972,48 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     );
     return rows[0] ?? null;
   }
+}
+
+/** Bring a queued record (and its field versions) to the shape after `op`, in place. */
+function reshape(op: MigrationOp, record: JsonObject | undefined, versions: Record<string, string> | undefined): "changed" | "dropped" | "same" {
+  let touched = false;
+  switch (op.kind) {
+    case "dropModel":
+      return "dropped";
+    case "renameField":
+      if (record && op.from in record) {
+        record[op.to] = record[op.from]!;
+        delete record[op.from];
+        touched = true;
+      }
+      if (versions && op.from in versions) {
+        versions[op.to] = versions[op.from]!;
+        delete versions[op.from];
+        touched = true;
+      }
+      break;
+    case "copyField":
+      if (record && op.from in record && (op.overwrite || !(op.to in record))) {
+        record[op.to] = record[op.from]!;
+        if (versions && op.from in versions) versions[op.to] = versions[op.from]!;
+        touched = true;
+      } else if (record && op.exact && !(op.from in record) && op.to in record) {
+        delete record[op.to];
+        touched = true;
+      }
+      break;
+    case "dropField":
+      if (record && op.field in record) {
+        delete record[op.field];
+        touched = true;
+      }
+      if (versions && op.field in versions) {
+        delete versions[op.field];
+        touched = true;
+      }
+      break;
+  }
+  return touched ? "changed" : "same";
 }
 
 /** The lexicographically-largest HLC string in a per-field version map, or `undefined` when empty. */
