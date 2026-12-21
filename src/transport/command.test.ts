@@ -31,6 +31,11 @@ const commands = {
     handler: (): string => {
       throw new CommandError("FORBIDDEN", "you may not do that"); // a deliberate, client-facing error
     }
+  }),
+  conflict: command({
+    handler: (): string => {
+      throw new CommandError("CONFLICT", "changed meanwhile", { conflicts: [{ path: "a.json", rev: 3 }] });
+    }
   })
 };
 
@@ -67,6 +72,15 @@ describe("typed commands", () => {
   it("passes a deliberate CommandError (code + message) straight through to the client", async () => {
     const refused = (client() as unknown as { refuse: (i: unknown) => Promise<unknown> }).refuse(undefined);
     await expect(refused).rejects.toMatchObject({ code: "FORBIDDEN", message: "you may not do that" });
+  });
+
+  it("carries a CommandError's details to the client", async () => {
+    const error = await client().conflict(undefined).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CommandError);
+    expect(error).toMatchObject({ code: "CONFLICT", message: "changed meanwhile", details: { conflicts: [{ path: "a.json", rev: 3 }] } });
+    // a CommandError without details sends none
+    const plain = await client().refuse(undefined).catch((e: unknown) => e);
+    expect((plain as CommandError).details).toBeUndefined();
   });
 
   it("reports UNSUPPORTED_METHOD when the adapter has no commands", async () => {

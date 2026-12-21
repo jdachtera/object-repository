@@ -1920,8 +1920,9 @@ interface CommandClientOptions
   onChanges?: ((changes: ChangeEvent[]) => void) | undefined
   schema?: SchemaAdvertisement | (() => SchemaAdvertisement) | undefined
 class CommandError
-  new(code: string, message: string) => CommandError
+  new(code: string, message: string, details?: Record<string, unknown> | undefined) => CommandError
   readonly code: string
+  readonly details?: Record<string, unknown> | undefined
   name: string
   message: string
   stack?: string | undefined

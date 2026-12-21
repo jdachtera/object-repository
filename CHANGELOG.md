@@ -8,6 +8,9 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Added
 
+- A command refusal carries data: `new CommandError(code, message, details)` sends `details` (JSON) in
+  the wire error, and the client's `CommandError` has them (`error.details`), so a refused save can name
+  its conflicts without a second call.
 - On SQL, `join` runs as one `JOIN` statement (each side numbered by its own order) and `recurse` as one
   `WITH RECURSIVE` statement, instead of a read per side or level (`JoiningBackend`, `RecursingBackend`;
   not offered through a `PolicyBackend`, so read rules still apply).
