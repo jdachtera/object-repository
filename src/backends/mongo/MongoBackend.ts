@@ -394,6 +394,8 @@ interface ListedIndex {
   unique?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
+  /** A text index's fields. */
+  weights?: Record<string, number>;
 }
 
 /** The field `path` whose TTL copy an index is keyed on, when it is keyed on one copy alone. */
@@ -568,6 +570,8 @@ export class MongoBackend
   private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
+  private readonly textIndexes = new Map<string, string>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
   /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
@@ -842,11 +846,13 @@ export class MongoBackend
     const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
     let existing = listed;
+    this.textIndexes.delete(model);
+    const serves = (index: IndexSpec) => index.text && this.textIndexes.set(model, index.name);
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
       planned.map(({ index, keys, options }) =>
-        collection.createIndex(keys, options).catch(async (error: unknown) => {
+        collection.createIndex(keys, options).then(() => void serves(index), async (error: unknown) => {
           const code = (error as { code?: number }).code;
           // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
           // expireAfterSeconds in place, for a unique index as for a plain one.
@@ -874,6 +880,7 @@ export class MongoBackend
           if ((code === 85 || code === 86) && !index.unique) {
             existing ??= this.listIndexes(model);
             const found = (await existing).find((candidate) => candidate.name === index.name);
+            if (index.text && (await existing).some(({ weights }) => weights && sameValue(Object.keys(weights).sort(), index.fields.map((field) => field.path).sort()))) serves(index);
             notices.push(
               `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
                 ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})` +
@@ -995,6 +1002,9 @@ export class MongoBackend
     }
     if (required.length === 0) return null;
     await this.ensureAll([plan.model]);
+    // A collection has one text index. Another one than was asked for (a second one declared, or the fields an
+    // earlier deploy declared) would find words in fields this one doesn't cover.
+    if (this.textIndexes.get(plan.model) !== indexName) return null;
     // One word excludes itself (and its other forms, stemmed); as a phrase it would exclude every word it is part of.
     const excluded = parsed.exclude.map((term) => (textWords(term).length === 1 ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
     const search = [...required, ...excluded].join(" ");
@@ -1785,7 +1795,7 @@ function computedSortPipeline(
   const computed: Record<string, unknown> = {};
   const sort: Record<string, 1 | -1> = {};
   plan.order.forEach((key, i) => {
-    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : key.property}`;
+    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : fieldPath(key.property)}`;
     const name = sortField(i);
     computed[name] = value;
     if (nullsFirst(key) !== !key.descending) {
@@ -1844,6 +1854,18 @@ function isOperatorObject(value: unknown): value is Record<string, unknown> {
   return keys.length > 0 && keys.every((key) => key.startsWith("$"));
 }
 
+/**
+ * `path` as a field of the stored document. It is data from a query plan: over a transport, from the client. A
+ * `$`-prefixed segment would be read as an operator (`$where` runs server-side JavaScript) or, in an aggregation
+ * expression, as a variable (`$$ROOT`, `$$CURRENT`, …), so it is refused.
+ */
+function fieldPath(path: string): string {
+  if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+    throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+  }
+  return path;
+}
+
 class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   constructor(
     private readonly identity: MongoIdentity = UUID_IDENTITY,
@@ -1859,12 +1881,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
   protected prop(property: string): string {
-    // A field name is data from a query plan — over a transport, from the client. A `$`-prefixed
-    // segment would be read as an operator (`$where` runs server-side JavaScript), so refuse it.
-    if (property.split(".").some((segment) => segment.startsWith("$")) || property.includes("\0")) {
-      throw new Error(`Invalid field name ${JSON.stringify(property)}: a field name may not start with "$".`);
-    }
-    return property === "uuid" ? this.identity.field : property;
+    return property === "uuid" ? this.identity.field : fieldPath(property);
   }
   private val(property: string, value: JsonValue): unknown {
     if (this.natives.bigint(property) || this.natives.decimal(property)) return this.natives.native(property, value);
@@ -2387,6 +2404,9 @@ function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): Mongo
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
+/** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
+const textArgument = (text: string): MongoExpr => (text.startsWith("$") ? { $literal: text } : text);
+
 /**
  * Whole-value equality with an array: `$eq` matches a stored array equal to it and also one holding it as
  * an element (`[[1, 2], 3]` for `[1, 2]`), where the reference compares the whole value. `$eq` narrows (and
@@ -2416,10 +2436,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
   };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
-      // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
-      if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
-        throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
-      }
+      fieldPath(path);
       if (path === "uuid") return read(path, `$${identity.field}`);
       if (natives.bigint(path)) return bigintKeyExpr(`$${path}`);
       if (natives.decimal(path)) return decimalKeyExpr(`$${path}`, natives.decimal(path)!);
@@ -2453,10 +2470,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
       const date = toMongoDate(operand, values);
-      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
+      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
     },
     datestring: (format, operand, timezone) => ({
-      $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
+      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);

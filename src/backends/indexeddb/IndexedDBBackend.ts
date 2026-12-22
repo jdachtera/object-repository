@@ -841,13 +841,11 @@ class IndexHintVisitor implements ExpressionVisitor<IndexHint | null> {
     return null;
   }
 
-  // For AND, any one indexable conjunct narrows the candidate set; the rest is refined in memory.
+  // For AND, any one indexable conjunct narrows the candidate set; the rest is refined in memory. One on the
+  // key narrows it most, wherever it stands (an access policy's read filter comes first).
   and(expressions: readonly Expression[]): IndexHint | null {
-    for (const expression of expressions) {
-      const hint = expression.compile(this);
-      if (hint) return hint;
-    }
-    return null;
+    const hints = expressions.map((expression) => expression.compile(this)).filter((hint) => hint !== null);
+    return hints.find((hint) => hint.index === null) ?? hints[0] ?? null;
   }
 }
 

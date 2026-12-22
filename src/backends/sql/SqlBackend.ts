@@ -1194,8 +1194,10 @@ export class SqlBackend
    */
   private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string, asked: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null> {
     const table = `${plan.model}__fts_${index.name}`;
-    const exists = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
-    if (exists.length === 0) return null;
+    // Not one an earlier deploy built over other fields: it would find words in a field this index doesn't cover.
+    const covers = `USING fts5(${index.fields.map((field) => this.dialect.column(field.path)).join(", ")}, content=`;
+    const [found] = await this.exec.run(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
+    if (!String(found?.sql).includes(covers)) return null;
     const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
     const cols = this.columnTypes(plan.model);

@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { IDBFactory, IDBKeyRange, IDBObjectStore } from "fake-indexeddb";
 import { IndexedDBBackend } from "./indexeddb/IndexedDBBackend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
-import { all, eq, gt, or, between } from "../expressions/index.js";
+import { all, and, eq, gt, or, between } from "../expressions/index.js";
 import type { QueryPlan, ExpressionNode } from "../core/QueryPlan.js";
 import type { SortKey } from "../core/types.js";
 
@@ -53,6 +53,18 @@ describe("IndexedDBBackend", () => {
     await seed(backend);
     const byUuid = await backend.query(plan("User", eq("uuid", "u2").serialize()), ctx);
     expect(byUuid.map((u) => u.name)).toEqual(["John"]);
+  });
+
+  it("reads by the key where one is named, whichever condition comes first", async () => {
+    const backend = makeBackend();
+    await seed(backend);
+    const read = vi.spyOn(IDBObjectStore.prototype, "getAll");
+    for (const where of [and(gt("age", 1), eq("uuid", "u2")), and(eq("uuid", "u2"), gt("age", 1)), and(gt("age", 1), and(eq("name", "John"), eq("uuid", "u2")))]) {
+      expect((await backend.query(plan("User", where.serialize()), ctx)).map((user) => user.name)).toEqual(["John"]);
+      expect((read.mock.lastCall![0] as IDBKeyRange).lower).toBe("u2");
+      read.mockClear();
+    }
+    read.mockRestore();
   });
 
   it("falls back to a full scan for non-indexed and non-rangeable filters", async () => {

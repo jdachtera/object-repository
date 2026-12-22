@@ -111,8 +111,12 @@ export function arithFragment(
       params: [...b.params, ...a.params, ...b.params, ...t.params] // WHEN(b), a, b, then the truncation's
     };
   }
+  // Written into the statement as it is, from a plan that may come from a client: only a known one.
+  if (!ARITH_OPS.has(op)) throw new Error(`Unknown arithmetic operator ${JSON.stringify(op)}.`);
   return { sql: `(${parts.map(zero).join(` ${op} `)})`, params: parts.flatMap((part) => part.params) };
 }
+
+const ARITH_OPS: ReadonlySet<string> = new Set<ArithOp>(["+", "-", "*", "/", "%", "&", "|", "^"]);
 
 /** Negation, with the operand coerced to 0 (so `-null` is 0, not NULL) — matches `-num(x)`. */
 export function negFragment(inner: SqlFragment): SqlFragment {
