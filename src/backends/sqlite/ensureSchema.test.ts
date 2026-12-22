@@ -6,6 +6,7 @@ import { describe, it, expect, vi } from "vitest";
 import { D1Backend, type D1Database, type D1PreparedStatement } from "./D1Backend.ts";
 import { SQLiteBackend, type SqliteDatabase } from "./SQLiteBackend.ts";
 import { RepositoryManager } from "../../repository/RepositoryManager.ts";
+import { eq } from "../../expressions/index.ts";
 import { text } from "../../properties/factories.ts";
 import { UniqueConstraintError } from "../util/unique.js";
 import type { MigrationBuilder } from "../../migrations/types.ts";
@@ -57,6 +58,23 @@ describe("ensureSchema: false", () => {
     await accts.persist();
     accts.save(accts.createInstance({ email: "a@x" }));
     await expect(accts.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
+  });
+
+  it("drops with a column the indexes over it, not those that only have its name in them", async () => {
+    // In the table's name, and in a value of what it is over.
+    const kinds = { name: "kind", fields: ["value"], unique: true, where: eq("kind", "email") };
+    const raw = new DatabaseSync(":memory:");
+    const orm = new RepositoryManager({ backend: new SQLiteBackend(nodeDb(raw), { ensureSchema: false }) });
+    const contacts = orm.define({ name: "email", properties: { kind: text(), value: text() }, indexes: [kinds] });
+    const fields = ["kind", "value", "email"].map((name) => ({ name, type: "text" }));
+    await orm.migrate([
+      { name: "1", up: (m) => m.createModel("email", fields, [{ ...kinds, where: kinds.where.serialize() }, { name: "mail", fields: ["email"] }]) },
+      { name: "2", up: (m) => m.dropField("email", "email") }
+    ]);
+    expect(raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all()).toEqual([{ name: "email_kind" }]);
+    await contacts.create({ kind: "email", value: "x" });
+    await contacts.create({ kind: "phone", value: "x" });
+    await expect(contacts.create({ kind: "email", value: "x" })).rejects.toBeInstanceOf(UniqueConstraintError);
   });
 
   it("refuses a table still in the blob layout of 3.0.0-rc.3 and earlier, with or without ensureSchema", async () => {

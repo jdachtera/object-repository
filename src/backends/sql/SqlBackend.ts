@@ -600,13 +600,15 @@ export class SqlBackend
     const field = op.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     // Quoted as this backend writes it, or bare (a schema written by hand, or by a migration file).
     const reads = new RegExp(`"${field}"|\\b${field}\\b`);
-    const covering = rows.filter((row) => reads.test(String(row.sql)));
+    // What the index is over: neither its own name and its table's nor a value in its predicate.
+    const over = (sql: string) => sql.replace(/^.*?\bON\s+(?:"(?:[^"]|"")*"|\S+)/is, "").replace(/'(?:[^']|'')*'/g, "''");
+    const covering = rows.filter((row) => reads.test(over(String(row.sql))));
     if (!covering.length) return statements;
     // An amount is stored as digits of its own, which the number in a predicate doesn't compare with.
-    const over = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find((row) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "")) : undefined;
-    if (over) {
+    const compares = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find((row) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "")) : undefined;
+    if (compares) {
       throw new Error(
-        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(over.name)}" is over the records where that field compares with a number, ` +
+        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(compares.name)}" is over the records where that field compares with a number, ` +
           `and would be over others once it holds amounts. Drop the index in the migration first (dropIndex), and declare it anew after.`
       );
     }
