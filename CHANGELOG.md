@@ -43,8 +43,8 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   replica refuses, with the uuids of both records.
 - For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
-  queued write computed from the record as it stands when it is written), `SyncTarget.standing()` and
-  `SyncPullOptions.merged`.
+  queued write computed from the record as it stands when it is written), `textMatchesAny` (`TextSearchingBackend`:
+  `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
 - `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
   owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
   build still declares (`SCHEMA_STILL_DECLARED`), and of a contract a later migration has overtaken
