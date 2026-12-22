@@ -798,9 +798,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this;
   }
 
-  /** Internal, for the manager: store what is queued together with what `queue` queues on the backend. */
+  /** Internal, for the manager: store what is queued together with what `queue` queues on the backend, whatever transaction the caller is in. */
   persistWith(queue: () => void): Promise<PersistResult> {
-    const target = this.writeTarget();
+    const target: WriteTarget = { backend: this.backend, pending: this.pending };
     return target.pending.exclusive(() => {
       const batch = target.pending.claim(target.backend);
       return (batch.outcome = this.flushBatch(batch, target, queue));

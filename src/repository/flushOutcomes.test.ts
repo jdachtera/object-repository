@@ -253,6 +253,23 @@ describe("where the backend can't set a caller's writes apart", () => {
       expect((await stored()).filter((uuid) => ["x", "y", "b", "c", "t"].includes(uuid))).toEqual([]);
     });
   }
+
+  it("a transaction inside another is stored by itself all the same", async () => {
+    const { orm, items, stored } = await open(new Old());
+    const seen: unknown[] = [];
+    const outer = orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      mine.save(mine.createInstance({ uuid: "outer", key: "outer", n: 0 }));
+      await orm.transaction(async (inner) => {
+        const its = inner.repository<typeof items>("fot_item");
+        its.save(its.createInstance({ uuid: "inner", key: "inner", n: 0 }));
+      });
+      seen.push(await stored());
+      throw new Error("given up");
+    });
+    await expect(outer).rejects.toThrow("given up");
+    expect([seen, await stored()]).toEqual([[["0", "1", "inner"]], ["0", "1", "inner"]]);
+  });
 });
 
 describe("inside a transaction", () => {
