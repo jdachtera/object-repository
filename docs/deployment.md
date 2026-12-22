@@ -85,7 +85,7 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   is saved back. Hide a field in every model that embeds it, too.
 - A patch (`patch`, `patchWhere`) touches only rows the caller can read and no hidden field. With a
   `write` rule, each row is judged as stored and as it would be after the patch, and written only while
-  it is still as judged.
+  it is still as judged. The uuid can't be patched.
 - Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
   through the backend they're given, so pass them the secured one.
 - `orm.raw()` is not covered by any policy: don't expose it to callers.
@@ -96,8 +96,10 @@ Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (se
 
 With `models`, the adapter checks every record a client persists against the server's definitions
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
-rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth: a client build can be
-old, modified or hostile. `expose` keeps internal models off the wire, and a filter that names another
+rest with `VALIDATION_FAILED`. A field the model doesn't declare is kept, but for U+0000 in it, and no value
+may be nested deeper than 500 levels: a store that can't read one record fails every query that comes to
+it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
+`expose` keeps internal models off the wire, and a filter that names another
 model (a semi-join sent as such, which no client of this library does) is refused. Of a filter, a sort, a
 plan or a patch, the adapter passes on what it knows and nothing else: each is rebuilt from the keys its type
 has, and one with an unknown type or operator, or a name that isn't text, is `INVALID_REQUEST`. A
