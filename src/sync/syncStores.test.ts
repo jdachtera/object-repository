@@ -335,6 +335,13 @@ onEveryEngine(engines, "a change the server stored under a version of its own is
   return { merged: first.merged!.map(({ uuid, record, base }) => [uuid, record!.title, record!.body ?? null, base]), since: [since.acknowledged, since.rejected ?? []], n1: await history("n1"), n2: await history("n2") };
 });
 
+it("a server's log has the columns it had in 3.0.0-rc.9: a database whose schema the application keeps gets no other", async () => {
+  const db = new DatabaseSync(":memory:");
+  await new BackendSyncTarget(new SQLiteBackend(db), { compareAndSet: true, partition: { of: () => "p", scope: () => "p" } }).pull(null, ctx);
+  const columns = db.prepare(`SELECT name FROM pragma_table_info('__sync_changes__')`).all().map((row) => row.name);
+  expect(columns).toEqual(["uuid", "seq", "srcModel", "srcUuid", "kind", "record", "version", "fieldVersions", "parent", "part", "_extra"]);
+});
+
 describe("two server processes over one SQLite file", () => {
   it("each pulls what the other took, asked the same again and again", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sync-hubs-"));
