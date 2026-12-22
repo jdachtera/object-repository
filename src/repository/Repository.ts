@@ -2778,11 +2778,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * The windows still open: every declared one, minus those whose contract the store has run. After
-   * that the legacy field is gone, so mirroring into it would resurrect it and substituting reads
-   * onto it would find nothing.
+   * The rename windows still open, by the new field the legacy one that holds its value: every declared one, minus
+   * those whose contract the store has run. After that the legacy field is gone, so mirroring into it would
+   * resurrect it and substituting reads onto it would find nothing.
    */
-  private get mirrors(): Mirrors {
+  get mirrors(): Mirrors {
     const version = this.windows?.version ?? 0;
     if (this.activeMirrors?.version === version) return this.activeMirrors.mirrors;
     const { mirrors, complete } = this.openMirrors(new Set([this]));

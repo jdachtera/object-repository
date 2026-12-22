@@ -20,7 +20,7 @@
  * comparison to an opaque computed expression and losing the index with it.
  */
 import type { AggregatePlan, ExpressionNode, QueryPlan, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
-import type { SortKey } from "../core/types.ts";
+import type { JsonObject, SortKey } from "../core/types.ts";
 import { holdsData } from "../expressions/names.ts";
 
 /** canonical field name → the legacy field that actually holds its value. */
@@ -34,6 +34,20 @@ export function storedPath(path: string, mirrors: Mirrors): string {
     if (legacy !== undefined) return legacy + path.slice(end);
   }
   return path;
+}
+
+/**
+ * `record` as a rule that names the canonical fields should judge it: each takes the value its legacy field holds,
+ * and is absent where that is.
+ */
+export function authoritative(record: JsonObject, mirrors: Mirrors): JsonObject {
+  if (mirrors.size === 0) return record;
+  const view = { ...record };
+  for (const [canonical, legacy] of mirrors) {
+    if (record[legacy] === undefined) delete view[canonical];
+    else view[canonical] = record[legacy]!;
+  }
+  return view;
 }
 
 /** Rewrite a plan so every reference to a mirrored field names the field that holds the value. */

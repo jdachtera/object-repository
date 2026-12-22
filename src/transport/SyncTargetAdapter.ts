@@ -11,6 +11,9 @@ import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { validateWireRecord } from "./validateWrite.ts";
+import type { AnyProperty } from "../properties/infer.ts";
+import { parse } from "../expressions/parse.ts";
+import { authoritative, substituteNode } from "../repository/mirror.ts";
 import { isDerivedName } from "../repository/derived.ts";
 
 /**
@@ -256,19 +259,36 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
 
+  /** The fields hidden from `ctx`, both halves of one being renamed, whose copy stays in the log once that is done. */
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
     const names = this.policy?.hide?.(model, ctx);
     if (!names || names.length === 0) return null;
     const hidden = new Set(names);
+    for (const [name, property] of Object.entries(this.models?.repository(model)?.properties ?? {})) {
+      const renamed = (property as AnyProperty & { mirrors?: string }).mirrors;
+      if (renamed && (hidden.has(name) || hidden.has(renamed))) hidden.add(name).add(renamed);
+    }
     hidden.delete("uuid");
     return hidden;
+  }
+
+  /** The renames of `model` in progress: a rule that names the new field is asked about the old one's value. */
+  private mirrors(model: string): ReadonlyMap<string, string> {
+    return this.models?.repository(model)?.mirrors ?? new Map();
   }
 
   /** Whether `ctx` may see `record` of `model` under the read policy. */
   private visible(model: string, record: JsonObject | undefined, ctx: Context): boolean {
     const filter = this.policy?.read?.(model, ctx) ?? null;
     if (!filter) return true;
-    return record !== undefined && filter.match(record);
+    if (record === undefined) return false;
+    const mirrors = this.mirrors(model);
+    return (mirrors.size ? parse(substituteNode(filter.serialize(), mirrors)) : filter).match(record);
+  }
+
+  /** Whether `ctx` may write `record` of `model` under the write policy. */
+  private writable(model: string, record: JsonObject, ctx: Context): boolean {
+    return !this.policy?.write || this.policy.write(model, authoritative(record, this.mirrors(model)), ctx);
   }
 
   /** A change as `ctx` may see it, or `null` when it may not see it at all. */
@@ -410,7 +430,7 @@ export class SyncTargetAdapter implements TransportAdapter {
     const stored = standingChange(logged);
     const kept: JsonObject = {}; // the stored values of the fields hidden from it
     if (stored && stored.kind === "saved" && stored.record) {
-      if (!this.visible(model, stored.record, ctx) || (policy.write && !policy.write(model, stored.record, ctx))) {
+      if (!this.visible(model, stored.record, ctx) || !this.writable(model, stored.record, ctx)) {
         throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not writable by it.`);
       }
       for (const name of this.hidden(model, ctx) ?? []) if (stored.record[name] !== undefined) kept[name] = stored.record[name]!;
@@ -419,9 +439,9 @@ export class SyncTargetAdapter implements TransportAdapter {
     }
     // A removal is judged by the record it removes (above); one that removes nothing removes nothing.
     if (change.kind !== "saved" || !policy.write) return;
-    if (!policy.write(model, record!, ctx)) throw new PolicyError(`Write to "${model}" denied for the current context.`);
+    if (!this.writable(model, record!, ctx)) throw new PolicyError(`Write to "${model}" denied for the current context.`);
     const next = change.fieldVersions && standingChange([...logged, change]);
-    if (next && next.kind === "saved" && !policy.write(model, { ...kept, ...next.record }, ctx)) {
+    if (next && next.kind === "saved" && !this.writable(model, { ...kept, ...next.record }, ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context: with what the server has of it, record ${JSON.stringify(uuid)} is not writable by it.`);
     }
   }

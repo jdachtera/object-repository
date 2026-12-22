@@ -307,6 +307,49 @@ describe("sync review regressions", () => {
   });
 });
 
+// As over a PolicyBackend: until the window closes, the old field holds the value, and an older build writes that alone.
+describe.each([
+  ["InMemorySyncTarget", () => new InMemorySyncTarget()],
+  ["BackendSyncTarget", () => new BackendSyncTarget(new InMemoryBackend())]
+])("a policy while the fields it names are being renamed, on %s", (_name, make) => {
+  const renamed = () => {
+    const orm = new RepositoryManager();
+    const [old, former] = [text({ deprecatedSince: 2, mirrors: "owner" }), text({ deprecatedSince: 2, mirrors: "secret" })];
+    return orm.define({ name: "Note", properties: { owner: text(), user: old, text: text(), secret: text(), hash: former } });
+  };
+  const written = { owner: "alice", user: "alice", text: "t", secret: "hush", hash: "hush" };
+  const setup = async (mirrors?: ReadonlyMap<string, string>) => {
+    const target = make();
+    const { properties, mirrors: open } = renamed();
+    const adapter = new SyncTargetAdapter({ target, models: { repository: (model) => (model === "Note" ? { properties, mirrors: mirrors ?? open } : undefined) }, policy });
+    await target.push([change("n1", written, "v1")], alice);
+    const pulled = async (ctx: Context) => ((await adapter.handle({ method: "pull", params: {} }, ctx)) as unknown as { result: { changes: SyncChange[] } }).result.changes.map((c) => c.record);
+    return { target, adapter, pulled };
+  };
+
+  it("hides both halves of a hidden field, and takes neither from a client", async () => {
+    const { target, adapter, pulled } = await setup();
+    expect((await pulled(alice)).map((record) => Object.keys(record!).sort())).toEqual([["owner", "text", "user", "uuid"]]);
+    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice", hash: "mine" }, "v2")], alice))).toEqual(["FORBIDDEN"]);
+    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice", text: "new" }, "v3")], alice))).toEqual([]);
+    expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "new", secret: "hush", hash: "hush" });
+  });
+
+  it("goes by the half that holds the value, and once the window has closed by the new one", async () => {
+    const { target, adapter, pulled } = await setup();
+    await target.push([change("n1", { ...written, user: "bob" }, "v2")], alice); // an older build hands it on
+    expect((await pulled(alice)).map((record) => record!.user)).not.toContain("bob");
+    expect((await pulled(bob)).map((record) => record!.user)).toEqual(["bob"]);
+    expect(refusals(await push(adapter, [change("n1", { owner: "alice", user: "alice" }, "v3")], alice))).toEqual(["FORBIDDEN"]);
+    expect(refusals(await push(adapter, [change("n1", { owner: "bob", user: "bob", text: "mine" }, "v4")], bob))).toEqual([]);
+
+    const closed = await setup(new Map());
+    await closed.target.push([change("n1", { ...written, user: "bob" }, "v2")], alice);
+    expect(await closed.pulled(bob)).toEqual([]);
+    expect((await closed.pulled(alice)).at(-1)).not.toHaveProperty("hash");
+  });
+});
+
 describe("the fields a store keeps for itself (`__…`)", () => {
   const stored = { owner: "alice", text: "t", secret: "hush", __words_secret: ["", "hush"], __words_text: ["", "t"] };
   const words = (record: unknown) => Object.keys((record ?? {}) as JsonObject).filter((name) => name.startsWith("__"));
