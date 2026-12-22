@@ -1219,7 +1219,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * on and not given, and a `required` field still missing is refused — on insert only, as are invalid
    * `setOnInsert` values. Returns the resulting instance (re-read by `match`).
    *
-   * On a backend with an atomic upsert (SQLite, Mongo) this is one store operation, for scalar fields;
+   * On a backend with an atomic upsert (Mongo; a server, after the `handshake`) this is one store operation, for scalar fields;
    * elsewhere — or when the record it might insert would be refused, which only an insert can tell —
    * it is read-then-write. For racing writers there, make the key a `unique` field so the store
    * rejects a duplicate insert.
@@ -1330,7 +1330,6 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (error instanceof ValidationError) return null;
       throw error;
     }
-    // What a portable index keeps of a field set inside an embedded value needs the whole record.
     const setOps = Object.fromEntries(Object.entries(encodedSet).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
     const derivedOps = deriveOps(this.derived, setOps);
     for (const field of derivedTouched(this.derived, Object.keys(encodedSet))) {

@@ -124,17 +124,19 @@ export function withDerivedDirty(fields: readonly DerivedField[], dirty: readonl
 }
 
 /**
- * `ops` with an op for each derived field whose source they set to a given value or unset. For one they
- * compute in the store, or reach into, the record has to be read (`derivedTouched` without an op here).
+ * `ops` with an op for each derived field whose source they set to a given value or unset, itself or as part
+ * of the whole value it is in. For one they compute in the store, or reach into, the record has to be read
+ * (`derivedTouched` without an op here).
  */
 export function deriveOps(fields: readonly DerivedField[], ops: Record<string, PatchOp>): Record<string, PatchOp> {
   const touched = derivedTouched(fields, Object.keys(ops));
   if (!touched.length) return ops;
   const out = { ...ops };
   for (const field of touched) {
-    const op = ops[field.source];
-    if (op?.kind !== "set" && op?.kind !== "unset") continue;
-    const value = field.compute(op.kind === "set" ? { [field.source]: op.value as JsonValue } : {});
+    const [write, another] = Object.entries(ops).filter(([name]) => overlaps(field.source, name));
+    const [name, op] = write!;
+    if (another || !(field.source === name || field.source.startsWith(`${name}.`)) || (op.kind !== "set" && op.kind !== "unset")) continue;
+    const value = field.compute(op.kind === "set" ? { [name]: op.value as JsonValue } : {});
     out[field.name] = value === null ? { kind: "unset" } : { kind: "set", value };
   }
   return out;
