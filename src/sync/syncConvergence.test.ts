@@ -18,6 +18,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
 import { BackendSyncTarget, type SyncMerge } from "./BackendSyncTarget.js";
+import { byRecord, standingChange } from "./merge.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncBackend } from "./SyncBackend.js";
 import { MODES, type Mode } from "./replicas.testutil.js";
@@ -91,7 +92,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   let calm = false;
   const store = new InMemoryBackend();
   const target = new BackendSyncTarget(store, { compareAndSet: mode === "based", ...(mode === "based" && seed % 2 ? { merge } : {}) });
-  const wire = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, maxChanges: 1 + random(6), policy: { write: (_model, record) => record.tag !== "refused" } })));
+  // Under a read rule, here one that lets everything through, a pull answers the records as they stand.
+  const wire = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, maxChanges: 1 + random(6), policy: { ...(seed % 2 ? { read: () => null } : {}), write: (_model, record) => record.tag !== "refused" } })));
   /** Every change the server ever stored. */
   const log: SyncChange[] = [];
   target.subscribe((changes) => void log.push(...changes), ctx);
@@ -257,6 +259,10 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     const want = options.forget || mode === "based" ? states[3]! : expected(mode, log);
     expect(Object.fromEntries(states.map((s, i) => ["ABCF"[i], s])), where).toEqual({ A: want, B: want, C: want, F: want });
     for (const d of devices) expect(await d.local.query(plan("_outbox"), ctx), where).toEqual([]);
+    // What the server takes a record to be, where a policy asks, is what they hold.
+    const logged = byRecord(await target.standing(UUIDS.map((uuid) => ({ model: "Note", uuid })), ctx));
+    const standing = [...logged.values()].map((changes) => standingChange(changes)!).filter(({ kind }) => kind === "saved");
+    expect(Object.fromEntries(standing.map(({ uuid, record }) => [uuid, data(record)])), `the server, ${where}`).toEqual(want);
     return want;
   };
 

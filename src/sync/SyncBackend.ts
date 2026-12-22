@@ -32,10 +32,11 @@ import type { ConflictPolicy, SyncChange, SyncCursor, SyncPushResult, SyncReject
 import { generateUuid } from "../core/uuid.ts";
 import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
-import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
+import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HybridLogicalClock } from "./hlc.ts";
+import { applyChange, isData, isLive, isTombstone, lastWriteWins, received, revives, versionOf, versionsOf } from "./merge.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
@@ -108,12 +109,6 @@ type Rows = Map<string, JsonObject>;
 const isOwn = (entries: readonly OutboxEntry[] | undefined, version: string | undefined): boolean =>
   version !== undefined && (entries ?? []).some((entry) => entry.change.version === version);
 
-const isTombstone = (record: JsonObject | null | undefined): boolean => record?.[TOMBSTONE_FIELD] === true;
-/** Whether a stored field is the application's: not the uuid, nor what a layer below keeps for itself. */
-const isData = (name: string): boolean => name !== "uuid" && !RESERVED.has(name) && !isDerivedName(name);
-const versionOf = (record: JsonObject | undefined): string | undefined =>
-  typeof record?.[VERSION_FIELD] === "string" ? record[VERSION_FIELD] : undefined;
-
 /** Records asked for in one `uuid IN (…)`. */
 const READ_CHUNK = 500;
 
@@ -137,10 +132,6 @@ export class SyncSchemaError extends ObjectRepositoryError {
     this.name = "SyncSchemaError";
   }
 }
-
-/** Last-write-wins by HLC version — the default conflict policy (ARCHITECTURE.md §9). */
-export const lastWriteWins: ConflictPolicy = (local, remote) =>
-  remote.version > local.version ? remote : local;
 
 /** Changes per push request: under `SyncTargetAdapter`'s default `maxPush` (1,000). */
 const PUSH_CHUNK = 500;
@@ -1202,24 +1193,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const key = keyOf(model, uuid);
     const local = rows.get(key);
 
-    // Field-level merge: when both sides carry per-field versions and neither is a tombstone, keep the
-    // higher-versioned value per field, so concurrent edits to different fields both survive. A missing
-    // side (new record), a tombstone, or a non-field-level peer falls through to whole-record LWW.
-    const byField = this.fieldLevel && incoming.kind === "saved" && incoming.record && incoming.fieldVersions;
-    if (byField && isLive(local) && local![FIELD_VERSIONS_FIELD]) {
-      const merged = mergeByField(local!, incoming);
-      if (merged) this.replace(model, uuid, merged, rows, ctx);
-      return merged !== null; // null: identical to local, nothing to apply
-    }
-
-    if (local) {
-      const localChange: SyncChange = { model, uuid, kind: "saved", record: local, version: versionOf(local) ?? "" };
-      if (this.conflict(localChange, incoming) !== incoming) return false; // local wins
-    }
-    // A versionless removal of an older peer carries no record: a hard delete. All others are stored with their
-    // version, so future conflicts compare correctly.
-    if (!incoming.record && incoming.kind !== "removed") return false;
-    const next = incoming.record ? received(incoming) : null;
+    const next = applyChange(local, incoming, this.fieldLevel, this.conflict);
+    if (next === undefined) return false;
     this.replace(model, uuid, next, rows, ctx);
 
     const own = entries?.some((entry) => entry.insert) ? latestOf(entries) : undefined;
@@ -1227,10 +1202,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // The removal of an earlier record of this uuid, unknown when the one here was created: that one stays.
       const record = Object.fromEntries(Object.entries(own.record!).filter(([name]) => !RESERVED.has(name)));
       this.apply({ kind: "save", model, record: this.withDerived(model, record), ctx }, rows);
-    } else if (this.fieldLevel && isLive(next) && isTombstone(local)) {
-      // An edit made without knowing of the removal here, and later than it, brings the record back. Its
-      // fields may have newer values in changes from before the removal: those are in the server's log.
-      this.startOver ||= (versionsOf(next!)[TOMBSTONE_FIELD] ?? "") < (versionOf(local!) ?? "");
+    } else {
+      this.startOver ||= this.fieldLevel && revives(local, next); // those from before the removal are in the server's log
     }
     return true;
   }
@@ -1242,8 +1215,6 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return { ...plan, where: where.serialize() };
   }
 }
-
-const isLive = (record: JsonObject | null | undefined): boolean => record != null && !isTombstone(record);
 
 const latestOf = (entries: readonly OutboxEntry[]): SyncChange =>
   entries.map((entry) => entry.change).reduce((a, b) => (b.version > a.version ? b : a));
@@ -1272,15 +1243,6 @@ function stamped(model: string, record: JsonObject, at: string, fieldVersions?: 
   const version = Object.values(fieldVersions ?? {}).reduce((a, b) => (b > a ? b : a), at);
   const change: SyncChange = { model, uuid: String(record.uuid), kind: "saved", version, ...(fieldVersions ? { fieldVersions } : {}) };
   return { ...change, record: { ...record, [VERSION_FIELD]: version, ...(fieldVersions ? { [FIELD_VERSIONS_FIELD]: fieldVersions } : {}) } };
-}
-
-/** A received change's record as it is stored: under the change's version, and without another store's `__` fields. */
-function received(change: SyncChange): JsonObject {
-  return {
-    ...withoutDerived(change.record!),
-    [VERSION_FIELD]: change.version,
-    ...(change.fieldVersions ? { [FIELD_VERSIONS_FIELD]: change.fieldVersions } : {})
-  };
 }
 
 /** Bring a queued record (and its field versions) to the shape after `op`, in place. */
@@ -1323,53 +1285,4 @@ function reshape(op: MigrationOp, record: JsonObject | undefined, versions: Reco
       break;
   }
   return touched ? "changed" : "same";
-}
-
-/** The field versions a record is stored with; none if it has none. */
-function versionsOf(record: JsonObject): Record<string, string> {
-  const stored = record[FIELD_VERSIONS_FIELD];
-  return stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, string>) : {};
-}
-
-/**
- * Merge a received change into a record field-by-field: for every data field on either side, keep the value
- * from whichever side has the higher per-field HLC version (deterministic — HLC strings embed a nodeId,
- * so every replica picks the same winner). Reserved fields are recomputed (`_version` = the highest of both
- * sides, merged `_fieldVersions`). A record made again after its removal has that removal's version among its
- * field versions, under a name no field has: a field from before it is gone, whichever order the changes
- * arrive in. Returns the merged record, or `null` when it is identical to `local` (nothing to apply — avoids a
- * redundant write and re-sync).
- */
-function mergeByField(local: JsonObject, change: SyncChange): JsonObject | null {
-  const incoming = change.record!;
-  const localFv = versionsOf(local);
-  const incomingFv = change.fieldVersions!;
-  const merged: JsonObject = { uuid: local.uuid! };
-  const mergedFv: Record<string, string> = {};
-  // A field neither record holds any more counts by its version: older changes must not bring it back.
-  const fields = new Set([local, incoming, localFv, incomingFv].flatMap((side) => Object.keys(side)).filter(isData));
-  const localRemoval = localFv[TOMBSTONE_FIELD] ?? "";
-  const incomingRemoval = incomingFv[TOMBSTONE_FIELD] ?? "";
-  const localVersion = versionOf(local) ?? "";
-  // A change that sets no field still counts against a removal.
-  let changedFromLocal = incomingRemoval > localRemoval || change.version > localVersion;
-  if (localRemoval || incomingRemoval) mergedFv[TOMBSTONE_FIELD] = incomingRemoval > localRemoval ? incomingRemoval : localRemoval;
-  for (const field of fields) {
-    const lv = localFv[field] ?? "";
-    const iv = incomingFv[field] ?? "";
-    if (iv < localRemoval && lv < incomingRemoval) continue; // gone on both sides
-    const takeIncoming = lv < incomingRemoval || (iv > lv && !(iv < localRemoval));
-    if (takeIncoming) {
-      if (field in incoming) merged[field] = incoming[field]!;
-      changedFromLocal = true;
-    } else if (field in local) {
-      merged[field] = local[field]!;
-    }
-    const winnerV = takeIncoming ? iv : lv;
-    if (winnerV) mergedFv[field] = winnerV;
-  }
-  if (!changedFromLocal) return null; // local already dominates every field
-  merged[FIELD_VERSIONS_FIELD] = mergedFv;
-  merged[VERSION_FIELD] = change.version > localVersion ? change.version : localVersion;
-  return merged;
 }

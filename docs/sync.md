@@ -211,6 +211,11 @@ through the same instance by itself. On Cloudflare, see
   hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
   are dropped in both directions. A record that stops matching the read filter (its owner changed) stays
   on the clients that already had it.
+- **Auth, field by field.** A `fieldLevel` change carries its device's values of the fields it didn't set, so the
+  latest change isn't what the record is. The policy judges the record that all the log's changes of it come to:
+  a pull answers with that record, once, rather than with its changes; a push must be allowed to write it as it
+  stands and as the push leaves it (and pass as it was sent); a notice goes to those who may read it. The server
+  reads those changes from its log for each pull and push, so run `compact()` where records are edited often.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
   servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at

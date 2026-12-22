@@ -11,6 +11,7 @@ import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend, SchemaAwareBackend } from "../core/Backend.js";
+import type { SyncChange, SyncPullResult } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
@@ -72,6 +73,38 @@ onEveryEngine(engines, "the server's log forgets removals, and tells who missed 
     compacted,
     log: (await target.pull(null, ctx)).changes.map((change) => [change.uuid, change.kind]),
     resets: [await reset(null), await reset(null, ""), await reset("3"), await reset(null, "3"), await reset(cursor), await reset((await target.pull(null, ctx)).cursor)]
+  };
+});
+
+onEveryEngine(engines, "the server's log tells what a record synced field by field stands at", async (store) => {
+  const target = new BackendSyncTarget(store, { changelogModel: "sb_changes" });
+  const v = (n: number) => `${String(n).padStart(15, "0")}:000000:A`;
+  const put = (uuid: string, record: JsonObject, versions: Record<string, number>) => {
+    const fieldVersions = Object.fromEntries(Object.entries(versions).map(([field, n]) => [field, v(n)]));
+    return target.push([{ model, uuid, kind: "saved", version: v(Math.max(...Object.values(versions))), record: { uuid, ...record }, fieldVersions }], ctx);
+  };
+  await put("n1", { title: "t1", body: "b1" }, { title: 1, body: 1 });
+  await put("n2", { title: "t1" }, { title: 1 });
+  await put("n1", { title: "t6", body: "b1" }, { title: 6, body: 1 });
+  await target.push([{ model, uuid: "n3", kind: "saved", version: v(3), record: { uuid: "n3", title: "whole" } }], ctx);
+  await target.push([{ model, uuid: "n2", kind: "removed", version: v(4), record: { uuid: "n2", _deleted: true, _version: v(4) } }], ctx);
+  await put("n1", { title: "t1", body: "b5" }, { title: 1, body: 5 }); // made before, stored after
+  const shown = (changes: readonly SyncChange[]) => changes.map(({ uuid, kind, version, record, fieldVersions }) => [uuid, kind, version, record?.title ?? null, record?.body ?? null, fieldVersions ?? null]);
+  const pages: unknown[] = [];
+  for (let cursor: string | null = null; ; ) {
+    const page: SyncPullResult = await target.pull(cursor, ctx, { limit: 2, merged: true });
+    pages.push(shown(page.changes));
+    cursor = page.cursor;
+    if (!page.hasMore) break;
+  }
+  // Its three changes come as one, where the last of them does.
+  const n1 = ["n1", "saved", v(6), "t6", "b5", { title: v(6), body: v(5) }];
+  expect((pages.flat() as unknown[][]).filter(([uuid]) => uuid === "n1")).toEqual([n1]);
+  return {
+    standing: shown(await target.standing(["n1", "n2", "n3", "n4"].map((uuid) => ({ model, uuid })), ctx)).sort(),
+    pages,
+    whole: shown((await target.pull(null, ctx, { merged: true })).changes),
+    asPushed: shown((await target.pull(null, ctx)).changes)
   };
 });
 

@@ -20,6 +20,7 @@ import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcMadeAt, hlcPast } from "./hlc.ts";
+import { byRecord, recordKey, standingChange } from "./merge.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
 export interface SyncMergeInput {
@@ -283,9 +284,11 @@ export class BackendSyncTarget implements SyncTarget {
     // nothing doesn't know of starting over.)
     const before = cursor ? at : options?.holds === undefined ? null : readCursor(options.holds);
     const reset = before && forgotten > Math.max(before.seq, before.forgotten) ? { reset: true } : {};
+    const answered = async (rows: ChangeRow[], hasMore: boolean, next: Cursor): Promise<SyncChange[]> =>
+      options?.merged ? this.mergedPage(rows, hasMore ? next.seq : null, inScope) : rows.map(toChange);
     if (!at.first) {
       const { rows, hasMore, next } = await this.page(at, limit, inScope, ctx);
-      return { changes: rows.map(toChange), cursor: writeCursor(next), ...(hasMore ? { hasMore } : {}), ...reset };
+      return { changes: await answered(rows, hasMore, next), cursor: writeCursor(next), ...(hasMore ? { hasMore } : {}), ...reset };
     }
     const current: ChangeRow[] = [];
     let span = limit ?? SPAN;
@@ -294,9 +297,9 @@ export class BackendSyncTarget implements SyncTarget {
       const { rows, hasMore, next } = await this.currentIn(at, span, room, inScope, ctx);
       current.push(...rows);
       at = next;
-      if (!hasMore) return { changes: current.map(toChange), cursor: writeCursor({ ...at, first: false }), ...reset };
+      if (!hasMore) return { changes: await answered(current, hasMore, at), cursor: writeCursor({ ...at, first: false }), ...reset };
       if (limit !== undefined && (current.length >= limit || spans === MAX_SPANS)) {
-        return { changes: current.map(toChange), cursor: writeCursor(at), hasMore, ...reset };
+        return { changes: await answered(current, hasMore, at), cursor: writeCursor(at), hasMore, ...reset };
       }
       if (rows.length < span / 2) span = Math.min(span * 4, Math.max(span, MAX_SPAN));
     }
@@ -375,6 +378,46 @@ export class BackendSyncTarget implements SyncTarget {
     if (settled < Math.min(top, from + span)) numbers.push(...(await read(span === Infinity ? gt("seq", settled) : and(gt("seq", settled), lte("seq", from + span)))));
     if (waiting.length) numbers.push(...(await read(inList("seq", waiting.map((gap) => gap.seq)))));
     return { top, numbers: numbers.map(Number), settled };
+  }
+
+  /**
+   * A page's changes, the last field-level one of each record as the record stands by all the log has of it
+   * (`SyncPullOptions.merged`). One that another past the page's end (`end`, where more follows) comes after is left
+   * to that one: a first pull would otherwise read a record's whole history again with each page that has some of it.
+   */
+  private async mergedPage(rows: readonly ChangeRow[], end: number | null, inScope: Scope): Promise<SyncChange[]> {
+    const changes = rows.map(toChange);
+    const last = new Map<string, SyncChange>();
+    for (const change of changes) if (change.fieldVersions) last.set(recordKey(change), change);
+    if (last.size && end !== null) {
+      const log = this.changes as unknown as Repository<{ srcUuid: ReturnType<typeof text> }>;
+      for (const [model, named] of batches([...last.values()], inScope)) {
+        const later = await log.all().filter(and(named, gt("seq", end), neq("fieldVersions", NO_VERSIONS))).groupBy("srcUuid", (a) => ({ changes: a.count() }));
+        for (const { key } of later) last.delete(recordKey({ model, uuid: String(key) }));
+      }
+    }
+    const logged = byRecord((await this.rowsOf([...last.values()])).map(toChange));
+    return changes.flatMap((change) => {
+      if (!change.fieldVersions) return [change];
+      const standing = last.get(recordKey(change)) === change ? standingChange(logged.get(recordKey(change)) ?? []) : null;
+      return standing ? [standing] : [];
+    });
+  }
+
+  async standing(records: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, _ctx: Context): Promise<SyncChange[]> {
+    await this.ensureReady();
+    const whole: SyncChange[] = [];
+    const byField: SyncChange[] = [];
+    // A removal counts as one too: an edit that beats it brings back what the record was before it.
+    for (const row of (await this.latestRows(records)).values()) (row.fieldVersions || row.kind === "removed" ? byField : whole).push(toChange(row));
+    return [...whole, ...(await this.rowsOf(byField)).map(toChange)];
+  }
+
+  /** All the log has of the records `changes` name, in its order. */
+  private async rowsOf(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>): Promise<ChangeRow[]> {
+    const rows: ChangeRow[] = [];
+    for (const [, named] of batches(changes, null)) rows.push(...((await this.changes.all().filter(named).list()) as unknown as ChangeRow[]));
+    return rows.sort((a, b) => a.seq - b.seq);
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
@@ -850,7 +893,7 @@ export class BackendSyncTarget implements SyncTarget {
    * `model\0uuid`: one read per model and 500 records (the newest row per record, cut in the store where
    * it can).
    */
-  private async latestRows(changes: readonly SyncChange[], inScope: Scope = null): Promise<Map<string, ChangeRow>> {
+  private async latestRows(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, inScope: Scope = null): Promise<Map<string, ChangeRow>> {
     const out = new Map<string, ChangeRow>();
     for (const [model, named] of batches(changes, inScope)) {
       const rows = (await this.changes

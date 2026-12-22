@@ -2,7 +2,8 @@
  * Offline-first sync (ARCHITECTURE.md §9): a composite backend that delegates to a local store and
  * reconciles with a remote `SyncTarget`, ordering concurrent edits with a hybrid logical clock.
  */
-export { SyncBackend, SyncSchemaError, lastWriteWins } from "./SyncBackend.ts";
+export { SyncBackend, SyncSchemaError } from "./SyncBackend.ts";
+export { lastWriteWins } from "./merge.ts";
 export type { SyncBackendOptions, SyncConflict, SyncWatchOptions } from "./SyncBackend.ts";
 export { InMemorySyncTarget } from "./InMemorySyncTarget.ts";
 export { BackendSyncTarget } from "./BackendSyncTarget.ts";
