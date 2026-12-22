@@ -308,7 +308,7 @@ export class RepositoryManager {
     const typed = properties as P;
     assertNoReservedNames(config.name, typed);
     assertMirrorsAreSound(config.name, typed);
-    indexSpecs(typed, config.indexes); // refuses a declaration it can't build, here rather than when it registers
+    namedIndexes(typed, config.indexes); // refuses two of one name
     const repository = new Repository<P>(
       config.name,
       typed,
@@ -1046,9 +1046,10 @@ function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
 
 /**
  * Index specs from per-scalar `index`/`unique` hints plus the model-level `indexes` declarations. Two that
- * share a name are one index declared twice, or refused: a store would build the first and skip the other.
+ * share a name are one index declared twice (in full, or by the hint and then in detail), or refused: a store
+ * would build the first and skip the other.
  */
-function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
+function namedIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
   const specs: IndexSpec[] = [];
   for (const name of Object.keys(properties)) {
     const property = properties[name] as AnyProperty;
@@ -1058,13 +1059,6 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
   }
   for (const decl of declared ?? []) {
     const fields: IndexField[] = decl.fields.map((f) => (typeof f === "string" ? { path: f } : f));
-    for (const field of fields) {
-      if (!field.caseInsensitive) continue;
-      const property = properties[field.path] as AnyProperty | undefined;
-      if (property?.kind !== "scalar" || property.type !== "text") {
-        throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
-      }
-    }
     const vector = vectorIndex(properties, decl, fields);
     if (decl.portable && !decl.text) throw new Error(`Index over "${fields.map((f) => f.path).join(", ")}": portable belongs to a text index (a vector index takes vector: { portable: "compact" }).`);
     specs.push({
@@ -1081,16 +1075,33 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
   }
+  const hinted = specs.length - (declared?.length ?? 0);
   const byName = new Map<string, IndexSpec>();
   const definition = (spec: IndexSpec) => JSON.stringify(spec, (_key, value: unknown) => (value === false ? undefined : value));
-  for (const spec of specs) {
+  specs.forEach((spec) => {
     const same = byName.get(spec.name);
-    if (same && definition(same) !== definition(spec)) {
-      throw new Error(`Two different indexes are named "${spec.name}", over "${same.fields.map((f) => f.path).join(", ")}" and "${spec.fields.map((f) => f.path).join(", ")}": give one of them a \`name\` of its own.`);
+    const path = (index: IndexSpec) => index.fields.map((f) => f.path).join(", ");
+    // A property's own `index: true` says less than a declaration of that index, which takes its place.
+    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector;
+    if (same && !refined && definition(same) !== definition(spec)) {
+      throw new Error(`Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`);
     }
-    if (!same) byName.set(spec.name, spec);
-  }
+    if (!same || refined) byName.set(spec.name, refined && same.unique ? { ...spec, unique: true } : spec);
+  });
   return [...byName.values()];
+}
+
+/** The model's indexes as a store is told them (`namedIndexes`), their fields checked. */
+function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
+  const specs = namedIndexes(properties, declared);
+  for (const field of specs.flatMap((spec) => spec.fields)) {
+    if (!field.caseInsensitive) continue;
+    const property = properties[field.path] as AnyProperty | undefined;
+    if (property?.kind !== "scalar" || property.type !== "text") {
+      throw new Error(`Index field "${field.path}" is caseInsensitive: it must be a top-level text() property.`);
+    }
+  }
+  return specs;
 }
 
 /** The indexes a repository itself acts on: what `search` and `nearest` go through, and what they keep. */

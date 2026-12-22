@@ -1,10 +1,11 @@
 /** Each index of a model has a name of its own: two that shared one would be built as the first alone. */
 import { describe, expect, it } from "vitest";
-import { useEngines } from "../testing/engines.testutil.js";
+import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
 import { integer, text, vector } from "../properties/factories.js";
 import { gt } from "../expressions/index.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
@@ -45,6 +46,14 @@ describe("index names", () => {
     ] as IndexDecl[][]) {
       expect(() => define(indexes)).toThrow(/Two different indexes are named "\w+"/);
     }
+  });
+
+  onEveryEngine(engines, "of a property's `index: true` may name the index declared in detail, which is the one built", async (backend) => {
+    const { docs } = define([{ name: "title", fields: ["title"], unique: true }], backend);
+    expect(docs.indexes).toEqual([]); // (the repository itself acts on search indexes only)
+    await docs.create({ uuid: "a", title: "same" });
+    await expect(docs.create({ uuid: "b", title: "same" })).rejects.toBeInstanceOf(UniqueConstraintError);
+    return docs.all().count();
   });
 
   it("may be declared twice for the same index, which is one", () => {
