@@ -12,7 +12,7 @@
  */
 import { withDerivedFields } from "../repository/derived.ts";
 import type { Backend, FieldSpec, IndexSpec, TransactionalBackend } from "../core/Backend.ts";
-import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
+import { isMigrationLowering, isMigrationObserving, isModelProbing, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
@@ -30,6 +30,7 @@ import {
   type SchemaState
 } from "./journal.ts";
 import { downOps, withFills } from "./ops.ts";
+import { everything, pageByUuid } from "./paging.ts";
 import {
   decodeRollback,
   destroysInWholePass,
@@ -37,6 +38,8 @@ import {
   encodeResume,
   encodeRollback,
   evaluateMigrations,
+  SETTLED,
+  type EvaluateOptions,
   type MigrationDecision,
   type ResumePoint
 } from "./evaluate.ts";
@@ -93,8 +96,8 @@ export async function runMigrations(
   const models = { ...(options.models ?? {}) }; // followed as ops run; the caller's copy is untouched
   // The backend itself (a sync layer over the store) hears about each phase applied to the store.
   const observer = backend !== store && isMigrationObserving(backend) ? backend : undefined;
-  return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
-    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, registered, built: new Set(), observer })
+  return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
+    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, ...registrations, observer })
   );
 }
 
@@ -127,7 +130,7 @@ async function withLease<T>(
   ctx: Context,
   now: () => number,
   options: RunnerOptions,
-  body: (lease: Lease | null, registered: Set<string>) => Promise<T>
+  body: (lease: Lease | null, registrations: Registrations) => Promise<T>
 ): Promise<T> {
   const lease = options.skipLock ? null : await acquireLock(backend, ctx, now, options.lockOwner ?? generateUuid());
   if (!options.skipLock && !lease) {
@@ -137,11 +140,11 @@ async function withLease<T>(
   }
 
   let failed = false;
-  const registered = new Set<string>();
+  const registrations: Registrations = { registered: new Set(), built: new Set(), withheld: new Set() };
   // Renewed on a timer as well as between pages: one long statement must not let the lease lapse.
   const stopKeepAlive = lease?.keepAlive() ?? (() => {});
   try {
-    return await body(lease, registered);
+    return await body(lease, registrations);
   } catch (error) {
     failed = true;
     backend.discardPending?.();
@@ -150,7 +153,7 @@ async function withLease<T>(
     // On a transactional store `registered` holds only what committed phases registered: a failed
     // phase's registration was made in its rolled-back scope and never reached this backend, and
     // re-registering it here would re-provision the very columns the rollback just removed.
-    await restoreRegistrations(backend, registered, options, failed);
+    await restoreRegistrations(backend, registrations, options, failed);
     stopKeepAlive();
     try {
       await lease?.release();
@@ -182,9 +185,11 @@ async function applyAll(
     state.minSupportedSchemaVersion,
     options.applyContracts ?? false,
     options.models,
-    isColumnar(backend)
+    isColumnar(backend),
+    evaluateOptions(backend, state.stored, options)
   );
   if (blockers.length) throw new MigrationBlockedError(blockers);
+  for (const index of uniqueIndexesOf(decisions.flatMap(({ owed, contract }) => (contract === "settled" ? [] : owed)))) options.withheld.add(index);
 
   const report: MigrationReport = {
     applied: [],
@@ -253,6 +258,11 @@ async function applyAll(
         report.contracted.push(migration.name);
         if (!report.applied.includes(migration.name)) report.applied.push(migration.name);
         break;
+      case "settled":
+        await options.lease?.renew(true);
+        await journal.write(row(migration, "contract", "applied", [], bodyHash, now(), SETTLED));
+        (report.settled ??= []).push(decision.outstanding!);
+        break;
     }
   }
 
@@ -272,6 +282,26 @@ async function applyAll(
   return report;
 }
 
+/** What the pre-flight needs of the options and the store: the same for a run and its plan. */
+export function evaluateOptions(backend: Backend, stored: SchemaState | null, options: RunnerOptions): EvaluateOptions {
+  return {
+    settle: options.settleContracts ?? [],
+    ...(stored ? {} : { unused: (models: string[]) => holdsNothing(backend, models, options.ctx ?? SYSTEM_CONTEXT) })
+  };
+}
+
+async function holdsNothing(backend: Backend, models: string[], ctx: Context): Promise<boolean> {
+  for (const model of models) {
+    if (isModelProbing(backend) && !(await backend.hasModel(model))) continue;
+    try {
+      for await (const page of pageByUuid(backend, model, everything(), 1, ctx, null, ["uuid"])) if (page.rows.length) return false;
+    } catch {
+      return false; // a table by that name which isn't the library's: not to be called empty
+    }
+  }
+  return true;
+}
+
 /** Revert the most recently applied migrations that declare a `down`. */
 export async function rollbackMigrations(
   backend: Backend,
@@ -288,8 +318,8 @@ export async function rollbackMigrations(
   // A rollback rewrites the store exactly as a run does, so it takes the same lease: a rollback racing
   // a deploy's migrate would otherwise interleave with it.
   const models = { ...(options.models ?? {}) };
-  return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
-    rollbackAll(store, migrations, count, { ...options, models, ctx, now, journal, lease, registered, built: new Set() })
+  return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
+    rollbackAll(store, migrations, count, { ...options, models, ctx, now, journal, lease, ...registrations })
   );
 }
 
@@ -321,13 +351,19 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
   }
   if (blockers.length) throw new MigrationBlockedError(blockers);
 
-  for (const target of targets) {
+  // What each `down` leaves still to run, as in a run: those after it, and the contracts other migrations owe.
+  // (One that throws does so again in its turn, once the ones before it are reverted.)
+  const downs = await Promise.all(targets.map((target) => downOps(byName.get(target.name)!).catch(() => [])));
+  const owed = rows.filter((row) => row.phase === "contract" && row.status === "pending").flatMap((row) => row.ops);
+  for (const index of uniqueIndexesOf(owed)) options.withheld.add(index);
+  for (const [index, target] of targets.entries()) {
     const migration = byName.get(target.name)!;
-    const ops = withFills(await downOps(migration), "expand", [], options.models ?? {}, isColumnar(backend));
+    const later = [...downs.slice(index + 1).flat(), ...owed];
+    const ops = withFills(await downOps(migration), "expand", later, options.models ?? {}, isColumnar(backend));
     // The resume point lives on the expand row being undone, so an interrupted rollback continues where
     // it stopped instead of reverting reverted pages again — and a run meanwhile refuses to treat the
     // half-reverted migration as applied.
-    await runPhase(backend, migration, ops, "expand", options, {
+    await runPhase(backend, migration, ops, "expand", { ...options, later }, {
       resume: decodeRollback(target.cursor),
       progress: (point) => ({ ...target, cursor: encodeRollback(point) }),
       done: () => [],
@@ -360,6 +396,10 @@ function rollbackRefusal(
     // copy the new build's stale mirror over what older builds have been writing.
     return `${name} is mid-window — its contract hasn't run, and the legacy field still holds the authoritative values. Roll forward instead, or release the contract first.`;
   }
+  if (contract?.cursor === SETTLED) {
+    // For a rename that means the same; and `down` was written to undo steps that never ran.
+    return `${name} had its contract given up (settleContracts), so its \`down\` would undo steps that never ran. Roll forward instead.`;
+  }
   // If what ran destroyed data, `down` can restore the schema but not the values: it would hand back
   // an empty column. (A rename's drop is exempt — its values live on under the new name.)
   if (rows.some((row) => row.name === expand.name && row.status === "applied" && destroysData(row.ops))) {
@@ -368,15 +408,25 @@ function rollbackRefusal(
   return null;
 }
 
+/** What a run did to the store's registrations, for `restoreRegistrations`. Indexes are named `model\0name`. */
+interface Registrations {
+  /** The models a pass registered with a reduced index set. */
+  registered: Set<string>;
+  /** Unique indexes an op of this run has built: see `ExecuteOptions.built`. */
+  built: Set<string>;
+  /** Unique indexes a contract owes, which are that contract's to build (`WindowState.isWithheld`). */
+  withheld: Set<string>;
+}
+
+const uniqueIndexesOf = (ops: MigrationOp[]): string[] =>
+  ops.flatMap((op) => (op.kind === "addIndex" && op.index.unique ? [`${op.model}\0${op.index.name}`] : []));
+
 /** The runner's options once resolved, plus the lease it holds. */
-type Running = RunnerOptions & {
+type Running = RunnerOptions & Registrations & {
   ctx: Context;
   now: () => number;
   journal: MigrationJournal;
   lease: Lease | null;
-  registered: Set<string>;
-  /** Unique indexes an op of this run has built (`model\0name`): see `ExecuteOptions.built`. */
-  built: Set<string>;
   /** The ops of the phases still to run after this one (`MigrationDecision.later`). */
   later?: readonly MigrationOp[];
   /** Told of each phase once it is applied (`MigrationObservingBackend`). */
@@ -385,16 +435,19 @@ type Running = RunnerOptions & {
 
 /**
  * Give every model a pass registered with a reduced index set its full registration back, so the
- * store enforces its unique constraints again. A unique index that can't be built yet — its de-dupe
- * contract hasn't been released — is left as `define()` would leave it; the run's outcome stands.
+ * store enforces its unique constraints again. As when a build is provisioned, a unique index its contract
+ * still owes is left out: an older build may write what it would refuse, and one that can't be built over
+ * the duplicates it is waiting for would leave this process without the model. The run's outcome stands
+ * whatever comes of it.
  *
  * After a failed run the store stands part-way, short of the layout the run was heading for. Only the
  * fields it already has a column for are registered then: provisioning the rest would create a column
  * a step that hasn't run yet is meant to create (a rename's target), and the retry would find it there
  * and take a different path than the uninterrupted run.
  */
-async function restoreRegistrations(backend: Backend, registered: Set<string>, options: RunnerOptions, failed = false): Promise<void> {
+async function restoreRegistrations(backend: Backend, registrations: Registrations, options: RunnerOptions, failed = false): Promise<void> {
   if (!isSchemaAware(backend)) return;
+  const { registered, built, withheld } = registrations;
   for (const model of registered) {
     const schema = options.models?.[model];
     if (!schema) continue;
@@ -406,7 +459,8 @@ async function restoreRegistrations(backend: Backend, registered: Set<string>, o
         const present = new Set(live.map((field) => field.name));
         fields = fields.filter((field) => present.has(field.name));
       }
-      await backend.registerModel(model, schema.indexes, fields);
+      const waits = ({ name }: IndexSpec) => withheld.has(`${model}\0${name}`) && !built.has(`${model}\0${name}`);
+      await backend.registerModel(model, schema.indexes.filter((index) => !(index.unique && waits(index))), fields);
     } catch {
       // see above
     }
@@ -457,11 +511,12 @@ async function runPhase(
     // phase commits on its own, so an earlier phase's registration stands even when a later one fails,
     // and must still be restored when the run ends.
     const registered = new Set<string>();
+    const built = new Set(options.built);
     const layouts = options.models ? { ...options.models } : undefined;
     let journalled = false;
     try {
       await backend.transaction(async (tx) => {
-        await executeOps(tx, migration, ops, phase, { ...options, registered }, null, {
+        await executeOps(tx, migration, ops, phase, { ...options, registered, built }, null, {
           heartbeat: async () => lease?.renew(false, tx)
         });
         const scoped = journal.within?.(tx);
@@ -478,6 +533,7 @@ async function runPhase(
       throw error;
     }
     for (const model of registered) options.registered.add(model);
+    for (const index of built) options.built.add(index);
     if (!journalled) await settle(journal, record);
     return;
   }
@@ -610,8 +666,7 @@ async function executeOps(
       ...("model" in op
         ? {
             typesAfter: typesAfter(options, ops, index, op.model),
-            indexesNow: indexesNow(options, ops, index, op.model),
-            addedLater: fieldsAdded(options.later ?? [], op.model)
+            indexesNow: indexesNow(options, ops, index, op.model)
           }
         : {}),
       ...(beforePage ? { beforePage } : {}),
@@ -652,37 +707,44 @@ async function executeOps(
   }
 }
 
+/** What is still to run after `ops[index]`: the rest of its phase, then every later phase of the run. */
+const remaining = (options: Running, ops: MigrationOp[], index: number): MigrationOp[] => [...ops.slice(index + 1), ...(options.later ?? [])];
+
 /**
- * `model`'s field types right after `ops[index]`: the run's layout (the shape once the remaining ops
- * have run) with every later op of the phase undone, back to front. A field a later step renames away
- * gets the type it has now, and one a later step retypes its current type, rather than being read as
- * whatever the catalog says (plain text, for every text-backed type) or as its later type.
+ * `model`'s field types right after `ops[index]`: the run's layout (the shape once every remaining op has
+ * run, those of the migrations after this one too) with each remaining op undone, back to front. A field a
+ * later step renames away gets the type it has now, and one a later step retypes its current type, rather
+ * than being read as whatever the catalog says (plain text, for every text-backed type) or as its later type.
  */
 function typesAfter(options: Running, ops: MigrationOp[], index: number, model: string): Map<string, string> {
   const types = new Map((options.models?.[model]?.fields ?? []).map((field) => [field.name, field.type as string]));
-  for (let later = ops.length - 1; later > index; later--) {
-    const op = ops[later]!;
+  const ahead = remaining(options, ops, index);
+  const inPhase = ops.length - index - 1;
+  let created = false;
+  for (let at = ahead.length - 1; at >= 0; at--) {
+    const op = ahead[at]!;
     if (!("model" in op) || op.model !== model) continue;
     if (op.kind === "renameField") {
       types.delete(op.to);
       types.set(op.from, op.type);
     } else if (op.kind === "retypeField" && op.from !== undefined) {
       types.set(op.field, op.from);
-    } else if (op.kind === "addField" || op.kind === "dropField") {
-      types.delete(op.field); // added later: not there yet; dropped later: its type isn't known here
+    } else if (op.kind === "copyField") {
+      // The only thing to say what a field dropped after the copy holds.
+      if (op.fromType !== undefined && !types.has(op.from)) types.set(op.from, op.fromType);
+      if (!types.has(op.to)) types.set(op.to, op.type);
+    } else if (op.kind === "addField") {
+      types.delete(op.field); // not there yet, or there from before a drop, in a type not known here
+    } else if (op.kind === "dropField" && at < inPhase) {
+      types.delete(op.field); // its type isn't known here
+      // (A later phase's drop leaves it: a window's legacy field is declared until its contract runs.)
+    } else if (op.kind === "createModel") {
+      created = true;
+    } else if (op.kind === "dropModel" && created) {
+      types.clear(); // the layout is that of the model created in its place
     }
   }
   return types;
-}
-
-/** The fields of `model` that `ops` add. */
-function fieldsAdded(ops: readonly MigrationOp[], model: string): Set<string> {
-  const added = new Set<string>();
-  for (const op of ops) {
-    if (op.kind === "addField" && op.model === model) added.add(op.field);
-    if (op.kind === "renameField" && op.model === model) added.add(op.to);
-  }
-  return added;
 }
 
 /**
@@ -695,7 +757,7 @@ function fieldsAdded(ops: readonly MigrationOp[], model: string): Set<string> {
  */
 function indexesNow(options: Running, ops: MigrationOp[], index: number, model: string): IndexSpec[] {
   const later = new Set<string>();
-  for (const op of [...ops.slice(index + 1), ...(options.later ?? [])]) {
+  for (const op of remaining(options, ops, index)) {
     if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
     if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
   }

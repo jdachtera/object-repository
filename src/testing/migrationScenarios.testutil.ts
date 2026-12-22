@@ -101,15 +101,23 @@ export type Step = (m: MigrationBuilder) => void;
 
 export interface Plan {
   steps: Step[];
-  /** The steps undoing `steps`, in the order a rollback runs them; `null` when one can't be undone. */
-  down: Step[] | null;
+  /** The step undoing each of `steps`: `null` when it can't be undone, `"none"` when there is nothing to undo. */
+  undo: Array<Step | null | "none">;
   describe: string[];
+  /** The application's layout after each of `steps`: that of a build which ships no further than it. */
+  layouts: Layout[];
   /** The layout before the steps. */
   initial: FieldSpec[];
   final: FieldSpec[];
   /** The indexes the steps leave, for the application's layout. */
   indexes: IndexSpec[];
   transforms: Record<string, RecordTransform>;
+}
+
+/** What a build of the application declares of the model. */
+export interface Layout {
+  fields: FieldSpec[];
+  indexes: IndexSpec[];
 }
 
 /** Plan the steps, following the layout as each one changes it. */
@@ -119,12 +127,13 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
   const describe: string[] = [];
   const transforms: Record<string, RecordTransform> = {};
   const indexes = new Map<string, IndexSpec>();
-  // Built back to front: each step's inverse goes first. A retype has none (narrowing is refused).
-  let down: Step[] | null = [];
-  const undo = (step: Step | null) => {
-    if (!step) down = null;
-    else down?.unshift(step);
-  };
+  const undone: Plan["undo"] = [];
+  const undo = (step: Plan["undo"][number]) => void undone.push(step);
+  const layouts: Layout[] = [];
+  const now = (): Layout => ({
+    fields: withDerivedFields([...layout].map(([name, type]) => ({ name, type })), [...indexes.values()]),
+    indexes: [...indexes.values()]
+  });
   /** A field leaving under its name takes its indexes' tracking with it (a SQL index follows the column). */
   const forget = (field: string) => {
     for (const [name, index] of indexes) if (index.fields[0]!.path === field) indexes.delete(name);
@@ -179,6 +188,7 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         const type = layout.get(to)!;
         const fromType = layout.get(from)!;
         steps.push((m) => m.copyField(MODEL, from, to, type, { overwrite: intent.overwrite, fromType }));
+        undo("none");
         describe.push(`copyField ${from}→${to}:${type}${intent.overwrite ? " overwrite" : ""}`);
         break;
       }
@@ -188,7 +198,7 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         const from = layout.get(field)!;
         if (from === intent.type || !isWidening(from, intent.type)) continue;
         steps.push((m) => m.retypeField(MODEL, field, from, intent.type));
-        undo(null);
+        undo(null); // narrowing is refused
         describe.push(`retypeField ${field} ${from}→${intent.type}`);
         layout.set(field, intent.type);
         break;
@@ -258,9 +268,10 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         break;
       }
     }
+    layouts.push(now());
   }
-  const final = withDerivedFields([...layout].map(([name, type]) => ({ name, type })), [...indexes.values()]);
-  return { steps, down, describe, initial, final, indexes: [...indexes.values()], transforms };
+  const final = now();
+  return { steps, undo: undone, describe, layouts, initial, final: final.fields, indexes: final.indexes, transforms };
 }
 
 /** The copies a portable index of `indexes` keeps in `rows` that aren't their stored values'. */
@@ -272,15 +283,35 @@ export function wrongCopies(rows: JsonObject[], indexes: IndexSpec[]): unknown[]
   );
 }
 
-export function migrationOf(planned: Plan, schemaVersion?: number): Migration {
-  const down = planned.down;
-  return {
-    name: "0001_random",
-    ...(schemaVersion === undefined ? {} : { schemaVersion }),
-    transforms: planned.transforms,
-    up: (m) => planned.steps.forEach((step) => step(m)),
-    ...(down ? { down: (m: MigrationBuilder) => down.forEach((step) => step(m)) } : {})
-  };
+/** Whether each step after the first starts a migration of its own. */
+export type Cuts = boolean[];
+/** Half of the scenarios in one migration, half in several. */
+export const cutsArb: fc.Arbitrary<Cuts> = fc.oneof(fc.constant<Cuts>([]), fc.array(fc.boolean(), { minLength: 4, maxLength: 4 }));
+
+/** The steps' positions, by the migration they are in. */
+function parts(planned: Plan, cuts: Cuts): number[][] {
+  const out: number[][] = [];
+  planned.steps.forEach((_, i) => (i === 0 || cuts[i - 1] ? out.push([i]) : out[out.length - 1]!.push(i)));
+  return out;
+}
+
+/** The steps in words, a bar where a migration ends. */
+export function describeSteps(planned: Plan, cuts: Cuts = []): string[] {
+  return parts(planned, cuts).flatMap((part, i) => [...(i ? ["|"] : []), ...part.map((at) => planned.describe[at]!)]);
+}
+
+/** The planned steps as migrations, versioned from 2 up when `gated`. */
+export function migrationsOf(planned: Plan, cuts: Cuts = [], gated = false): Migration[] {
+  return parts(planned, cuts).map((part, i) => {
+    const undo = part.map((at) => planned.undo[at] ?? null).reverse();
+    return {
+      name: `${String(i + 1).padStart(4, "0")}_random`,
+      ...(gated ? { schemaVersion: i + 2 } : {}),
+      transforms: planned.transforms,
+      up: (m) => part.forEach((at) => planned.steps[at]!(m)),
+      ...(undo.includes(null) ? {} : { down: (m: MigrationBuilder) => undo.forEach((step) => typeof step === "function" && step(m)) })
+    };
+  });
 }
 
 /**
@@ -309,20 +340,31 @@ export function lateRowsOf(layout: FieldSpec[]): fc.Arbitrary<JsonObject[]> {
   return recordsOf(layout, 3).map((rows) => rows.map((row, i) => ({ ...row, uuid: `w${String(i).padStart(2, "0")}` })));
 }
 
-/** `late`: what an older build writes between a gated migration's two deploys. */
-export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = []): Script {
+/**
+ * `late`: what an older build writes between a gated migration's two deploys. `cuts`: where the steps are
+ * split into several migrations, all brought by one build and pending in one run; `apart` deploys each with a
+ * build of its own instead, which must come to the same.
+ */
+export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = [], cuts: Cuts = [], apart = false): Script {
   // The application's layout declares the indexes the migration leaves, unique ones aside: declared
   // over data that still holds duplicates (its contract not yet released), IndexedDB fails the next
   // operation once to say so, by design. The migration's own `addIndex` steps cover unique indexes.
-  const after = { [MODEL]: { fields: planned.final, indexes: planned.indexes.filter((index) => !index.unique) } };
+  const models = ({ fields, indexes }: Layout) => ({ [MODEL]: { fields, indexes: indexes.filter((index) => !index.unique) } });
+  const migrations = migrationsOf(planned, cuts, mode === "gated");
+  /** What each build declares, the one before them all first. */
+  const layouts = [{ fields: planned.initial, indexes: [] }, ...parts(planned, cuts).map((part) => planned.layouts[part[part.length - 1]!]!)];
+  /** The builds that migrate, by how many of the migrations each brings. */
+  const builds = apart ? migrations.map((_, i) => i + 1) : [migrations.length];
+  const migrate = (count: number, over: RunnerOptions = {}): Deploy => (b, o) =>
+    runMigrations(b, migrations.slice(0, count), { ...o, models: models(layouts[count]!), ...over });
   switch (mode) {
     case "plain":
-      return { deploys: [(b, o) => runMigrations(b, [migrationOf(planned)], { ...o, models: after })], read: planned.final };
+      return { deploys: builds.map((count) => migrate(count)), read: planned.final };
     case "gated": {
-      const migration = migrationOf(planned, 2);
+      const version = migrations.length + 1;
       return {
         deploys: [
-          (b, o) => runMigrations(b, [migration], { ...o, models: after, schemaVersion: 2, minSupportedSchemaVersion: 1 }),
+          ...builds.map((count) => migrate(count, { schemaVersion: count + 1, minSupportedSchemaVersion: 1 })),
           // An older build, still serving during the window, writes under the layout it knows. The
           // window keeps every field it writes in place until the release adopts them.
           // Not with a retype: older builds write the old type into the retyped field, which no store
@@ -330,21 +372,23 @@ export function scriptOf(planned: Plan, mode: Mode, late: JsonObject[] = []): Sc
           async (b) => {
             if (late.length && !planned.describe.some((step) => step.startsWith("retypeField"))) await seed(b, planned.initial, late);
           },
-          (b, o) => runMigrations(b, [migration], { ...o, models: after, schemaVersion: 2, minSupportedSchemaVersion: 2, applyContracts: true })
+          migrate(migrations.length, { schemaVersion: version, minSupportedSchemaVersion: version, applyContracts: true })
         ],
         read: planned.final
       };
     }
-    case "rollback": {
-      const before = { [MODEL]: { fields: planned.initial, indexes: [] } };
+    case "rollback":
       return {
         deploys: [
-          (b, o) => runMigrations(b, [migrationOf(planned)], { ...o, models: after }),
-          (b, o) => rollbackMigrations(b, [migrationOf(planned)], 1, { ...o, models: before })
+          ...builds.map((count) => migrate(count)),
+          ...(apart ? migrations.map((_, i) => [migrations.length - i, 1] as const) : [[migrations.length, migrations.length] as const]).map(
+            ([count, revert]): Deploy =>
+              (b, o) =>
+                rollbackMigrations(b, migrations.slice(0, count), revert, { ...o, models: models(layouts[count - revert]!) })
+          )
         ],
         read: planned.initial
       };
-    }
   }
 }
 

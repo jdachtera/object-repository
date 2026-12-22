@@ -3,7 +3,7 @@
  * no store is involved.
  */
 import { describe, it, expect } from "vitest";
-import { OpRecorder, classify, isWidening, splitPhases, phaseOps, downOps, opsHash, assertNoNarrowingRetype, phaseReorders, withFills } from "./ops.js";
+import { OpRecorder, classify, isWidening, splitPhases, phaseOps, downOps, opsHash, assertNoNarrowingRetype, overtaken, phaseReorders, withFills } from "./ops.js";
 import { runMigrations } from "./run.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
@@ -350,5 +350,53 @@ describe("a unique index over data that already violates it", () => {
   it("allows any number of records without a value, as SQL does", async () => {
     const backend = await seeded([{ uuid: "a" }, { uuid: "b", email: null }, { uuid: "c", email: "x" }]);
     await expect(runMigrations(backend, [unique("email")], { models })).resolves.toMatchObject({ applied: ["u_email"] });
+  });
+});
+
+describe("overtaken: which steps can't pass a contract that waits", () => {
+  const U = { model: "U" } as const;
+  const drop = (field: string): MigrationOp => ({ kind: "dropField", ...U, field });
+  const add = (field: string): MigrationOp => ({ kind: "addField", ...U, field, type: "text" });
+  const copy = (from: string, to: string, over: Partial<MigrationOp & { kind: "copyField" }> = {}): MigrationOp => ({ kind: "copyField", ...U, from, to, type: "text", overwrite: false, ...over });
+  const transform = (...fields: string[]): MigrationOp => ({ kind: "transform", ...U, transform: "t", fields });
+  const retype = (field: string): MigrationOp => ({ kind: "retypeField", ...U, field, from: "integer", to: "text" });
+  const index = (name: string, path: string, unique = false): MigrationOp => ({ kind: "addIndex", ...U, index: { name, fields: [{ path }], ...(unique ? { unique } : {}) } });
+  const unindex = (name: string): MigrationOp => ({ kind: "dropIndex", ...U, index: name });
+  const rename = (from: string, to: string) => splitPhases([{ kind: "renameField", ...U, from, to, type: "text" }], false).contract;
+
+  it.each<[string, MigrationOp[], MigrationOp]>([
+    ["a dropped field added again", [drop("a")], add("a")],
+    ["... filled by a copy", [drop("a")], copy("b", "a")],
+    ["... retyped", [drop("a")], retype("a")],
+    ["... written by a transform", [drop("a")], transform("a")],
+    ["... indexed", [drop("a")], index("i", "a.b")],
+    ["... renamed, for its values are copied again at the release", [drop("a")], copy("a", "b", { exact: true })],
+    ["a rename's old name used again", rename("a", "b"), add("a")],
+    ["a rename's old field gone before the last copy", rename("a", "b"), drop("a")],
+    ["a rename's new field retyped", rename("a", "b"), retype("b")],
+    ["a copy from a rename's new field, before the last copy into it", rename("a", "b"), copy("b", "c")],
+    ["a transform's field retyped, listed or not", [transform("a")], retype("b")],
+    ["... or gone", [transform("a")], drop("b")],
+    ["a transform's field written by another", [transform("a")], transform("b", "a")],
+    ["a transform's field copied from", [transform("a")], copy("a", "b")],
+    ["a dropped index added again", [unindex("i")], index("i", "a")],
+    ["the field of an index still to come dropped", [index("i", "a", true)], drop("a")],
+    ["a dropped model created again", [{ kind: "dropModel", ...U }], { kind: "createModel", ...U, fields: [] }],
+    ["anything on a dropped model", [{ kind: "dropModel", ...U }], add("a")]
+  ])("%s", (_what, owed, op) => {
+    expect(overtaken(owed, [add("other"), op])).not.toBeNull();
+  });
+
+  it.each<[string, MigrationOp[], MigrationOp]>([
+    ["a copy out of a field before it goes", [drop("a")], copy("a", "b")],
+    ["an index on a rename's new field", rename("a", "b"), index("i", "b")],
+    ["an index on a transform's field", [transform("a")], index("i", "a")],
+    ["a new field beside a transform", [transform("a")], add("b")],
+    ["a write to a field a unique index is still to cover", [index("i", "a", true)], transform("a")],
+    ["the same drop twice", [drop("a")], drop("a")],
+    ["the same names on another model", [drop("a")], { ...add("a"), model: "V" } as MigrationOp],
+    ["raw SQL, whose effect nothing tells", [drop("a")], { kind: "rawSql", dialect: "*", statement: "", params: [], phase: "expand" }]
+  ])("but not %s", (_what, owed, op) => {
+    expect(overtaken(owed, [op])).toBeNull();
   });
 });

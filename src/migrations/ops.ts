@@ -380,7 +380,8 @@ export function narrowingRetypes(migration: string, ops: MigrationOp[]): Migrati
  * *before* an expand step that touches the same field therefore runs after it, not before — and the
  * migration means something else: a field dropped and re-added is deleted by the late drop, a retyped
  * rename target gets the late re-copy in the old type, a transform sees a field that was meant to be
- * gone. Refused, naming the pair: reorder them, or put the later step in a migration of its own.
+ * gone. Refused, naming the pair: reorder them, or put the later step in a migration of its own, which
+ * waits for this one's release (`overtaken`).
  */
 export function phaseReorders(migration: string, ops: MigrationOp[]): MigrationBlocker[] {
   const blockers: MigrationBlocker[] = [];
@@ -395,7 +396,7 @@ export function phaseReorders(migration: string, ops: MigrationOp[]): MigrationB
         blockers.push({
           code: "PHASE_REORDER",
           migration,
-          message: `"${migration}" has a ${describeOp(earlier.op)} before a ${describeOp(op)} on the same field. With a schemaVersion the first is a contract step, withheld until released, so it would run after the second rather than before. Reorder them, or move the second into a later migration.`
+          message: `"${migration}" has a ${describeOp(earlier.op)} before a ${describeOp(op)} on the same field. With a schemaVersion the first is a contract step, withheld until released, so it would run after the second rather than before. Reorder them, or move the second into a later migration, to be deployed once this one's contract is released.`
         });
       }
     }
@@ -428,6 +429,45 @@ function overlaps(a: string[], b: string[]): boolean {
   const model = (key: string) => key.slice(0, key.indexOf("\0"));
   return a.some((x) => b.some((y) => x === y || (model(x) === model(y) && (x.endsWith("\0*") || y.endsWith("\0*")))));
 }
+
+/**
+ * The same between migrations: the first pair of a contract step still owed (`owed`) and a step written after
+ * it (`ops`) that don't come out the same with the later one first. `null` when they can pass each other.
+ *
+ * Judged by the fields each names, where `phaseReorders` takes a transform for the whole record: a contract
+ * can stay owed for months, and a transform waiting on a model mustn't stop every other change to it.
+ */
+export function overtaken(owed: readonly MigrationOp[], ops: readonly MigrationOp[]): { owed: string; op: string } | null {
+  for (const late of owed) for (const op of ops) if (clash(late, op)) return { owed: describeOp(late), op: describeOp(op) };
+  return null;
+}
+
+function clash(late: MigrationOp, op: MigrationOp): boolean {
+  if (!("model" in late) || !("model" in op) || late.model !== op.model) return false;
+  if (late.kind === "dropModel" || op.kind === "dropModel") return late.kind !== op.kind;
+  // A transform reads what it likes of a record, and was written for the fields and types the record had then.
+  if (late.kind === "transform" && (op.kind === "retypeField" || gone(op).length)) return true;
+  if (late.kind === "fillIndex" || op.kind === "fillIndex") return false; // computed from what is stored when it runs
+  if (meet(indexNames(late), indexNames(op))) return true;
+  // An index follows whatever is written to its fields, and only goes with them.
+  if (late.kind === "addIndex") return meet(indexedFields(late), gone(op));
+  if (op.kind === "addIndex") return meet(indexedFields(op), gone(late));
+  if (late.kind === "dropField" && op.kind === "dropField") return false;
+  const reads = (step: MigrationOp) => (step.kind === "copyField" ? [step.from] : []);
+  const writes = (step: MigrationOp) => (step.kind === "copyField" ? [step.to] : fieldsNamed(step));
+  // A field about to be dropped can be copied from until it is, unless the copy is to be made again (a rename's).
+  const rescued = late.kind === "dropField" && op.kind === "copyField" && !op.exact;
+  return meet(writes(late), writes(op)) || meet(reads(late), writes(op)) || (!rescued && meet(writes(late), reads(op)));
+}
+
+const meet = (a: readonly string[], b: readonly string[]): boolean => a.some((name) => b.includes(name));
+
+const indexNames = (op: MigrationOp): string[] => (op.kind === "dropIndex" ? [op.index] : indexesAdded(op).map((index) => index.name));
+
+const indexedFields = (op: MigrationOp): string[] => indexesAdded(op).flatMap((index) => index.fields.map((field) => field.path.split(".")[0]!));
+
+/** The field that isn't there any more once `op` has run. */
+const gone = (op: MigrationOp): string[] => (op.kind === "dropField" ? [op.field] : op.kind === "renameField" ? [op.from] : []);
 
 function describeOp(op: MigrationOp): string {
   if (!("model" in op)) return op.kind;

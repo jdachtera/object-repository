@@ -110,15 +110,51 @@ whole, in order (so SQL keeps its `RENAME COLUMN`), and is reported under both `
 The journal records what the contract half still owes. If the migration is removed from the array,
 its debt is still reported (`orphaned: true`) and released by `applyContracts`. A debt that runs a
 `transform` is refused (`UNRECOVERABLE_CONTRACT`) until the migration is restored, since its code went
-with it.
+with it, or the debt given up (`settleContracts`, below).
+
+### A later migration waits for the contract it builds on
+
+A withheld contract runs after everything shipped in the meantime. Where that would change what comes of
+it, the later migration is refused (`PHASE_REORDER`) until the contract is released: it adds a field again
+that an earlier one still has to drop, say, or retypes a field that a withheld `transform` rewrites. Then
+either
+
+- **release the earlier contract**: a run with `applyContracts: true` and a `minSupportedSchemaVersion` of
+  at least its version. The same run goes on to the later migration. Or
+- **give it up**, if its steps are no longer wanted:
+  `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` records what an earlier run left owed as
+  done and runs none of it. The field keeps its old values. What is still wanted of the contract goes into
+  a new migration.
+
+Indexes, new fields, a copy out of a field that is still to be dropped, and a `transform` of other fields
+don't wait. A `transform` counts for the fields it lists, so list every field it reads or writes. (A retype,
+or an ungated drop or rename, waits for any `transform` owed on its model.)
+
+Up to 3.0.0-rc.9 this wasn't refused, so a store may have run the later migration while the contract was
+still owed. Releasing that contract would delete or misread what has been written since, and is refused
+(`CONTRACT_OVERTAKEN`; `plan()` warns of it before you release anything). Give it up as above.
+
+A field can also come back without a migration, by being declared again, or be written by a build that was
+started although its migration was refused. The runner can't tell the new values from the old, and the
+release drops both: `plan()` warns of a release that drops what the build declares
+(`SCHEMA_STILL_DECLARED`).
+
+**New stores and skipped releases.** A store that is new to the migrations gets the whole history in one
+run. If it is empty (no run has completed on it and no model has a record), a history that would be
+refused like this runs whole and in order, contracts included. One that holds records needs the release
+asked for, once no older build uses it:
+`migrate(migrations, { applyContracts: true, minSupportedSchemaVersion: 7 })`. So does the database a
+client keeps for itself, if the client may have been away while a contract was released.
 
 ### Every refusal comes first
 
 An edited migration (`CHECKSUM_DRIFT`), a narrowing retype, an invalid or regressed version, an
-inconsistent journal, an unrecoverable debt and a portable or vector index over a field nobody declares
-(`SCHEMA_UNKNOWN`) are all checked before any operation touches the store, so a refused run changes
-nothing. `plan()` runs the same checks and lists them under `blockers`. An index that is malformed (no
-fields, a vector index without `dimensions`) throws as early, from `migrate()` and `plan()` alike.
+inconsistent journal, an unrecoverable debt, a step on what an earlier contract still owes
+(`PHASE_REORDER`), the release of a contract that has been overtaken (`CONTRACT_OVERTAKEN`) and a portable
+or vector index over a field nobody declares (`SCHEMA_UNKNOWN`) are all checked before any operation
+touches the store, so a refused run changes nothing. `plan()` runs the same checks and lists them under
+`blockers`. An index that is malformed (no fields, a vector index without `dimensions`) throws as early,
+from `migrate()` and `plan()` alike.
 
 ## Seeing what a deploy will do
 
@@ -181,14 +217,17 @@ Withheld by the version gate (1):
   on every store. A key with a null or absent part isn't enforced, as in SQL. Once built, the index
   holds for the rest of the run.
 - A unique index the model also declares at `define()` waits for that contract: on a manager with
-  `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, so an older
-  build still running isn't refused writes it may make. The contract builds it when released; a
-  process started afterwards provisions it as usual. A versioned manager reads the journal before it
-  provisions a model that declares a unique index (as it does for one declaring a window).
+  `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, and so do the
+  runs and rollbacks that meanwhile rewrite the model, so an older build still running isn't refused writes
+  it may make. The contract builds it when released; a process started afterwards provisions it as usual.
+  A versioned manager reads the journal before it provisions a model that declares a unique index (as it
+  does for one declaring a window). Before the migration has run, the journal holds nothing back: migrate
+  first, then start the processes of the new build.
 - In a versioned migration, contract steps run after the expand steps written after them. A contract
   followed by an expand on the same field (drop then add of the same name, rename then retype of
   either half, anything withheld on a model before a `transform` of it) is refused (`PHASE_REORDER`).
-  Reorder the steps or split the migration.
+  Reorder the steps, or put the later one into a migration of its own and
+  [release the first before deploying it](#a-later-migration-waits-for-the-contract-it-builds-on).
 - An index's fields are given by name (`fields: ["email"]`) or as `{ path, descending }`, as in `define()`.
 - Whatever rewrites a field a `portable` index covers leaves the index's copies right: a pass over the
   records writes them with the field, and where the store ran the step itself (an `UPDATE`, a renamed
@@ -216,10 +255,11 @@ Every operation works everywhere; this is only about how:
 | in-memory | none | everything: it is the reference |
 
 A SQL table reads `text`, `json`, `array` and `scalar` columns all back as text, so the runner works
-out a field's type from the model and the migration's later steps. A field nothing declares (one a
-later `dropField` removes) has no known type: when copying from it, pass
-`m.copyField(model, from, to, type, { fromType })`, or an `array`, `json` or `scalar` value arrives as
-its JSON text.
+out a field's type from the model and the steps still to come, later migrations' among them: a store that
+skipped a release runs several migrations at once, and each sees the fields as it would have in a run of
+its own. A field nothing declares (one a later `dropField` removes) has no known type: when copying from
+it, pass `m.copyField(model, from, to, type, { fromType })`, or an `array`, `json` or `scalar` value
+arrives as its JSON text.
 
 ## Client and server
 
@@ -382,7 +422,8 @@ order. If any target can't be reverted safely, the whole rollback is refused bef
 target is refused when:
 
 - it declares no `down`, or is no longer declared at all;
-- its window is still open (the `down` would overwrite the authoritative legacy values);
+- its window is still open (the `down` would overwrite the authoritative legacy values), or its contract was
+  given up (`settleContracts`), so the steps `down` undoes never ran;
 - what it ran destroyed data `down` can't restore: a bare drop (a rename is fine).
 
 Prefer rolling forward in production. `down` is most useful in development.
