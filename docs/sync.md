@@ -132,7 +132,9 @@ People keep editing while a sync runs:
   nothing. A save in the hook, or after it was called, does.
 - An edit made while a pull is stored keeps the version it was made from.
 - A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
-  never gets a conflict with its own edit for that.
+  never gets a conflict with its own edit for that, also where the server stored it merged with another or under a
+  stamp of its own. One case is left: where the server merged it, and the app was restarted and the record edited again
+  before the next sync, that edit is merged from the version before both, or asked about.
 - `onConflict` may call `reconcile()`.
 
 A compare-and-set target also offers:
@@ -162,7 +164,7 @@ A compare-and-set target also offers:
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
   two changes from the same version commit; the other push is read again and merged or refused, as often as
   others get there first (for ten seconds at most: it then fails, and the client pushes again). A
-  changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
+  changelog written before (3.0.0-rc.9 and earlier) gets the columns it lacks, and this key, when the target is opened.
 
 ## Unique indexes on a replica
 

@@ -394,6 +394,104 @@ describe("a client's own edits are no conflict", () => {
     expect(conflicts).toEqual([]);
   });
 
+  it("a record made in place of a removed one is taken once, though the server stores it under a stamp of its own", async () => {
+    // What happened since the push whose answer was lost: nothing, an edit of the client's own, one by another device, or both.
+    for (const stamp of [undefined, ({ record }: { record: JsonObject }) => ({ ...record, by: "server" })]) for (const since of ["nothing", "own", "other", "both"] as const) {
+      const { target, remote, title } = hub({ stamp, ...(since === "both" ? { merge: byField } : {}) });
+      const { slow, remote: flaky } = whilePushing(remote);
+      const conflicts: SyncConflict[] = [];
+      const [a, b] = [device(flaky, "A", { conflicts }), device(remote, "B")];
+      await write(b, { uuid: "n1", title: "0", body: "b" });
+      await b.reconcile(ctx);
+      b.remove("Note", { uuid: "n1" }, ctx);
+      await b.persist(ctx);
+      await b.reconcile(ctx);
+      a.save("Note", { uuid: "n1", title: "1", body: "b" }, ctx, undefined, "fail"); // knows nothing of that
+      await a.persist(ctx);
+      slow.lose = true;
+      await expect(a.reconcile(ctx)).rejects.toThrow("connection lost");
+      if (since === "other" || since === "both") {
+        await b.reconcile(ctx);
+        await write(b, { ...(await note(b)), body: "by B" });
+        await b.reconcile(ctx);
+      }
+      if (since === "own" || since === "both") await write(a, { uuid: "n1", title: "2", body: "b" });
+      await a.reconcile(ctx);
+      await a.reconcile(ctx);
+      const want = { uuid: "n1", title: since === "own" || since === "both" ? "2" : "1", body: since === "other" || since === "both" ? "by B" : "b" };
+      const { by: _by, ...here } = await note(a);
+      expect([since, here, conflicts, await title()]).toEqual([since, want, [], want.title]);
+      expect((await target.history("Note", "n1")).length).toBe({ nothing: 3, own: 4, other: 4, both: 5 }[since]);
+    }
+  });
+
+  it("an edit the server merged is taken once, and doesn't undo what others did to it since", async () => {
+    // Where both changed a field, the push's: so an edit merged again would win over a later one.
+    const pushWins: SyncMerge = ({ base, ours, theirs }) => {
+      const [b, o, t] = [data(base), data(ours.record), data(theirs.record)];
+      return Object.fromEntries(Object.keys(o).map((field) => [field, o[field] === b[field] ? t[field]! : o[field]!]));
+    };
+    for (const merge of [byField, pushWins]) {
+      const { target, a, b, slow, conflicts } = await aheadOfB({ merge });
+      await write(b, { uuid: "n1", title: "t", body: "B's" });
+      slow.lose = true;
+      await expect(b.reconcile(ctx)).rejects.toThrow("connection lost");
+      await a.reconcile(ctx);
+      await write(a, { ...(await note(a)), body: "B's, and A's" });
+      await a.reconcile(ctx);
+      await b.reconcile(ctx);
+      const both = { uuid: "n1", title: "A's title", body: "B's, and A's" };
+      expect([await note(b), data((await target.latest("Note", "n1", ctx))!.record), conflicts]).toEqual([both, both, []]);
+      expect((await target.history("Note", "n1")).length).toBe(4);
+    }
+  });
+
+  it("an edit made after one the server merged, whose answer was lost, goes on from it", async () => {
+    for (const lost of [1, 2]) {
+      const { target, a, b, slow, conflicts } = await aheadOfB({ merge: byField });
+      let body = "B's";
+      for (let i = 0; i < lost; i++) {
+        await write(b, { uuid: "n1", title: "t", body });
+        slow.lose = true;
+        await expect(b.reconcile(ctx)).rejects.toThrow("connection lost");
+        body += ", continued";
+      }
+      await write(b, { uuid: "n1", title: "t", body });
+      for (const d of [b, b, a]) await d.reconcile(ctx);
+      const both = { uuid: "n1", title: "A's title", body };
+      expect([lost, await note(a), await note(b), data((await target.latest("Note", "n1", ctx))!.record), conflicts]).toEqual([lost, both, both, both, []]);
+    }
+  });
+
+  it("the earlier of two unanswered edits isn't stored over the later one", async () => {
+    const { target, remote } = hub({ merge: byField });
+    let connection: "works" | "is down" | "loses the answer" = "works";
+    const a = device({
+      pull: (c, x, o) => target.pull(c, x, o),
+      push: async (changes, x) => {
+        const answer = connection === "is down" ? null : await target.push(changes, x);
+        if (connection !== "works" || !answer) throw new Error(connection);
+        return answer;
+      }
+    }, "A");
+    await write(a, { uuid: "n1", title: "0", body: "b" });
+    await a.reconcile(ctx);
+    for (const how of ["is down", "loses the answer"] as const) {
+      connection = how;
+      await write(a, { uuid: "n1", title: how, body: "b" });
+      await expect(a.reconcile(ctx)).rejects.toThrow(how);
+    }
+    const b = device(remote, "B");
+    await b.reconcile(ctx);
+    await write(b, { ...(await note(b)), body: "by B" });
+    await b.reconcile(ctx);
+    connection = "works";
+    await write(a, { uuid: "n1", title: "last", body: "b" });
+    await a.reconcile(ctx);
+    const said = (await target.history("Note", "n1")).map(({ record }) => `${String(data(record).title)}, ${String(data(record).body)}`);
+    expect(said).toEqual(["last, by B", "loses the answer, by B", "loses the answer, b", "0, b"]);
+  });
+
   it("nor is one the server stored only after the client had given up on that push", async () => {
     const { target, remote, title } = hub();
     let stuck: SyncChange[] | null = null;

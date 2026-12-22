@@ -230,6 +230,8 @@ const isTimeout = (error: unknown): boolean => (error as { code?: unknown } | nu
 
 /** How often one pull starts over before it gives up on a server that keeps asking for it. */
 const MAX_STARTS = 5;
+/** Of how many changes of one record in a row that got no answer the server is asked before the latest is pushed (based mode). */
+const MAX_ASKS = 5;
 
 export interface SyncWatchOptions {
   /** Called when a reconcile started by a notice fails (default: logged). The watch goes on. */
@@ -382,6 +384,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * answer: the server may have it, and what others have done to that record since.
    */
   private readonly sent = new Map<string, string>();
+  /** The versions of all changes a push carried in this session that got no answer. (`sent` outlives it, and costs a write.) */
+  private readonly unanswered = new Set<string>();
   /** Those among them whose first push is being answered: what the answer doesn't take, the server hasn't got. */
   private answered: ReadonlySet<string> = new Set();
   /** What the `write` under way is to store. */
@@ -1416,6 +1420,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           // A connection cut or timed out may be what a large push comes to: the next one carries less.
           const broke = !(error instanceof ObjectRepositoryError) || error.code === "TIMEOUT";
           if (broke && chunk.length > 1) this.pushSize = Math.max(MIN_PUSH_SIZE, Math.floor(size / 2));
+          for (const { version } of chunk) this.unanswered.add(version);
           throw error;
         }
         if (chunk.length > 1) {
@@ -1512,23 +1517,29 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
       }, part);
     };
-    // A record made here whose push got no answer, and that was edited since: the server is asked for the change it may
-    // have first. Were it only told of the edit, which has no base, it would take it for a new record, though
-    // another device had removed this one meanwhile.
-    const asked = latest.flatMap((change) => {
+    // A record whose push got no answer, and that was edited since: the server is asked for the change it may have first.
+    // Of a record made here, were it only told of the edit, which has no base, it would take that for a new record, though
+    // another device had removed this one meanwhile. Of any other the server has moved on from the base, maybe by merging
+    // that very change, which the edit isn't to be merged with as if it were another's.
+    const toAsk = () => latest.flatMap((change) => {
       const key = keyOfChange(change);
-      if ((bases.get(key)?.version ?? null) !== null) return [];
+      const base = bases.get(key)?.version ?? null;
+      const movedOn = (this.deferred.get(key)?.version ?? "") > (base ?? "");
+      const doubted = (change: SyncChange): boolean =>
+        base === null ? this.inDoubt(change) : movedOn && this.unanswered.has(change.version) && change.version > base;
       const entries = entriesOf.get(key)!;
-      const sent = entries.find((entry) => entry.change !== change && this.inDoubt(entry.change))?.change;
-      return sent ? [{ key, latest: change.version, sent, upTo: entries.filter((entry) => entry.change.version <= sent.version) }] : [];
+      const [first] = entries.map((entry) => entry.change).filter((each) => each !== change && doubted(each)).sort((a, b) => (a.version < b.version ? -1 : 1));
+      return first ? [{ key, latest: change.version, sent: first, upTo: entries.filter((entry) => entry.change.version <= first.version) }] : [];
     });
-    if (asked.length && !this.remote.atomic?.(ctx)) {
+    let whole = this.remote.atomic?.(ctx) ?? false;
+    for (let rounds = 0, asked = toAsk(); asked.length && rounds < MAX_ASKS && !whole; rounds++, asked = toAsk()) {
       entriesOf = new Map(asked.map(({ key, upTo }) => [key, upTo]));
       for (const { key, latest: edit } of asked) this.edited.set(key, edit); // made since
       try {
         await push(asked.map(({ sent }) => sent), true);
       } catch (error) {
         if (!isAtomic(error)) throw error;
+        whole = true;
       }
       entriesOf = await this.unsent(ctx);
       latest = await this.latestQueued(entriesOf, ctx);
@@ -1536,6 +1547,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     left.clear();
     for (const [key, entries] of entriesOf) left.set(key, entries);
+    const queued = new Set([...entriesOf.values()].flat().map((entry) => entry.change.version));
+    for (const version of this.unanswered) if (!queued.has(version)) this.unanswered.delete(version);
     await this.forgetSent(entriesOf, ctx);
     const tooLarge = await push(latest, false);
     // Passed over for an edit that was discarded since, or still ahead of what the push was answered.

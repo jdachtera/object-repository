@@ -315,6 +315,24 @@ for (const mode of MODES) {
   }, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
 }
 
+onEveryEngine(engines, "a change the server stored under a version of its own is known when it is pushed again", async (store) => {
+  const merge: BackendSyncTargetOptions["merge"] = ({ ours, theirs }) => ({ ...theirs.record, title: ours.record!.title! });
+  const target = new BackendSyncTarget(store, { changelogModel: "sb_changes", compareAndSet: true, merge });
+  const at = (n: number, node: string) => `${String(n).padStart(15, "0")}:000000:${node}`;
+  const [early, now] = [1_000, 1_900_000_000_000];
+  const put = (uuid: string, title: string, version: string, base: string | null, body?: string): SyncChange => ({ model, uuid, kind: "saved", version, base, record: { uuid, title, ...(body ? { body } : {}) } });
+  await target.push([put("n1", "old", at(now, "B"), null), put("n2", "0", at(now, "B"), null)], ctx);
+  await target.push([{ model, uuid: "n1", kind: "removed", version: at(now + 1, "B"), base: at(now, "B") }, put("n2", "0", at(now + 1, "B"), at(now, "B"), "by B")], ctx);
+  // One made in place of a removed record, by a device that doesn't know of that one, and one merged with an edit it missed.
+  const pushed = [put("n1", "new", at(early, "A"), null), put("n2", "A's", at(now + 2, "A"), at(now, "B"))];
+  const [first, again] = [await target.push(pushed, ctx), await target.push(pushed, ctx)];
+  expect(again).toEqual(first);
+  // … by one that knew, and edited it before it heard of the answer.
+  const since = await target.push([put("n1", "newer", at(now + 90_000_000_000, "A"), at(now + 1, "B"))], ctx);
+  const history = async (uuid: string) => (await target.history(model, uuid)).map(({ kind, record }) => [kind, record?.title ?? null, record?.body ?? null]);
+  return { merged: first.merged!.map(({ uuid, record, base }) => [uuid, record!.title, record!.body ?? null, base]), since: [since.acknowledged, since.rejected ?? []], n1: await history("n1"), n2: await history("n2") };
+});
+
 describe("two server processes over one SQLite file", () => {
   it("each pulls what the other took, asked the same again and again", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sync-hubs-"));
