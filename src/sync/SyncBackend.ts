@@ -19,7 +19,7 @@ import type {
 } from "../core/Backend.ts";
 import { isAggregating, isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { MigrationOp } from "../migrations/types.ts";
-import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
+import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../core/types.ts";
 import type { SchemaAdvertisement, SchemaRefusalCode } from "../core/schema.ts";
 import {
   FIELD_VERSIONS_FIELD,
@@ -29,7 +29,7 @@ import {
 } from "../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
-import type { ConflictPolicy, SyncChange, SyncCursor, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
+import type { ConflictPolicy, SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
@@ -198,6 +198,18 @@ const isAtomic = (error: unknown): boolean => (error as { code?: unknown } | nul
 const TOO_LARGE = new Set(["PAYLOAD_TOO_LARGE", "HTTP_413", "FRAME_TOO_LARGE", "TOO_MANY_CHANGES"]);
 const isTooLarge = (error: unknown): boolean => TOO_LARGE.has(String((error as { code?: unknown } | null)?.code));
 
+/** How long (ms) a request to the server may take (`SyncBackendOptions.requestTimeoutMs`) … */
+const REQUEST_TIMEOUT = 60_000;
+/** … a push longer by its size, at so many characters of JSON per ms … */
+const PUSH_SPEED = 8;
+/** … and at most this many times as long, after requests in a row that weren't answered. */
+const MAX_PATIENCE = 16;
+/** The longest a timer can be set for. */
+const MAX_TIMER = 2 ** 31 - 1;
+/** Changes a pull asks for after one that wasn't answered in time: a tenth of this, and of that after the next. */
+const PULL_LIMIT = 1_000;
+const isTimeout = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === "TIMEOUT";
+
 /** How often one pull starts over before it gives up on a server that keeps asking for it. */
 const MAX_STARTS = 5;
 
@@ -264,6 +276,15 @@ export interface SyncBackendOptions {
    * which the hook may call; `reconcile` resolves once every such call has.
    */
   onUniqueConflict?: (conflict: SyncUniqueConflict) => void | Promise<void>;
+  /**
+   * How long (ms) the server has to answer a request (default a minute; `Infinity`: no limit). Reconciles run one
+   * after another, so one request that is never answered, over a connection that died without saying so, would hold up
+   * all the later ones. Past the limit, `reconcile` rejects with a `RemoteError` `TIMEOUT` and the next one asks anew;
+   * whatever is answered later is passed over, and a push that did arrive is recognized. A large push has longer (a
+   * second per 8 kB), and so has the request after one that timed out, which also asks for less: a slow connection gets
+   * there. A transport's own limit (`HttpTransportOptions.timeoutMs`) counts as well, and also ends the request.
+   */
+  requestTimeoutMs?: number;
 }
 
 /**
@@ -344,6 +365,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private basesReady = false;
   /** The last reconcile, which the next one waits for. */
   private reconciling: Promise<unknown> = Promise.resolve();
+  /** One that hasn't begun yet: calls for the same context come down to it. */
+  private next: { ctx: Context; persists: Array<Promise<unknown>>; done: Promise<void>; heard: Array<Promise<void>> } | null = null;
+  private readonly requestTimeoutMs: number;
+  /** How many times as long as that the next request may take: twice as long after each that wasn't answered. */
+  private patience = 1;
+  /** How many changes the next pull asks for, where one wasn't answered in time. */
+  private pullLimit: number | undefined;
 
   private cursor: SyncCursor | null = null;
   /** What the `PULLED` row says; `undefined` until it is read. */
@@ -373,6 +401,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.based = options.based ?? false;
     this.onConflict = options.onConflict;
     this.onUniqueConflict = options.onUniqueConflict;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT;
     if (this.based && this.fieldLevel) throw new Error("SyncBackend: based mode and field-level sync don't combine.");
     this.capabilities = local.capabilities;
     if (isAggregating(local)) this.aggregate = (plan, ctx) => local.aggregate(this.excludeTombstones(plan), ctx);
@@ -886,16 +915,29 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /**
    * Pull remote changes (merging by conflict policy) then push the local outbox. One at a time: two would
-   * share a cursor, and push the same edits. Writes saved and not persisted when it is called are persisted
-   * first; those made later wait for a persist.
+   * share a cursor, and push the same edits. Calls made while one waits for its turn come down to that one. Writes
+   * saved and not persisted when it is called are persisted first; those made later wait for a persist.
    */
   async reconcile(ctx: Context): Promise<void> {
     const persisted = this.waiting.length ? this.persist(ctx) : undefined;
     persisted?.catch(() => undefined); // reported below, once the reconciles before this are done
+    const run = this.next && sameValue(this.next.ctx as unknown as JsonValue, ctx as unknown as JsonValue) ? this.next : this.queueReconcile(ctx);
+    if (persisted) run.persists.push(persisted);
+    try {
+      await run.done;
+    } finally {
+      await persisted;
+      await Promise.all(run.heard);
+    }
+  }
+
+  private queueReconcile(ctx: Context): NonNullable<SyncBackend["next"]> {
     // The calls of `onConflict` and `onUniqueConflict` are waited for outside of the queue, so one may reconcile itself.
     const heard: Array<Promise<void>> = [];
-    const run = this.reconciling.then(async () => {
-      await persisted;
+    const persists: Array<Promise<unknown>> = [];
+    const done = this.reconciling.then(async () => {
+      if (this.next === run) this.next = null;
+      await Promise.allSettled(persists); // one that failed is told to who called for it
       await this.assertSchemaCompatible(ctx);
       try {
         await this.pull(ctx);
@@ -904,11 +946,32 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         await this.retryAside(ctx, heard); // the server's answers may have made room, and so may an edit made here offline
       }
     });
-    this.reconciling = run.catch(() => undefined);
+    const run = { ctx, persists, done, heard };
+    this.next = run;
+    this.reconciling = done.catch(() => undefined);
+    return run;
+  }
+
+  /** Ask the server, and give up on it where no answer comes in time (`SyncBackendOptions.requestTimeoutMs`). */
+  private async ask<T>(what: string, request: () => Promise<T>, size = 0): Promise<T> {
+    const ms = Math.round((this.requestTimeoutMs + size / PUSH_SPEED) * this.patience);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await run;
+      const answer = await (ms > MAX_TIMER
+        ? request()
+        : Promise.race([
+            request(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new RemoteError("TIMEOUT", `TIMEOUT: no answer to ${what} within ${ms}ms`)), ms);
+            })
+          ]));
+      this.patience = 1;
+      return answer;
+    } catch (error) {
+      if (isTimeout(error)) this.patience = Math.min(this.patience * 2, MAX_PATIENCE);
+      throw error;
     } finally {
-      await Promise.all(heard);
+      clearTimeout(timer);
     }
   }
 
@@ -922,7 +985,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    */
   private async assertSchemaCompatible(ctx: Context): Promise<void> {
     if (this.schemaChecked || !this.remote.handshake) return;
-    const verdict = await this.remote.handshake({ ...(this.schema ?? {}), features: SYNC_FEATURES }, ctx);
+    const verdict = await this.ask("handshake", () => this.remote.handshake!({ ...(this.schema ?? {}), features: SYNC_FEATURES }, ctx));
     // Only a *pass* is remembered. Caching a refusal would let the very next `reconcile` skip the
     // check and sync anyway — the refusal has to hold for the life of the session.
     if (!verdict.compatible) throw new SyncSchemaError(verdict.code, verdict.message);
@@ -942,7 +1005,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.startOver) this.cursor = null;
     for (let starts = 0; ; ) {
       const from = this.cursor;
-      const { changes, cursor, hasMore, reset } = await this.remote.pull(from, ctx, from === null ? { holds: this.pulledTo } : undefined);
+      const { changes, cursor, hasMore, reset } = await this.askChanges(from, ctx);
       if (reset && !(from === null && this.startOver && this.named)) {
         this.named = new Set();
         if (from !== null) {
@@ -959,6 +1022,20 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.cursor = null;
     }
     if (this.named || this.cursor !== this.pulledTo) await this.exclusive(() => this.pulled(ctx));
+  }
+
+  /** One pull; of fewer changes after one that wasn't answered in time, and of more again with each that is. */
+  private async askChanges(from: SyncCursor | null, ctx: Context): Promise<SyncPullResult> {
+    const limit = this.pullLimit;
+    const options = { ...(from === null ? { holds: this.pulledTo } : {}), ...(limit === undefined ? {} : { limit }) };
+    try {
+      const answer = await this.ask("pull", () => this.remote.pull(from, ctx, Object.keys(options).length ? options : undefined));
+      if (limit !== undefined) this.pullLimit = limit * 2 < PULL_LIMIT ? limit * 2 : undefined;
+      return answer;
+    } catch (error) {
+      if (isTimeout(error)) this.pullLimit = Math.max(1, Math.floor((limit ?? PULL_LIMIT) / 10));
+      throw error;
+    }
   }
 
   /**
@@ -1225,7 +1302,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const noted = await this.noteSent(chunk.filter(isNew), ctx);
       let answer: SyncPushResult;
       try {
-        answer = await (part || chunk.length < changes.length ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx));
+        const inPart = part || chunk.length < changes.length;
+        answer = await this.ask("push", () => (inPart ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx)), size);
       } catch (error) {
         if (noted.size && (isAtomic(error) || isTooLarge(error))) await this.dropSent(noted, ctx); // answered: it has none of them
         if (isAtomic(error) && !part && !whole) {
@@ -1344,7 +1422,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const sent = (bases.get(keyOfChange(change))?.version ?? null) === null && entries.find((entry) => entry.change !== change && this.inDoubt(entry.change));
       return sent ? [{ change, sent }] : [];
     });
-    if (asked.length) {
+    if (asked.length && !this.remote.atomic?.(ctx)) {
       entriesOf = new Map(asked.map(({ change, sent }) => [keyOfChange(change), entriesOf.get(keyOfChange(change))!.filter((entry) => entry.change.version <= sent.change.version)]));
       for (const { change } of asked) this.edited.set(keyOfChange(change), change.version);
       try {

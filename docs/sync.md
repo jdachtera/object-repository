@@ -64,7 +64,7 @@ import { IndexedDBBackend } from "object-repository/indexeddb";
 import { SyncBackend, RemoteSyncTarget } from "object-repository/sync";
 import { HttpTransport } from "object-repository/transport";
 
-const remote = new RemoteSyncTarget(new HttpTransport("https://api.example.com"));
+const remote = new RemoteSyncTarget(new HttpTransport("https://api.example.com", { timeoutMs: 60_000 }));
 const backend = new SyncBackend({ local: new IndexedDBBackend(), remote, nodeId: deviceId, fieldLevel: true });
 const orm = new RepositoryManager({ backend });
 
@@ -234,7 +234,14 @@ through the same instance by itself. On Cloudflare, see
   the large field in a model of its own.
 - **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
   server's notices. A notice carries no data: what it says is only that a pull would return something.
-  Calls run one after another. The first of a session pulls the log from the beginning.
+  Calls run one after another, and those made while one waits for its turn come down to that one. The first of a
+  session pulls the log from the beginning.
+- **A server that doesn't answer.** A connection can die without an error (a network switch, a laptop that slept),
+  and the request on it never end. `SyncBackend` gives a request a minute (`requestTimeoutMs`), then `reconcile()`
+  rejects with `TIMEOUT` and the next one asks anew. A push has a second more per 8 kB, and after a timeout the next
+  request has twice as long and carries less, so a slow connection gets there. An answer that comes later is passed
+  over, and a push that did reach the server is recognized. Set the transport's own `timeoutMs` as well: it ends the
+  request, of which a browser allows only so many at a time.
 - **The handshake** names the optional parts of the protocol each end understands (`features`, now `reset`).
   Names the other end doesn't know are ignored, so either end can be updated first.
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out

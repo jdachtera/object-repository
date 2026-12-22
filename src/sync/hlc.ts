@@ -108,6 +108,11 @@ export function hlcPhysicalTime(timestamp: unknown): number | null {
   return Number.isSafeInteger(physical) ? physical : null;
 }
 
+/** The end of a timestamp that says who made it: `:` and the node id. */
+export function hlcNode(timestamp: string): string {
+  return timestamp.slice(timestamp.indexOf(":", timestamp.indexOf(":") + 1));
+}
+
 /** The timestamp just past `version`, by `nodeId`; `null` for a version that isn't a timestamp. */
 export function hlcPast(version: string, nodeId: string): string | null {
   const { physical, counter } = parse(version);

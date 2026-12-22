@@ -14,13 +14,13 @@ import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
-import { all, and, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
+import { all, and, endsWith, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
-import { HybridLogicalClock, hlcMadeAt, hlcPast } from "./hlc.ts";
+import { HybridLogicalClock, hlcMadeAt, hlcNode, hlcPast, hlcPhysicalTime } from "./hlc.ts";
 import { byRecord, recordKey, standingChange } from "./merge.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -678,7 +678,7 @@ export class BackendSyncTarget implements SyncTarget {
    * A change that names its base, against the change the record stands at: taken as it is (its base is
    * the current version, or it creates a record that isn't there), restamped (it is, but its clock is
    * behind the stored version, which would otherwise keep standing), merged with what it missed, refused,
-   * or known: the log has it already, from a push whose answer the client didn't get.
+   * or known: the log has it already, from a push whose answer the client didn't get, or a later one of its device.
    */
   private async compareAndSetOne(
     change: SyncChange,
@@ -687,12 +687,15 @@ export class BackendSyncTarget implements SyncTarget {
     if (current?.version === change.version) return { kind: "known", change: current };
     const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
     const follows = (current?.version ?? null) === change.base;
-    const versions = change.base === null ? [change.version] : [change.version, change.base as string];
+    const own = inList("version", change.base === null ? [change.version] : [change.version, change.base as string]);
+    // … and what the same device has stored since: this is then a push it had given up on that arrives only now, and
+    // what it changed is in the later one. Merged, it would undo that.
+    const since = change.base !== null && hlcPhysicalTime(change.version) !== null ? and(gt("version", change.version), endsWith("version", hlcNode(change.version))) : null;
     const logged = follows ? [] : ((await this.changes
       .all()
-      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), inList("version", versions)))
+      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), since ? or(own, since) : own))
       .list()) as unknown as ChangeRow[]);
-    const known = logged.find((row) => row.version === change.version);
+    const known = logged.find((row) => row.version === change.version) ?? logged.find((row) => row.version > change.version && row.version !== change.base);
     if (known) return { kind: "known", change: toChange(known) };
     // It creates a record of a uuid whose last one was removed. (Not the one that was removed: that is known.)
     if (follows || (change.base === null && gone)) {
