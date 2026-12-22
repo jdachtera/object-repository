@@ -3,6 +3,7 @@ import { all, eq, neq, gt, lt, gte, lte, and, or, not, inList, notInList, contai
 import { parse } from "./parse.js";
 import { field } from "./values.js";
 import type { Expression, ExpressionVisitor } from "./index.js";
+import type { JsonValue } from "../core/types.js";
 
 describe("expression match (in-memory evaluation)", () => {
   it("compares with each comparator", () => {
@@ -33,6 +34,26 @@ describe("expression match (in-memory evaluation)", () => {
     expect(contains("langs", "de").match({ langs: ["de", "en"] })).toBe(true);
     expect(between("age", 30, 35).match({ age: 32 })).toBe(true);
     expect(between("age", 30, 35).match({ age: 36 })).toBe(false);
+  });
+
+  it("finds a value in a list by the same equality as eq(), whatever it is", () => {
+    const values: JsonValue[] = [0, -1.5, "0", "", true, null, NaN, [1, "a"], { a: 1 }, { a: 1, b: [2] }];
+    const seen: Array<JsonValue | undefined> = [...values.map((value) => structuredClone(value)), undefined, false, 1, "1", [1], [], {}, { b: 1 }];
+    for (const value of seen) {
+      const record = { x: value } as never;
+      const member = values.some((each) => eq("x", each).match(record));
+      expect([value, inList("x", values).match(record), notInList("x", values).match(record)]).toEqual([value, member, !member]);
+    }
+  });
+
+  it("goes through a long list once, not for each record it is held to", () => {
+    let read = 0;
+    const values = Object.defineProperty(["a", "b"], 0, { get: () => (read++, "a"), enumerable: true });
+    for (const type of ["in", "nin"] as const) {
+      const listed = parse({ type, property: "x", values });
+      for (let i = 0; i < 100; i++) expect(listed.match({ x: `other ${i}` })).toBe(type === "nin");
+    }
+    expect(read).toBeLessThan(5);
   });
 
   it("reads dotted paths", () => {
