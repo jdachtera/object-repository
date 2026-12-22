@@ -127,6 +127,12 @@ interface WriteTarget {
   pending: PendingWrites;
 }
 
+/** Writes that go ahead of one that is stored at once; `isQueued`: not only what failed flushes may have left. */
+interface EarlierWrites {
+  batch: Batch;
+  isQueued: boolean;
+}
+
 /** Instances are plain objects at runtime; this is their internal, untyped view. */
 type Record_ = Record<string, unknown>;
 
@@ -795,9 +801,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertNotMigrating("persist()");
     const target = this.writeTarget();
     const batch = target.pending.claim(target.backend);
-    batch.refused ??= target.pending.takeRefused();
     await target.pending.exclusive(() => {
-      batch.refused ??= target.pending.takeRefused(); // (of a flush that was under way, `PendingWrites.carry`)
+      batch.refused ??= target.pending.takeRefused(); // in its turn: what is refused by now is for the first `persist()` after it
       return (batch.outcome ??= this.flushBatch(batch, target));
     });
     return this;
@@ -814,16 +819,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Queue writes with `queue` and store them by themselves, for a call that does so at once (`create`, `removeWhere`):
-   * what it resolves or throws is about those alone. What was queued before goes first, as it always has, in a flush
-   * of its own; if that is refused, the `persist()` it was queued for tells of it (`PendingWrites.refuse`). In
+   * what it resolves or throws is about those alone. What was queued before (the call, not its turn) goes first, as it
+   * always has, in a flush of its own; if that is refused, the `persist()` it was queued for tells of it (`PendingWrites.refuse`). In
    * a transaction, whose writes stand or fall together, it is told here. (`ahead: false`, for a patch: that stays
    * queued, and other flushes aren't waited for, as beside a patch the store computes.)
    */
   private flushOwn<T>(queue: () => T, { ahead = true } = {}): Promise<{ queued: T; result: PersistResult }> {
     const target = this.writeTarget();
     const { backend, pending } = target;
+    const earlier = ahead && this.claimEarlier(target);
     const flush = async () => {
-      if (ahead) await this.flushEarlier(target);
+      if (earlier) await this.flushEarlier(earlier, target);
       await this.windows?.settled();
       // From here on in one turn: nothing another caller queues joins it.
       const own = pending.apart(backend);
@@ -839,15 +845,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return ahead ? pending.exclusive(flush) : flush();
   }
 
-  /** Store what is queued and not asked for yet, ahead of a write that is stored at once (`flushOwn`). */
-  private async flushEarlier(target: WriteTarget): Promise<void> {
-    const { backend, pending } = target;
+  /** What is queued and not asked for yet, for a write that is stored at once to have go ahead of it (`flushOwn`). */
+  private claimEarlier({ backend, pending }: WriteTarget): EarlierWrites | undefined {
     const { isQueued } = pending;
-    if (pending.isRefused || !(isQueued || pending.hasFailed)) return;
-    const batch = pending.claim(backend);
-    const flushing = (batch.outcome = this.flushBatch(batch, target));
+    return isQueued || pending.hasFailed ? { batch: pending.claim(backend), isQueued } : undefined; // (else all of it has been told of)
+  }
+
+  private async flushEarlier({ batch, isQueued }: EarlierWrites, target: WriteTarget): Promise<void> {
+    const { pending } = target;
+    batch.refused ??= pending.refusal; // to be told by the next `persist()`, which stores nothing of what was queued by then
+    const flushing = (batch.outcome ??= this.flushBatch(batch, target));
     if (pending.inTransaction) await flushing;
-    else await flushing.catch((error: unknown) => isQueued && pending.refuse(error)); // (else it has been told of)
+    else await flushing.catch((error: unknown) => isQueued && pending.refuse(error));
   }
 
   /**
@@ -1483,7 +1492,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * nothing of other callers': what they had queued goes first, as in any flush, and what they queue meanwhile waits.
    */
   private async removeFollowed(plan: QueryPlan): Promise<number> {
-    await this.pending.exclusive(() => this.flushEarlier(this.writeTarget()));
+    const target = this.writeTarget();
+    const earlier = this.claimEarlier(target);
+    await target.pending.exclusive(async () => {
+      if (earlier) await this.flushEarlier(earlier, target);
+    });
     for (let attempt = 1; ; attempt++) {
       const uuids = await this.backend.queryUuids(plan, this.ctx);
       if (uuids.length === 0) return 0;

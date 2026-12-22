@@ -41,6 +41,8 @@ export interface Removal {
 /** What one flush is to carry. */
 export class Batch {
   writes: TakenWrites = new Map();
+  /** How many writes have been queued for it. */
+  size = 0;
   removals: Removal[] = [];
   /**
    * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
@@ -55,8 +57,8 @@ export class Batch {
   refused?: { reason: unknown };
   /** What failed flushes carried, where this one takes along what they may have left on the backend's queue. */
   retried: TakenWrites[] = [];
-  /** What other managers had on the queue it was taken from: stored or refused with it, and `done` tells them so. */
-  carried: Array<{ pending: PendingWrites; batch: Batch; done: () => void }> = [];
+  /** What other managers had on the queue it was taken from: stored or refused with it, and `settled` tells them which. */
+  carried: Array<{ pending: PendingWrites; batch: Batch; settled: (refused?: { reason: unknown }) => void }> = [];
 
   /** Write the held saves. The batch has to be the current one (`PendingWrites.within`). */
   release(): void {
@@ -65,6 +67,9 @@ export class Batch {
     for (const write of writes) write();
   }
 }
+
+/** How many queued writes are set aside while others are queued that stand or fall together (`PendingWrites.together`). */
+const MOVED_WRITES = 1000;
 
 /**
  * The managers that have writes on the queue of a store. It has one for all of them, whatever layers each has over
@@ -167,6 +172,7 @@ export class PendingWrites {
   /** `holder` queued a write for `uuid` (`write`, where it is one to tell apart from later edits). */
   add(holder: InstanceHolder, uuid: Uuid, write?: QueuedWrite): void {
     note(this.current.writes, holder, uuid, write);
+    this.current.size++;
     this.sharers?.add(this);
   }
 
@@ -197,13 +203,23 @@ export class PendingWrites {
 
   /**
    * Run `queue`, which queues several writes on `backend` that only make sense together: all of them or, where a layer
-   * refuses one as it is queued (a hook, a policy), none, for the next `persist()` would store the others. Only a
-   * layer refuses one there: a store on its own just queues it, and is spared the moving of its queue.
+   * refuses one as it is queued (a hook, a policy), none, for the next `persist()` would store the others. (Only a
+   * layer refuses one there: a store on its own just queues it.) What was queued before is set aside meanwhile, unless
+   * that is so much that moving it for each save would take longer than the saves: then the next `persist()` is refused.
    */
   together(backend: Backend, queue: () => void): void {
-    const others = isLayered(backend) && backend.restorePending ? backend.takePending?.() : undefined;
-    if (others === undefined) return queue();
+    if (!isLayered(backend)) return queue();
     const { current } = this;
+    const others = backend.restorePending && current.size < MOVED_WRITES ? backend.takePending?.() : undefined;
+    if (others === undefined) {
+      const { size } = current;
+      try {
+        return queue();
+      } catch (error) {
+        if (current.size > size) this.refuse(error);
+        throw error;
+      }
+    }
     const before = (this.before = current.writes);
     const held = current.held.size;
     current.writes = new Map();
@@ -290,6 +306,7 @@ export class PendingWrites {
     this.sharers?.delete(this);
     for (const pending of this.sharers ?? []) {
       const theirs = pending.current;
+      if (theirs.removals.length === 0 && [...theirs.writes.values()].every((writes) => writes.size === 0)) continue; // stored since
       pending.current = new Batch();
       // Not on the queue: saves held back, and what is still to follow from the removals.
       pending.current.removals = theirs.removals.splice(0);
@@ -297,7 +314,14 @@ export class PendingWrites {
       theirs.held.clear();
       theirs.retried = [...pending.failed];
       pending.flying.add(theirs);
-      void pending.exclusive(() => new Promise<void>((done) => void batch.carried.push({ pending, batch: theirs, done })));
+      let settled: (refused?: { reason: unknown }) => void = () => {};
+      const outcome = new Promise<{ reason: unknown } | undefined>((resolve) => (settled = resolve));
+      batch.carried.push({ pending, batch: theirs, settled });
+      // In its turn among their own flushes: a `persist()` called before this one took them isn't the one to be told.
+      void pending.exclusive(async () => {
+        const refused = await outcome;
+        if (refused) pending.refuse(refused.reason);
+      });
     }
     this.sharers?.clear();
   }
@@ -362,9 +386,9 @@ export class PendingWrites {
     this.refused ??= { reason };
   }
 
-  /** Whether what is queued now is to be refused with what `refuse` told of. */
-  get isRefused(): boolean {
-    return this.refused !== undefined;
+  /** What `refuse` told of, if what is queued now is to be refused with it. */
+  get refusal(): { reason: unknown } | undefined {
+    return this.refused;
   }
 
   /** What `refuse` told of, for the `persist()` that tells it. */
@@ -412,9 +436,9 @@ export class PendingWrites {
         else if (write) holder.settle(uuid, write, stored.get(`${holder.model}\0${uuid}`));
       }
     }
-    for (const { pending, batch: theirs, done } of batch.carried.splice(0)) {
+    for (const { pending, batch: theirs, settled } of batch.carried.splice(0)) {
       pending.settle(theirs, result);
-      done();
+      settled();
     }
   }
 
@@ -425,10 +449,9 @@ export class PendingWrites {
     if (!refused && batch.writes.size > 0) this.failed.push(batch.writes);
     for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);
     for (const undo of this.undo.splice(0).reverse()) undo();
-    for (const { pending, batch: theirs, done } of batch.carried.splice(0)) {
+    for (const { pending, batch: theirs, settled } of batch.carried.splice(0)) {
       pending.drop(theirs, reason);
-      pending.refuse(reason);
-      done();
+      settled({ reason });
     }
   }
 
