@@ -35,7 +35,8 @@ export class PatchContentionError extends ObjectRepositoryError {
   ) {
     super(
       unmatched
-        ? `A ${write} on "${model}" could not hold the record to what was read: the store doesn't find it by the values it returned (one of a type of the driver's own, sent as text?). Nothing was written to it.`
+        ? `A ${write} on "${model}" could not hold the record to what was read: the store doesn't find it by the values it returned ` +
+            "(one of a type of the driver's own, sent as text?). Nothing was written to it."
         : `A ${write} on "${model}" lost to concurrent writes of the record ${attempts} times in a row; nothing was written to it.`,
       "PATCH_CONTENTION"
     );

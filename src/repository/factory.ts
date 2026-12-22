@@ -20,7 +20,7 @@ export interface BuildContext {
 /** A factory field value: a literal, or a producer called per build with the `BuildContext`. */
 export type FactoryField<T> = T | ((ctx: BuildContext) => T);
 
-/** Per-field overrides/defaults — each field is a literal or a producer (a `Set`, say, edited in place needs one: a literal is shared). */
+/** Per-field overrides/defaults — each field is a literal or a producer (a `Set` edited in place needs one: a literal is shared). */
 export type FactoryInput<M> = { [K in keyof M]?: FactoryField<M[K]> };
 
 export interface FactoryOptions<M> {

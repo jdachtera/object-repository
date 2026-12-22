@@ -140,7 +140,9 @@ export class RemoteBackend implements Backend {
   }
 
   /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
-  private async remoteWrite(method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context, written?: Uuid[]): Promise<number> {
+  private async remoteWrite(
+    method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context, written?: Uuid[]
+  ): Promise<number> {
     this.persisting++;
     let response: WireResponse;
     try {

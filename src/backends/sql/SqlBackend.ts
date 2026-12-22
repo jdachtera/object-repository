@@ -2307,7 +2307,8 @@ export class SqlBackend
       // with a rollback, and no error; MySQL has rolled back on a deadlock, and would commit what came after it.
       if (failed) {
         const { error } = failed;
-        const ended = (error as { errno?: unknown } | null)?.errno === MYSQL_DEADLOCK || (await txExec.run("SELECT 1", []).then(() => false, () => true));
+        const deadlock = (error as { errno?: unknown } | null)?.errno === MYSQL_DEADLOCK;
+        const ended = deadlock || (await txExec.run("SELECT 1", []).then(() => false, () => true));
         if (ended) throw scoped.uniqueViolation(error) ?? error;
       }
       await scoped.persist(ctx);

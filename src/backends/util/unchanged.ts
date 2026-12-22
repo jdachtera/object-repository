@@ -25,7 +25,8 @@ export function unchanged(row: JsonObject, fields: Iterable<string>): Expression
 export function unchangedInside(row: JsonObject, fields: Iterable<string>): Expression {
   const paths = (path: string, value: JsonValue | undefined): string[] => {
     const isObject = typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
-    return isObject ? Object.keys(value).filter((key) => !key.includes(".")).flatMap((key) => paths(`${path}.${key}`, (value as JsonObject)[key])) : [path];
+    if (!isObject) return [path];
+    return Object.keys(value).filter((key) => !key.includes(".")).flatMap((key) => paths(`${path}.${key}`, (value as JsonObject)[key]));
   };
   return unchanged(row, [...new Set(fields)].flatMap((field) => paths(field, valueAt(row, field))));
 }

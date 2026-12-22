@@ -1,5 +1,8 @@
 import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting, isTextSearching, isTransactional, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
+import {
+  isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting, isTextSearching,
+  isTransactional, isUpserting, isVectorSearching, isWindowing
+} from "../core/Backend.ts";
 import type { IndexSpec, MultiPatchingBackend, PatchOp, RewritingBackend, Rewritten, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
@@ -878,7 +881,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         return result;
       } catch (error) {
         // A record a removal cascaded to has been changed since it was read: what the removals come to is worked out again.
-        const again = own !== undefined && !queue && consequences.length > 0 && (error as { code?: unknown } | null)?.code === REMOVAL_CONDITION && attempt < CHECKED_ATTEMPTS;
+        const moved = consequences.length > 0 && (error as { code?: unknown } | null)?.code === REMOVAL_CONDITION;
+        const again = own !== undefined && !queue && moved && attempt < CHECKED_ATTEMPTS;
         if (!again) {
           pending.drop(batch, error);
           throw error;
@@ -1097,7 +1101,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
     pre.node = substituteNode(pre.node, this.mirrors); // a guard naming a renamed field reads the live one
     // Nothing to write, which Mongo refuses to be asked: only whether the record is there, and the guard holds.
-    if (Object.keys(ops).length === 0) return (await this.countStored({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } })) > 0;
+    if (Object.keys(ops).length === 0) {
+      return (await this.countStored({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } })) > 0;
+    }
     if (isMultiPatching(this.backend) && this.nativePatchable(ops)) {
       const range = this.rangeGuard(ops);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
@@ -1131,7 +1137,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return kept.includes(name) || (kind !== undefined && kind !== "computed");
     };
     const { backend } = this;
-    if (isRewriting(backend)) return (await this.rewriteRows(backend, where, ops, (queue) => this.flushOwn(queue, { ahead: false }), { seen, only })).length;
+    if (isRewriting(backend)) {
+      return (await this.rewriteRows(backend, where, ops, (queue) => this.flushOwn(queue, { ahead: false }), { seen, only })).length;
+    }
     if (isMultiPatching(backend) && written.every(stored)) {
       if (this.scoped || !isTransactional(backend) || !backend.capabilities.transactions) return this.patchAsRead(backend, where, ops, seen);
       // A backend, or a layer, from before 3.0.0 with transactions: together there too, by the store itself where it is reached.
@@ -1169,7 +1177,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** The stored records `where` matches, in uuid order. */
   private async rowsToPatch(backend: Backend, where: ExpressionNode): Promise<JsonObject[]> {
-    return (await backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx)).sort((a, b) => byUuid(String(a.uuid), String(b.uuid)));
+    const rows = await backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
+    return rows.sort((a, b) => byUuid(String(a.uuid), String(b.uuid)));
   }
 
   /**
@@ -1187,8 +1196,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): Promise<Array<{ before: JsonObject; after: JsonObject }>> {
     let uuids: Uuid[];
     if (only !== undefined) uuids = [only];
-    else if (backend.rewritesPerPersist === undefined) uuids = await backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
-    else {
+    else if (backend.rewritesPerPersist === undefined) {
+      uuids = await backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
+    } else {
       // Written in several flushes: so that a refused value still writes nothing, each is computed beforehand too.
       const rows = await backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
       uuids = rows.map((row) => String(this.patchRow(row, ops).uuid));
@@ -3272,7 +3282,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * The uuids of this model's records (soft-deleted ones included) whose `name` references one of `uuids` (`where`) — but
    * for those saved along with the removal that no longer do.
    */
-  private async referrers(name: string, where: ExpressionNode, uuids: readonly Uuid[], saving: (model: string, uuid: Uuid) => QueuedWrite | undefined): Promise<Uuid[]> {
+  private async referrers(
+    name: string, where: ExpressionNode, uuids: readonly Uuid[], saving: (model: string, uuid: Uuid) => QueuedWrite | undefined
+  ): Promise<Uuid[]> {
     if (uuids.length === 0) return [];
     const found = await this.writeTarget().backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
     return found.filter((uuid) => {
@@ -3511,7 +3523,8 @@ const byUuid = (a: Uuid, b: Uuid): number => (a < b ? -1 : a > b ? 1 : 0);
 function valuesIn(node: unknown): number {
   if (Array.isArray(node)) return node.reduce((sum: number, item) => sum + valuesIn(item), 0);
   if (node === null || typeof node !== "object") return 0;
-  return Object.entries(node).reduce((sum, [key, item]) => sum + (key === "value" ? 1 : key === "values" ? (item as unknown[]).length : valuesIn(item)), 0);
+  const count = ([key, item]: [string, unknown]): number => (key === "value" ? 1 : key === "values" ? (item as unknown[]).length : valuesIn(item));
+  return Object.entries(node).reduce((sum, entry) => sum + count(entry), 0);
 }
 
 /** The `written` fields of `rows` as a patch that gives each record its own: told apart by the uuid, where there are several. */

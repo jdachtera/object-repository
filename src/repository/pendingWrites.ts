@@ -173,7 +173,8 @@ export class PendingWrites {
 
   /** Whether a flush under way carries a write of `holder` to `uuid`. */
   carries(holder: InstanceHolder, uuid: Uuid): boolean {
-    return [...this.flying].some((batch) => batch.writes.get(holder)?.has(uuid)) || [...this.transactions].some((tx) => tx.carries(holder, uuid));
+    if ([...this.flying].some((batch) => batch.writes.get(holder)?.has(uuid))) return true;
+    return [...this.transactions].some((tx) => tx.carries(holder, uuid));
   }
 
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
