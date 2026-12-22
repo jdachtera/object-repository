@@ -3387,11 +3387,14 @@ export class SqlBackend
         };
 
         const batchSize = d.anyOf && fields.length > 1 ? Math.max(1, Math.floor(30_000 / fields.length)) : tuples.length;
-        for (let start = 0; start < tuples.length; start += batchSize) {
-          const keys = keyPredicate(tuples.slice(start, start + batchSize));
-          const sql = d.finalize(`SELECT uuid FROM ${d.ref(model)} WHERE ${notIn.sql} AND ${keys.sql} AND ${scope.sql} LIMIT 1`);
-          const rows = await exec.run(sql, coerce([...notIn.params, ...keys.params, ...scope.params]));
-          if (rows.length > 0) throw new UniqueConstraintError(model, fields);
+        // MySQL has every value in the statement: the keys go in statements of a length it takes, and freed uuids that
+        // would fill one by themselves are looked for among the rows found instead.
+        const listed = !d.anyOf && lengthOf(freedList) > MAX_BATCH_LENGTH / 4;
+        for (const batch of batches(tuples, batchSize, d.anyOf ? Number.POSITIVE_INFINITY : MAX_BATCH_LENGTH, lengthOf)) {
+          const keys = keyPredicate(batch);
+          const found = `SELECT uuid FROM ${d.ref(model)} WHERE ${listed ? "" : `${notIn.sql} AND `}${keys.sql} AND ${scope.sql}${listed ? "" : " LIMIT 1"}`;
+          const rows = await exec.run(d.finalize(found), coerce([...(listed ? [] : notIn.params), ...keys.params, ...scope.params]));
+          if (rows.some((row) => !listed || !freed.has(String(row.uuid)))) throw new UniqueConstraintError(model, fields);
         }
       }
     }
