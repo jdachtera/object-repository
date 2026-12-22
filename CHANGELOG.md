@@ -415,6 +415,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - SQLite: a table first made by a read inside your own transaction is made again after its ROLLBACK ("no
   such table" before). Several `SQLiteBackend`s over one database handle take turns; their writes failed
   when they met.
+- Mongo: `new MongoBackend(client.db("app"))` compiles with the driver's own types; it needed a cast.
 - A record saved twice in one `persist()` no longer keeps its first value of a unique field from other
   records, in memory. Mongo without transactions: a refused `persist()` that moved unique values between
   records is undone completely.
