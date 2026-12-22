@@ -3,11 +3,15 @@
  * `$eq` with an array also matches a stored array holding it as an element (`[[1, 2], 3]` for `[1, 2]`);
  * it is paired with an `$expr` that keeps only the whole match, in `eq`, `neq`, `inList` and `notInList`,
  * and `contains` with an array value matches an element equal to it, never the whole field.
+ *
+ * Any other comparison is with the array as one value too, which no scalar equals and none is less than, where
+ * Mongo would try each element: in a field nobody declared, an `array()` one, and on the way of a dotted path.
  */
 import { describe } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { array, text } from "../properties/factories.js";
-import { any, contains, eq, inList, neq, notInList } from "../expressions/builders.js";
+import { any, between, contains, eq, exists, gt, includesText, inList, isNotNull, isNull, lte, neq, not, notInList, startsWith } from "../expressions/builders.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 import type { Expression } from "../expressions/Expression.js";
@@ -65,5 +69,70 @@ describe("an array comparand where Mongo takes no $expr", () => {
     } catch (error) {
       return /Can't build the partial unique index/.test(String(error)) ? "ok" : String(error).slice(0, 80);
     }
+  });
+});
+
+describe("a comparison with a stored array", () => {
+  const STORED: Record<string, JsonValue> = {
+    scalar: "a", number: 5, object: { k: "a" }, null: null, elements: ["a", "b"], one: ["a"], none: ["q"], empty: [], numbers: [1, 10],
+    nulls: ["a", null], nested: [["a", "b"], "z"], objects: [{ k: "a" }, { k: "b" }], inside: { k: ["a", "b"] }, last: "z"
+  };
+  const comparisons = (path: string): Record<string, Expression> => ({
+    eq: eq(path, "a"),
+    neq: neq(path, "a"),
+    "eq object": eq(path, { k: "a" }),
+    "neq object": neq(path, { k: "a" }),
+    "eq null": eq(path, null),
+    "neq null": neq(path, null),
+    inList: inList(path, ["a", "z"]),
+    notInList: notInList(path, ["a", "z"]),
+    "inList with null": inList(path, ["a", null]),
+    "notInList with null": notInList(path, ["a", null]),
+    "inList with an array": inList(path, [["a", "b"], "z"] as never),
+    "notInList with an array": notInList(path, [["a", "b"], "z"] as never),
+    "notInList of nothing": notInList(path, []),
+    gt: gt(path, 4),
+    lte: lte(path, "b"),
+    between: between(path, 2, 6),
+    startsWith: startsWith(path, "a"),
+    "any text": includesText(path, ""),
+    contains: contains(path, "a"),
+    "contains null": contains(path, null)
+  });
+  const answers = async (backend: Backend, model: string, filters: Record<string, Expression>) => {
+    const out: Record<string, string[]> = {};
+    const plan = (where: Expression) => ({ model, where: where.serialize(), order: [], paging: { start: 0 } });
+    for (const [name, filter] of Object.entries(filters)) {
+      out[name] = (await backend.queryUuids(plan(filter), SYSTEM_CONTEXT)).sort();
+      out[`not ${name}`] = (await backend.queryUuids(plan(not(filter)), SYSTEM_CONTEXT)).sort();
+    }
+    return out;
+  };
+
+  for (const path of ["x", "x.k"]) {
+    onEveryEngine(engines, `is with the array itself, in the undeclared ${path}`, async (backend) => {
+      const orm = new RepositoryManager({ backend });
+      orm.define({ name: "mae_undeclared", properties: { name: text() } });
+      await orm.ready();
+      for (const [uuid, x] of Object.entries(STORED)) backend.save("mae_undeclared", { uuid, name: uuid, x }, SYSTEM_CONTEXT);
+      backend.save("mae_undeclared", { uuid: "absent", name: "absent" }, SYSTEM_CONTEXT);
+      await backend.persist(SYSTEM_CONTEXT);
+      return answers(backend, "mae_undeclared", comparisons(path));
+    });
+  }
+
+  onEveryEngine(engines, "is with the array itself in an array() field, save that a scalar is looked for in it", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const rows = orm.define({ name: "mae_declared", properties: { x: array<JsonValue>() } });
+    await orm.ready();
+    for (const [uuid, x] of Object.entries(STORED)) if (Array.isArray(x)) rows.save(rows.createInstance({ uuid, x }));
+    rows.save(rows.createInstance({ uuid: "absent" }));
+    await rows.persist();
+    const out: Record<string, string[]> = {};
+    for (const [name, filter] of Object.entries({ ...comparisons("x"), isNull: isNull("x"), isNotNull: isNotNull("x"), exists: exists("x") })) {
+      out[name] = (await rows.all().filter(filter).listUuids()).sort();
+      out[`not ${name}`] = (await rows.all().filter(not(filter)).listUuids()).sort();
+    }
+    return out;
   });
 });

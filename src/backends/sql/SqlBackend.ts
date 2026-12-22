@@ -13,7 +13,7 @@
  * change feed. `patchMany` runs natively under row locks; upserts use the repository's
  * read-modify-write fallback.
  */
-import { parseTextQuery } from "../../expressions/textSearch.ts";
+import { holdWords, parseTextQuery } from "../../expressions/textSearch.ts";
 import type {
   AggregatingBackend,
   LeasingBackend,
@@ -83,7 +83,7 @@ import { canonicalVector, formatVector, parseVector, vectorDimensions, vectorSco
  */
 export interface SqlExecutor {
   run(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
-  transaction?<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  transaction?<T>(fn: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;
   /**
    * The driver has no interactive transaction (Cloudflare D1): a transaction's writes are sent as one
    * batch when it ends and its reads run at once, outside it. So the backend never reads-then-writes
@@ -101,6 +101,17 @@ export interface SqlExecutor {
    * out: they change how a search finds its records, not what a record is.
    */
   runWith?(settings: Readonly<Record<string, string>>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
+  /**
+   * Whether a transaction is open on the connection `run` uses, so that what it creates there can still be
+   * rolled back. For one connection shared with the application, on an engine whose DDL a rollback undoes.
+   */
+  transactionOpen?(): Promise<boolean>;
+}
+
+/** What an executor is told of a transaction it is asked for; one may ignore it. */
+export interface TransactionOptions {
+  /** `fn` runs the application's code, which may wait for another transaction on the same executor. */
+  interactive?: boolean;
 }
 
 /**
@@ -261,6 +272,11 @@ export class SqlBackend
    * none): read from the catalog, since a `vector(n)` field is text in a table made without the extension.
    */
   private readonly vectorColumns = new Map<string, ReadonlyMap<string, number>>();
+  /**
+   * The columns of each model's table that hold no text, with their type there (Postgres): a field declared as text,
+   * or as a vector, that a migration has yet to change can't be indexed or searched as one.
+   */
+  private readonly otherColumns = new Map<string, ReadonlyMap<string, string>>();
   /** The physical names of vector indexes seen in the catalog as they are declared (`vectorIndexState`). */
   private readonly vectorIndexes = new Set<string>();
   /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
@@ -811,6 +827,8 @@ export class SqlBackend
     const probe = this.dialect.columnsQuery(model);
     const rows = await this.exec.run(probe.sql, probe.params);
     await this.readVectorColumns(model, rows);
+    const others = rows.filter((row) => row.data_type !== undefined && !TEXT_TYPES.has(String(row.data_type)));
+    this.otherColumns.set(model, new Map(others.map((row) => [String(row.column_name), String(row.data_type)])));
     return new Set(rows.map((row) => String(row.column_name)));
   }
 
@@ -999,7 +1017,7 @@ export class SqlBackend
     const notice = (message: string) => {
       if (!portable) this.notice(model, `The vector index "${index.name}" on "${model}" ${message}`);
     };
-    if (!holdsVectors(types.get(field))) return;
+    if (!holdsVectors(types.get(field)) || this.unindexable(model, index, "vector")) return;
     const vector = await this.pgVector(true);
     if (!vector) {
       notice(`wasn't built: the server has no pgvector extension this role can create or use. nearest() reads every matching record; install pgvector, or declare the index portable: "compact".`);
@@ -1047,6 +1065,21 @@ export class SqlBackend
     return "built";
   }
 
+  /**
+   * Whether a field of `index` is in a column of another type than it is declared with, which no index of this
+   * `kind` can be over: reported, and the model works without the index.
+   */
+  private unindexable(model: string, index: IndexSpec, kind: "text" | "vector"): boolean {
+    const field = index.fields.find(({ path }) => this.otherColumns.get(model)?.has(path))?.path;
+    if (field === undefined) return false;
+    this.notice(
+      model,
+      `The ${kind} index "${index.name}" on "${model}" wasn't built: "${field}" is declared as ${kind}, and its column holds ${this.otherColumns.get(model)!.get(field)}. ` +
+        `Change the column in a migration (retypeField, or a new field); until then, ${kind === "text" ? "search()" : "nearest()"} reads the matching records.`
+    );
+    return true;
+  }
+
   private notice(model: string, message: string): void {
     this.notices.set(model, [...(this.notices.get(model) ?? []), message]);
   }
@@ -1057,7 +1090,7 @@ export class SqlBackend
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
     const cols = this.columnTypes(plan.model);
-    if (!holdsVectors(cols.get(search.field))) return null;
+    if (!holdsVectors(cols.get(search.field)) || this.otherColumns.get(plan.model)?.has(search.field)) return null;
     const vector = await this.pgVector();
     if (!vector) return null;
     const dialect = this.withRelated(await this.alterDialect(), plan.model);
@@ -1129,9 +1162,10 @@ export class SqlBackend
   private async provisionTextIndex(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
     if (this.dialect.name === "sqlite") return this.provisionFts5(model, index, types);
     const fullText = (await this.alterDialect()).fullText;
-    if (!fullText || !index.fields.every((field) => types.get(field.path) === "text")) return;
+    if (!fullText || !index.fields.every((field) => types.get(field.path) === "text") || this.unindexable(model, index, "text")) return;
     const columns = index.fields.map((field) => this.dialect.column(field.path));
-    await this.exec.run(fullText.index(model, physicalIndexName(model, index.name, this.dialect.maxIdentifierLength), columns, index.language ?? "simple"), []);
+    const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
+    await this.createIndexOnce(model, index.name, name, fullText.index(model, name, columns, index.language ?? "simple"));
   }
 
   /**
@@ -1201,11 +1235,13 @@ export class SqlBackend
     if (exists.length === 0) return null;
     const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
+    const include = parsed.include.filter((term) => holdWords([term])); // punctuation alone is in no index
+    if (include.length === 0) return [];
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, this.dialect, cols);
     if (!where) return null;
     const phrase = (term: string) => `"${term.replace(/"/g, '""')}"`;
-    const match = `(${parsed.include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
+    const match = `(${include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
     const q = (name: string) => this.dialect.column(name);
     const [t, f] = [q("__t"), q(table)];
     const sql = this.dialect.finalize(
@@ -1224,7 +1260,7 @@ export class SqlBackend
    * Search a declared `text` index with the engine's own full-text search (`TextSearchingBackend`):
    * under the plan's filter, best `ts_rank` first, ties by uuid, cut to the plan's page. `null` where it
    * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
-   * compile, a `match` it doesn't know.
+   * compile, a `match` it doesn't know, a query with nothing to look for.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
     if (!["all", "any"].includes(asked.match ?? "all")) return null;
@@ -1235,12 +1271,13 @@ export class SqlBackend
     const dialect = await this.alterDialect();
     const fullText = dialect.fullText;
     const cols = this.columnTypes(plan.model);
-    if (!fullText || !index.fields.every((field) => cols.get(field.path) === "text")) return null;
+    if (!fullText || !index.fields.every((field) => cols.get(field.path) === "text" && !this.otherColumns.get(plan.model)?.has(field.path))) return null;
     const where = compileWhere(plan.where, dialect, cols);
     if (!where) return null;
     const columns = index.fields.map((field) => dialect.column(field.path));
     const config = index.language ?? "simple";
     const { include, exclude } = parseTextQuery(query, asked);
+    if (include.length === 0 && !holdWords(exclude)) return null; // an empty `tsquery` matches nothing
     const any = asked.match === "any" && include.length > 0;
     if (any && !fullText.anyQuery) return null;
     const [tsQuery, terms] = any ? [fullText.anyQuery!(config, include.length, exclude.length), [...include, ...exclude]] : [undefined, [query]];
@@ -2118,12 +2155,13 @@ export class SqlBackend
       const result = await fn(scoped);
       await scoped.persist(ctx);
       return result;
-    });
+    }, { interactive: true });
     // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
     // model) is now true of the database, so this backend must stop encoding against the old one.
     // And what it wrote is now stored: only now do this backend's listeners hear of it.
     if (scoped) {
       this.adoptSchema(scoped);
+      if (scoped.touched.size > 0 && (await this.exec.transactionOpen?.())) for (const model of scoped.touched) this.provisioned.delete(model);
       for (const event of scoped.held ?? []) this.emit(event);
     }
     return result;
@@ -2140,6 +2178,7 @@ export class SqlBackend
       const vectors = scoped.vectorColumns.get(model);
       if (vectors) this.vectorColumns.set(model, vectors);
       else this.vectorColumns.delete(model);
+      this.otherColumns.set(model, scoped.otherColumns.get(model) ?? new Map());
       const fields = scoped.schemas.get(model);
       if (fields) this.schemas.set(model, fields);
       else this.schemas.delete(model);
@@ -2169,6 +2208,7 @@ export class SqlBackend
     scoped.collationAnswer = this.collationAnswer;
     scoped.vectorAnswer = { ...this.vectorAnswer }; // an extension created in the transaction goes with it, unless it commits
     this.vectorColumns.forEach((columns, model) => scoped.vectorColumns.set(model, columns));
+    this.otherColumns.forEach((columns, model) => scoped.otherColumns.set(model, columns));
     this.vectorIndexes.forEach((name) => scoped.vectorIndexes.add(name));
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
@@ -2292,12 +2332,15 @@ export class SqlBackend
     let pending = this.provisioned.get(model);
     if (!pending) {
       if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
-      const attempt = this.provision(model);
+      // In a transaction that is open on the connection it can still be rolled back: not for good yet.
+      const attempt = this.provision(model).then(() => this.exec.transactionOpen?.());
       pending = attempt;
       this.provisioned.set(model, attempt);
       attempt.then(
-        () => {
-          if (this.provisioned.get(model) === attempt) this.provisionErrors.delete(model);
+        (open) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisionErrors.delete(model);
+          if (open) this.provisioned.delete(model);
         },
         (error: unknown) => {
           if (this.provisioned.get(model) !== attempt) return;
@@ -2788,6 +2831,9 @@ const textOfVector = (type: string): string => (vectorDimensions(type) === null 
 
 /** Whether a column can hold a `vector()` field: one of pgvector's type, or text. */
 const holdsVectors = (type: string | undefined): boolean => type === "text" || vectorDimensions(type) !== null;
+
+/** Postgres's `data_type` of a column that holds text, or may: an extension's own type (`citext`, or pgvector's, `readVectorColumns`). */
+const TEXT_TYPES = new Set(["text", "character varying", "character", "name", "USER-DEFINED"]);
 
 /** The stored types of the columns `op` creates or changes. */
 function typesOf(op: MigrationOp): string[] {

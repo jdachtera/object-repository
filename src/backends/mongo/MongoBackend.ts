@@ -240,8 +240,18 @@ class NativeFields {
   constructor(
     readonly bigints: ReadonlySet<string> = NO_FIELDS,
     readonly decimals: ReadonlyMap<string, { precision: number; scale: number }> = new Map(),
-    private readonly decimal128?: Decimal128Class
+    private readonly decimal128?: Decimal128Class,
+    /** The declared types; left out where the model isn't known (`compileMongoFilter` called alone). */
+    private readonly types?: ReadonlyMap<string, string>
   ) {}
+  /** Whether a stored value at `path` may be an array, or be inside one: unless its field is declared as a single value. */
+  maybeArray(path: string): boolean {
+    return this.types !== undefined && !isSingleValue(this.types.get(path.split(".")[0]!));
+  }
+  /** Whether `path` is an `array()` field. */
+  array(path: string): boolean {
+    return this.types?.get(path) === "array";
+  }
   bigint(name: string): boolean {
     return this.bigints.has(name);
   }
@@ -482,8 +492,12 @@ function arrayKeyError(model: string, index: string, path: string): Error {
   );
 }
 
-/** The stored-type tags whose values are never an array (and `array`, which `planIndex` refuses outright). */
-const NEVER_HOLDS_ARRAYS = new Set(["text", "integer", "float", "boolean", "date", "json", "array"]);
+const SINGLE_VALUES = new Set(["text", "integer", "float", "boolean", "date", "json", "bigint"]);
+
+/** Whether a field of the stored-type tag `type` holds one value, never an array (a `json()` is stored as its text). */
+function isSingleValue(type: string | undefined): boolean {
+  return type !== undefined && (SINGLE_VALUES.has(type) || decimalSpec(type) !== null || vectorDimensions(type) !== null);
+}
 
 /**
  * The refusal of a unique index over an `array()` field. Mongo indexes an array element by element
@@ -513,6 +527,24 @@ function matchedCount(result: unknown): number {
 /** The `{ key: encodedId }` filter selecting one record by its model id. */
 function keyFilter(id: string, identity: MongoIdentity): MongoFilter {
   return { [identity.field]: identity.encode(id) };
+}
+
+/** A `$text` query as the server reads it: the `parsedTextQuery` of its `explain`. */
+type SearchedTerms = Record<"terms" | "negatedTerms" | "phrases" | "negatedPhrases", string[]>;
+
+/** The `parsedTextQuery` in an `explain`, wherever this version and kind of deployment puts it. */
+function parsedTextQuery(explained: unknown): SearchedTerms | null {
+  if (typeof explained !== "object" || explained === null) return null;
+  const parsed = (explained as { parsedTextQuery?: Partial<SearchedTerms> }).parsedTextQuery;
+  if (Array.isArray(parsed?.terms)) {
+    const { terms, negatedTerms = [], phrases = [], negatedPhrases = [] } = parsed;
+    return { terms: [...new Set(terms)], negatedTerms, phrases, negatedPhrases };
+  }
+  for (const value of Object.values(explained)) {
+    const found = parsedTextQuery(value);
+    if (found) return found;
+  }
+  return null;
 }
 
 const CAPABILITIES: Capabilities = {
@@ -643,10 +675,9 @@ export class MongoBackend
 
   /** The model's fields stored as native numbers: `bigint()` as NumberLong, `decimal(p,s)` as Decimal128. */
   private natives(model: string): NativeFields {
-    const types = this.fieldTypes.get(model);
-    if (!types) return NO_NATIVES;
+    const types = this.fieldTypes.get(model) ?? new Map<string, string>();
     const decimals = new Map([...types].flatMap(([name, type]) => (decimalSpec(type) ? [[name, decimalSpec(type)!] as const] : [])));
-    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128);
+    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128, types);
   }
 
   registeredIndexes(model: string): IndexSpec[] | undefined {
@@ -737,8 +768,8 @@ export class MongoBackend
     for (const index of indexes) {
       if (!index.unique || index.text) continue;
       const canHoldArray = (path: string) => {
-        const type = types.get(path.split(".")[0]!) ?? "";
-        return !NEVER_HOLDS_ARRAYS.has(type) && vectorDimensions(type) === null;
+        const type = types.get(path.split(".")[0]!);
+        return type !== "array" && !isSingleValue(type); // an `array()` is refused outright (`planIndex`)
       };
       const fields = index.fields.filter((field) => field.path !== "uuid" && canHoldArray(field.path));
       if (fields.length) await this.refuseStoredArrays(model, { ...index, fields }, new Map());
@@ -972,10 +1003,9 @@ export class MongoBackend
 
   /**
    * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
-   * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
-   * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
-   * would match any of several words, and a phrase isn't stemmed. With `match: "any"` they go as words. A `-`
-   * one excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
+   * `textScore` first, ties by uuid, cut to the plan's page. Every word and phrase of the query is required, a
+   * word in any form the index's language gives it; with `match: "any"` one of the words is enough. A `-` one
+   * excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
    * several terms any of which may match (`$text` requires each phrase), a filter with a condition Mongo
    * can't compute.
    */
@@ -988,29 +1018,91 @@ export class MongoBackend
     if (parsed.include.length === 0) return null;
     const { filter, residual } = this.split(plan.model, plan.where);
     if (residual) return null;
-    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
-    let required: string[];
-    if (any && parsed.include.length > 1) {
-      const words = parsed.include.map(textWords);
-      if (words.some((sequence) => sequence.length > 1)) return null;
-      required = words.flat();
-    } else {
-      const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
-      required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
-    }
-    if (required.length === 0) return null;
+    const include = parsed.include.filter((term) => textWords(term).length > 0); // punctuation alone is in no index
+    const oneWord = (term: string) => textWords(term).length === 1;
+    if (any && include.length > 1 && !include.every(oneWord)) return null;
+    const { start, end } = plan.paging;
+    if (include.length === 0 || (end !== undefined && end <= start)) return []; // Mongo reads a limit of 0 as none
     await this.ensureAll([plan.model]);
+    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
     // One word excludes itself (and its other forms, stemmed); as a phrase it would exclude every word it is part of.
-    const excluded = parsed.exclude.map((term) => (textWords(term).length === 1 ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
-    const search = [...required, ...excluded].join(" ");
+    const excluded = parsed.exclude.map((term) => (oneWord(term) ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
+    let search: string;
+    if (include.every(oneWord) && (any || include.length === 1)) search = include.flatMap(textWords).join(" ");
+    else {
+      // "chef's" is one word to the English stemmer; "cream-soup" is two in a row.
+      const read = (term: string) => (oneWord(term.replace(/['’]/g, "")) ? term.replace(/^[^\p{L}\p{N}\p{M}]+|"/gu, "") : phrase(term));
+      const terms = await this.searchedTerms(plan.model, [...include.map(read), ...excluded].join(" "));
+      if (terms) return this.searchAll(plan, filter, terms);
+      // Left to `$text` alone, which matches any of several words but requires each phrase, a required word goes
+      // as a phrase: unstemmed, and found inside another word too.
+      search = include.map(phrase).join(" ");
+    }
     const score = { $meta: "textScore" };
-    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
-    if (plan.paging.start) options.skip = plan.paging.start;
-    if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
-    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: search } }] }, options as never).toArray();
-    const identity = this.identityFor(plan.model);
-    const natives = this.natives(plan.model);
-    return docs.map(({ __score, ...doc }) => ({ row: fromStored(doc, plan.model, identity, natives), score: Number(__score) }));
+    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score, [this.identityFor(plan.model).field]: 1 } };
+    if (start) options.skip = start;
+    if (end !== undefined) options.limit = end - start;
+    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: [search, ...excluded].join(" ") } }] }, options as never).toArray();
+    return docs.map(({ __score, ...doc }) => this.hit(plan.model, doc, __score));
+  }
+
+  private hit(model: string, doc: Record<string, unknown>, score: unknown): { row: JsonObject; score: number } {
+    return { row: fromStored(doc, model, this.identityFor(model), this.natives(model)), score: Number(score) };
+  }
+
+  /**
+   * What the server looks for with the `$text` query `search`: its words as the index of `model` has them, stemmed
+   * and without the language's stop words, those of its phrases among them. `null` where it doesn't say (a
+   * service compatible with Mongo only in part).
+   */
+  private async searchedTerms(model: string, search: string): Promise<SearchedTerms | null> {
+    const explain = { find: model, filter: { $text: { $search: search } } };
+    const answer = await this.db.command?.({ explain, verbosity: "queryPlanner" }).catch(() => null);
+    return parsedTextQuery(answer);
+  }
+
+  /**
+   * The search for the documents holding every one of the terms. `$text` requires no more than one word, and a query
+   * takes one `$text`: so each term is searched for by itself, and a document is a hit that all of these
+   * searches find, with the sum of their scores.
+   */
+  private async searchAll(plan: QueryPlan, filter: MongoFilter, searched: SearchedTerms): Promise<Array<{ row: JsonObject; score: number }>> {
+    const { terms, negatedTerms, phrases, negatedPhrases } = searched;
+    if (terms.length === 0) return []; // stop words alone
+    const quoted = (texts: readonly string[], sign = "") => texts.map((text) => `${sign}"${text}"`).join(" ");
+    // A phrase is compared with the text itself, and may begin and end inside a word there: its words are among
+    // the terms.
+    const searches = phrases.length ? [...terms, quoted(phrases)] : [...terms];
+    searches[0] += ` ${negatedTerms.map((term) => `-${term}`).join(" ")} ${quoted(negatedPhrases, "-")}`;
+    const [first, ...others] = searches.map((search, i) => [
+      // In no language, for the terms are stemmed already, but for "o'clock": one word in English alone.
+      { $match: { $and: [filter, { $text: { $search: search, ...(search.includes("'") ? {} : { $language: "none" }) } }] } },
+      { $project: { key: `$${this.identityFor(plan.model).field}`, score: i < terms.length ? { $meta: "textScore" } : { $literal: 0 } } }
+    ]);
+    const { start, end } = plan.paging;
+    const collection = this.db.collection(plan.model);
+    const hits = await collection
+      .aggregate([
+        ...first!,
+        ...others.map((pipeline) => ({ $unionWith: { coll: plan.model, pipeline } })),
+        { $group: { _id: "$_id", key: { $first: "$key" }, score: { $sum: "$score" }, searches: { $sum: 1 } } },
+        { $match: { searches: searches.length } },
+        { $sort: { score: -1, key: 1 } },
+        ...(start ? [{ $skip: start }] : []),
+        ...(end === undefined ? [] : [{ $limit: end - start }]),
+        { $project: { score: 1 } }
+      ])
+      .toArray();
+    // Read under the filter again: a document may have been changed out of it since.
+    const docs = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < hits.length; i += KEY_CHUNK) {
+      const ids = hits.slice(i, i + KEY_CHUNK).map((hit) => hit._id);
+      for (const doc of await collection.find({ $and: [filter, { _id: { $in: ids } }] }).toArray()) docs.set(String(doc._id), doc);
+    }
+    return hits.flatMap(({ _id, score }) => {
+      const doc = docs.get(String(_id));
+      return doc ? [this.hit(plan.model, doc, score)] : [];
+    });
   }
 
   /**
@@ -1313,9 +1405,9 @@ export class MongoBackend
     // path under a unique index could collide. Where the filter names a path the insert doesn't
     // write, it goes beside a clause that never matches (no stored `_id` is the BSON MinKey; one the
     // optimizer can't drop, as it drops `$in: []`): the server seeds from an `$or` only of one clause, so
-    // it means the same and seeds nothing. A filter of only written paths stays as it is — the server
-    // retries a duplicate key between two concurrent upserts only for a plain equality filter — and the
-    // wrapped one retries it here, once: the other upsert's insert is now there to update.
+    // it means the same and seeds nothing. The server retries a duplicate key between two concurrent upserts
+    // only for a filter of plain equalities, so any other is tried again here, once: the other upsert's insert
+    // is now there to update.
     const insertWrites = [...Object.keys(mappedSet), ...Object.keys(mappedInsert), field];
     const seeds = filterPaths(filter).some((path) => !insertWrites.some((key) => overlaps(key, path)));
     const sent = seeds ? { $or: [filter, { _id: { $type: "minKey" } }] } : filter;
@@ -1325,7 +1417,7 @@ export class MongoBackend
       try {
         result = await upsertOnce();
       } catch (error) {
-        if (!seeds || (error as { code?: unknown }).code !== 11000) throw error;
+        if ((error as { code?: unknown }).code !== 11000) throw error;
         result = await upsertOnce();
       }
     } catch (error) {
@@ -1961,6 +2053,26 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     private readonly natives: NativeFields = NO_NATIVES
   ) {}
 
+  /** Whether an array may be stored at `property` or on the way to it: not in the key, nor in an id-typed reference. */
+  protected maybeArray(property: string): boolean {
+    return property !== "uuid" && !this.refs.has(property) && this.natives.maybeArray(property);
+  }
+  /**
+   * A comparison with the value at `property`. Mongo makes it with each element of an array too, there or on the
+   * way there (`a.b` in each of `a`). Everywhere else an array is one value, which no scalar equals and none is
+   * less than, and a path doesn't lead through it: where there may be one, only a value that isn't is compared.
+   */
+  private value(property: string, condition: MongoFilter, maybeArray = this.maybeArray(property)): MongoFilter {
+    const prop = this.prop(property);
+    return maybeArray ? this.outsideArrays(property, { [prop]: { ...condition, $not: { $type: "array" } } }) : { [prop]: condition };
+  }
+  /** `filter` on the value at `property`, unless the path to it leads through an array. */
+  private outsideArrays(property: string, filter: MongoFilter): MongoFilter {
+    if (!this.maybeArray(property) || !property.includes(".")) return filter;
+    const names = this.prop(property).split(".");
+    return { $and: [filter, ...names.slice(1).map((_, i) => ({ [names.slice(0, i + 1).join(".")]: { $not: { $type: "array" } } }))] };
+  }
+
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
   protected prop(property: string): string {
     // A field name is data from a query plan — over a transport, from the client. A `$`-prefixed
@@ -1984,9 +2096,8 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // not `null`). Plain `{x: null}` in Mongo also matches missing, and `{x: {$ne: null}}` fails to
     // match a missing field — both inverted from the reference. `$type: "null"` matches the BSON null
     // type only (never missing), so it (and its negation) restores exact parity.
-    // An array holding a null element would match `$type: "null"` too (Mongo looks inside arrays), where
-    // the reference compares the whole array, which is not null.
-    const storedNull = { [prop]: { $type: "null", $not: { $type: "array" } } };
+    // (`true`: an array holding a null element would match it as well.)
+    const storedNull = this.value(property, { $type: "null" }, true);
     if (value === null && comparator === "=") return storedNull;
     if (value === null && comparator === "!=") return { $nor: [storedNull] };
     // Ordered against null, as the reference has it: `<=`/`>=` hold only where `=` does, and `<`/`>`
@@ -1994,12 +2105,13 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     if (value === null) return comparator === "<=" || comparator === ">=" ? storedNull : { [prop]: { $in: [] } };
     const v = this.val(property, value);
     // An array: whole-value equality, which `$eq` alone isn't.
-    if (Array.isArray(v) && this.topLevel && comparator === "=") return wholeEq(prop, v);
-    if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [wholeEq(prop, v)] };
+    if (Array.isArray(v) && this.topLevel && comparator === "=") return this.outsideArrays(property, wholeEq(prop, v));
+    if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [this.compare(property, "=", value)] };
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
-    if (comparator === "=") return { [prop]: { $eq: v } };
-    return { [prop]: { [MONGO_OP[comparator]]: v } };
+    if (comparator === "=") return this.value(property, { $eq: v });
+    if (comparator === "!=" && this.maybeArray(property)) return { $nor: [this.value(property, { $eq: v })] };
+    return this.value(property, { [MONGO_OP[comparator]]: v });
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
@@ -2026,16 +2138,18 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     if (this.topLevel && values.some((value) => Array.isArray(value))) {
       // An array member is matched whole (`wholeEq`): `$in` would also take a stored array holding it.
       const scalars = values.filter((value) => !Array.isArray(value));
-      const arrays = values.filter((value) => Array.isArray(value)).map((value) => wholeEq(prop, this.val(property, value) as unknown[]));
+      const arrays = values.filter((value) => Array.isArray(value)).map((value) => this.compare(property, "=", value));
       return { $or: [...(scalars.length ? [this.in(property, scalars)] : []), ...arrays] };
     }
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
-    if (rest.length === values.length) return { [prop]: { $in: rest } };
-    return rest.length ? { $or: [{ [prop]: { $in: rest } }, { [prop]: { $type: "null" } }] } : { [prop]: { $type: "null" } };
+    const listed = this.value(property, { $in: rest });
+    if (rest.length === values.length) return listed;
+    const storedNull = this.value(property, { $type: "null" });
+    return rest.length ? { $or: [listed, storedNull] } : storedNull;
   }
   nin(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
-    if (this.topLevel && values.some((value) => Array.isArray(value))) return { $nor: [this.in(property, values)] };
+    if (this.maybeArray(property) || (this.topLevel && values.some((value) => Array.isArray(value)))) return { $nor: [this.in(property, values)] };
     const rest = values.filter((value) => value !== null).map((value) => this.val(property, value));
     if (rest.length === values.length) return { [prop]: { $nin: rest } };
     return rest.length ? { $and: [{ [prop]: { $nin: rest } }, { [prop]: { $not: { $type: "null" } } }] } : { [prop]: { $not: { $type: "null" } } };
@@ -2047,22 +2161,31 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     const v = this.val(property, value);
     // A null is an element too: `{f: null}` also takes a document without the field. `$elemMatch` takes
     // only an array with an element equal to it.
-    if (v === null && this.topLevel) return { [prop]: { $elemMatch: { $eq: null } } };
-    if (!Array.isArray(v) || !this.topLevel) return { [prop]: { $eq: v } };
+    if (v === null && this.topLevel) return this.outsideArrays(property, { [prop]: { $elemMatch: { $eq: null } } });
+    // `$eq` also takes a field that is the value: not where it is known to hold an array.
+    if (!Array.isArray(v) || !this.topLevel) {
+      return this.maybeArray(property) && !this.natives.array(property) ? this.outsideArrays(property, { [prop]: { $eq: v, $type: "array" } }) : { [prop]: { $eq: v } };
+    }
     // An array value is an element, never the whole field (`$eq` takes `xs` equal to it too): `$eq`
     // narrows (and can use an index), `$in` over the array keeps an element equal to it whole.
     const field = "$" + prop;
-    return { $and: [{ [prop]: { $eq: v } }, { $expr: { $and: [{ $isArray: field }, { $in: [{ $literal: v }, field] }] } }] };
+    return this.outsideArrays(property, { $and: [{ [prop]: { $eq: v } }, { $expr: { $and: [{ $isArray: field }, { $in: [{ $literal: v }, field] }] } }] });
   }
   between(property: string, lowerEnd: JsonValue, upperEnd: JsonValue): MongoFilter {
-    return { [this.prop(property)]: { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) } };
+    return this.value(property, { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) });
   }
   exists(property: string, shouldExist: boolean): MongoFilter {
     return { [this.prop(property)]: { $exists: shouldExist } };
   }
   isNull(property: string, negated: boolean): MongoFilter {
     // Mongo `{field: null}` matches a null value OR a missing field (exactly null-or-absent); `$ne: null`
-    // matches present-and-not-null (it excludes both null and missing), mirroring the reference.
+    // matches present-and-not-null (it excludes both null and missing), mirroring the reference. Both take an
+    // array holding a null for one: kept from it on an `array()` field; on an undeclared one, which may be a
+    // to-one relation, the test for an array would keep `$ne: null` from reading an index.
+    if (this.maybeArray(property) && this.natives.array(property)) {
+      const absent = this.value(property, { $eq: null });
+      return negated ? { $nor: [absent] } : absent;
+    }
     return { [this.prop(property)]: negated ? { $ne: null } : null };
   }
   size(property: string, length: number): MongoFilter {
@@ -2070,10 +2193,10 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   }
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
     if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
-    if (value === "") return { [this.prop(property)]: { $type: "string" } }; // empty matches any string
+    if (value === "") return this.value(property, { $type: "string" }); // empty matches any string
     // Case folding is baked into the pattern (ASCII char classes), not `$options: "i"` (Unicode) —
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
-    return { [this.prop(property)]: { $regex: textRegexSource(value, mode, caseInsensitive) } };
+    return this.value(property, { $regex: textRegexSource(value, mode, caseInsensitive) });
   }
   // Mongo refuses an empty `$and` or `$or` ("argument must be a non-empty array"), and the library builds
   // an empty `or()` itself (a `relationToMany` filter whose target matches nothing). An empty `and()`
@@ -2120,10 +2243,13 @@ class PartialFilterVisitor extends MongoVisitor {
   ) {
     super(identity, refs, false, natives);
   }
+  /** A partialFilterExpression takes no `$not`: an array with an element a condition matches is in the index's scope too. */
+  protected override maybeArray(): boolean {
+    return false;
+  }
   override compare(property: string, comparator: Comparator, value: JsonValue): MongoFilter {
     if (comparator === "!=") return this.refuse(`neq("${property}", …)`);
-    // A partialFilterExpression takes no `$not`, so a stored null is `$type: "null"` alone here: an array
-    // holding a null element is inside the index's scope too.
+    // For the same reason a stored null is `$type: "null"` alone here.
     if (value === null) return comparator === "<" || comparator === ">" ? { [this.prop(property)]: { $in: [] } } : { [this.prop(property)]: { $type: "null" } };
     return super.compare(property, comparator, value);
   }

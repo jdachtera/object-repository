@@ -36,7 +36,7 @@ type StorageClass = new <T>() => Storage<T>;
  * `AsyncLocalStorage`, where the runtime has it: Node, Deno, Bun, and Cloudflare Workers with Node
  * compatibility. Looked up at run time, so a browser bundle doesn't pull in a Node module.
  */
-function findStorage(): StorageClass | undefined {
+export function findStorage(): StorageClass | undefined {
   const global = globalThis as {
     AsyncLocalStorage?: StorageClass;
     process?: { getBuiltinModule?: (name: string) => { AsyncLocalStorage?: StorageClass } | undefined };

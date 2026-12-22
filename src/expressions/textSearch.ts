@@ -27,6 +27,11 @@ export function textWords(text: string): string[] {
   return foldText(text).match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
 }
 
+/** Whether one of a query's `terms` holds a word: an index has nothing to look for in punctuation. */
+export function holdWords(terms: readonly string[]): boolean {
+  return terms.some((term) => textWords(term).length > 0);
+}
+
 /** Fields to search: a list, or a weight per field for `textScore` (default 1). */
 export type TextFields = readonly string[] | Readonly<Record<string, number>>;
 
