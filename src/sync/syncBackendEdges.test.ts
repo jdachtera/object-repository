@@ -3,7 +3,10 @@ import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SyncBackend, SyncSchemaError } from "./SyncBackend.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
-import { all } from "../expressions/index.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { all, eq } from "../expressions/index.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { MODES, NOTE, serve } from "./replicas.testutil.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
 
@@ -11,6 +14,27 @@ const ctx = SYSTEM_CONTEXT;
 const plan = (model = "Note"): QueryPlan => ({ model, where: all().serialize(), order: [], paging: { start: 0 } });
 const make = (remote: InMemorySyncTarget, nodeId: string, fieldLevel = false) =>
   new SyncBackend({ local: new InMemoryBackend(), remote, nodeId, fieldLevel });
+
+describe.each(MODES)("what a persist over a SyncBackend answers is what the application did [%s]", (mode) => {
+  it("removals as removals, with no word of the outbox", async () => {
+    const { remote } = serve(mode);
+    const ran: string[] = [];
+    const told = (what: string) => (model: string, record: { uuid?: unknown }) => void ran.push(`${what} ${model} ${String(record.uuid)}`);
+    const sync = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A", fieldLevel: mode === "field", based: mode === "based" });
+    const backend = new HooksBackend(sync, { afterSave: told("saved"), afterRemove: told("removed") });
+    const notes = new RepositoryManager({ backend }).define({ name: "Note", properties: NOTE });
+    for (const uuid of ["n1", "n2", "n3"]) notes.save(notes.createInstance({ uuid, title: uuid === "n3" ? "y" : "x" }));
+    await notes.persist();
+    await sync.reconcile(ctx);
+    expect(ran.splice(0)).toEqual(["saved Note n1", "saved Note n2", "saved Note n3"]);
+    expect(await notes.removeWhere(eq("title", "x"))).toBe(2);
+    expect(ran.splice(0)).toEqual(["removed Note n1", "removed Note n2"]);
+    notes.remove((await notes.get("n3"))!);
+    await notes.persist();
+    expect(ran.splice(0)).toEqual(["removed Note n3"]);
+    expect(await notes.removeWhere(eq("title", "x"))).toBe(0);
+  });
+});
 
 describe("SyncBackend edges", () => {
   it("mints a uuid for a record saved without one", async () => {
