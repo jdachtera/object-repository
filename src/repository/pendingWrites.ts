@@ -42,6 +42,8 @@ export interface Removal {
 export class Batch {
   readonly writes: TakenWrites = new Map();
   removals: Removal[] = [];
+  /** The models of both. */
+  readonly models = new Set<string>();
   /**
    * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
    * has been. Of every repository of the manager: a save cascades across models, and one `persist` writes them all.
@@ -69,6 +71,7 @@ export class Batch {
   join(later: Batch): void {
     for (const [holder, writes] of later.writes) for (const [uuid, write] of writes) note(this.writes, holder, uuid, write);
     this.removals.push(...later.removals);
+    for (const model of later.models) this.models.add(model);
     for (const [instance, write] of later.held) if (!this.held.has(instance)) this.held.set(instance, write);
   }
 }
@@ -130,6 +133,7 @@ export class PendingWrites {
   /** A hard removal of `model`'s `uuid` was queued. */
   noteRemoval(model: string, uuid: Uuid): void {
     this.current.removals.push({ model, uuid });
+    this.current.models.add(model);
   }
 
   /** Take the removals noted so far, to settle them before the flush that carries them. */
@@ -145,6 +149,7 @@ export class PendingWrites {
   /** `holder` queued a write for `uuid` (`write`, where it is one to tell apart from later edits). */
   add(holder: InstanceHolder, uuid: Uuid, write?: QueuedWrite): void {
     note(this.current.writes, holder, uuid, write);
+    this.current.models.add(holder.model);
   }
 
   /** Keep a save of `instance` back until the journal has been read (`Batch.held`). */
@@ -160,6 +165,11 @@ export class PendingWrites {
   /** Whether anything is waiting for a flush to be asked for. */
   get isQueued(): boolean {
     return this.current.writes.size > 0 || this.current.removals.length > 0;
+  }
+
+  /** Whether a flush that waits for its turn, or is under way, carries writes of `model`. */
+  isFlushing(model: string): boolean {
+    return [...this.flying, ...this.waiting].some((batch) => batch.models.has(model));
   }
 
   /** Whether the backend's queue may hold more than that: what a failed flush left on it. */

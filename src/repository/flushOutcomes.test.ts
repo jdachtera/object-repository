@@ -199,6 +199,21 @@ describe("a write that is stored at once, after others that are only queued", ()
   });
 });
 
+describe("a write that is stored at once, while another caller's flush takes along what was queued before it", () => {
+  onEveryEngine(engines, "waits for that", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    save("a");
+    save("b");
+    save("c");
+    const theirs = items.persist();
+    const [removed, upserted] = await Promise.all([items.removeWhere(eq("key", "a")), items.upsert(eq("key", "b"), { set: { n: 1 } })]);
+    await theirs;
+    const out = { removed, upserted: [upserted.uuid, upserted.n], stored: await stored() };
+    expect(out).toEqual({ removed: 1, upserted: ["b", 1], stored: ["0", "1", "b", "c"] });
+    return out;
+  });
+});
+
 describe("a change listener that writes", () => {
   onEveryEngine(engines, "queues for the next persist(), whichever flush it is told of", async (backend) => {
     const { orm, items, logs, save } = await open(backend);

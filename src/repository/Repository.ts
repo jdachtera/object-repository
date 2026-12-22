@@ -874,11 +874,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Store what is queued before a write that is stored at once reads the records it is about: it is to find them as they are
-   * saved, and to come after that. (`flushOwn` waits for the flushes under way too, and sees to what one that failed left.)
+   * saved, and to come after that. So it waits for a flush under way too, which may have taken them along for another caller.
    */
   private async queuedFirst(): Promise<void> {
     const target = this.writeTarget();
-    if (target.pending.isQueued && !this.batching()) await target.pending.exclusive(() => this.flushEarlier(target));
+    const { pending } = target;
+    if (this.batching() || !(pending.isQueued || pending.isFlushing(this.modelName))) return;
+    await pending.exclusive(() => this.flushEarlier(target));
   }
 
   /** Store what is queued and not asked for yet, ahead of a write that is stored at once (`flushOwn`). */
