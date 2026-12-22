@@ -804,13 +804,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Queue writes with `queue` and store them by themselves, for a call that does so at once (`create`, `removeWhere`):
    * what it resolves or throws is about those alone. What was queued before goes first, as it always has, in a flush
    * of its own; if that is refused, the `persist()` it was queued for tells of it (`PendingWrites.refuse`). In
-   * a transaction, whose writes stand or fall together, it is told here. (`ahead: false`: it stays queued, as beside
-   * a patch the store computes.)
+   * a transaction, whose writes stand or fall together, it is told here. (`ahead: false`, for a patch: that stays
+   * queued, and other flushes aren't waited for, as beside a patch the store computes.)
    */
   private flushOwn<T>(queue: () => T, { ahead = true } = {}): Promise<{ queued: T; result: PersistResult }> {
     const target = this.writeTarget();
     const { backend, pending } = target;
-    return pending.exclusive(async () => {
+    const flush = async () => {
       if (ahead) await this.flushEarlier(target);
       await this.windows?.settled();
       // From here on in one turn: nothing another caller queues joins it.
@@ -823,7 +823,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         throw error;
       }
       return { queued, result: await (own.outcome = this.flushBatch(own, target)) };
-    });
+    };
+    return ahead ? pending.exclusive(flush) : flush();
   }
 
   /** Store what is queued and not asked for yet, ahead of a write that is stored at once (`flushOwn`). */
