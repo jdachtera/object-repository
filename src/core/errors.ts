@@ -63,6 +63,23 @@ export class ReferenceRestrictError extends ObjectRepositoryError {
   }
 }
 
+/**
+ * A flush refused because a record it was to remove no longer matches what the removal is conditional on
+ * (`Backend.remove`, `unmet: "fail"`). Nothing of the flush was written.
+ */
+export class RemovalConditionError extends ObjectRepositoryError {
+  constructor(
+    readonly model: string,
+    readonly uuid: string
+  ) {
+    super(`A "${model}" record to be removed (${JSON.stringify(uuid)}) has changed since it was read, and nothing was written.`, REMOVAL_CONDITION);
+    this.name = "RemovalConditionError";
+  }
+}
+
+/** The `code` of a `RemovalConditionError`. */
+export const REMOVAL_CONDITION = "REMOVAL_CONDITION";
+
 /** Whether `error` is one the library threw on purpose (see `ObjectRepositoryError`). */
 export function isObjectRepositoryError(error: unknown): error is ObjectRepositoryError {
   return error instanceof ObjectRepositoryError;

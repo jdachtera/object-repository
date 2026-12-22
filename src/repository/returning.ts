@@ -22,13 +22,14 @@ export const RETURNING_ATTEMPTS = 64;
 /** Wait a little before a contended compare-and-set is tried again, longer each time: let another writer through. */
 export const backOff = (attempt: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(attempt, 10)));
 
-/** A patch kept losing its compare-and-set to concurrent writers of the record. */
+/** A patch (or a `removeWhere`) kept losing its compare-and-set to concurrent writers of the record. */
 export class PatchContentionError extends ObjectRepositoryError {
   constructor(
     readonly model: string,
-    readonly attempts: number
+    readonly attempts: number,
+    write: "patch" | "removal" = "patch"
   ) {
-    super(`A patch on "${model}" lost to concurrent writes of the record ${attempts} times in a row; nothing was written to it.`, "PATCH_CONTENTION");
+    super(`A ${write} on "${model}" lost to concurrent writes of the record ${attempts} times in a row; nothing was written to it.`, "PATCH_CONTENTION");
     this.name = "PatchContentionError";
   }
 }

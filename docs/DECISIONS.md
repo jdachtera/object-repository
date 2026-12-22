@@ -34,6 +34,19 @@ resolves, except where it has been edited since `save()`.
   back. On a model with `timestamps` it still stamps `updatedAt`. A reference to a record that wasn't found
   (soft-deleted, or hidden by an access policy) reads as `null`, and stays stored until it is changed.
 
+## 2b. What `removeWhere()` removes
+
+The records that match when they are removed, not those that did when they were read. Each removal carries the
+filter down to the store, which judges it in one step with the removal.
+
+- Relations declared `onDelete` over the model make the removals depend on each other: what they cascade to is
+  worked out from the records as read. Those flushes go through whole or not at all, and are worked out again
+  when a record has changed.
+- In a write-batching transaction (in memory, IndexedDB, SQLite, Mongo) such a cascade is worked out before the
+  commit, so there the records go as the transaction read them.
+- On a Mongo without transactions, two callers that remove the same records at the same moment may both count
+  them.
+
 ## 3. Caches over a shared database
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping

@@ -88,6 +88,11 @@ export class PendingWrites {
     queued.set(uuid, together(queued.get(uuid), write));
   }
 
+  /** Whether anything is waiting for a flush. */
+  get isQueued(): boolean {
+    return this.queued.size > 0 || this.removals.length > 0;
+  }
+
   /** Whether `holder` has a write to `uuid` queued and not yet confirmed. */
   has(holder: InstanceHolder, uuid: Uuid): boolean {
     return this.queued.get(holder)?.has(uuid) ?? false;

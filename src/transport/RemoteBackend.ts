@@ -12,6 +12,7 @@ import type {
   PatchingBackend,
   PersistResult,
   TextSearchingBackend,
+  UnmetRemoval,
   UpsertingBackend,
   VectorSearchingBackend,
   PersistedChange,
@@ -239,12 +240,21 @@ export class RemoteBackend implements Backend {
     this.saves.push(change);
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
-    this.removes.push({ model, record });
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.removes.push(where ? { model, record, where, unmet } : { model, record });
   }
 
   async persist(ctx: Context): Promise<PersistResult> {
-    const params = { saves: this.saves, removes: this.removes };
+    // Each removal names its condition by its place in a list, since many share one. A server that doesn't know of
+    // them removes the records as it did before.
+    const conditions: Array<{ where: ExpressionNode; unmet?: UnmetRemoval }> = [];
+    const removes = this.removes.map(({ where, unmet, ...change }) => {
+      if (!where) return change;
+      let condition = conditions.findIndex((other) => other.where === where && other.unmet === unmet);
+      if (condition < 0) condition = conditions.push({ where, ...(unmet ? { unmet } : {}) }) - 1;
+      return { ...change, condition };
+    });
+    const params = { saves: this.saves, removes, ...(conditions.length ? { conditions } : {}) };
     this.saves = [];
     this.removes = [];
     this.persisting++;

@@ -90,6 +90,10 @@ const node: fc.Arbitrary<unknown> = fc.letrec<{ node: unknown }>((tie) => ({
   )
 })).node;
 
+/** A removal, conditional or not, and the conditions a request holds for its removals. */
+const removal = fc.oneof(change, fc.record({ model: modelName, record, condition: fc.constantFrom<unknown>(0, 1, -1, 0.5, "0", "length", null) }));
+const conditions = fc.oneof(fc.array(fc.record({ where: node, unmet: fc.constantFrom("ignore", "fail", undefined, "x") }), { maxLength: 2 }), fc.anything({ maxDepth: 1 }));
+
 const plan = fc.record(
   {
     model: modelName,
@@ -116,6 +120,7 @@ const search = fc.record(
 const request: fc.Arbitrary<WireRequest> = fc.oneof(
   fc.record({ method: fc.constantFrom("vectorSearch", "textSearch"), params: fc.record({ plan, search, index: fc.constantFrom("words", "__proto__", 1), query: fc.string({ maxLength: 4 }) }) }),
   fc.record({ method: fc.constant("persist"), params: fc.record({ saves: fc.array(change, { maxLength: 3 }), removes: fc.array(change, { maxLength: 3 }) }) }),
+  fc.record({ method: fc.constant("persist"), params: fc.record({ saves: fc.array(change, { maxLength: 1 }), removes: fc.array(removal, { maxLength: 3 }), conditions }) }),
   fc.record({ method: fc.constantFrom("query", "queryUuids"), params: fc.record({ plan }) }),
   fc.record({ method: fc.constant("aggregate"), params: fc.record({ plan: fc.record({ model: modelName, where: node, groupBy: fc.constant([]), aggregates: fc.constant([{ kind: "count", as: "n" }]) }) }) }),
   fc.record({ method: fc.constantFrom("migrationState", "handshake", "command", "pull", "push", "drop", "__proto__"), params: fc.anything({ maxDepth: 2 }) }),

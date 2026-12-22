@@ -19,6 +19,7 @@ import type {
   TextSearchingBackend,
   VectorSearchingBackend,
   WindowingBackend,
+  UnmetRemoval,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
@@ -56,6 +57,9 @@ interface PendingWrite {
   insert?: InsertMode;
   /** Queued with `resave`, and forwarded so. */
   unchanged?: true;
+  /** A removal's condition (`Backend.remove`), forwarded with it. */
+  where?: ExpressionNode;
+  unmet?: UnmetRemoval;
 }
 
 /**
@@ -411,13 +415,18 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, ctx: Context): void {
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
     // A remove always names a stored row, so it is always checked against it: a uuid that isn't a
     // non-empty string (`["<uuid>"]`, which every store stringifies to the real one) is refused.
     if (typeof record.uuid !== "string" || !record.uuid) {
       throw new PolicyError(`Remove from "${model}" denied: a record's uuid must be a non-empty string.`);
     }
-    this.pending.push({ kind: "remove", model, record, ctx });
+    if (where) {
+      // Whether the record goes tells whether it matches, as a read by the same filter would.
+      if (joinsAnotherModel(where)) throw new PolicyError(`Remove from "${model}" by another model's records is denied: read that model first.`);
+      this.refuseHiddenReads({ model, where }, this.hidden(model, ctx));
+    }
+    this.pending.push({ kind: "remove", model, record, ctx, where, unmet });
   }
 
   /**
@@ -447,7 +456,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         const key = `${change.model}\0${String(change.record.uuid)}`;
         removals.set(key, { ctx: change.ctx, row: stored.get(key) });
         stored.delete(key);
-        this.inner.remove(change.model, change.record, change.ctx);
+        this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
       }
     }
     for (const [key, removal] of removals) this.removing.set(key, removal);

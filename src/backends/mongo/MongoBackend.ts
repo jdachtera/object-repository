@@ -18,7 +18,8 @@ import type {
   Unsubscribe,
   UpsertingBackend,
   PendingQueue,
-  InsertMode
+  InsertMode,
+  UnmetRemoval
 } from "../../core/Backend.ts";
 import { parseTextQuery, textWords } from "../../expressions/textSearch.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
@@ -37,7 +38,8 @@ import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
-import { conjuncts, scan, scanPage } from "../util/scan.ts";
+import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { RemovalConditions, unmet } from "../util/removals.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -91,6 +93,7 @@ export interface MongoFindOptions {
   skip?: number;
   limit?: number;
   projection?: Record<string, 0 | 1>;
+  session?: MongoSession;
 }
 export interface MongoCursor {
   toArray(): Promise<Record<string, unknown>[]>;
@@ -422,6 +425,8 @@ const overlaps = (field: string, path: string): boolean => field === path || pat
 interface CollectionWrites {
   ops: object[];
   ids: string[];
+  /** Set for removals the flush depends on (`Backend.remove`, `unmet: "fail"`): these, one per op. */
+  depended?: PersistedChange[];
 }
 
 /**
@@ -1344,8 +1349,8 @@ export class MongoBackend
     this.saveQueue.push({ model, record, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
-    this.removeQueue.push({ model, record });
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
   /**
@@ -1449,7 +1454,7 @@ export class MongoBackend
    */
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -1462,14 +1467,21 @@ export class MongoBackend
     await this.ensureAll([...saved, ...removed].map((change) => change.model));
     if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(saved);
     for (const change of saved) this.refuseArrayKeys(change.model, change.record);
+    // A removal of what the persist saves itself is judged as it saves it, any other by the server.
+    const conditions = new RemovalConditions(saved);
+    const judgedThere = (change: PersistedChange) => change.where !== undefined && !conditions.savedAs(change);
+    const conditional = await this.conditionalDeletes(removed.filter(judgedThere));
+    removed = removed.filter((change) => (judgedThere(change) ? conditional.has(change) : conditions.isMet(change, undefined)));
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
 
     const writes = new Map<string, CollectionWrites>();
-    const push = (model: string, id: string, op: object) => {
-      const collection = writes.get(model) ?? { ops: [], ids: [] };
+    const depended = new Map<string, CollectionWrites>();
+    const push = (model: string, id: string, op: object, onto = writes): CollectionWrites => {
+      const collection = onto.get(model) ?? { ops: [], ids: [] };
       collection.ops.push(op);
       collection.ids.push(id);
-      writes.set(model, collection);
+      onto.set(model, collection);
+      return collection;
     };
     for (const change of saved) {
       const id = String(change.record.uuid);
@@ -1511,10 +1523,15 @@ export class MongoBackend
     }
     for (const change of removed) {
       const id = String(change.record.uuid);
-      push(change.model, id, { deleteOne: { filter: keyFilter(id, this.identityFor(change.model)) } });
+      const key = keyFilter(id, this.identityFor(change.model));
+      const condition = conditional.get(change);
+      const op = { deleteOne: { filter: condition ? { $and: [key, condition] } : key } };
+      if (condition && change.unmet === "fail") (push(change.model, id, op, depended).depended ??= []).push(change);
+      else push(change.model, id, op);
     }
     try {
-      await this.flush(writes);
+      const kept = await this.flush([...depended, ...writes], conditional);
+      removed = removed.filter((change) => !kept.has(change));
     } catch (error) {
       throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
     }
@@ -1526,6 +1543,40 @@ export class MongoBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /**
+   * What each of these removals (`Backend.remove`, with a condition) adds to its delete's filter: the condition,
+   * as far as Mongo can compute it, and for the rest, which is judged here, that the fields it names are as they
+   * were for that. Those not met as it is are left out.
+   */
+  private async conditionalDeletes(removed: readonly PersistedChange[]): Promise<Map<PersistedChange, MongoFilter>> {
+    const deletes = new Map<PersistedChange, MongoFilter>();
+    const parts = new Map<string, Map<ExpressionNode, ReturnType<MongoBackend["split"]>>>();
+    const partsOf = ({ model, where }: PersistedChange) => {
+      const ofModel = parts.get(model) ?? new Map<ExpressionNode, ReturnType<MongoBackend["split"]>>();
+      parts.set(model, ofModel);
+      if (!ofModel.has(where!)) ofModel.set(where!, this.split(model, where!));
+      return ofModel.get(where!)!;
+    };
+    const uuidOf = (change: PersistedChange) => String(change.record.uuid);
+    for (const change of removed) if (!partsOf(change).residual) deletes.set(change, partsOf(change).filter);
+    for (const model of parts.keys()) {
+      const judged = removed.filter((change) => change.model === model && !deletes.has(change));
+      const docs = judged.length ? await this.readByKey(model, judged.map(uuidOf)) : new Map<string, Record<string, unknown>>();
+      for (const change of judged) {
+        const doc = docs.get(uuidOf(change));
+        const { filter, residual } = partsOf(change);
+        if (!doc || !parse(residual!).match(fromStored(doc, model, this.identityFor(model), this.natives(model)))) {
+          unmet(change);
+          continue;
+        }
+        const named = [...fieldsNamed(residual)].filter((field) => field !== "uuid");
+        const asRead = named.map((field) => (field in doc ? { $expr: { $eq: [`$${field}`, { $literal: doc[field] }] } } : { [field]: { $exists: false } }));
+        deletes.set(change, { $and: [filter, ...asRead] });
+      }
+    }
+    return deletes;
   }
 
   /**
@@ -1601,29 +1652,46 @@ export class MongoBackend
    * - when the undo itself fails (the connection lost, say), `MongoRestoreError` carries both errors, and
    *   the store may hold part of the persist.
    * The documents are read and the undo sent only for a persist of more than one write.
+   *
+   * Resolves which of the `conditional` deletes found nothing to delete. A bulk write tells only how many did:
+   * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
+   * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
+   * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
    */
-  private async flush(writes: Map<string, CollectionWrites>): Promise<void> {
-    const batches = [...writes].filter(([, collection]) => collection.ops.length > 0);
+  private async flush(batches: ReadonlyArray<[model: string, writes: CollectionWrites]>, conditional: ReadonlyMap<PersistedChange, MongoFilter>): Promise<Set<PersistedChange>> {
+    const kept = new Set<PersistedChange>();
+    const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
-    if (count === 0) return;
+    if (count === 0) return kept;
     if (count === 1) {
-      await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops);
-      return;
+      const result = (await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops)) as { deletedCount?: number } | undefined;
+      for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
+      return kept;
     }
     const session = await this.transactionSession();
     if (session) {
       try {
         await session.withTransaction(async () => {
+          kept.clear(); // (tried again)
+          for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
           for (const [model, collection] of batches) await this.db.collection(model).bulkWrite(collection.ops, { session });
         });
       } finally {
         await session.endSession().catch(() => {});
       }
-      return;
+      return kept;
     }
     const before = new Map<string, Map<string, Record<string, unknown>>>();
-    for (const [model, collection] of batches) before.set(model, await this.readByKey(model, collection.ids));
+    for (const [model, { ids }] of batches) before.set(model, new Map([...(before.get(model) ?? []), ...(await this.readByKey(model, ids))]));
     const written: Array<[string, string[]]> = [];
+    const uuidOf = (change: PersistedChange) => String(change.record.uuid);
+    /** Judge conditional deletes of `model` by what they have left. */
+    const judge = async (model: string, changes: readonly PersistedChange[]) => {
+      const left = await this.readByKey(model, changes.map(uuidOf));
+      for (const change of changes) settle(change, before.get(model)!.has(uuidOf(change)) && !left.has(uuidOf(change)));
+    };
+    // Mostly this tells already, before anything is written and has to be put back.
+    for (const [change, met] of await this.matching(new Map([...conditional].filter(([change]) => change.unmet === "fail")))) settle(change, met);
     try {
       for (const [model, collection] of batches) {
         written.push([model, collection.ids]);
@@ -1635,15 +1703,44 @@ export class MongoBackend
           if (applied !== undefined) written[written.length - 1] = [model, collection.ids.slice(0, applied)];
           throw error;
         }
+        if (collection.depended) await judge(model, collection.depended);
       }
+      for (const model of before.keys()) {
+        const others = [...conditional.keys()].filter((change) => change.model === model && change.unmet !== "fail");
+        if (others.length) await judge(model, others);
+      }
+      return kept;
     } catch (error) {
       try {
-        await this.restore(written, before);
+        await this.restore(written, before, new Set([...conditional.keys()].map((change) => `${change.model}\0${uuidOf(change)}`)));
       } catch (restoreError) {
         throw new MongoRestoreError(error, restoreError);
       }
       throw error;
     }
+  }
+
+  /** Whether the record of each of these conditional deletes matches, as `session`'s transaction sees it, if there is one. */
+  private async matching(conditional: ReadonlyMap<PersistedChange, MongoFilter>, session?: MongoSession): Promise<Map<PersistedChange, boolean>> {
+    const groups = new Map<MongoFilter, PersistedChange[]>();
+    for (const [change, filter] of conditional) {
+      const group = groups.get(filter);
+      if (group) group.push(change);
+      else groups.set(filter, [change]);
+    }
+    const found = new Map<PersistedChange, boolean>();
+    for (const [filter, changes] of groups) {
+      const { model } = changes[0]!;
+      const identity = this.identityFor(model);
+      for (let i = 0; i < changes.length; i += KEY_CHUNK) {
+        const chunk = changes.slice(i, i + KEY_CHUNK);
+        const keys = { [identity.field]: { $in: chunk.map((change) => identity.encode(String(change.record.uuid))) } };
+        const docs = await this.db.collection(model).find({ $and: [keys, filter] }, { projection: { [identity.field]: 1 }, ...(session ? { session } : {}) }).toArray();
+        const ids = new Set(docs.map((doc) => identity.decode(doc[identity.field])));
+        for (const change of chunk) found.set(change, ids.has(String(change.record.uuid)));
+      }
+    }
+    return found;
   }
 
   /** A session to flush in, when this deployment runs multi-document transactions; otherwise `null`. */
@@ -1680,20 +1777,27 @@ export class MongoBackend
 
   /**
    * Put back the documents of the records a failed flush wrote (`written`, by collection): each as it was
-   * read before the flush, and a record that didn't exist then deleted. Every collection is tried; the
-   * first failure is thrown.
+   * read before the flush, and a record that didn't exist then deleted. One whose delete was conditional
+   * (`conditional`: `model\0id`) may not have been deleted, and is as another client left it: only what is gone
+   * comes back. Every collection is tried; the first failure is thrown.
    */
-  private async restore(written: ReadonlyArray<[string, readonly string[]]>, before: Map<string, Map<string, Record<string, unknown>>>): Promise<void> {
+  private async restore(
+    written: ReadonlyArray<[string, readonly string[]]>,
+    before: Map<string, Map<string, Record<string, unknown>>>,
+    conditional: ReadonlySet<string>
+  ): Promise<void> {
     let failure: { error: unknown } | null = null;
     for (const [model, ids] of written) {
       if (!ids.length) continue;
       const identity = this.identityFor(model);
       const documents = before.get(model)!;
-      const ops = [...new Set(ids)].map((id) => {
+      const ops = [...new Set(ids)].flatMap((id): object[] => {
         const filter = keyFilter(id, identity);
         const document = documents.get(id);
-        return document ? { replaceOne: { filter, replacement: document, upsert: true } } : { deleteOne: { filter } };
+        if (conditional.has(`${model}\0${id}`)) return document ? [{ updateOne: { filter, update: { $setOnInsert: document }, upsert: true } }] : [];
+        return document ? [{ replaceOne: { filter, replacement: document, upsert: true } }] : [{ deleteOne: { filter } }];
       });
+      if (!ops.length) continue;
       try {
         await this.db.collection(model).bulkWrite(ops, { ordered: false });
       } catch (error) {

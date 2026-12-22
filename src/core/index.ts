@@ -41,6 +41,7 @@ export type {
   PersistResult,
   PersistedChange,
   InsertMode,
+  UnmetRemoval,
   PendingQueue,
   IndexSpec,
   IndexField,
@@ -93,7 +94,7 @@ export {
 } from "./Backend.ts";
 
 export type { VectorMetric } from "./vector.ts";
-export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, ScanLimitError, isObjectRepositoryError } from "./errors.ts";
+export { ObjectRepositoryError, ReferenceRestrictError, RemoteError, RemovalConditionError, ScanLimitError, isObjectRepositoryError } from "./errors.ts";
 
 export type {
   SyncTarget,

@@ -149,5 +149,9 @@ What an application on 3.0.0-rc.9 meets:
   backend `takePending()` / `restorePending()`; decorators forward them. `changes()` must report every
   write the backend commits, and native writes (`patch`, `patchMany`, `upsert`) emit a `saved` event per
   record.
+- `remove(model, record, ctx, where?, unmet?)` may name a filter the record has to match to be removed, judged
+  in the flush. What isn't removed is left out of `PersistResult.removed`, or with `unmet: "fail"` fails the flush
+  with a `RemovalConditionError`. `removeWhere()` relies on it: a backend that ignores the arguments removes a record
+  another writer has changed since it was read. Decorators forward them.
 - `SqlDialect.createIndex(model, name, keys, unique, columnTypes?, where?, keyed?)` takes `IndexKey[]`;
   new members `maxIdentifierLength`, `jsonKey`, optional `anyOf` and `collation`.

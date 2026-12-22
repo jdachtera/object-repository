@@ -1,5 +1,5 @@
 import type { WireError } from "../core/Transport.ts";
-import { RemoteError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
+import { REMOVAL_CONDITION, RemoteError, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -31,6 +31,8 @@ export function remoteError(error: WireError | undefined, fallback: string): Obj
     case "SCAN_LIMIT":
       if (typeof details.model !== "string" || typeof details.maxScan !== "number") return new RemoteError(error.code, `${error.code}: ${error.message}`);
       return Object.assign(new ScanLimitError(details.model, details.maxScan, ""), { message: error.message });
+    case REMOVAL_CONDITION:
+      return new RemovalConditionError(String(details.model), String(details.uuid));
     case "FORBIDDEN":
       return new PolicyError(error.message);
     default:

@@ -8,6 +8,7 @@ import type {
   PersistResult,
   PersistedChange,
   SchemaAwareBackend,
+  UnmetRemoval,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
@@ -17,6 +18,7 @@ import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
+import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 
 // Re-exported for importers of this module (`backends/index.ts` and consumers); it lives in `util/unique.ts`.
@@ -99,13 +101,13 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     this.saveQueue.push({ model, record, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
-    this.removeQueue.push({ model, record });
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
     const queued = this.saveQueue;
-    const removed = this.removeQueue;
+    const removals = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -117,6 +119,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     // Insert-only writes: decide against the store *and* earlier inserts in this batch, before
     // anything is mutated, so "fail" leaves the store untouched and "ignore" drops the write.
     const saved = this.applyInsertModes(queued);
+    const conditions = new RemovalConditions(saved);
+    const removed = removals.filter((change) => conditions.isMet(change, this.modelStore(change.model).get(String(change.record.uuid))));
 
     // Enforce unique constraints *before* mutating the store, so a violation leaves it untouched.
     this.checkUnique(saved, removed);

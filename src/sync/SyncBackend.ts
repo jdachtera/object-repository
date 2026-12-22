@@ -12,6 +12,7 @@ import type {
   PersistResult,
   SchemaAwareBackend,
   TextSearchingBackend,
+  UnmetRemoval,
   Unsubscribe,
   VectorSearchingBackend,
   WindowingBackend
@@ -34,6 +35,7 @@ import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/bui
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
+import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
@@ -96,6 +98,9 @@ interface Write {
   insert?: InsertMode;
   /** A save that changes nothing (`resave`). */
   unchanged?: true;
+  /** What a removal is conditional on (`Backend.remove`), judged on the record as it is here. */
+  where?: ExpressionNode;
+  unmet?: UnmetRemoval;
   /** Field-level, for a save that doesn't say what it changed: the fields a pull has changed since it was made. */
   received?: Set<string>;
 }
@@ -390,8 +395,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.hold({ kind: "save", model, record, ctx, unchanged: true });
   }
 
-  remove(model: string, record: JsonObject, ctx: Context): void {
-    this.hold({ kind: "remove", model, record, ctx });
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.hold({ kind: "remove", model, record, ctx, where, unmet });
   }
 
   private hold(write: Write): void {
@@ -462,8 +467,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private async commit(given: readonly Write[], ctx: Context): Promise<PersistResult> {
     try {
       const synced = given.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
-      // Whole-record modes need only the stamp; a field-level write is merged into the record.
-      const rows = await this.localRecords(synced, ctx, this.fieldLevel ? undefined : [VERSION_FIELD, TOMBSTONE_FIELD]);
+      // Whole-record modes need only the stamp; a field-level write is merged into the record, and a removal's
+      // condition judged on it.
+      const whole = this.fieldLevel || given.some((write) => write.where);
+      const rows = await this.localRecords(synced, ctx, whole ? undefined : [VERSION_FIELD, TOMBSTONE_FIELD]);
       const writes = given.some((write) => write.unchanged) ? await this.withoutUnchanged(given, rows, ctx) : given;
       const made: Array<{ write: Write; change: SyncChange; entry: string }> = [];
       const result = await this.write(() => {
@@ -479,7 +486,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const beaten = inserts.filter(({ change }) => !saved.has(keyOfChange(change)));
       if (beaten.length) await this.write(() => beaten.forEach(({ entry }) => this.local.remove(OUTBOX_MODEL, { uuid: entry }, ctx)), ctx);
       for (const queued of made) if (!beaten.includes(queued)) this.edited.set(keyOfChange(queued.change), queued.change.version);
-      return result;
+      // As the caller made them: a removal is stored as a tombstone, and the outbox is this layer's own.
+      const stored = result.saved.filter(({ model }) => model !== OUTBOX_MODEL);
+      return {
+        saved: stored.filter(({ record }) => !isTombstone(record)),
+        removed: [...stored.filter(({ record }) => isTombstone(record)).map(({ model, record }) => ({ model, record: { uuid: record.uuid! } })), ...result.removed]
+      };
     } finally {
       this.settle(given);
     }
@@ -504,7 +516,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private apply(write: Write, rows: Rows): { change: SyncChange; entry: string } | null {
     const { kind, model, record, ctx, insert } = write;
     if (isLocalOnly(model)) {
-      if (kind === "remove") this.local.remove(model, record, ctx); // bookkeeping: never stamped, never replicated
+      if (kind === "remove") this.local.remove(model, record, ctx, write.where, write.unmet); // bookkeeping: never stamped, never replicated
       else this.local.save(model, record, ctx, write.dirty, insert);
       return null;
     }
@@ -515,6 +527,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (insert === "fail") throw new UniqueConstraintError(model, ["uuid"]);
       return null;
     }
+    if (write.where && !(live && parse(write.where).match(live)) && !unmet({ model, record, unmet: write.unmet })) return null;
     this.models.add(model);
     const version = insert && !stored ? this.hlc.created() : this.hlc.after(versionOf(stored));
     if (kind === "remove") return this.queueChange(removal(model, uuid, version), rows, ctx);

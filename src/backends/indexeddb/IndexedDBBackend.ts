@@ -21,8 +21,9 @@ import { parse } from "../../expressions/parse.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
-import type { InsertMode, PatchOp } from "../../core/Backend.ts";
+import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
+import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
@@ -229,14 +230,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     this.saveQueue.push({ model, record, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
     this.registerModel(model, []);
-    this.removeQueue.push({ model, record });
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -257,6 +258,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         // other writer of these stores): against the store and the batch's earlier inserts, before anything
         // is written, so "fail" aborts the lot and "ignore" drops the write.
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
+        // Judged inside the write transaction too, so what they are judged on is what is removed.
+        if (removed.some((change) => change.where)) removed = await this.metRemovals(tx, removed, saved);
         // Only a batch a unique index has to be checked for in JS awaits anything before its writes are issued.
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
@@ -358,6 +361,18 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       kept.push(change);
     }
     return kept;
+  }
+
+  /** The batch's removals without the conditional ones whose record doesn't match (`Backend.remove`). */
+  private async metRemovals(tx: IDBTransaction, removed: PersistedChange[], saved: PersistedChange[]): Promise<PersistedChange[]> {
+    const stored = await Promise.all(removed.map((change) => (change.where ? requestResult<JsonObject | undefined>(tx.objectStore(change.model).get(String(change.record.uuid))) : undefined)));
+    const conditions = new RemovalConditions(saved);
+    try {
+      return removed.filter((change, i) => conditions.isMet(change, stored[i]));
+    } catch (error) {
+      tx.abort(); // nothing of the flush is stored
+      throw error;
+    }
   }
 
   /**

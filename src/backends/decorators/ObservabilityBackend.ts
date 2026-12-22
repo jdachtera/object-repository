@@ -96,7 +96,7 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
     query: (plan, ctx) => timed("query", plan.model, magnitude, () => backend.query(plan, ctx)),
     queryUuids: (plan, ctx) => timed("queryUuids", plan.model, magnitude, () => backend.queryUuids(plan, ctx)),
     save: (model, record, ctx, dirty, insert) => backend.save(model, record, ctx, dirty, insert),
-    remove: (model, record, ctx) => backend.remove(model, record, ctx),
+    remove: (model, record, ctx, where, unmet) => backend.remove(model, record, ctx, where, unmet),
     persist: (ctx) => timed("persist", undefined, (r: PersistResult) => r.saved.length + r.removed.length, () => backend.persist(ctx)),
     changes: (listener, ctx) => backend.changes(listener, ctx),
     migrationTarget: () => backend

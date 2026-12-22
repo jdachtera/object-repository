@@ -14,7 +14,7 @@ import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
 import { copyStored } from "../core/copy.ts";
 import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { ReferenceRestrictError } from "../core/errors.ts";
+import { REMOVAL_CONDITION, ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
@@ -1254,9 +1254,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * Remove every record matching `filter` — `removeWhere(lt("expiresAt", now))` — and resolve how many
    * were removed. `filter` is preprocessed as for `patchWhere` (relation filters, renamed fields), the
    * matching records are found, and their removals go out in one `persist`: one transaction on the
-   * stores that have them, so either all are removed or none. On a soft-delete model this stamps the
-   * marker on the matching live records, as `remove()` does; `{ hard: true }` deletes them (soft-deleted
-   * ones included). Applied immediately, like `patchWhere`.
+   * stores that have them, so either all are removed or none. Each is removed only while it still matches: one
+   * another writer has changed in between stays, and isn't counted (`Backend.remove`). Where relations are declared
+   * `onDelete` over this model, the records and what hangs on them go together, as they are read; if one of them
+   * has changed by then, all are read again. On a soft-delete model this stamps the marker on the matching
+   * live records, as `remove()` does; `{ hard: true }` deletes them (soft-deleted ones included). Applied
+   * immediately, like `patchWhere`. In a write-batching transaction the records are judged again at the commit, but
+   * for those of a model with such relations, whose removals the transaction has already followed up.
    */
   async removeWhere(filter: Expression, options?: { hard?: boolean }): Promise<number> {
     this.assertImmediateWriteAllowed("removeWhere()");
@@ -1267,27 +1271,73 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const pre = await this.preprocessWhere(filter.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
+    const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
+    const followed = this.isFollowed();
     if (this.batching()) {
-      const rows = await this.rowsInTransaction({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } });
+      const rows = await this.rowsInTransaction(plan);
       const target = this.writeTarget();
       for (const row of rows) {
-        target.backend.remove(this.modelName, { uuid: row.uuid as Uuid }, this.ctx);
+        target.backend.remove(this.modelName, { uuid: row.uuid as Uuid }, this.ctx, followed ? undefined : pre.node);
         target.pending.noteRemoval(this.modelName, row.uuid as Uuid);
       }
       this.cache.invalidateResults();
       return rows.length;
     }
-    const uuids = await this.backend.queryUuids({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } }, this.ctx);
+    if (followed) return this.removeFollowed(plan);
+    const uuids = await this.backend.queryUuids(plan, this.ctx);
     if (uuids.length === 0) return 0;
-    for (const uuid of uuids) {
-      this.backend.remove(this.modelName, { uuid }, this.ctx);
-      this.pending.noteRemoval(this.modelName, uuid);
-    }
-    const result = await this.flush();
+    for (const uuid of uuids) this.backend.remove(this.modelName, { uuid }, this.ctx, pre.node);
+    return this.countRemoved(uuids, await this.flush());
+  }
+
+  /**
+   * How many of `uuids` a flush says it removed. Only this call's removals: the flush also carries removes
+   * queued earlier and not yet persisted.
+   */
+  private countRemoved(uuids: readonly Uuid[], result: PersistResult): number {
     this.cache.invalidateResults();
-    // Only this call's removals: the flush also carries removes queued earlier and not yet persisted.
     const ours = new Set(uuids.map(String));
-    return result.removed.filter((change) => change.model === this.modelName && ours.has(String(change.record.uuid))).length;
+    return new Set(result.removed.filter((change) => change.model === this.modelName).map((change) => String(change.record.uuid)).filter((uuid) => ours.has(uuid))).size;
+  }
+
+  /** Whether a removal of this model's records has consequences for others (`settleRemovals`). */
+  private isFollowed(): boolean {
+    const kinds: OnDelete[] = ["cascade", "restrict", "setNull"];
+    return [...(this.resolve.all?.() ?? [])].some((repository) => kinds.some((kind) => repository.referencesTo(this.modelName, kind).length > 0));
+  }
+
+  /**
+   * `removeWhere` over a model whose removals have consequences: those are worked out for the records as read, so
+   * the flush goes through only if all of them still match, and is worked out and tried again if not. It carries
+   * nothing of other callers': what they had queued goes first, as in any flush, and what they queue meanwhile waits.
+   */
+  private async removeFollowed(plan: QueryPlan): Promise<number> {
+    if (this.pending.isQueued) await this.flush();
+    for (let attempt = 1; ; attempt++) {
+      const uuids = await this.backend.queryUuids(plan, this.ctx);
+      if (uuids.length === 0) return 0;
+      const consequences = await this.consequencesOf(uuids.map((uuid) => ({ model: this.modelName, uuid })));
+      try {
+        const result = await this.pending.exclusive(() => {
+          const others = this.backend.takePending?.();
+          try {
+            for (const uuid of uuids) this.backend.remove(this.modelName, { uuid }, this.ctx, plan.where, "fail");
+            for (const queue of consequences) queue();
+            return this.backend.persist(this.ctx); // takes the queue in this turn
+          } catch (error) {
+            this.backend.discardPending?.(); // a layer refused one as it was queued
+            throw error;
+          } finally {
+            if (others !== undefined) this.backend.restorePending?.(others);
+          }
+        });
+        return this.countRemoved(uuids, result);
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code !== REMOVAL_CONDITION) throw error;
+        if (attempt === CHECKED_ATTEMPTS) throw new PatchContentionError(this.modelName, CHECKED_ATTEMPTS, "removal");
+        await backOff(attempt);
+      }
+    }
   }
 
   /**
@@ -2953,9 +3003,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * before its commit.
    */
   async settleRemovals(): Promise<void> {
-    const { pending } = this.writeTarget();
-    let batch = pending.takeRemovals();
-    if (batch.length === 0 || !this.resolve.all) return;
+    for (const queue of await this.consequencesOf(this.writeTarget().pending.takeRemovals())) queue();
+  }
+
+  /** What the relations' `onDelete` makes of these removals (`settleRemovals`): each call queues a write. */
+  private async consequencesOf(batch: ReadonlyArray<{ model: string; uuid: Uuid }>): Promise<Array<() => void>> {
+    if (batch.length === 0 || !this.resolve.all) return [];
+    const queue: Array<() => void> = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const repositories = [...this.resolve.all()] as Repository<any>[];
     const removed = new Map<string, Set<Uuid>>();
@@ -2976,7 +3030,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           for (const [name, relation] of repository.referencesTo(model, "cascade")) {
             for (const uuid of await repository.referrers(name, relation, uuids)) {
               if (!add(repository.modelName, uuid)) continue;
-              repository.writeTarget().backend.remove(repository.modelName, { uuid }, repository.ctx);
+              const { backend } = repository.writeTarget();
+              queue.push(() => backend.remove(repository.modelName, { uuid }, repository.ctx));
               next.push({ model: repository.modelName, uuid });
             }
           }
@@ -3016,12 +3071,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         for (const [name, { model, many }] of fields) {
           next[name] = many && Array.isArray(record[name]) ? (record[name] as JsonValue[]).filter((id) => !isRemoved(model, id as Uuid)) : many ? [] : null;
         }
-        target.backend.save(repository.modelName, next, repository.ctx, [...fields.keys()]);
-        // The stored record changed under the identity map: the next read loads it again.
-        repository.cache.deleteInstance(uuid);
+        queue.push(() => {
+          target.backend.save(repository.modelName, next, repository.ctx, [...fields.keys()]);
+          // The stored record changed under the identity map: the next read loads it again.
+          repository.cache.deleteInstance(uuid);
+          repository.cache.invalidateResults();
+        });
       }
-      repository.cache.invalidateResults();
     }
+    return queue;
   }
 
   /** This model's reference relations to `model` declared with `onDelete: kind`. */

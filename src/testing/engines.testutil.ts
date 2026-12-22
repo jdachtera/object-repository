@@ -20,6 +20,7 @@ import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/pro
 import { Decimal128, MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { D1Backend, type D1Database, type D1PreparedStatement } from "../backends/sqlite/D1Backend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
@@ -189,6 +190,61 @@ export function useEngines(prefix: string): Engines {
       }
     ]
   };
+}
+
+/** D1 over `node:sqlite`: asynchronous, a batch its only transaction, and its 100 parameters a statement. */
+class FakeD1 implements D1Database {
+  constructor(private readonly db = new DatabaseSync(":memory:")) {}
+  prepare(sql: string): D1PreparedStatement & { now(): unknown } {
+    let bound: unknown[] = [];
+    const all = () => {
+      if (bound.length > 100) throw new Error("too many SQL variables");
+      return this.db.prepare(sql).all(...(bound as never[]));
+    };
+    const statement = {
+      bind: (...params: unknown[]) => ((bound = params), statement),
+      all: async <T,>() => ({ results: all() as T[] }),
+      run: async () => statement.now(),
+      now: () => ({ success: true, results: all() })
+    };
+    return statement;
+  }
+  /** One transaction, run without yielding: as on D1, no other statement lands inside a batch. */
+  async batch(statements: D1PreparedStatement[]): Promise<unknown[]> {
+    this.db.exec("BEGIN");
+    try {
+      const out = statements.map((statement) => (statement as ReturnType<FakeD1["prepare"]>).now());
+      this.db.exec("COMMIT");
+      return out;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  async exec(sql: string): Promise<unknown> {
+    return this.db.exec(sql);
+  }
+}
+
+/** Run the file's scenarios on a (faked) D1 too: SQLite without an interactive transaction. */
+export function withD1(engines: Engines): void {
+  engines.list.push({ name: "D1", open: async () => new D1Backend(new FakeD1()) });
+}
+
+/** … and on a Mongo that runs transactions (`MONGO_RS_URL`), where a persist is one. */
+export function withReplicaSet(engines: Engines): void {
+  const url = process.env.MONGO_RS_URL;
+  if (!url) return;
+  const client = new MongoClient(url, { serverSelectionTimeoutMS: 30_000 });
+  engines.list.push({
+    name: "Mongo (replica set)",
+    open: async () => {
+      const db = client.db(`${mongoFixtureDb(engines.prefix)}_rs`);
+      await db.dropDatabase();
+      return new MongoBackend(db as never, undefined, { decimal128: Decimal128 });
+    }
+  });
+  afterAll(() => client.close());
 }
 
 /**

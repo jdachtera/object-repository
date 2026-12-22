@@ -15,13 +15,14 @@ import type {
   RelatedPushdownBackend,
   SchemaAwareBackend,
   TextSearchingBackend,
+  UnmetRemoval,
   Unsubscribe, PendingQueue,
   VectorSearchingBackend,
   WindowingBackend
 } from "../../core/Backend.ts";
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
-import type { QueryPlan } from "../../core/QueryPlan.ts";
+import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../../repository/derived.ts";
 import { sameValue } from "../../repository/patch.ts";
 import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
@@ -31,6 +32,8 @@ import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
  * the record in place to derive fields, or throw to enforce an invariant. `after*` run once the write
  * is durable (after `persist`), for side effects (emit an event, cascade, write an audit row). A repository
  * queues no write for an instance in which nothing changed, and the saved instance takes what was stored.
+ * `beforeRemove` runs for each record `removeWhere()` found; one that no longer matches by the time it would be
+ * removed stays, and `afterRemove` doesn't run for it.
  *
  * Records are the stored JSON form (below the Repository's encode/decode), without what the library keeps
  * beside them for a `portable` index: that is computed from the record as `beforeSave` leaves it. A removal
@@ -126,9 +129,9 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     this.inner.save(model, record, ctx, dirty, insert);
   }
 
-  remove(model: string, record: JsonObject, ctx: Context): void {
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
     this.hooks.beforeRemove?.(model, record, ctx);
-    this.inner.remove(model, record, ctx);
+    this.inner.remove(model, record, ctx, where, unmet);
   }
 
   async persist(ctx: Context): Promise<PersistResult> {

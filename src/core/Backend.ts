@@ -50,8 +50,16 @@ export interface Backend<_T = JsonObject> {
    */
   resave?(model: string, record: JsonObject, ctx: Context): void;
 
-  /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
-  remove(model: string, record: JsonObject, ctx: Context): void;
+  /**
+   * Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`.
+   *
+   * With `where`, only while the record still matches it: that is judged in the flush, in one step with the
+   * removal, on the record as the flush's own saves leave it. One that doesn't match (or isn't there) is left
+   * alone, is not in `PersistResult.removed` and sends no event. With `unmet: "fail"` it fails the flush instead,
+   * which then stores nothing (`RemovalConditionError`), for a removal that others in the flush depend on.
+   * A backend from before 3.0.0 doesn't know these arguments and removes the record in any case.
+   */
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void;
 
   /**
    * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
@@ -119,6 +127,9 @@ export interface Backend<_T = JsonObject> {
  */
 export type InsertMode = "fail" | "ignore";
 
+/** What becomes of a removal whose condition isn't met (`Backend.remove`): it is left out, or it fails the flush. */
+export type UnmetRemoval = "ignore" | "fail";
+
 /** Writes `Backend.takePending` took off a queue: opaque, handed back to the same backend's `restorePending`. */
 export type PendingQueue = { readonly __pendingQueue: unique symbol };
 
@@ -135,6 +146,9 @@ export interface PersistedChange {
   dirty?: readonly string[];
   /** Set when queued via `save(..., insert)`: this write must not overwrite an existing record. */
   insert?: InsertMode;
+  /** Set when queued via `remove(..., where, unmet)`: what the record has to match to be removed. */
+  where?: ExpressionNode;
+  unmet?: UnmetRemoval;
 }
 
 /** One field of an index, with sort direction. */

@@ -89,8 +89,11 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
       if (typeof record.uuid !== "string" || record.uuid.length === 0) record.uuid = generateUuid();
       for (const backend of targets) backend.save(model, { ...record }, ctx, dirty);
     },
-    remove: (model, record, ctx) => {
-      for (const backend of targets) backend.remove(model, { ...record }, ctx);
+    // Each store judges a condition on its own copy, as it does a patch's filter. Where the flush depends on it,
+    // the primary has judged for all: if it isn't met there, nothing reaches a secondary.
+    remove: (model, record, ctx, where, unmet) => {
+      primary.remove(model, { ...record }, ctx, where, unmet);
+      for (const backend of secondaries) backend.remove(model, { ...record }, ctx, unmet === "fail" ? undefined : where);
     },
     persist: async (ctx): Promise<PersistResult> => {
       // Every store's queue is claimed now, in the call's first step, as the primary's is: a write queued

@@ -10,6 +10,7 @@ import {
   type MultiPatchingBackend,
   type PatchOp,
   type PersistedChange,
+  type UnmetRemoval,
   type Unsubscribe
 } from "../core/Backend.ts";
 import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
@@ -28,7 +29,7 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { ScanLimitError } from "../core/errors.ts";
+import { RemovalConditionError, ScanLimitError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
 import { PolicyError, joinsAnotherModel } from "../backends/decorators/PolicyBackend.ts";
@@ -215,6 +216,21 @@ export class BackendAdapter implements TransportAdapter {
     return { model, where: where as ExpressionNode };
   }
 
+  /** What each of a client's removals is conditional on (`Backend.remove`), checked as the filter of a read is. */
+  private removalConditions(removes: ReadonlyArray<{ model: string; condition?: unknown }>, conditions: unknown): (change: { condition?: number }) => { where: ExpressionNode; unmet?: UnmetRemoval } | undefined {
+    const checked = new Set<string>();
+    for (const { model, condition } of removes) {
+      if (condition === undefined || checked.has(`${String(condition)}\0${model}`)) continue;
+      const named = Array.isArray(conditions) && Number.isInteger(condition) ? (conditions[condition as number] as unknown) : undefined;
+      if (!isRecord(named) || !(named.unmet === undefined || named.unmet === "ignore" || named.unmet === "fail")) {
+        throw new InvalidRequest("A removal's condition must be one of the request's.");
+      }
+      this.readable({ model, where: named.where });
+      checked.add(`${String(condition)}\0${model}`);
+    }
+    return ({ condition }) => (condition === undefined ? undefined : (conditions as Array<{ where: ExpressionNode; unmet?: UnmetRemoval }>)[condition]);
+  }
+
   private planOf<P extends QueryPlan | AggregatePlan>(params: unknown): P {
     const plan = isRecord(params) ? params.plan : undefined;
     this.readable(plan);
@@ -290,9 +306,10 @@ export class BackendAdapter implements TransportAdapter {
           return hits ? this.capped(hits) : ok(null);
         }
         case "persist": {
-          const { saves, removes } = request.params as unknown as {
+          const { saves, removes, conditions = [] } = request.params as unknown as {
             saves: PersistedChange[];
-            removes: PersistedChange[];
+            removes: Array<PersistedChange & { condition?: number }>;
+            conditions?: Array<{ where: ExpressionNode; unmet?: UnmetRemoval }>;
           };
           if (!Array.isArray(saves) || !Array.isArray(removes)) return err("INVALID_RECORD", "persist takes arrays of saves and removes.");
           for (const change of [...saves, ...removes]) {
@@ -307,6 +324,7 @@ export class BackendAdapter implements TransportAdapter {
             const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
+          const conditionOf = this.removalConditions(removes, conditions);
           let checked: PersistedChange[];
           try {
             checked = saves.map((change) => (this.models ? this.checkSave(change, ctx) : change));
@@ -316,14 +334,18 @@ export class BackendAdapter implements TransportAdapter {
           }
           try {
             for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
-            for (const change of removes) this.backend.remove(change.model, change.record, ctx);
+            for (const change of removes) {
+              const { where, unmet } = conditionOf(change) ?? {};
+              this.backend.remove(change.model, change.record, ctx, where, unmet);
+            }
           } catch (error) {
             // A save refused part-way (a PolicyBackend checks each as it is queued) leaves the ones before
             // it queued — the next request's persist would write them under its own context.
             this.backend.discardPending?.();
             throw error;
           }
-          return ok(await this.backend.persist(ctx));
+          const { saved, removed } = await this.backend.persist(ctx);
+          return ok({ saved, removed: removed.map(({ model, record }) => ({ model, record: { uuid: record.uuid } })) });
         }
         case "patchMany": {
           if (!isMultiPatching(this.backend)) return err("UNSUPPORTED_METHOD", "This server's store can't patch in place.");
@@ -676,7 +698,7 @@ function err(code: string, message: string, details?: Record<string, unknown>): 
 function safeError(code: string, error: unknown, report?: (error: unknown) => void): WireResponse {
   // The client's own answers — its input refused, a unique key taken, the access policy, a search too
   // large — go back in full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
-  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError || error instanceof ScanLimitError) {
+  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError || error instanceof ScanLimitError || error instanceof RemovalConditionError) {
     return errorResponse(error);
   }
   report?.(error);
@@ -684,7 +706,7 @@ function safeError(code: string, error: unknown, report?: (error: unknown) => vo
 }
 
 /** A refusal the client is told about in full: its code, message, and what rebuilds the typed error. */
-export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError | ScanLimitError): WireResponse {
+export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError | ScanLimitError | RemovalConditionError): WireResponse {
   if (error instanceof ValidationError) {
     const issues = error.issues.map((issue) => ({
       message: issue.message,
@@ -697,6 +719,9 @@ export function errorResponse(error: ValidationError | UniqueConstraintError | P
   }
   if (error instanceof ScanLimitError) {
     return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, maxScan: error.maxScan } } };
+  }
+  if (error instanceof RemovalConditionError) {
+    return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, uuid: error.uuid } } };
   }
   return { ok: false, error: { code: error.code, message: error.message } };
 }

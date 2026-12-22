@@ -24,6 +24,7 @@ import type {
   FieldSpec,
   IndexSpec,
   InsertMode,
+  UnmetRemoval,
   PersistResult,
   PersistedChange,
   PatchOp,
@@ -50,7 +51,7 @@ import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregate
 import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
-import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf } from "./compile.ts";
+import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -66,6 +67,8 @@ import {
   type VectorColumnType,
   type SqlDialect
 } from "./dialect.ts";
+import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
+import { RemovalConditionError } from "../../core/errors.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
@@ -1518,13 +1521,13 @@ export class SqlBackend
     this.saveQueue.push(insert ? { model, record, dirty, insert } : { model, record, dirty });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
-    this.removeQueue.push({ model, record });
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -1548,18 +1551,25 @@ export class SqlBackend
     // batch-only driver (D1) hands back once the batch has run.
     const lost = new Set<PersistedChange>();
     const settled: Array<Promise<unknown>> = [];
+    // The same of a removal whose condition isn't met.
+    const kept = new Set<PersistedChange>();
+    const conditional = await this.conditionalRemovals(removed);
     const writes = async (exec: SqlExecutor) => {
+      kept.clear(); // (tried again)
+      const removals = await this.judgeRemovals(exec, conditional, [...saved, ...inserts], kept);
       inserts = await this.writeInserts(exec, inserts, lost, settled);
-      await this.writeChanges(exec, saved, removed);
+      await this.writeChanges(exec, saved, removed.filter((change) => !change.where || removals.certain.has(change)));
+      await this.removeConditionally(exec, removals, kept, settled);
     };
     try {
       if (this.exec.transaction) await this.exec.transaction(writes);
       else await writes(this.exec);
       await Promise.all(settled);
     } catch (error) {
-      throw this.uniqueViolation(error) ?? (await this.blobLayoutFailure(error, [...saved, ...inserts].map((c) => c.model))) ?? error;
+      throw this.uniqueViolation(error) ?? conditionFailure(error, removed) ?? (await this.blobLayoutFailure(error, [...saved, ...inserts].map((c) => c.model))) ?? error;
     }
     inserts = inserts.filter((change) => !lost.has(change));
+    removed = removed.filter((change) => !kept.has(change));
     // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
     const written = new Set<PersistedChange>([...inserts, ...saved]);
     saved = queued.filter((change) => written.has(change)).concat(saved.filter((change) => !queued.includes(change)));
@@ -1571,6 +1581,99 @@ export class SqlBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /** The conditional ones of these removals (`Backend.remove`), by table, condition and what follows if it isn't met. */
+  private async conditionalRemovals(removed: readonly PersistedChange[]): Promise<RemovalGroup[]> {
+    const groups: RemovalGroup[] = [];
+    for (const change of removed) {
+      if (!change.where) continue;
+      const { model, where, unmet } = change;
+      let group = groups.find((other) => other.where === where && other.model === model && other.unmet === unmet);
+      if (!group) {
+        const filter = compileWhere(where, await this.readDialect({ where }), this.columnTypes(model));
+        groups.push((group = { model, where, unmet, filter: filter && filter.params.length < this.maxParams ? filter : null, changes: [] }));
+      }
+      group.changes.push(change);
+    }
+    return groups;
+  }
+
+  /**
+   * Which of the conditional removals are to be made (`certain`), as told before anything is written, and which
+   * their own statement decides (`removeConditionally`): it holds the condition, or on a driver without an
+   * interactive transaction (D1) the row as it was read here. MySQL's DELETE doesn't say what it removed: there,
+   * and wherever SQL can't hold the condition or the flush depends on it, the rows are locked and judged first.
+   * What the flush saves itself is judged as it saves it. A removal that isn't to be made goes into `kept`.
+   */
+  private async judgeRemovals(exec: SqlExecutor, groups: readonly RemovalGroup[], saved: readonly PersistedChange[], kept: Set<PersistedChange>): Promise<JudgedRemovals> {
+    const judged: JudgedRemovals = { certain: new Set(), byStatement: [], asRead: new Map() };
+    if (!groups.length) return judged;
+    const conditions = new RemovalConditions(saved);
+    const settle = (change: PersistedChange, met: boolean) => void (met ? judged.certain : kept).add(change);
+    const uuidOf = (change: PersistedChange) => String(change.record.uuid);
+    const key = this.dialect.column("uuid");
+    for (const group of groups) {
+      const { model, filter } = group;
+      for (const change of group.changes) if (conditions.savedAs(change)) settle(change, conditions.isMet(change, undefined));
+      const stored = group.changes.filter((change) => !conditions.savedAs(change));
+      if (filter && group.unmet !== "fail" && this.dialect.name !== "mysql") {
+        judged.byStatement.push({ ...group, changes: stored });
+        continue;
+      }
+      // In uuid order, as `patchMany` locks them: two flushes over the same rows wait for each other, not both.
+      stored.sort((a, b) => byCodePoint(uuidOf(a), uuidOf(b)));
+      for (const chunk of chunked(stored, this.rowsPer(1))) {
+        const uuids = chunk.map(uuidOf);
+        if (filter && !exec.batchOnly && uuids.length + filter.params.length <= this.maxParams) {
+          const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${key} IN (${uuids.map(() => "?").join(", ")}) AND (${filter.sql}) ORDER BY ${key}`;
+          const rows = await exec.run(this.dialect.finalize(this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`), coerce([...uuids, ...filter.params]));
+          const met = new Set(rows.map((row) => String(row.uuid)));
+          for (const change of chunk) settle(change, met.has(uuidOf(change)) || unmetRemoval(change));
+          continue;
+        }
+        const rows = (await exec.run(this.dialect.lockMany(model, uuids.length), uuids)).map((row) => this.decodeRow(model, row));
+        const byUuid = new Map(rows.map((row) => [String(row.uuid), row]));
+        for (const change of chunk) {
+          const row = byUuid.get(uuidOf(change));
+          const met = conditions.isMet(change, row);
+          if (met && exec.batchOnly) judged.asRead.set(change, row!);
+          else settle(change, met);
+        }
+      }
+    }
+    return judged;
+  }
+
+  /** Make the removals their own statements decide (`judgeRemovals`); those that remove nothing go into `kept`. */
+  private async removeConditionally(exec: SqlExecutor, { byStatement, asRead }: JudgedRemovals, kept: Set<PersistedChange>, settled: Array<Promise<unknown>>): Promise<void> {
+    const key = this.dialect.column("uuid");
+    /** Run a statement now, or with the batch: its rows then come once that has run. */
+    const run = async (sql: string, params: unknown[], then: (rows: Record<string, unknown>[]) => void): Promise<void> => {
+      if (!exec.queue) return then(await exec.run(this.dialect.finalize(sql), params));
+      const queued = exec.queue(this.dialect.finalize(sql), params).then(then);
+      queued.catch(() => {}); // a failed batch fails the persist itself
+      settled.push(queued);
+    };
+    const remove = (changes: readonly PersistedChange[], where: string, params: unknown[]) =>
+      run(`DELETE FROM ${this.dialect.ref(changes[0]!.model)} WHERE ${where} RETURNING ${key}`, params, (rows) => {
+        const gone = new Set(rows.map((row) => String(row.uuid)));
+        for (const change of changes) if (!gone.has(String(change.record.uuid))) kept.add(change);
+      });
+    for (const { filter, changes } of byStatement) {
+      for (const chunk of chunked(changes, Math.min(MAX_BATCH_ROWS, this.maxParams - filter!.params.length))) {
+        const uuids = chunk.map((change) => String(change.record.uuid));
+        await remove(chunk, `${key} IN (${uuids.map(() => "?").join(", ")}) AND (${filter!.sql})`, coerce([...uuids, ...filter!.params]));
+      }
+    }
+    for (const [change, row] of asRead) {
+      const same = this.columns(change.model).map((column) => `${this.dialect.column(column)} IS ?`).join(" AND ");
+      const params = coerce(this.encodeRow(change.model, row) as JsonValue[]);
+      // A batch can't be left half way: where the row has changed, this statement fails, and takes all of it down.
+      const check = `SELECT json(CASE WHEN EXISTS (SELECT 1 FROM ${this.dialect.ref(change.model)} WHERE ${same}) THEN '1' ELSE '{' END)`;
+      if (change.unmet === "fail") await run(check, params, () => {});
+      await remove([change], same, params);
+    }
   }
 
   /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
@@ -2654,6 +2757,30 @@ function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
     );
   }
   return [...byRecord.values()];
+}
+
+/** The conditional removals of a flush (`Backend.remove`) that share a table, a condition and what becomes of them if it isn't met. */
+interface RemovalGroup {
+  model: string;
+  where: ExpressionNode;
+  unmet: UnmetRemoval | undefined;
+  /** The condition compiled, `null` where SQL can't hold it. */
+  filter: SqlFrag | null;
+  changes: PersistedChange[];
+}
+
+/** A flush's conditional removals, by what decides on each (`SqlBackend.judgeRemovals`). */
+interface JudgedRemovals {
+  certain: Set<PersistedChange>;
+  byStatement: RemovalGroup[];
+  /** With the row each was read as. */
+  asRead: Map<PersistedChange, JsonObject>;
+}
+
+/** The error of a batch a removal's condition brought down (`removeConditionally`, a driver without transactions). */
+function conditionFailure(error: unknown, removed: readonly PersistedChange[]): RemovalConditionError | undefined {
+  const depended = removed.find((change) => change.unmet === "fail");
+  return depended && /malformed JSON/i.test(String((error as { message?: unknown } | null)?.message)) ? new RemovalConditionError(depended.model, String(depended.record.uuid)) : undefined;
 }
 
 /** The type a column of `type` has where it isn't native: a vector is text. */
