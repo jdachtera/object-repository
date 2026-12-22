@@ -6,7 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { integer, relationToOne, text } from "../properties/factories.js";
+import { bigint, integer, relationToMany, relationToOne, text } from "../properties/factories.js";
 import { all, eq } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
@@ -382,6 +382,64 @@ describe("a write that a layer refuses as it is queued", () => {
     });
     await expect(outcome).rejects.toThrow("stays"); // the hook runs at the commit, which fails whole
     expect(await stored()).toEqual(["a"]);
+  });
+});
+
+describe("a save() that throws", () => {
+  type Row = { uuid: string };
+  onEveryEngine(engines, "queues none of the records it cascades to, whichever of them it was for", async (backend) => {
+    let refusing = false;
+    const hooked = new HooksBackend(backend, {
+      beforeSave: (model) => {
+        if (refusing && model === "fot_order") throw new Error("no orders today");
+      }
+    });
+    const orm = new RepositoryManager({ backend: hooked });
+    const orders = orm.define({
+      name: "fot_order",
+      properties: { total: bigint(), n: integer(), lines: relationToMany<Row & { sku?: string }>({ model: "fot_line", remoteProperty: "order" }) }
+    });
+    const lines = orm.define({ name: "fot_line", properties: { sku: text({ required: true }), n: integer(), order: relationToOne<Row>({ model: "fot_order", remoteProperty: "lines" }) } });
+    await orm.ready();
+    const rows = async () =>
+      (await Promise.all(["fot_order", "fot_line"].map((model) => backend.query({ model, where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx))))
+        .flat()
+        .map((row) => [row.uuid, row.n]);
+    const order = (uuid: string) =>
+      orders.createInstance({ uuid, total: 5n, n: 1, lines: [1, 2].map((n) => lines.createInstance({ uuid: `${uuid}${n}`, sku: "ink", n: 1 })) });
+    const known = order("a");
+    orders.save(known);
+    await orders.persist();
+
+    lines.save(lines.createInstance({ uuid: "before", sku: "cap", n: 1 }));
+    const thrown: string[] = [];
+    const attempt = (save: () => unknown) => {
+      try {
+        save();
+      } catch (error) {
+        thrown.push((error as Error).name);
+      }
+    };
+    const incomplete = order("b");
+    delete (incomplete.lines as Array<{ sku?: string }>)[1]!.sku;
+    attempt(() => orders.save(incomplete)); // the first line is fine
+    const unencodable = order("c");
+    unencodable.total = "many" as never;
+    attempt(() => orders.save(unencodable)); // the order can't be stored, once its lines are queued
+    refusing = true;
+    attempt(() => orders.save(order("d")));
+    (known.lines as Array<{ n?: number }>)[0]!.n = 2;
+    known.n = 2;
+    attempt(() => orders.save(known));
+    refusing = false;
+    await orders.persist();
+    const stored = await rows();
+    // What it was to write is still an edit to be saved.
+    orders.save(known);
+    await orders.persist();
+    const out = { thrown: thrown.length, stored, then: (await rows()).filter(([, n]) => n === 2) };
+    expect(out).toEqual({ thrown: 4, stored: [["a", 1], ["a1", 1], ["a2", 1], ["before", 1]], then: [["a", 2], ["a1", 2]] });
+    return out;
   });
 });
 

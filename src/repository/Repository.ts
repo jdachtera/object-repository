@@ -698,7 +698,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * changed since its record was last read or stored, so nothing at all for one in which none did.
    */
   save(instance: InferModel<P>): this {
-    this.enqueueSave(instance as Record_, new Set());
+    this.enqueueSave(instance as Record_);
     return this;
   }
 
@@ -712,7 +712,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const record = instance as Record_;
     if (this.softDelete && !options?.hard) {
       record[this.softDelete.field] = new Date();
-      this.enqueueSave(record, new Set());
+      this.enqueueSave(record);
     } else {
       const target = this.writeTarget();
       target.backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx);
@@ -734,7 +734,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (!row) return null;
     this.assertNotMigrating("restore()");
     (row as Record_)[this.softDelete.field] = null;
-    await this.flushOwn(() => this.enqueueSave(row as Record_, new Set()));
+    await this.flushOwn(() => this.enqueueSave(row as Record_));
     return row as InferModel<P>;
   }
 
@@ -769,7 +769,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
     }
     const instance = this.createInstance(data);
-    this.enqueueSave(instance as Record_, new Set(), options?.onConflict ?? "fail");
+    this.enqueueSave(instance as Record_, options?.onConflict ?? "fail");
     return instance;
   }
 
@@ -3118,8 +3118,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   // --- writes (with inverse maintenance) -----------------------------------------------------
 
-  /** Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. */
-  private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode): void {
+  /**
+   * Queue `instance` and the records its declared inverse relations lead to: all of them or, if one can't be stored (a
+   * required field that is missing, a value its field can't encode, a hook that refuses it), none.
+   */
+  private enqueueSave(instance: Record_, insert?: InsertMode): void {
+    const writes: Array<() => void> = [];
+    this.prepareSave(instance, new Set(), writes, insert);
+    const { backend, pending } = this.writeTarget();
+    if (writes.length === 1) writes[0]!();
+    else pending.together(backend, () => writes.forEach((write) => write()));
+  }
+
+  /** What `enqueueSave` is to queue, the related records first; keeps declared inverse relations in sync, guarded against cycles. */
+  private prepareSave(instance: Record_, visited: Set<object>, writes: Array<() => void>, insert?: InsertMode): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
     refuseNulUuid(instance.uuid);
@@ -3131,34 +3143,36 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const target = this.writeTarget();
     this.cache.setInstance(uuid, instance as InferModel<P>);
-    this.maintainInverse(instance, visited);
+    this.maintainInverse(instance, visited, writes);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
-      target.pending.add(this.holder, uuid);
-      target.pending.hold(instance, () => {
-        if (this.mirrors.size > 0) this.syncMirrors(instance);
-        this.write(instance, target, insert);
+      writes.push(() => {
+        target.pending.add(this.holder, uuid);
+        target.pending.hold(instance, () => {
+          if (this.mirrors.size > 0) this.syncMirrors(instance);
+          this.write(uuid, this.storedRecord(instance), target, insert);
+        });
       });
       return;
     }
-    this.write(instance, target, insert);
+    const record = this.storedRecord(instance);
+    writes.push(() => this.write(uuid, record, target, insert));
   }
 
   /**
-   * Queue `instance`'s record, with the fields that changed since the write baseline (§12) — unless none did:
+   * Queue a record, with the fields that changed since the write baseline (§12) — unless none did:
    * then there is nothing to store, and writing what was read would undo what others have written since, or
    * bring back a record they removed. Without a baseline (never loaded nor persisted here) it is written whole.
    */
-  private write(instance: Record_, target: WriteTarget, insert?: InsertMode): void {
-    const uuid = instance.uuid as Uuid;
-    const record = this.storedRecord(instance);
+  private write(uuid: Uuid, record: JsonObject, target: WriteTarget, insert?: InsertMode): void {
     const baseline = this.cache.getBaseline(uuid);
     const dirty = baseline && this.changedFields(uuid, baseline, record);
     if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
-    // Its instance is dropped from the identity map again if its flush fails.
-    target.pending.add(this.holder, uuid, { record: copyStored(record), dirty: dirty ?? undefined, insert, baseline });
+    const queued = { record: copyStored(record), dirty: dirty ?? undefined, insert, baseline };
     target.backend.save(this.modelName, record, this.ctx, dirty ?? undefined, insert);
+    // (Only now: one that a layer refuses isn't queued.) Its instance is dropped from the identity map again if its flush fails.
+    target.pending.add(this.holder, uuid, queued);
   }
 
   /**
@@ -3375,7 +3389,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       throw new UniqueConstraintError(this.modelName, ["uuid"]);
     }
     // Insert-only at commit too: a record a concurrent writer stored meanwhile fails the commit ("fail").
-    this.enqueueSave(instance as Record_, new Set(), onConflict);
+    this.enqueueSave(instance as Record_, onConflict);
     return { inserted: true, instance };
   }
 
@@ -3463,7 +3477,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  private maintainInverse(instance: Record_, visited: Set<object>): void {
+  private maintainInverse(instance: Record_, visited: Set<object>, writes: Array<() => void>): void {
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar" || property.kind === "computed") continue;
@@ -3493,7 +3507,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         } else if (remote?.kind === "relationToOne") {
           y[remoteName] = instance;
         }
-        target.enqueueSave(y, visited);
+        target.prepareSave(y, visited, writes);
       }
     }
   }

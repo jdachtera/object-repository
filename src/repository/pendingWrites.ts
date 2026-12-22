@@ -40,7 +40,7 @@ export interface Removal {
 
 /** What one flush is to carry. */
 export class Batch {
-  readonly writes: TakenWrites = new Map();
+  writes: TakenWrites = new Map();
   removals: Removal[] = [];
   /**
    * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
@@ -71,6 +71,15 @@ export class Batch {
  * it, and a flush takes all that is on it.
  */
 const queuedOn = new WeakMap<Backend, Set<PendingWrites>>();
+
+/** Whether `backend` is a layer over another, or over several. */
+function isLayered(backend: Backend): boolean {
+  try {
+    return migrationTarget(backend) !== backend;
+  } catch {
+    return true;
+  }
+}
 
 /** The set of `queuedOn` for the store beneath `backend`. */
 function sharersOf(backend: Backend): Set<PendingWrites> {
@@ -109,6 +118,8 @@ function sharersOf(backend: Backend): Set<PendingWrites> {
 export class PendingWrites {
   /** What is queued and no flush has been asked for yet. */
   private current = new Batch();
+  /** Its writes until now, while more are queued that stand or fall together (`together`). */
+  private before?: TakenWrites;
   /** The batches whose flush is waiting for its turn, set apart from the queue. */
   private readonly waiting = new Set<Batch>();
   /** What the flushes under way carry. */
@@ -181,7 +192,33 @@ export class PendingWrites {
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
   private unstored(): TakenWrites[] {
-    return [this.uncommitted, ...[...this.flying, ...this.waiting, this.current].map((batch) => batch.writes)];
+    return [this.uncommitted, ...[...this.flying, ...this.waiting].map((batch) => batch.writes), ...(this.before ? [this.before] : []), this.current.writes];
+  }
+
+  /**
+   * Run `queue`, which queues several writes on `backend` that only make sense together: all of them or, where a layer
+   * refuses one as it is queued (a hook, a policy), none, for the next `persist()` would store the others. Only a
+   * layer refuses one there: a store on its own just queues it, and is spared the moving of its queue.
+   */
+  together(backend: Backend, queue: () => void): void {
+    const others = isLayered(backend) && backend.restorePending ? backend.takePending?.() : undefined;
+    if (others === undefined) return queue();
+    const { current } = this;
+    const before = (this.before = current.writes);
+    const held = current.held.size;
+    current.writes = new Map();
+    try {
+      queue();
+      for (const [holder, writes] of current.writes) for (const [uuid, write] of writes) note(before, holder, uuid, write);
+    } catch (error) {
+      backend.discardPending?.();
+      for (const instance of [...current.held.keys()].slice(held)) current.held.delete(instance);
+      throw error;
+    } finally {
+      current.writes = before;
+      this.before = undefined;
+      backend.restorePending!(others);
+    }
   }
 
   /**
