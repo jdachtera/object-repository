@@ -141,6 +141,8 @@ A compare-and-set target also offers:
   log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
   that is queued on that backend object, so give the target one of its own if other code writes through it.
+  A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
+  is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. It is no access rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
@@ -215,8 +217,9 @@ through the same instance by itself. On Cloudflare, see
   a time, and less once a server answers that it was too much (`TOO_MANY_CHANGES`, `PAYLOAD_TOO_LARGE`, a
   proxy's 413) or connections keep breaking on it. A record too large by itself stays in the outbox while the
   others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.
-- **Refusals are per change.** A change the policy or the model refuses comes back in the push
-  result's `rejected` with the server's current version of the record; the rest of the push goes
+- **Refusals are per change.** A change the policy or the model refuses, or that doesn't fit a unique key of a
+  table the server keeps in `beforeCommit` (`UNIQUE_CONSTRAINT`), comes back in the push result's
+  `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
   then go on their own (not in based mode, which pushes one change per record). A change refused only for its

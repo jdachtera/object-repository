@@ -68,7 +68,9 @@ export interface BackendSyncTargetOptions {
   /**
    * Called with the changes a push takes, before they are stored. Writes it queues on the same backend
    * go out in the same commit as the log, so a table kept from the log (the current records, one row
-   * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued.
+   * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued. Where a
+   * write of its own violates a unique key of the application's, the push is taken apart instead: the hook is called
+   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`).
    * A hook that throws after an `await` drops whatever is queued on the backend by then, as a commit that
    * fails does: on a server that writes through the same backend object elsewhere, check before the first
    * `await` or before the first write, or give the target a backend object of its own.
@@ -383,7 +385,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
-    return this.alone(() => this.applyPushTrying(changes, ctx));
+    return this.alone(() => this.applyPushFitting(changes, ctx));
   }
 
   /** Run `fn` while no push of this process, and nothing else that runs here, goes on. */
@@ -394,6 +396,48 @@ export class BackendSyncTarget implements SyncTarget {
     return run;
   }
 
+  /**
+   * A push whose writes (`beforeCommit`) don't fit a unique key of the application's: what fits is stored, in as many
+   * commits as it takes, and a change that doesn't is refused, as one the model or the policy refuses. Failing the
+   * whole push instead would leave its client pushing the same changes for good.
+   */
+  private async applyPushFitting(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
+    const answers: SyncPushResult[] = [];
+    let refused: Array<{ change: SyncChange; fields: readonly string[] }> = [];
+    const take = async (part: SyncChange[]): Promise<void> => {
+      try {
+        answers.push(await this.applyPushTrying(part, ctx));
+      } catch (error) {
+        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic?.(ctx)) throw error;
+        if (part.length === 1) return void refused.push({ change: part[0]!, fields: error.fields });
+        const half = part.length >> 1;
+        await take(part.slice(0, half));
+        await take(part.slice(half));
+      }
+    };
+    // Again for those refused as long as others go in: one of them may have given up the value another takes.
+    for (let left = changes; ; ) {
+      refused = [];
+      await take(left);
+      if (!refused.length || refused.length === left.length) break;
+      left = refused.map(({ change }) => change);
+    }
+    if (answers.length === 1 && !refused.length) return answers[0]!;
+    const rejected = answers.flatMap((answer) => answer.rejected ?? []);
+    for (const { change, fields } of refused) {
+      const { model, uuid } = change;
+      const message = `Another record has its value of a unique key (${fields.join(", ")}).`;
+      rejected.push({ model, uuid, code: "UNIQUE_CONSTRAINT", message, current: await this.latest(model, uuid, ctx) });
+    }
+    const merged = answers.flatMap((answer) => answer.merged ?? []);
+    return {
+      acknowledged: answers.flatMap((answer) => answer.acknowledged),
+      conflicts: answers.flatMap((answer) => answer.conflicts),
+      ...(rejected.length ? { rejected } : {}),
+      ...(merged.length ? { merged } : {})
+    };
+  }
+
   /** A push, again from a fresh read when another process took a record's next version first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     const until = Date.now() + TRY_MS;
@@ -401,7 +445,7 @@ export class BackendSyncTarget implements SyncTarget {
       try {
         return await this.applyPush(changes, ctx);
       } catch (error) {
-        // Only the log's own guard: a unique key of the application's (beforeCommit) fails as it is.
+        // Only the log's own guard: for a unique key of the application's (beforeCommit) see `applyPushFitting`.
         if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel) throw error;
         if (attempt >= MIN_TRIES && Date.now() > until) throw error;
         // Not longer with each loss: that would leave the race to the others, who don't wait.
