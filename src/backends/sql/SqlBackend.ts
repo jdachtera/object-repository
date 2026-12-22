@@ -375,6 +375,11 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
+      if (op.kind === "addField" && present.size && !present.has(op.field)) {
+        // Safe to repeat, so it needs no place in the transaction below; what is left of the op is its fill.
+        await this.addColumn(op.model, op.field, op.type);
+        present.add(op.field);
+      }
       const dialect = await this.columnDialect(typesOf(op), true);
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) {
@@ -2387,29 +2392,22 @@ export class SqlBackend
     const readColumns = () => this.liveColumns(model);
     let present = await readColumns();
     if (present.size === 0) {
+      let failure: unknown;
       try {
         const dialect = vectors.length ? await this.columnDialect(vectors, true) : this.dialect;
         await this.exec.run(dialect.createTable(model, fields), []);
-        if (vectors.length) await readColumns();
       } catch (error) {
-        // Two processes creating the same table at once: Postgres can fail the second
-        // `CREATE TABLE IF NOT EXISTS` on its own catalog's unique index. If the table is there now,
-        // someone else made it — carry on as for an existing one.
-        present = await readColumns();
-        if (present.size === 0) throw error;
+        failure = error;
       }
+      // Two processes creating the same table at once: the second statement passes over the table (or, on
+      // Postgres, can fail on its own catalog's unique index), and the table there now is the other one's, with
+      // the columns that one declares. Carry on as for any existing table.
+      present = await readColumns();
+      if (present.size === 0 && failure) throw failure;
     }
     if (present.size > 0) {
       const missing = fields.filter((field) => !present.has(field.name));
-      for (const f of missing) {
-        const dialect = await this.columnDialect([f.type], true);
-        try {
-          await this.exec.run(dialect.addColumn(model, f.name, dialect.columnType(f.type)), []);
-        } catch (error) {
-          // Another process adding the same column first is fine; anything else is a failure.
-          if (!(await readColumns()).has(f.name)) throw provisionError(`column "${f.name}" could not be added to "${model}"`, error);
-        }
-      }
+      for (const { name, type } of missing) await this.addColumn(model, name, type);
       if (missing.some((field) => vectors.includes(field.type))) await readColumns();
     }
     for (const { name, type } of fields) {
@@ -2449,6 +2447,32 @@ export class SqlBackend
       const where = partialIndexWhere(model, index, this.dialect, types);
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
       await this.createIndexOnce(model, index.name, name, this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed));
+    }
+  }
+
+  /**
+   * Add a column to a table read not to have it. Another process can have added it since (a starting application
+   * and a migration add the same ones): that counts as done if the column is of the type this one would be, and is
+   * an error otherwise. Postgres's statement passes over a column that is there, since one that failed would take
+   * the transaction it runs in with it; elsewhere it fails, and the catalog says why.
+   */
+  private async addColumn(model: string, name: string, type: string): Promise<void> {
+    const dialect = await this.columnDialect([type], true);
+    const columnType = dialect.columnType(type);
+    let failure: unknown;
+    try {
+      await this.exec.run(dialect.finalize(dialect.addColumn(model, name, columnType)), []);
+      if (dialect.name !== "postgres") return;
+    } catch (error) {
+      failure = error;
+    }
+    const probe = this.dialect.columnTypesQuery(model);
+    const columns = await this.exec.run(probe.sql, probe.params).catch(() => []);
+    const there = columns.find((column) => column.column_name === name);
+    if (!there && failure) throw provisionError(`column "${name}" could not be added to "${model}"`, failure);
+    const [wanted, actual] = [columnKind(columnType), columnKind(String(there?.data_type))];
+    if (wanted && actual && wanted !== actual) {
+      throw provisionError(`column "${name}" of "${model}" was added by another process meanwhile, for ${actual} values, not ${type}`, failure);
     }
   }
 
@@ -2752,8 +2776,16 @@ function typesOf(op: MigrationOp): string[] {
   return op.kind === "retypeField" ? [op.from, op.to] : [];
 }
 
-/** A provisioning step's failure: what failed, with the driver's error as the message's end and `cause`. */
+/** What a column of an engine's type holds (`fieldTypeOfColumn`), or `undefined` for a type this library's own dialects don't use. */
+function columnKind(columnType: string): string | undefined {
+  const name = columnType.replace(/\(.*$| COLLATE .*$/i, "");
+  const kind = fieldTypeOfColumn(name);
+  return kind !== "text" || /^(text|longtext|varchar|character varying)$/i.test(name) ? kind : undefined;
+}
+
+/** A provisioning step's failure: what failed, with the driver's error (if there was one) as the message's end and `cause`. */
 function provisionError(what: string, error: unknown): Error {
+  if (error === undefined) return new Error(what);
   const wrapped = new Error(`${what}: ${error instanceof Error ? error.message : String(error)}`);
   (wrapped as { cause?: unknown }).cause = error;
   return wrapped;
@@ -2881,13 +2913,9 @@ function followColumns(columns: Set<string>, op: MigrationOp): void {
   }
 }
 
-/**
- * MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one
- * that doesn't (1091), `ADD COLUMN` of one a starting application provisioned since the op read the table (1060).
- */
+/** MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one that doesn't (1091). */
 function alreadyInTargetState(op: MigrationOp, error: unknown): boolean {
   const errno = (error as { errno?: unknown } | null)?.errno;
-  if (op.kind === "addField") return errno === 1060;
   return ((op.kind === "addIndex" || op.kind === "createModel") && errno === 1061) || (op.kind === "dropIndex" && errno === 1091);
 }
 

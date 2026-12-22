@@ -134,7 +134,7 @@ schema version 7, minSupported 5 (store: 7 / 0)
 
 Will run 2 operation(s):
   0012_fullname [expand] add User.fullName: text  (native)
-      ALTER TABLE "User" ADD COLUMN "fullName" text
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "fullName" text
   0012_fullname [expand] copy User.name → fullName  (native)
       UPDATE "User" SET "fullName" = "name" WHERE "fullName" IS NULL AND "name" IS NOT NULL
 
@@ -288,6 +288,9 @@ has a unique index.
 
 A record the pass is past is written as the application writes it: what an older build stores there in the old
 form isn't transformed. A rename's window and `portable` indexes have a second pass for that, in the contract half.
+
+A column or table that a starting application adds at the same moment as the migration counts as added, if it has
+the type the step asks for; one of another type fails whichever came second.
 
 ### Interrupted runs
 

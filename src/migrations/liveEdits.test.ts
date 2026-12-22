@@ -8,7 +8,7 @@ import { Decimal128, MongoClient } from "mongodb";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { FakeD1 } from "../testing/fakeD1.testutil.js";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
-import { betweenReadAndWrite } from "../testing/migrationScenarios.testutil.js";
+import { afterColumnsRead, anotherProcess, betweenReadAndWrite } from "../testing/migrationScenarios.testutil.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { MongoBackend } from "../backends/mongo/MongoBackend.js";
 import { SqlBackend } from "../backends/sql/SqlBackend.js";
@@ -268,6 +268,45 @@ describe("the other steps a store runs record by record", () => {
       expect(await racing(backend, edits, run)).toEqual(want);
     }, undefined, skip);
   }
+});
+
+describe("what another process adds to the schema at the same time", () => {
+  const provision = (backend: Backend, added: string[], type = "integer") => {
+    if (!isSchemaAware(backend)) throw new Error("not schema-aware");
+    return backend.registerModel(MODEL, [], [{ name: "title", type: "text" }, ...added.map((name) => ({ name, type }))]);
+  };
+
+  onEveryEngine(engines, "a table an older build creates first gets the columns of this one", async (backend) => {
+    const older = anotherProcess(backend);
+    const race = afterColumnsRead(backend, MODEL, "provision", () => provision(older, []) as Promise<void>);
+    await provision(backend, ["added"]);
+    expect(race.fired()).toBe(older !== backend);
+    backend.save(MODEL, { uuid: "a", title: "x", added: 5 }, ctx);
+    await backend.persist(ctx);
+    return backend.query({ model: MODEL, where: gt("added", 4).serialize(), order: [], paging: { start: 0 } }, ctx);
+  });
+
+  for (const reading of ["provision", "addField"] as const) {
+    onEveryEngine(engines, `a column of another type is reported (${reading})`, async (backend) => {
+      await provision(backend, []);
+      const other = anotherProcess(backend);
+      if (other === backend) return; // no columns
+      afterColumnsRead(backend, MODEL, reading, () => provision(other, ["added"], "text") as Promise<void>);
+      const add: Migration = { name: "0001_added", up: (m) => m.addField(MODEL, "added", "integer") };
+      const run = reading === "provision" ? provision(backend, ["added"]) : migrate(backend, [add], { models: {} });
+      await expect(run).rejects.toThrow(/"added".*another process.*text values, not integer/);
+    });
+  }
+
+  onEveryEngine(engines, "a column a migration adds with a fill is filled for the records there", async (backend) => {
+    await provision(backend, []);
+    backend.save(MODEL, { uuid: "a", title: "x" }, ctx);
+    await backend.persist(ctx);
+    const other = anotherProcess(backend);
+    afterColumnsRead(backend, MODEL, "addField", () => provision(other, ["added"]) as Promise<void>);
+    await migrate(backend, [{ name: "0001_added", up: (m) => m.addField(MODEL, "added", "integer", { fill: 7 }) }], { models: { [MODEL]: { fields: [{ name: "title", type: "text" }, { name: "added", type: "integer" }], indexes: [] } } });
+    return rows(backend);
+  });
 });
 
 /** The stores that can't hold a record between reading and writing it: what lands in between is found by the write itself. */

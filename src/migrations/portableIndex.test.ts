@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
-import { betweenReadAndWrite } from "../testing/migrationScenarios.testutil.js";
+import { afterColumnsRead, anotherProcess, betweenReadAndWrite } from "../testing/migrationScenarios.testutil.js";
 import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { derivedFieldNames, derivedFields } from "../repository/derived.js";
 import { integer, text, vector } from "../properties/factories.js";
@@ -421,17 +421,31 @@ describe("addIndex with portable where migrations own the schema", () => {
   });
 });
 
-onEveryEngine(engines, "a column the starting application adds while the migration does is there for both", async (backend) => {
-  await seed(backend, []);
-  // The table as the step reads it, just before another process provisions the model.
-  const store = backend as Backend & Partial<{ liveColumns(model: string): Promise<Set<string>> }>;
-  const read = store.liveColumns?.bind(backend);
-  if (read) store.liveColumns = async (model) => new Set([...(await read(model))].filter((name) => !name.startsWith("__")));
-  const { orm } = build(backend);
-  await orm.ready();
-  await orm.migrate([{ name: "0001_portable", up: addIndexes }]);
-  return outOfStep(backend);
-}, undefined, Object.fromEntries(["SQLite", "Postgres", "Postgres (pg-mem)"].map((name) => [name, "the statement fails there, and the next run finds the column"])));
+describe("a column the starting application adds while the migration does is there for both", () => {
+  const add: Migration = { name: "0001_portable", up: addIndexes };
+  const starting = (backend: Backend) => build(backend).orm.ready();
+  // A deploy step: it has the models' layouts, and provisions none of them.
+  const layouts = new RepositoryManager({ backend: new InMemoryBackend() });
+  layouts.define({ name: MODEL, properties, indexes: [WORDS, NEAR] });
+  const migrating = (backend: Backend) => runMigrations(backend, [add], { models: layouts.layouts() });
+  for (const [order, reading, first, second] of [
+    ["the application adds it first", "addField", migrating, starting],
+    ["the migration adds it first", "provision", starting, migrating]
+  ] as const) {
+    onEveryEngine(engines, order, async (backend) => {
+      await seed(backend, []);
+      const other = anotherProcess(backend);
+      const race = afterColumnsRead(backend, MODEL, reading, async (columns) => {
+        expect([...columns].filter((name) => name.startsWith("__"))).toEqual([]);
+        await second(other);
+      });
+      await first(backend);
+      expect(race.fired()).toBe(other !== backend);
+      if (!race.fired()) await second(other); // no columns to add
+      return [await outOfStep(backend), await outOfStep(other)];
+    });
+  }
+});
 
 it("addIndex doesn't create the column a later rename is to give its name", async () => {
   const backend = new SQLiteBackend(new DatabaseSync(":memory:"));

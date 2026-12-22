@@ -53,7 +53,7 @@ describe("additive column migration", () => {
     const missing = new MigPg();
     missing.existing = ["uuid", "name", "_extra"];
     await new PostgresBackend(missing).registerModel("M", [], fields);
-    expect(missing.altered).toEqual([`ALTER TABLE "M" ADD COLUMN "age" bigint`]);
+    expect(missing.altered).toEqual([`ALTER TABLE "M" ADD COLUMN IF NOT EXISTS "age" bigint`]);
 
     // everything already present → no ALTER at all
     const present = new MigPg();

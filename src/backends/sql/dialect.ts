@@ -257,7 +257,10 @@ export interface SqlDialect {
    * `column_name` and `data_type`. (On Postgres the two are one query: a vector column shows there.)
    */
   columnTypesQuery(model: string): { sql: string; params: unknown[] };
-  /** `ALTER TABLE <table> ADD COLUMN <col> <type>` — add a newly-declared field to an existing table. */
+  /**
+   * `ALTER TABLE <table> ADD COLUMN <col> <type>`: add a newly declared field to an existing table. Postgres takes
+   * `IF NOT EXISTS`, since a statement that fails would end the transaction a migration runs in.
+   */
   addColumn(model: string, name: string, type: string): string;
   /** `DROP TABLE IF EXISTS <table>`. */
   dropTable(model: string): string;
@@ -611,7 +614,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       sql: `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
       params: [ident(m)]
     }),
-    addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN "${ident(name)}" ${type}`,
+    addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN IF NOT EXISTS "${ident(name)}" ${type}`,
     dropTable: (m) => `DROP TABLE IF EXISTS "${ident(m)}"`,
     dropColumn: (m, name) => `ALTER TABLE "${ident(m)}" DROP COLUMN "${ident(name)}"`,
     renameColumn: (m, from, to) => `ALTER TABLE "${ident(m)}" RENAME COLUMN "${ident(from)}" TO "${ident(to)}"`,
