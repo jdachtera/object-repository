@@ -12,7 +12,7 @@ import { array, bigint, decimal, float, integer, text } from "../properties/fact
 import type { PropertyMap } from "../properties/infer.js";
 import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
-import type { Migration } from "./types.js";
+import type { Migration, MigrationBuilder } from "./types.js";
 
 const engines = useEngines("sv_");
 const MODEL = "sv_items";
@@ -22,6 +22,14 @@ interface Schema {
   minSupportedSchemaVersion: number;
 }
 const at = (schemaVersion: number, minSupportedSchemaVersion: number): Schema => ({ schemaVersion, minSupportedSchemaVersion });
+
+type Built = ReturnType<typeof build>;
+/** "ok", or the name of what `run` threw. */
+const outcome = async (run: () => Promise<unknown>): Promise<string> =>
+  run().then(
+    () => "ok",
+    (error: Error) => error.name
+  );
 
 /** A build of the application, freshly started over `backend`. */
 function build(backend: Backend, properties: PropertyMap, schema?: Schema, indexes: IndexDecl[] = []) {
@@ -156,7 +164,9 @@ describe("one run over several pending migrations", () => {
 
   // The application's layout is that of the model created last: the one the transform rewrites had another.
   onEveryEngine(engines, "a transform, then the model dropped and created anew: the first sees the old model", async (backend) => {
-    await seed(backend, { price: integer() }, price);
+    const old = build(backend, { price: integer() }, undefined, [{ name: "by_code", fields: ["price"] }]);
+    await old.orm.ready();
+    await old.items.create({ uuid: "a", price: 5 } as unknown as Record<string, never>);
     const seen: unknown[] = [];
     const log: Migration = {
       name: "0001_log",
@@ -240,4 +250,125 @@ describe("one run over several pending migrations", () => {
       return together;
     });
   }
+});
+
+describe("a unique index the gate withholds", () => {
+  const props = { email: text(), n: integer(), bio: text() };
+  const UNIQUE: IndexDecl = { name: "by_email", fields: ["email"], unique: true };
+  const WORDS: IndexDecl = { name: "words", fields: ["bio"], text: true, portable: true };
+  const addUnique = (m: MigrationBuilder) => m.addIndex(MODEL, { name: "by_email", fields: ["email"], unique: true });
+  const write = (backend: Backend, properties: PropertyMap, schema: Schema, record: JsonObject, indexes: IndexDecl[] = []) =>
+    outcome(async () => {
+      const { orm, items } = build(backend, properties, schema, indexes);
+      await orm.ready();
+      await items.create(structuredClone(record) as Record<string, never>);
+    });
+
+  const cases: Array<{ label: string; up: (m: MigrationBuilder) => void; properties?: PropertyMap; indexes?: IndexDecl[] }> = [
+    { label: "alone", up: addUnique },
+    {
+      label: "after an expand transform",
+      up: (m) => {
+        m.transform(MODEL, "lower", ["email"], undefined, { phase: "expand" });
+        addUnique(m);
+      }
+    },
+    {
+      label: "after a field added with a fill",
+      up: (m) => {
+        m.addField(MODEL, "tag", "text", { fill: "t" });
+        addUnique(m);
+      },
+      properties: { ...props, tag: text() }
+    },
+    {
+      label: "after a portable index",
+      up: (m) => {
+        m.addIndex(MODEL, { name: "words", fields: ["bio"], text: true, portable: true });
+        addUnique(m);
+      },
+      indexes: [WORDS]
+    }
+  ];
+  for (const { label, up, properties = props, indexes = [] } of cases) {
+    onEveryEngine(engines, `isn't built by the run that withholds it, ${label}`, async (backend) => {
+      await seed(backend, props, [{ uuid: "a", email: "A@x", n: 1, bio: "one" }], at(1, 1));
+      const { orm, items } = build(backend, properties, at(2, 1), [...indexes, UNIQUE]);
+      const report = await orm.migrate([
+        { name: "0001_unique", schemaVersion: 2, up, transforms: { lower: (row) => ({ ...row, email: String(row.email).toLowerCase() }) } }
+      ]);
+      expect(report.deferred.map((entry) => entry.migration)).toEqual(["0001_unique"]);
+      // The build before it may still write what the index will refuse, and this one read it.
+      expect(await write(backend, props, at(1, 1), { uuid: "b", email: "z@x", n: 2 })).toBe("ok");
+      expect(await write(backend, props, at(1, 1), { uuid: "c", email: "z@x", n: 3 })).toBe("ok");
+      expect(await items.all().count()).toBe(3);
+      // Nor by another process of the new build, started while it is withheld.
+      expect(await write(backend, properties, at(2, 1), { uuid: "d", email: "z@x", n: 4 }, [...indexes, UNIQUE])).toBe("ok");
+      return read(backend, properties);
+    });
+  }
+
+  const dedupe: Migration = {
+    name: "0001_unique",
+    schemaVersion: 2,
+    transforms: { dedupe: (row) => (["b", "e"].includes(String(row.uuid)) ? null : row), check: (row) => row },
+    up: (m) => {
+      m.transform(MODEL, "dedupe", ["email"]);
+      addUnique(m);
+      m.transform(MODEL, "check", ["email"]);
+    }
+  };
+  const bump: Migration = {
+    name: "0002_bump",
+    schemaVersion: 3,
+    transforms: { bump: (row) => ({ ...row, n: Number(row.n) + 1 }), back: (row) => ({ ...row, n: Number(row.n) - 1 }) },
+    up: (m) => m.transform(MODEL, "bump", ["n"], undefined, { phase: "expand" }),
+    down: (m) => m.transform(MODEL, "back", ["n"])
+  };
+  const duplicates: JsonObject[] = [
+    { uuid: "a", email: "z@x", n: 1 },
+    { uuid: "b", email: "z@x", n: 2 }
+  ];
+  /** What the process that ran a migration can do with the model afterwards. */
+  const usable = async ({ items }: Built, uuid: string) => ({
+    read: await outcome(async () => void (await items.all().list())),
+    write: await outcome(async () => void (await items.create({ uuid, email: `${uuid}@x`, n: 0 } as unknown as Record<string, never>)))
+  });
+  const fine = { read: "ok", write: "ok" };
+
+  onEveryEngine(engines, "leaves the model usable while duplicates are stored, whatever else runs on it", async (backend) => {
+    await seed(backend, props, duplicates, at(1, 1));
+    await build(backend, props, at(2, 1), [UNIQUE]).orm.migrate([dedupe]);
+
+    const v3 = build(backend, props, at(3, 1), [UNIQUE]);
+    await v3.orm.ready();
+    expect((await v3.orm.migrate([dedupe, bump])).deferred.map((entry) => entry.migration)).toEqual(["0001_unique"]);
+    expect(await usable(v3, "c")).toEqual(fine);
+    expect(v3.failures).toEqual([]);
+
+    // A rollback rewrites the model as a run does.
+    await v3.orm.rollback([dedupe, bump]);
+    expect(await usable(v3, "d")).toEqual(fine);
+    expect(await write(backend, props, at(1, 1), { uuid: "e", email: "z@x", n: 0 })).toBe("ok");
+    expect(v3.failures).toEqual([]);
+
+    // Nor does a release that fails, before it built the index or after (where that is undone with it).
+    const release = build(backend, props, at(3, 3), [UNIQUE]);
+    await release.orm.ready();
+    for (const [step, uuid] of [["dedupe", "f"], ["check", "g"]] as const) {
+      const fails = (): never => {
+        throw new Error(step);
+      };
+      const broken = { ...dedupe, transforms: { ...dedupe.transforms, [step]: fails } };
+      // (Another migration ahead of it, so that a phase which stands has registered the model.)
+      const ahead: Migration = { name: `0000_${step}`, transforms: { same: (row) => row }, up: (m) => m.transform(MODEL, "same", ["n"]) };
+      expect(await outcome(() => release.orm.migrate([ahead, broken], { applyContracts: true }))).toBe("Error");
+      expect(await usable(release, uuid)).toEqual(fine);
+    }
+    await release.orm.migrate([dedupe, bump], { applyContracts: true });
+    expect(release.failures).toEqual([]);
+    expect((await usable(release, "a2")).write).toBe("ok");
+    expect(await write(backend, props, at(3, 3), { uuid: "h", email: "z@x", n: 0 }, [UNIQUE])).not.toBe("ok");
+    return read(backend, props);
+  });
 });

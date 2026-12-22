@@ -93,8 +93,8 @@ export async function runMigrations(
   const models = { ...(options.models ?? {}) }; // followed as ops run; the caller's copy is untouched
   // The backend itself (a sync layer over the store) hears about each phase applied to the store.
   const observer = backend !== store && isMigrationObserving(backend) ? backend : undefined;
-  return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
-    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, registered, built: new Set(), observer })
+  return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
+    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, ...registrations, observer })
   );
 }
 
@@ -127,7 +127,7 @@ async function withLease<T>(
   ctx: Context,
   now: () => number,
   options: RunnerOptions,
-  body: (lease: Lease | null, registered: Set<string>) => Promise<T>
+  body: (lease: Lease | null, registrations: Registrations) => Promise<T>
 ): Promise<T> {
   const lease = options.skipLock ? null : await acquireLock(backend, ctx, now, options.lockOwner ?? generateUuid());
   if (!options.skipLock && !lease) {
@@ -137,11 +137,11 @@ async function withLease<T>(
   }
 
   let failed = false;
-  const registered = new Set<string>();
+  const registrations: Registrations = { registered: new Set(), built: new Set(), withheld: new Set() };
   // Renewed on a timer as well as between pages: one long statement must not let the lease lapse.
   const stopKeepAlive = lease?.keepAlive() ?? (() => {});
   try {
-    return await body(lease, registered);
+    return await body(lease, registrations);
   } catch (error) {
     failed = true;
     backend.discardPending?.();
@@ -150,7 +150,7 @@ async function withLease<T>(
     // On a transactional store `registered` holds only what committed phases registered: a failed
     // phase's registration was made in its rolled-back scope and never reached this backend, and
     // re-registering it here would re-provision the very columns the rollback just removed.
-    await restoreRegistrations(backend, registered, options, failed);
+    await restoreRegistrations(backend, registrations, options, failed);
     stopKeepAlive();
     try {
       await lease?.release();
@@ -185,6 +185,7 @@ async function applyAll(
     isColumnar(backend)
   );
   if (blockers.length) throw new MigrationBlockedError(blockers);
+  for (const index of uniqueIndexesOf(decisions.flatMap(({ owed }) => owed))) options.withheld.add(index);
 
   const report: MigrationReport = {
     applied: [],
@@ -288,8 +289,8 @@ export async function rollbackMigrations(
   // A rollback rewrites the store exactly as a run does, so it takes the same lease: a rollback racing
   // a deploy's migrate would otherwise interleave with it.
   const models = { ...(options.models ?? {}) };
-  return withLease(store, ctx, now, { ...options, models }, (lease, registered) =>
-    rollbackAll(store, migrations, count, { ...options, models, ctx, now, journal, lease, registered, built: new Set() })
+  return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
+    rollbackAll(store, migrations, count, { ...options, models, ctx, now, journal, lease, ...registrations })
   );
 }
 
@@ -325,6 +326,7 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
   // (One that throws does so again in its turn, once the ones before it are reverted.)
   const downs = await Promise.all(targets.map((target) => downOps(byName.get(target.name)!).catch(() => [])));
   const owed = rows.filter((row) => row.phase === "contract" && row.status === "pending").flatMap((row) => row.ops);
+  for (const index of uniqueIndexesOf(owed)) options.withheld.add(index);
   for (const [index, target] of targets.entries()) {
     const migration = byName.get(target.name)!;
     const later = [...downs.slice(index + 1).flat(), ...owed];
@@ -373,15 +375,25 @@ function rollbackRefusal(
   return null;
 }
 
+/** What a run did to the store's registrations, for `restoreRegistrations`. Indexes are named `model\0name`. */
+interface Registrations {
+  /** The models a pass registered with a reduced index set. */
+  registered: Set<string>;
+  /** Unique indexes an op of this run has built: see `ExecuteOptions.built`. */
+  built: Set<string>;
+  /** Unique indexes a contract owes, which are that contract's to build (`WindowState.isWithheld`). */
+  withheld: Set<string>;
+}
+
+const uniqueIndexesOf = (ops: MigrationOp[]): string[] =>
+  ops.flatMap((op) => (op.kind === "addIndex" && op.index.unique ? [`${op.model}\0${op.index.name}`] : []));
+
 /** The runner's options once resolved, plus the lease it holds. */
-type Running = RunnerOptions & {
+type Running = RunnerOptions & Registrations & {
   ctx: Context;
   now: () => number;
   journal: MigrationJournal;
   lease: Lease | null;
-  registered: Set<string>;
-  /** Unique indexes an op of this run has built (`model\0name`): see `ExecuteOptions.built`. */
-  built: Set<string>;
   /** The ops of the phases still to run after this one (`MigrationDecision.later`). */
   later?: readonly MigrationOp[];
   /** Told of each phase once it is applied (`MigrationObservingBackend`). */
@@ -390,16 +402,19 @@ type Running = RunnerOptions & {
 
 /**
  * Give every model a pass registered with a reduced index set its full registration back, so the
- * store enforces its unique constraints again. A unique index that can't be built yet — its de-dupe
- * contract hasn't been released — is left as `define()` would leave it; the run's outcome stands.
+ * store enforces its unique constraints again. As when a build is provisioned, a unique index its contract
+ * still owes is left out: an older build may write what it would refuse, and one that can't be built over
+ * the duplicates it is waiting for would leave this process without the model. The run's outcome stands
+ * whatever comes of it.
  *
  * After a failed run the store stands part-way, short of the layout the run was heading for. Only the
  * fields it already has a column for are registered then: provisioning the rest would create a column
  * a step that hasn't run yet is meant to create (a rename's target), and the retry would find it there
  * and take a different path than the uninterrupted run.
  */
-async function restoreRegistrations(backend: Backend, registered: Set<string>, options: RunnerOptions, failed = false): Promise<void> {
+async function restoreRegistrations(backend: Backend, registrations: Registrations, options: RunnerOptions, failed = false): Promise<void> {
   if (!isSchemaAware(backend)) return;
+  const { registered, built, withheld } = registrations;
   for (const model of registered) {
     const schema = options.models?.[model];
     if (!schema) continue;
@@ -411,7 +426,8 @@ async function restoreRegistrations(backend: Backend, registered: Set<string>, o
         const present = new Set(live.map((field) => field.name));
         fields = fields.filter((field) => present.has(field.name));
       }
-      await backend.registerModel(model, schema.indexes, fields);
+      const waits = ({ name }: IndexSpec) => withheld.has(`${model}\0${name}`) && !built.has(`${model}\0${name}`);
+      await backend.registerModel(model, schema.indexes.filter((index) => !(index.unique && waits(index))), fields);
     } catch {
       // see above
     }
@@ -462,11 +478,12 @@ async function runPhase(
     // phase commits on its own, so an earlier phase's registration stands even when a later one fails,
     // and must still be restored when the run ends.
     const registered = new Set<string>();
+    const built = new Set(options.built);
     const layouts = options.models ? { ...options.models } : undefined;
     let journalled = false;
     try {
       await backend.transaction(async (tx) => {
-        await executeOps(tx, migration, ops, phase, { ...options, registered }, null, {
+        await executeOps(tx, migration, ops, phase, { ...options, registered, built }, null, {
           heartbeat: async () => lease?.renew(false, tx)
         });
         const scoped = journal.within?.(tx);
@@ -483,6 +500,7 @@ async function runPhase(
       throw error;
     }
     for (const model of registered) options.registered.add(model);
+    for (const index of built) options.built.add(index);
     if (!journalled) await settle(journal, record);
     return;
   }
@@ -707,7 +725,6 @@ function indexesNow(options: Running, ops: MigrationOp[], index: number, model: 
   const later = new Set<string>();
   for (const op of remaining(options, ops, index)) {
     if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
-    if (op.kind === "createModel" && op.model === model) for (const { name } of op.indexes ?? []) later.add(name);
     if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
   }
   return (options.models?.[model]?.indexes ?? []).filter((spec) => !later.has(spec.name));

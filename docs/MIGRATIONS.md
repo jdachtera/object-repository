@@ -181,10 +181,12 @@ Withheld by the version gate (1):
   on every store. A key with a null or absent part isn't enforced, as in SQL. Once built, the index
   holds for the rest of the run.
 - A unique index the model also declares at `define()` waits for that contract: on a manager with
-  `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, so an older
-  build still running isn't refused writes it may make. The contract builds it when released; a
-  process started afterwards provisions it as usual. A versioned manager reads the journal before it
-  provisions a model that declares a unique index (as it does for one declaring a window).
+  `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, and so do the
+  runs and rollbacks that meanwhile rewrite the model, so an older build still running isn't refused writes
+  it may make. The contract builds it when released; a process started afterwards provisions it as usual.
+  A versioned manager reads the journal before it provisions a model that declares a unique index (as it
+  does for one declaring a window). Before the migration has run, the journal holds nothing back: migrate
+  first, then start the processes of the new build.
 - In a versioned migration, contract steps run after the expand steps written after them. A contract
   followed by an expand on the same field (drop then add of the same name, rename then retype of
   either half, anything withheld on a model before a `transform` of it) is refused (`PHASE_REORDER`).
