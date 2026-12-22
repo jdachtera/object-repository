@@ -6,6 +6,7 @@ import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
+import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import type { SyncMerge } from "./BackendSyncTarget.js";
 import { MODES, open, serve, settle, type Mode } from "./replicas.testutil.js";
 
@@ -81,6 +82,27 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
     expect([await tab.rows(), await other.rows(), await b.rows()]).toEqual([last, last, last]);
     expect([...tab.heard, ...other.heard]).toEqual([]);
     expect(await tab.outbox()).toEqual([]);
+  });
+
+  it("a record on the screen of one follows what the other pulled, and a save of it undoes nothing of that", async () => {
+    const { tab, other, b } = await devices(mode);
+    await b.notes.create({ uuid: "n2", title: "0" });
+    await b.sync();
+    await settle([tab, other], 1);
+    const [shown, gone] = [(await other.notes.get("n1"))!, (await other.notes.get("n2"))!];
+    const events: string[] = [];
+    other.backend.changes(({ model, uuid, kind }) => void (model === "Note" && events.push(`${kind} ${uuid}`)), ctx);
+    await b.edit("n1", { body: "B's" });
+    await b.remove("n2");
+    await b.sync();
+    await settle([tab, other], 1); // the other finds them in the store
+    expect([shown.body, events.sort(), await other.notes.get(gone.uuid)]).toEqual(["B's", ["removed n2", "saved n1"], null]);
+    shown.title = "A's";
+    other.notes.save(shown);
+    await other.notes.persist();
+    await settle([other, tab, b]);
+    expect(await b.rows()).toEqual([{ uuid: "n1", title: "A's", body: "B's" }]);
+    expect(events).toHaveLength(3); // its own edit told once, not again when the server names it
   });
 
   it("an answer that comes after the other tab has synced on undoes nothing of that", async () => {

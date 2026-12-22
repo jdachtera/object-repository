@@ -1,6 +1,7 @@
 import type {
   AggregatingBackend,
   Backend,
+  ChangeEvent,
   ChangeListener,
   CountingBackend,
   FieldSpec,
@@ -385,6 +386,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * so what was edited since names a base the record may be past by the time it is pushed.
    */
   private readonly unanswered = new Set<string>();
+  /** Who listens to this store's changes, … */
+  private readonly listeners = new Set<(event: ChangeEvent) => void>();
+  /** … what the page of a pull under way has found here that they may not know of (`takePage`), … */
+  private found: Map<string, ChangeEvent> | null = null;
+  /** … and the last edit made here of each record, which they do, until the server names it. */
+  private readonly made = new Map<string, string>();
   /** What the `write` under way is to store. */
   private queue: Queued[] = [];
   /** Whether the bases are known to be under the keys used now (`BASE_KEYS`). */
@@ -799,7 +806,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const saved = new Set(inserts.length ? result.saved.map(({ model, record }) => keyOf(model, String(record.uuid))) : []);
       const beaten = inserts.filter(({ change }) => !saved.has(keyOfChange(change)));
       if (beaten.length) await this.write(() => beaten.forEach(({ entry }) => this.drop(OUTBOX_MODEL, entry, ctx)), ctx);
-      for (const queued of made) if (!beaten.includes(queued)) this.edited.set(keyOfChange(queued.change), queued.change.version);
+      for (const queued of made) {
+        if (beaten.includes(queued)) continue;
+        this.edited.set(keyOfChange(queued.change), queued.change.version);
+        this.made.set(keyOfChange(queued.change), queued.change.version);
+      }
       // As the caller made them: a removal is stored as a tombstone, and the outbox is this layer's own.
       const stored = result.saved.filter(({ model }) => model !== OUTBOX_MODEL);
       return {
@@ -916,13 +927,42 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     // Tombstones are stored as saves; surface them to consumers as removals so caches stay correct.
-    return this.local.changes((event) => {
+    const hear = (event: ChangeEvent): void => {
       if (event.kind === "saved" && event.record?.[TOMBSTONE_FIELD] === true) {
         listener({ model: event.model, uuid: event.uuid, kind: "removed" });
       } else {
         listener(event);
       }
-    }, ctx);
+    };
+    this.listeners.add(hear);
+    const stop = this.local.changes(hear, ctx);
+    return () => {
+      this.listeners.delete(hear);
+      stop();
+    };
+  }
+
+  /**
+   * Store a page of a pull, and tell the listeners of the records it names that were here already, as the server has
+   * them or newer: another tab over this store may have put them there, whose writes the local store tells nobody of
+   * here. Not on a first pull, which names every record.
+   */
+  private async takePage(changes: readonly SyncChange[], unsent: Unsent, first: boolean, ctx: Context): Promise<void> {
+    const found = (this.found = first ? null : new Map<string, ChangeEvent>());
+    try {
+      await (this.based ? this.takeTheirs(changes, unsent, ctx) : this.receiveAll(changes, ctx));
+    } finally {
+      this.found = null;
+    }
+    for (const event of found?.values() ?? []) for (const hear of [...this.listeners]) hear(event);
+  }
+
+  /** A pull names a record that is `here` already. What was made here itself is known here. */
+  private foundHere(key: string, incoming: SyncChange, here: JsonObject | undefined): void {
+    if (!this.found || !here) return;
+    const own = this.made.get(key) === incoming.version;
+    if (own) this.made.delete(key);
+    if (!own || versionOf(here) !== incoming.version) this.found.set(key, { model: incoming.model, uuid: incoming.uuid, kind: "saved", record: here });
   }
 
   /**
@@ -1080,7 +1120,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       }
       if (from === null) this.startOver = false; // from here on, all of it comes
       if (from === null || !this.uncounted) this.uncounted = { all: from === null, named: new Set() };
-      await this.exclusive(() => (this.based ? this.takeTheirs(changes, unsent, ctx) : this.receiveAll(changes, ctx)));
+      await this.exclusive(() => this.takePage(changes, unsent, from === null, ctx));
       this.cursor = cursor;
       if (hasMore && cursor !== from) continue;
       if (!this.startOver || ++starts > MAX_STARTS) break;
@@ -1277,8 +1317,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
         // From before what this copy was made from: what a push was answered with is on the log's way here too.
         const passed = base?.held || (base?.version && incoming.version < base.version);
-        if (passed || versionOf(rows.get(key)) === incoming.version) this.setAside(key, null);
-        else this.storeTheirs(incoming, ctx);
+        if (passed || versionOf(rows.get(key)) === incoming.version) {
+          this.setAside(key, null);
+          if (!base?.held) this.foundHere(key, incoming, rows.get(key));
+        } else this.storeTheirs(incoming, ctx);
         if (!passed && base?.version !== incoming.version) taken.push([key, incoming.version]);
       }
     }, ctx);
@@ -1854,6 +1896,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const mixes = own !== undefined && this.fieldLevel && (own.fieldVersions?.[TOMBSTONE_FIELD] ?? "") < incoming.version;
     if (next === undefined && mixes) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
+      this.foundHere(key, incoming, local);
       if (this.retrying) {
         this.setAside(key, null); // what is here has overtaken it
         // An edit here beats a removal that waited, and with it what the record was before: only the log has that.
