@@ -3,7 +3,7 @@
  * no store is involved.
  */
 import { describe, it, expect } from "vitest";
-import { OpRecorder, classify, isWidening, splitPhases, phaseOps, downOps, opsHash, assertNoNarrowingRetype, phaseReorders } from "./ops.js";
+import { OpRecorder, classify, isWidening, splitPhases, phaseOps, downOps, opsHash, assertNoNarrowingRetype, phaseReorders, withFills } from "./ops.js";
 import { runMigrations } from "./run.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
@@ -126,6 +126,22 @@ describe("the recorder covers every op kind", () => {
     ]);
   });
 
+  it("records what a portable index keeps as steps of their own, and an index's fields by path", () => {
+    const words = { name: "words", fields: ["title", { path: "body", descending: true }], text: true, portable: true };
+    const index = { ...words, fields: [{ path: "title" }, { path: "body", descending: true }] };
+    expect(record((m) => m.addIndex("M", words))).toEqual([
+      { kind: "addField", model: "M", field: "__words_title", type: "array" },
+      { kind: "addField", model: "M", field: "__words_body", type: "array" },
+      { kind: "addIndex", model: "M", index },
+      { kind: "fillIndex", model: "M", index, phase: "expand" }
+    ]);
+    expect(record((m) => m.fillIndex("M", words))).toEqual([{ kind: "fillIndex", model: "M", index, phase: "expand" }]);
+    expect(() => record((m) => m.fillIndex("M", { name: "by_a", fields: ["a"] }))).toThrow(/isn't portable/);
+    // A plain index hashes as it did, whatever is missing from it: it may have been applied long ago.
+    const nameless = { fields: [{ path: "a" }] } as never;
+    expect(opsHash(record((m) => m.addIndex("M", nameless)))).toBe(opsHash([{ kind: "addIndex", model: "M", index: nameless }]));
+  });
+
   it("defaults raw SQL to the expand phase and copyField to non-clobbering", () => {
     const [raw] = record((m) => m.sql("SELECT 1"));
     expect(raw).toMatchObject({ phase: "expand", params: [] });
@@ -219,6 +235,29 @@ describe("errors carry structured fields, not just messages", () => {
     expect(error.blockers).toHaveLength(2);
     expect(error.message).toContain("CHECKSUM_DRIFT");
     expect(error.message).toContain("VERSION_REGRESSION");
+  });
+});
+
+describe("withFills", () => {
+  const words = (field: string, name = "words") => ({ name, fields: [{ path: field }], text: true, portable: true });
+  const layouts = { M: { fields: [], indexes: [words("title")] } };
+  const kinds = (body: (m: OpRecorder) => void, later: MigrationOp[] = [], columnar = true) =>
+    withFills(record(body), "expand", later, layouts, columnar).map((op) => (op.kind === "fillIndex" ? `fill ${op.index.name}` : op.kind));
+
+  it("puts a phase's fills last, one for each index a native step rewrote", () => {
+    expect(kinds((m) => { m.addIndex("M", words("body", "bodies")); m.copyField("M", "old", "body", "text"); })).toEqual(["addField", "addIndex", "copyField", "fill bodies"]);
+    expect(kinds((m) => m.renameField("M", "old", "title", "text"))).toEqual(["renameField", "fill words"]);
+    expect(kinds((m) => m.copyField("M", "title", "old", "text"))).toEqual(["copyField"]); // read, not written
+    expect(kinds((m) => m.addField("M", "title", "text"))).toEqual(["addField"]); // nothing filled in
+    expect(kinds((m) => m.transform("M", "t", ["title"]))).toEqual(["transform"]); // writes the copies itself
+    expect(kinds((m) => m.copyField("M", "old", "title", "text"), [], false)).toEqual(["copyField"]); // as any step does here
+  });
+
+  it("fills no index a later phase adds, nor one this phase drops", () => {
+    const copy = (m: OpRecorder) => m.copyField("M", "old", "title", "text");
+    expect(kinds(copy, record((m) => m.addIndex("M", words("title"))))).toEqual(["copyField"]);
+    expect(kinds((m) => { copy(m); m.dropIndex("M", "words"); })).toEqual(["copyField", "dropIndex"]);
+    expect(kinds((m) => { m.addIndex("M", words("body", "bodies")); m.dropModel("M"); })).toEqual(["addField", "addIndex", "dropModel"]);
   });
 });
 

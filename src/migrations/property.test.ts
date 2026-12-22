@@ -4,7 +4,7 @@
  * `conformance.test.ts` pins the cases someone thought of. This generates the ones nobody did: records
  * with absent fields, stored nulls, awkward strings and floats an engine renders its own way, and
  * sequences of valid migration steps — fields added (with and without a fill), dropped, renamed,
- * copied between, retyped along the widening lattice — each step planned against the layout the steps
+ * copied between, retyped along the widening lattice, portably indexed — each step planned against the layout the steps
  * before it produced. Every backend must leave exactly the record set the in-memory reference does, or
  * refuse exactly when the reference refuses.
  *
@@ -42,6 +42,7 @@ import {
   recordsOf,
   scriptOf,
   seed,
+  wrongCopies,
   type Intent,
   type Mode,
   type Plan
@@ -225,6 +226,12 @@ const REGRESSIONS: Scenario[] = ([
     initial: [{ name: "e", type: "scalar" }, { name: "g", type: "json" }, { name: "a", type: "boolean" }],
     rows: [{ uuid: "r00" }],
     intents: [I("index", 0, 0, "text", true), I("unindex", 0, 0), I("index", 0, 0), I("add", 0, 0)]
+  },
+  // what a portable index keeps of a field a later step rewrote was the old value's, on every store
+  {
+    initial: [{ name: "h", type: "array" }, { name: "b", type: "text" }, { name: "c", type: "text" }],
+    rows: [{ uuid: "r00", b: "" }, { uuid: "r01", b: "one", c: "two" }, { uuid: "r02", c: "three" }],
+    intents: [I("portable", 0, 0), I("transform", 0, 0), I("copy", 2, 1, "text", true)]
   }
 ] as Array<Omit<Scenario, "mode" | "late">>)
   .map(plain)
@@ -301,6 +308,8 @@ describe("random migrations over random records", () => {
           if (!planned.steps.length) return;
           fc.pre(!(name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...late])));
           const expected = await outcome(new InMemoryBackend(), initial, rows, planned, mode, late);
+          // The one thing the reference could get wrong with every store: a rolled back index keeps nothing.
+          if ("rows" in expected && mode !== "rollback") expect(wrongCopies(expected.rows, planned.indexes)).toEqual([]);
           const backend = (await make())!;
           const actual = await outcome(backend, initial, rows, planned, mode, late);
           (backend as Partial<{ close(): void }>).close?.();

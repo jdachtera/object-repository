@@ -18,15 +18,25 @@
  *     in the JSON overflow while the typed columns keep pre-migration values, so a get-by-uuid reads
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
-import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.ts";
-import { isModelProbing, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
+import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp } from "../core/Backend.ts";
+import { isModelProbing, isMultiPatching, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import { cloneValue, coerce, fitsStored } from "./coerce.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
-import { applyDerived, derivedFieldsOf, withDerivedFields } from "../repository/derived.ts";
+import { unchanged, valueAt } from "../backends/util/unchanged.ts";
+import { and, between, eq, inList } from "../expressions/builders.ts";
+import { cmp, field as fieldOf, lit, switchExpr, type ValueExpr } from "../expressions/values.ts";
+import {
+  applyDerived,
+  derivedFields,
+  derivedFieldsOf,
+  derivedTouched,
+  withDerivedFields,
+  type DerivedField
+} from "../repository/derived.ts";
 import type { MigrationOp, MigrationProgress, Phase, RecordTransform, StoredType } from "./types.ts";
 
 export interface ExecuteOptions {
@@ -78,6 +88,8 @@ export interface ExecuteOptions {
    * every index a later op adds or drops (which would otherwise be built before its step).
    */
   indexesNow?: readonly IndexSpec[];
+  /** The model's fields that a later migration adds: declared, and not to be written before it has run. */
+  addedLater?: ReadonlySet<string>;
 }
 
 /** How many records an op rewrote. */
@@ -209,25 +221,103 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
       }
       const kept = (options.indexesNow ?? schema.indexes).filter((index) => index.name !== named);
       options.registered?.add(op.model);
-      const fields = op.kind === "addIndex" ? withDerivedFields(schema.fields, [op.index]) : schema.fields;
-      await register(backend, op.model, fields, op.kind === "addIndex" ? [...kept, op.index] : kept);
+      const added = op.kind === "addIndex" ? [op.index] : [];
+      await register(backend, op.model, withDerivedFields(await fieldsNow(backend, op.model, options, []), added), [...kept, ...added]);
       return { rows: 0 };
     }
 
     case "fillIndex": {
+      if (isMultiPatching(backend)) return fillIndex(backend, op, options);
       const kept = derivedFieldsOf(op.index);
-      if (!kept.length) return { rows: 0 };
       return rewrite(backend, op, options, kept.map((field) => field.name), (record) => {
         const next = { ...record };
         for (const field of kept) applyDerived(next, field);
-        const same = kept.every(({ name }) => JSON.stringify(next[name] ?? null) === JSON.stringify(record[name] ?? null));
-        return same ? null : next;
+        return staleCopies(kept, record).length ? next : null;
       });
     }
 
     case "rawSql":
       throw new MigrationNotSupportedError(op, options.backendName ?? "the portable executor");
   }
+}
+
+/** The copies of `kept` that aren't what `record`'s values give, with what they should be. */
+function staleCopies(kept: readonly DerivedField[], record: Readonly<JsonObject>): Array<{ field: DerivedField; copy: JsonValue }> {
+  return kept
+    .map((field) => ({ field, copy: field.compute(record) }))
+    .filter(({ field, copy }) => JSON.stringify(copy) !== JSON.stringify(record[field.name] ?? null));
+}
+
+/** How much source text one write of a fill carries: well inside the 16 MB of a Mongo command. */
+const FILL_CHARS = 4_000_000;
+
+/**
+ * Compute what a portable index keeps, page by page, while the application goes on writing.
+ *
+ * A copy depends on its source's value alone, so what a page writes is a table from value to copy, which the
+ * store looks up in the write itself (`patchMany`, atomic per record). A record whose value another writer
+ * changed since the page was read isn't in the table, and keeps the copy that writer stored with it; one
+ * removed since stays removed. Nothing but the copies is written. (A store without `patchMany` gets each
+ * page's records written back as any record pass does: a write to one within that page's turn is lost.)
+ */
+async function fillIndex(
+  backend: Backend & MultiPatchingBackend,
+  op: MigrationOp & { kind: "fillIndex" },
+  options: ExecuteOptions
+): Promise<OpResult> {
+  await reregister(backend, op.model, options, false, [...fieldsWritten(op), ...typesNow(options)]);
+  // Without its column nothing is kept: an index the application declares, in a schema that is left to
+  // migrations (`ensureSchema: false`), none of which has added it.
+  const live = await liveFields(backend, op.model);
+  const kept = derivedFieldsOf(op.index).filter((field) => !live || live.some(({ name }) => name === field.name));
+  if (!kept.length) return { rows: 0 };
+  const project = ["uuid", ...kept.flatMap((field) => [field.source.split(".")[0]!, field.name])];
+  let rows = 0;
+  for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx, options.after ?? null, project)) {
+    const stale = page.rows.map((row) => ({ row, copies: staleCopies(kept, row) })).filter(({ copies }) => copies.length);
+    if (stale.length) await options.holdLease?.();
+    for (let start = 0, end = 0; start < stale.length; start = end) {
+      for (let chars = 0; end < stale.length && chars < FILL_CHARS; end++) {
+        for (const { field } of stale[end]!.copies) chars += String(valueAt(stale[end]!.row, field.source) ?? "").length;
+      }
+      rows += await writeCopies(backend, op.model, stale.slice(start, end), options.ctx);
+      report(options, op, rows);
+    }
+    await flushPage(backend, options, page.cursor);
+  }
+  return { rows };
+}
+
+/** Write the copies of one batch of a fill (see `fillIndex`); resolves how many records it wrote. */
+async function writeCopies(
+  backend: MultiPatchingBackend,
+  model: string,
+  batch: Array<{ row: JsonObject; copies: Array<{ field: DerivedField; copy: JsonValue }> }>,
+  ctx: Context
+): Promise<number> {
+  const tables = new Map<DerivedField, Map<JsonValue, JsonValue>>();
+  let rows = 0;
+  for (const { row, copies } of batch) {
+    for (const { field, copy } of copies) {
+      const value = valueAt(row, field.source) ?? null;
+      if (typeof value === "object" && value !== null) {
+        // Not a value a store compares in an expression, nor one an index keeps anything of but "nothing".
+        const where = and(eq("uuid", String(row.uuid)), unchanged(row, [field.source])).serialize();
+        rows += await backend.patchMany(model, where, { [field.name]: { kind: "set", value: copy } }, ctx);
+      } else tables.set(field, (tables.get(field) ?? new Map()).set(value, copy));
+    }
+  }
+  if (!tables.size) return rows;
+  const ops = Object.fromEntries(
+    [...tables].map(([{ name, source }, table]): [string, PatchOp] => {
+      const branches = [...table].map(([value, copy]): [ValueExpr, ValueExpr] => [cmp(fieldOf(source), "=", lit(value)), lit(copy)]);
+      return [name, { kind: "setExpr", value: switchExpr(branches, fieldOf(name)).serialize() }];
+    })
+  );
+  const uuids = batch.map(({ row }) => String(row.uuid));
+  // The range too: IndexedDB reads a list of keys as a scan of the whole store.
+  const where = and(between("uuid", uuids[0]!, uuids[uuids.length - 1]!), inList("uuid", uuids)).serialize();
+  return rows + (await backend.patchMany(model, where, ops, ctx));
 }
 
 /**
@@ -244,8 +334,9 @@ async function rewrite(
   change: (record: Readonly<JsonObject>) => JsonObject | null,
   where = everything()
 ): Promise<OpResult> {
-  const known = [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
+  const known = typesNow(options);
   await reregister(backend, op.model, options, false, [...fieldsWritten(op), ...known]);
+  const kept = derivedFields(indexesOf(backend, op.model, options));
   const removeOnNull = op.kind === "transform";
   const types = new Map<string, StoredType>((options.typesAfter ? known : []).map((field) => [field.name, field.type as StoredType]));
   const declared = ["uuid", ...fields.filter((field) => field !== "uuid")];
@@ -269,7 +360,7 @@ async function rewrite(
         // A transform gets its own copy: one that edits a nested value in place would otherwise edit
         // `row` too, and the diff against it — what a store that writes only changed fields relies
         // on — would find nothing to write.
-        const next = change(op.kind === "transform" ? structuredClone(row) : row);
+        const next = change(op.kind === "transform" ? withoutFields(structuredClone(row), kept) : row);
         if (next === null) {
           if (!removeOnNull) continue; // unchanged — skip, which is what makes a re-run free
           if (op.kind === "transform" && op.phase === "expand") {
@@ -291,10 +382,12 @@ async function rewrite(
               `Transform "${op.transform}" on "${op.model}" changed a record's uuid (${JSON.stringify(row.uuid)} → ${JSON.stringify(next.uuid)}). A transform rewrites records in place; create new records in a separate step.`
             );
           }
+          // The library's own fields, which it wasn't shown.
+          for (const { name } of kept) if (name in row) next[name] = row[name]!;
         }
         // The fields that actually changed, by diff: a transform's declared list is a hint that may be
         // incomplete, and a store that writes only dirty fields would drop whatever it left out.
-        const dirty = op.kind === "transform" ? changedFields(row, next) : declared;
+        const dirty = op.kind === "transform" ? changedFields(row, next) : [...declared];
         // Nothing converts a transform's output, so a value outside its field's stored form would be
         // the store's to interpret: MySQL rounds 31.1 into an INT column, Postgres refuses it, the
         // in-memory store keeps it. Refused here instead, the same everywhere (as coerce() does).
@@ -308,6 +401,11 @@ async function rewrite(
               );
             }
           }
+        }
+        // What a portable index keeps of a field goes with it, as in every other write.
+        for (const field of derivedTouched(kept, dirty)) {
+          applyDerived(next, field);
+          dirty.push(field.name);
         }
         writes.push({ save: next, dirty });
       }
@@ -378,6 +476,30 @@ function fieldsWritten(op: MigrationOp): FieldSpec[] {
   }
 }
 
+/** The types the runner worked out for this op's model (`ExecuteOptions.typesAfter`), as field specs. */
+const typesNow = (options: ExecuteOptions): FieldSpec[] => [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
+
+/** `model`'s indexes as they stand at this op. */
+function indexesOf(backend: Backend, model: string, options: ExecuteOptions): readonly IndexSpec[] {
+  const schema = options.models[model];
+  if (schema) return options.indexesNow ?? schema.indexes;
+  return isSchemaAware(backend) ? (backend.registeredIndexes?.(model) ?? []) : [];
+}
+
+function withoutFields(record: JsonObject, fields: readonly { name: string }[]): JsonObject {
+  for (const { name } of fields) delete record[name];
+  return record;
+}
+
+/** Whether the store keeps each field in a column of its own, and changes it with statements of its own. */
+export const isColumnar = (backend: Backend): boolean => isSchemaAware(backend) && backend.columnar === true;
+
+/** The columns `model`'s table has, with their types as the catalog tells them; `null` on a store that has none to ask. */
+export async function liveFields(backend: Backend, model: string): Promise<FieldSpec[] | null> {
+  const live = (backend as Partial<{ liveFieldSpecs(model: string): Promise<FieldSpec[]> }>).liveFieldSpecs;
+  return typeof live === "function" ? live.call(backend, model) : null;
+}
+
 /** Register a model's layout with a schema-aware backend, refusing to guess when it isn't known. */
 async function reregister(
   backend: Backend,
@@ -402,22 +524,28 @@ async function reregister(
   const current = options.indexesNow ?? schema.indexes;
   const indexes = withUnique ? current : current.filter((index) => !index.unique || options.built?.has(`${model}\0${index.name}`));
   options.registered?.add(model);
+  await register(backend, model, await fieldsNow(backend, model, options, hints), [...indexes]);
+}
+
+/** The fields `model` is registered with at this op; `hints`: the types the op itself knows (see `reregister`). */
+async function fieldsNow(backend: Backend, model: string, options: ExecuteOptions, hints: FieldSpec[]): Promise<FieldSpec[]> {
   // Physical columns the model has stopped declaring stay visible to the pass (a transform reading the
   // old column must see its values, not `undefined`); the declared type wins where both exist.
   // The layout as it stands at this op, where the runner worked it out: the application's is the
   // shape after the whole migration, and provisioning from it creates columns a later step is meant to
   // create — a rename's target, which then keeps the native rename from running and leaves the old
   // column behind under a name a later step may reuse with another type.
-  let fields: FieldSpec[] = options.typesAfter ? [...options.typesAfter].map(([name, type]) => ({ name, type })) : schema.fields;
-  const live = (backend as Partial<{ liveFieldSpecs(model: string): Promise<FieldSpec[]> }>).liveFieldSpecs;
-  if (typeof live === "function") {
+  let fields: FieldSpec[] = options.typesAfter ? typesNow(options) : (options.models[model]?.fields ?? []);
+  const live = await liveFields(backend, model);
+  if (live) {
+    // A column a later migration adds isn't this one's to create, nor there to be written.
+    fields = fields.filter((field) => !options.addedLater?.has(field.name) || live.some(({ name }) => name === field.name));
     const declared = new Set(fields.map((field) => field.name));
-    fields = [...fields, ...(await live.call(backend, model)).filter((field) => !declared.has(field.name))];
+    fields = [...fields, ...live.filter((field) => !declared.has(field.name))];
   }
   // Only re-types a field the store knows (declared or physical): a hint never provisions a column.
   // The first hint for a field wins: the op's own knowledge before the runner's reconstruction.
-  fields = fields.map((field) => hints.find((hint) => hint.name === field.name) ?? field);
-  await register(backend, model, fields, [...indexes]);
+  return fields.map((field) => hints.find((hint) => hint.name === field.name) ?? field);
 }
 
 /**
@@ -431,10 +559,7 @@ async function reregister(
  */
 export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & { kind: "addIndex" }, options: ExecuteOptions): Promise<void> {
   if (isModelProbing(backend) && !(await backend.hasModel(op.model))) return;
-  if (options.models[op.model]) {
-    const known = [...(options.typesAfter ?? [])].map(([name, type]) => ({ name, type }));
-    await reregister(backend, op.model, options, false, known);
-  }
+  if (options.models[op.model]) await reregister(backend, op.model, options, false, typesNow(options));
   const spec: UniqueKeySpec = uniqueKeySpec(op.index);
   const seen = new Set<string>();
   for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx)) {

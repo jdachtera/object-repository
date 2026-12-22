@@ -7,6 +7,7 @@
  */
 export type {
   DeferredContract,
+  IndexInput,
   MigrateOptions,
   Migration,
   MigrationBlocker,

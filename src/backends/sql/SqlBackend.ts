@@ -360,7 +360,10 @@ export class SqlBackend
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
       const dialect = await this.alterDialect();
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
-      if (!statements) return null;
+      if (!statements) {
+        await this.buildSearchIndexes(op);
+        return null;
+      }
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
       if ((op.kind === "retypeField" || op.kind === "dropField") && this.dialect.name === "sqlite") {
         statements = await this.sqliteKeepingIndexes(op, statements);
@@ -384,12 +387,14 @@ export class SqlBackend
     // The DDL has run (and, on MySQL, committed): follow the table's new shape now, before anything
     // that can still fail — a stale layout would name a dropped column on every later write.
     if ("model" in op && changesColumns(op)) this.refreshModel(op);
+    if (op.kind === "createModel" && !record) await this.buildSearchIndexes(op);
     if (record) {
       // On SQLite not provisioned first: the op's own DDL runs in this transaction, and provisioning the
       // layout it leads to beforehand would make the change itself (adding the column twice). Elsewhere
       // the DDL has already run, and provisioning stays outside the transaction (MySQL commits on DDL).
       const journal = async (tx: Backend) => {
         result!.rows += await this.runStatements(op, data, (tx as SqlBackend).exec);
+        if (op.kind === "createModel") await (tx as SqlBackend).buildSearchIndexes(op); // the table is there from here
         await record(tx);
       };
       // Through `transaction()` where it is offered, as every other caller goes; SQLite hides it.
@@ -397,6 +402,19 @@ export class SqlBackend
       else await this.transaction(journal, ctx);
     }
     return result;
+  }
+
+  /**
+   * Build the text and vector indexes an op adds. `lowerToSql` has no statement for them: registering the model
+   * with one builds it, except where the schema is left to migrations (`ensureSchema: false`).
+   */
+  private async buildSearchIndexes(op: MigrationOp): Promise<void> {
+    if (this.ensureSchema || (op.kind !== "addIndex" && op.kind !== "createModel")) return;
+    const types = op.kind === "addIndex" ? await this.indexColumnTypes(op) : new Map(op.fields.map((field) => [field.name, field.type]));
+    for (const index of op.kind === "addIndex" ? [op.index] : (op.indexes ?? [])) {
+      if (index.text) await this.provisionTextIndex(op.model, index, types);
+      if (index.vector) await this.provisionVectorIndex(op.model, index, types);
+    }
   }
 
   /**
@@ -2596,9 +2614,13 @@ function followColumns(columns: Set<string>, op: MigrationOp): void {
   }
 }
 
-/** MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one that doesn't (1091). */
+/**
+ * MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one
+ * that doesn't (1091), `ADD COLUMN` of one a starting application provisioned since the op read the table (1060).
+ */
 function alreadyInTargetState(op: MigrationOp, error: unknown): boolean {
   const errno = (error as { errno?: unknown } | null)?.errno;
+  if (op.kind === "addField") return errno === 1060;
   return ((op.kind === "addIndex" || op.kind === "createModel") && errno === 1061) || (op.kind === "dropIndex" && errno === 1091);
 }
 

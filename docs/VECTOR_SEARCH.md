@@ -159,13 +159,35 @@ up(m) {
 }
 ```
 
-`addIndex` with `portable` records a second operation, `fillIndex`, which computes the field for stored
-records. It runs page by page, resumes after an interruption, writes only records whose value differs, and
-runs before the application starts serving if `migrate()` does.
+`dimensions` is the number the field's `vector()` has. An index that can't work (no `dimensions`, a field
+nobody declares) is refused before anything runs.
+
+`addIndex` with `portable` records three kinds of step: `addField` for each field the index keeps, the index
+itself, and `fillIndex`, which computes those fields for the stored records. So it also works where
+migrations own the schema (`ensureSchema: false`), and there builds the engine's own search index too.
+
+The fill runs last, when every other step of the run is done, page by page on every engine; an interrupted
+one goes on with the next `migrate()`. It writes only the copies that aren't their value's, and each only
+while the record still holds the value it was computed from: an edit or a removal by a running application
+stands. A page's records are locked while that page is written, no longer. If `migrate()` runs before the
+application starts serving, so does the fill. On D1 it takes about two statements a record: a Worker's limit
+on queries may stop it, and the next run goes on.
 
 In a migration with a `schemaVersion`, the fill runs in the expand phase and again in the contract phase,
-once older builds are gone, to correct what they left stale. Until the first has reached a record, it is
-compared in full (vectors) or read and checked (text). On IndexedDB each device runs its own migration.
+once older builds are gone, to correct what they left stale. Without one there is no second pass: use it
+only when no older build is running, or run `fillIndex` again later. Until the first pass has reached a
+record, it is compared in full (vectors) or read and checked (text). On IndexedDB each device runs its own
+migration.
+
+Later migrations that rewrite an indexed field (`transform`, `copyField`, `addField` with a fill,
+`retypeField`, a rename's release) leave its copies right. Where the store runs such a step as one statement,
+the copies follow at the end of the run, and until then a search can miss a word the step has just written.
+`sql()` can't be followed:
+
+```ts
+m.sql(`UPDATE chunks SET content = replace(content, 'Acme', 'Apex')`);
+m.fillIndex("chunks", { name: "content_text", fields: ["content"], text: true, portable: true });
+```
 
 To remove a portable index: `dropIndex`, then `dropField(model, name)` for each of `derivedFieldNames(index)`
 that no other index of the model keeps.

@@ -10,6 +10,7 @@ import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.j
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.js";
 import type { Migration, MigrationBuilder, RecordTransform, StoredType } from "../migrations/types.js";
 import { rollbackMigrations, runMigrations, type RunnerOptions } from "../migrations/run.js";
+import { derivedFields, derivedFieldNames, withDerivedFields } from "../repository/derived.js";
 
 const ctx = SYSTEM_CONTEXT;
 export const MODEL = "Prop";
@@ -71,7 +72,7 @@ export function recordsOf(layout: FieldSpec[], max = 6): fc.Arbitrary<JsonObject
 
 /** An intent, turned into a valid step against whatever layout the steps before it left. */
 export interface Intent {
-  kind: "add" | "drop" | "rename" | "copy" | "retype" | "transform" | "index" | "unindex";
+  kind: "add" | "drop" | "rename" | "copy" | "retype" | "transform" | "index" | "unindex" | "portable";
   pick: number;
   pick2: number;
   type: StoredType;
@@ -80,7 +81,7 @@ export interface Intent {
   seed: number;
 }
 
-export const ALL_KINDS: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype", "transform", "index", "unindex"];
+export const ALL_KINDS: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype", "transform", "index", "unindex", "portable"];
 
 export function intentArb(kinds: Intent["kind"][] = ["add", "drop", "rename", "copy", "retype"]): fc.Arbitrary<Intent> {
   return fc.record({
@@ -191,10 +192,20 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         break;
       }
       case "transform": {
-        // ×10 on an integer field: deliberately not safe to apply twice.
+        // ×10 on an integer field, a word more on a portably indexed text: deliberately not safe to apply twice.
         const integers = present.filter((name) => layout.get(name) === "integer");
-        if (!integers.length) continue;
-        const field = integers[intent.pick % integers.length]!;
+        const texts = [...indexes.values()].filter((index) => index.portable && layout.get(index.fields[0]!.path) === "text").map((index) => index.fields[0]!.path);
+        if (!integers.length && !texts.length) continue;
+        const field = [...integers, ...texts][intent.pick % (integers.length + texts.length)]!;
+        if (!integers.includes(field)) {
+          const [more, less] = [`more_${steps.length}`, `less_${steps.length}`];
+          transforms[more] = (row) => (typeof row[field] === "string" ? { ...row, [field]: `${row[field] as string} more` } : row);
+          transforms[less] = (row) => (typeof row[field] === "string" ? { ...row, [field]: (row[field] as string).replace(/ more$/, "") } : row);
+          steps.push((m) => m.transform(MODEL, more, [field], undefined, { phase: "expand" }));
+          undo((m) => m.transform(MODEL, less, [field], undefined, { phase: "expand" }));
+          describe.push(`transform ${field} + " more"`);
+          break;
+        }
         const id = `times10_${steps.length}`;
         transforms[id] = (row) => (typeof row[field] === "number" ? { ...row, [field]: (row[field] as number) * 10 } : row);
         steps.push((m) => m.transform(MODEL, id, [field], undefined, { phase: "expand" }));
@@ -218,6 +229,21 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
         indexes.set(name, index);
         break;
       }
+      case "portable": {
+        const candidates = present.filter((name) => layout.get(name) === "text" && !indexes.has(`p_${name}`));
+        // One text index at a time: a Mongo collection holds no more.
+        if (!candidates.length || [...indexes.values()].some((index) => index.text)) continue;
+        const field = candidates[intent.pick % candidates.length]!;
+        const index: IndexSpec = { name: `p_${field}`, fields: [{ path: field }], text: true, portable: true };
+        steps.push((m) => m.addIndex(MODEL, index));
+        undo((m) => {
+          m.dropIndex(MODEL, index.name);
+          for (const name of derivedFieldNames(index)) m.dropField(MODEL, name);
+        });
+        describe.push(`addIndex ${index.name} portable`);
+        indexes.set(index.name, index);
+        break;
+      }
       case "unindex": {
         const names = [...indexes.keys()];
         if (!names.length) continue;
@@ -231,7 +257,17 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
       }
     }
   }
-  return { steps, down, describe, initial, final: [...layout].map(([name, type]) => ({ name, type })), indexes: [...indexes.values()], transforms };
+  const final = withDerivedFields([...layout].map(([name, type]) => ({ name, type })), [...indexes.values()]);
+  return { steps, down, describe, initial, final, indexes: [...indexes.values()], transforms };
+}
+
+/** The copies a portable index of `indexes` keeps in `rows` that aren't their stored values'. */
+export function wrongCopies(rows: JsonObject[], indexes: IndexSpec[]): unknown[] {
+  return rows.flatMap((row) =>
+    derivedFields(indexes)
+      .filter((field) => JSON.stringify(row[field.name] ?? null) !== JSON.stringify(field.compute(row)))
+      .map((field) => ({ uuid: row.uuid, value: row[field.source], copy: row[field.name] }))
+  );
 }
 
 export function migrationOf(planned: Plan, schemaVersion?: number): Migration {
