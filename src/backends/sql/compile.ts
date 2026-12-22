@@ -26,7 +26,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand, OPERAND, withOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -492,6 +492,9 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
  */
 export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const value = (operand: ValueNode) => compileValue(operand, d, columns);
+  // The reference computes with the number that text or a boolean stands for: Postgres refuses to, the others read them
+  // their own way.
+  const numeric = (operand: ValueNode) => !columns || numericOperand(operand, (path) => columns.get(path));
   switch (node.type) {
     case "field": {
       if (!TOP.test(node.path)) return null;
@@ -513,7 +516,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => (numeric(operand) ? value(operand) : null));
       if (ps.some((p) => !p)) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
@@ -523,17 +526,17 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
-      const i = value(node.operand);
+      const i = numeric(node.operand) ? value(node.operand) : null;
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => compileText(operand, d, columns));
       if (ps.some((p) => !p)) return null;
       return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
     }
     case "coalesce": {
       const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
+      if (ps.some((p) => !p) || !oneType(node.operands, columns)) return null;
       return coalesceFragment(ps as SqlFrag[]);
     }
     case "vcompare":
@@ -552,13 +555,14 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     }
     case "cond": {
       const parts = [compileTruth(node.test, d, columns), value(node.then), value(node.otherwise)];
-      if (parts.some((p) => !p)) return null;
+      if (parts.some((p) => !p) || !oneType([node.then, node.otherwise], columns)) return null;
       return {
         sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
         params: parts.flatMap((p) => p!.params)
       };
     }
     case "switch": {
+      if (!oneType([...node.branches.map((branch) => branch.then), node.otherwise], columns)) return null;
       const params: JsonValue[] = [];
       const whens: string[] = [];
       for (const branch of node.branches) {
@@ -578,30 +582,48 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (!operand) return null;
       if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
-        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
-        if (!compiled) return null;
+        const call = d.stringFn?.(node.fn, OPERAND, node.args ?? []);
+        if (!call) return null;
         // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
-        const uses = compiled.sql.split(operand.sql).length - 1;
-        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+        const compiled = withOperand(call.sql, operand);
+        return { sql: compiled.sql, params: [...compiled.params, ...call.params] };
       }
       if (node.fn === "lower" || node.fn === "upper") {
-        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
-        if (!sql) return null;
-        // The operand may appear more than once in the folded SQL: bind its params for each.
-        const uses = sql.split(operand.sql).length - 1;
-        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+        const sql = d.caseFold?.(OPERAND, node.fn === "upper", textOperand(node.operand, columns));
+        return sql ? withOperand(sql, operand) : null;
       }
       // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
       // already numeric on every row compiles; text casts run in memory.
       if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
       if (node.fn === "toNumber") return operand;
-      const truncated = d.truncate(operand.sql);
-      const uses = truncated.split(operand.sql).length - 1;
-      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+      const whole = truncated(operand, d.truncate);
+      return { sql: `(${whole.sql} + 0)`, params: whole.params };
     }
     default:
       return null; // datepart / datestring → scan fallback
   }
+}
+
+/**
+ * Whether values of which an expression gives one or another are text on every row, or numbers, or booleans. A result of
+ * two types is one no statement of Postgres has, and elsewhere a boolean comes back as a number.
+ */
+function oneType(nodes: readonly ValueNode[], columns?: ReadonlyMap<string, string>): boolean {
+  if (!columns) return true;
+  const some = nodes.filter((node) => !(node.type === "lit" && node.value === null));
+  const isBoolean = (node: ValueNode): boolean =>
+    ["vcompare", "vand", "vor", "vnot"].includes(node.type) ||
+    (node.type === "field" ? columns.get(node.path) === "boolean" : node.type === "lit" && typeof node.value === "boolean");
+  const isType = [(node: ValueNode) => textOperand(node, columns), (node: ValueNode) => numericOperand(node, (path) => columns.get(path)), isBoolean];
+  return some.length === 0 || isType.some((is) => some.every(is));
+}
+
+/** An operand of a concatenation: text, or an integer, which every engine writes as the reference does. */
+function compileText(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const part = compileValue(node, d, columns);
+  if (!part || !columns || textOperand(node, columns)) return part;
+  if (numericKind(node, columns) !== "integer") return null;
+  return d.name === "postgres" ? { sql: `CAST(${part.sql} AS text)`, params: part.params } : part;
 }
 
 /** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
@@ -620,6 +642,8 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":
       return textOperand(node.then, columns) && textOperand(node.otherwise, columns);
+    case "switch":
+      return node.branches.every((branch) => textOperand(branch.then, columns)) && textOperand(node.otherwise, columns);
     default:
       return false;
   }

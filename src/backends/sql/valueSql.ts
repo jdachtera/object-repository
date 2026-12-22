@@ -65,15 +65,20 @@ const zero = (part: SqlFragment): string => `COALESCE(${part.sql}, 0)`;
 const defaultTruncate = (sql: string): string => `CAST(${sql} AS INTEGER)`;
 
 /** Stands for the operand while a dialect's truncation is rendered; never valid SQL, so never a clash. */
-const OPERAND = "\u0000operand\u0000";
+export const OPERAND = "\u0000operand\u0000";
+
+/** `sql`, rendered around `OPERAND`, with `operand` in its place: its params bound once for each time it is there. */
+export function withOperand(sql: string, operand: SqlFragment): SqlFragment {
+  const pieces = sql.split(OPERAND);
+  return { sql: pieces.join(operand.sql), params: pieces.slice(1).flatMap(() => operand.params) };
+}
 
 /**
  * `truncate(q)`, with q's params bound once for every place the truncation names it: Postgres's builds
  * on CAST and comparisons and repeats its argument (see `SqlDialect.truncate`).
  */
 export function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
-  const pieces = truncate(OPERAND).split(OPERAND);
-  return { sql: pieces.join(q.sql), params: pieces.slice(1).flatMap(() => q.params) };
+  return withOperand(truncate(OPERAND), q);
 }
 
 /**

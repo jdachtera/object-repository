@@ -380,8 +380,10 @@ export class QueryCollection<T> {
     const values: T[K][] = [];
     for (const row of await this.fetchAll()) {
       const value = row[key];
-      if (!seen.has(value)) {
-        seen.add(value);
+      // A Date, an array or an object is an instance of its own in each record: told apart by what it holds.
+      const same = isValueObject(value) ? `\0${JSON.stringify(value)}` : value;
+      if (!seen.has(same)) {
+        seen.add(same);
         values.push(value);
       }
     }
@@ -738,6 +740,17 @@ export class QueryCollection<T> {
     }, this.opts());
   }
 }
+
+/** A `Date`, or a plain array or object that isn't a record: one with a uuid is the same instance wherever it is. */
+function isValueObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (value instanceof Date) return true;
+  if (Array.isArray(value)) return !value.some((item) => isRecordLike(item));
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) && !isRecordLike(value);
+}
+
+const isRecordLike = (value: unknown): boolean => typeof (value as { uuid?: unknown } | null)?.uuid === "string";
 
 /** The fields that these values read. */
 const storedHeads = (nodes: readonly ValueNode[]): Set<string> => new Set(nodes.flatMap(valueNodePaths).map((path) => path.split(".")[0]!));

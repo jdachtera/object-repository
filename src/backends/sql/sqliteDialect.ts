@@ -123,6 +123,7 @@ export const sqliteDialect: SqlDialect = {
       case "prefix":
         return { sql: `instr(${target}, ?) = 1`, params: [value] };
       case "suffix":
+        if (value === "") return { sql: "TRUE", params: [] }; // substr(…, -0) is the whole text
         return { sql: `substr(${target}, -length(?)) = ?`, params: [value, value] };
       case "substring":
         return { sql: `instr(${target}, ?) > 0`, params: [value] };
