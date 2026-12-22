@@ -153,6 +153,33 @@ A compare-and-set target also offers:
   others get there first (for ten seconds at most: it then fails, and the client pushes again). A
   changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
 
+## Unique indexes on a replica
+
+Two devices, both offline, can give one value of a unique index to different records, and a server that keeps
+only the log takes both. The record that then doesn't fit on a replica **waits** there: it isn't in the store, or
+is there as it was before, while everything else is pulled and pushed. The application hears of it:
+
+```ts
+const backend = new SyncBackend({
+  local, remote, nodeId: deviceId,
+  onUniqueConflict: async ({ model, uuid, fields, holder, theirs }) => {
+    // `holder`, a record here, has the value of `fields` that `theirs` (the change of `uuid`) needs.
+    if (holder) await renameOrAsk(model, holder);   // the next reconcile pushes it, and stores `uuid`
+  },
+});
+```
+
+- Each `reconcile()` tries what waits again. It is stored as soon as the holder has another value or is removed, here
+  or on another device, or the server has something newer of the record that fits. All replicas then hold the same.
+- The hook is called at the end of a `reconcile()`, in every mode, once per record and holder, also across sessions:
+  keep what the user has yet to decide. What waits is stored in the replica (`_sync_state`), and later changes of
+  the record are taken into it.
+- An edit of the old copy meanwhile is synced as any other edit made without knowing of the server's version.
+- Values that records hand on to each other are no conflict, whichever order they come in: a swap of two titles, a
+  shift of positions. For a swap the records involved give up the value for a moment, in a flush of its own.
+- To have a value unique everywhere, enforce it on the server, in a table kept by `beforeCommit`: the second device's
+  record is then refused (`onRejected`, `UNIQUE_CONSTRAINT`) and the first one's takes its place.
+
 ## Server-pushed sync
 
 `backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a
