@@ -95,6 +95,10 @@ matching Mongo's `{ tags: 'vip' }`. `$in`/`$nin` on an `array()` field are the `
 arrays and subdocuments exactly, in order and type-exactly, on every engine. `contains` with an array
 value matches an element equal to it, never the whole field.
 
+In a field nobody declared, or an `embedded()` one, an array is one value on every engine, Mongo included: no
+scalar equals it, so `neq` and `notInList` match it. Look for an element with `contains` or `any`. (`isNull`
+and `isNotNull` are the exception: on Mongo they take such an array holding a null for a null.)
+
 ### 3. Nested filters into a subdocument (supported via `embedded()`)
 A `json()` field is stored as an opaque string, so a dotted path can't traverse it. Declare the field
 `embedded()` instead and `eq("paymentMethod.details.status", "active")` works on every engine, as does a
@@ -104,8 +108,8 @@ dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` w
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,
 in a filter or a sort, with an error pointing to `any("items", …)`. Through an `embedded()` value it is
-not refused and the engines differ: **Mongo matches `doc.items.sku` against every element of an array
-at `doc.items` and reads `doc.xs.0` as the first element**; the other engines find no such field. Use
+not refused: a comparison finds no such field, on any engine. **`exists`, `isNull`, `isNotNull` and a sort
+still look into the array on Mongo**, `doc.items.sku` in every element and `doc.xs.0` as the first. Use
 `any("doc.items", eq("sku", …))` for "some element".
 
 ### 5. Update operators the facade rejects
