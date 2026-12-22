@@ -64,7 +64,7 @@ export interface BackendSyncTargetOptions {
   /**
    * The record to store for a change it takes by compare and set (after a merge too): the place to set
    * what only the server may set, such as who wrote it, when, or a revision number. The stored record is
-   * answered as `merged`, so the client holds it as the log does.
+   * answered as `merged`, so the client holds it as the log does. A change without a base isn't stamped.
    */
   stamp?: (input: SyncStampInput) => JsonObject | Promise<JsonObject>;
   /**

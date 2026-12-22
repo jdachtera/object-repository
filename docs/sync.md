@@ -138,7 +138,8 @@ People keep editing while a sync runs:
 A compare-and-set target also offers:
 
 - `stamp({ ours, record, current, ctx })`: the record to store, for what only the server may set (who
-  wrote it, when, a revision number). The client gets the stamped record back as `merged`.
+  wrote it, when, a revision number). The client gets the stamped record back as `merged`. Only changes that name a
+  base are stamped: what a client without `based` pushes is stored as it is, whatever it says in those fields.
 - `beforeCommit(accepted, ctx)`: writes it queues on the same backend go out in the same commit as the
   log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
@@ -240,6 +241,10 @@ through the same instance by itself. On Cloudflare, see
   from. `onConflict` is called in each tab whose push is refused. One case is left in that mode: an edit stored in
   the milliseconds in which another tab puts the server's version of that very record in its place counts as made
   from that version.
+- **Migrations.** Each device migrates its own store, with the edits it hasn't pushed
+  ([MIGRATIONS.md](MIGRATIONS.md#decorated-and-synced-stacks)). The server's log keeps every record as it was pushed,
+  so a device that starts with an empty store gets those nobody has saved since in the old shape. For a renamed
+  field, go on declaring the old name (`text({ deprecatedSince, mirrors })`) on the clients: it is read from there.
 - **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
   whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
   the large field in a model of its own.
