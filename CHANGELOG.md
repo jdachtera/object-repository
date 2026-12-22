@@ -39,6 +39,12 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   before them is told to start over (`SyncPullResult.reset`): it pulls from the beginning and drops what the
   server no longer has, but none of its unpushed edits. Clients up to 3.0.0-rc.9 don't know the answer and
   keep such records.
+- `SyncBackendOptions.onUniqueConflict`: hear of a change from the server that a unique index of this
+  replica refuses, with the uuids of both records.
+- For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
+  `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
+  queued write computed from the record as it stands when it is written), `SyncTarget.standing()` and
+  `SyncPullOptions.merged`.
 - `pnpm bench` times `nearest()` and `search()` through an index.
 - `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
@@ -234,6 +240,18 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   failing with `TOO_MANY_ROWS`.
 - Two different indexes of one name on a model are refused by `define()`; a store built the first and
   skipped the other. A vector index declared without a name is called `<field>_<metric>_idx`.
+- A save without a change writes nothing, runs no hooks and sends no events; with `timestamps` it writes
+  `updatedAt`. `HooksBackend` over a `SyncBackend` gets `afterRemove` for removals.
+- An embedded relation is updated in place when the stored record changes, unless it is being edited.
+- A migration's `transform` can be called twice for a record that was edited while the migration ran, so it
+  must compute from the record alone. On Postgres, `ADD COLUMN` is `ADD COLUMN IF NOT EXISTS`, in what runs
+  and in what `plan()` prints.
+- Mongo: a comparison with a stored array is with the array as one value, as on every other engine:
+  `neq`/`notInList` match a record whose undeclared or `embedded()` field holds an array, and `eq`,
+  `inList`, orderings, `between` and text matches no longer look into it, nor through an array on a dotted
+  path. Use `contains` or `any` to look for an element.
+- `search("", { index })` finds every record on Postgres too, and a query of punctuation alone finds nothing
+  through an index on every engine.
 - A literal array or object `default`, or field of `defineFactory`, is copied for each record.
 - Offline edits of one record are pushed as one change, the latest.
 - Migrations are no longer called experimental: they are covered by [docs/STABILITY.md](docs/STABILITY.md).
@@ -304,6 +322,46 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 - Security: `BackendAdapter` and `PolicyBackend` refuse a filter that names another model (a semi-join node
   sent as such), which let a client probe a model it may not read on SQL stores. A malformed filter is
   `INVALID_REQUEST`.
+- Security: with field-level sync, an access policy judges the merged record instead of the log's latest
+  change. A former owner could go on writing a record handed to someone else, and the new owner missed
+  edits; an edit of a removed record could bring it back past the policy.
+- `save()` of a loaded instance writes only what changed. One in which nothing had changed wrote the whole
+  record back and undid what others had changed since it was read.
+- After a save, the instance takes the values that were stored, where a hook or a server changed them on the
+  way.
+- `removeWhere()` removes only the records that still match at the moment they are removed, and its count
+  says how many that were, over a `SyncBackend` too.
+- A save no longer clears a stored reference whose target is soft-deleted, hidden or removed. `restore()`
+  works from what is stored, also when another process has removed the record.
+- A removal in a Postgres or MySQL transaction without a `persist()` of its own follows its relations'
+  `onDelete`.
+- A migration that rewrites records one by one (`transform`, and the steps a store has no statement for) no
+  longer brings back a record another process removed meanwhile, nor undoes an edit made meanwhile. The
+  application can go on writing beside a migration on every built-in store.
+- A column or table a starting application adds at the same moment as a migration, or as another build,
+  counts as added on every engine, if it has the type asked for; one of another type is reported.
+- SQLite: a `float` field retyped to `text` or `json` is rebuilt in one transaction. A crash half-way made
+  every later run fail, and a write by another process in between was lost.
+- Postgres and MySQL on one connection instead of a pool: a write no longer commits or rolls back a
+  transaction the application has open on it. It is a savepoint in that transaction, so library writes and
+  your own SQL commit or roll back together. Transactions started at the same time on one connection take
+  turns. `PostgresBackend` takes a connected `pg` `Client`; it was treated as a pool, and every write
+  failed.
+- Postgres: a text or vector index over a column that still has another type (`bigint`, say) no longer makes
+  every operation on the model fail. It is reported through `onProvisionError` with the index, the field and
+  the migration that is due, and searches read the records until then.
+- Mongo: `search()` through a text index for several words finds each as a whole word, in any form the
+  index's `language` gives it and without its stop words; "cream soup" also found "creamery soup". Equal
+  scores are ordered by uuid.
+- Mongo: two saves of one record before a `persist()` no longer leave the first one's value.
+- Two devices giving one value of a unique index to different records no longer blocks a replica's sync. The
+  change that doesn't fit waits and is tried again on every reconcile; everything else syncs. Records that
+  hand a unique value on to each other sync in whichever order their changes come.
+- A pushed record that breaks a unique key of a table kept in `beforeCommit` is refused by itself as
+  `UNIQUE_CONSTRAINT`, instead of failing the whole push for good. A compare-and-set push that keeps losing
+  the race for a record is tried again for ten seconds instead of failing after eight tries.
+- In a rename window and in `existsIn()`, a compared object with keys such as `type` or `path` is treated as
+  data.
 - An array, `embedded()` or custom value edited in place (`tags.push(…)`, `meta.note = …`) was not stored on
   SQL and Mongo when another field changed in the same save, such as a timestamp.
 - `patchWhere` with a value the store can't compute itself (a `decimal()` or `bigint()` `inc`, a key inside

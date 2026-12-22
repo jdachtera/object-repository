@@ -272,6 +272,9 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
 | Mongo | portable | `$text` |
 | IndexedDB, in-memory | portable | portable |
 
+On Mongo, each of several words is searched for by itself and what all of them find is kept, so words are
+stemmed and stop words left out there as in a query of one word.
+
 Provisioning builds the index while it holds the table against writes, as every index it builds; on a large
 table, build it yourself first with `CREATE INDEX CONCURRENTLY` under the same name (`<model>_<index>`).
 

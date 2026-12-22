@@ -159,7 +159,7 @@ Sync is a stateful decorator implementing `Backend` (`SyncBackend`, `src/sync`).
 
 ```ts
 class SyncBackend implements Backend {
-  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected? }
+  constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected?, onUniqueConflict?, … }
   get capabilities() { return this.local.capabilities; }   // reads come from local
 
   query(plan, ctx) { return this.local.query(live(plan), ctx); }      // offline-first: read local, but no tombstones
@@ -181,8 +181,8 @@ class SyncBackend implements Backend {
   `Backend`.
 - Writes wait in the `SyncBackend` until `persist`, which stamps each past what is stored and stores it
   with its outbox entry. The outbox is kept in the local backend under the reserved `_outbox` model, the
-  versions based edits are made from under `_sync_base`, and how far the replica last pulled under
-  `_sync_state`. The pull cursor and the HLC are held in memory.
+  versions based edits are made from under `_sync_base`, and how far the replica last pulled, with the
+  changes that wait because a unique index of the replica refuses them, under `_sync_state`. The pull cursor and the HLC are held in memory.
 
 ### Storage primitives sync needs
 

@@ -72,17 +72,17 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   Persist pending writes first.
 - **Patches** are atomic on every engine: native where the store can compute them, else written only while
   the record is as it was read, and tried again. Through `SyncBackend`, `HooksBackend` or a remote backend
-  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed. `upsert()` seeds a new record with the match's equality fields.
+  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed.
+  `upsert()` seeds a new record with the match's equality fields.
 - **Reads** go through to the store on Postgres, MySQL and Mongo (`readThrough: false` turns it off).
 - **`PolicyBackend`** checks the stored row behind each uuid at `persist` (it must be visible to and
   writable by the context); a refusal drops the batch and surfaces at `persist()`. `write` judges a removal
-  by the stored record alone, never by the bare uuid it was named by.
-  `AccessPolicy.hide(model, ctx)` hides fields.
+  by the stored record alone, never by the bare uuid it was named by. `AccessPolicy.hide(model, ctx)` hides
+  fields.
 - **Transports:** change feeds reconnect with backoff (missed changes aren't replayed: refetch in
   `onReconnect`); `WebSocketTransport` pings every 25 s; `HttpTransport` retries reads, never writes. The
   SSE request carries an `x-object-repository-schema` header, so a cross-origin server must list it in
   `Access-Control-Allow-Headers`. Upgrade server and clients together: a 3.0 client needs a 3.0 server.
-
 - **Index names:** two different indexes of one name on a model are refused by `define()`. An index declared
   under a property's name replaces the property's own `index: true`.
 
@@ -95,10 +95,24 @@ What an application on 3.0.0-rc.9 meets:
   index in a migration and add it again.
 - **Mongo:** a save of a whole record replaces the document. Fields other programs keep in it, which the
   repository has not read, are gone then.
+- **Arrays on Mongo:** a comparison on a field nobody declared, or an `embedded()` one, is with a stored array
+  as a whole, as on the other engines. `eq("tags", "x")` no longer finds `["x", "y"]` there: declare the field
+  `array()`, or use `contains` or `any`.
+- **Unchanged saves** store nothing. Code that saved records untouched to backfill something needs a patch or
+  a migration.
+- **Migrations:** a `transform` can be called again for a record the application changed while the migration
+  ran: compute from the record alone. A backend of your own needs `queueRewrite` (`RewritingBackend`) for the
+  application to go on writing beside a migration; without it, migrations work as before.
 - **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base`
   changed; both are taken care of when it is opened. A save over a `SyncBackend` reaches the local store when
   it is persisted (or by the next `reconcile()`), not before. A client on rc.9 doesn't know `reset`: with
   `compact({ keepRemovalsMs })` it keeps a record whose removal was dropped before it pulled it.
+- **Sync and unique indexes:** on a replica, a change that doesn't fit one waits instead of making
+  `reconcile()` reject; pass `onUniqueConflict` to hear of it. On a server whose `beforeCommit` writes to a
+  table with a unique key, a record that breaks it comes back in `rejected` as `UNIQUE_CONSTRAINT`, and the hook
+  is called again for parts of the push; `target.push()` throws for it only where `atomic(ctx)` is true.
+- **Field-level sync under an access policy** reads the logged changes of the records a pull or push names: run
+  `compact()` regularly.
 
 ## SQLite and D1
 
