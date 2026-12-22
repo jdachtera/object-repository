@@ -297,6 +297,8 @@ class NativeFields {
 }
 
 const NO_NATIVES = new NativeFields();
+/** The fields of a value whose own types nobody declared: an element of an array. */
+const UNDECLARED = new NativeFields(undefined, undefined, undefined, new Map());
 
 /**
  * A `bigint()` field's stored key (`core/bigint.ts`) computed from the NumberLong a document holds, inside
@@ -1430,6 +1432,8 @@ export class MongoBackend
     ]);
     const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
+    // Of no document Mongo makes no group, where a total over none is one still.
+    if (docs.length === 0) return reduceAggregatePlan(plan, []);
     return docs.map((doc) => ({
       key: keyOf(doc._id, plan.groupBy),
       values: Object.fromEntries(
@@ -2537,6 +2541,11 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // An array: whole-value equality, which `$eq` alone isn't.
     if (Array.isArray(v) && this.topLevel && comparator === "=") return this.outsideArrays(property, wholeEq(prop, v));
     if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [this.compare(property, "=", value)] };
+    // Within an element, where `$expr` may not appear, `$eq` alone: it takes a stored array that holds this one, too.
+    if (Array.isArray(v) && this.maybeArray(property) && (comparator === "=" || comparator === "!=")) {
+      const equal = this.outsideArrays(property, { [prop]: { $eq: v } });
+      return comparator === "=" ? equal : { $nor: [equal] };
+    }
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
     if (comparator === "=") return this.value(property, { $eq: v });
@@ -2544,28 +2553,29 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return this.value(property, { [MONGO_OP[comparator]]: v });
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
+    if (!this.topLevel) throw new NotPushable("Mongo computes nothing for each element of an array.");
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
     return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives)) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
-    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false));
+    const prop = this.prop(property);
+    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false, this.natives.declared ? UNDECLARED : NO_NATIVES));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
-    if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
-    // A predicate on the `value` sentinel targets the *scalar element itself*. `$elemMatch` requires an
-    // object, so a bare value (`{value: "de"}` → `"de"`) must be wrapped as `{$eq: "de"}` — a raw
-    // `{$elemMatch: "de"}` is rejected by Mongo. An operator body (`{$gt: 5}`) is already valid.
-    const elementMatch =
-      "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
-    return { [this.prop(property)]: { $elemMatch: elementMatch } };
+    if (Object.keys(compiled).length === 0) return { [prop]: { $type: "array", $not: { $size: 0 } } };
+    // `value` is the element itself where that is a bare value, and its own field of that name where it is a document.
+    const bare = bareElement(predicate.serialize());
+    if (!this.natives.declared && bare.length === 1 && "value" in compiled) return { [prop]: { $elemMatch: bare[0]! } };
+    if (!this.natives.declared || bare.length === 0) return { [prop]: { $elemMatch: compiled } };
+    return { $or: [compiled, ...bare.map((condition) => ({ $type: BARE_TYPES, ...condition }))].map((element) => ({ [prop]: { $elemMatch: element } })) };
   }
   // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
   // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
-    if (this.topLevel && values.some((value) => Array.isArray(value))) {
+    if ((this.topLevel || this.maybeArray(property)) && values.some((value) => Array.isArray(value))) {
       // An array member is matched whole (`wholeEq`): `$in` would also take a stored array holding it.
       const scalars = values.filter((value) => !Array.isArray(value));
       const arrays = values.filter((value) => Array.isArray(value)).map((value) => this.compare(property, "=", value));
@@ -2643,6 +2653,49 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   not(expression: Expression): MongoFilter {
     return { $nor: [expression.compile(this)] };
   }
+}
+
+/** Every BSON type of an array's element that isn't a document. */
+const BARE_TYPES = [...NON_NULL_TYPES.filter((type) => type !== "object"), "null"];
+
+/** The most of them an `any()` is spelled out in. */
+const MAX_ALTERNATIVES = 100;
+
+/**
+ * The conditions of an `any()` on an element that is a bare value, of which one is to hold, each as the operators of an
+ * `$elemMatch`: that takes no `$and`, `$or` or `$nor` for a bare value. `NotPushable` for a predicate that can't be
+ * spelled so.
+ */
+function bareElement(node: ExpressionNode, negated = false): MongoFilter[] {
+  if (node.type === "not") return bareElement(node.expression, !negated);
+  if (node.type === "and" || node.type === "or") {
+    const children = node.expressions.map((child) => bareElement(child, negated));
+    if ((node.type === "or") !== negated) return children.flat();
+    return children.reduce((met, child) => {
+      if (met.length * child.length > MAX_ALTERNATIVES) throw new NotPushable("Too many conditions on an element.");
+      return met.flatMap((left) => child.map((right) => bothOf(left, right)));
+    }, [{}]);
+  }
+  // A bare value has no other field: a condition on one holds, or doesn't, as for a record without it.
+  if (!("property" in node) || node.property !== "value") return parse(node).match({}) !== negated ? [{}] : [];
+  if (node.type === "in" || node.type === "nin") return [{ [(node.type === "in") !== negated ? "$in" : "$nin"]: node.values }];
+  if (node.type === "compare") {
+    const { comparator, value } = node;
+    if (value === null && (comparator === "<" || comparator === ">")) return negated ? [{}] : [];
+    if (value === null || comparator === "=" || comparator === "!=") return [{ [(comparator === "!=") !== negated ? "$ne" : "$eq"]: value }];
+  }
+  const { value, ...others } = parse(node).compile(new MongoVisitor(UUID_IDENTITY, NO_FIELDS, false));
+  if (node.type === "contains" || node.type === "any" || value === undefined || Object.keys(others).length) {
+    throw new NotPushable("A condition Mongo can't put on a bare element.");
+  }
+  const condition = isOperatorObject(value) ? value : { $eq: value };
+  return [negated ? { $not: condition } : condition];
+}
+
+/** Two sets of operators that are both to hold. */
+function bothOf(a: MongoFilter, b: MongoFilter): MongoFilter {
+  if (Object.keys(a).some((operator) => operator in b)) throw new NotPushable("Mongo takes an operator once for an element.");
+  return { ...a, ...b };
 }
 
 /** Compile a serialized expression AST to a MongoDB query filter (identity-aware for `uuid`/FK fields). */
@@ -2924,7 +2977,8 @@ const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDist
 function groupId(groupBy: ValueNode[], values: ValueVisitor<MongoExpr>): unknown {
   if (groupBy.length === 0) return null;
   if (groupBy.length === 1) return parseValue(groupBy[0]!).compile(values);
-  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, parseValue(node).compile(values)]));
+  // Without `$ifNull` a missing value and a null one would be two keys: a sub-document has the field or hasn't.
+  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, { $ifNull: [parseValue(node).compile(values), null] }]));
 }
 
 /** Recover the group-key values (parallel to `groupBy`) from a `$group` document's `_id`. */

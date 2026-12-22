@@ -73,7 +73,7 @@ interface Keys {
  * given: `< 9.995` is `<= 9.99` at scale 2. One that isn't a number equals nothing and is ordered nowhere, as any
  * mistyped comparand. `null` where they are keys already.
  */
-function keyedComparand(node: ComparandNode, keys: Keys): ComparandNode | null {
+function placedComparand(node: ComparandNode, keys: Keys): ComparandNode | null {
   const given = (value: JsonValue): boolean => value === null || keys.isKey(value);
   const equal = (value: JsonValue): JsonValue | undefined => {
     if (given(value)) return value;
@@ -113,7 +113,7 @@ function keyedComparand(node: ComparandNode, keys: Keys): ComparandNode | null {
 export function decimalComparand(node: ComparandNode, precision: number, scale: number): ComparandNode | null {
   const bound = 10n ** BigInt(precision);
   const key = (units: bigint): string => decimalKey(units, precision, scale);
-  return keyedComparand(node, {
+  return placedComparand(node, {
     isKey: isDecimalKey,
     lowest: key(1n - bound),
     next: (at) => {
@@ -138,7 +138,7 @@ export function decimalComparand(node: ComparandNode, precision: number, scale: 
  * (`eq("id", 5)`, `eq("id", "9007199254740993")`).
  */
 export function bigintComparand(node: ComparandNode): ComparandNode | null {
-  return keyedComparand(node, {
+  return placedComparand(node, {
     isKey: isBigintKey,
     lowest: bigintKey(BIGINT_MIN),
     next: (at) => (bigintOfKey(at) < BIGINT_MAX ? bigintKey(bigintOfKey(at) + 1n) : null),
