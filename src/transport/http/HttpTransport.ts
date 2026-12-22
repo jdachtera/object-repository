@@ -17,7 +17,7 @@ export interface HttpTransportOptions {
   /** Give up on a request after this many ms (default: no timeout); it fails with code `TIMEOUT`. */
   timeoutMs?: number;
   /**
-   * Retry a request that only reads (`query`, `queryUuids`, `count`, `aggregate`, `handshake`,
+   * Retry a request that only reads (`query`, `queryUuids`, `count`, `aggregate`, a search, `handshake`,
    * `migrationState`, `pull`) this many times (default 2) when the network fails or the server answers
    * 502/503/504, after 200 ms, then 400 ms, … A write (`persist`, `command`, `push`) is never retried:
    * it may have been applied.
@@ -33,7 +33,7 @@ export interface HttpTransportOptions {
 }
 
 /** Requests that only read: safe to send again when the first attempt's fate is unknown. */
-const IDEMPOTENT = new Set(["query", "queryUuids", "count", "aggregate", "handshake", "migrationState", "pull"]);
+const IDEMPOTENT = new Set(["query", "queryUuids", "count", "aggregate", "textSearch", "vectorSearch", "handshake", "migrationState", "pull"]);
 
 /**
  * HTTP client transport (ARCHITECTURE.md §10). Request/response ops go over `POST /rpc`; the

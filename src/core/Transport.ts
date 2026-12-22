@@ -33,6 +33,8 @@ export type WireMethod =
   | "queryUuids"
   | "count"
   | "aggregate"
+  | "textSearch"
+  | "vectorSearch"
   | "save"
   | "remove"
   | "persist"

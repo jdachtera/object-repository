@@ -7,7 +7,7 @@ send, and how the schema changes under them. Every option is in the API referenc
 
 ```ts
 import { createServer } from "node:http";
-import { RepositoryManager, eq } from "object-repository";
+import { RepositoryManager, eq, type Context } from "object-repository";
 import { PostgresBackend } from "object-repository/postgres";
 import { PolicyBackend, observe } from "object-repository/decorators";
 import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
@@ -15,9 +15,10 @@ import { BackendAdapter, createRequestListener } from "object-repository/transpo
 const store = new PostgresBackend(pool, { timeoutMs: 5_000, retries: 3 }, { onScan: logScan });
 
 // 1. Authorization: what each caller may read and write (rows and fields).
+const tenant = (ctx: Context) => String(ctx.scope?.tenant ?? "none");
 const secured = new PolicyBackend(store, {
-  read: (model, ctx) => eq("tenant", ctx.identity!.tenant),
-  write: (model, record, ctx) => record.tenant === ctx.identity?.tenant,
+  read: (model, ctx) => eq("tenant", tenant(ctx)),
+  write: (model, record, ctx) => record.tenant === tenant(ctx),
   hide: (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["passwordHash", "email"] : null)
 });
 
@@ -60,7 +61,8 @@ every client shares (and for WebSocket clients), host the adapter in a Durable O
 ## Authentication
 
 `createRequestListener`, `createFetchHandler` and `attachWebSocketServer` take a `context(request)` function: read the
-session cookie or bearer token, verify it, and return `{ identity }`. **Without one, every request runs
+session cookie or bearer token, verify it, and return `{ identity }` (with a `scope` for what else your
+rules ask, such as the tenant). **Without one, every request runs
 as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
 refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
 resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
@@ -72,9 +74,12 @@ On the client, `HttpTransport`'s `headers` option sends the token, from a functi
 
 Everything a client can do goes through the backend the adapter serves, so wrap it in a `PolicyBackend`:
 
-- `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed.
-- `write(model, record, ctx)` judges each save and removal, against the record sent **and** the stored
-  record it would replace, so a client can't take over a record by naming its uuid.
+- `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed. Of a
+  removal, the feed tells those who could read the record, if it was made through this `PolicyBackend`.
+- `write(model, record, ctx)` judges each save against the record sent **and** the stored record it would
+  replace, so a client can't take over a record by naming its uuid. A removal (`remove`, `removeWhere`, a
+  cascade) names its record by uuid alone, so it is judged by the stored record. One the caller can't read
+  or may not write refuses the whole persist; one that isn't there is nothing to remove, and no error.
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
   is saved back. Hide a field in every model that embeds it, too.
@@ -92,9 +97,12 @@ Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (se
 With `models`, the adapter checks every record a client persists against the server's definitions
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
 rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth: a client build can be
-old, modified or hostile. `expose` keeps internal models off the wire. `maxRows` refuses a result
+old, modified or hostile. `expose` keeps internal models off the wire, and a filter that names another
+model (a semi-join sent as such, which no client of this library does) is refused. `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
-`page()` or `limit`. `maxBodyBytes` bounds a request body.
+`page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
+records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
+`maxBodyBytes` bounds a request body.
 
 ## Patches
 
@@ -112,10 +120,24 @@ none of them refused; a key held by a record the caller can't see is a `UniqueCo
 overwrite. Without the handshake, or against an older server, a patch or upsert is read on the client
 and written back in a second request, which two clients at once can interleave.
 
+## Searches
+
+After the handshake, a client's `nearest()` is one request, and so is a `search()` through a declared `text`
+index where the server's store has a text search of its own. The server answers with the hits alone: by the
+store's own search ([VECTOR_SEARCH.md](VECTOR_SEARCH.md#engines)), or, for vectors on a store without one, by
+comparing the matching records itself, through the compact copies the server's model declares. The read
+rules, hidden fields and `maxRows` hold as for a query. `maxScan` on `BackendAdapter` bounds how many
+records one such comparison reads (20,000 vectors or 200,000 compact copies unless set); past it the
+client gets a `ScanLimitError`, and its own `maxScan` doesn't apply.
+
+A text search the store can't run (MySQL, IndexedDB, in memory, SQLite under a read rule) the client does
+by reading the records that match, as it does every search without the handshake or against an older
+server. Give the index `portable: true` there, so that those are the records holding the words.
+
 ## Errors
 
 A refusal reaches the client with its code and details, as a typed error (`ValidationError`,
-`UniqueConstraintError`, `PolicyError`; others as `RemoteError` with the code). Anything else — a
+`UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
 log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.

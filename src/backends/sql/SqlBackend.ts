@@ -280,6 +280,10 @@ export class SqlBackend
     if (options.interactiveTransactions === false) Object.defineProperty(this, "transaction", { value: undefined });
   }
 
+  registeredIndexes(model: string): IndexSpec[] | undefined {
+    return this.indexes.get(model);
+  }
+
   async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {
     this.touched.add(model);
     // Provisioning is memoized per model, so a *re-registration* that widens the declared field set

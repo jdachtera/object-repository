@@ -2,8 +2,11 @@ import {
   isAggregating,
   isCounting,
   isMultiPatching,
+  isTextSearching,
+  isVectorSearching,
   type Backend,
   type ChangeEvent,
+  type IndexSpec,
   type MultiPatchingBackend,
   type PatchOp,
   type PersistedChange,
@@ -24,16 +27,21 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
+import { ScanLimitError } from "../core/errors.ts";
+import { vectorIssue, type VectorMetric } from "../core/vector.ts";
+import { nearestRows } from "../repository/nearest.ts";
+import { PolicyError, joinsAnotherModel, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
-import type { PropertyMap } from "../properties/infer.ts";
-import { isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
+import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
+import { compactName, isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
 import { isFieldName, validateWireRecord, type ModelLookup } from "./validateWrite.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
 export interface ModelSource {
-  repository(model: string): { readonly properties: PropertyMap; readonly derived?: readonly DerivedField[] } | undefined;
+  repository(
+    model: string
+  ): { readonly properties: PropertyMap; readonly derived?: readonly DerivedField[]; readonly indexes?: readonly IndexSpec[] } | undefined;
 }
 
 /**
@@ -63,6 +71,12 @@ export interface BackendAdapterOptions {
    * result for the whole one: page through larger results (`page()`, `limit`). `Infinity` lifts it.
    */
   maxRows?: number;
+  /**
+   * How many records a client's `nearest()` may read here, on a store without a vector search of its own,
+   * before it fails with `ScanLimitError` (default, as in process: 20,000 full vectors, 200,000 compact
+   * copies). A client's own `maxScan` doesn't apply: the search runs here, and only its hits are sent.
+   */
+  maxScan?: number;
   /** The server's schema fingerprint (`manager.fingerprint()`); enables the drift check on handshake. */
   fingerprint?: string;
   /**
@@ -103,6 +117,7 @@ export class BackendAdapter implements TransportAdapter {
   private readonly schema?: SchemaVersioning;
   /** Refuse a result over this many rows (undefined: no cap). */
   private readonly maxRows?: number;
+  private readonly maxScan?: number;
   /** The server's models, when writes are validated against them. */
   private readonly models?: ModelSource;
   private readonly onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
@@ -128,6 +143,8 @@ export class BackendAdapter implements TransportAdapter {
     const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
     if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
     this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
+    if (options.maxScan !== undefined && !(options.maxScan >= 1)) throw new Error("BackendAdapter: maxScan must be at least 1.");
+    this.maxScan = options.maxScan;
     if (options.models === undefined) {
       throw new Error("BackendAdapter: pass `models` (the server's RepositoryManager), or `models: null` for a backend that validates writes itself.");
     }
@@ -165,7 +182,7 @@ export class BackendAdapter implements TransportAdapter {
   /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
   private capped<T>(rows: T[]): WireResponse {
     if (this.maxRows !== undefined && rows.length > this.maxRows) {
-      return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`);
+      return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`, { maxRows: this.maxRows });
     }
     return ok(rows);
   }
@@ -178,6 +195,29 @@ export class BackendAdapter implements TransportAdapter {
     if (typeof model !== "string" || model.startsWith("_")) return false;
     if (this.models && !this.models.repository(model)) return false;
     return this.allowedModels ? this.allowedModels.has(model) : true;
+  }
+
+  /**
+   * The model and the filter of a request, or of its plan: a model this adapter exposes, and a filter every
+   * backend can evaluate on that model's records alone. One that names another model (a semi-join, which a
+   * client's repository resolves by a read of its own) would reach past `expose` and that model's read rules.
+   */
+  private readable(source: unknown): { model: string; where: ExpressionNode } {
+    const { model, where } = (isRecord(source) ? source : {}) as { model?: unknown; where?: unknown };
+    if (typeof model !== "string" || !this.modelAllowed(model)) throw new InvalidRequest(`Model "${String(model)}" is not exposed.`, "FORBIDDEN_MODEL");
+    try {
+      parse(where as ExpressionNode).serialize(); // reaches every node of it
+    } catch {
+      throw new InvalidRequest("The filter is missing or malformed.");
+    }
+    if (joinsAnotherModel(where as ExpressionNode)) throw new InvalidRequest("A filter can't name another model: read that model first.");
+    return { model, where: where as ExpressionNode };
+  }
+
+  private planOf<P extends QueryPlan | AggregatePlan>(params: unknown): P {
+    const plan = isRecord(params) ? params.plan : undefined;
+    this.readable(plan);
+    return plan as P;
   }
 
   /** What `model`'s portable indexes keep, as the server declares them. */
@@ -204,35 +244,49 @@ export class BackendAdapter implements TransportAdapter {
           if (!verdict.compatible) return err(verdict.code, verdict.message);
           // The optional methods this server answers, so a client uses them only where they are served.
           const methods = isMultiPatching(this.backend) ? (this.backend.capabilities.insertOnly ? ["patchMany", "upsert"] : ["patchMany"]) : [];
+          methods.push("vectorSearch");
+          if (isTextSearching(this.backend)) methods.push("textSearch");
           return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}), methods });
         }
         case "query": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           return this.capped(await this.backend.query(this.clamp(plan), ctx));
         }
         case "queryUuids": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
           if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
           return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
         }
         case "count": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           const whole = { ...plan, paging: { start: 0 } };
           if (isCounting(this.backend)) return ok(await this.backend.count(whole, ctx));
           return ok((await this.backend.queryUuids(whole, ctx)).length);
         }
         case "aggregate": {
-          const { plan } = request.params as unknown as { plan: AggregatePlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<AggregatePlan>(request.params);
           // Reduce next to the data: natively if the store compiles `GROUP BY` / `$group`, else with
           // the shared reference reducer over the filtered rows. Either way only the summary returns.
           if (isAggregating(this.backend)) return this.capped(await this.backend.aggregate(plan, ctx));
           const rows = await this.backend.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx);
           return this.capped(reduceAggregatePlan(plan, rows));
+        }
+        case "textSearch": {
+          const { model, where, paging } = this.clamp(this.planOf<QueryPlan>(request.params));
+          const { index, query, match } = request.params as { index?: unknown; query?: unknown; match?: unknown };
+          if (typeof index !== "string" || typeof query !== "string" || !(match === undefined || typeof match === "string")) {
+            return err("INVALID_REQUEST", "textSearch takes an index, a query and a match.");
+          }
+          // `null` is "not here": the client then searches by reads. So it is for a `match` this server doesn't know.
+          if (!isTextSearching(this.backend) || !(match === undefined || match === "all" || match === "any")) return ok(null);
+          const hits = await this.backend.textSearch({ model, where, order: [], paging }, index, query, ctx, match ? { match } : {});
+          return hits ? this.capped(hits) : ok(null);
+        }
+        case "vectorSearch": {
+          const { model, where } = this.planOf<QueryPlan>(request.params);
+          const hits = await this.vectorSearch(model, where, (request.params as { search?: unknown }).search, ctx);
+          return hits ? this.capped(hits) : ok(null);
         }
         case "persist": {
           const { saves, removes } = request.params as unknown as {
@@ -272,18 +326,16 @@ export class BackendAdapter implements TransportAdapter {
         }
         case "patchMany": {
           if (!isMultiPatching(this.backend)) return err("UNSUPPORTED_METHOD", "This server's store can't patch in place.");
-          const { model, where, ops } = (request.params ?? {}) as { model?: unknown; where?: unknown; ops?: unknown };
-          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
-          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "patchMany takes a filter.");
+          const { model, where } = this.readable(request.params);
+          const { ops } = request.params as { ops?: unknown };
           const refused = this.refuseOps(model, ops);
           if (refused) return err("INVALID_REQUEST", refused);
-          return ok(await this.patchMany(this.backend, model, where as ExpressionNode, ops as Record<string, PatchOp>, ctx));
+          return ok(await this.patchMany(this.backend, model, where, ops as Record<string, PatchOp>, ctx));
         }
         case "upsert": {
           if (!isMultiPatching(this.backend) || !this.backend.capabilities.insertOnly) return err("UNSUPPORTED_METHOD", "This server's store can't upsert atomically.");
-          const { model, where, set, setOnInsert } = (request.params ?? {}) as { model?: unknown; where?: unknown; set?: unknown; setOnInsert?: unknown };
-          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
-          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "upsert takes a filter.");
+          const { model, where } = this.readable(request.params);
+          const { set, setOnInsert } = request.params as { set?: unknown; setOnInsert?: unknown };
           if (!isRecord(set) || !isRecord(setOnInsert)) return err("INVALID_REQUEST", "upsert takes set and setOnInsert records.");
           const ops: Record<string, PatchOp> = Object.fromEntries(Object.entries(set).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
           if (Object.keys(ops).length) {
@@ -291,7 +343,7 @@ export class BackendAdapter implements TransportAdapter {
             if (refused) return err("INVALID_REQUEST", refused);
           }
           try {
-            return ok(await this.upsert(this.backend, model, where as ExpressionNode, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
+            return ok(await this.upsert(this.backend, model, where, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
           } catch (error) {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
@@ -305,9 +357,48 @@ export class BackendAdapter implements TransportAdapter {
           return err("UNSUPPORTED_METHOD", `Adapter cannot handle "${request.method}"`);
       }
     } catch (error) {
-      if (error instanceof InvalidRequest) return err("INVALID_REQUEST", error.message);
+      if (error instanceof InvalidRequest) return err(error.code, error.message);
       return this.failure("BACKEND_ERROR", error, request, ctx);
     }
+  }
+
+  /**
+   * A client's `nearest()`, run here so that only its hits cross the wire: by the store's own search, else
+   * by the portable one over this server's compact copies or full vectors. Either reads through the
+   * backend served, so under its read rules, and refuses a field it hides. `null` for a metric it doesn't know.
+   */
+  private async vectorSearch(model: string, where: ExpressionNode, search: unknown, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    const { field, vector, metric, limit, candidates, exact = false } = (isRecord(search) ? search : {}) as Record<string, unknown>;
+    const properties = this.lookup(model);
+    const property = typeof field === "string" && properties && Object.prototype.hasOwnProperty.call(properties, field) ? (properties[field] as AnyProperty) : undefined;
+    const dimensions = property?.kind === "scalar" ? property.dimensions : undefined;
+    if (typeof field !== "string" || (this.models ? dimensions === undefined : !isFieldName(field))) throw new InvalidRequest(`"${model}.${String(field)}" isn't a vector field of the model.`);
+    const issue = vectorIssue(vector, dimensions ?? (Array.isArray(vector) ? vector.length : 0));
+    if (issue) throw new InvalidRequest(`vectorSearch: ${issue}.`);
+    const counts = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 1;
+    if (!counts(limit) || !(candidates === undefined || counts(candidates))) throw new InvalidRequest("vectorSearch: limit and candidates must be whole numbers of 1 or more.");
+    if (typeof exact !== "boolean" || typeof metric !== "string") throw new InvalidRequest("vectorSearch takes a metric, and exact as true or false.");
+    if (metric !== "cosine" && metric !== "dot" && metric !== "euclidean") return null;
+    const query = vector as number[];
+    if (metric === "cosine" && query.every((value) => Math.fround(value) === 0)) throw new InvalidRequest("vectorSearch: an all-zero vector has no direction to compare by cosine.");
+
+    // One more than may be served, so that `capped` can tell.
+    const most = this.maxRows === undefined ? Infinity : this.maxRows + 1;
+    const wanted = { field, vector: query, metric: metric as VectorMetric, limit: Math.min(limit, most) };
+    if (isVectorSearching(this.backend)) {
+      const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+      const hits = await this.backend.vectorSearch(plan, { ...wanted, exact, ...(candidates === undefined ? {} : { candidates }) }, ctx);
+      if (hits) return hits;
+    }
+    const compact = this.models?.repository(model)?.indexes?.some((index) => index.vector?.portable && index.vector.metric === metric && index.fields[0]!.path === field);
+    return nearestRows(this.backend, ctx, model, where, {
+      ...wanted,
+      compact: compact && !exact ? compactName(field) : null,
+      // As in process (`runNearest`), but each is read whole and held to be scored: no more of them than
+      // rows one query returns by default.
+      candidates: Math.min(candidates ?? Math.max(200, wanted.limit * 20), Math.max(most, DEFAULT_MAX_ROWS)),
+      maxScan: this.maxScan
+    });
   }
 
   /** Why a client's patch ops can't be run, or `null` when they are well-formed for `model`. */
@@ -557,8 +648,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** A malformed request: the client's mistake, answered as such. */
-class InvalidRequest extends Error {}
+/** A request that can't be served as it is: the client's mistake, answered as such. */
+class InvalidRequest extends Error {
+  constructor(
+    message: string,
+    readonly code = "INVALID_REQUEST"
+  ) {
+    super(message);
+  }
+}
 
 function ok(result: unknown): WireResponse {
   return { ok: true, result: result as WireResponse["result"] };
@@ -575,9 +673,9 @@ function err(code: string, message: string, details?: Record<string, unknown>): 
  * schema or infrastructure. The full error should be logged server-side by the caller.
  */
 function safeError(code: string, error: unknown, report?: (error: unknown) => void): WireResponse {
-  // The client's own answers — its input refused, a unique key taken, the access policy — go back in
-  // full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
-  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError) {
+  // The client's own answers — its input refused, a unique key taken, the access policy, a search too
+  // large — go back in full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
+  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError || error instanceof ScanLimitError) {
     return errorResponse(error);
   }
   report?.(error);
@@ -585,7 +683,7 @@ function safeError(code: string, error: unknown, report?: (error: unknown) => vo
 }
 
 /** A refusal the client is told about in full: its code, message, and what rebuilds the typed error. */
-export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError): WireResponse {
+export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError | ScanLimitError): WireResponse {
   if (error instanceof ValidationError) {
     const issues = error.issues.map((issue) => ({
       message: issue.message,
@@ -595,6 +693,9 @@ export function errorResponse(error: ValidationError | UniqueConstraintError | P
   }
   if (error instanceof UniqueConstraintError) {
     return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, fields: error.fields } } };
+  }
+  if (error instanceof ScanLimitError) {
+    return { ok: false, error: { code: error.code, message: error.message, details: { model: error.model, maxScan: error.maxScan } } };
   }
   return { ok: false, error: { code: error.code, message: error.message } };
 }

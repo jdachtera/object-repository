@@ -1,6 +1,9 @@
 import type {
+  AggregatingBackend,
+  MigrationObservingBackend,
   MigrationTargeting,
   Backend,
+  ChangeEvent,
   ChangeListener,
   CountingBackend,
   FieldSpec,
@@ -15,18 +18,22 @@ import type {
   SchemaAwareBackend,
   TextSearchingBackend,
   VectorSearchingBackend,
+  WindowingBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching } from "../../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
+import { passOn } from "./passOn.ts";
 import { applyPatch } from "../../repository/patch.ts";
-import { applyDerived, derivedFields, type DerivedField } from "../../repository/derived.ts";
+import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
+import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
-import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
+import type { Capabilities, Context, JsonObject, SortKey, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, eq, inList } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
+import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** Thrown when a write is denied by the access policy. */
@@ -58,7 +65,11 @@ interface PendingWrite {
 export interface AccessPolicy {
   /** Extra filter for reads of `model`; `null` means unrestricted. */
   read?(model: string, ctx: Context): Expression | null;
-  /** Return false (or throw) to deny a write of `record` to `model`. */
+  /**
+   * Return false (or throw) to deny a write of `record` to `model`. A save is judged twice: as sent, and as
+   * the stored record it replaces. A removal names its record by uuid alone, so for one `record` is the
+   * stored record; removing a record that isn't there does nothing, and asks nothing.
+   */
   write?(model: string, record: JsonObject, ctx: Context): boolean;
   /**
    * Top-level fields of `model` the context may not see (a password hash, another user's email);
@@ -86,17 +97,20 @@ export interface AccessPolicy {
  *
  * The read filter is also applied to the change feed: `saved` events whose record the context
  * can't see are not forwarded (preventing cross-tenant leakage). `removed` events carry no record,
- * so they pass only for a model the context can read without a filter.
+ * so for a model the context reads under a filter they pass only where this backend made the removal
+ * and knows the record matched. A filter that throws denies the event.
  */
 export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBackend, RawQueryable, MigrationTargeting {
   readonly capabilities: Capabilities;
 
   private pending: PendingWrite[] = [];
+  /** The removals being flushed, by model and uuid, each with the stored record: who hears of it (`changes`). */
+  private readonly removing = new Map<string, { ctx: Context; row?: JsonObject }>();
   /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
   private readonly fields = new Map<string, string[]>();
-  /** Per model, its declared indexes, and the fields its portable ones keep. */
+  /** Per model, its declared indexes (`indexesOf`), and per list of indexes, what its portable ones keep. */
   private readonly indexes = new Map<string, IndexSpec[]>();
-  private readonly derived = new Map<string, DerivedField[]>();
+  private readonly derived = new WeakMap<IndexSpec[], DerivedField[]>();
   /** Weak, so a server minting a context per request doesn't accumulate them. */
   private readonly contextKeys = new WeakMap<Context, number>();
   private nextContextKey = 0;
@@ -116,13 +130,36 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         await this.policedPatch(inner, model, eq("uuid", uuid).serialize(), ops, ctx);
       };
     }
+    // The store's own aggregates and windows, with the read filter in the plan. One over a hidden field is
+    // reduced from the records as the context reads them, as where the store has none of its own.
+    if (isAggregating(inner)) {
+      this.aggregate = async (plan, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        if (names(hidden, [plan.groupBy, plan.aggregates])) {
+          return reduceAggregatePlan(plan, await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx));
+        }
+        this.refuseHiddenReads(plan, hidden);
+        return inner.aggregate(this.rewrite(plan, ctx), ctx);
+      };
+    }
+    if (isWindowing(inner)) {
+      this.window = async (plan, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        if (names(hidden, plan.partitionBy)) return null;
+        this.refuseHiddenReads(plan, hidden);
+        const rows = await inner.window(this.rewrite(plan, ctx), ctx);
+        return rows && rows.map((row) => this.strip(row, hidden));
+      };
+    }
+    passOn(this, inner, ["textScoresSpanTable", "migrationApplied"]);
     // The store's own searches, with the read filter in the plan: never applied to finished hits, which
     // would leave fewer than asked for, or none.
     if (isTextSearching(inner)) {
       this.textSearch = async (plan, index, query, ctx, options) => {
         const hidden = this.hidden(plan.model, ctx);
         this.refuseHiddenReads(plan, hidden);
-        const spec = this.indexes.get(plan.model)?.find((candidate) => candidate.name === index);
+        const spec = this.indexesOf(plan.model)?.find((candidate) => candidate.name === index);
+        if (!spec && hidden) return null; // no telling what it covers
         this.refuseHidden(plan.model, spec?.fields.map((field) => field.path) ?? [], hidden);
         const readable = this.rewrite(plan, ctx);
         // Its scores would tell how common the words are among the records the filter leaves out.
@@ -142,8 +179,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
   }
 
-  /** Set when the wrapped store has a text or vector search of its own. */
+  /** Set when the wrapped store has an aggregate, window, text or vector search of its own. */
+  readonly aggregate?: AggregatingBackend["aggregate"];
+  readonly window?: WindowingBackend["window"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
+  readonly textScoresSpanTable?: boolean;
+  readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */
@@ -167,11 +208,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const hidden = this.hidden(model, ctx);
     const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
     this.refuseHiddenReads(plan, hidden);
-    // What a portable index keeps of a field this context can't see was computed without it: cleared, so
-    // the record is searched in full until it is next saved or filled.
-    for (const { name } of this.derived.get(model) ?? []) if (hidden?.has(name) && name in ops) ops = { ...ops, [name]: { kind: "unset" } };
-    const kept = new Set((this.derived.get(model) ?? []).map((field) => field.name));
-    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!) && !kept.has(path));
+    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!));
     if (named) throw new PolicyError(`Write to "${model}.${named.split(".")[0]}" denied for the current context.`);
     const readable = this.rewrite(plan, ctx);
     if (!this.policy.write) return inner.patchMany(model, readable.where, ops, ctx);
@@ -200,12 +237,25 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     if (fields) this.fields.set(model, fields.map((field) => field.name));
     this.indexes.set(model, indexes);
-    this.derived.set(model, derivedFields(indexes));
     const mirrors = new Map<string, string>();
     for (const field of fields ?? []) if (field.mirroredBy) mirrors.set(field.name, field.mirroredBy);
     if (mirrors.size) this.mirrors.set(model, mirrors);
     else this.mirrors.delete(model);
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);
+  }
+
+  /** `model`'s indexes as registered here, or with the store beneath: a manager may be defined over that alone. */
+  private indexesOf(model: string): IndexSpec[] | undefined {
+    return this.indexes.get(model) ?? registeredIndexes(this.inner, model);
+  }
+
+  /** What `model`'s portable indexes keep. */
+  private derivedOf(model: string): readonly DerivedField[] {
+    const indexes = this.indexesOf(model);
+    if (!indexes?.length) return [];
+    let fields = this.derived.get(indexes);
+    if (!fields) this.derived.set(indexes, (fields = derivedFields(indexes)));
+    return fields;
   }
 
   /**
@@ -226,9 +276,11 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         hidden.add(legacy);
       }
     }
-    for (const field of this.derived.get(model) ?? []) {
-      if (hidden.has(field.source.split(".")[0]!)) hidden.add(field.name);
-    }
+    // What an index keeps of a hidden field tells its words, or its vector: by name, too, where nothing here
+    // knows the index.
+    const kept = [...hidden].flatMap((name) => [wordListName(name), compactName(name)]);
+    for (const field of this.derivedOf(model)) if (hidden.has(field.source.split(".")[0]!)) kept.push(field.name);
+    for (const name of kept) hidden.add(name);
     hidden.delete("uuid");
     return hidden;
   }
@@ -242,9 +294,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   /** Refuse a plan that filters or sorts by a hidden field: its result would tell the field's value. */
-  private refuseHiddenReads(plan: QueryPlan, hidden: ReadonlySet<string> | null): void {
+  private refuseHiddenReads(plan: { model: string; where: ExpressionNode; order?: SortKey[] }, hidden: ReadonlySet<string> | null): void {
     if (!hidden) return;
-    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order)]) {
+    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order ?? [])]) {
       const head = path.split(".")[0]!;
       if (hidden.has(head)) {
         throw new PolicyError(`Reading "${plan.model}" by "${head}" is denied for the current context.`);
@@ -339,8 +391,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const hidden = this.hidden(model, ctx);
     // What a portable index keeps of a hidden field: the context's own value was computed without that
     // field, so it is dropped here and computed again once the hidden values are back (`keepHidden`).
-    if (hidden && (this.derived.get(model) ?? []).some(({ name }) => hidden.has(name) && name in record)) {
-      record = Object.fromEntries(Object.entries(record).filter(([key]) => !hidden.has(key) || !this.derived.get(model)!.some(({ name }) => name === key)));
+    if (hidden && Object.keys(record).some((key) => hidden.has(key) && isDerivedName(key))) {
+      record = Object.fromEntries(Object.entries(record).filter(([key]) => !(hidden.has(key) && isDerivedName(key))));
     }
     const written = hidden && Object.keys(record).find((key) => hidden.has(key));
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
@@ -354,7 +406,6 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (typeof record.uuid !== "string" || !record.uuid) {
       throw new PolicyError(`Remove from "${model}" denied: a record's uuid must be a non-empty string.`);
     }
-    this.authorizeWrite(model, record, ctx);
     this.pending.push({ kind: "remove", model, record, ctx });
   }
 
@@ -365,12 +416,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * any uuid it likes, so it could overwrite or delete another tenant's row just by writing a record
    * that claims to be its own. So the stored row behind each uuid must be one this context can see —
    * under the read filter — and may write. A row it can't see is refused, and nothing is forwarded
-   * unless every write passes.
+   * unless every write passes. A uuid that names no row is an insert, or a removal with nothing to do
+   * (two callers removing one record, say). As with any check before a write, a row another writer
+   * creates or changes between the two is written, or removed, as it was judged.
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.pending;
     this.pending = [];
     const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
+    const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
     for (const change of pending) {
       if (change.kind === "save") {
         const record = this.keepHidden(change, stored);
@@ -378,11 +432,19 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
         this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
       } else {
-        if (typeof change.record.uuid === "string") stored.delete(`${change.model}\0${change.record.uuid}`);
+        const key = `${change.model}\0${String(change.record.uuid)}`;
+        removals.set(key, { ctx: change.ctx, row: stored.get(key) });
+        stored.delete(key);
         this.inner.remove(change.model, change.record, change.ctx);
       }
     }
-    const result = await this.inner.persist(ctx);
+    for (const [key, removal] of removals) this.removing.set(key, removal);
+    let result: PersistResult;
+    try {
+      result = await this.inner.persist(ctx);
+    } finally {
+      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+    }
     // The saves were written with their hidden values put back: hand the caller what it may see.
     const strip = (change: PersistedChange): PersistedChange => {
       const hidden = this.hidden(change.model, ctx);
@@ -398,7 +460,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private keepHidden(change: PendingWrite, stored: Map<string, JsonObject>): JsonObject {
     const hidden = this.hidden(change.model, change.ctx);
     const row = hidden && typeof change.record.uuid === "string" ? stored.get(`${change.model}\0${change.record.uuid}`) : undefined;
-    const recomputed = hidden ? (this.derived.get(change.model) ?? []).filter((field) => hidden.has(field.name)) : [];
+    const recomputed = hidden ? this.derivedOf(change.model).filter((field) => hidden.has(field.name)) : [];
     if (!hidden || (!row && !recomputed.length)) return change.record;
     const record = { ...change.record };
     if (row) for (const name of hidden) if (row[name] !== undefined) record[name] = row[name]!;
@@ -470,22 +532,39 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     return this.inner.changes((event) => {
-      const filter = this.readFilter(event.model, ctx);
-      const hidden = this.hidden(event.model, ctx);
-      if (hidden && event.kind === "saved" && event.record) {
-        const visible = event.record;
-        if (filter && !filter.match(visible)) return;
-        return listener({ ...event, record: this.strip(visible, hidden) });
+      let visible: ChangeEvent | null;
+      try {
+        visible = this.visible(event, ctx);
+      } catch {
+        return; // the rule denies this listener by throwing: no reason to fail the write it would hear of
       }
-      if (!filter) return listener(event); // model fully readable → every event passes
-      // A `saved` event carries the record, so match it against the read filter. A `removed` event
-      // carries only model+uuid — with a read policy in force we can't prove the deleted record was
-      // visible to this context, so drop it rather than leak the existence/uuid of another's record.
-      if (event.kind === "saved" && event.record && filter.match(event.record)) listener(event);
+      if (visible) listener(visible);
     }, ctx);
   }
 
-  private rewrite(plan: QueryPlan, ctx: Context): QueryPlan {
+  /** `event` as `ctx` may see it, or `null`. */
+  private visible(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    const filter = this.readFilter(event.model, ctx);
+    if (event.kind === "saved") {
+      if (!event.record) return filter ? null : event;
+      if (filter && !filter.match(event.record)) return null;
+      const record = this.strip(event.record, this.hidden(event.model, ctx));
+      return record === event.record ? event : { ...event, record };
+    }
+    if (!filter) return event; // model fully readable → every event passes
+    // A `removed` event carries only model+uuid. Of a removal made through here the record is known: it
+    // is told to whoever could read it, and to the caller that asked for it. Of any other we can't prove
+    // the record was visible to this context, so drop it rather than leak the uuid of another's record.
+    const removal = this.removing.get(`${event.model}\0${event.uuid}`);
+    return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
+  }
+
+  /**
+   * `plan` with the context's read filter in it. A semi-join would have the store read another model past
+   * the filter and the hidden fields of that one: the repository resolves it by a read through here instead.
+   */
+  private rewrite<P extends { model: string; where: ExpressionNode }>(plan: P, ctx: Context): P {
+    if (joinsAnotherModel(plan.where)) throw new PolicyError(`Reading "${plan.model}" by another model's records is denied: read that model first.`);
     const extra = this.readFilter(plan.model, ctx);
     if (!extra) return plan;
     const where = plan.where.type === "all" ? extra : and(parse(plan.where), extra);
@@ -499,6 +578,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 }
 
+/** Whether `node` names a field in `hidden`, or a path into one. */
+const names = (hidden: ReadonlySet<string> | null, node: unknown): boolean => !!hidden && namedPaths(node).some((path) => hidden.has(path.split(".")[0]!));
+
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
 
@@ -508,6 +590,14 @@ const VALUES = new Map<string, readonly string[]>([
   ...["in", "nin", "push", "addToSet", "pull"].map((kind): [string, string[]] => [kind, ["values"]]),
   ["between", ["lowerEnd", "upperEnd"]]
 ]);
+
+/** Whether a filter holds a semi-join (`related`), which a store answers by reading another model. */
+export function joinsAnotherModel(node: ExpressionNode): boolean {
+  if (node.type === "and" || node.type === "or") return node.expressions.some(joinsAnotherModel);
+  if (node.type === "not") return joinsAnotherModel(node.expression);
+  if (node.type === "any") return joinsAnotherModel(node.predicate);
+  return node.type === "related";
+}
 
 /**
  * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element

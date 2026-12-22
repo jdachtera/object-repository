@@ -11,7 +11,9 @@ import type {
   PatchOp,
   PatchingBackend,
   PersistResult,
+  TextSearchingBackend,
   UpsertingBackend,
+  VectorSearchingBackend,
   PersistedChange,
   Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
@@ -19,6 +21,9 @@ import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
+import { and, gt } from "../expressions/builders.ts";
+import { parse } from "../expressions/parse.ts";
+import { BY_UUID } from "../migrations/paging.ts";
 
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
@@ -65,6 +70,7 @@ export class RemoteBackend implements Backend {
     this.advertisement = params;
     const reply = expect(await this.transport.request({ method: "handshake", params: { ...params } }, ctx)) as { methods?: unknown } | null;
     this.serve(Array.isArray(reply?.methods) ? reply.methods : []);
+    this.rowCap = Infinity; // another server than before, maybe
     for (const listener of [...this.advertisedListeners]) listener();
     // A change feed opened before this (a repository subscribes when it is defined, and the fingerprint
     // needs every model defined) went out without the advertisement, and a versioned server refused
@@ -91,8 +97,27 @@ export class RemoteBackend implements Backend {
    */
   upsert?: UpsertingBackend["upsert"];
 
+  /**
+   * Set when the server searches (its handshake lists them): `nearest()`, or a `search()` through a declared
+   * index, is then one request for its hits. Without them the client searches by reads, as on any backend
+   * without a search of its own. `null` where the server can't answer this one.
+   */
+  textSearch?: TextSearchingBackend["textSearch"];
+  vectorSearch?: VectorSearchingBackend["vectorSearch"];
+
+  private async hits(request: WireRequest, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    return expect(await this.send(request, ctx)) as Array<{ row: JsonObject; score: number }> | null;
+  }
+
   /** Take up the optional methods the server says it answers. */
   private serve(methods: unknown[]): void {
+    if (methods.includes("textSearch")) {
+      this.textSearch = (plan, index, query, ctx, options) =>
+        this.hits({ method: "textSearch", params: { plan, index, query, ...(options?.match ? { match: options.match } : {}) } }, ctx);
+    } else delete this.textSearch;
+    if (methods.includes("vectorSearch")) {
+      this.vectorSearch = (plan, search, ctx) => this.hits({ method: "vectorSearch", params: { plan, search } }, ctx);
+    } else delete this.vectorSearch;
     if (methods.includes("upsert")) {
       this.upsert = async (model, where, set, setOnInsert, ctx) => {
         await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx);
@@ -131,9 +156,46 @@ export class RemoteBackend implements Backend {
     return this.transport.request(this.advertisement ? { ...request, schema: this.advertisement } : request, ctx);
   }
 
+  /**
+   * A server refuses a result over its `maxRows`, which a client's page can be: `nearest()`, a relation's
+   * records and a copy each choose a size without knowing it. So a read that says how many rows it takes
+   * is asked for in parts once it was refused (`queryInParts`). One that doesn't stays refused.
+   */
   async query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {
+    const bound = inUuidOrder(plan) ? boundOf(plan) : undefined;
+    if (bound !== undefined && bound > this.rowCap) return this.queryInParts(plan, bound, ctx);
     const response = await this.send({ method: "query", params: { plan } }, ctx);
-    return expect(response) as JsonObject[];
+    if (bound === undefined || !this.tooMany(response, bound)) return expect(response) as JsonObject[];
+    return this.queryInParts(plan, bound, ctx);
+  }
+
+  /** The most rows the server has said it serves at once, as far as this client was refused. */
+  private rowCap = Infinity;
+
+  /** Whether the server refused `size` rows as too many, and what it takes instead (`rowCap`). */
+  private tooMany(response: WireResponse, size: number): boolean {
+    if (response.ok || response.error?.code !== "TOO_MANY_ROWS" || size <= 1) return false;
+    const said = Number(response.error.details?.maxRows ?? /more than (\d+) rows/.exec(response.error.message)?.[1]);
+    this.rowCap = said >= 1 && said < size ? said : Math.floor(size / 2);
+    return true;
+  }
+
+  /** `plan`'s rows, by uuid, in parts the server serves: each takes up after the last uuid of the one before. */
+  private async queryInParts(plan: QueryPlan, bound: number, ctx: Context): Promise<JsonObject[]> {
+    const rows: JsonObject[] = [];
+    while (rows.length < bound) {
+      const size = Math.min(this.rowCap, bound - rows.length);
+      const last = rows[rows.length - 1];
+      const where = last ? and(parse(plan.where), gt("uuid", String(last.uuid))).serialize() : plan.where;
+      const start = last ? 0 : plan.paging.start;
+      const part: QueryPlan = { ...plan, where, order: BY_UUID, paging: { start, end: start + size } };
+      const response = await this.send({ method: "query", params: { plan: part } }, ctx);
+      if (this.tooMany(response, size)) continue;
+      const found = expect(response) as JsonObject[];
+      for (const row of found) rows.push(row);
+      if (found.length < size) break;
+    }
+    return rows;
   }
 
   private readonly advertisedListeners = new Set<() => void>();
@@ -298,6 +360,21 @@ export class RemoteBackend implements Backend {
   private readonly fedDuringPersist = new Map<string, number[]>();
   private persisting = 0;
 
+}
+
+/** Whether `plan` may be read by ascending uuid: in that order, or in none. */
+function inUuidOrder({ order }: QueryPlan): boolean {
+  return order.length === 0 || (order.length === 1 && order[0]!.property === "uuid" && !order[0]!.descending && !order[0]!.expr);
+}
+
+/** The most rows `plan` can return, as far as it says: its page, or the uuids it lists. */
+function boundOf({ where, paging }: QueryPlan): number | undefined {
+  const listed = (node: ExpressionNode): number => {
+    if (node.type === "in" && node.property === "uuid") return node.values.length;
+    return node.type === "and" ? Math.min(...node.expressions.map(listed)) : Infinity;
+  };
+  const bound = Math.min(listed(where), (paging.end ?? Infinity) - paging.start);
+  return bound === Infinity ? undefined : bound;
 }
 
 /** How long a reported write waits for its echo on the feed before it is forgotten. */
