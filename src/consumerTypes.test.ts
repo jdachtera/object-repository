@@ -79,24 +79,51 @@ export const servers = [new BackendAdapter({ backend: given.policy, models: orm 
 export { Audited };
 `;
 
-it("code an application wrote for 3.0.0-rc.9 compiles, under exactOptionalPropertyTypes too", () => {
+const DRIVERS = `
+import { Decimal128, ObjectId, type Db } from "mongodb";
+import type { Client, Pool } from "pg";
+import type { Connection as MySqlConnection, Pool as MySqlPool } from "mysql2/promise";
+import type { DatabaseSync } from "node:sqlite";
+import { SQLiteBackend } from "./backends/sqlite/index.js";
+import { PostgresBackend } from "./backends/sql/PostgresBackend.js";
+import { MySqlBackend } from "./backends/sql/MySqlBackend.js";
+import { MongoBackend, objectIdIdentity } from "./backends/mongo/index.js";
+
+declare const given: { db: Db; pool: Pool; client: Client; mysql: MySqlPool; connection: MySqlConnection; sqlite: DatabaseSync };
+export const backends = [
+  new MongoBackend(given.db), new MongoBackend(given.db, undefined, { decimal128: Decimal128 }), new MongoBackend(given.db, objectIdIdentity(ObjectId)),
+  new PostgresBackend(given.pool), new PostgresBackend(given.client), new MySqlBackend(given.mysql), new MySqlBackend(given.connection), new SQLiteBackend(given.sqlite)
+];
+`;
+
+/** What the compiler says of `code`, as a module of this directory. */
+function errorsOf(code: string, more: ts.CompilerOptions = {}): string[] {
   const options: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
     lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
     strict: true,
-    exactOptionalPropertyTypes: true,
     noEmit: true,
     skipLibCheck: true,
-    allowImportingTsExtensions: true
+    allowImportingTsExtensions: true,
+    ...more
   };
   const file = `${src}application.ts`;
   const host = ts.createCompilerHost(options);
   const { getSourceFile, fileExists } = host;
-  host.getSourceFile = (name, ...rest) => (name === file ? ts.createSourceFile(name, APPLICATION, ts.ScriptTarget.ES2022) : getSourceFile.call(host, name, ...rest));
+  host.getSourceFile = (name, ...rest) => (name === file ? ts.createSourceFile(name, code, ts.ScriptTarget.ES2022) : getSourceFile.call(host, name, ...rest));
   host.fileExists = (name) => name === file || fileExists.call(host, name);
   const program = ts.createProgram([file], options, host);
   const errors = program.getSemanticDiagnostics(program.getSourceFile(file));
-  expect(errors.map((error) => `${ts.flattenDiagnosticMessageText(error.messageText, "\n")} at: ${APPLICATION.slice(error.start, error.start! + 60)}`)).toEqual([]);
+  return errors.map((error) => `${ts.flattenDiagnosticMessageText(error.messageText, "\n")} at: ${code.slice(error.start, error.start! + 60)}`);
+}
+
+it("code an application wrote for 3.0.0-rc.9 compiles, under exactOptionalPropertyTypes too", () => {
+  expect(errorsOf(APPLICATION)).toEqual([]);
+  expect(errorsOf(APPLICATION, { exactOptionalPropertyTypes: true })).toEqual([]);
+}, 120_000);
+
+it("each driver's own client is taken as it is, without a cast", () => {
+  expect(errorsOf(DRIVERS)).toEqual([]);
 }, 120_000);
