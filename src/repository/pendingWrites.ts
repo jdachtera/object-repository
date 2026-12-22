@@ -62,6 +62,13 @@ export class Batch {
     this.held.clear();
     for (const write of writes) write();
   }
+
+  /** Have it carry what `later` does too, which was queued after it. */
+  join(later: Batch): void {
+    for (const [holder, writes] of later.writes) for (const [uuid, write] of writes) note(this.writes, holder, uuid, write);
+    this.removals.push(...later.removals);
+    for (const [instance, write] of later.held) if (!this.held.has(instance)) this.held.set(instance, write);
+  }
 }
 
 /**
@@ -87,6 +94,8 @@ export class Batch {
 export class PendingWrites {
   /** What is queued and no flush has been asked for yet. */
   private current = new Batch();
+  /** That, while another batch is the one that is queued to (`within`). */
+  private others: Batch | undefined;
   /** The batches whose flush is waiting for its turn, set apart from the queue. */
   private readonly waiting = new Set<Batch>();
   /** What the flushes under way carry. */
@@ -152,7 +161,8 @@ export class PendingWrites {
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
   private unstored(): TakenWrites[] {
-    return [this.uncommitted, ...[...this.flying, ...this.waiting, this.current].map((batch) => batch.writes)];
+    const queued = this.others ? [this.others, this.current] : [this.current];
+    return [this.uncommitted, ...[...this.flying, ...this.waiting, ...queued].map((batch) => batch.writes)];
   }
 
   /**
@@ -220,18 +230,29 @@ export class PendingWrites {
     return canSetApart(backend) ? new Batch() : this.current;
   }
 
-  /** Run `queue` with `batch` as the one that is queued to, here and on the backend: what it queues joins that batch. */
+  /**
+   * Run `queue` with `batch` as the one that is queued to, here and on the backend: what it queues joins that batch.
+   * Where it has begun the flush of it (`launch`), what is queued after that joins the others': a backend that tells of
+   * its writes in the same turn (the in-memory one) has a change listener queue its own in here.
+   */
   within<T>(batch: Batch, backend: Backend, queue: () => T): T {
     if (batch === this.current) return queue();
-    const others = { batch: this.current, queue: backend.takePending!()! };
+    const others = this.current;
+    const theirs = backend.takePending!()!;
+    this.others = others;
     this.current = batch;
     if (batch.queue !== undefined) backend.restorePending!(batch.queue);
+    let begun = false;
     try {
-      return queue();
+      const result = queue();
+      begun = this.current !== batch;
+      return result;
     } finally {
-      batch.queue = backend.takePending!();
-      this.current = others.batch;
-      backend.restorePending!(others.queue);
+      if (begun) others.join(this.current);
+      else batch.queue = backend.takePending!();
+      this.others = undefined;
+      this.current = others;
+      backend.restorePending!(theirs);
     }
   }
 

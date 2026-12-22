@@ -180,6 +180,50 @@ describe("several flushes at once on one manager", () => {
   }
 });
 
+describe("a change listener that writes", () => {
+  onEveryEngine(engines, "queues for the next persist(), whichever flush it is told of", async (backend) => {
+    const { orm, items, logs, save } = await open(backend);
+    const stop = backend.changes((event) => {
+      if (event.model === "fot_item") logs.save(logs.createInstance({ uuid: event.uuid, line: event.kind }));
+    }, ctx);
+    save("a");
+    await items.persist();
+    await items.create({ uuid: "b", key: "b" });
+    await items.removeWhere(eq("key", "one"));
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      mine.save(mine.createInstance({ uuid: "c", key: "c", n: 0 }));
+    });
+    await logs.persist();
+    stop();
+    const lines = (await logs.all().sort("uuid").list()).map((log) => [log.uuid, log.line]);
+    expect(lines).toEqual([["1", "removed"], ["a", "saved"], ["b", "saved"], ["c", "saved"]]);
+    return lines;
+  });
+
+  onEveryEngine(engines, "takes back what was saved before it, and that is stored", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    const one = (await items.get("1"))!;
+    const stop = backend.changes((event) => {
+      if (event.uuid !== "b") return;
+      one.n = 0;
+      items.save(one);
+    }, ctx);
+    save("a");
+    const first = items.persist();
+    save("b");
+    const second = items.persist(); // waits for the first
+    one.n = 5;
+    items.save(one); // belongs to the third
+    await Promise.all([first, second]);
+    await items.persist();
+    stop();
+    const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect(row!.n).toBe(0);
+    return stored();
+  });
+});
+
 /** A store from before `Backend.takePending`: nothing can be set apart on its queue. */
 class Old extends InMemoryBackend {
   override takePending = undefined as never;
