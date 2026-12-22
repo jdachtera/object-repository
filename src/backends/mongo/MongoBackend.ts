@@ -33,7 +33,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
+import { MAX_DATE, NUMERIC_TEXT_SOURCE, concat, parseValue } from "../../expressions/values.ts";
 import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
@@ -1432,8 +1432,6 @@ export class MongoBackend
     ]);
     const pipeline = [{ $match: this.filter(plan.model, plan.where) }, { $group: group }];
     const docs = await this.db.collection(plan.model).aggregate(pipeline).toArray();
-    // Of no document Mongo makes no group, where a total over none is one still.
-    if (docs.length === 0) return reduceAggregatePlan(plan, []);
     return docs.map((doc) => ({
       key: keyOf(doc._id, plan.groupBy),
       values: Object.fromEntries(
@@ -3104,6 +3102,98 @@ function asNumber(value: MongoExpr): MongoExpr {
   return { $convert: { input: read, to: "double", onError: null, onNull: null } };
 }
 
+/**
+ * A number as a signed 64-bit integer, truncated toward zero, for Mongo's bitwise operators: one past the range wraps
+ * around, as the reference's does. `$toLong` would fail the command there, and Mongo comes to an `$or` before the other
+ * conditions of an `$and`: the failure would tell of a record an access policy hides.
+ */
+function toLong(value: MongoExpr): MongoExpr {
+  const turn = 2 ** 64;
+  const rest = { $mod: [{ $trunc: value }, turn] };
+  const wrapped = {
+    $switch: {
+      branches: [
+        { case: { $gte: [rest, turn / 2] }, then: { $subtract: [rest, turn] } },
+        { case: { $lt: [rest, -turn / 2] }, then: { $add: [rest, turn] } }
+      ],
+      default: rest
+    }
+  };
+  return { $convert: { input: { $trunc: value }, to: "long", onError: { $convert: { input: wrapped, to: "long", onError: 0 } } } };
+}
+
+/**
+ * A number held as a double, as JavaScript writes it. Mongo writes the same digits, but turns to an exponent from 1e16
+ * and below 1e-4, where JavaScript does from 1e21 and below 1e-6, and writes that with two digits.
+ */
+function doubleText(value: MongoExpr): MongoExpr {
+  const size = { $abs: value };
+  const part = (i: number): MongoExpr => ({ $arrayElemAt: [{ $split: ["$$written", "e"] }, i] });
+  const digits = { $replaceAll: { input: part(0), find: ".", replacement: "" } };
+  const exponent = { $abs: { $toInt: part(1) } };
+  const zeros = (count: MongoExpr): MongoExpr => ({ $substrCP: ["0".repeat(21), 0, count] });
+  const text = {
+    $switch: {
+      branches: [
+        { case: { $eq: [size, 0] }, then: "0" },
+        { case: { $and: [{ $gte: [size, 1e16] }, { $lt: [size, 1e21] }] }, then: { $concat: [digits, zeros({ $subtract: [{ $add: [exponent, 1] }, { $strLenCP: digits }] })] } },
+        { case: { $and: [{ $gte: [size, 1e-6] }, { $lt: [size, 1e-4] }] }, then: { $concat: ["0.", zeros({ $subtract: [exponent, 1] }), digits] } }
+      ],
+      default: { $replaceAll: { input: "$$written", find: "e-0", replacement: "e-" } }
+    }
+  };
+  return { $let: { vars: { written: { $toString: size } }, in: { $concat: [{ $cond: [{ $lt: [value, 0] }, "-", ""] }, text] } } };
+}
+
+/** A value as the text the reference joins it as: `$concat` fails the command over anything but text. Nothing is the empty text. */
+function joinedText(value: MongoExpr): MongoExpr {
+  const type = { $type: "$$joined" };
+  return {
+    $let: {
+      vars: { joined: value },
+      in: {
+        $switch: {
+          branches: [
+            { case: { $eq: [type, "string"] }, then: "$$joined" },
+            { case: { $eq: [type, "double"] }, then: doubleText("$$joined") }
+          ],
+          default: { $convert: { input: "$$joined", to: "string", onError: "", onNull: "" } }
+        }
+      }
+    }
+  };
+}
+
+/** The tokens `dateToString` writes (`formatDate`), as what a date operator gives and the digits it is written with. */
+const DATE_TOKENS: Record<string, [operator: string, width: number]> = {
+  "%Y": ["$year", 4],
+  "%m": ["$month", 2],
+  "%d": ["$dayOfMonth", 2],
+  "%H": ["$hour", 2],
+  "%M": ["$minute", 2],
+  "%S": ["$second", 2]
+};
+
+/** From the first day of the year 1 to the last but one of 9999: `$dateToString` writes these dates, in every timezone. */
+const WRITABLE_DATES = [new Date(-62_135_596_800_000), new Date(253_402_214_400_000)] as const;
+
+/**
+ * A date in a format. `$dateToString` fails the command over a year past 9999 or before 0: there each part is written by
+ * itself, as the reference does.
+ */
+function dateText(format: string, date: MongoExpr, timezone: string | undefined): MongoExpr {
+  const at = { date: "$$date", ...(timezone ? { timezone: textArgument(timezone) } : {}) };
+  const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", WRITABLE_DATES[0]] }, { $lt: ["$$date", WRITABLE_DATES[1]] }] }] };
+  const parts = format.split(/(%[%YmdHMS])/).filter(Boolean).map((piece): MongoExpr => {
+    const token = DATE_TOKENS[piece];
+    if (!token) return { $literal: piece === "%%" ? "%" : piece };
+    const [operator, width] = token;
+    const digits = { $toString: { [operator]: at } };
+    return { $concat: [{ $substrCP: ["0".repeat(width), 0, { $max: [0, { $subtract: [width, { $strLenCP: digits }] }] }] }, digits] };
+  });
+  return { $let: { vars: { date }, in: { $cond: [writable, { $dateToString: { format: textArgument(format), ...at } }, { $concat: parts }] } } };
+}
+
 /** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
 function givesKey(node: ValueNode, natives: NativeFields): boolean {
   const gives = (value: ValueNode): boolean => givesKey(value, natives);
@@ -3171,6 +3261,23 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     const known = !natives.declared || givesKey(node, natives) || numericOperand(node, (path) => natives.type(path));
     return known ? unkeyed(operand) : asNumber(computed(operand));
   };
+  /** An operand as the text it is joined as. Without the declared types, what an operand is isn't known: it is taken for text. */
+  const textOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    if (node.type === "lit" && typeof node.value !== "string") return { $literal: concat(operand).evaluate({}) };
+    const type = node.type === "field" ? natives.type(node.path) : undefined;
+    if (type === "array" || type === "embedded" || type === "json") throw new NotPushable("The text of an array or an object is computed in memory.");
+    const isId = node.type === "field" && (node.path === "uuid" || refs.has(node.path));
+    const isText = type === "text" || isId || node.type === "lit" || node.type === "concat" || node.type === "datestring";
+    return isText || !natives.declared ? { $ifNull: [computed(operand), ""] } : joinedText(computed(operand));
+  };
+  /** An operand as a date: none, for a number no JavaScript Date reaches. */
+  const dateOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const date = toMongoDate(unkeyed(operand));
+    if (!natives.declared || (node.type === "field" && natives.type(node.path) === "date")) return date;
+    return { $let: { vars: { date }, in: { $cond: [{ $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] }, "$$date", null] } } };
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
       fieldPath(path);
@@ -3186,7 +3293,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
         const integer = (operand: ValueExpr): MongoExpr => {
           const node = operand.serialize();
           if (node.type === "field" && natives.bigint(node.path)) return { $toLong: { $ifNull: [`$${node.path}`, 0] } };
-          return { $toLong: { $trunc: { $ifNull: [numeric(operand), 0] } } };
+          return toLong({ $ifNull: [numeric(operand), 0] });
         };
         return { [ARITH_MONGO[op]]: operands.map(integer) };
       }
@@ -3201,7 +3308,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       return { [ARITH_MONGO[op]]: parts };
     },
     neg: (operand) => ({ $multiply: [{ $ifNull: [numeric(operand), 0] }, -1] }),
-    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [computed(operand), ""] })) }),
+    concat: (operands) => ({ $concat: operands.map(textOf) }),
     coalesce: (operands) => {
       // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
       const compiled = operands.map((operand) => operand.compile(values));
@@ -3211,12 +3318,13 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-      const date = toMongoDate(unkeyed(operand));
+      const date = dateOf(operand);
       return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
     },
-    datestring: (format, operand, timezone) => ({
-      $dateToString: { format: textArgument(format), date: toMongoDate(unkeyed(operand)), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
-    }),
+    datestring: (format, operand, timezone) => {
+      const date = dateOf(operand);
+      return natives.declared ? dateText(format, date, timezone) : { $dateToString: { format: textArgument(format), date, ...(timezone ? { timezone: textArgument(timezone) } : {}) } };
+    },
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
       const value = name === "toNumber" || name === "toInt" ? unkeyed(operand) : computed(operand);

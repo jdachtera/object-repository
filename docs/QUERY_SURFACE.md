@@ -38,6 +38,9 @@ for application-level gaps.
   computed in doubles, on SQL in memory; `inc`, `mul` by an integer, and `sum`/`min`/`max` of the field itself are
   exact. A computed patch into such a field is refused where a double doesn't hold the result exactly. In a plain
   filter, a comparand with more digits than the field takes is compared as the number it is (`lt("price", "9.995")`).
+- **Values of another type in an expression:** a number or a boolean is its text in `concat`, as JavaScript writes it,
+  and text that writes out a number is that number in arithmetic, on every engine. A date part or `dateToString` of a
+  number no JavaScript Date reaches is null.
 - **Folded text:** `fold(value)` and `includesText`/`startsWith`/`endsWith` with `{ fold: true }` drop case,
   accents and compatibility forms across Unicode ("Zoë", "ZOE" and "Ｚｏｅ" all match "zoe"). No engine
   computes that alike, so the folded condition runs in memory over the rows the rest of the filter reads

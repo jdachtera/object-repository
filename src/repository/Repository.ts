@@ -1918,10 +1918,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(plan.where);
     const effective = substituteAggregate(pre.rewritten ? { ...plan, where: pre.node } : plan, this.mirrors);
     const backend = this.backend;
-    const rows =
+    let rows =
       isAggregating(backend) && plan.groupBy.every((node) => pushableGroupKey(node, this.properties))
         ? await backend.aggregate(effective, this.ctx)
         : await this.reduceStored(effective);
+    // Of no record some stores make no group (Mongo), where a total over none is one still.
+    if (rows.length === 0 && plan.groupBy.length === 0) rows = reduceAggregatePlan(effective, []);
     // Keys are decoded by the plan as the model declares it: `effective` may read a field under the
     // name an open compatibility window still stores it as.
     // A sum/min/max over 64-bit integers is a bigint — 0n too, for a group with none to reduce.

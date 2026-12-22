@@ -247,7 +247,7 @@ class DatePartExpr implements ValueExpr {
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
     const ms = value instanceof Date ? value.getTime() : Number(plain(value));
-    if (!Number.isFinite(ms)) return null;
+    if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return zonedFields(ms, this.timezone)[this.part];
   }
   serialize(): ValueNode {
@@ -257,6 +257,9 @@ class DatePartExpr implements ValueExpr {
     return visitor.datepart(this.part, this.operand, this.timezone);
   }
 }
+
+/** The farthest a JavaScript Date reaches from 1970, in milliseconds: a number past it is no date. */
+export const MAX_DATE = 8.64e15;
 
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
@@ -352,7 +355,7 @@ class DateToStringExpr implements ValueExpr {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
     const ms = value instanceof Date ? value.getTime() : Number(plain(value));
-    if (!Number.isFinite(ms)) return null;
+    if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return formatDate(new Date(ms), this.format, this.timezone);
   }
   serialize(): ValueNode {
