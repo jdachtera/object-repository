@@ -1094,12 +1094,21 @@ export class MongoBackend
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     await collection.updateOne(key, update).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
+  }
+
+  /**
+   * `ops` with each `set` value in the form a save stores it in (`toStoredFields`): a bigint() or decimal()
+   * key as the native number, a reference as the identity's id.
+   */
+  private storedOps(model: string, ops: Record<string, PatchOp>): Record<string, PatchOp> {
+    const stored = (name: string, value: JsonValue) => toStoredFields({ [name]: value }, model, this.identityFor(model), this.natives(model))[name] as JsonValue;
+    return Object.fromEntries(Object.entries(ops).map(([name, op]) => [name, op.kind === "set" && name !== "uuid" ? { kind: "set", value: stored(name, op.value) } : op]));
   }
 
   /**
@@ -1209,7 +1218,7 @@ export class MongoBackend
       return rows.length ? this.patchMany(model, inList("uuid", rows.map((row) => String(row.uuid))).serialize(), ops, ctx) : 0;
     }
     const filter = split.filter;
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
