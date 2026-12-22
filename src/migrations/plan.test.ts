@@ -201,17 +201,21 @@ describe("a contract that may no longer mean what it did", () => {
   const drop: Migration = { name: "0001_drop_nick", schemaVersion: 2, up: (m) => m.dropField("User", "nick") };
   const declaring = { User: { fields: [{ name: "name", type: "text" as const }, { name: "nick", type: "text" as const }], indexes: [] } };
 
-  it("is warned about while the build still declares what it drops", async () => {
+  it("is warned about while the build declares what it drops", async () => {
     const backend = await seeded();
     await runMigrations(backend, [drop], at(1));
     const plan = await planMigrations(backend, [drop], { ...at(3), models: declaring });
     expect(plan.blockers).toEqual([]);
     expect(plan.warnings).toMatchObject([{ code: "SCHEMA_STILL_DECLARED", migration: "0001_drop_nick" }]);
-    expect(formatPlan(plan)).toContain('"0001_drop_nick" owes "drop User.nick", which this build still declares');
-    // Not where the build doesn't, nor where a migration adds it again after the release.
-    expect((await planMigrations(backend, [drop], at(3))).warnings).toEqual([]);
+    expect(formatPlan(plan)).toContain('"0001_drop_nick" owes "drop User.nick", which this build declares');
+    // Also where the release goes on to the migration that adds it: a build may have run without that one.
     const again: Migration = { name: "0002_nick", schemaVersion: 3, up: (m) => m.addField("User", "nick", "text") };
-    expect(await planMigrations(backend, [drop, again], { ...at(3), models: declaring, applyContracts: true })).toMatchObject({ warnings: [], blockers: [] });
+    expect(await planMigrations(backend, [drop, again], { ...at(3), models: declaring, applyContracts: true })).toMatchObject({
+      warnings: [{ code: "SCHEMA_STILL_DECLARED" }],
+      blockers: []
+    });
+    // Not where the build doesn't.
+    expect((await planMigrations(backend, [drop], at(3))).warnings).toEqual([]);
     // Nor for a window's legacy field, declared until its release.
     const window = await planMigrations(backend, [drop, { name: "0003_nickname", schemaVersion: 3, up: (m) => m.renameField("User", "name", "nickname", "text") }], { ...at(3), models: { User: { fields: [{ name: "name", type: "text" }], indexes: [] } } });
     expect(window.warnings).toEqual([]);

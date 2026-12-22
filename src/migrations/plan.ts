@@ -95,11 +95,11 @@ export async function planMigrations(
     }
 
     for (const op of decision.owed) {
-      if (decision.overtaken || !stillDeclared(op, options.models ?? {}, decision.later.contract)) continue;
+      if (decision.overtaken || !stillDeclared(op, options.models ?? {})) continue;
       warnings.push({
         code: "SCHEMA_STILL_DECLARED",
         migration: name,
-        message: `"${name}" owes "${describeOp(op)}", which this build still declares: the release deletes what the application keeps there. If it is in use again, pass settleContracts: ${JSON.stringify([name])}; if not, take it out of the model.`
+        message: `"${name}" owes "${describeOp(op)}", which this build declares: the release deletes every value stored there by then. If the application has begun to write it again, keep them with settleContracts: ${JSON.stringify([name])}.`
       });
     }
 
@@ -141,16 +141,13 @@ export async function planMigrations(
 }
 
 /**
- * Whether an owed drop is of something the application's models declare, and no migration to run after it adds
- * again. A field can come back by being declared, without a step the runner could tell it by. (The legacy
- * field of a window is declared until its release.)
+ * Whether an owed drop is of something the application's models declare. A field can come back by being
+ * declared, without a step the runner could tell it by, or before the migration that adds it again has run.
+ * (The legacy field of a window is declared until its release.)
  */
-function stillDeclared(op: MigrationOp, models: Layouts, later: readonly MigrationOp[]): boolean {
-  if (op.kind === "dropModel") return models[op.model] !== undefined && !later.some((next) => next.kind === "createModel" && next.model === op.model);
-  if (op.kind !== "dropField" || op.closes || !models[op.model]?.fields.some((field) => field.name === op.field)) return false;
-  return !later.some(
-    (next) => (next.kind === "addField" && next.model === op.model && next.field === op.field) || (next.kind === "renameField" && next.model === op.model && next.to === op.field)
-  );
+function stillDeclared(op: MigrationOp, models: Layouts): boolean {
+  if (op.kind === "dropModel") return models[op.model] !== undefined;
+  return op.kind === "dropField" && !op.closes && (models[op.model]?.fields.some((field) => field.name === op.field) ?? false);
 }
 
 /**

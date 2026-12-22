@@ -134,8 +134,10 @@ Up to 3.0.0-rc.9 this wasn't refused, so a store may have run the later migratio
 still owed. Releasing that contract would delete or misread what has been written since, and is refused
 (`CONTRACT_OVERTAKEN`; `plan()` warns of it before you release anything). Give it up as above.
 
-A field can also come back without a migration, by being declared again. The runner can't tell that from a
-property nobody has removed yet, and the release drops it: `plan()` warns (`SCHEMA_STILL_DECLARED`).
+A field can also come back without a migration, by being declared again, or be written by a build that was
+started although its migration was refused. The runner can't tell the new values from the old, and the
+release drops both: `plan()` warns of a release that drops what the build declares
+(`SCHEMA_STILL_DECLARED`).
 
 **New stores and skipped releases.** A store that is new to the migrations gets the whole history in one
 run. If it is empty (no run has completed on it and no model has a record), a history that would be
