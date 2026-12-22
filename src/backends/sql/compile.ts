@@ -211,7 +211,7 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
 }
 
 /** Whether a condition computes a number, which Postgres and MySQL refuse, with the whole statement, where it is out of range. */
-function canFail(node: unknown): boolean {
+export function canFail(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(canFail);
   if (typeof node !== "object" || node === null) return false;
   const { type, fn } = node as { type?: unknown; fn?: unknown };

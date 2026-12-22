@@ -195,6 +195,17 @@ describe("a guest is told nothing of a hidden field", () => {
     return (await store.query(plan(everything), SYSTEM_CONTEXT)).map((row) => row.name);
   });
 
+  // The database is free to compute the condition first, and does on Postgres where that is less work than to look
+  // for the uuids, of which there are several here, in a table it knows to be small.
+  onEveryEngine(engines, "nor of a record it can't read, by a removal's condition that fails over it", async (store) => {
+    const { send } = await serve(store);
+    await (store as Backend & { raw?(query: object, ctx: Context): Promise<unknown> }).raw?.({ sql: `ANALYZE "${MODEL}"` }, SYSTEM_CONTEXT).catch(() => {});
+    const negative = { type: "expr", left: { type: "arith", op: "*", operands: [field("n"), lit(1e15)] }, comparator: "<", right: lit(0) };
+    const uuids = ["u1", "u2", ...Array.from({ length: 5 }, (_, i) => `new${i}`)];
+    const removal = (unmet: string) => ({ saves: [], removes: uuids.map((uuid) => ({ model: MODEL, record: { uuid }, condition: 0 })), conditions: [{ where: negative, unmet }] });
+    return [await send("persist", removal("ignore")), await send("persist", removal("fail"))];
+  });
+
   // `$$ROOT` is a document to Mongo, and a field like any other elsewhere.
   it("by a sort through Mongo's own variables", async (context) => {
     await engines.exclusive("Mongo", async () => {
