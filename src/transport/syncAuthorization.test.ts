@@ -306,3 +306,55 @@ describe("sync review regressions", () => {
     expect(await device.query(allNotes, alice)).toHaveLength(1);
   });
 });
+
+describe("the fields a store keeps for itself (`__…`)", () => {
+  const stored = { owner: "alice", text: "t", secret: "hush", __words_secret: ["", "hush"], __words_text: ["", "t"] };
+  const words = (record: unknown) => Object.keys((record ?? {}) as JsonObject).filter((name) => name.startsWith("__"));
+
+  it("don't reach a client, whatever the log holds", async () => {
+    const target = new InMemorySyncTarget();
+    // Server code that pushes a stored row into the log as it is.
+    const stamps = { text: hlc("v1"), secret: hlc("v1"), __words_secret: hlc("v1") };
+    await target.push([{ ...change("a1", { ...stored, _fieldVersions: stamps }, "v1"), fieldVersions: stamps }, change("a2", stored, "v5")], alice);
+    for (const policed of [policy, undefined]) {
+      const adapter = new SyncTargetAdapter({ target, models: null, policy: policed });
+      const remote = new RemoteSyncTarget(new InProcessTransport(adapter));
+      const { changes } = await remote.pull(null, alice);
+      const answer = await remote.push([change("a2", { owner: "alice" }, "v1")], alice); // beaten: answered with the stored one
+      expect([...changes, ...answer.conflicts].map((c) => c.uuid)).toEqual(["a1", "a2", "a2"]);
+      for (const c of [...changes, ...answer.conflicts]) {
+        expect([words(c.record), words(c.fieldVersions), words(c.record?._fieldVersions)]).toEqual([[], [], []]);
+        expect(c.record?.text).toBe("t");
+      }
+    }
+  });
+
+  it("don't reach the log, whatever a client sends", async () => {
+    for (const defined of [null, models()]) {
+      const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true, merge: ({ base, ours }) => ({ ...base, ...ours.record }) });
+      const adapter = new SyncTargetAdapter({ target, models: defined });
+      const sent = { owner: "alice", text: "t", __words_text: ["wrong"] };
+      const stamps = { text: hlc("v1"), __words_text: hlc("v1") };
+      expect(refusals(await push(adapter, [{ ...change("a1", sent, "v1"), fieldVersions: stamps }], alice))).toEqual([]);
+      const logged = (await target.latest("Note", "a1", alice))!;
+      expect([words(logged.record), words(logged.fieldVersions), words(logged.record?._fieldVersions)]).toEqual([[], [], []]);
+      await push(adapter, [{ ...change("a2", sent, "v1"), base: null }], alice);
+      await push(adapter, [{ ...change("a2", { owner: "alice", text: "other" }, "v3"), base: hlc("v2"), baseRecord: sent }], alice); // merged from the record it sends
+      expect((await target.latest("Note", "a2", alice))!.record).toMatchObject({ text: "other" });
+      expect(words((await target.latest("Note", "a2", alice))!.record)).toEqual([]);
+    }
+  });
+
+  it("are a replica's own: those of another store are left out", async () => {
+    const target = new InMemorySyncTarget();
+    await target.push([change("a1", { ...stored, __vec_gone: "x" }, "v1")], alice);
+    for (const fieldLevel of [false, true]) {
+      const local = new InMemoryBackend();
+      const device = new SyncBackend({ local, remote: target, nodeId: "A", fieldLevel });
+      const notes = new RepositoryManager({ backend: device }).define({ name: "Note", properties: { owner: text(), text: text() }, indexes: [{ name: "words", fields: ["text"], text: true, portable: true }] });
+      await device.reconcile(alice);
+      expect(words((await local.query(allNotes, alice))[0])).toEqual(["__words_text"]);
+      expect((await notes.all().search("t", { fields: ["text"], index: "words" })).map((hit) => hit.record.uuid)).toEqual(["a1"]);
+    }
+  });
+});

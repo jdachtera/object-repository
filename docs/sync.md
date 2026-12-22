@@ -205,8 +205,9 @@ through the same instance by itself. On Cloudflare, see
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,
   so a client can't take over another's record by pushing under its uuid. A pushed record without its
-  hidden fields keeps their stored values; one that sets them is refused. A record that stops matching
-  the read filter (its owner changed) stays on the clients that already had it.
+  hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
+  are dropped in both directions. A record that stops matching the read filter (its owner changed) stays
+  on the clients that already had it.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
   servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at

@@ -10,6 +10,7 @@ import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { validateWireRecord } from "./validateWrite.ts";
+import { isDerivedName } from "../repository/derived.ts";
 
 /**
  * How a `SyncTargetAdapter` serves a sync target: it scopes what each client pulls and pushes,
@@ -249,9 +250,11 @@ export class SyncTargetAdapter implements TransportAdapter {
     if (!this.modelAllowed(change.model)) return null;
     if (change.kind === "removed" || !change.record) return change;
     if (!this.visible(change.model, change.record, ctx)) return null;
+    // Without the fields hidden from it, nor those a store keeps for itself: a portable index's words of a
+    // hidden field would tell it, and a replica computes its own.
     const hidden = this.hidden(change.model, ctx);
-    if (!hidden) return change;
-    const shown = <T>(fields: Record<string, T>): Record<string, T> => Object.fromEntries(Object.entries(fields).filter(([key]) => !hidden.has(key)));
+    const shown = <T>(fields: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(fields).filter(([key]) => !hidden?.has(key) && !isDerivedName(key)));
     const record = shown(change.record);
     const stamps = record[FIELD_VERSIONS_FIELD];
     if (isVersionMap(stamps)) record[FIELD_VERSIONS_FIELD] = shown(stamps);
@@ -336,12 +339,13 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
-      const { fieldVersions } = change;
+      const fieldVersions = change.fieldVersions && withoutOwn(change.fieldVersions);
       const hidden = this.hidden(model, ctx);
       const checkRecord = (sent: unknown, missing: string): JsonObject => {
         if (typeof sent !== "object" || sent === null || Array.isArray(sent)) throw new ValidationError([{ message: missing }]);
         // The sync layer's own bookkeeping rides in the record; the rest is the model's data.
-        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = sent as JsonObject;
+        const own = withoutOwn(sent as JsonObject);
+        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = own;
         const checked = this.models ? validateWireRecord((name) => this.models!.repository(name)?.properties, model, data, [], hidden ?? undefined) : { ...data };
         if (checked.uuid !== undefined && checked.uuid !== null && checked.uuid !== "" && checked.uuid !== uuid) {
           throw new ValidationError([{ message: "A change's record must carry the change's uuid." }]);
@@ -362,7 +366,7 @@ export class SyncTargetAdapter implements TransportAdapter {
         // carries, so a stamp of the client's own choosing would outrank later changes there.
         record.uuid = uuid;
         record[VERSION_FIELD] = change.version;
-        if (fieldVersions) record[FIELD_VERSIONS_FIELD] = { ...fieldVersions };
+        if (fieldVersions) record[FIELD_VERSIONS_FIELD] = fieldVersions;
       }
       if (hidden && fieldVersions && Object.keys(fieldVersions).some((key) => hidden.has(key))) {
         throw new PolicyError(`Write to a hidden field of "${model}" denied for the current context.`);
@@ -389,6 +393,7 @@ export class SyncTargetAdapter implements TransportAdapter {
       return {
         ...change,
         record: kind === "saved" ? record : tombstone,
+        ...(fieldVersions ? { fieldVersions } : {}),
         ...(baseRecord !== undefined ? { baseRecord } : {})
       };
     }
@@ -417,6 +422,11 @@ class VersionAheadError extends ValidationError {
 function positive(name: string, value: number): number | undefined {
   if (!(value > 0)) throw new Error(`SyncTargetAdapter: ${name} must be a positive number (or Infinity).`);
   return value === Infinity ? undefined : Math.floor(value);
+}
+
+/** `fields` without those the library keeps for itself (`__…`): each store its own, whatever a client sends. */
+function withoutOwn<T>(fields: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(fields).filter(([key]) => !isDerivedName(key)));
 }
 
 function isVersionMap(value: unknown): value is Record<string, string> {
