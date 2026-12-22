@@ -34,6 +34,9 @@ The reference implementation: every other backend is tested against its answers.
 process and is gone when it exits. Use it for tests, prototypes and as a cache layer. Every query is a
 scan over the model's records.
 
+`search(query, { index })` and `nearest()` compare in the process, as on every engine without a search of
+its own: see [Search without an engine's own index](#search-without-an-engines-own-index).
+
 ## IndexedDB (browser)
 
 ```ts
@@ -47,6 +50,8 @@ const orm = new RepositoryManager({ backend: new IndexedDBBackend({ name: "app" 
   tab closes its connection.
 - **Queries:** a filter on an indexed field becomes a key range; the rest of the filter, the sort and
   the paging run in memory over the range.
+- **Search:** a `portable` text index is a multi-entry index over each record's words, so `search(query, {
+  index })` reads only the records holding them. `nearest()` compares in the browser.
 - **Limits:** the browser's storage quota. A tab cannot see another tab's writes until it reads again,
   so use `liveQuery` or `SyncBackend` for that ([reactive.md](reactive.md), [sync.md](sync.md)).
 
@@ -57,6 +62,8 @@ See [sqlite.md](sqlite.md): column layout, `ensureSchema: false` for schemas you
 
 - **Transactions:** SQLite and D1 have one connection and no interactive transaction, so
   `orm.transaction` collects the callback's writes and commits them as one batch (sqlite.md has the details).
+- **Search:** a `text` index is an FTS5 table, which `search(query, { index })` reads through. `nearest()`
+  compares in the process.
 - **Limits:** D1 returns every integer as a JavaScript number, so a `bigint()` past 2^53 fails to read
   instead of being rounded.
 
@@ -114,6 +121,8 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
   - Text columns use `utf8mb4_0900_bin`: text compares and sorts by code point, as on the other engines,
     so `"a"` and `"A"` are different unique keys. Declare `caseInsensitive: true` on the index to treat
     them as the same key.
+- **Search:** there is no push-down to MySQL's own full-text search: `search(query, { index })` goes
+  through the word lists of a `portable` text index. `nearest()` compares in the process.
 - **Limits:** the backend reads `DOUBLE` and `BIGINT` exactly, working around mysql2's rounding.
   MySQL has no partial indexes: a partial unique index is emulated with key parts that are `NULL`
   where its predicate doesn't hold, and a `NULL` key is never a duplicate.
@@ -139,11 +148,25 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   To use an existing collection keyed by ObjectId, see `objectIdIdentity`.
 - **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation
   pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to.
+- **Search:** a `text` index is Mongo's text index, which `search(query, { index })` reads through as
+  `$text` (one text index per collection). `nearest()` compares in the process.
 - **Limits:**
   - A unique index over an `array()` field is refused, because Mongo would enforce it per element.
   - TTL expiry (`expiresAt`) is the server's background job, which runs about once a minute.
   - Services with only partial Mongo compatibility (DocumentDB, Cosmos DB, Firestore) are listed in
     [CLOUD_DATABASES.md](CLOUD_DATABASES.md).
+
+## Search without an engine's own index
+
+Where a backend's section names no search of the engine's own, matching records are read and compared in the
+process. Two index options keep that cheap, each a stored field the library writes with the record:
+
+- `text: true, portable: true` keeps a record's words, so only records holding the query's words are read;
+- `vector: { metric, portable: "compact" }` keeps a small copy of each vector, so full vectors are read
+  only for the best candidates.
+
+`nearest()` refuses to compare more than 20,000 full vectors, or 200,000 with the compact copies (`maxScan`
+raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add an index to stored data.
 
 ## Over the network, and around any backend
 

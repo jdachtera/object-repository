@@ -134,7 +134,7 @@ await users.all().join(orders.all(), { uuid: "buyer" }, { left: true });       /
 await comments.all().filter(eq("uuid", rootId)).recurse({ uuid: "parent" });   // a thread, with depths
 await posts.all().search('creme -"no bread"', { fields: { title: 3, body: 1 }, limit: 20 }); // folded, ranked
 await posts.all().search("running", { fields: ["title", "body"], index: "posts_text" });    // tsvector / $text
-await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 });  // [{ record, score }]
+await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 });  // see below
 
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
@@ -190,6 +190,26 @@ const stop = live.subscribe(() => render(live.getSnapshot())); // { data, error,
 
 The shape fits React's `useSyncExternalStore` and Solid's `from`; [docs/reactive.md](docs/reactive.md)
 has `useQuery` / `createQuery` hooks to copy. `collection.subscribe(rows => …)` is the short form.
+
+### Vector search
+
+`nearest()` finds the records whose embedding is closest to a query vector, under the collection's filter and
+read rules, on every engine. The application computes the embeddings.
+
+```ts
+import { eq, text, vector } from "object-repository";
+
+const chunks = orm.define({
+  name: "Chunk",
+  properties: { doc: text(), content: text(), embedding: vector({ dimensions: 1536 }) },
+  indexes: [{ fields: ["embedding"], vector: { metric: "cosine", portable: "compact" } }]
+});
+const hits = await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 }); // [{ record, score }]
+```
+
+Postgres with pgvector searches in the database, through an HNSW index. Elsewhere the library compares the
+matching records itself, up to a limit it enforces, and with `portable: "compact"` through a small copy of each
+vector. See [docs/VECTOR_SEARCH.md](docs/VECTOR_SEARCH.md).
 
 ## Relations
 
@@ -336,8 +356,8 @@ Results are meant to match across engines. The exceptions that can affect applic
 
 ## Migrations
 
-> **Experimental.** Back up first and read the `plan()`; see
-> [Running a migration safely](docs/MIGRATIONS.md#running-a-migration-safely).
+Back up first and read the `plan()`; see
+[Running a migration safely](docs/MIGRATIONS.md#running-a-migration-safely).
 
 Migrations run on every backend: a rename is `ALTER TABLE … RENAME COLUMN` on Postgres and a record
 rewrite on Mongo, IndexedDB or in memory. Each runs once and is journalled in the store;
@@ -424,7 +444,7 @@ ESM with `"sideEffects": false`. The core entry contains no driver code, and no 
 ## Status
 
 Version 3. The six backends, transports, policy and sync layers are implemented and tested with
-the same scenarios on every engine. Migrations are experimental. Open work is listed in
+the same scenarios on every engine, and so are migrations. Open work is listed in
 [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md) and [docs/REAL_WORLD_GAPS.md](docs/REAL_WORLD_GAPS.md);
 [docs/UPGRADING.md](docs/UPGRADING.md) lists what an application on 2.x changes, and
 [docs/STABILITY.md](docs/STABILITY.md) what later 3.x releases may change. See also [docs/CLOUD_DATABASES.md](docs/CLOUD_DATABASES.md) and [docs/DECISIONS.md](docs/DECISIONS.md).

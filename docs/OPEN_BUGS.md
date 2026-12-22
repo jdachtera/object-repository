@@ -8,7 +8,7 @@ Every entry was reproduced by a second, independent probe on the engines it name
 | critical | 2 | 0 |
 | high | 8 | 1 |
 | medium | 15 | 6 |
-| low | 12 | 5 |
+| low | 10 | 4 |
 
 critical: data loss, wrong results without a warning, or a read-rule leak. high: a documented feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
@@ -381,30 +381,6 @@ Editing only the title of a record with a 1,536-dimension vector pushes 19 kB ea
 With 100,000 chunks and the question's own document excluded, HNSW found 78% of the true top 10 over six questions. `candidates: 1000` is accepted and gives the same result. The only lever left is a larger `limit`, which then triggers the full scan described in gaps-pg-hnsw-skipped-for-larger-limits. The compact path does respond to `candidates`: 0.925 to 1.000 in a comparable test.
 
 **Fix:** Pass `candidates` through VectorSearch and use min(1000, max(100, 4 × limit, candidates)) as ef_search. Say in the table what it means on each path. Effort S.
-
-### README and MIGRATIONS.md call migrations experimental, while STABILITY.md puts them under semver
-
-`gaps-migrations-experimental-or-stable`, bug. README.md:339, 427; docs/MIGRATIONS.md:6; docs/STABILITY.md:8-26
-
-STABILITY.md lists the `/migrations` entry point as public and excludes only what is marked experimental in its doc comment. A search of src finds no such mark. After 3.0.0 a user can't tell whether the migration API and journal format may change in a minor release.
-
-**Fix:** Decide before 3.0.0: mark the API with @experimental and exclude it in STABILITY.md, or drop the label. Effort S.
-
-### Four statements in UPGRADING, DECISIONS, README and CHANGELOG no longer match the code
-
-`gaps-stale-statements`, bug. docs/UPGRADING.md:60-61 and 69-72; docs/DECISIONS.md §7; README.md:334-335; CHANGELOG.md:3
-
-(1) UPGRADING says patch, patchWhere, upsert and create inside a transaction are refused on SQLite and D1; SQLite accepts them. (2) UPGRADING's list of reserved names lacks the new `__vec_` and `__words_` prefixes. (3) DECISIONS §7 says native push-down of joins and recursion and search from the engine's text index 'come next'; all are built. (4) README sends owners of old Postgres tables to UPGRADING.md for the collation change, which says nothing about it. Also, the changelog heading dates 3.0.0 to 2026-12-12 while the package is 3.0.0-rc.9.
-
-**Fix:** Correct the sentences and date the changelog at release. Effort S.
-
-### README shows nearest() in one line but never vector(), a vector index or the guide, and backends.md covers it only for Postgres
-
-`gaps-vector-search-hard-to-find`, gap. README.md:60-100, 137; docs/backends.md:92-93
-
-A reader of the README sees `chunks.all().nearest("embedding", …)` with no hint of how the field is declared and no link to docs/VECTOR_SEARCH.md. The SQLite, MySQL, Mongo and IndexedDB sections don't say that nearest() compares in the application, or that it refuses above 20,000 records without `portable: "compact"`. No example covers retrieval. The changelog, QUERY_SURFACE.md and MIGRATIONS.md do cover it.
-
-**Fix:** Add vector() and an index to the README's model example, link the guide, and put one line per engine in backends.md. A short retrieval guide could cover the merge by rank, neighbouring chunks, select() without the vector, and re-embedding, all of which worked in the probe. Effort S.
 
 ### On SQLite the compact copy is stored behind the vector, which makes reading the copies two to three times slower
 

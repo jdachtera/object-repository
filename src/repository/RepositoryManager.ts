@@ -374,8 +374,9 @@ export class RepositoryManager {
    *
    * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
    * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
-   * returns. There a `tx` repository's `persist()` writes nothing yet (and a query doesn't see the
-   * transaction's own writes); `patch`/`patchWhere`/`upsert`/`create`, which can't be held, are refused.
+   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query doesn't see the
+   * transaction's own writes; `patch`/`patchWhere`/`upsert`/`create` read, with those writes applied, and
+   * queue what they change.
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
@@ -387,9 +388,10 @@ export class RepositoryManager {
    * The transaction covers the code running inside `fn`, followed through every `await` (an
    * `AsyncLocalStorage` context), and nothing else. Writes made through the *outer* repositories inside
    * `fn` join it as if made through `tx` (an outer `persist()` there writes nothing until the transaction
-   * ends, on a batching backend), but reads through them see only committed data, and
-   * `patch`/`patchWhere`/`upsert`/`create` on them are refused there: use the `tx` repositories for those. Code outside `fn` is untouched: a concurrent request's writes are
-   * neither committed nor discarded with the transaction, and its `patch()`/`upsert()` run as usual.
+   * ends, on a batching backend), but reads through them see only committed data, and in a database
+   * transaction `patch`/`patchWhere`/`upsert`/`create` on them are refused: use the `tx` repositories for
+   * those. Code outside `fn` is untouched: a concurrent request's writes are neither committed nor
+   * discarded with the transaction, and its `patch()`/`upsert()` run as usual.
    * Where the runtime has no `AsyncLocalStorage` (a browser), the transaction can't tell its own code
    * from a concurrent caller's, and falls back to covering the whole manager while it is open: outer
    * writes go to the backend's shared queue and commit with the transaction, a throw discards that

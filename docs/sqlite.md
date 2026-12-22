@@ -67,8 +67,8 @@ number in your own SQL.
 
 There is one connection. Statements take turns, and a `persist()` is one `BEGIN IMMEDIATE … COMMIT`
 (one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
-commits them in one `persist()`. That's why `patch`, `patchWhere`, `upsert` and `create` are refused
-inside a transaction callback.
+commits them in one `persist()`: `patch`, `patchWhere`, `upsert` and `create` inside it read the record, with
+the transaction's own writes applied, and queue the result.
 
 D1 runs a read and a later write in separate requests, so nothing reads and then writes. A patch of
 `set`, `unset`, `inc` and `mul` on columns is one `UPDATE … RETURNING`, so concurrent increments and

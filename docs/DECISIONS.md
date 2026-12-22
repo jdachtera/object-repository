@@ -105,9 +105,7 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
 
 ## 7. What to build next
 
-Joins returning both sides, recursive walks and a search box are built, each as reads through the
-repositories. Native push-down of them, and search from an engine's own full-text index, come next;
-the order is in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
+The open items and their order are in [PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md).
 
 ## 8. DynamoDB
 

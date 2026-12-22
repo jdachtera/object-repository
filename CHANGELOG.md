@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 - 2026-12-12
+## 3.0.0 - unreleased
 
 A major release: some changes break existing code, and nothing 2.x deprecated or stored is carried
 over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); design choices are in

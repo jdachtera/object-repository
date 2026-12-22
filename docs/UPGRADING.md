@@ -63,8 +63,8 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   drop them with a migration (`m.dropField(...)`).
 - **Transactions** cover the code inside the `orm.transaction()` callback: its writes commit in one
   flush when it returns and are dropped on a throw, and `persist()` on a `tx` repository inside the
-  callback writes nothing. On SQLite and D1, `patch`, `patchWhere`, `upsert` and `create` inside a
-  transaction are refused.
+  callback commits nothing by itself. Inside a database transaction (Postgres, MySQL), call `patch`,
+  `patchWhere`, `upsert` and `create` on `tx.repository(…)`: on the outer repository they are refused.
 - **Migrations:** while `orm.migrate()` or `orm.rollback()` runs, writes through the same manager throw.
   Persist pending writes first.
 - **Patches** are native and atomic on every engine; `patchWhere` returns the number of records
@@ -111,6 +111,17 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   SELECT uuid FROM <table> WHERE instr(json_extract(data, '$.<field>'), char(0)) > 0;
   -- U+0000 in an array() or embedded() field (stored as JSON text, with the \u0000 escape)
   SELECT uuid FROM <table> WHERE instr(json_extract(data, '$.<field>'), '\u0000') > 0;
+  ```
+
+## Postgres
+
+- **Text columns** are created `COLLATE "C"`, so that text sorts and compares by code point, as on every
+  other engine. A table from an earlier release keeps its columns' collation: sorts, ranges, keyset pages
+  and `min`/`max` over text then follow the database's locale. To change one (this rebuilds the column's
+  indexes and locks the table meanwhile):
+
+  ```sql
+  ALTER TABLE "<table>" ALTER COLUMN "<field>" TYPE text COLLATE "C";
   ```
 
 ## Custom backends
