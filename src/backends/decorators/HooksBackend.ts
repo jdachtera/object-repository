@@ -22,6 +22,8 @@ import type {
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
+import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../../repository/derived.ts";
+import { sameValue } from "../../repository/patch.ts";
 import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
 
 /**
@@ -29,8 +31,10 @@ import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
  * the record in place to derive fields, or throw to enforce an invariant. `after*` run once the write
  * is durable (after `persist`), for side effects (emit an event, cascade, write an audit row).
  *
- * Records are the stored JSON form (below the Repository's encode/decode), and each handler receives
- * the model name so one set of hooks can dispatch across models.
+ * Records are the stored JSON form (below the Repository's encode/decode), without what the library keeps
+ * beside them for a `portable` index: that is computed from the record as `beforeSave` leaves it. A removal
+ * names its record by uuid alone. Each handler receives the model name so one set of hooks can dispatch
+ * across models.
  */
 export interface Hooks {
   beforeSave?(model: string, record: JsonObject, ctx: Context): void;
@@ -55,6 +59,9 @@ export interface Hooks {
 export class HooksBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting {
   readonly capabilities: Capabilities;
 
+  /** Per model, what its portable indexes keep of its fields. */
+  private readonly derived = new Map<string, DerivedField[]>();
+
   constructor(
     private readonly inner: Backend,
     private readonly hooks: Hooks
@@ -78,6 +85,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
+    this.derived.set(model, derivedFields(indexes));
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);
   }
 
@@ -101,7 +109,18 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   }
 
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void {
-    this.hooks.beforeSave?.(model, record, ctx);
+    if (this.hooks.beforeSave) {
+      const derived = this.derived.get(model) ?? [];
+      for (const { name } of derived) delete record[name];
+      const before = dirty && structuredClone(record);
+      this.hooks.beforeSave(model, record, ctx);
+      for (const field of derived) applyDerived(record, field);
+      // What the hook changed is written too, by a store that writes only the fields named.
+      if (dirty && before) {
+        const changed = Object.keys({ ...before, ...record }).filter((name) => !isDerivedName(name) && !sameValue(before[name], record[name]));
+        dirty = withDerivedDirty(derived, [...dirty, ...changed]);
+      }
+    }
     this.inner.save(model, record, ctx, dirty, insert);
   }
 
@@ -112,7 +131,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
 
   async persist(ctx: Context): Promise<PersistResult> {
     const result = await this.inner.persist(ctx);
-    if (this.hooks.afterSave) for (const change of result.saved) this.hooks.afterSave(change.model, change.record, ctx);
+    if (this.hooks.afterSave) for (const change of result.saved) this.hooks.afterSave(change.model, withoutDerived(change.record), ctx);
     if (this.hooks.afterRemove) for (const change of result.removed) this.hooks.afterRemove(change.model, change.record, ctx);
     return result;
   }

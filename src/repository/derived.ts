@@ -105,6 +105,12 @@ export function applyDerived(record: JsonObject, field: DerivedField): void {
   else record[field.name] = value;
 }
 
+/** `record` without the library's own fields, for code that isn't the library's (the same object when it has none). */
+export function withoutDerived(record: JsonObject): JsonObject {
+  if (!Object.keys(record).some(isDerivedName)) return record;
+  return Object.fromEntries(Object.entries(record).filter(([name]) => !isDerivedName(name)));
+}
+
 const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
 
 /** The derived fields a write of `keys` (fields, or paths into them) changes. */
