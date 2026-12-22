@@ -274,3 +274,59 @@ describe("a store under several callers", () => {
     return lost.sort();
   });
 });
+
+describe("a write that a layer refuses as it is queued", () => {
+  onEveryEngine(engines, "leaves nothing of it for the next persist()", async (backend) => {
+    const { items: seeded, save: seed, stored } = await open(backend);
+    for (const uuid of ["a", "b", "c"]) seed(uuid);
+    await seeded.persist();
+    let refusing = true;
+    const { items, save } = await openOver(
+      new HooksBackend(backend, {
+        beforeRemove: (_model, record) => {
+          if (refusing && record.uuid === "b") throw new Error("b stays");
+        },
+        beforeSave: (_model, record) => {
+          if (refusing && record.key === "no") throw new Error("no");
+        }
+      })
+    );
+    save("before");
+    const outcome = (await Promise.allSettled([items.removeWhere(eq("n", 0)), items.create({ uuid: "x", key: "no" }), items.patchWhere(eq("n", 0), { key: "no" })])).map((call) =>
+      call.status === "fulfilled" ? call.value : (call.reason as Error).message
+    );
+    refusing = false;
+    await items.persist();
+    await seeded.persist();
+    const out = { outcome, stored: await stored() };
+    expect(out).toEqual({ outcome: ["b stays", "no", "no"], stored: ["0", "1", "a", "b", "before", "c"] });
+    return out;
+  });
+
+  it("in a transaction neither, which goes on without it", async () => {
+    const store = new InMemoryBackend();
+    const { orm, items, save, stored } = await openOver(new HooksBackend(store, { beforeRemove: () => { throw new Error("stays"); } }), store);
+    save("a");
+    await items.persist();
+    const outcome = orm.transaction(async () => {
+      save("b");
+      await items.removeWhere(eq("uuid", "a"));
+    });
+    await expect(outcome).rejects.toThrow("stays"); // the hook runs at the commit, which fails whole
+    expect(await stored()).toEqual(["a"]);
+  });
+});
+
+/** The items over `backend`, nothing stored yet by it. */
+async function openOver(backend: Backend, store: Backend = backend) {
+  const orm = new RepositoryManager({ backend });
+  const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+  await orm.ready();
+  return {
+    orm,
+    items,
+    save: (uuid: string, key = uuid) => void items.save(items.createInstance({ uuid, key, n: 0 })),
+    stored: async () =>
+      (await store.query({ model: "fot_item", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx)).map((row) => String(row.uuid))
+  };
+}
