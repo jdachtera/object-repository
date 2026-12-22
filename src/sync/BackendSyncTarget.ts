@@ -606,7 +606,7 @@ export class BackendSyncTarget implements SyncTarget {
       const late = beaten.filter((change) => stored.get(`${change.model}\u0000${change.uuid}`)!.seq <= upTo);
       if (late.length) await this.append(late.map((change) => this.pastForgotten(change, version)), new Map(), ctx);
       for (const change of late) told.delete(recordKey(change));
-      conflicts.push(...told.values());
+      for (const removal of told.values()) conflicts.push(removal);
     }
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
   }
@@ -625,7 +625,11 @@ export class BackendSyncTarget implements SyncTarget {
    * The partition of each change: that of the record it leaves, or takes away. A change by itself doesn't tell it: a
    * removal has nothing of the record it is of, and a field-level one its device's value of a field others changed.
    */
-  private async partitionsOf(changes: readonly SyncChange[], of: (change: SyncChange) => string | null, ctx: Context): Promise<Array<string | null>> {
+  private async partitionsOf(
+    changes: readonly SyncChange[],
+    of: (change: SyncChange) => string | null,
+    ctx: Context
+  ): Promise<Array<string | null>> {
     const tells = (change: SyncChange): boolean => change.kind === "saved" && !change.fieldVersions;
     const asked = changes.filter((change) => !tells(change));
     const logged = byRecord(asked.length ? await this.standing(asked, ctx) : []);
@@ -716,12 +720,14 @@ export class BackendSyncTarget implements SyncTarget {
     const own = inList("version", change.base === null ? [change.version] : [change.version, change.base as string]);
     // … and what the same device has stored since: this is then a push it had given up on that arrives only now, and
     // what it changed is in the later one. Merged, it would undo that.
-    const since = change.base !== null && hlcIsEdit(change.version) ? and(gt("version", change.version), endsWith("version", hlcNode(change.version))) : null;
+    const later = and(gt("version", change.version), endsWith("version", hlcNode(change.version)));
+    const since = change.base !== null && hlcIsEdit(change.version) ? later : null;
     const logged = follows ? [] : ((await this.changes
       .all()
       .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), since ? or(own, since) : own))
       .list()) as unknown as ChangeRow[]);
-    const known = logged.find((row) => row.version === change.version) ?? logged.find((row) => row.version > change.version && row.version !== change.base);
+    const known =
+      logged.find((row) => row.version === change.version) ?? logged.find((row) => row.version > change.version && row.version !== change.base);
     if (known) return { kind: "known", change: toChange(known) };
     // It creates a record of a uuid whose last one was removed. (Not the one that was removed: that is known.)
     if (follows || (change.base === null && gone)) {

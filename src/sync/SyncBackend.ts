@@ -1056,7 +1056,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (!this.startOver || ++starts > MAX_STARTS) break;
       this.cursor = null;
     }
-    if (this.named || this.cursor !== this.pulledTo || [...this.models].some((model) => !this.counted.has(model))) await this.exclusive(() => this.pulled(ctx));
+    const uncounted = [...this.models].some((model) => !this.counted.has(model));
+    if (this.named || this.cursor !== this.pulledTo || uncounted) await this.exclusive(() => this.pulled(ctx));
     this.uncounted = null;
   }
 
@@ -1105,12 +1106,14 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         counted.push(model);
         // Unknown records of a model the server serves, it has removed, where its log has forgotten removals.
         const served = [...this.uncounted!.named].some((key) => modelOfKey(key) === model);
-        if (!(this.named && served)) kept.push(...left.map(({ key }) => key));
+        if (!(this.named && served)) for (const { key } of left) kept.push(key);
       }
       const own = new Set(kept);
       if (this.named) {
-        const lost = [];
-        for (const model of new Set([...this.counted, ...counted])) lost.push(...(await missing(model, this.named)).filter(({ key }) => !own.has(key)));
+        const lost: Array<{ key: string; model: string; uuid: string }> = [];
+        for (const model of new Set([...this.counted, ...counted])) {
+          for (const record of await missing(model, this.named)) if (!own.has(record.key)) lost.push(record);
+        }
         const bases = this.based ? await this.bases(lost.map(({ key }) => key), ctx) : new Map<string, BaseRow>();
         for (const record of lost) (bases.get(record.key)?.held ? orphaned.push(record.key) : gone.push(record));
       }
@@ -1226,8 +1229,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           if (!this.retrying) this.deferred.set(key, incoming); // what waits goes on waiting for the push's answer
           // A record made here in place of one that was removed: from here on, made after that removal. Were it pushed
           // as one there has never been, a later removal of its own would look like this one.
-          const anew = incoming.kind === "removed" && (base?.version ?? null) === null && !base?.held && !unsent.get(key)?.some(({ change }) => this.sent.has(change.version));
-          if (anew) this.setBase(key, { version: incoming.version, held: false }, ctx);
+          const unbased = (base?.version ?? null) === null && !base?.held;
+          const carried = unsent.get(key)?.some(({ change }) => this.sent.has(change.version));
+          if (incoming.kind === "removed" && unbased && !carried) this.setBase(key, { version: incoming.version, held: false }, ctx);
           continue;
         }
         this.deferred.delete(key);
@@ -1488,15 +1492,17 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // have first. Were it only told of the edit, which has no base, it would take it for a new record, though
     // another device had removed this one meanwhile.
     const asked = latest.flatMap((change) => {
-      const entries = entriesOf.get(keyOfChange(change))!;
-      const sent = (bases.get(keyOfChange(change))?.version ?? null) === null && entries.find((entry) => entry.change !== change && this.inDoubt(entry.change));
-      return sent ? [{ change, sent }] : [];
+      const key = keyOfChange(change);
+      if ((bases.get(key)?.version ?? null) !== null) return [];
+      const entries = entriesOf.get(key)!;
+      const sent = entries.find((entry) => entry.change !== change && this.inDoubt(entry.change))?.change;
+      return sent ? [{ key, latest: change.version, sent, upTo: entries.filter((entry) => entry.change.version <= sent.version) }] : [];
     });
     if (asked.length && !this.remote.atomic?.(ctx)) {
-      entriesOf = new Map(asked.map(({ change, sent }) => [keyOfChange(change), entriesOf.get(keyOfChange(change))!.filter((entry) => entry.change.version <= sent.change.version)]));
-      for (const { change } of asked) this.edited.set(keyOfChange(change), change.version);
+      entriesOf = new Map(asked.map(({ key, upTo }) => [key, upTo]));
+      for (const { key, latest: edit } of asked) this.edited.set(key, edit); // made since
       try {
-        await push(asked.map(({ sent }) => sent.change), true);
+        await push(asked.map(({ sent }) => sent), true);
       } catch (error) {
         if (!isAtomic(error)) throw error;
       }
@@ -1686,7 +1692,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           atomic = true;
         }
       }
-      if (atomic) await this.exclusive(() => this.write(() => [...sending.values()].forEach((entries) => this.dropEntries(entries, ctx)), ctx));
+      if (atomic) await this.exclusive(() => this.write(() => sending.forEach((entries) => this.dropEntries(entries, ctx)), ctx));
       entriesOf = earlier;
     }
     if (tooLarge) throw tooLarge;
@@ -1773,7 +1779,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     let next = applyChange(local, incoming, this.fieldLevel, this.conflict);
     const own = incoming.kind === "removed" ? this.unknownThere(entries) : undefined;
     // Field by field, an edit since would else bring back what that record had, among what this one has.
-    if (own && next === undefined && this.fieldLevel && (own.fieldVersions?.[TOMBSTONE_FIELD] ?? "") < incoming.version) next = incoming.record ? received(incoming) : null;
+    const mixes = own !== undefined && this.fieldLevel && (own.fieldVersions?.[TOMBSTONE_FIELD] ?? "") < incoming.version;
+    if (next === undefined && mixes) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
       if (this.retrying) {
         this.setAside(key, null); // what is here has overtaken it
