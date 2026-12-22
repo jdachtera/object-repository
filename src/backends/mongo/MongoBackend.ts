@@ -20,7 +20,7 @@ import type {
   PendingQueue,
   InsertMode
 } from "../../core/Backend.ts";
-import { parseTextQuery } from "../../expressions/textSearch.ts";
+import { parseTextQuery, textWords } from "../../expressions/textSearch.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, ValueNode, TextMode } from "../../core/QueryPlan.ts";
@@ -963,24 +963,35 @@ export class MongoBackend
    * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
    * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
    * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
-   * would match any of several words, and a phrase isn't stemmed. A `-` one excludes. `null` where it can't:
-   * no such index, a query with nothing to look for, a filter with a condition Mongo can't compute.
+   * would match any of several words, and a phrase isn't stemmed. With `match: "any"` they go as words. A `-`
+   * one excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
+   * several terms any of which may match (`$text` requires each phrase), a filter with a condition Mongo
+   * can't compute.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
-    if ((asked.match ?? "all") !== "all") return null;
+    const any = asked.match === "any";
+    if (!any && (asked.match ?? "all") !== "all") return null;
     const index = this.indexSpecs.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index) return null;
-    const parsed = parseTextQuery(query);
+    const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
     const { filter, residual } = this.split(plan.model, plan.where);
     if (residual) return null;
-    await this.ensureAll([plan.model]);
     const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
-    // `$text` matches any of several words; as phrases each is required, but a phrase matches as written
-    // (no stemming). So one word goes as a word, stemmed, and several as phrases.
-    const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
-    const required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
-    const search = [...required, ...parsed.exclude.map((term) => `-${phrase(term)}`)].join(" ");
+    let required: string[];
+    if (any && parsed.include.length > 1) {
+      const words = parsed.include.map(textWords);
+      if (words.some((sequence) => sequence.length > 1)) return null;
+      required = words.flat();
+    } else {
+      const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
+      required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
+    }
+    if (required.length === 0) return null;
+    await this.ensureAll([plan.model]);
+    // One word excludes itself (and its other forms, stemmed); as a phrase it would exclude every word it is part of.
+    const excluded = parsed.exclude.map((term) => (textWords(term).length === 1 ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
+    const search = [...required, ...excluded].join(" ");
     const score = { $meta: "textScore" };
     const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
     if (plan.paging.start) options.skip = plan.paging.start;

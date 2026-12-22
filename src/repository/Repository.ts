@@ -1,6 +1,6 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
-import type { IndexSpec, PatchOp } from "../core/Backend.ts";
+import type { IndexSpec, PatchOp, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
@@ -1692,10 +1692,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * A search of the declared `text` index `index` by the engine's own full-text search, under the plan's
    * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
    */
-  async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
+  async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
     if (!isTextSearching(this.backend)) return null;
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
-    const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx);
+    const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx, search);
     if (!hits) return null;
     const records = await this.hydrate(hits.map((hit) => hit.row));
     return records.map((record, i) => ({ record, score: hits[i]!.score }));

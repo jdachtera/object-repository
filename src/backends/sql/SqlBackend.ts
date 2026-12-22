@@ -1037,20 +1037,20 @@ export class SqlBackend
   }
 
   /**
-   * An FTS5 search (SQLite): every word and phrase required, `-` ones excluded, case- and accent-folded,
-   * best `bm25` first (its score negated, so higher is better), under the plan's filter.
+   * An FTS5 search (SQLite): every word and phrase required (or any of them), `-` ones excluded, case- and
+   * accent-folded, best `bm25` first (its score negated, so higher is better), under the plan's filter.
    */
-  private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string, asked: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null> {
     const table = `${plan.model}__fts_${index.name}`;
     const exists = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
     if (exists.length === 0) return null;
-    const parsed = parseTextQuery(query);
+    const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, this.dialect, cols);
     if (!where) return null;
     const phrase = (term: string) => `"${term.replace(/"/g, '""')}"`;
-    const match = `(${parsed.include.map(phrase).join(" AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
+    const match = `(${parsed.include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
     const q = (name: string) => this.dialect.column(name);
     const [t, f] = [q("__t"), q(table)];
     const sql = this.dialect.finalize(
@@ -1069,14 +1069,14 @@ export class SqlBackend
    * Search a declared `text` index with the engine's own full-text search (`TextSearchingBackend`):
    * under the plan's filter, best `ts_rank` first, ties by uuid, cut to the plan's page. `null` where it
    * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
-   * compile.
+   * compile, a `match` it doesn't know.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
-    if ((asked.match ?? "all") !== "all") return null;
+    if (!["all", "any"].includes(asked.match ?? "all")) return null;
     await this.ensure(plan.model);
     const index = this.indexes.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index || !this.schemas.has(plan.model)) return null;
-    if (this.dialect.name === "sqlite") return this.searchFts5(plan, index, query);
+    if (this.dialect.name === "sqlite") return this.searchFts5(plan, index, query, asked);
     const dialect = await this.alterDialect();
     const fullText = dialect.fullText;
     const cols = this.columnTypes(plan.model);
@@ -1085,12 +1085,16 @@ export class SqlBackend
     if (!where) return null;
     const columns = index.fields.map((field) => dialect.column(field.path));
     const config = index.language ?? "simple";
+    const { include, exclude } = parseTextQuery(query, asked);
+    const any = asked.match === "any" && include.length > 0;
+    if (any && !fullText.anyQuery) return null;
+    const [tsQuery, terms] = any ? [fullText.anyQuery!(config, include.length, exclude.length), [...include, ...exclude]] : [undefined, [query]];
     const sql = dialect.finalize(
-      `SELECT *, ${fullText.rank(columns, config)} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${fullText.match(columns, config)}` +
+      `SELECT *, ${fullText.rank(columns, config, tsQuery)} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${fullText.match(columns, config, tsQuery)}` +
         ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
         this.pagingClause(plan)
     );
-    const rows = await this.exec.run(sql, coerce([query, ...where.params, query]));
+    const rows = await this.exec.run(sql, coerce([...terms, ...where.params, ...terms]));
     return rows.map((raw) => {
       const { __score: score, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };

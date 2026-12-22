@@ -101,10 +101,15 @@ the pass over the matching records. IndexedDB reads whole records either way, so
 parsing.
 
 **Words.** With the engine's own text search unavailable, `search(…, { index })` asks the store for records
-holding every word of the query instead of reading all of them. Matching is by whole word, as in an
-engine's text index, where the search without `portable` matches parts of words. It helps on MySQL, and
+holding the words of the query instead of reading all of them. Matching is by whole word, as in an
+engine's text index, where the search without `portable` matches parts of words. A query of exclusions
+alone (`-draft`) has no word to ask for and reads them all. It helps on MySQL, and
 on IndexedDB, where a multi-entry index serves it. Text without spaces between words (Chinese, Japanese,
 Thai) is not split, so leave `portable` out there.
+
+While a field is being renamed (its compatibility window is open), an older build writes only the old name.
+Neither the engine's index nor a copy of the new one is used then: `search` and `nearest` read the field that
+holds the value.
 
 ### Writes
 
@@ -115,6 +120,32 @@ part of `meta`), needs the stored value, so it takes the checked read-and-compar
 A writer that doesn't know the index leaves the copy as it was: an older build during a rolling deploy, a
 client without the declaration, raw SQL. A stale compact copy can cost a hit, never give a wrong score. A
 stale word list can hide a record from a word just added to it. Hence the second pass below.
+
+## Text and vectors together
+
+Word search finds names, codes and rare terms that an embedding blurs; vector search finds what is said in
+other words. Run both for the same question and merge them by rank:
+
+```ts
+import { mergeRanked } from "object-repository";
+
+const [byText, byVector] = await Promise.all([
+  chunks.all().search(question, { fields: ["content"], index: "content_text", match: "any", limit: 50 }),
+  chunks.all().nearest("embedding", questionVector, { limit: 50 })
+]);
+const best = mergeRanked([byText, byVector], { limit: 10 }); // [{ record, score }, …]
+```
+
+`match: "any"` is what a typed question needs: `search` otherwise requires every word, and no text holds all of
+"How do I reset my password?". A record holding any word or phrase matches, an excluded one still
+excludes, and the best come first. In the portable search a word weighs by how rare it is among the matching
+records, so "how" and "my" count for little. Postgres, Mongo and SQLite rank with their own score, of which
+only SQLite's weighs rarity: declare the index's `language` on the other two, so that stop words are left out
+and words are stemmed. On Mongo, a query with a phrase beside other terms runs portably.
+
+`mergeRanked` gives a record `1 / (60 + place)` for each list it is in and sums them (reciprocal rank
+fusion). The two scores themselves don't compare, so they are not used. Pass longer lists than you need: a
+record that is tenth in both can beat one that is first in one.
 
 ## Backfill, as part of a migration
 
@@ -188,7 +219,6 @@ NOT EXISTS vector`; if the server refuses, the model works without it and, unles
 
 - Cluster numbers next to the compact copy, which would let any engine skip most records through an
   ordinary index. This is the step that takes portable search past a few hundred thousand records.
-- Combined text and vector ranking. Until then: run both and merge by rank.
 - Native search on Mongo (Vector Search), SQLite (sqlite-vec) and D1 (Vectorize).
 - `nearest()` in one request over a remote backend. Today the client pages through the compact copies.
 - A binary stored form.
