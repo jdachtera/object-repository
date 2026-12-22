@@ -231,6 +231,57 @@ onEveryEngine(engines, "a push whose changes hand a unique value on is stored wh
 }, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
 
 for (const mode of MODES) {
+  onEveryEngine(engines, `a partition's clients get the removals a build up to 3.0.0-rc.9 logged without theirs [${mode}]`, async (store) => {
+    const answers: unknown[] = [];
+    // That build gave `of` the tombstone alone: null for one app, "undefined" for one that makes a text of it.
+    for (const [at, none] of [null, "undefined"].entries()) {
+      const changelogModel = `sb_changes_${at}`;
+      const server = (project: string | null) => {
+        const of = (change: SyncChange) => (change.record!.tag as string | undefined) ?? none;
+        return serve(mode, { store, model, target: { changelogModel, partition: { of, scope: () => project } } });
+      };
+      const all = open(server(null).remote, "all", mode, { model });
+      const red = open(server("red").remote, "red", mode, { model });
+      const tags = { again: "red", b: "blue", none: undefined, r: "red" };
+      for (const [uuid, tag] of Object.entries(tags)) await all.notes.create({ uuid, title: "t", ...(tag ? { tag } : {}) });
+      await settle([all, red], 1);
+      for (const uuid of Object.keys(tags)) await all.remove(uuid);
+      await all.sync();
+      await all.notes.create({ uuid: "again", title: "again", tag: "red" });
+      await all.sync();
+      const log = await store.query(plan(changelogModel), ctx);
+      for (const row of log) if (row.kind === "removed") store.save(changelogModel, { ...row, part: none }, ctx);
+      store.remove(changelogModel, { uuid: "-1" }, ctx); // nor did it note anything of its own there
+      await store.persist(ctx);
+      await red.sync();
+      const uuids = async (rows: Promise<JsonObject[]>) => (await rows).map((row) => row.uuid);
+      const kept = await uuids(red.rows());
+
+      const later = open(server("red").remote, "red", mode, { model, local: red.local });
+      const fresh = open(server("red").remote, "fresh", mode, { model });
+      await settle([later, fresh], 1);
+      expect([kept, await uuids(later.rows()), await uuids(fresh.rows())]).toEqual([["again", "r"], ["again"], ["again"]]);
+      // No one else is told of them.
+      const told = async (project: string) => [...new Set((await server(project).target.pull("0", ctx)).changes.map((change) => change.uuid))].sort();
+      expect([await told("red"), await told("blue")]).toEqual([["again", "r"], ["b"]]);
+      // Once each has its own, a start looks for no more than those logged since.
+      const reads = async (): Promise<number> => {
+        const { query } = store;
+        let count = 0;
+        store.query = (...args) => (count++, query.apply(store, args));
+        await told("red");
+        store.query = query;
+        return count;
+      };
+      const before = await reads();
+      await all.remove("again");
+      await all.sync();
+      expect(await reads()).toBe(before);
+      answers.push((await store.query({ ...plan(changelogModel), order: [{ property: "seq", descending: false }] }, ctx)).map((row) => [row.srcUuid, row.kind, row.part ?? null]));
+    }
+    return answers;
+  });
+
   onEveryEngine(engines, `a push that is all or nothing and doesn't fit such a key is refused, and its client goes on [${mode}]`, async (store) => {
     const { options, titles } = await withHeads(store);
     const { remote, target } = serve(mode, { store, model, target: { ...options, atomic: () => true } });

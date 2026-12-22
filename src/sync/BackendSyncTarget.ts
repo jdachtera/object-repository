@@ -14,7 +14,7 @@ import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
-import { all, and, endsWith, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
+import { all, and, endsWith, eq, gt, inList, isNotNull, isNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
@@ -143,7 +143,8 @@ interface Cursor {
 /**
  * The uuid of the log's own row, which is no change: it says which removals may be gone from the log
  * (`forgetRemovals`), those numbered up to `n` as a `seq` of `-1 - n` and those up to a version as its
- * `version`. The number is below zero, so no pull and no build of before it takes the row for a change.
+ * `version`, and up to which number removals have their partition (`placeRemovals`) as its `record`. The number is
+ * below zero, so no pull and no build of before it takes the row for a change.
  */
 const FORGOTTEN = "-1";
 
@@ -273,10 +274,58 @@ export class BackendSyncTarget implements SyncTarget {
         const top = await this.changes.all().sort("seq", true).page({ limit: 1 });
         const row = top.items[0] as ChangeRow | undefined;
         this.sequence = this.orm.sequence(this.sequenceName, { start: Math.max(0, row?.seq ?? 0, (await this.forgotten()).upTo) + 1 });
+        if (this.partition && row && row.seq > 0) await this.placeRemovals(row.seq);
       })();
       this.ready.catch(() => (this.ready = null));
     }
     return this.ready;
+  }
+
+  /**
+   * Up to 3.0.0-rc.9 `partition.of` was given a removal without the record it removes, and had no partition to name, or
+   * one that nobody pulls: those who hold the record never heard of it. Each such removal gets the partition its record was
+   * last saved in, which is how they got that. (Letting them through to every partition instead would tell each of all the
+   * others' removed uuids, and again with every session.) A client hears of them when it next pulls from the beginning.
+   *
+   * The log's own row says up to which number (at most `top`) they were looked at. From there on only those without a
+   * partition are: a server of that build may still run beside this one.
+   */
+  private async placeRemovals(top: number): Promise<void> {
+    const [own] = (await this.changes.all().filter(eq("uuid", FORGOTTEN)).list()) as unknown as ChangeRow[];
+    const placed = own?.record?.placed as number | undefined;
+    const read = async (where: ReturnType<typeof and>, end?: number): Promise<ChangeRow[]> => {
+      const project = ["uuid", "seq", "srcModel", "srcUuid", "part"];
+      const paging = { start: 0, ...(end === undefined ? {} : { end }) };
+      const plan = { model: this.changelogModel, where: where.serialize(), order: [{ property: "seq", descending: false }], paging, project };
+      return (await this.backend.query(plan, SYSTEM_CONTEXT)) as unknown as ChangeRow[];
+    };
+    for (let after = placed ?? 0; ; ) {
+      const later = and(eq("kind", "removed"), gt("seq", after));
+      const removals = await read(placed === undefined ? later : and(later, isNull("part")), LATEST_BATCH);
+      const saves = new Map<string, ChangeRow[]>();
+      for (const [model, named] of batches(removals.map(({ srcModel, srcUuid }) => ({ model: srcModel, uuid: srcUuid })), null)) {
+        for (const save of await read(and(named, eq("kind", "saved")))) saves.set(`${model}\u0000${save.srcUuid}`, [...(saves.get(`${model}\u0000${save.srcUuid}`) ?? []), save]);
+      }
+      const byPart = new Map<string, string[]>();
+      for (const { uuid, seq, srcModel, srcUuid, part } of removals) {
+        const was = saves.get(`${srcModel}\u0000${srcUuid}`)?.filter((save) => save.seq < seq).pop()?.part ?? null;
+        if (was !== null && was !== (part ?? null)) byPart.set(was, [...(byPart.get(was) ?? []), uuid]);
+      }
+      for (const [part, uuids] of byPart) await this.changes.patchWhere(inList("uuid", uuids), { part } as never);
+      const done = removals.length < LATEST_BATCH;
+      if (removals.length) after = removals[removals.length - 1]!.seq;
+      if (done && placed === undefined) after = Math.max(after, top);
+      if (after > (placed ?? 0)) await this.noteOwn({ record: { placed: after } });
+      if (done) return;
+    }
+  }
+
+  /** Set fields of the log's own row (`FORGOTTEN`), where `where` holds of it. */
+  private async noteOwn(values: Partial<ChangeRow>, where?: ReturnType<typeof lt>): Promise<void> {
+    const row = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
+    await this.changes.create(row as never, { onConflict: "ignore" });
+    const own = eq("uuid", FORGOTTEN);
+    await this.changes.patchWhere(where ? and(own, where) : own, values as never);
   }
 
   async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
@@ -890,10 +939,8 @@ export class BackendSyncTarget implements SyncTarget {
     if (!old.length) return 0;
     // Told first: a client that finds the removal gone must find this, whenever it asks, and so must a push. The
     // version before the number, which says that both are there.
-    const note = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
-    await this.changes.create(note as never, { onConflict: "ignore" });
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), lt("version", version)), { version } as never);
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - upTo)), { seq: -1 - upTo } as never);
+    await this.noteOwn({ version }, lt("version", version));
+    await this.noteOwn({ seq: -1 - upTo }, gt("seq", -1 - upTo));
     return this.drop(old, () => true);
   }
 
