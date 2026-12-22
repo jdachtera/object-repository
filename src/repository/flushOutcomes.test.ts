@@ -12,6 +12,9 @@ import { inc } from "./patch.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { BackendAdapter } from "../transport/BackendAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { RemoteBackend } from "../transport/RemoteBackend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
@@ -379,6 +382,69 @@ describe("a write that a layer refuses as it is queued", () => {
     });
     await expect(outcome).rejects.toThrow("stays"); // the hook runs at the commit, which fails whole
     expect(await stored()).toEqual(["a"]);
+  });
+});
+
+/** Several managers over one backend, whose writes meet on its queue: a flush of one stores those of all. */
+describe("several managers over one backend", () => {
+  onEveryEngine(engines, "are each told what became of their writes, whoever flushed them", async (backend) => {
+    const one = await open(backend);
+    const two = await openOver(backend);
+    const three = await openOver(new HooksBackend(backend, {})); // a layer of its own, over the same queue
+    const steps: unknown[] = [];
+    const step = async (...calls: Promise<unknown>[]) => void steps.push([await told(...calls), await one.stored()]);
+    one.save("a");
+    two.save("x", "taken");
+    three.save("b");
+    await step(two.items.persist());
+    const served = await one.items.get("a");
+    await step(one.items.persist()); // of "a", which went down with "x"
+    await step(one.items.persist());
+    await step(three.items.create({ uuid: "c", key: "c" }), three.items.persist());
+    // Stored for them by another's: nothing is left to do.
+    one.save("a");
+    three.save("b");
+    await step(two.items.persist());
+    await step(one.items.persist(), three.items.persist());
+    // While the flush that carries them is under way, a removal too.
+    one.items.remove((await one.items.get("a"))!);
+    three.save("d");
+    two.save("x", "taken");
+    await step(two.items.persist(), one.items.persist(), three.items.persist());
+    one.items.remove((await one.items.get("a"))!);
+    three.save("d");
+    await step(two.items.persist(), one.items.persist(), three.items.persist());
+    // A write that is stored at once, and a transaction, carry nobody's.
+    one.save("e");
+    await step(two.items.create({ uuid: "y", key: "taken" }), three.orm.transaction(async () => three.save("z", "taken")));
+    await step(one.items.persist(), two.items.persist(), three.items.persist());
+    expect(served).toBeNull();
+    expect(steps).toEqual([
+      [["refused"], ["0", "1"]],
+      [["refused"], ["0", "1"]],
+      [["ok"], ["0", "1"]],
+      [["ok", "refused"], ["0", "1", "c"]],
+      [["ok"], ["0", "1", "a", "b", "c"]],
+      [["ok", "ok"], ["0", "1", "a", "b", "c"]],
+      [["refused", "refused", "refused"], ["0", "1", "a", "b", "c"]],
+      [["ok", "ok", "ok"], ["0", "1", "b", "c", "d"]],
+      [["refused", "refused"], ["0", "1", "b", "c", "d"]],
+      [["ok", "ok", "ok"], ["0", "1", "b", "c", "d", "e"]]
+    ]);
+    return steps;
+  });
+
+  onEveryEngine(engines, "take no part in what a client of the server stores, nor is it lost to a client's refused write", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    const client = await openOver(new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend, models: null })), backend.capabilities));
+    save("a");
+    client.save("x", "taken");
+    const refused = await told(client.items.persist(), client.items.upsert(eq("uuid", "y"), { set: { key: "taken" } }));
+    client.save("b");
+    const stands = [await told(client.items.persist()), await stored()];
+    const out = { refused, stands, own: await told(items.persist()), stored: await stored() };
+    expect(out).toEqual({ refused: ["refused", "refused"], stands: [["ok"], ["0", "1", "b"]], own: ["ok"], stored: ["0", "1", "a", "b"] });
+    return out;
   });
 });
 

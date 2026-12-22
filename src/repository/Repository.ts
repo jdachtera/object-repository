@@ -233,7 +233,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.ctx = ctx;
     this.txState = txGuard?.state ?? { mode: "none" };
     this.scoped = txGuard?.scoped ?? false;
-    this.pending = txGuard?.pending ?? new PendingWrites();
+    this.pending = txGuard?.pending ?? new PendingWrites(backend);
     this.holder = {
       model: modelName,
       scoped: this.scoped,
@@ -784,6 +784,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * one manager take turns, and neither what is queued while one waits nor another call's refusal concerns it. Callers that
    * leave writes queued across an `await` share that first `persist()`, though: give each its own `orm.transaction()`,
    * and its writes stand or fall by themselves.
+   * (So do two managers over one backend: a `persist()` of either stores the writes of both, and if it is refused, both
+   * are told, each by its own.)
    *
    * Inside a transaction on a write-batching backend (no interactive transactions: in-memory, IndexedDB,
    * SQLite, Mongo), `persist()` on the transaction's own repositories (`tx.repository(…)`) writes
@@ -794,7 +796,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const target = this.writeTarget();
     const batch = target.pending.claim(target.backend);
     batch.refused ??= target.pending.takeRefused();
-    await target.pending.exclusive(() => (batch.outcome ??= this.flushBatch(batch, target)));
+    await target.pending.exclusive(() => {
+      batch.refused ??= target.pending.takeRefused(); // (of a flush that was under way, `PendingWrites.carry`)
+      return (batch.outcome ??= this.flushBatch(batch, target));
+    });
     return this;
   }
 

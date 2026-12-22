@@ -24,6 +24,8 @@ import { applyPatch } from "../repository/patch.ts";
 import { registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
+import { flushAlone } from "../backends/util/flushAlone.ts";
+import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.ts";
@@ -339,19 +341,14 @@ export class BackendAdapter implements TransportAdapter {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
           }
-          try {
+          const queue = () => {
             for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
             for (const change of removes) {
               const { where, unmet } = conditionOf(change) ?? {};
               this.backend.remove(change.model, change.record, ctx, where, unmet);
             }
-          } catch (error) {
-            // A save refused part-way (a PolicyBackend checks each as it is queued) leaves the ones before
-            // it queued — the next request's persist would write them under its own context.
-            this.backend.discardPending?.();
-            throw error;
-          }
-          const { saved, removed } = await this.backend.persist(ctx);
+          };
+          const { saved, removed } = await flushAlone(this.backend, queue, ctx);
           return ok({ saved, removed: removed.map(({ model, record }) => ({ model, record: { uuid: record.uuid } })) });
         }
         case "patchMany": {
@@ -531,11 +528,10 @@ export class BackendAdapter implements TransportAdapter {
       if (conflict) throw conflict;
       const change = this.models ? this.checkSave({ model, record: insert, insert: "fail" }, ctx) : { model, record: insert, insert: "fail" as const };
       try {
-        backend.save(model, change.record, ctx, undefined, "fail");
-        const result = await backend.persist(ctx);
+        const result = await flushAlone(backend, () => backend.save(model, change.record, ctx, undefined, "fail"), ctx);
         return { count: result.saved.length, saved: result.saved };
       } catch (error) {
-        backend.discardPending?.();
+        forgetFlush(error);
         if (!(error instanceof UniqueConstraintError)) throw error;
         conflict = error;
       }
