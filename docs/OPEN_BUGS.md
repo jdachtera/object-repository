@@ -5,8 +5,8 @@ Every entry was reproduced by a second, independent probe on the engines it name
 
 | | Bugs | Gaps |
 | --- | --- | --- |
-| critical | 4 | 0 |
-| high | 10 | 1 |
+| critical | 2 | 0 |
+| high | 8 | 1 |
 | medium | 16 | 6 |
 | low | 12 | 6 |
 
@@ -21,22 +21,6 @@ critical: data loss, wrong results without a warning, or a read-rule leak. high:
 Index over title and meta.note, portable. Load a record, set r.meta.note = 'second', save, persist. The baseline shares the meta object with the instance, so meta doesn't count as changed. Without portable, nothing is dirty, the whole record is written and the edit is kept. With portable, only __words_x differs, so only that column is written: the edit is lost while the word list already holds the new text. The same aliasing loses in-place edits WITHOUT portable whenever another field changes in the same save (also when timestamps stamp updatedAt), which is older than PR #41.
 
 **Fix:** S/M: don't share non-primitive values between baseline and instance (structuredClone object and array values in setBaseline or on decode). That fixes both halves.
-
-### Field-level sync drops one of two concurrent edits on every third or newly set-up device
-
-`access-field-sync-third-device-loses-edit` (also `writes-1`), bug. src/sync/SyncBackend.ts:592-601 (pullPage), 939-976 (applyIncoming)
-
-Phone edits the title and laptop edits the body of one record offline, and both sync. A tablet that was away, or a device set up later, pulls both changes in one page. Each change is merged with the record as it stood before the page, so the second merge overwrites the first. The cursor has moved on, so the loss is permanent. The tablet's next title edit then pushes the old title to everyone. This is the documented client setup (docs/sync.md uses fieldLevel: true). The same code breaks plain sync with two hub processes over one store: the client ends on the LOWER version, although docs/sync.md says it ends on the higher one. The bug predates PRs #41 and #44 (commit 4ae3f78).
-
-**Fix:** In pullPage, put the record applyIncoming stored back into localByKey, so a page's later change of a record is merged into the result of its earlier ones. About 10 lines, S. I tried it: all four devices are equal, the two-hub client ends on "later", and divergence falls from 70/120 to 5/120. The remaining 5 are access-cleared-field-returns. All my prototype changes to SyncBackend.ts are in protofix.py. With them applied, the existing src/sync suite passes 118 of 119; the one failure is a side effect of my crude key change for access-based-mode-sqlite.
-
-### Field-level sync: undoing a delete, or recreating a record under the same uuid, loses the record (PR #44 bug 2)
-
-`access-recreate-after-remove-lost`, bug. src/sync/SyncBackend.ts:377-390 (remove keeps the cached field versions), 332-341 (stamp), 965-971 (a pulled tombstone keeps them too)
-
-Ordinary: an "Undo" after a delete, or records with fixed ids (settings, one per day, a tag by name). The new save has no dirty list and finds the old cached field versions, so no version moves. The record is pushed with a version below its own tombstone. If remove and recreate happen before a sync, the record vanishes everywhere, including on the device that made it. If a sync lies between, or the recreate is on another device, the replicas stay different for good. Plain and based mode do NOT have this bug.
-
-**Fix:** On a local remove and on a received tombstone, set the record's cached field versions to {} (remembered in `unflushed` for rollback), and let stamp() treat an empty map as an insert that versions every field. S. Tried in the prototype: all cases replicate.
 
 ### create() over a SyncBackend overwrites an existing record, and onConflict: "ignore" reports inserted: true
 
@@ -95,22 +79,6 @@ A portable index exists. A later migration runs m.transform over body or embeddi
 A device holds 60 new records with a 1,536-dimension vector (19 kB each). SyncBackend sends up to 500 changes in one request, the server refuses the body, and every later reconcile sends the same request again. The outbox never drains, in any sync mode. The example in docs/deployment.md also sets maxBodyBytes to 1 MiB.
 
 **Fix:** Cut push chunks by bytes as well as by count (for example at most 500 changes or about 512 kB), and on PAYLOAD_TOO_LARGE halve the chunk and try again, down to one change. S.
-
-### Field-level sync: one edit refused as VERSION_AHEAD blocks that record for good and gets later edits of other records refused too (PR #44 bug 3, worse than stated)
-
-`access-version-ahead-never-resent`, bug. src/sync/SyncBackend.ts:895-909 (adoptRejected), 361-369 (stampWaiting moves the clock to the stored future stamp)
-
-A device clock runs more than five minutes fast for one edit and is then corrected: uncommon, but it happens on phones and in VMs. The refused edit goes to an in-memory waiting list, and its outbox entry is deleted. Another persist() does NOT send it successfully. The save has no dirty list, so the future stamp is kept, and reading it moves the clock ahead again. The edit is refused again, and so are later edits of other records and new records. Those were never pushed in the probe, and the outbox is empty. docs/sync.md says such an edit "is pushed again under a new stamp". Plain and based mode do that correctly.
-
-**Fix:** In adoptRejected (field-level), give a new stamp only to the fields whose stamp lies in the future, and queue the record and its outbox entry straight away instead of going through save(). After the clock reset, move the clock past the stamps that are kept. S. The prototype does all but the last part: both sides end equal after one refusal and nothing spreads. In the restart case the prototype still lost the edit, because everything happened within one millisecond and it lacks that last step.
-
-### Field-level sync: saving a record under an existing uuid without having loaded it changes only this device (PR #44 bug 1)
-
-`access-blind-save-not-replicated`, bug. src/sync/SyncBackend.ts:334-341 (no dirty list is read as "nothing changed"); src/repository/Repository.ts:2993-3003 (no baseline and no change both give undefined)
-
-Ordinary: after a page load, an import or API response is saved with save(createInstance({uuid, ...})), or a settings record with a fixed id is written at start. This device shows the new values, no field version moves, and the other devices keep the old ones for good, without any error. If the record was already pulled in the same session, the repository has a baseline and the save does replicate. Plain and based mode do NOT have this bug.
-
-**Fix:** In field-level mode, hold a save without a dirty list until persist (the existing `unstamped` list), read the stored record, and version the fields that differ. S to M. Tried in the prototype: both sides BLIND.
 
 ### Based mode does not work with SQLite or Postgres as the local store
 
