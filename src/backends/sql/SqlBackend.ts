@@ -1196,6 +1196,13 @@ export class SqlBackend
     this.provisioned.delete(op.model);
 
     const fields = this.schemas.get(op.model);
+    /** Leave out what is declared over `field`, which has no column until a later step adds it; whether anything was. */
+    const withoutIndexesOver = (field: string): boolean => {
+      const indexes = this.indexes.get(op.model) ?? [];
+      const over = (index: IndexSpec) => [...index.fields.map(({ path }) => path), ...fieldPathsOf(index.where)].some((path) => path.split(".")[0] === field);
+      this.indexes.set(op.model, indexes.filter((index) => !over(index)));
+      return indexes.some(over);
+    };
     switch (op.kind) {
       case "createModel": {
         // `CREATE TABLE IF NOT EXISTS` may have been a no-op on an existing table: keep the columns
@@ -1216,15 +1223,16 @@ export class SqlBackend
         }
         break;
       case "dropField":
-        if (fields) this.schemas.set(op.model, fields.filter((field) => field.name !== op.field));
-        break;
+        // (Built meanwhile, an index over it would be over the overflow's values, and stay so under the declared one's name.)
+        if (!fields) break;
+        this.schemas.set(op.model, fields.filter((field) => field.name !== op.field));
+        return withoutIndexesOver(op.field);
       case "renameField":
         // An application that has defined the model declares the new name already, and maybe another field under the
         // old one, which has no column until a later step adds it: nor can what is declared over it be built yet.
         if (fields?.some((field) => field.name === op.to)) {
           this.schemas.set(op.model, fields.filter((field) => field.name !== op.from));
-          const over = (index: IndexSpec) => [...index.fields.map((field) => field.path), ...fieldPathsOf(index.where)].some((path) => path.split(".")[0] === op.from);
-          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !over(index)));
+          withoutIndexesOver(op.from);
           return true;
         }
         if (fields) {

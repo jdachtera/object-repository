@@ -674,6 +674,39 @@ describe("migrations", () => {
     };
   });
 
+  onEveryEngine(engines, "leave the process that ran them with the unique index it declares, though they added a plain one", async (backend) => {
+    const { orm, items } = await start(backend, { ...fields, email: text({ unique: true }) });
+    await orm.migrate([
+      { name: "0001", up: (m) => m.addIndex(MODEL, { name: "email", fields: ["email"] }) },
+      { name: "0002", transforms: { count: (row) => ({ ...row, n: Number(row.n ?? 0) + 1 }) }, up: (m) => m.transform(MODEL, "count", ["n"]) }
+    ]);
+    return [await outcome(items.create({ uuid: "a", email: "x" })), await outcome(items.create({ uuid: "b", email: "x" }))];
+  });
+
+  // What isn't a column is a value in JSON to a SQL store: an index over the field that isn't there meanwhile was
+  // built over that, under the declared one's name, and stayed.
+  const again: Record<string, { index: IndexDecl; up: Array<(m: MigrationBuilder) => void> }> = {
+    "in one migration": { index: { name: "key", fields: ["n"], unique: true }, up: [(m) => (m.dropField(MODEL, "n"), m.addField(MODEL, "n", "text"))] },
+    "in two, a pass over the records in between": {
+      index: { name: "key", fields: ["org", "n"], unique: true },
+      up: [(m) => m.dropField(MODEL, "n"), (m) => m.transform(MODEL, "touch", ["org"]), (m) => m.addField(MODEL, "n", "text")]
+    },
+    "where a partial index asks for it": { index: { name: "key", fields: ["email"], unique: true, where: eq("n", "9") }, up: [(m) => (m.dropField(MODEL, "n"), m.addField(MODEL, "n", "text"))] }
+  };
+  for (const [name, { index, up }] of Object.entries(again)) {
+    onEveryEngine(engines, `drop a field and add it again with its unique index in force: ${name}`, async (backend) => {
+      await seed((await start(backend, fields)).items);
+      const changed = { ...fields, n: text() } as unknown as typeof fields;
+      const { orm, items } = await start(backend, changed, [index]);
+      const transforms = { touch: (row: JsonObject) => ({ ...row, org: "touched" }) };
+      const { applied } = await orm.migrate(up.map((step, i) => ({ name: `000${i}`, transforms, up: step })), { applyContracts: true });
+      const row = (uuid: string) => ({ uuid, email: "x", org: "o", n: "9" }) as never;
+      const twice = [await outcome(items.create(row("a"))), await outcome(items.create(row("b")))];
+      const next = await start(backend, changed, [index]);
+      return { applied, twice, ready: next.ready, reported: next.reported.map(String), last: await outcome(next.items.create(row("c"))) };
+    }, 120_000, { "Postgres (pg-mem)": "an index of its over a dropped column stays behind" });
+  }
+
   onEveryEngine(engines, "leave a plain index as it is while a gated one still owes the unique one", async (backend) => {
     const old = await start(backend, { ...fields, email: text({ index: true }) });
     await seed(old.items);
