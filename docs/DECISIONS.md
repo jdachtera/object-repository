@@ -47,6 +47,21 @@ filter down to the store, which judges it in one step with the removal.
 - On a Mongo without transactions, two callers that remove the same records at the same moment may both count
   them.
 
+## 2c. Whose writes a flush carries
+
+A manager has one write queue, and each call that flushes it answers for writes of its own. `persist()` stores what
+was queued when it was called: not what is queued while an earlier flush is still running, which waits for the
+`persist()` it was queued for. A write that is stored at once (`create`, `upsert`, `removeWhere`, `restore`, a `patch`
+where the backend has none of its own) goes by itself. What was queued before it goes ahead in a flush of its
+own; if that is refused, the next `persist()` fails with it, as it would have without the other call in between.
+
+- Reason: one flush for all told each caller of the others' conflicts, or of none: a `persist()` resolved though its
+  records had gone down with somebody else's `create()`.
+- For users: a write belongs to the first `persist()` after it. Requests that share a manager and leave writes queued
+  across an `await` share that `persist()` too; `orm.transaction()` keeps each one's apart. `save(a)` and then a
+  `create(b)` that is refused stores `a`: use `queueCreate` for two records that only make sense together. A backend
+  from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
+
 ## 3. Caches over a shared database
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping

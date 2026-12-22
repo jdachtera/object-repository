@@ -328,6 +328,7 @@ const { inserted } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "
 counters.queueCreate({ uuid: "c2" });  // batched with other writes until persist()
 ```
 
+`create` stores its record by itself: another call's writes neither fail with it nor fail it.
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
 `MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
