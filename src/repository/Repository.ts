@@ -751,9 +751,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): Promise<{ inserted: boolean; instance: InferModel<P> }> {
     this.assertImmediateWriteAllowed("create()");
     if (this.batching()) return this.createInTransaction(data, options?.onConflict ?? "fail");
+    this.assertInsertOnly();
+    const instance = this.buildInstance(data as Record_); // now: the caller may go on with the object it gave
     // Queued only once the flushes before it are done: two creates of one uuid at once each have their own outcome.
-    const { queued: instance, result } = await this.flushOwn(() => this.queueCreate(data, options));
-    return { inserted: this.carried(result, instance), instance };
+    const { result } = await this.flushOwn(() => this.enqueueSave(instance, new Set(), options?.onConflict ?? "fail"));
+    return { inserted: this.carried(result, instance as InferModel<P>), instance: instance as InferModel<P> };
+  }
+
+  private assertInsertOnly(): void {
+    if (this.backend.capabilities.insertOnly) return;
+    throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
   }
 
   /** Whether `result` stored `instance`; if not, it never reached the store and leaves the identity map. */
@@ -766,9 +773,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** Queue an insert-only write for the next `persist()` (see `create`); returns the new instance. */
   queueCreate(data: Partial<InferModel<P>> = {}, options?: { onConflict?: InsertMode }): InferModel<P> {
-    if (!this.backend.capabilities.insertOnly) {
-      throw new Error(`create() needs a backend with insert-only writes; this backend would overwrite on conflict.`);
-    }
+    this.assertInsertOnly();
     const instance = this.createInstance(data);
     this.enqueueSave(instance as Record_, new Set(), options?.onConflict ?? "fail");
     return instance;
@@ -3174,9 +3179,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const baseline = this.cache.getBaseline(uuid);
     const dirty = baseline && this.changedFields(uuid, baseline, record);
     if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
+    // An insert is of the whole record: the one the baseline is of is gone.
+    const changed = insert ? undefined : (dirty ?? undefined);
     // Its instance is dropped from the identity map again if its flush fails.
-    target.pending.add(this.holder, uuid, { record: copyStored(record), dirty: dirty ?? undefined, insert, baseline });
-    target.backend.save(this.modelName, record, this.ctx, dirty ?? undefined, insert);
+    target.pending.add(this.holder, uuid, { record: copyStored(record), dirty: changed, insert, baseline });
+    target.backend.save(this.modelName, record, this.ctx, changed, insert);
   }
 
   /**
