@@ -223,7 +223,10 @@ Withheld by the version gate (1):
 - `addIndex` where an index of that name is already there: the same one is left as it is, and a unique one takes
   the place of a plain one. Any other fails the run with `IndexConflictError` (`INDEX_CONFLICT`), since a
   store keeps one index a name: write a `dropIndex` before it. The step is passed over where a later one of the
-  run drops the index, as on a new database, which `define()` has given the last definition already.
+  run drops or replaces the index (on SQL also where one drops or renames a field it is over), as on a new database,
+  which `define()` has given the last definition already.
+- `createModel` on a table that is there, as on such a new database, adds the columns it lacks: later steps may rename
+  or drop them. (Not with `ensureSchema: false`.)
 - A unique index the model also declares at `define()` waits for that contract: on a manager with
   `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, and so do the
   runs and rollbacks that meanwhile rewrite the model, so an older build still running isn't refused writes

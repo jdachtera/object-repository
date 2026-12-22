@@ -1,0 +1,122 @@
+/**
+ * A new database whose models are defined before its migrations run: `define()` makes the table as it is in the end,
+ * and the whole history then goes over it, steps included that made what later ones changed. It has to come out as
+ * the database that got each migration in its time. On a table an index goes with its column and is renamed with it,
+ * so a history says nothing of it there.
+ */
+import { describe, expect, it } from "vitest";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
+import { integer, text } from "../properties/factories.js";
+import { isNotNull } from "../expressions/index.js";
+import type { Backend } from "../core/Backend.js";
+import type { SqlBackend } from "../backends/sql/SqlBackend.js";
+import type { PropertyMap } from "../properties/infer.js";
+import type { Migration } from "./types.js";
+import { onEveryEngine, useEngines, withD1 } from "../testing/engines.testutil.js";
+import { restarted } from "../testing/migrationScenarios.testutil.js";
+
+const MODEL = "newdb_users";
+const engines = useEngines("newdb_");
+withD1(engines);
+
+/** A process of the application's build that starts now: what it declares, and what its start reported. */
+async function start(backend: Backend, properties: PropertyMap, indexes: IndexDecl[] = []) {
+  const reported: string[] = [];
+  const orm = new RepositoryManager({ backend: restarted(backend), onProvisionError: (_model, error) => reported.push((error as Error).message) });
+  const users = orm.define({ name: MODEL, properties, indexes }) as any;
+  await orm.ready().catch(() => {});
+  return { orm, users, reported };
+}
+const stored = (write: Promise<unknown>) => write.then(() => "stored", (error: Error) => error.name);
+const columns = async (backend: Backend) => (await (backend as SqlBackend).liveFieldSpecs(MODEL)).map(({ name }) => name).sort();
+
+/** A test on each engine that keeps its records in tables; `run` gets a new database. */
+function onEachTable(title: string, run: (backend: Backend) => Promise<void>): void {
+  for (const engine of engines.list) {
+    if (!["SQLite", "D1", "Postgres", "MySQL"].includes(engine.name)) continue;
+    it(`${title} [${engine.name}]`, async (context) => {
+      await engines.exclusive(engine.name, async () => {
+        const backend = await engine.open();
+        if (!backend) return context.skip();
+        await run(backend);
+      });
+    });
+  }
+}
+
+const created: Migration = { name: "0001_users", up: (m) => m.createModel(MODEL, [{ name: "email", type: "text" }, { name: "n", type: "integer" }]) };
+
+describe("a new database whose models are defined before the migrations run", () => {
+  onEachTable("an index over a field that a later migration renames is the one declared", async (backend) => {
+    const history: Migration[] = [
+      created,
+      { name: "0002_index", up: (m) => (m.addIndex(MODEL, { name: "login", fields: ["email"], unique: true }), m.addIndex(MODEL, { name: "words", fields: ["email"], text: true })) },
+      { name: "0003_rename", up: (m) => m.renameField(MODEL, "email", "address", "text") }
+    ];
+    const properties = { address: text(), n: integer() };
+    const indexes: IndexDecl[] = [{ name: "login", fields: ["address"], unique: true }, { name: "words", fields: ["address"], text: true }];
+    const { orm, users } = await start(backend, properties, indexes);
+    await orm.migrate(history);
+    await users.create({ uuid: "a", address: "ann here" });
+    expect(await stored(users.create({ uuid: "b", address: "ann here" }))).toBe("UniqueConstraintError");
+    const next = await start(backend, properties, indexes);
+    expect(next.reported).toEqual([]);
+    expect((await next.users.all().search("ann", { fields: ["address"], index: "words" })).length).toBe(1);
+  });
+
+  onEachTable("a unique index over a field that a later migration drops is gone, and the model works", async (backend) => {
+    const index = { name: "login", fields: [{ path: "email", caseInsensitive: true }], unique: true };
+    const history: Migration[] = [
+      created,
+      { name: "0002_index", up: (m) => m.addIndex(MODEL, index) },
+      { name: "0003_drop", up: (m) => m.dropField(MODEL, "email") }
+    ];
+    const { orm, users } = await start(backend, { n: integer() });
+    await orm.migrate(history);
+    await users.create({ uuid: "a", n: 1 });
+    expect(await users.all().count()).toBe(1);
+    // ... and out of the way of a field that has the name, and the index, later on.
+    const later: Migration = { name: "0004_again", up: (m) => (m.addField(MODEL, "email", "text"), m.addIndex(MODEL, { ...index, fields: ["email"] })) };
+    const next = await start(backend, { n: integer() });
+    await next.orm.migrate([...history, later]);
+    const { users: writing, reported } = await start(backend, { n: integer(), email: text() }, [{ name: "login", fields: ["email"], unique: true }]);
+    expect(reported).toEqual([]);
+    expect([await stored(writing.create({ uuid: "b", email: "x" })), await stored(writing.create({ uuid: "c", email: "x" }))]).toEqual(["stored", "UniqueConstraintError"]);
+  });
+
+  onEachTable("a plain index that a later migration makes a unique one for some of the records", async (backend) => {
+    const unique = { name: "login", fields: ["email"], unique: true, where: isNotNull("n") };
+    const history: Migration[] = [
+      created,
+      { name: "0002_index", up: (m) => m.addIndex(MODEL, { name: "login", fields: ["email"] }) },
+      { name: "0003_unique", up: (m) => m.addIndex(MODEL, { ...unique, where: unique.where.serialize() }) }
+    ];
+    const { orm, users } = await start(backend, { email: text(), n: integer() }, [unique]);
+    await orm.migrate(history);
+    await users.create({ uuid: "a", email: "x", n: 1 });
+    expect([await stored(users.create({ uuid: "b", email: "x" })), await stored(users.create({ uuid: "c", email: "x", n: 2 }))]).toEqual(["stored", "UniqueConstraintError"]);
+    expect((await start(backend, { email: text(), n: integer() }, [unique])).reported).toEqual([]);
+  });
+
+  onEachTable("a field that one migration adds and a later one renames leaves no column behind", async (backend) => {
+    const history: Migration[] = [
+      created,
+      { name: "0002_add", up: (m) => m.addField(MODEL, "nick", "text") },
+      { name: "0003_rename", up: (m) => m.renameField(MODEL, "nick", "handle", "text") },
+      { name: "0004_index", up: (m) => m.addIndex(MODEL, { name: "handles", fields: ["handle"], unique: true }) }
+    ];
+    const { orm } = await start(backend, { email: text(), n: integer(), handle: text() }, [{ name: "handles", fields: ["handle"], unique: true }]);
+    await orm.migrate(history);
+    expect(await columns(backend)).toEqual(["email", "handle", "n"]);
+  });
+
+  onEveryEngine(engines, "a field renamed to the name of one just dropped is read under it, by the process that migrated too", async (backend) => {
+    const old = await start(backend, { size: text(), n: integer() });
+    await old.users.create({ uuid: "a", size: "large", n: 5 });
+    const { orm, users } = await start(backend, { size: integer() });
+    const loaded = await users.get("a");
+    await orm.migrate([{ name: "0001", up: (m) => (m.dropField(MODEL, "size"), m.renameField(MODEL, "n", "size", "integer")) }]);
+    const { users: reading } = await start(backend, { size: integer() });
+    return [loaded.size, (await users.get("a")).size, (await reading.get("a")).size];
+  }, 120_000, { "Postgres (pg-mem)": "it reads a renamed column by its old place" });
+});

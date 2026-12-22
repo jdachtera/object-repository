@@ -55,6 +55,7 @@ import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, lengthOf } from "../util/batches.ts";
+import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
@@ -438,6 +439,13 @@ export class SqlBackend
         // Safe to repeat, so it needs no place in the transaction below; what is left of the op is its fill.
         await this.addColumn(op.model, op.field, op.type);
         present.add(op.field);
+      }
+      // A table that `define()` has made as it is in the end lacks what later steps of the history take away again.
+      if (op.kind === "createModel" && present.size && this.ensureSchema) {
+        for (const { name, type } of op.fields.filter((field) => !present.has(field.name))) {
+          await this.addColumn(op.model, name, type);
+          present.add(name);
+        }
       }
       if (op.kind === "retypeField" && this.dialect.name === "sqlite") await this.resumeRetype(op, present);
       const dialect = await this.columnDialect(typesOf(op), true);
@@ -1220,8 +1228,7 @@ export class SqlBackend
         // old one, which has no column until a later step adds it: nor can what is declared over it be built yet.
         if (fields?.some((field) => field.name === op.to)) {
           this.schemas.set(op.model, fields.filter((field) => field.name !== op.from));
-          const over = (index: IndexSpec) => [...index.fields.map((field) => field.path), ...fieldPathsOf(index.where)].some((path) => path.split(".")[0] === op.from);
-          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !over(index)));
+          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !isOver(index, op.from)));
           return true;
         }
         if (fields) {
@@ -1236,6 +1243,8 @@ export class SqlBackend
           const indexes = this.indexes.get(op.model);
           if (indexes) this.indexes.set(op.model, indexes.map((index) => renameInIndex(index, op.from, op.to)));
         }
+        // Registered with neither name (an earlier step dropped the field the new one had): its column isn't known here yet.
+        if (fields && !fields.some((field) => field.name === op.from)) return true;
         break;
       case "retypeField":
         if (fields) {
@@ -3585,28 +3594,6 @@ function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physica
   return keys;
 }
 
-/** An index spec with field `from` (and paths under it) read as `to`, in its key and its predicate. */
-function renameInIndex(index: IndexSpec, from: string, to: string): IndexSpec {
-  const renamed = (path: string) => (path === from ? to : path.startsWith(`${from}.`) ? to + path.slice(from.length) : path);
-  const walk = (node: unknown, inElement: boolean): unknown => {
-    if (Array.isArray(node)) return node.map((item) => walk(item, inElement));
-    if (typeof node !== "object" || node === null) return node;
-    const source = node as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.entries(source).map(([key, value]) => {
-        if (!inElement && (key === "property" || key === "path") && typeof value === "string") return [key, renamed(value)];
-        // `any(items, pred)`: the predicate names fields of each element, not of this model.
-        return [key, walk(value, inElement || (source.type === "any" && key === "predicate"))];
-      })
-    );
-  };
-  return {
-    ...index,
-    fields: index.fields.map((field) => ({ ...field, path: renamed(field.path) })),
-    ...(index.where !== undefined ? { where: walk(index.where, false) as IndexSpec["where"] } : {})
-  };
-}
-
 /**
  * Whether a MySQL expression key part keys on `column` — so retyping it changes the key's type. A
  * partial index's part (`case when <where> then <key> end`) keys on what follows `then`: a column in the
@@ -3619,22 +3606,6 @@ function keyReads(expr: string, column: string): boolean {
   const partial = /case when .* then (.*?) end/is.exec(expr);
   if (partial) return partial[1]!.includes(column);
   return expr.includes(column) && !expr.includes(`sha2(${column},256)`);
-}
-
-/** The field paths a predicate names (its `property` / `path` keys, outside an `any` element predicate). */
-function fieldPathsOf(node: unknown): string[] {
-  const paths: string[] = [];
-  const walk = (value: unknown, inElement: boolean): void => {
-    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
-    if (typeof value !== "object" || value === null) return;
-    const source = value as Record<string, unknown>;
-    for (const [key, child] of Object.entries(source)) {
-      if (!inElement && (key === "property" || key === "path") && typeof child === "string") paths.push(child);
-      else walk(child, inElement || (source.type === "any" && key === "predicate"));
-    }
-  };
-  walk(node, false);
-  return paths;
 }
 
 /** A MySQL index whose expression parts can only be rebuilt from its declaration, which isn't registered. */
