@@ -1629,6 +1629,12 @@ export class MongoBackend
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
+      if (!change.insert) {
+        // The document may have been removed meanwhile: then this inserts the record, whole, as on every engine.
+        const written = [...Object.keys(stored), ...Object.keys(unset)];
+        const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
+        update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
+      }
       push(change.model, id, { updateOne: { filter, update, upsert: true } });
     }
     for (const change of removed) {
