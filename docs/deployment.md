@@ -7,7 +7,7 @@ send, and how the schema changes under them. Every option is in the API referenc
 
 ```ts
 import { createServer } from "node:http";
-import { RepositoryManager, eq } from "object-repository";
+import { RepositoryManager, eq, type Context } from "object-repository";
 import { PostgresBackend } from "object-repository/postgres";
 import { PolicyBackend, observe } from "object-repository/decorators";
 import { BackendAdapter, createRequestListener } from "object-repository/transport/server";
@@ -15,9 +15,10 @@ import { BackendAdapter, createRequestListener } from "object-repository/transpo
 const store = new PostgresBackend(pool, { timeoutMs: 5_000, retries: 3 }, { onScan: logScan });
 
 // 1. Authorization: what each caller may read and write (rows and fields).
+const tenant = (ctx: Context) => String(ctx.scope?.tenant ?? "none");
 const secured = new PolicyBackend(store, {
-  read: (model, ctx) => eq("tenant", ctx.identity!.tenant),
-  write: (model, record, ctx) => record.tenant === ctx.identity?.tenant,
+  read: (model, ctx) => eq("tenant", tenant(ctx)),
+  write: (model, record, ctx) => record.tenant === tenant(ctx),
   hide: (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["passwordHash", "email"] : null)
 });
 
@@ -60,7 +61,8 @@ every client shares (and for WebSocket clients), host the adapter in a Durable O
 ## Authentication
 
 `createRequestListener`, `createFetchHandler` and `attachWebSocketServer` take a `context(request)` function: read the
-session cookie or bearer token, verify it, and return `{ identity }`. **Without one, every request runs
+session cookie or bearer token, verify it, and return `{ identity }` (with a `scope` for what else your
+rules ask, such as the tenant). **Without one, every request runs
 as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
 refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
 resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
@@ -72,9 +74,12 @@ On the client, `HttpTransport`'s `headers` option sends the token, from a functi
 
 Everything a client can do goes through the backend the adapter serves, so wrap it in a `PolicyBackend`:
 
-- `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed.
-- `write(model, record, ctx)` judges each save and removal, against the record sent **and** the stored
-  record it would replace, so a client can't take over a record by naming its uuid.
+- `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed. Of a
+  removal, the feed tells those who could read the record, if it was made through this `PolicyBackend`.
+- `write(model, record, ctx)` judges each save against the record sent **and** the stored record it would
+  replace, so a client can't take over a record by naming its uuid. A removal (`remove`, `removeWhere`, a
+  cascade) names its record by uuid alone, so it is judged by the stored record. One the caller can't read
+  or may not write refuses the whole persist; one that isn't there is nothing to remove, and no error.
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
   is saved back. Hide a field in every model that embeds it, too.

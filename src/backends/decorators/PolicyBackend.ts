@@ -1,6 +1,7 @@
 import type {
   MigrationTargeting,
   Backend,
+  ChangeEvent,
   ChangeListener,
   CountingBackend,
   FieldSpec,
@@ -58,7 +59,11 @@ interface PendingWrite {
 export interface AccessPolicy {
   /** Extra filter for reads of `model`; `null` means unrestricted. */
   read?(model: string, ctx: Context): Expression | null;
-  /** Return false (or throw) to deny a write of `record` to `model`. */
+  /**
+   * Return false (or throw) to deny a write of `record` to `model`. A save is judged twice: as sent, and as
+   * the stored record it replaces. A removal names its record by uuid alone, so for one `record` is the
+   * stored record; removing a record that isn't there does nothing, and asks nothing.
+   */
   write?(model: string, record: JsonObject, ctx: Context): boolean;
   /**
    * Top-level fields of `model` the context may not see (a password hash, another user's email);
@@ -86,12 +91,15 @@ export interface AccessPolicy {
  *
  * The read filter is also applied to the change feed: `saved` events whose record the context
  * can't see are not forwarded (preventing cross-tenant leakage). `removed` events carry no record,
- * so they pass only for a model the context can read without a filter.
+ * so for a model the context reads under a filter they pass only where this backend made the removal
+ * and knows the record matched. A filter that throws denies the event.
  */
 export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBackend, RawQueryable, MigrationTargeting {
   readonly capabilities: Capabilities;
 
   private pending: PendingWrite[] = [];
+  /** The removals being flushed, by model and uuid, each with the stored record: who hears of it (`changes`). */
+  private readonly removing = new Map<string, { ctx: Context; row?: JsonObject }>();
   /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
   private readonly fields = new Map<string, string[]>();
   /** Per model, its declared indexes, and the fields its portable ones keep. */
@@ -354,7 +362,6 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (typeof record.uuid !== "string" || !record.uuid) {
       throw new PolicyError(`Remove from "${model}" denied: a record's uuid must be a non-empty string.`);
     }
-    this.authorizeWrite(model, record, ctx);
     this.pending.push({ kind: "remove", model, record, ctx });
   }
 
@@ -365,12 +372,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * any uuid it likes, so it could overwrite or delete another tenant's row just by writing a record
    * that claims to be its own. So the stored row behind each uuid must be one this context can see —
    * under the read filter — and may write. A row it can't see is refused, and nothing is forwarded
-   * unless every write passes.
+   * unless every write passes. A uuid that names no row is an insert, or a removal with nothing to do
+   * (two callers removing one record, say). As with any check before a write, a row another writer
+   * creates or changes between the two is written, or removed, as it was judged.
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.pending;
     this.pending = [];
     const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
+    const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
     for (const change of pending) {
       if (change.kind === "save") {
         const record = this.keepHidden(change, stored);
@@ -378,11 +388,19 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
         this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
       } else {
-        if (typeof change.record.uuid === "string") stored.delete(`${change.model}\0${change.record.uuid}`);
+        const key = `${change.model}\0${String(change.record.uuid)}`;
+        removals.set(key, { ctx: change.ctx, row: stored.get(key) });
+        stored.delete(key);
         this.inner.remove(change.model, change.record, change.ctx);
       }
     }
-    const result = await this.inner.persist(ctx);
+    for (const [key, removal] of removals) this.removing.set(key, removal);
+    let result: PersistResult;
+    try {
+      result = await this.inner.persist(ctx);
+    } finally {
+      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+    }
     // The saves were written with their hidden values put back: hand the caller what it may see.
     const strip = (change: PersistedChange): PersistedChange => {
       const hidden = this.hidden(change.model, ctx);
@@ -470,19 +488,31 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     return this.inner.changes((event) => {
-      const filter = this.readFilter(event.model, ctx);
-      const hidden = this.hidden(event.model, ctx);
-      if (hidden && event.kind === "saved" && event.record) {
-        const visible = event.record;
-        if (filter && !filter.match(visible)) return;
-        return listener({ ...event, record: this.strip(visible, hidden) });
+      let visible: ChangeEvent | null;
+      try {
+        visible = this.visible(event, ctx);
+      } catch {
+        return; // the rule denies this listener by throwing: no reason to fail the write it would hear of
       }
-      if (!filter) return listener(event); // model fully readable → every event passes
-      // A `saved` event carries the record, so match it against the read filter. A `removed` event
-      // carries only model+uuid — with a read policy in force we can't prove the deleted record was
-      // visible to this context, so drop it rather than leak the existence/uuid of another's record.
-      if (event.kind === "saved" && event.record && filter.match(event.record)) listener(event);
+      if (visible) listener(visible);
     }, ctx);
+  }
+
+  /** `event` as `ctx` may see it, or `null`. */
+  private visible(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    const filter = this.readFilter(event.model, ctx);
+    if (event.kind === "saved") {
+      if (!event.record) return filter ? null : event;
+      if (filter && !filter.match(event.record)) return null;
+      const record = this.strip(event.record, this.hidden(event.model, ctx));
+      return record === event.record ? event : { ...event, record };
+    }
+    if (!filter) return event; // model fully readable → every event passes
+    // A `removed` event carries only model+uuid. Of a removal made through here the record is known: it
+    // is told to whoever could read it, and to the caller that asked for it. Of any other we can't prove
+    // the record was visible to this context, so drop it rather than leak the uuid of another's record.
+    const removal = this.removing.get(`${event.model}\0${event.uuid}`);
+    return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
   }
 
   private rewrite(plan: QueryPlan, ctx: Context): QueryPlan {

@@ -288,9 +288,10 @@ wraps any backend to time each operation (`onOperation`, `onSlowQuery`) without 
 `BackendAdapter` validates every write a client sends against the server's models, exposes only
 those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) so
 clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
-server runs atomically, checked against its models and policy. Authorization lives in `PolicyBackend`;
-authentication sets the `ctx` the transport passes in. Errors keep their class across the wire: every library error extends
-`ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
+server runs atomically, checked against its models and policy. Authorization lives in `PolicyBackend`:
+`read` is part of every query, and `write` judges a save by the record sent and the stored one it
+replaces, a removal by the stored one. Authentication sets the `ctx` the transport passes in. Errors keep
+their class across the wire: every library error extends `ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
 `e instanceof UniqueConstraintError` works locally and remotely. To put a server on the network, read
 [docs/deployment.md](docs/deployment.md). Sync is covered in [docs/sync.md](docs/sync.md), and running
 the WebSocket server in a Cloudflare Durable Object in

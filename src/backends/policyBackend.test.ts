@@ -55,13 +55,17 @@ describe("PolicyBackend (backend level)", () => {
     expect(denied).toEqual([]);
   });
 
-  it("denies writes to records the context does not own", () => {
-    const inner = new InMemoryBackend();
-    const backend = new PolicyBackend(inner, ownerPolicy);
+  it("denies writes to records the context does not own", async () => {
+    const { backend, inner } = seeded();
+    await backend.persist(ctxFor("alice"));
     expect(() => backend.save("Note", { uuid: "x", owner: "alice" }, ctxFor("bob"))).toThrow(PolicyError);
-    // remove is gated the same way; an owned remove is allowed and reaches the inner store
-    expect(() => backend.remove("Note", { uuid: "x", owner: "alice" }, ctxFor("bob"))).toThrow(PolicyError);
-    expect(() => backend.remove("Note", { uuid: "x", owner: "alice" }, ctxFor("alice"))).not.toThrow();
+    // A removal is judged by the stored record, whatever the caller says of it, so when it is persisted; an
+    // owned one is allowed and reaches the inner store.
+    backend.remove("Note", { uuid: "n1", owner: "bob" }, ctxFor("bob"));
+    await expect(backend.persist(ctxFor("bob"))).rejects.toThrow(PolicyError);
+    backend.remove("Note", { uuid: "n1" }, ctxFor("alice"));
+    await backend.persist(ctxFor("alice"));
+    expect(await inner.queryUuids(plan("Note"), ctxFor("alice"))).toEqual(["n2", "n3"]);
   });
 
   it("queryUuids and count are policy-scoped (native count on a counting store, fallback otherwise)", async () => {
@@ -94,6 +98,19 @@ describe("PolicyBackend (backend level)", () => {
     const seen = aliceListener.mock.calls.map((call) => (call[0] as JsonObject).uuid);
     expect(seen).toContain("n1");
     expect(seen).not.toContain("n2");
+  });
+
+  it("a rule that throws for one listener keeps the event from it, and fails nobody's write", async () => {
+    const backend = new PolicyBackend(new InMemoryBackend(), { ...ownerPolicy, read: (_model, ctx) => eq("owner", ctx.identity!.id) });
+    // As a server's own repositories do, defined under the system context to say what the models are.
+    const anonymous = vi.fn();
+    backend.changes(anonymous, { identity: null });
+    const alice = vi.fn();
+    backend.changes(alice, ctxFor("alice"));
+    backend.save("Note", { uuid: "n1", owner: "alice" }, ctxFor("alice"));
+    await backend.persist(ctxFor("alice"));
+    expect(anonymous).not.toHaveBeenCalled();
+    expect(alice).toHaveBeenCalledTimes(1);
   });
 
   it("drops removed events under a read policy (can't prove the deleted record was visible)", async () => {
