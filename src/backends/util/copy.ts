@@ -10,14 +10,17 @@
  *
  * A `Backend` doesn't enumerate its own models, so name them explicitly. The `target` must already
  * have those models provisioned (define them on a manager, or `registerModel`) — copy only moves
- * rows, it doesn't create schema. Paired with `multiWriteBackend`, this is the backfill half of a
- * zero-downtime cutover: copy the existing data, dual-write new data, then flip the primary.
+ * rows, it doesn't create schema, and writes with each what the target's `portable` indexes keep of it.
+ * Paired with `multiWriteBackend`, this is the backfill half of a zero-downtime cutover: copy the
+ * existing data, dual-write new data, then flip the primary.
  */
 import type { Backend } from "../../core/Backend.ts";
 import type { Context, JsonObject } from "../../core/types.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { everything, pageByUuid } from "../../migrations/paging.ts";
+import { applyDerived, derivedFields, withoutDerived } from "../../repository/derived.ts";
+import { registeredIndexes } from "./registeredIndexes.ts";
 
 export interface CopyOptions {
   /** Models to copy. A backend can't list its own models, so name them (order = copy order). */
@@ -28,7 +31,10 @@ export interface CopyOptions {
   ctx?: Context;
   /** Optional per-model filter — copy only the matching subset (e.g. one tenant). */
   where?: (model: string) => ExpressionNode | undefined;
-  /** Normalise each record before it's written; return `null` to skip it (drop a field, re-key, …). */
+  /**
+   * Normalise each record before it's written; return `null` to skip it (drop a field, re-key, …). What a
+   * `portable` index keeps of the record isn't part of it: that is computed from what is written.
+   */
   transform?: (record: JsonObject, model: string) => JsonObject | null;
   /** Called after each flushed batch — a progress hook for long backfills. */
   onBatch?: (progress: CopyProgress) => void;
@@ -71,11 +77,18 @@ export async function copyBackend(source: Backend, target: Backend, options: Cop
   for (const model of options.models) {
     const baseWhere: ExpressionNode = options.where?.(model) ?? everything();
     let copied = 0;
+    // The target's portable indexes, not the source's. A target that doesn't tell them gets the source's
+    // values as they are, or none beside a record `transform` changed: a search then reads that one in full.
+    const indexes = registeredIndexes(target, model);
+    const kept = derivedFields(indexes);
     for await (const page of pageByUuid(source, model, baseWhere, batchSize, ctx)) {
       let written = 0;
       for (const row of page.rows) {
-        const record = options.transform ? options.transform(row, model) : row;
-        if (record === null) continue;
+        const own = indexes || options.transform ? withoutDerived(row) : row;
+        const moved = options.transform ? options.transform(own, model) : own;
+        if (moved === null) continue;
+        const record = { ...moved };
+        for (const field of kept) applyDerived(record, field);
         target.save(model, record, ctx);
         written += 1;
       }

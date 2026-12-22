@@ -21,10 +21,11 @@ import type {
   WindowingBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing, migrationTarget } from "../../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
 import { passOn } from "./passOn.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
+import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, SortKey, Uuid } from "../../core/types.ts";
@@ -245,13 +246,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   /** `model`'s indexes as registered here, or with the store beneath: a manager may be defined over that alone. */
   private indexesOf(model: string): IndexSpec[] | undefined {
-    const own = this.indexes.get(model);
-    if (own) return own;
-    try {
-      return (migrationTarget(this.inner) as Backend & Partial<SchemaAwareBackend>).registeredIndexes?.(model);
-    } catch {
-      return undefined; // more than one store
-    }
+    return this.indexes.get(model) ?? registeredIndexes(this.inner, model);
   }
 
   /** What `model`'s portable indexes keep. */

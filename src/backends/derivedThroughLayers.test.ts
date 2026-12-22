@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { derivedFields } from "../repository/derived.js";
+import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { copyBackend } from "./util/copy.js";
 import { HooksBackend } from "./decorators/HooksBackend.js";
 import { PolicyBackend, type AccessPolicy } from "./decorators/PolicyBackend.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
@@ -220,3 +222,43 @@ for (const beneath of [false, true]) {
     return out;
   });
 }
+
+onEveryEngine(engines, "a copy keeps what the target's indexes keep, of the records as they were changed on the way", async (target) => {
+  const source = new InMemoryBackend();
+  const from = define(source);
+  await seed(from.docs);
+  await define(target).orm.ready();
+  const seen = new Set<string>();
+  await copyBackend(source, target, {
+    models: [MODEL],
+    transform: (record) => {
+      for (const name of Object.keys(record)) seen.add(name);
+      if (record.uuid === "d2") return null;
+      const { notes: _notes, ...rest } = record;
+      return Object.freeze({ ...rest, title: `moved ${String(record.uuid)}`, ...(record.uuid === "d3" ? {} : { embedding: "[-1,1,-1]" }) }) as JsonObject;
+    }
+  });
+  expect([...seen].filter((name) => name.startsWith("__"))).toEqual([]);
+  const moved = await inStep(target);
+  const { docs } = define(target);
+  // Unchanged, but from a source whose model has no such index.
+  const bare = new InMemoryBackend();
+  await seed(define(bare, SYSTEM_CONTEXT, []).docs);
+  await copyBackend(bare, target, { models: [MODEL] });
+  return [moved, await found(docs, "moved"), await inStep(target), await found(define(target).docs, "title")];
+});
+
+describe("a copy into a store that doesn't tell its indexes", () => {
+  it("takes along none of the old values of a record it changed", async () => {
+    const source = new InMemoryBackend();
+    await seed(define(source).docs);
+    const target = new InMemoryBackend();
+    Object.defineProperty(target, "registeredIndexes", { value: undefined });
+    const { orm } = define(target);
+    await orm.ready();
+    await copyBackend(source, target, { models: [MODEL], transform: (record) => ({ ...record, title: "moved" }) });
+    const rows = await target.query({ model: MODEL, where: everything(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    expect(rows.flatMap((row) => Object.keys(row)).filter((name) => name.startsWith("__"))).toEqual([]);
+    expect(await found(define(target).docs, "moved")).toHaveLength(4); // read in full until they are filled
+  });
+});

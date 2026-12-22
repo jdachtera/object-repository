@@ -319,8 +319,9 @@ prints.
 
 ### Moving data between stores
 
-`copyBackend(source, target, { models, batchSize })` from `object-repository/decorators` copies
-records between any two stores in batches. For a cutover, back-fill with it, then run on
+`copyBackend(source, target, { models, batchSize, transform })` from `object-repository/decorators`
+copies records between any two stores in batches, and computes what the target's `portable` indexes keep
+from the records as `transform` leaves them. For a cutover, back-fill with it, then run on
 `multiWriteBackend({ primary, secondaries })`, which reads from the primary and writes to all of them,
 until the new store can become the primary. It is not a two-phase commit: a secondary failure rejects
 after the primary has committed (re-run `copyBackend` to reconcile) unless you pass `onSecondaryError`.
