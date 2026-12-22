@@ -122,9 +122,9 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   - an uncorrelated `existsIn` over two columns, as `EXISTS (…)`; `join` as one `JOIN`; `recurse` as one
     `WITH RECURSIVE`.
   The rest runs in memory over the narrowed rows (see `onScan`). Beside such a condition, one that computes a
-  number runs there too: the database fails where it is out of range, on rows the other leaves out as well. A `text` index is a GIN index over the
-  fields' `tsvector`, which `search(query, { index })` reads through (`language` picks the text search
-  configuration; `simple`, without stemming, by default). `nearest()` runs in the database where the
+  number runs there too: the database fails where it is out of range, on rows the other leaves out as well.
+  A `text` index is a GIN index over the fields' `tsvector`, which `search(query, { index })` reads through
+  (`language` picks the text search configuration; `simple`, without stemming, by default). `nearest()` runs in the database where the
   `vector` extension (pgvector 0.5 or later) is installed or can be created; a `vector` index is HNSW.
   Where the column still has another type than the field is declared with (`bigint`, say), neither index can
   be built: `onProvisionError` hears of it, and searches read the matching records until a migration has

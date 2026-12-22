@@ -264,7 +264,10 @@ function hasHugeLiteral(node: unknown): boolean {
 export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
   if (node.type === "and") {
     const left = new Set(leftToMemory(node, d, columns));
-    const kept = conjuncts(node).flatMap((part) => (left.has(part) ? (mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? [])) : part));
+    const kept = conjuncts(node).flatMap((part) => {
+      if (!left.has(part)) return part;
+      return mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? []);
+    });
     return kept.length ? { type: "and", expressions: kept } : null;
   }
   if (node.type !== "or") return compileWhere(node, d, columns) && node;

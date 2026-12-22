@@ -2179,7 +2179,8 @@ export class SqlBackend
         for (const change of changes) if (!gone.has(String(change.record.uuid))) kept.add(change);
       });
     for (const group of byStatement) {
-      for (const chunk of chunked(group.changes, Math.min(MAX_BATCH_ROWS, Math.floor((this.maxParams - group.filter!.params.length) / (this.failsApart(group) ? 2 : 1))))) {
+      const room = Math.floor((this.maxParams - group.filter!.params.length) / (this.failsApart(group) ? 2 : 1));
+      for (const chunk of chunked(group.changes, Math.min(MAX_BATCH_ROWS, room))) {
         const { sql, params } = this.meeting(group, chunk.map((change) => String(change.record.uuid)));
         await remove(chunk, sql, params);
       }

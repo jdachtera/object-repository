@@ -568,8 +568,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         this.authorizeWrite(model, row, ctx); // and the row being replaced must be writable, too
         // A store may take two spellings for one uuid (an ObjectId in capitals). Under the other one the save would
         // not be known to replace this row, whose hidden values it is without.
-        if (!named.has(uuid) && this.hidden(model, ctx) && changes.some((change) => change.kind === "save" && !rows.has(`${model}\0${String(change.record.uuid)}`))) {
-          throw new PolicyError(`Write to "${model}" denied for the current context: save record ${JSON.stringify(uuid)} under its uuid as it is stored.`);
+        const isNew = (change: PendingWrite) => change.kind === "save" && !rows.has(`${model}\0${String(change.record.uuid)}`);
+        if (!named.has(uuid) && this.hidden(model, ctx) && changes.some(isNew)) {
+          throw new PolicyError(`Write to "${model}" denied: record ${JSON.stringify(uuid)} has to be saved under its uuid as it is stored.`);
         }
       }
     }

@@ -773,7 +773,8 @@ const JSON_LEVELS: Partial<Record<SqlDialect["name"], number>> = { mysql: 100, s
 export function jsonText(value: JsonValue, { name }: Pick<SqlDialect, "name">): string {
   const levels = JSON_LEVELS[name];
   if (levels !== undefined && nestedDeeper(value, levels)) {
-    throw new ValidationError([{ message: `A value can't be nested deeper than ${levels} levels here: ${name === "mysql" ? "MySQL" : "SQLite"} reads no deeper JSON.` }]);
+    const engine = name === "mysql" ? "MySQL" : "SQLite";
+    throw new ValidationError([{ message: `A value can't be nested deeper than ${levels} levels here: ${engine} reads no deeper JSON.` }]);
   }
   const text = JSON.stringify(value);
   // `JSON.stringify` writes a whole pair as it is, and half of one as its escape. (`\\` first: an escaped backslash.)
