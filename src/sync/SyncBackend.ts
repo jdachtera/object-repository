@@ -168,6 +168,15 @@ export interface SyncConflict {
   theirs: SyncChange | null;
 }
 
+/** A change the server refused, as `onRejected` hears of it. */
+export interface SyncRejectedChange extends SyncRejection {
+  /**
+   * The record as it was pushed (`null`: a removal), with the earlier edits the server hadn't got yet. This is where
+   * it is last seen: what the server has takes its place, except where a newer edit is still to be pushed.
+   */
+  local: JsonObject | null;
+}
+
 /** A change of the server's a unique index of this replica refuses: another record here holds the value. */
 export interface SyncUniqueConflict {
   model: string;
@@ -237,9 +246,10 @@ export interface SyncBackendOptions {
   /**
    * Called for each change the server refused (`SyncPushResult.rejected`). The change is already
    * dropped from the outbox and the record set to the server's version (or removed, where the server
-   * has none this client may see); this is where to tell the user their edit didn't go through.
+   * has none this client may see); this is where to tell the user their edit didn't go through, and to
+   * keep it for them (`local`).
    */
-  onRejected?: (rejection: SyncRejection) => void;
+  onRejected?: (rejection: SyncRejectedChange) => void;
   /**
    * Enable **field-level** sync: concurrent edits to *different* fields of the same record both
    * survive (per-field last-write-wins), instead of the whole higher-versioned record clobbering the
@@ -321,7 +331,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
   private readonly local: Backend;
   private readonly remote: SyncTarget;
-  private readonly onRejected: ((rejection: SyncRejection) => void) | undefined;
+  private readonly onRejected: SyncBackendOptions["onRejected"];
   private readonly conflict: ConflictPolicy;
   private readonly hlc: HybridLogicalClock;
   private readonly fieldLevel: boolean;
@@ -1534,7 +1544,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         if (!rejection) this.isTheirs(change, ctx);
         if (rejection) {
           if (yields) this.storeTheirs(rejection.current!, ctx);
-          else this.adoptRejected(rejection, rows, this.editedSince(change), ctx);
+          else this.adoptRejected(rejection, change, rows, ctx);
           const current = rejection.current;
           // Refused for its stamp alone, the edit is queued again, from the same base.
           if (current !== undefined && rejection.code !== "VERSION_AHEAD") {
@@ -1643,7 +1653,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
               let settled = sending.get(key)!;
               const rejection = rejected.get(key);
               if (rejection) {
-                this.adoptRejected(rejection, rows, this.editedSince(change), ctx);
+                this.adoptRejected(rejection, change, rows, ctx);
                 const others = settled.filter((entry) => entry.change.version !== change.version);
                 if (rejection.code !== "VERSION_AHEAD" && others.length && !atomic) {
                   settled = settled.filter((entry) => !others.includes(entry));
@@ -1678,11 +1688,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Queue what a change the server refused leaves here: the server's version replaces the local one whatever
    * the clocks say (the local edit will never be accepted), or the local copy goes where the server has none
-   * this client may see. Then `onRejected` hears of it. The local record is left alone where it was `edited`
-   * since: that edit is still to be pushed.
+   * this client may see. Then `onRejected` hears of it. The local record is left alone where it was edited since:
+   * that edit is still to be pushed.
    */
-  private adoptRejected(rejection: SyncRejection, rows: Rows, edited: boolean, ctx: Context): void {
+  private adoptRejected(rejection: SyncRejection, change: SyncChange, rows: Rows, ctx: Context): void {
     const { model, uuid, current } = rejection;
+    const edited = this.editedSince(change);
     const key = keyOf(model, uuid);
     if (rejection.code === "VERSION_AHEAD") {
       // This replica's clock ran ahead of the server's. The edit is fine; its stamp isn't. Start the clock
@@ -1711,7 +1722,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.startOver ||= this.fieldLevel;
     }
     try {
-      this.onRejected?.(rejection);
+      this.onRejected?.({ ...rejection, local: change.kind === "saved" ? { ...change.record } : null });
     } catch {
       // a notification hook must not stop the sync
     }

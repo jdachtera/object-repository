@@ -5,9 +5,10 @@
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
-import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import type { SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
+import type { SyncRejectedChange } from "./SyncBackend.js";
 import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
@@ -20,6 +21,8 @@ async function sharing(mode: Mode, ids: readonly string[], options: Parameters<t
   await settle(devices, 1);
   return { ...server, devices };
 }
+/** A record without the sync layer's own fields. */
+const plainly = (record: JsonObject | null | undefined) => (record ? Object.fromEntries(Object.entries(record).filter(([name, value]) => !name.startsWith("_") && value !== null)) : null);
 const all = (replicas: readonly Replica[]) => Promise.all(replicas.map((replica) => replica.rows()));
 
 describe.each(MODES)("sync histories [%s]", (mode) => {
@@ -161,6 +164,24 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect(await all([a, b])).toEqual([[{ uuid: "n1", title: "fine", body: "b0" }], [{ uuid: "n1", title: "fine", body: "b0" }]]);
     expect(a.heard).toEqual(["rejected FORBIDDEN n1"]);
     expect(await a.outbox()).toEqual([]);
+  });
+
+  it("the application is handed what was refused, as it was here", async () => {
+    const refused: unknown[] = [];
+    const { remote } = serve(mode, { adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
+    const onRejected = ({ code, uuid, local, current }: SyncRejectedChange) => void refused.push([code, uuid, plainly(local), plainly(current?.record)]);
+    const a = open(remote, "A", mode, { sync: { onRejected } });
+    await a.notes.create({ uuid: "n1", title: "t0", body: "b0" });
+    await a.sync();
+    if (mode === "based") await a.edit("n1", { title: "t1" }); // goes with the refused one: one change per record
+    await a.edit("n1", { title: "t2", tag: "bad" });
+    await a.notes.create({ uuid: "n2", title: "new", tag: "bad" });
+    await a.sync();
+    expect(refused.sort()).toEqual([
+      ["FORBIDDEN", "n1", { uuid: "n1", title: "t2", body: "b0", tag: "bad" }, { uuid: "n1", title: "t0", body: "b0" }],
+      ["FORBIDDEN", "n2", { uuid: "n2", title: "new", tag: "bad" }, null]
+    ]);
+    expect(await a.rows()).toEqual([{ uuid: "n1", title: "t0", body: "b0" }]);
   });
 
   it("a refused edit leaves a newer one of the same record alone", async () => {

@@ -272,7 +272,8 @@ through the same instance by itself. On Cloudflare, see
   table the server keeps in `beforeCommit` (`UNIQUE_CONSTRAINT`), comes back in the push result's
   `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
-  its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
+  its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
+  user had it: the place to keep it for them. Earlier edits of the record still queued
   then go on their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused only for its
   stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
