@@ -100,7 +100,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
       if (node.type === "and" && d.name !== "sqlite" && canFail(node)) return guarded(node, d, columns);
-      const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
+      const { merged, others } = textsInOneArray(node, d, columns);
       const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
       const join = node.type === "and" ? " AND " : " OR ";
@@ -172,24 +172,35 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
 /**
  * The branches of an `or` that look for a text each in the same array, as one condition per array with one parameter
  * (`json.containsAny`), and the other branches. A text search asks for each of its words so: more than D1 binds
- * parameters, and SQLite would take the list apart again for every one.
+ * parameters, and SQLite would take the list apart again for every one. The conditions of an `and` that each want a
+ * text not to be there (`notInList` on an array) are the negation of one such condition.
  */
 function textsInOneArray(
-  nodes: ExpressionNode[],
+  node: Extract<ExpressionNode, { type: "and" | "or" }>,
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): { merged: SqlFrag[]; others: ExpressionNode[] } {
   const containsAny = d.json?.containsAny;
-  if (!containsAny) return { merged: [], others: nodes };
-  const isText = (node: ExpressionNode): node is Extract<ExpressionNode, { type: "contains" }> & { value: string } =>
-    node.type === "contains" && typeof node.value === "string" && TOP.test(node.property) && columns?.get(node.property) === "array";
+  if (!containsAny) return { merged: [], others: node.expressions };
+  const negated = node.type === "and";
+  const textOf = (child: ExpressionNode): { property: string; value: string } | null => {
+    const test = !negated ? child : child.type === "not" ? child.expression : null;
+    if (test?.type !== "contains" || typeof test.value !== "string") return null;
+    return TOP.test(test.property) && columns?.get(test.property) === "array" ? { property: test.property, value: test.value } : null;
+  };
   const texts = new Map<string, Set<string>>();
-  for (const node of nodes) if (isText(node)) texts.set(node.property, (texts.get(node.property) ?? new Set()).add(node.value));
+  for (const child of node.expressions) {
+    const text = textOf(child);
+    if (text) texts.set(text.property, (texts.get(text.property) ?? new Set()).add(text.value));
+  }
   const several = [...texts].filter(([, values]) => values.size > 1);
   const names = new Set(several.map(([name]) => name));
   return {
-    merged: several.map(([name, values]) => containsAny(d.column(name), [...values])),
-    others: nodes.filter((node) => !(isText(node) && names.has(node.property)))
+    merged: several.map(([name, values]) => {
+      const any = containsAny(d.column(name), [...values]);
+      return negated ? { sql: `NOT COALESCE(${any.sql}, FALSE)`, params: any.params } : any;
+    }),
+    others: node.expressions.filter((child) => !names.has(textOf(child)?.property ?? ""))
   };
 }
 
@@ -444,8 +455,11 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     const type = columns!.get(property)!;
     const params = values.map((value) => encodeValue(type, value, d) as JsonValue);
     const col = d.column(property);
-    const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
-    return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+    const member = decimalMember(col, params, d) ?? {
+      sql: `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`,
+      params
+    };
+    return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
   }
   if (vectorDimensions(columns?.get(property)) !== null) {
     const params = values.map(vectorNumbers);
@@ -943,6 +957,13 @@ export function compileOrder(
     }
   }
   return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
+}
+
+/** A long list of `decimal()` values as one parameter, where the dialect binds one: as text on SQLite, whose column is text. */
+function decimalMember(col: string, values: JsonValue[], d: SqlDialect): SqlFrag | null {
+  if (!d.anyOf || values.length <= (d.inlineListMax ?? INLINE_LIST_MAX)) return null;
+  if (d.name === "sqlite") return d.anyOf(col, values as string[]);
+  return d.name === "postgres" ? { sql: `${col} = ANY(CAST(? AS numeric[]))`, params: [`{${values.join(",")}}`] } : null;
 }
 
 /**
