@@ -164,7 +164,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
 
   const step = async (d: Device): Promise<void> => {
     const uuid = pick(UUIDS);
-    const op = random(eager ? 22 : 12);
+    const drawn = random(eager ? 24 : 12);
+    const op = drawn > 19 ? 10 : drawn; // records that come and go
     if (op < 2 || op > 11) {
       trace.push(`${d.nodeId} sync`);
       if (random(2)) await reconcile(d);
@@ -204,7 +205,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
           trace.push(`${d.nodeId} undo removal of ${uuid}`);
           d.notes.save(kept as never);
           await d.notes.persist();
-        } else if (random(2)) {
+        } else if (eager || random(2)) {
           trace.push(`${d.nodeId} create ${uuid} ${JSON.stringify(values)}`);
           await d.notes.create({ uuid, ...values }, { onConflict: "ignore" });
         } else {
@@ -306,7 +307,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   for (const d of devices) (d.local as Partial<{ close(): void }>).close?.();
 }
 
-const SEEDS = Number(process.env.SYNC_CONVERGENCE_SEEDS ?? 40);
+const SEEDS = Number(process.env.SYNC_CONVERGENCE_SEEDS ?? 50);
 const FROM = Number(process.env.SYNC_CONVERGENCE_FROM ?? 1);
 
 describe.each(MODES)("replicas converge [%s]", (mode) => {

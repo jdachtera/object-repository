@@ -29,10 +29,7 @@ export class WhatUsersDid {
   private readonly pushing = new AsyncLocalStorage<readonly SyncChange[]>();
   private readonly done: Done[] = [];
 
-  /**
-   * `based`: a save tells there whether it is of a record its device knows. And a `create()` that isn't pushed yet
-   * gives way to a record that is there (`onConflict: "ignore"`).
-   */
+  /** `based`: a save tells there whether it is of a record its device knows. */
   constructor(private readonly based = false) {}
 
   /** What each version was made from. */
@@ -40,7 +37,8 @@ export class WhatUsersDid {
   /** The versions the server stored, and those it refused, with the record each is of. */
   private readonly taken = new Map<string, string>();
   private readonly refused = new Map<string, string>();
-  private readonly pushed = new Map<string, string>();
+  /** When the server first had something of each version, by itself or as that of a field. */
+  private readonly arrived = new Map<string, number>();
 
   /** What `fn` persists is a user's doing, who has seen the record as it is on the device, and the versions `knowing`. */
   acts<T>(fn: () => T, knowing: readonly string[] = []): T {
@@ -96,7 +94,6 @@ export class WhatUsersDid {
 
   /** Run a push, whose changes the server may store under versions of its own. */
   async push(changes: readonly SyncChange[], send: () => Promise<SyncPushResult>): Promise<SyncPushResult> {
-    for (const { version, uuid } of changes) this.pushed.set(version, uuid);
     const answer = await this.pushing.run(changes, send);
     for (const { uuid, code } of answer.rejected ?? []) if (code !== "STALE_BASE") this.refused.set(changes.find((change) => change.uuid === uuid)!.version, uuid);
     for (const merged of answer.merged ?? []) {
@@ -110,6 +107,7 @@ export class WhatUsersDid {
   accepted(changes: readonly SyncChange[]): void {
     for (const change of changes) {
       this.taken.set(change.version, change.uuid);
+      for (const each of [change.version, ...Object.values(change.fieldVersions ?? {})]) if (!this.arrived.has(each)) this.arrived.set(each, this.taken.size);
       if (this.from.has(change.version)) continue;
       const pushed = this.pushing.getStore()?.find((each) => each.uuid === change.uuid);
       if (pushed) this.from.set(change.version, [pushed.version]);
@@ -134,8 +132,10 @@ export class WhatUsersDid {
    * What is wrong with `record`, what everyone has of `uuid` at the end (`undefined`: nothing), by what was done to it:
    * - A record that is there is there by a save no removal knew of: one later than each of them, or of a record made
    *   anew that a removal was not of. And each value is of that save's record. (Two devices' creates of one uuid the
-   *   server has both of are one record, with field-level sync: an edit of either that beats a removal brings back both.)
-   * - One that isn't was removed since, or by someone who knew it. A `create()` no push has carried yet, nobody knew.
+   *   server had both of before the removal are one record, with field-level sync: an edit of either that beats it
+   *   brings back both.)
+   * - One that isn't was removed since, or by someone who knew it. (Of a `create()` that can't be said: it gives way to
+   *   a record that is there, and goes with that.)
    * `forgotten`: whether the server's log has dropped a removal, which then counts only for those who knew of what
    * it removed.
    */
@@ -157,17 +157,19 @@ export class WhatUsersDid {
       });
     const standing = saves.filter(stands);
     if (!record) {
-      const lost = saves.find((save) => removals.every((removal) => !removal.knew.has(save.version) && (removal.version < save.version || known.get(save)!.has(removal.version))));
-      const pushed = within(this.pushed);
-      const unknown = this.based ? undefined : saves.find((save) => save.made === "create" && !pushed.has(save.version) && !removals.some((removal) => removal.knew.has(save.version)));
-      const gone = lost ?? unknown;
-      return gone ? `${uuid} is gone, though nobody removed what ${gone.version} saved` : null;
+      const lost = saves.find((save) => !(this.based && save.made === "create") && removals.every((removal) => !removal.knew.has(save.version) && (removal.version < save.version || known.get(save)!.has(removal.version))));
+      return lost ? `${uuid} is gone, though nobody removed what ${lost.version} saved` : null;
     }
     if (!standing.length) return `${uuid} is there, though all that was saved of it was removed`;
     for (const [field, value] of Object.entries(record)) {
       const by = saves.filter((save) => save.record[field] === value && (save.fields[field] ?? save.version) === save.version);
       if (!by.length) return `${uuid}.${field}=${String(value)} is nobody's`;
-      const sameRecord = (a: Done, b: Done) => a === b || roots.get(b)!.some((root) => roots.get(a)!.includes(root) || root.made === "save" || this.taken.has(root.version));
+      const when = (version: string) => this.arrived.get(version) ?? Infinity;
+      const byField = Object.keys(by[0]!.fields).length > 0;
+      // An edit that beats every removal of `a`, of a record that `root` made and the server had merged with it by then.
+      const bringsBack = (edit: Done, root: Done, a: Done) =>
+        removals.every((removal) => !removal.knew.has(a.version) || (edit.version > removal.version && (root.made === "save" || when(root.version) < when(removal.version))));
+      const sameRecord = (a: Done, b: Done) => a === b || roots.get(b)!.some((root) => roots.get(a)!.includes(root) || (byField && bringsBack(b, root, a)));
       if (!by.some((save) => standing.some((each) => sameRecord(save, each)))) return `${uuid}.${field}=${String(value)} is of a record that was removed`;
     }
     return null;
