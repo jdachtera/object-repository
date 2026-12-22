@@ -275,7 +275,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     const logged = byRecord(await target.standing(UUIDS.map((uuid) => ({ model: "Note", uuid })), ctx));
     const standing = [...logged.values()].map((changes) => standingChange(changes)!).filter(({ kind }) => kind === "saved");
     expect(Object.fromEntries(standing.map(({ uuid, record }) => [uuid, data(record)])), `the server, ${where}`).toEqual(want);
-    const has = new Set((await store.query(plan("__sync_changes__"), ctx)).map((row) => String(row.version)));
+    // (The row below 0 says up to which removal the log has forgotten.)
+    const has = new Set((await store.query(plan("__sync_changes__"), ctx)).filter((row) => Number(row.seq) > 0).map((row) => String(row.version)));
     for (const uuid of UUIDS) expect(users.verdict(uuid, want[uuid], (version) => options.forget && !has.has(version)), where).toBeNull();
     return want;
   };
