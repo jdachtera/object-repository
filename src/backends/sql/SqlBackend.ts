@@ -2008,27 +2008,21 @@ export class SqlBackend
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const { rewrites, saves } = splitRewrites(this.saveQueue);
-    let saved = saves;
+    const { rewrites, saves: queued } = splitRewrites(this.saveQueue);
     let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
-    for (const change of saved) {
+    for (const change of queued) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
         change.record.uuid = generateUuid();
       }
     }
-    // Insert-only writes (`Repository.create`) go their own way: they must never overwrite. A second
-    // insert of a uuid in the same batch is a duplicate, as in the reference.
-    const queued = saved;
-    let inserts = claimInserts(saved.filter((change) => change.insert));
-    // A record saved twice before one persist is written once, as last saved: Postgres refuses to
-    // upsert the same row twice in one statement, and the later save carries the whole record anyway.
-    saved = collapseSaves(saved.filter((change) => !change.insert));
+    const runs = this.writeRuns(queued);
+    const saves = runs.flatMap((run) => run.saves);
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...rewrites, ...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...rewrites, ...queued, ...removed].map((c) => c.model))) await this.ensure(model);
 
     // An "ignore" insert another writer's row beat is known only from its statement's result, which a
     // batch-only driver (D1) hands back once the batch has run.
@@ -2038,18 +2032,22 @@ export class SqlBackend
     const kept = new Set<PersistedChange>();
     const conditional = await this.conditionalRemovals(removed);
     let rewritten: Resolved = { saved: [], removed: [] };
+    const inserts = runs.some((run) => run.inserts.length > 0);
     const writes = async (exec: SqlExecutor) => {
       kept.clear(); // (tried again)
-      const removals = await this.judgeRemovals(exec, conditional, [...saved, ...inserts], kept);
-      inserts = await this.writeInserts(exec, inserts, lost, settled);
-      if (rewrites.length) {
-        rewritten = await this.applyRewrites(exec, rewrites, rewritten);
-        await this.writeChanges(exec, rewritten.saved, rewritten.removed, true);
+      const removals = await this.judgeRemovals(exec, conditional, runs.flatMap((run) => [...run.saves, ...run.inserts]), kept);
+      const certain = removed.filter((change) => !change.where || removals.certain.has(change));
+      for (const [i, run] of runs.entries()) {
+        run.inserts = await this.writeInserts(exec, run.inserts, lost, settled);
+        if (i === 0 && rewrites.length) {
+          rewritten = await this.applyRewrites(exec, rewrites, rewritten);
+          await this.writeChanges(exec, rewritten.saved, rewritten.removed, true);
+        }
+        await this.writeChanges(exec, run.saves, i === runs.length - 1 ? certain : []);
       }
-      await this.writeChanges(exec, saved, removed.filter((change) => !change.where || removals.certain.has(change)));
       await this.removeConditionally(exec, removals, kept, settled);
     };
-    const several = rewrites.length + saved.length + inserts.length + removed.length > 1;
+    const several = rewrites.length + queued.length + removed.length > 1;
     const write = async () => {
       if (this.exec.transaction) await this.exec.transaction(writes);
       else await this.inScope(() => writes(this.exec), several);
@@ -2062,19 +2060,22 @@ export class SqlBackend
           break;
         } catch (error) {
           // A batch taken back because a row it rewrites was written since it was read (`holdAsRead`) is made again.
-          if (!rewrites.length || inserts.length || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
+          if (!rewrites.length || inserts || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
           if (attempt === PATCH_ATTEMPTS) throw new PatchContentionError(rewrites[0]!.model, PATCH_ATTEMPTS, "rewrite");
           rewritten = { saved: [], removed: [] };
         }
       }
     } catch (error) {
-      throw this.uniqueViolation(error) ?? conditionFailure(error, removed) ?? (await this.blobLayoutFailure(error, [...saved, ...inserts].map((c) => c.model))) ?? error;
+      throw this.uniqueViolation(error) ?? conditionFailure(error, removed) ?? (await this.blobLayoutFailure(error, queued.map((c) => c.model))) ?? error;
     }
-    inserts = inserts.filter((change) => !lost.has(change));
     removed = removed.filter((change) => !kept.has(change));
-    // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
-    const written = new Set<PersistedChange>([...inserts, ...saved]);
-    saved = [...rewritten.saved, ...queued.filter((change) => written.has(change)), ...saved.filter((change) => !queued.includes(change))];
+    // Reported in the order queued, several saves of a record written as one where the last of them was (`WriteRun`); an
+    // ignored insert wrote nothing and isn't reported.
+    const written = [...runs.flatMap((run) => run.inserts).filter((change) => !lost.has(change)), ...saves];
+    const place = new Map(queued.map((change, i) => [change, i]));
+    for (const { last } of runs) for (const [change, at] of last) place.set(change, at);
+    written.sort((a, b) => place.get(a)! - place.get(b)!);
+    const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
     for (const change of saved) {
@@ -2084,6 +2085,52 @@ export class SqlBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /**
+   * A flush's saves and inserts in the runs they are written in. All of them are one run where that comes to the same,
+   * its inserts first (they go their own way, for they never overwrite; a second one of a uuid is a duplicate, as in
+   * the reference), and a record saved several times written once, for Postgres doesn't upsert a row twice in one statement.
+   *
+   * A unique index sees each write as it lands, though, and a value that one record gives up is free for those written
+   * after it. So a record saved again with another value of a unique key starts a new run: written once, as it was last
+   * saved, it would still hold the value it had meanwhile given up, or never give up one another takes. And so
+   * does an insert after a save that may have given one up.
+   */
+  private writeRuns(queued: readonly PersistedChange[]): WriteRun[] {
+    const inserts = new Set(claimInserts(queued.filter((change) => change.insert)));
+    const keys = new Map<string, UniqueKeySpec[]>();
+    const keysOf = (model: string) => keys.get(model) ?? keys.set(model, uniqueKeySpecs(this.indexes.get(model) ?? [])).get(model)!;
+    const runs: Array<{ inserts: PersistedChange[]; saves: Map<string, PersistedChange>; last: Map<PersistedChange, number>; moved: Set<string> }> = [];
+    const start = () => (runs.push({ inserts: [], saves: new Map(), last: new Map(), moved: new Set() }), runs[runs.length - 1]!);
+    let run = start();
+    const queuedAs = new Map<string, JsonObject>(); // by record, what this flush has made of it so far
+    const savedYet = new Set<string>();
+    queued.forEach((change, at) => {
+      const { model, record } = change;
+      const key = `${model}\0${String(record.uuid)}`;
+      const before = queuedAs.get(key);
+      queuedAs.set(key, record);
+      if (change.insert) {
+        if (!inserts.has(change)) return;
+        if (run.moved.has(model) && !savedYet.has(key)) run = start();
+        run.inserts.push(change);
+        return;
+      }
+      savedYet.add(key);
+      const specs = keysOf(model);
+      const moves = before !== undefined && specs.some((spec) => uniqueKey(before, spec) !== uniqueKey(record, spec));
+      if (moves && run.saves.has(key)) run = start();
+      // (One that says nothing of its fields is most often of a new record, which gives nothing up.)
+      if (moves || (change.dirty && specs.some((spec) => movesKey(change.dirty!, spec)))) run.moved.add(model);
+      const previous = run.saves.get(key);
+      if (!previous) return void run.saves.set(key, change);
+      const { dirty: _dropped, ...rest } = change;
+      const merged = previous.dirty && change.dirty ? { ...rest, dirty: [...new Set([...previous.dirty, ...change.dirty])] } : rest;
+      run.saves.set(key, merged);
+      run.last.set(merged, at);
+    });
+    return runs.map(({ inserts, saves, last }) => ({ inserts, saves: [...saves.values()], last }));
   }
 
   /** The conditional ones of these removals (`Backend.remove`), by table, condition and what follows if it isn't met. */
@@ -3479,24 +3526,19 @@ function claimInserts(changes: PersistedChange[]): PersistedChange[] {
   });
 }
 
-function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
-  const byRecord = new Map<string, PersistedChange>();
-  for (const change of changes) {
-    const key = `${change.model}\0${String(change.record.uuid)}`;
-    const previous = byRecord.get(key);
-    if (!previous) {
-      byRecord.set(key, change);
-      continue;
-    }
-    byRecord.delete(key); // keep the queue's order: this record now goes where its last save was
-    const { dirty: _dropped, ...rest } = change;
-    byRecord.set(
-      key,
-      previous.dirty && change.dirty ? { ...rest, dirty: [...new Set([...previous.dirty, ...change.dirty])] } : rest
-    );
-  }
-  return [...byRecord.values()];
+/** Saves and inserts a flush writes together (`SqlBackend.writeRuns`). */
+interface WriteRun {
+  inserts: PersistedChange[];
+  saves: PersistedChange[];
+  /** For a save that stands for several of its record: the place of the last of them in the queue. */
+  last: ReadonlyMap<PersistedChange, number>;
 }
+
+/** Whether a save of the fields `dirty` may change which value of the unique key `spec` its record holds. */
+const movesKey = (dirty: readonly string[], spec: UniqueKeySpec): boolean => {
+  const read = [...spec.fields, ...fieldPathsOf(spec.where)].map((path) => path.split(".")[0]!);
+  return dirty.some((field) => read.includes(field));
+};
 
 /** The conditional removals of a flush (`Backend.remove`) that share a table, a condition and what becomes of them if it isn't met. */
 interface RemovalGroup {

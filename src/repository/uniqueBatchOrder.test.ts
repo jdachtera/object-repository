@@ -8,11 +8,14 @@
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text } from "../properties/factories.js";
-import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
+import { integer, text } from "../properties/factories.js";
+import { gt } from "../expressions/builders.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
+import { useEngines, onEveryEngine, withD1 } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 const engines = useEngines("rubo_");
-type Step = ["set", string, string] | ["new", string, string] | ["del", string];
+withD1(engines);
+type Step = ["set", string, string] | ["new", string, string] | ["create", string, string] | ["del", string];
 async function run(b: Backend, steps: Step[]) {
   const orm = new RepositoryManager({ backend: b });
   const r = orm.define({ name: "rubo_items", properties: { k: text() }, indexes: [{ name: "k", fields: ["k"], unique: true }] });
@@ -23,6 +26,7 @@ async function run(b: Backend, steps: Step[]) {
   for (const s of steps) {
     if (s[0] === "set") { const x = (await r.get(s[1]))!; x.k = s[2]; r.save(x); }
     else if (s[0] === "new") r.save(r.createInstance({ uuid: s[1], k: s[2] }));
+    else if (s[0] === "create") r.queueCreate({ uuid: s[1], k: s[2] });
     else r.remove((await r.get(s[1]))!);
   }
   try { await r.persist(); } catch (e) { return "refused"; }
@@ -38,7 +42,17 @@ const cases: Record<string, Step[]> = {
   moveAwayThenReuse: [["set", "a", "9"], ["new", "c", "1"]],
   reuseThenMoveAway: [["new", "c", "1"], ["set", "a", "9"]],
   moveAwayThenTake: [["set", "a", "9"], ["set", "b", "1"]],
-  takeThenMoveAway: [["set", "b", "1"], ["set", "a", "9"]]
+  takeThenMoveAway: [["set", "b", "1"], ["set", "a", "9"]],
+  moveAwayThenCreate: [["set", "a", "9"], ["create", "c", "1"]],
+  createThenMoveAway: [["create", "c", "1"], ["set", "a", "9"]],
+  // One record saved more than once: each of its saves in its place, for what the others take in between.
+  moveAwayAndOn: [["set", "a", "9"], ["new", "c", "1"], ["set", "a", "5"]],
+  swapThroughAThird: [["set", "a", "9"], ["set", "b", "1"], ["set", "a", "2"]],
+  moveAwayAndStay: [["set", "a", "9"], ["new", "c", "1"], ["set", "a", "9"]],
+  moveAwayAndBack: [["set", "a", "9"], ["new", "c", "1"], ["set", "a", "1"]],
+  passThroughATakenOne: [["set", "a", "2"], ["set", "a", "9"]],
+  createAndMoveOn: [["create", "c", "8"], ["set", "c", "9"], ["create", "d", "8"]],
+  round: [["set", "a", "9"], ["set", "b", "1"], ["set", "a", "2"], ["set", "b", "9"], ["set", "a", "1"], ["set", "b", "2"]]
 };
 describe("a persist that moves unique values", () => {
   for (const [name, steps] of Object.entries(cases)) onEveryEngine(engines, name, (b) => run(b, steps));
@@ -55,9 +69,50 @@ describe("a persist that moves unique values", () => {
       moveAwayThenReuse: "a=9,b=2,c=1",
       reuseThenMoveAway: "refused",
       moveAwayThenTake: "a=9,b=1",
-      takeThenMoveAway: "refused"
+      takeThenMoveAway: "refused",
+      moveAwayThenCreate: "a=9,b=2,c=1",
+      createThenMoveAway: "refused",
+      moveAwayAndOn: "a=5,b=2,c=1",
+      swapThroughAThird: "a=2,b=1",
+      moveAwayAndStay: "a=9,b=2,c=1",
+      moveAwayAndBack: "refused",
+      passThroughATakenOne: "refused",
+      createAndMoveOn: "a=1,b=2,c=9,d=8",
+      round: "a=1,b=2"
     });
   });
+});
+
+describe("a persist that saves records again and again", () => {
+  type Row = { uuid: string; k?: string; n?: number };
+  onEveryEngine(engines, "stores the last of each, and reports it last", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const items = orm.define({ name: "rubo_items", properties: { k: text(), n: integer() }, indexes: [{ name: "k", fields: ["k"], unique: true, where: gt("n", 0) }] });
+    await orm.ready();
+    const rows = Array.from({ length: 6 }, (_, i) => items.createInstance({ uuid: `r${i}`, k: `k${i}`, n: i % 3 }));
+    for (const row of rows) items.save(row);
+    await items.persist();
+    const told = new Map<string, unknown>();
+    const stop = backend.changes((event) => void told.set(event.uuid, [event.record?.k, event.record?.n]), SYSTEM_CONTEXT);
+    let seed = 11;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const outcomes: string[] = [];
+    for (let round = 0; round < 40; round++) {
+      const steps = 2 + random(9);
+      for (let i = 0; i < steps; i++) {
+        const row = (await items.get(`r${random(6)}`))!;
+        if (random(3)) row.k = `k${random(8)}`;
+        else row.n = random(3);
+        items.save(row);
+      }
+      outcomes.push(await items.persist().then(() => "stored", () => "refused"));
+    }
+    stop();
+    const stored = (await new RepositoryManager({ backend }).define({ name: "rubo_items", properties: { k: text(), n: integer() } }).all().sort("uuid").list()) as Row[];
+    for (const row of stored) if (told.has(row.uuid)) expect([row.uuid, told.get(row.uuid)]).toEqual([row.uuid, [row.k, row.n]]);
+    expect(new Set(outcomes)).toEqual(new Set(["stored", "refused"]));
+    return { outcomes, stored: stored.map(({ uuid, k, n }) => [uuid, k, n]) };
+  }, 120_000, { "Postgres (pg-mem)": "it keeps the writes of a transaction it rolls back" });
 });
 
 describe("the unique values a persist leaves behind", () => {
