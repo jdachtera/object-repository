@@ -220,8 +220,8 @@ export class SyncTargetAdapter implements TransportAdapter {
           }
           const atomic = this.target.atomic?.(ctx) ?? false;
           if (atomic && part === true) return fail("ATOMIC_PUSH", "A push is taken as a whole or not at all here: push all there is at once.");
-          const { accepted, rejected } = await this.checkPush(list, ctx);
-          if (atomic && rejected.length) rejected.push(...(await this.notApplied(accepted.splice(0), ctx)));
+          const checked = await this.checkPush(list, ctx);
+          const { accepted, rejected } = atomic && checked.rejected.length ? { accepted: [], rejected: await this.allRefused(checked, ctx) } : checked;
           const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
           // A target that reports its own pushes notifies through `targetFeed` instead.
           if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
@@ -371,14 +371,22 @@ export class SyncTargetAdapter implements TransportAdapter {
     return { accepted, rejected };
   }
 
-  /** The refusals of the changes of an all-or-nothing push that would have been taken, but for another one. */
-  private async notApplied(changes: readonly SyncChange[], ctx: Context): Promise<SyncRejection[]> {
-    const logged = await this.logOf(changes, ctx);
-    return changes.map(({ model, uuid }) => {
+  /**
+   * The refusals of an all-or-nothing push some changes of which were refused: of all of them. A stamp too far ahead
+   * keeps its edit, which comes again under another; so either all of them do, or none.
+   */
+  private async allRefused({ accepted, rejected }: { accepted: readonly SyncChange[]; rejected: readonly SyncRejection[] }, ctx: Context): Promise<SyncRejection[]> {
+    const again = rejected.every(({ code }) => code === "VERSION_AHEAD");
+    const why = again
+      ? { code: "VERSION_AHEAD", message: "Another change of this push is stamped ahead of the server's clock; none was stored." }
+      : { code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored." };
+    const logged = await this.logOf(accepted, ctx);
+    const others = accepted.map(({ model, uuid }) => {
       const stored = standingChange(logged.get(recordKey({ model, uuid })) ?? []);
       const current = this.target.standing || this.target.latest ? { current: stored && this.visibleChange(stored, ctx) } : {};
-      return { model, uuid, code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored.", ...current };
+      return { model, uuid, ...why, ...current };
     });
+    return [...rejected.map((rejection) => (rejection.code === "VERSION_AHEAD" ? { ...rejection, ...why } : rejection)), ...others];
   }
 
   /** What the target has logged of the records `changes` name that tells what they stand at, by `recordKey`. */

@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import type { SyncTarget } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
-import { MODES, open, serve, settle, type Mode, type Replica } from "./replicas.testutil.js";
+import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
 /** Save these titles in one persist. */
@@ -57,6 +57,22 @@ describe.each(MODES)("a server that takes a push as a whole or not at all [%s]",
     for (const replica of [a, b]) expect(await titles(replica)).toEqual(before);
     expect(a.heard.sort()).toEqual(["rejected FORBIDDEN n1", "rejected NOT_APPLIED n2", "rejected NOT_APPLIED n3"]);
     expect(await a.outbox()).toEqual([]);
+  });
+
+  it("takes edits with one stamped ahead of its clock together, once that has another stamp", async () => {
+    for (const refused of [false, true]) {
+      const { remote } = serve(mode, { ...atomic, adapter: { policy: { write: (_model, record) => record.title !== "bad" } } });
+      const a = open(remote, "A", mode);
+      await put(a, { n1: "0", n2: "0", n3: "0" });
+      await a.sync();
+      await withClock(3_600_000, () => put(a, { n1: "1" }));
+      await put(open(remote, "A", mode, { local: a.local }), { n2: "1", n3: refused ? "bad" : "1" });
+      const again = open(remote, "A", mode, { local: a.local });
+      await settle([again]);
+      expect(await stored(mode, remote)).toEqual(refused ? { n1: "0", n2: "0", n3: "0" } : { n1: "1", n2: "1", n3: "1" });
+      expect(await titles(again)).toEqual(await stored(mode, remote));
+      expect(await again.outbox()).toEqual([]);
+    }
   });
 
   it("takes a large push as a whole, or refuses it as a whole", async () => {

@@ -85,10 +85,10 @@ export class WhatUsersDid {
     for (const { change, insert } of entries) {
       const { uuid, kind, version, record } = change;
       const stood = before.get(uuid);
-      this.from.set(version, [...versionsIn(stood), ...(user?.knowing ?? [])]);
       const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true) ? (insert || this.based ? "create" : "save") : undefined;
       // Without the context: a user's save a conflict was opened over, or what the replica saved again by itself.
-      const again = !user && kind === "saved" && this.done.some((each) => each.uuid === uuid && data(each.record) === data(record!));
+      const again = !user && kind === "saved" ? this.done.filter((each) => each.uuid === uuid && data(each.record) === data(record!)).pop() : undefined;
+      this.from.set(version, [...versionsIn(stood), ...(user?.knowing ?? []), ...(again ? [again.version] : [])]);
       if (!again) this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, ...(made ? { made } : {}) });
       before.set(uuid, record!);
     }
