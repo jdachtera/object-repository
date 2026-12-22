@@ -15,9 +15,9 @@ import {
 import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { and, eq, inList } from "../expressions/builders.ts";
+import { canonicalAggregate, canonicalFilter, canonicalOp, canonicalQuery, MalformedNode } from "../expressions/canonical.ts";
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
-import { parseValue } from "../expressions/values.ts";
 import { applyPatch } from "../repository/patch.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
@@ -31,7 +31,7 @@ import { ValidationError } from "../properties/schema.ts";
 import { ScanLimitError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
-import { PolicyError, joinsAnotherModel } from "../backends/decorators/PolicyBackend.ts";
+import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import { compactName, isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
@@ -198,27 +198,28 @@ export class BackendAdapter implements TransportAdapter {
     return this.allowedModels ? this.allowedModels.has(model) : true;
   }
 
-  /**
-   * The model and the filter of a request, or of its plan: a model this adapter exposes, and a filter every
-   * backend can evaluate on that model's records alone. One that names another model (a semi-join, which a
-   * client's repository resolves by a read of its own) would reach past `expose` and that model's read rules.
-   */
-  private readable(source: unknown): { model: string; where: ExpressionNode } {
-    const { model, where } = (isRecord(source) ? source : {}) as { model?: unknown; where?: unknown };
-    if (typeof model !== "string" || !this.modelAllowed(model)) throw new InvalidRequest(`Model "${String(model)}" is not exposed.`, "FORBIDDEN_MODEL");
-    try {
-      parse(where as ExpressionNode).serialize(); // reaches every node of it
-    } catch {
-      throw new InvalidRequest("The filter is missing or malformed.");
-    }
-    if (joinsAnotherModel(where as ExpressionNode)) throw new InvalidRequest("A filter can't name another model: read that model first.");
-    return { model, where: where as ExpressionNode };
+  /** The model a request, or its plan, names: one this adapter exposes. */
+  private modelOf(source: unknown): string {
+    const { model } = (isRecord(source) ? source : {}) as { model?: unknown };
+    if (typeof model !== "string" || !this.modelAllowed(model)) throw new InvalidRequest(notExposed(model), "FORBIDDEN_MODEL");
+    return model;
   }
 
-  private planOf<P extends QueryPlan | AggregatePlan>(params: unknown): P {
+  /**
+   * The plan of a request, rebuilt (`expressions/canonical.ts`): of what a client sends, nothing but the
+   * plan's own keys, each of its type, gets past here. A plan is answered from its model's records alone. One
+   * that names another model (a semi-join, which a client's repository resolves by a read of its own) would
+   * reach past `expose` and that model's read rules.
+   */
+  private planOf<P>(params: unknown, rebuild: (plan: unknown) => P): P {
     const plan = isRecord(params) ? params.plan : undefined;
-    this.readable(plan);
-    return plan as P;
+    this.modelOf(plan);
+    return rebuilt(() => rebuild(plan));
+  }
+
+  /** The model and the filter of a write (`planOf`). */
+  private readable(params: unknown): { model: string; where: ExpressionNode } {
+    return { model: this.modelOf(params), where: rebuilt(() => canonicalFilter((params as { where?: unknown }).where)) };
   }
 
   /** What `model`'s portable indexes keep, as the server declares them. */
@@ -250,23 +251,23 @@ export class BackendAdapter implements TransportAdapter {
           return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}), methods });
         }
         case "query": {
-          const plan = this.planOf<QueryPlan>(request.params);
+          const plan = this.planOf(request.params, canonicalQuery);
           return this.capped(await this.backend.query(this.clamp(plan), ctx));
         }
         case "queryUuids": {
-          const plan = this.planOf<QueryPlan>(request.params);
+          const plan = this.planOf(request.params, canonicalQuery);
           // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
           if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
           return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
         }
         case "count": {
-          const plan = this.planOf<QueryPlan>(request.params);
+          const plan = this.planOf(request.params, canonicalQuery);
           const whole = { ...plan, paging: { start: 0 } };
           if (isCounting(this.backend)) return ok(await this.backend.count(whole, ctx));
           return ok((await this.backend.queryUuids(whole, ctx)).length);
         }
         case "aggregate": {
-          const plan = this.planOf<AggregatePlan>(request.params);
+          const plan = this.planOf(request.params, canonicalAggregate);
           // Reduce next to the data: natively if the store compiles `GROUP BY` / `$group`, else with
           // the shared reference reducer over the filtered rows. Either way only the summary returns.
           if (isAggregating(this.backend)) return this.capped(await this.backend.aggregate(plan, ctx));
@@ -274,7 +275,7 @@ export class BackendAdapter implements TransportAdapter {
           return this.capped(reduceAggregatePlan(plan, rows));
         }
         case "textSearch": {
-          const { model, where, paging } = this.clamp(this.planOf<QueryPlan>(request.params));
+          const { model, where, paging } = this.clamp(this.planOf(request.params, canonicalQuery));
           const { index, query, match } = request.params as { index?: unknown; query?: unknown; match?: unknown };
           if (typeof index !== "string" || typeof query !== "string" || !(match === undefined || typeof match === "string")) {
             return err("INVALID_REQUEST", "textSearch takes an index, a query and a match.");
@@ -285,7 +286,7 @@ export class BackendAdapter implements TransportAdapter {
           return hits ? this.capped(hits) : ok(null);
         }
         case "vectorSearch": {
-          const { model, where } = this.planOf<QueryPlan>(request.params);
+          const { model, where } = this.planOf(request.params, canonicalQuery);
           const hits = await this.vectorSearch(model, where, (request.params as { search?: unknown }).search, ctx);
           return hits ? this.capped(hits) : ok(null);
         }
@@ -300,7 +301,7 @@ export class BackendAdapter implements TransportAdapter {
             if (change.insert !== undefined && change.insert !== "fail" && change.insert !== "ignore") {
               return err("INVALID_RECORD", 'insert must be "fail" or "ignore".');
             }
-            if (!this.modelAllowed(change.model)) return err("FORBIDDEN_MODEL", `Model "${change.model}" is not exposed.`);
+            if (!this.modelAllowed(change.model)) return err("FORBIDDEN_MODEL", notExposed(change.model));
             // Every store stringifies a uuid it deletes or updates by, so `["<uuid>"]` would name a real
             // row while slipping past checks that look for a string. A save may omit it (a fresh insert).
             const uuid = (change.record as { uuid?: unknown } | null)?.uuid;
@@ -328,21 +329,16 @@ export class BackendAdapter implements TransportAdapter {
         case "patchMany": {
           if (!isMultiPatching(this.backend)) return err("UNSUPPORTED_METHOD", "This server's store can't patch in place.");
           const { model, where } = this.readable(request.params);
-          const { ops } = request.params as { ops?: unknown };
-          const refused = this.refuseOps(model, ops);
-          if (refused) return err("INVALID_REQUEST", refused);
-          return ok(await this.patchMany(this.backend, model, where, ops as Record<string, PatchOp>, ctx));
+          const ops = this.opsOf(model, (request.params as { ops?: unknown }).ops);
+          return ok(await this.patchMany(this.backend, model, where, ops, ctx));
         }
         case "upsert": {
           if (!isMultiPatching(this.backend) || !this.backend.capabilities.insertOnly) return err("UNSUPPORTED_METHOD", "This server's store can't upsert atomically.");
           const { model, where } = this.readable(request.params);
           const { set, setOnInsert } = request.params as { set?: unknown; setOnInsert?: unknown };
           if (!isRecord(set) || !isRecord(setOnInsert)) return err("INVALID_REQUEST", "upsert takes set and setOnInsert records.");
-          const ops: Record<string, PatchOp> = Object.fromEntries(Object.entries(set).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
-          if (Object.keys(ops).length) {
-            const refused = this.refuseOps(model, ops);
-            if (refused) return err("INVALID_REQUEST", refused);
-          }
+          const sets = Object.fromEntries(Object.entries(set).map(([name, value]) => [name, { kind: "set", value }]));
+          const ops = Object.keys(sets).length ? this.opsOf(model, sets) : {};
           try {
             return ok(await this.upsert(this.backend, model, where, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
           } catch (error) {
@@ -402,36 +398,22 @@ export class BackendAdapter implements TransportAdapter {
     });
   }
 
-  /** Why a client's patch ops can't be run, or `null` when they are well-formed for `model`. */
-  private refuseOps(model: string, ops: unknown): string | null {
-    if (typeof ops !== "object" || ops === null || Array.isArray(ops) || Object.keys(ops).every(isDerived)) return "patchMany takes ops by field.";
+  /**
+   * A client's patch ops, rebuilt (as `planOf`), on stored fields of `model`. The library's own fields are left
+   * out: they are computed here (`patchMany`), whatever the client sent.
+   */
+  private opsOf(model: string, ops: unknown): Record<string, PatchOp> {
+    if (!isRecord(ops) || Object.keys(ops).every(isDerived)) throw new InvalidRequest("patchMany takes ops by field.");
     const declared = this.lookup(model);
-    for (const [name, op] of Object.entries(ops as Record<string, unknown>)) {
-      if (isDerived(name)) continue; // computed here (`patchMany`), whatever the client sent
-      if (name === "uuid" || name.startsWith("_") || name.includes(".") || name in Object.prototype) return `"${name}" can't be patched.`;
+    const checked: [string, PatchOp][] = [];
+    for (const [name, op] of Object.entries(ops)) {
+      if (isDerived(name)) continue;
+      if (name === "uuid" || name.startsWith("_") || name.includes(".") || name in Object.prototype) throw new InvalidRequest(`"${name}" can't be patched.`);
       const property = declared?.[name] as { kind?: string } | undefined;
-      if (this.models && (!property || property.kind === "computed")) return `"${model}.${name}" isn't a stored field of the model.`;
-      const { kind, value, by, values } = (op ?? {}) as { kind?: unknown; value?: unknown; by?: unknown; values?: unknown };
-      if (kind === "set" || kind === "unset") continue;
-      if (kind === "inc" || kind === "mul") {
-        if ((typeof by === "number" && Number.isFinite(by)) || (typeof by === "string" && by !== "")) continue;
-        return `${kind} on "${name}" takes a finite number.`;
-      }
-      if (kind === "push" || kind === "addToSet" || kind === "pull") {
-        if (Array.isArray(values)) continue;
-        return `${kind} on "${name}" takes a list of values.`;
-      }
-      if (kind === "setExpr") {
-        try {
-          parseValue(value as never);
-          continue;
-        } catch {
-          return `The value expression for "${name}" is malformed.`;
-        }
-      }
-      return `"${String(kind)}" isn't a patch op.`;
+      if (this.models && (!property || property.kind === "computed")) throw new InvalidRequest(`"${model}.${name}" isn't a stored field of the model.`);
+      checked.push([name, rebuilt(() => canonicalOp(op, name))]);
     }
-    return null;
+    return Object.fromEntries(checked);
   }
 
   /**
@@ -451,7 +433,6 @@ export class BackendAdapter implements TransportAdapter {
     ctx: Context
   ): Promise<{ count: number; saved: PersistedChange[] }> {
     const hidden = this.hiddenFrom(model, ctx);
-    ops = Object.fromEntries(Object.entries(ops).filter(([name]) => !isDerived(name)));
     // What a portable index keeps of the patched fields, recomputed with them. (Not what a policy hides
     // from this caller, nor from fields it hides: the policy computes that itself.)
     const derived = derivedTouched(this.derivedOf(model), Object.keys(ops)).filter((field) => !hidden?.has(field.name));
@@ -658,6 +639,20 @@ class InvalidRequest extends Error {
     super(message);
   }
 }
+
+/**
+ * What `rebuild` makes of a client's plan, node or op (`expressions/canonical.ts`). One it can't rebuild is the
+ * client's mistake, one nested too deep to walk included.
+ */
+function rebuilt<T>(rebuild: () => T): T {
+  try {
+    return rebuild();
+  } catch (error) {
+    throw new InvalidRequest(error instanceof MalformedNode ? error.message : "The request is malformed.");
+  }
+}
+
+const notExposed = (model: unknown): string => `Model "${typeof model === "string" ? model : typeof model}" is not exposed.`;
 
 function ok(result: unknown): WireResponse {
   return { ok: true, result: result as WireResponse["result"] };

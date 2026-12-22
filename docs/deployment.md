@@ -98,7 +98,11 @@ With `models`, the adapter checks every record a client persists against the ser
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
 rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth: a client build can be
 old, modified or hostile. `expose` keeps internal models off the wire, and a filter that names another
-model (a semi-join sent as such, which no client of this library does) is refused. `maxRows` refuses a result
+model (a semi-join sent as such, which no client of this library does) is refused. Of a filter, a sort, a
+plan or a patch, the adapter passes on what it knows and nothing else: each is rebuilt from the keys its type
+has, and one with an unknown type or operator, or a name that isn't text, is `INVALID_REQUEST`. A
+`PolicyBackend` does the same for itself wherever one of its rules applies, so an application's own node type
+is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
