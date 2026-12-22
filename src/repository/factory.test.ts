@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { defineFactory, sequence } from "./factory.js";
-import { text, integer, relationToOne, relationToMany } from "../properties/factories.js";
+import { text, integer, scalar, relationToOne, relationToMany } from "../properties/factories.js";
 import { ValidationError } from "../properties/schema.js";
 
 interface Author {
@@ -149,5 +149,52 @@ describe("defineFactory — seeding / fixtures", () => {
       properties: { title: text(), author: relationToOne<Author>({ model: "Author", remoteProperty: "books" }) }
     });
     expect(await coldAuthors.get(book.author!.uuid)).toMatchObject({ name: "Ada" });
+  });
+
+  it("gives each record a to-many list of its own, from one literal list", async () => {
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    const authors = orm.define({ name: "Author", properties: { name: text(), books: relationToMany<Book>({ model: "Book", remoteProperty: "author" }) } });
+    const books = orm.define({ name: "Book", properties: { title: text(), author: relationToOne<Author>({ model: "Author", remoteProperty: "books" }) } });
+    const factory = defineFactory(authors, { defaults: { name: "x", books: [] } });
+    const none: never[] = [];
+    const [a, b, c, d] = [factory.build(), factory.build(), ...factory.buildMany(2, { books: none })];
+    books.save(books.createInstance({ uuid: "book", title: "t", author: a! }));
+    for (const author of [a, b, c, d]) authors.save(author!);
+    await authors.persist();
+    expect([a, b, c, d].map((author) => author!.books!.length)).toEqual([1, 0, 0, 0]);
+    expect((await books.get("book"))!.author!.uuid).toBe(a!.uuid);
+    const listed = factory.build({ books: a!.books });
+    expect(listed.books![0]).toBe(a!.books![0]); // the related record itself
+  });
+
+  it("takes a literal that holds a Set or an instance of a class as it is, a property's default too", async () => {
+    class Money {
+      constructor(readonly cents: number) {}
+    }
+    interface Prefs {
+      muted: Set<string>;
+      limit: Money;
+    }
+    const prefs = (): Prefs => ({ muted: new Set(["news"]), limit: new Money(500) });
+    const schema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "test",
+        validate: (value: unknown) => ((value as Prefs).muted instanceof Set && (value as Prefs).limit instanceof Money ? { value: value as Prefs } : { issues: [{ message: "must hold a Set and an amount" }] })
+      }
+    };
+    const codec = {
+      encode: (value: Prefs) => ({ muted: [...value.muted], limit: value.limit.cents }),
+      decode: (stored: { muted: string[]; limit: number }) => ({ muted: new Set(stored.muted), limit: new Money(stored.limit) })
+    };
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    const plain = orm.define({ name: "Plain", properties: { prefs: scalar<Prefs, never>(schema, codec as never) } });
+    const withDefault = orm.define({ name: "WithDefault", properties: { prefs: scalar<Prefs, never>(schema, codec as never, { default: prefs() }) } });
+    const made = [
+      (await withDefault.create({})).instance,
+      await defineFactory(plain, { defaults: { prefs: prefs() } }).create(),
+      await defineFactory(plain).create({ prefs: prefs() })
+    ];
+    expect(made.map((record) => [[...record.prefs!.muted], record.prefs!.limit])).toEqual([[["news"], new Money(500)], [["news"], new Money(500)], [["news"], new Money(500)]]);
   });
 });

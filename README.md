@@ -95,6 +95,10 @@ orm.define({
 });
 ```
 
+A default that is an array or a plain object is copied for each record; one that holds a class instance edited in
+place (a `Set`, say) should be a function. A property's `unique: true` holds for every record: an index over the same
+field for some of them (`where`), or a TTL index, takes another name.
+
 Values follow the same rules on every engine: `integer()` holds a safe integer, text can't contain
 U+0000, and computed writes are validated like literals. `define()` refuses reserved names (`uuid`,
 `_id`, `_extra`, …), names starting with `__` or `$`, and names containing `.`.
