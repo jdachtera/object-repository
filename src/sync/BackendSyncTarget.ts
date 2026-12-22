@@ -20,7 +20,7 @@ import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
-import { HybridLogicalClock, hlcMadeAt, hlcNode, hlcPast, hlcPhysicalTime } from "./hlc.ts";
+import { HybridLogicalClock, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
 import { byRecord, recordKey, standingChange } from "./merge.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -598,11 +598,15 @@ export class BackendSyncTarget implements SyncTarget {
     }
     if (accepted.length) await this.append(accepted, parents, ctx);
     if (beaten.length) {
+      // Told as well: a record its device made anew has to be made past the removal, or it is gone for everyone.
+      const told = new Map(beaten.map((change) => [recordKey(change), toChange(stored.get(recordKey(change))!)]));
       // Another process may have dropped the removal while they were stored, and not them with it. It says so before
       // it reads what to drop: said by now, they are taken as of a record the log doesn't know; if not, it finds them.
       const { upTo, version } = await this.forgotten();
       const late = beaten.filter((change) => stored.get(`${change.model}\u0000${change.uuid}`)!.seq <= upTo);
       if (late.length) await this.append(late.map((change) => this.pastForgotten(change, version)), new Map(), ctx);
+      for (const change of late) told.delete(recordKey(change));
+      conflicts.push(...told.values());
     }
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
   }
@@ -712,7 +716,7 @@ export class BackendSyncTarget implements SyncTarget {
     const own = inList("version", change.base === null ? [change.version] : [change.version, change.base as string]);
     // … and what the same device has stored since: this is then a push it had given up on that arrives only now, and
     // what it changed is in the later one. Merged, it would undo that.
-    const since = change.base !== null && hlcPhysicalTime(change.version) !== null ? and(gt("version", change.version), endsWith("version", hlcNode(change.version))) : null;
+    const since = change.base !== null && hlcIsEdit(change.version) ? and(gt("version", change.version), endsWith("version", hlcNode(change.version))) : null;
     const logged = follows ? [] : ((await this.changes
       .all()
       .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), since ? or(own, since) : own))

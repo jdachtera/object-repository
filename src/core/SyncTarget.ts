@@ -159,7 +159,10 @@ export interface SyncPullResult {
 export interface SyncPushResult {
   /** Server-acknowledged uuids; the client may drop these from its outbox. */
   acknowledged: Uuid[];
-  /** Changes the server rejected as conflicts, for the client's merge policy to resolve. */
+  /**
+   * What the server holds in place of changes it rejected as conflicts, for the client's merge policy to resolve; also a
+   * removal that beats a field-level change it took.
+   */
   conflicts: SyncChange[];
   /**
    * Changes the server refused outright (a write its access policy denies, a record its model refuses,

@@ -1087,7 +1087,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const kept: string[] = [];
     const counted: string[] = [];
     if (this.named || uncounted.length) {
-      const ours = new Set([...(await this.outbox(ctx)).map((entry) => keyOfChange(entry.change)), ...this.unsettled.keys(), ...this.kept]);
+      const ours = new Set([...(await this.outbox(ctx)).map((entry) => keyOfChange(entry.change)), ...this.unsettled.keys()]);
+      for (const { uuid } of await this.readLocal(STATE_MODEL, all(), ctx)) {
+        if (String(uuid).startsWith(KEPT)) ours.add(String(uuid).slice(KEPT.length));
+      }
       /** The synced records of a model here that `named` lacks, and that aren't known to be this replica's alone. */
       const missing = async (model: string, named: ReadonlySet<string>) =>
         (await this.readLocal(model, exists(VERSION_FIELD), ctx, [VERSION_FIELD]))
@@ -1221,6 +1224,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           unsent.delete(key);
         } else if (unsent.has(key) || this.isEdited(key)) {
           if (!this.retrying) this.deferred.set(key, incoming); // what waits goes on waiting for the push's answer
+          // A record made here in place of one that was removed: from here on, made after that removal. Were it pushed
+          // as one there has never been, a later removal of its own would look like this one.
+          const anew = incoming.kind === "removed" && (base?.version ?? null) === null && !base?.held && !unsent.get(key)?.some(({ change }) => this.sent.has(change.version));
+          if (anew) this.setBase(key, { version: incoming.version, held: false }, ctx);
           continue;
         }
         this.deferred.delete(key);
@@ -1716,6 +1723,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.put(STATE_MODEL, { uuid: KEPT + key }, ctx);
       this.kept.add(key);
     } else {
+      this.isTheirs(rejection, ctx);
       // Where the server has nothing for it this client may see, its copy goes too.
       this.replace(model, uuid, current?.record ? received(current) : null, rows, ctx, current ?? undefined, versionOf(rows.get(key)) ?? "");
       // Field by field, the server's latest change isn't all it has of the record.

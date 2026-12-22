@@ -7,6 +7,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import type { Backend } from "../core/Backend.js";
+import type { SyncTarget } from "../core/SyncTarget.js";
 import type { Context } from "../core/types.js";
 import { eq } from "../expressions/index.js";
 import { text } from "../properties/factories.js";
@@ -113,6 +114,26 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
     await b.notes.create({ uuid: "day", title: "new" }); // B never had the old one, nor its removal
     await settle([b, a, c]);
     for (const replica of [a, b, c]) expect(await replica.rows()).toEqual([{ uuid: "day", title: "new" }]);
+  });
+
+  it("nor does it go where that removal reaches the server just before it", async () => {
+    const { remote } = serve(mode);
+    let between: (() => Promise<void>) | null = null;
+    const slow: SyncTarget = {
+      pull: (cursor, c, options) => remote.pull(cursor, c, options),
+      push: async (changes, c, options) => {
+        await between?.();
+        between = null;
+        return remote.push(changes, c, options);
+      }
+    };
+    const [a, b, c] = [open(remote, "A", mode), open(slow, "B", mode), open(remote, "C", mode)];
+    await a.notes.create({ uuid: "day", title: "old", body: "old" });
+    await b.notes.create({ uuid: "day", title: "new" });
+    await a.remove("day");
+    between = () => a.sync(); // after B has pulled
+    await settle([b, a, c, b]);
+    for (const replica of [a, b, c]) expect([replica.nodeId, await replica.rows()]).toEqual([replica.nodeId, [{ uuid: "day", title: "new" }]]);
   });
 
   it("answers what it stored while a reconcile runs", async () => {

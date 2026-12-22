@@ -285,6 +285,34 @@ describe.each(MODES)("a record removed elsewhere before its device heard that it
     });
   }
 
+  it("stays removed: one made anew, of a uuid whose last record was removed", async () => {
+    for (const restarted of [false, true]) {
+      const { remote } = serve(mode);
+      const { how, target } = lossy(remote);
+      const b = open(remote, "B", mode);
+      await b.notes.create({ uuid: "n1", title: "old" });
+      await b.edit("n1", { body: "old" });
+      await b.sync();
+      await b.remove("n1");
+      await b.sync();
+      let a = open(target, "A", mode);
+      await a.notes.create({ uuid: "n1", title: "new" }); // not knowing of the old one
+      how.lose = true;
+      await expect(a.sync()).rejects.toThrow("answer lost");
+      await b.sync();
+      expect(await b.rows()).toEqual([{ uuid: "n1", title: "new" }]);
+      await tick();
+      await b.remove("n1");
+      await b.sync();
+      if (restarted) a = open(remote, "A", mode, { local: a.local });
+      await settle([a, b]);
+      // Based, A is asked where the server had to give its change another stamp: it can't tell it is the same.
+      if (mode === "based") expect(a.heard).toEqual(["conflict n1"]);
+      else expect([restarted, await a.rows()]).toEqual([restarted, []]);
+      expect([restarted, await b.rows()]).toEqual([restarted, []]);
+    }
+  });
+
   it("one made here that the server never had stays, whenever an earlier one of its uuid was removed", async () => {
     for (const restarted of [false, true]) for (const removed of [-60_000, 60_000]) {
       const { remote } = serve(mode);

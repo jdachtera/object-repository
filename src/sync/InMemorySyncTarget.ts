@@ -46,11 +46,13 @@ export class InMemorySyncTarget implements SyncTarget {
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must not be dropped. Append + acknowledge; clients merge per-field on pull.
-      const current = change.fieldVersions ? undefined : this.latestChange(change.model, change.uuid);
-      if (!current || change.version > current.version) {
+      const current = this.latestChange(change.model, change.uuid);
+      if (!current || change.fieldVersions || change.version > current.version) {
         this.log.push(change);
         acknowledged.push(change.uuid);
         accepted.push(change);
+        // … but a removal counts for all of them: a record its device made anew has to be made past it.
+        if (current?.kind === "removed" && change.version <= current.version) conflicts.push(current);
       } else {
         // Server already holds a newer version — report it so the client adopts it.
         conflicts.push(current);
