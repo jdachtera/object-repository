@@ -9,6 +9,11 @@ import { RepositoryManager } from "./RepositoryManager.js";
 import { inc, set } from "./patch.js";
 import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
 import { all, and, concat, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { BackendAdapter } from "../transport/BackendAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { RemoteBackend } from "../transport/RemoteBackend.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("prc_");
@@ -32,7 +37,7 @@ function define(backend: Backend) {
       person: relationToOne<{ uuid: string }>({ model: "prc_people" })
     }
   });
-  return { people, jobs };
+  return { orm, people, jobs };
 }
 
 /** `backend`, with `write` run once, just after the next read of a record: the write that gets in between. */
@@ -100,6 +105,19 @@ describe("a write between a patch's read and its write", () => {
     });
   }
 
+  for (const [name, { filter, spec, other, want, refused }] of Object.entries(races)) {
+    it(`${name}, patched by a client of a server`, async () => {
+      const store = new InMemoryBackend();
+      const them = await seed(store);
+      const server = define(store);
+      const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: store, models: server.orm })), store.capabilities);
+      const mine = define(interrupted(remote, () => them.patch("a", other as never)));
+      await remote.handshake(mine.orm.fingerprint(), SYSTEM_CONTEXT);
+      expect(await mine.jobs.patchWhere(filter ?? all(), spec as never)).toBe(refused ? 1 : 2);
+      expect((await stored(store))[0]).toMatchObject(want);
+    });
+  }
+
   onEveryEngine(engines, "many at once: every inc counts, one claim wins", async (backend) => {
     await seed(backend);
     const callers = [0, 1, 2].map(() => define(backend).jobs);
@@ -119,7 +137,6 @@ describe("a write between a patch's read and its write", () => {
   }, undefined, { "Postgres (pg-mem)": "pg-mem runs transactions side by side: FOR UPDATE locks nothing there" });
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {
-    const { InMemoryBackend } = await import("../backends/memory/InMemoryBackend.js");
     const backend = new InMemoryBackend();
     const jobs = await seed(backend);
     await jobs.patch("b", { hits: Number.MAX_SAFE_INTEGER });

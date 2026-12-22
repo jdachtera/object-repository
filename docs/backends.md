@@ -137,6 +137,8 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   index per declared index. A
   unique index takes a partial filter on the field's type, so records without the field don't collide.
   To use an existing collection keyed by ObjectId, see `objectIdIdentity`.
+- **Writes:** a save of a loaded record sets the fields that changed. Any other save (a new instance over an
+  existing uuid, a sync, a copy) replaces the document, except for its `_id`.
 - **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation
   pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to.
 - **Limits:**
