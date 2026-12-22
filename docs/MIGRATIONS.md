@@ -3,9 +3,9 @@
 Schema and data migrations that run on every backend and never destroy anything unless you ask
 twice.
 
-> **Status: experimental.** It has not yet run against production data. Follow
-> [Running a migration safely](#running-a-migration-safely): take a backup, read the `plan()`, and
-> release destructive steps as a separate deploy.
+Before running one against production data, read
+[Running a migration safely](#running-a-migration-safely): take a backup, read the `plan()`, and
+release destructive steps as a separate deploy.
 
 - **A migration is a list of portable operations, not DDL.** It works on SQL tables, Mongo
   collections, IndexedDB and in-memory alike. A backend that can do better does (SQL turns a rename
