@@ -140,18 +140,17 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     // Enforce unique constraints *before* mutating the store, so a violation leaves it untouched.
     this.checkUnique(saved, removed);
 
-    // Update the unique index in two passes: drop every touched record's OLD key first (read from the
-    // store before it's mutated), then add the saved records' NEW keys after.
-    for (const change of [...saved, ...removed]) this.removeFromUniqueIndex(change.model, String(change.record.uuid));
-
-    for (const change of saved) {
-      this.modelStore(change.model).set(change.record.uuid as Uuid, clone(change.record));
+    // The unique index follows each write, in their order: a record saved twice gives up the first value, and
+    // one that is saved and removed both.
+    for (const { model, record } of saved) {
+      this.removeFromUniqueIndex(model, String(record.uuid));
+      this.modelStore(model).set(record.uuid as Uuid, clone(record));
+      this.addToUniqueIndex(model, record);
     }
-    for (const change of removed) {
-      this.modelStore(change.model).delete(String(change.record.uuid));
+    for (const { model, record } of removed) {
+      this.removeFromUniqueIndex(model, String(record.uuid));
+      this.modelStore(model).delete(String(record.uuid));
     }
-
-    for (const change of saved) this.addToUniqueIndex(change.model, change.record);
 
     for (const change of saved) {
       this.emit({
@@ -205,9 +204,11 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     });
     if (saved.length === 0) return 0;
     this.checkUnique(saved, []);
-    for (const change of saved) this.removeFromUniqueIndex(model, String(change.record.uuid));
-    for (const change of saved) this.modelStore(model).set(change.record.uuid as Uuid, clone(change.record));
-    for (const change of saved) this.addToUniqueIndex(model, change.record);
+    for (const { record } of saved) {
+      this.removeFromUniqueIndex(model, String(record.uuid));
+      this.modelStore(model).set(record.uuid as Uuid, clone(record));
+      this.addToUniqueIndex(model, record);
+    }
     for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
     return saved.length;
   }

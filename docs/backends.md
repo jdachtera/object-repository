@@ -170,7 +170,7 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
 - **Options:**
   - `transactions`: a persist of several records runs as one multi-document transaction. It defaults to
     whether the server is a replica set or a sharded cluster; a standalone server has none, and the
-    backend then puts back what it had written when a persist fails.
+    backend then puts back what it had written when a persist fails, the last write first.
   - `uniquePreCheck`: check unique keys before writing, for a friendlier error.
   - `decimal128`: the driver's class, needed for `decimal()` fields.
 - **Provisioning:** one collection per model, keyed by `uuid` under a unique sparse index (`uuid_1`), with an

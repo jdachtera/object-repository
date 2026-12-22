@@ -2125,6 +2125,11 @@ export class MongoBackend
    * read before the flush, and a record that didn't exist then deleted. One whose delete was conditional
    * (`conditional`: `model\0id`) may not have been deleted, and is as another client left it: only what is gone
    * comes back. Every collection is tried; the first failure is thrown.
+   *
+   * A record's old value under a unique index may be held by one written after it, or created. So the last written
+   * goes back first, and one that is refused is tried again once the others are back. Where they hold each
+   * other's values (a swap through a third one) none can be the first: their unique fields are taken off, and all
+   * of them put back then.
    */
   private async restore(
     written: ReadonlyArray<[string, readonly string[]]>,
@@ -2136,20 +2141,47 @@ export class MongoBackend
       if (!ids.length) continue;
       const identity = this.identityFor(model);
       const documents = before.get(model)!;
-      const ops = [...new Set(ids)].flatMap((id): object[] => {
+      const collection = this.db.collection(model);
+      let left = [...new Set([...ids].reverse())].flatMap((id): object[] => {
         const filter = keyFilter(id, identity);
         const document = documents.get(id);
         if (conditional.has(`${model}\0${id}`)) return document ? [{ updateOne: { filter, update: { $setOnInsert: document }, upsert: true } }] : [];
         return document ? [{ replaceOne: { filter, replacement: document, upsert: true } }] : [{ deleteOne: { filter } }];
       });
-      if (!ops.length) continue;
+      const unique = Object.fromEntries(this.uniqueFields(model).map(({ path }) => [path, ""]));
       try {
-        await this.db.collection(model).bulkWrite(ops, { ordered: false });
+        for (let parted = false; left.length; ) {
+          const refused = await this.refusedWrites(collection, left);
+          if (refused.length === left.length) {
+            const holding = refused.flatMap(({ op }) =>
+              "replaceOne" in op
+                ? [{ updateOne: { filter: (op.replaceOne as { filter: MongoFilter }).filter, update: { $unset: unique } } }]
+                : []
+            );
+            if (parted || !holding.length || !Object.keys(unique).length) throw refused[0]!.error;
+            parted = true;
+            await collection.bulkWrite(holding, { ordered: false });
+          }
+          left = refused.map(({ op }) => op);
+        }
       } catch (error) {
         failure ??= { error };
       }
     }
     if (failure) throw failure.error;
+  }
+
+  /** Send `ops`, each by itself, and resolve those a unique index refused, with its error. Any other error is thrown. */
+  private async refusedWrites(collection: MongoCollection, ops: readonly object[]): Promise<Array<{ op: object; error: unknown }>> {
+    try {
+      await collection.bulkWrite([...ops], { ordered: false });
+      return [];
+    } catch (error) {
+      const { writeErrors, code: first } = (error ?? {}) as { writeErrors?: unknown; code?: unknown };
+      const refused = (writeErrors ? [writeErrors].flat() : []) as Array<{ index?: unknown; code?: unknown }>;
+      if (!refused.length || refused.some(({ code = first, index }) => code !== 11000 || typeof index !== "number")) throw error;
+      return refused.map(({ index }) => ({ op: ops[index as number]!, error }));
+    }
   }
 
   /** Each field a unique index of `model` covers, with that index's name (the uuid aside). */
