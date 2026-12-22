@@ -47,15 +47,23 @@ import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 const OUTBOX_MODEL = "_outbox";
 /** Reserved model of the bases in based mode: per record, the server version the local copy was made from. */
 const BASE_MODEL = "_sync_base";
-/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `BASE_KEYS`, `KEPT`, `ASIDE`, `SENT`). */
+/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `BASE_KEYS`, `KEPT`, `COUNTED`, `ASIDE`, `SENT`). */
 const STATE_MODEL = "_sync_state";
 
 /** The state row holding the cursor of the last pull that went to its end (`SyncPullOptions.holds`). */
 const PULLED = "pulled";
 /** The state row saying the bases are stored under `keyOf`, not under the `model\0uuid` of 3.0.0-rc.9 and before. */
 const BASE_KEYS = "base-keys";
-/** Leads the state row of a record the server refused without saying what it holds instead: only this replica has it. */
+/**
+ * Leads the state row of a record only this replica may have: the server refused it without saying what it holds
+ * instead, or it was here before this build (`COUNTED`) and the server's log says nothing of it.
+ */
 const KEPT = "kept:";
+/**
+ * Leads the state row of a model whose records here are told apart: what is synced of it, and has no `KEPT` row, the
+ * server has had. A store kept by 3.0.0-rc.9 or before doesn't know of records it was refused.
+ */
+const COUNTED = "model:";
 /** Leads the state row of a change that waits, as a unique index here refuses it (`Aside`). */
 const ASIDE = "aside:";
 /** Leads the state row naming records made here that a push carried, stored before it goes: the server may have them. */
@@ -383,6 +391,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * changes have named so far. What is here and isn't among them at the end is gone from the server.
    */
   private named: Set<string> | null = null;
+  /** The models with a `COUNTED` row, also those not defined in this session yet. */
+  private readonly counted = new Set<string>();
+  /** The records of other models the pull under way has named; `all`: it began at the log's beginning. */
+  private uncounted: { all: boolean; named: Set<string> } | null = null;
+  /** The records with a `KEPT` row. */
+  private readonly kept = new Set<string>();
   /** How much one push carries: less from the first one a server found too large. */
   private pushChunk = PUSH_CHUNK;
   private pushSize = PUSH_SIZE;
@@ -466,6 +480,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const reshaped = shaping.filter((op) => op.model === change.model).map((op) => reshape(op, change.record, change.fieldVersions));
           if (reshaped.includes("dropped")) this.setAside(key, null);
           else if (reshaped.includes("changed")) this.setAside(key, { ...aside, change });
+        }
+        for (const op of shaping) {
+          if (op.kind !== "dropModel") continue;
+          this.counted.delete(op.model);
+          this.drop(STATE_MODEL, COUNTED + op.model, ctx);
         }
       }, ctx);
     });
@@ -999,7 +1018,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.pulledTo === undefined) {
       const state = await this.readLocal(STATE_MODEL, all(), ctx);
       this.readAside(state);
-      for (const { uuid, versions } of state) if (String(uuid).startsWith(SENT)) for (const version of versions as string[]) this.sent.set(version, String(uuid));
+      for (const { uuid, versions } of state) {
+        const row = String(uuid);
+        if (row.startsWith(SENT)) for (const version of versions as string[]) this.sent.set(version, row);
+        else if (row.startsWith(KEPT)) this.kept.add(row.slice(KEPT.length));
+        else if (row.startsWith(COUNTED)) this.counted.add(row.slice(COUNTED.length));
+      }
       this.pulledTo = String(state.find(({ uuid }) => uuid === PULLED)?.cursor ?? "");
     }
     if (this.startOver) this.cursor = null;
@@ -1015,13 +1039,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
       }
       if (from === null) this.startOver = false; // from here on, all of it comes
+      if (from === null || !this.uncounted) this.uncounted = { all: from === null, named: new Set() };
       await this.exclusive(() => (this.based ? this.takeTheirs(changes, unsent, ctx) : this.receiveAll(changes, ctx)));
       this.cursor = cursor;
       if (hasMore && cursor !== from) continue;
       if (!this.startOver || ++starts > MAX_STARTS) break;
       this.cursor = null;
     }
-    if (this.named || this.cursor !== this.pulledTo) await this.exclusive(() => this.pulled(ctx));
+    if (this.named || this.cursor !== this.pulledTo || [...this.models].some((model) => !this.counted.has(model))) await this.exclusive(() => this.pulled(ctx));
+    this.uncounted = null;
   }
 
   /** One pull; of fewer changes after one that wasn't answered in time, and of more again with each that is. */
@@ -1039,40 +1065,66 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /**
-   * A pull went to its end: remember how far. One that started over for the server also leaves here what the
-   * server no longer has. Its own edits not pushed yet stay (a record held in a conflict is one), as does what
-   * never came from the server: a record without a version, or one it refused without a word on what it holds.
+   * A pull went to its end: remember how far. One that started over for the server also leaves here what the server no
+   * longer has, which it must have had: so not what this replica has yet to push (a record held in a conflict is one),
+   * nor what never got there, a record without a version or one the server refused (`KEPT`). A record hidden from this
+   * client since goes too: nothing tells it from a removed one.
    */
   private async pulled(ctx: Context): Promise<void> {
-    const gone: Array<{ model: string; uuid: string }> = [];
+    const uncounted = [...this.models].filter((model) => !this.counted.has(model));
+    const gone: Array<{ key: string; model: string; uuid: string }> = [];
     const orphaned: string[] = [];
-    if (this.named) {
-      const ours = new Set([...(await this.outbox(ctx)).map((entry) => keyOfChange(entry.change)), ...this.unsettled.keys()]);
-      for (const { uuid } of await this.readLocal(STATE_MODEL, all(), ctx)) {
-        if (String(uuid).startsWith(KEPT)) ours.add(String(uuid).slice(KEPT.length));
-      }
-      const missing = [];
-      for (const model of this.models) {
-        for (const row of await this.readLocal(model, exists(VERSION_FIELD), ctx, [VERSION_FIELD])) {
-          const key = keyOf(model, String(row.uuid));
-          if (!this.named.has(key) && !ours.has(key)) missing.push({ key, model, uuid: String(row.uuid) });
+    const kept: string[] = [];
+    const counted: string[] = [];
+    if (this.named || uncounted.length) {
+      const ours = new Set([...(await this.outbox(ctx)).map((entry) => keyOfChange(entry.change)), ...this.unsettled.keys(), ...this.kept]);
+      /** The synced records of a model here that `named` lacks, and that aren't known to be this replica's alone. */
+      const missing = async (model: string, named: ReadonlySet<string>) =>
+        (await this.readLocal(model, exists(VERSION_FIELD), ctx, [VERSION_FIELD]))
+          .map((row) => ({ key: keyOf(model, String(row.uuid)), model, uuid: String(row.uuid) }))
+          .filter(({ key }) => !named.has(key) && !ours.has(key));
+      for (const model of uncounted) {
+        const left = await missing(model, this.uncounted!.named);
+        if (left.length && !this.uncounted!.all) {
+          this.startOver = true; // defined since the log was read, with records from before: only all of it tells
+          continue;
         }
+        counted.push(model);
+        // Unknown records of a model the server serves, it has removed, where its log has forgotten removals.
+        const served = [...this.uncounted!.named].some((key) => modelOfKey(key) === model);
+        if (!(this.named && served)) kept.push(...left.map(({ key }) => key));
       }
-      const bases = this.based ? await this.bases(missing.map(({ key }) => key), ctx) : new Map<string, BaseRow>();
-      for (const record of missing) (bases.get(record.key)?.held ? orphaned.push(record.key) : gone.push(record));
+      const own = new Set(kept);
+      if (this.named) {
+        const lost = [];
+        for (const model of new Set([...this.counted, ...counted])) lost.push(...(await missing(model, this.named)).filter(({ key }) => !own.has(key)));
+        const bases = this.based ? await this.bases(lost.map(({ key }) => key), ctx) : new Map<string, BaseRow>();
+        for (const record of lost) (bases.get(record.key)?.held ? orphaned.push(record.key) : gone.push(record));
+      }
     }
     const cursor = this.cursor;
     await this.write(() => {
-      for (const { model, uuid } of gone) {
+      for (const { key, model, uuid } of gone) {
         this.drop(model, uuid, ctx);
-        if (this.based) this.drop(BASE_MODEL, keyOf(model, uuid), ctx);
+        if (this.based) this.drop(BASE_MODEL, key, ctx);
       }
       for (const key of orphaned) this.setBase(key, { version: null, held: true }, ctx);
       for (const key of this.named ? this.aside.keys() : []) if (!this.named!.has(key)) this.setAside(key, null);
+      for (const key of kept) this.put(STATE_MODEL, { uuid: KEPT + key }, ctx);
+      for (const model of counted) this.put(STATE_MODEL, { uuid: COUNTED + model }, ctx);
       if (cursor !== null) this.put(STATE_MODEL, { uuid: PULLED, cursor }, ctx);
     }, ctx);
+    for (const key of kept) this.kept.add(key);
+    for (const model of counted) this.counted.add(model);
     this.pulledTo = cursor ?? "";
     this.named = null;
+  }
+
+  /** The server names this record, or took it: what it says of it from now on counts here. */
+  private isTheirs({ model, uuid }: Pick<SyncChange, "model" | "uuid">, ctx: Context): void {
+    const key = keyOf(model, uuid);
+    if (!this.retrying && !this.counted.has(model)) this.uncounted?.named.add(key);
+    if (this.kept.delete(key)) this.drop(STATE_MODEL, KEPT + key, ctx);
   }
 
   /** Plain and field-level mode: merge a page of changes into the local records. */
@@ -1150,6 +1202,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const [key, incoming] of arriving) {
         if (!this.retrying) this.named?.add(key);
         this.models.add(incoming.model);
+        this.isTheirs(incoming, ctx);
         this.hlc.update(incoming.version);
         const base = bases.get(key);
         const aside = this.aside.get(key);
@@ -1478,6 +1531,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           continue;
         }
         const winner = conflicts.get(key);
+        if (!rejection) this.isTheirs(change, ctx);
         if (rejection) {
           if (yields) this.storeTheirs(rejection.current!, ctx);
           else this.adoptRejected(rejection, rows, this.editedSince(change), ctx);
@@ -1595,7 +1649,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
                   settled = settled.filter((entry) => !others.includes(entry));
                   earlier.set(key, others);
                 }
-              } else if (!first) this.receive(change, rows, undefined, ctx); // its refused successor was taken back here
+              } else {
+                this.isTheirs(change, ctx);
+                if (!first) this.receive(change, rows, undefined, ctx); // its refused successor was taken back here
+              }
               // Pushed or superseded: either way resolved.
               this.dropEntries(settled, ctx);
             }
@@ -1646,6 +1703,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // the newer edit is judged on its own
     } else if (current === undefined) {
       this.put(STATE_MODEL, { uuid: KEPT + key }, ctx);
+      this.kept.add(key);
     } else {
       // Where the server has nothing for it this client may see, its copy goes too.
       this.replace(model, uuid, current?.record ? received(current) : null, rows, ctx, current ?? undefined, versionOf(rows.get(key)) ?? "");
@@ -1687,6 +1745,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const { model, uuid } = incoming;
     if (isLocalOnly(model)) return false; // a peer's bookkeeping is never ours to adopt
     this.models.add(model);
+    this.isTheirs(incoming, ctx);
     this.hlc.update(incoming.version);
     const key = keyOf(model, uuid);
     const local = rows.get(key);

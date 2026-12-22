@@ -15,8 +15,8 @@ interface Done {
   record: JsonObject;
   /** The field versions it left, with field-level sync. */
   fields: Record<string, string>;
-  /** A `create()`, or a save of a record that wasn't there. */
-  made: boolean;
+  /** How it made a record that wasn't there, if it did. A `create()` is of a new record; a save may be of one its device doesn't know of. */
+  made?: "create" | "save";
 }
 
 const data = (record: JsonObject): string => JSON.stringify(Object.entries(record).filter(([name, value]) => !name.startsWith("_") && value != null).sort());
@@ -78,10 +78,10 @@ export class WhatUsersDid {
       const { uuid, kind, version, record } = change;
       const stood = before.get(uuid);
       this.from.set(version, [...versionsIn(stood), ...(user?.knowing ?? [])]);
-      const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true);
+      const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true) ? (insert ? "create" : "save") : undefined;
       // Without the context: a user's save a conflict was opened over, or what the replica saved again by itself.
       const again = !user && kind === "saved" && this.done.some((each) => each.uuid === uuid && data(each.record) === data(record!));
-      if (!again) this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, made });
+      if (!again) this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, ...(made ? { made } : {}) });
       before.set(uuid, record!);
     }
   }
@@ -144,7 +144,7 @@ export class WhatUsersDid {
       removals.every((removal) => {
         if (known.get(save)!.has(removal.version)) return true;
         if (removal.knew.has(save.version)) return false;
-        return save.version > removal.version || forgotten(removal.version) || roots.get(save)!.some((root) => !removal.knew.has(root.version));
+        return save.version > removal.version || forgotten(removal.version) || roots.get(save)!.some((root) => root.made === "create" && !removal.knew.has(root.version));
       });
     const standing = saves.filter(stands);
     if (!record) {
@@ -155,7 +155,7 @@ export class WhatUsersDid {
     for (const [field, value] of Object.entries(record)) {
       const by = saves.filter((save) => save.record[field] === value && (save.fields[field] ?? save.version) === save.version);
       if (!by.length) return `${uuid}.${field}=${String(value)} is nobody's`;
-      const sameRecord = (a: Done, b: Done) => a === b || roots.get(b)!.some((root) => roots.get(a)!.includes(root) || this.taken.has(root.version));
+      const sameRecord = (a: Done, b: Done) => a === b || roots.get(b)!.some((root) => roots.get(a)!.includes(root) || root.made === "save" || this.taken.has(root.version));
       if (!by.some((save) => standing.some((each) => sameRecord(save, each)))) return `${uuid}.${field}=${String(value)} is of a record that was removed`;
     }
     return null;

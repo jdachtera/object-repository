@@ -13,6 +13,8 @@ import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend, SchemaAwareBackend } from "../core/Backend.js";
 import type { SyncChange, SyncPullResult } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
+import { eq } from "../expressions/index.js";
+import { text } from "../properties/factories.js";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
 import { MODES, open, serve, settle, type Replica } from "./replicas.testutil.js";
@@ -50,6 +52,49 @@ for (const mode of MODES) {
     return { rows, removed: (await target.latest(model, "n4", ctx))!.kind, heard: [...a.heard, ...again.heard, ...b.heard], uuids: await again.backend.queryUuids({ ...plan(model), order: [{ property: "uuid", descending: false }] }, ctx) };
   });
 }
+
+describe("a replica that starts over", () => {
+  const day = 86_400_000;
+  const stores: Record<string, () => () => Backend> = {
+    "IndexedDB": () => () => new IndexedDBBackend({ name: "starts over" }),
+    "SQLite": () => {
+      const db = new DatabaseSync(":memory:");
+      return () => new SQLiteBackend(db);
+    }
+  };
+  it.each(Object.keys(stores))("drops what is gone of models this session hasn't defined, or never will: %s", async (kind) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2030, 0, 1) });
+    try {
+      const { remote, target } = serve("plain", { adapter: { models: null } });
+      const reopen = stores[kind]!();
+      const models = ["sb_lazy", "sb_dropped", "sb_unused"];
+      const define = (replica: Replica) => models.map((name) => replica.orm.define({ name, properties: { title: text() } }));
+      const [a, first] = [open(remote, "A", "plain", { model }), open(remote, "B", "plain", { model, local: reopen() })];
+      await a.notes.create({ uuid: "n1", title: "t0" });
+      const theirs = define(a);
+      for (const repo of theirs.slice(0, 2)) await repo.create({ uuid: "x1", title: "t0" });
+      define(first);
+      await settle([a, first], 1);
+      for (const repo of theirs.slice(0, 2)) await repo.removeWhere(eq("uuid", "x1"));
+      await a.sync();
+      vi.setSystemTime(Date.now() + 100 * day);
+      await a.edit("n1", { title: "t1" });
+      await a.sync();
+      await target.compact({ keepRemovalsMs: 30 * day });
+      // A later version of the app has no use for one of them any more, and has dropped it.
+      const local = reopen();
+      const b = open(remote, "B", "plain", { model, local });
+      await b.backend.migrationApplied([{ kind: "dropModel", model: "sb_dropped" }], ctx);
+      await b.sync();
+      expect(await b.rows()).toMatchObject([{ uuid: "n1", title: "t1" }]);
+      expect(await local.query(plan("sb_lazy"), ctx)).toEqual([]);
+      const state = (await local.query(plan("_sync_state"), ctx)).map((row) => String(row.uuid)).filter((row) => row.startsWith("model:"));
+      expect(state.sort()).toEqual(["model:sb_lazy", "model:sb_note", "model:sb_unused"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("a replica in IndexedDB", () => {
   it.each(MODES)("reads no more than the records an edit, its push and its pull are of [%s]", async (mode) => {

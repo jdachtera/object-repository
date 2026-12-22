@@ -226,9 +226,13 @@ through the same instance by itself. On Cloudflare, see
   pushes can go on meanwhile.
 - **Old removals.** `target.compact({ keepRemovalsMs: 90 * 86_400_000 })` also drops removals older than that.
   A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
-  beginning and then drops the records it holds that the server no longer has. Edits it hasn't pushed stay and
-  are pushed; one of a record removed that long ago brings the record back. Clients up to 3.0.0-rc.9 don't know
-  of starting over and keep their copies, so set it once those are gone.
+  beginning and then drops the records it holds that the server had and no longer has, also of models the app
+  hasn't defined yet. Edits it hasn't pushed stay and are pushed; one of a record removed that long ago brings the
+  record back. What the server never had stays: records of a model it doesn't serve, ones it refused without saying
+  what it has instead, ones from before the store was synced. A record the policy has since hidden from the device
+  goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
+  A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
+  the log names no record stays for good, though the server may have served and lost all of it.
 - **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
   whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
   the large field in a model of its own.
