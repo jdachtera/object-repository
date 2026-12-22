@@ -2,13 +2,15 @@
  * The facade's writes of what a filter matches, while others write the same records: as Mongo's, each is one step with
  * the match, so two callers never have the same document and one that no longer matches is left alone.
  */
-import { describe, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { mongoCollection } from "./mongo.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { integer, text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { multiWriteBackend } from "../backends/decorators/MultiWriteBackend.js";
 import { isMultiPatching, type Backend } from "../core/Backend.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
 
@@ -97,5 +99,59 @@ describe("writes of the first, or of all, that a filter matches", () => {
     const out = { inserted: upserted.upsertedId !== null, matched: again.matchedCount, by: (await jobs.findOne({ status: "only" }))?.by, deleted, kept: (await stored(backend, "cmw_soft")).length, live: await soft.countDocuments() };
     expect(out).toEqual({ inserted: true, matched: 1, by: "first", deleted: [1, 2, 0], kept: 3, live: 0 });
     return out;
+  });
+});
+
+/** What `write` came to: its answer, or the code of its refusal. */
+const outcome = (write: Promise<unknown>) => write.then((answer) => answer, (error: { code?: unknown }) => error.code);
+
+describe("inserts of a document whose uuid is stored", () => {
+  const scenario = async (backend: Backend) => {
+    const jobs = await jobsOn(backend);
+    await jobs.insertOne({ uuid: "a", status: "first", by: "ann" });
+    const again = await jobsOn(backend); // another process, which hasn't read it
+    const refused = {
+      insertOne: await outcome(again.insertOne({ uuid: "a", status: "second" })),
+      // In order: what comes before the one that is there is stored, what comes after isn't.
+      insertMany: await outcome(again.insertMany([{ uuid: "b", status: "second" }, { uuid: "a", status: "second" }, { uuid: "c", status: "second" }])),
+      twice: await outcome(again.insertMany([{ uuid: "d", status: "one" }, { uuid: "d", status: "two" }])),
+      // Nothing matches, so each of these inserts.
+      updateOne: await outcome(again.updateOne({ uuid: "a", status: "none" }, { $set: { by: "bob" } }, { upsert: true })),
+      updateMany: await outcome(again.updateMany({ uuid: "a", status: "none" }, { $set: { by: "bob" } }, { upsert: true })),
+      findOneAndUpdate: await outcome(again.findOneAndUpdate({ uuid: "a", status: "none" }, { $set: { by: "bob" } }, { upsert: true })),
+      replaceOne: await outcome(again.replaceOne({ status: "none" }, { uuid: "a", status: "third" }, { upsert: true }))
+    };
+    const read = (await again.findOne({ uuid: "a" }))?.status;
+    return { refused, read, stored: await stored(backend), inserted: await outcome(again.insertMany([{ uuid: "x", status: "new" }, { uuid: "y", status: "new" }])) };
+  };
+  const answer = {
+    refused: Object.fromEntries(["insertOne", "insertMany", "twice", "updateOne", "updateMany", "findOneAndUpdate", "replaceOne"].map((name) => [name, "UNIQUE_CONSTRAINT"])),
+    read: "first",
+    stored: [["a", "first", "ann"], ["b", "second", null], ["d", "one", null]],
+    inserted: { acknowledged: true, insertedCount: 2, insertedIds: ["x", "y"] }
+  };
+
+  onEveryEngine(engines, "are refused, and leave that one as it is", async (backend) => {
+    const got = await scenario(backend);
+    expect(got).toEqual(answer);
+    return got;
+  });
+
+  it("are refused on a backend that has no insert-only writes too", async () => {
+    expect(await scenario(multiWriteBackend({ primary: new InMemoryBackend(), secondaries: [new InMemoryBackend()] }))).toEqual(answer);
+  });
+});
+
+describe("upserts of one document by several callers at once", () => {
+  onEveryEngine(engines, "keep what each of them sets", async (backend) => {
+    const [first, second, third] = [await jobsOn(backend), await jobsOn(backend), await jobsOn(backend)];
+    await Promise.all([
+      first.updateOne({ uuid: "one" }, { $set: { status: "new" } }, { upsert: true }),
+      second.findOneAndUpdate({ uuid: "one" }, { $set: { by: "bob" } }, { upsert: true }),
+      third.updateOne({ uuid: "one" }, { $set: { n: 3 } }, { upsert: true })
+    ]);
+    const { status, by, n } = (await (await jobsOn(backend)).findOne({ uuid: "one" }))!;
+    expect({ status, by, n }).toEqual({ status: "new", by: "bob", n: 3 });
+    return { status, by, n };
   });
 });

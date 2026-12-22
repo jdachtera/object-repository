@@ -437,6 +437,8 @@ await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, {
 
 As in Mongo, `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` write a document only while it still matches, so
 of several workers that claim jobs with one filter each gets a job of its own. `replaceOne` finds and then saves.
+An insert of a document whose `uuid` is stored is refused, with a `UniqueConstraintError` (`code: "UNIQUE_CONSTRAINT"`) rather
+than the driver's 11000; `insertMany` keeps those before it, as Mongo's ordered one does.
 
 ## Packaging
 
