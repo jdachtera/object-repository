@@ -95,7 +95,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   const lossy = eager ? 40 : 10; // of a hundred answers to a push
 
   let calm = false;
-  const users = new WhatUsersDid();
+  const users = new WhatUsersDid(mode === "based");
   const store = new InMemoryBackend();
   const target = new BackendSyncTarget(store, { compareAndSet: mode === "based", ...(mode === "based" && seed % 2 ? { merge } : {}) });
   // Under a read rule, here one that lets everything through, a pull answers the records as they stand.

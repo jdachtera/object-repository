@@ -28,11 +28,19 @@ export class WhatUsersDid {
   private readonly acting = new AsyncLocalStorage<{ knowing: readonly string[] }>();
   private readonly pushing = new AsyncLocalStorage<readonly SyncChange[]>();
   private readonly done: Done[] = [];
+
+  /**
+   * `based`: a save tells there whether it is of a record its device knows. And a `create()` that isn't pushed yet
+   * gives way to a record that is there (`onConflict: "ignore"`).
+   */
+  constructor(private readonly based = false) {}
+
   /** What each version was made from. */
   private readonly from = new Map<string, readonly string[]>();
   /** The versions the server stored, and those it refused, with the record each is of. */
   private readonly taken = new Map<string, string>();
   private readonly refused = new Map<string, string>();
+  private readonly pushed = new Map<string, string>();
 
   /** What `fn` persists is a user's doing, who has seen the record as it is on the device, and the versions `knowing`. */
   acts<T>(fn: () => T, knowing: readonly string[] = []): T {
@@ -78,7 +86,7 @@ export class WhatUsersDid {
       const { uuid, kind, version, record } = change;
       const stood = before.get(uuid);
       this.from.set(version, [...versionsIn(stood), ...(user?.knowing ?? [])]);
-      const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true) ? (insert ? "create" : "save") : undefined;
+      const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true) ? (insert || this.based ? "create" : "save") : undefined;
       // Without the context: a user's save a conflict was opened over, or what the replica saved again by itself.
       const again = !user && kind === "saved" && this.done.some((each) => each.uuid === uuid && data(each.record) === data(record!));
       if (!again) this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, ...(made ? { made } : {}) });
@@ -88,6 +96,7 @@ export class WhatUsersDid {
 
   /** Run a push, whose changes the server may store under versions of its own. */
   async push(changes: readonly SyncChange[], send: () => Promise<SyncPushResult>): Promise<SyncPushResult> {
+    for (const { version, uuid } of changes) this.pushed.set(version, uuid);
     const answer = await this.pushing.run(changes, send);
     for (const { uuid, code } of answer.rejected ?? []) if (code !== "STALE_BASE") this.refused.set(changes.find((change) => change.uuid === uuid)!.version, uuid);
     for (const merged of answer.merged ?? []) {
@@ -126,7 +135,7 @@ export class WhatUsersDid {
    * - A record that is there is there by a save no removal knew of: one later than each of them, or of a record made
    *   anew that a removal was not of. And each value is of that save's record. (Two devices' creates of one uuid the
    *   server has both of are one record, with field-level sync: an edit of either that beats a removal brings back both.)
-   * - One that isn't was removed since, or by someone who knew it.
+   * - One that isn't was removed since, or by someone who knew it. A `create()` no push has carried yet, nobody knew.
    * `forgotten`: whether the server's log has dropped a removal, which then counts only for those who knew of what
    * it removed.
    */
@@ -149,7 +158,10 @@ export class WhatUsersDid {
     const standing = saves.filter(stands);
     if (!record) {
       const lost = saves.find((save) => removals.every((removal) => !removal.knew.has(save.version) && (removal.version < save.version || known.get(save)!.has(removal.version))));
-      return lost ? `${uuid} is gone, though nobody removed what ${lost.version} saved` : null;
+      const pushed = within(this.pushed);
+      const unknown = this.based ? undefined : saves.find((save) => save.made === "create" && !pushed.has(save.version) && !removals.some((removal) => removal.knew.has(save.version)));
+      const gone = lost ?? unknown;
+      return gone ? `${uuid} is gone, though nobody removed what ${gone.version} saved` : null;
     }
     if (!standing.length) return `${uuid} is there, though all that was saved of it was removed`;
     for (const [field, value] of Object.entries(record)) {

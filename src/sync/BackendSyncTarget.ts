@@ -80,7 +80,9 @@ export interface BackendSyncTargetOptions {
   beforeCommit?: (accepted: readonly SyncChange[], ctx: Context) => void | Promise<void>;
   /**
    * Splits the log into partitions (a tenant, a project): `of` names a change's partition, stored with
-   * it, and a pull reads only the partition `scope` names for its context (`null`: every partition).
+   * it, and a pull reads only the partition `scope` names for its context (`null`: every partition). `of` is given the
+   * change with the record as the server has it: merged with what others changed, for a field-level change, and for a
+   * removal the record it removes.
    * A partition scope is no access rule: put one in the `SyncTargetAdapter`'s policy as well.
    */
   partition?: { of: (change: SyncChange) => string | null; scope: (ctx: Context) => string | null };
@@ -610,8 +612,28 @@ export class BackendSyncTarget implements SyncTarget {
     // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
     // Taken before the hook runs, so that nothing is waited for between its last write and the commit.
     const numbers = await this.sequence!.reserve(accepted.length);
-    await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null)), ctx);
+    const parts = this.partition ? await this.partitionsOf(accepted, this.partition.of, ctx) : [];
+    await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null, parts[i] ?? null)), ctx);
     notifyAll(this.listeners, accepted);
+  }
+
+  /**
+   * The partition of each change: that of the record it leaves, or takes away. A change by itself doesn't tell it: a
+   * removal has nothing of the record it is of, and a field-level one its device's value of a field others changed.
+   */
+  private async partitionsOf(changes: readonly SyncChange[], of: (change: SyncChange) => string | null, ctx: Context): Promise<Array<string | null>> {
+    const tells = (change: SyncChange): boolean => change.kind === "saved" && !change.fieldVersions;
+    const asked = changes.filter((change) => !tells(change));
+    const logged = byRecord(asked.length ? await this.standing(asked, ctx) : []);
+    return changes.map((change) => {
+      const before = logged.get(recordKey(change)) ?? [];
+      logged.set(recordKey(change), [...before, change]);
+      if (tells(change)) return of(change);
+      const removed = change.kind === "removed";
+      const standing = standingChange(removed ? before : [...before, change]);
+      const record = standing?.kind === "saved" ? standing.record : before.filter(({ kind }) => kind === "saved").pop()?.record;
+      return of({ ...change, record: removed ? { ...record, ...change.record, uuid: change.uuid } : (record ?? change.record) });
+    });
   }
 
   /**
@@ -885,7 +907,7 @@ export class BackendSyncTarget implements SyncTarget {
   }
 
   /** The log's row for a change, under its sequence number, as its repository stores it. */
-  private toRow(change: SyncChange, seq: number, parent: string | null): JsonObject {
+  private toRow(change: SyncChange, seq: number, parent: string | null, part: string | null): JsonObject {
     const row: ChangeRow = {
       uuid: `${seq}`,
       seq,
@@ -898,7 +920,7 @@ export class BackendSyncTarget implements SyncTarget {
       version: change.version,
       fieldVersions: change.fieldVersions ?? null,
       parent,
-      part: this.partition ? this.partition.of(change) : null
+      part
     };
     const stored: JsonObject = { uuid: row.uuid };
     for (const [name, property] of Object.entries(this.changes.properties) as Array<[keyof ChangeRow, { encode(value: unknown): JsonValue }]>) stored[name] = property.encode(row[name]);

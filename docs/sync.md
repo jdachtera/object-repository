@@ -146,7 +146,9 @@ A compare-and-set target also offers:
   A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
   is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
-  its context names. It is no access rule; scope the adapter's policy as well.
+  its context names. `of` is given the change with the record as the server then has it (for a removal, the record
+  it removes). A record that moves to another partition stays on the clients of the one it was in. It is no access
+  rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
 - `atomic(ctx)`: pushes it answers `true` for are all or nothing: where one change is refused or beaten, or the
   adapter's policy or model refuses it, none is stored and the others come back `NOT_APPLIED`. It is meant for a
