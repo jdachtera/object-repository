@@ -235,6 +235,11 @@ through the same instance by itself. On Cloudflare, see
   goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
   A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
   the log names no record stays for good, though the server may have served and lost all of it.
+- **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
+  finds the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made
+  from. `onConflict` is called in each tab whose push is refused. One case is left in that mode: an edit stored in
+  the milliseconds in which another tab puts the server's version of that very record in its place counts as made
+  from that version.
 - **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
   whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
   the large field in a model of its own.

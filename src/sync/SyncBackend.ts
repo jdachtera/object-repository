@@ -1237,6 +1237,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (!arriving.size) return;
     const rows = await this.localRecords([...arriving.values()], ctx);
     const bases = await this.bases([...arriving.keys()], ctx);
+    // What is here is neither what the server had nor what it has now: another tab's edit, perhaps.
+    const strange = [...arriving].filter(([key, incoming]) => {
+      const version = versionOf(rows.get(key));
+      return version !== undefined && version !== bases.get(key)?.version && version !== incoming.version && !unsent.has(key) && !this.isEdited(key);
+    });
+    if (strange.length) await this.noticeOthers(strange.map(([key]) => key), unsent, ctx);
     const taken: Array<[key: string, version: string]> = [];
     await this.write(() => {
       for (const change of changes) {
@@ -1276,6 +1282,24 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }, ctx);
     const moved = taken.filter(([key]) => !this.isEdited(key) && !this.aside.has(key));
     if (moved.length) await this.write(() => moved.forEach(([key, version]) => this.setBase(key, { version, held: false }, ctx)), ctx);
+  }
+
+  /**
+   * Look for edits of these records that another `SyncBackend` over the same store made since the outbox was read here
+   * (a second tab of the application): from here on they count as edits made here. Resolves the records none of whose
+   * `known` entries is left, which the other has settled with the server.
+   */
+  private async noticeOthers(keys: readonly string[], known: Unsent, ctx: Context): Promise<Set<string>> {
+    const stored = grouped(await this.outbox(ctx));
+    const settled = new Set<string>();
+    for (const key of keys) {
+      const before = new Set(known.get(key)?.map((entry) => entry.uuid));
+      const now = stored.get(key) ?? [];
+      const made = now.filter((entry) => !before.has(entry.uuid));
+      if (made.length) this.edited.set(key, latestOf(made).version);
+      if (now.length === made.length) settled.add(key);
+    }
+    return settled;
   }
 
   /** Whether a record was edited since the outbox was read (`unsent`), or is being edited. */
@@ -1565,6 +1589,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const merged = byKey(answer.merged);
     const conflicts = byKey(answer.conflicts);
     const rows = await this.localRecords(chunk, ctx);
+    // What is here isn't what was pushed: edited in another tab, or synced from there, answer and all.
+    const strange = chunk.filter((change) => !this.editedSince(change) && versionOf(rows.get(keyOfChange(change))) !== change.version);
+    const settled = strange.length ? await this.noticeOthers(strange.map(keyOfChange), entriesOf, ctx) : new Set<string>();
     const stale: Array<{ change: SyncChange; rejection: SyncRejection }> = [];
     // What each base moves to once the record it names is in the store (as in `takeTheirs`).
     const moves: Array<() => void> = [];
@@ -1573,6 +1600,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     await this.write(() => {
       for (const change of chunk) {
         const key = keyOfChange(change);
+        if (settled.has(key)) continue;
         const entries = entriesOf.get(key)!;
         const rejection = rejected.get(key);
         const merge = merged.get(key);
@@ -1652,8 +1680,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.waiting = this.waiting.filter((write) => !mine.includes(write));
       if (mine.length) await this.exclusive(() => this.commit(mine, ctx));
       const opened = await this.exclusive(async () => {
-        const entries = this.editedSince(change) ? (await this.outbox(ctx)).filter((entry) => keyOfChange(entry.change) === key) : pushed;
         const local = (await this.localRecords([change], ctx)).get(key);
+        // (Edited in another tab, it is another record here than the one pushed …)
+        const elsewhere = !this.editedSince(change) && versionOf(local) !== change.version;
+        const entries = elsewhere || this.editedSince(change) ? (await this.outbox(ctx)).filter((entry) => keyOfChange(entry.change) === key) : pushed;
+        // (… and where nothing of the push is left, that is the answer to the conflict, which was opened there.)
+        if (elsewhere && !entries.some((entry) => pushed.some(({ uuid }) => uuid === entry.uuid))) return { hook: Promise.resolve() };
         if (this.unsettled.has(key)) return null; // edited again meanwhile
         // From the check above to the hook's call nothing else runs.
         const stored = this.write(() => {
