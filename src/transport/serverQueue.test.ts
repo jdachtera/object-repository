@@ -1,0 +1,78 @@
+/**
+ * A server's own code and its clients write through one backend. What the server has queued and not persisted yet is no
+ * part of a client's request: not stored with it, not dropped with one that is refused, and not told of in the answer.
+ */
+import { describe, expect, it } from "vitest";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { integer, text } from "../properties/factories.js";
+import { eq } from "../expressions/builders.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
+import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import type { Backend } from "../core/Backend.js";
+import { BackendAdapter } from "./BackendAdapter.js";
+import { InProcessTransport } from "./InProcessTransport.js";
+import { RemoteBackend } from "./RemoteBackend.js";
+
+/** A store a little way off: a flush takes the queue at once, and is stored later. */
+class Distant extends InMemoryBackend {
+  override async persist(context: typeof ctx) {
+    const taken = this.takePending();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const since = this.takePending();
+    this.restorePending(taken);
+    const flushing = super.persist(context);
+    this.restorePending(since);
+    return flushing;
+  }
+}
+
+const define = (backend: Backend) => {
+  const orm = new RepositoryManager({ backend });
+  return { orm, items: orm.define({ name: "Item", properties: { key: text({ unique: true }), n: integer() } }) };
+};
+
+for (const [name, over] of [["a store", (store: Backend) => store], ["a PolicyBackend", (store: Backend) => new PolicyBackend(store, {})]] as const) {
+  describe(`what a server has queued on ${name} while a client writes`, () => {
+    const open = async () => {
+      const store = new Distant();
+      const backend = over(store);
+      const { orm, items } = define(backend);
+      await items.save(items.createInstance({ uuid: "0", key: "taken", n: 0 })).persist();
+      const answers: unknown[] = [];
+      const adapter = new BackendAdapter({ backend, models: orm });
+      const handle = adapter.handle.bind(adapter);
+      adapter.handle = async (...args) => {
+        const answer = await handle(...args);
+        answers.push(answer);
+        return answer;
+      };
+      const remote = new RemoteBackend(new InProcessTransport(adapter), backend.capabilities);
+      await remote.handshake(orm.fingerprint(), ctx);
+      const stored = async () => (await store.query({ model: "Item", where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).map((row) => row.key);
+      return { items, client: define(remote).items, answers, stored, save: (key: string) => void items.save(items.createInstance({ uuid: key, key, n: 0 })) };
+    };
+
+    it("stays queued beside a persist(), refused or not", async () => {
+      const { items, client, answers, stored, save } = await open();
+      save("mine");
+      await expect(client.save(client.createInstance({ uuid: "c", key: "taken", n: 0 })).persist()).rejects.toBeInstanceOf(UniqueConstraintError);
+      await client.save(client.createInstance({ uuid: "d", key: "theirs", n: 0 })).persist();
+      expect(await stored()).toEqual(["taken", "theirs"]);
+      expect(JSON.stringify(answers)).not.toContain("mine");
+      await items.persist();
+      expect(await stored()).toEqual(["taken", "theirs", "mine"]);
+    });
+
+    it("stays queued beside an upsert() that another one beats", async () => {
+      const { items, client, stored, save } = await open();
+      const upserts = [1, 2].map((n) => client.upsert(eq("key", "k"), { set: { n } }));
+      await new Promise((resolve) => setTimeout(resolve, 3)); // both are being inserted
+      save("mine");
+      await Promise.all(upserts);
+      await items.persist();
+      expect((await stored()).sort()).toEqual(["k", "mine", "taken"]);
+    });
+  });
+}

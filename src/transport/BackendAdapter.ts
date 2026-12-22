@@ -10,6 +10,7 @@ import {
   type MultiPatchingBackend,
   type PatchOp,
   type PersistedChange,
+  type PersistResult,
   type UnmetRemoval,
   type Unsubscribe
 } from "../core/Backend.ts";
@@ -23,6 +24,7 @@ import { parse } from "../expressions/parse.ts";
 import { applyPatch } from "../repository/patch.ts";
 import { registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
+import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { migrationTarget } from "../core/Backend.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
@@ -339,19 +341,13 @@ export class BackendAdapter implements TransportAdapter {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
           }
-          try {
+          const { saved, removed } = await this.storeAlone(ctx, () => {
             for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
             for (const change of removes) {
               const { where, unmet } = conditionOf(change) ?? {};
               this.backend.remove(change.model, change.record, ctx, where, unmet);
             }
-          } catch (error) {
-            // A save refused part-way (a PolicyBackend checks each as it is queued) leaves the ones before
-            // it queued — the next request's persist would write them under its own context.
-            this.backend.discardPending?.();
-            throw error;
-          }
-          const { saved, removed } = await this.backend.persist(ctx);
+          });
           return ok({ saved, removed: removed.map(({ model, record }) => ({ model, record: { uuid: record.uuid } })) });
         }
         case "patchMany": {
@@ -506,6 +502,34 @@ export class BackendAdapter implements TransportAdapter {
   }
 
   /**
+   * Store what `queue` queues, and that alone. What the server's own code has queued on the backend and not persisted yet is
+   * set aside meanwhile (`Backend.takePending`): it isn't stored with a client's writes, nor dropped with them when they are
+   * refused, nor told of in the answer.
+   */
+  private async storeAlone(ctx: Context, queue: () => void): Promise<PersistResult> {
+    const { backend } = this;
+    const others = backend.takePending?.();
+    let flushing: Promise<PersistResult>;
+    try {
+      queue();
+      flushing = backend.persist(ctx);
+    } catch (error) {
+      // A save refused part-way (a PolicyBackend checks each as it is queued) leaves the ones before
+      // it queued — the next request's persist would write them under its own context.
+      backend.discardPending?.();
+      throw error;
+    } finally {
+      if (others !== undefined) backend.restorePending?.(others);
+    }
+    try {
+      return await flushing;
+    } catch (error) {
+      forgetFlush(error); // refused as a whole: the client may send it again
+      throw error;
+    }
+  }
+
+  /**
    * A client's upsert, race-free where the match is unique: the matching records are patched
    * (`patchMany`, a checked compare-and-set); when none matches, the record is inserted as a
    * `create()` would insert it (`onConflict: "fail"`, checked as a persisted record is). An insert
@@ -531,11 +555,9 @@ export class BackendAdapter implements TransportAdapter {
       if (conflict) throw conflict;
       const change = this.models ? this.checkSave({ model, record: insert, insert: "fail" }, ctx) : { model, record: insert, insert: "fail" as const };
       try {
-        backend.save(model, change.record, ctx, undefined, "fail");
-        const result = await backend.persist(ctx);
+        const result = await this.storeAlone(ctx, () => backend.save(model, change.record, ctx, undefined, "fail"));
         return { count: result.saved.length, saved: result.saved };
       } catch (error) {
-        backend.discardPending?.();
         if (!(error instanceof UniqueConstraintError)) throw error;
         conflict = error;
       }
