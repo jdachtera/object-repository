@@ -403,6 +403,30 @@ describe("addIndex with portable where migrations own the schema", () => {
     return { hits, left };
   });
 
+  onEveryEngine(engines, "builds the engine's own search indexes too", async (backend) => {
+    await seed(backend, []);
+    handedOver(backend);
+    const { orm } = build(backend);
+    const catalog = {
+      PostgresBackend: "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema()",
+      SQLiteBackend: "SELECT name FROM sqlite_master WHERE type = 'table'"
+    }[backend.constructor.name];
+    const built = async () => ((catalog ? await orm.raw({ sql: catalog }) : []) as Array<{ name: string }>).map(({ name }) => name).filter((name) => /words|near/.test(name));
+    const add: Migration = {
+      name: "0001_portable",
+      up: (m) => {
+        addIndexes(m);
+        m.createModel("pi_new", ["title", "body", "embedding"].map((name) => ({ name, type: "text" })), SPECS);
+      }
+    };
+    await orm.migrate([add]);
+    const names = await built();
+    if (backend.constructor.name === "PostgresBackend") expect(names.sort()).toEqual(["pi_docs_near", "pi_docs_words", "pi_new_near", "pi_new_words"]);
+    if (backend.constructor.name === "SQLiteBackend") expect(names).toEqual(expect.arrayContaining(["pi_docs__fts_words", "pi_new__fts_words"]));
+    await build(backend, []).orm.migrate([add, { name: "0002_drop", up: (m) => SPECS.forEach(({ name }) => m.dropIndex(MODEL, name)) }]);
+    expect((await built()).filter((name) => name.startsWith(MODEL))).toEqual([]);
+  }, undefined, { "Postgres (pg-mem)": "pg-mem has no pg_indexes, nor either kind of index" });
+
   onEveryEngine(engines, "leaves the columns to it, in migrations that rewrite records before it", async (backend) => {
     await seed(backend, []);
     handedOver(backend);
@@ -416,6 +440,18 @@ describe("addIndex with portable where migrations own the schema", () => {
     return [await found(docs, "loud"), await found(docs, "omega")];
   });
 });
+
+onEveryEngine(engines, "a column the starting application adds while the migration does is there for both", async (backend) => {
+  await seed(backend, []);
+  // The table as the step reads it, just before another process provisions the model.
+  const store = backend as Backend & Partial<{ liveColumns(model: string): Promise<Set<string>> }>;
+  const read = store.liveColumns?.bind(backend);
+  if (read) store.liveColumns = async (model) => new Set([...(await read(model))].filter((name) => !name.startsWith("__")));
+  const { orm } = build(backend);
+  await orm.ready();
+  await orm.migrate([{ name: "0001_portable", up: addIndexes }]);
+  return outOfStep(backend);
+}, undefined, Object.fromEntries(["SQLite", "Postgres", "Postgres (pg-mem)"].map((name) => [name, "the statement fails there, and the next run finds the column"])));
 
 it("addIndex doesn't create the column a later rename is to give its name", async () => {
   const backend = new SQLiteBackend(new DatabaseSync(":memory:"));

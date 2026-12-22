@@ -133,7 +133,7 @@ nobody declares) is refused before anything runs.
 
 `addIndex` with `portable` records three kinds of step: `addField` for each field the index keeps, the index
 itself, and `fillIndex`, which computes those fields for the stored records. So it also works where
-migrations own the schema (`ensureSchema: false`).
+migrations own the schema (`ensureSchema: false`), and there builds the engine's own search index too.
 
 The fill runs last, when every other step of the run is done, page by page on every engine; an interrupted
 one goes on with the next `migrate()`. It writes only the copies that aren't their value's, and each only
