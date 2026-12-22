@@ -93,6 +93,12 @@ describe("Mongo value-expression compilation", () => {
     });
   });
 
+  it("takes a format or a timezone that reads like a field for the text it is", () => {
+    const { $dateToString } = compile(dateToString(field("t"), "$secret", "$zone")) as { $dateToString: { format: unknown; timezone: unknown } };
+    expect([$dateToString.format, $dateToString.timezone]).toEqual([{ $literal: "$secret" }, { $literal: "$zone" }]);
+    expect(compile(month(field("t"), "$zone"))).toMatchObject({ $month: { timezone: { $literal: "$zone" } } });
+  });
+
   it("compiles boolean combinators, cond and switch", () => {
     // An ordering holds only between present values: a field that may be null or missing is guarded.
     const gtA = { $and: [{ $gt: ["$a", null] }, { $gt: ["$a", { $literal: 1 }] }] };

@@ -23,6 +23,8 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { hasNode, holdsData } from "../../expressions/names.ts";
+import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
 import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
@@ -97,6 +99,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "and":
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
+      if (node.type === "and" && d.name !== "sqlite" && canFail(node)) return guarded(node, d, columns);
       const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
       const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
@@ -205,6 +208,37 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
   }
   if (!present) return null;
   return { sql: shouldExist ? `COALESCE((${present}), FALSE)` : `NOT COALESCE((${present}), FALSE)`, params: [] };
+}
+
+/** Whether a condition computes a number, which Postgres and MySQL refuse, with the whole statement, where it is out of range. */
+function canFail(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(canFail);
+  if (typeof node !== "object" || node === null) return false;
+  const { type, fn } = node as { type?: unknown; fn?: unknown };
+  if (type === "arith" || (type === "fn" && fn === "toInt")) return true;
+  return Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+}
+
+/**
+ * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
+ * stops at the first condition that doesn't hold. A database is free to test them in any order, so a
+ * computation beside an access policy's read filter would otherwise fail over a row the filter leaves out, and
+ * tell of it. `CASE` is evaluated in order; the others stand beside it, too, for the indexes that serve them,
+ * and a semi-join only there: within, it would be a query for every row.
+ */
+function guarded(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const all = (nodes: ExpressionNode[]): SqlFrag | null => {
+    const parts = nodes.map((child) => compileWhere(child, d, columns));
+    if (parts.some((part) => part === null)) return null;
+    return { sql: parts.map((part) => part!.sql).join(" AND "), params: parts.flatMap((part) => part!.params) };
+  };
+  const conditions = conjuncts(node);
+  const safe = conditions.filter((child) => !canFail(child));
+  const [beside, first, failing] = [all(safe), all(safe.filter((child) => !hasNode(child, "related"))), all(conditions.filter(canFail))];
+  if (!beside || !first || !failing) return null;
+  const computed = first.sql ? { sql: `CASE WHEN ${first.sql} THEN ${failing.sql} ELSE FALSE END`, params: [...first.params, ...failing.params] } : failing;
+  if (!beside.sql) return { sql: `(${computed.sql})`, params: computed.params };
+  return { sql: `(${beside.sql} AND ${computed.sql})`, params: [...beside.params, ...computed.params] };
 }
 
 /** Whether a value expression holds a numeric literal past 1e300 (see the `expr` case of `compileWhere`). */
@@ -727,9 +761,9 @@ export function compileAggregate(
     keyParams.push(...g.params);
     groupCols.push(`${g.sql} AS g${i}`);
     // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
-    // refuses a constant in GROUP BY: it is selected only. pg-mem (asked for `repeatKeys`) crashes on
+    // refuses a constant in GROUP BY (or takes a whole number for a position): it is selected only. pg-mem (asked for `repeatKeys`) crashes on
     // such a select, so there the aggregate is reduced in memory.
-    if (plan.groupBy[i]!.type === "lit") {
+    if (isConstant(plan.groupBy[i]!)) {
       if (repeatKeys) return null;
       continue;
     }
@@ -805,6 +839,9 @@ export function compileAggregate(
   return finish.length ? { ...sql, finish } : sql;
 }
 
+/** Whether a value expression has one value for all records: it reads no field. */
+const isConstant = (node: ValueNode): boolean => !hasNode(node, "field");
+
 const WINDOW_FN: Record<WindowFnKind, string> = { rowNumber: "ROW_NUMBER()", rank: "RANK()", denseRank: "DENSE_RANK()" };
 
 /**
@@ -853,6 +890,8 @@ export function compileOrder(
   const params: JsonValue[] = [];
   for (const key of order) {
     let value: SqlFrag;
+    // A constant orders nothing, and one that is a whole number would name a column by its position.
+    if (key.expr && isConstant(key.expr)) continue;
     if (key.expr) {
       const typed = textOperand(key.expr, columns) || numericOperand(key.expr, (path) => columns?.get(path));
       const compiled = typed ? compileValue(key.expr, d, columns) : null;

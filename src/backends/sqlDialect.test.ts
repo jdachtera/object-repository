@@ -283,6 +283,24 @@ describe("SQL dialect compilation (columnar)", () => {
     );
   });
 
+  it("writes no operator into a statement but the ones there are", () => {
+    // A plan can come from a client: an operator is a part of it like any other.
+    const smuggled = { type: "arith", op: '+ (SELECT MAX("pin") FROM "secrets") +', operands: [{ type: "lit", value: 0 }, { type: "lit", value: 0 }] } as never;
+    for (const d of [PG, MY]) {
+      expect(() => compileValue(smuggled, d)).toThrow("Unknown arithmetic operator");
+      expect(() => compileWhere({ type: "expr", left: smuggled, comparator: ">", right: { type: "lit", value: 0 } }, d)).toThrow("Unknown arithmetic operator");
+    }
+  });
+
+  it("computes in a filter only on the rows its other conditions keep", () => {
+    const where = and(eq("team", "a"), and(gt(mul(field("n"), 2), 5), inList("n", [1, 2])));
+    expect(w(where, PG)).toEqual({
+      sql: `("team" = ? AND "n" IN (?, ?) AND CASE WHEN "team" = ? AND "n" IN (?, ?) THEN ((COALESCE("n", 0) * COALESCE(2, 0)) > 5) ELSE FALSE END)`,
+      params: ["a", 1, 2, "a", 1, 2]
+    });
+    expect(w(and(gt(mul(field("n"), 2), 5)), PG)!.sql).not.toContain("CASE");
+  });
+
   it("paging clauses differ (Postgres bare OFFSET, MySQL max-LIMIT OFFSET)", () => {
     expect(PG.paging(10, 5)).toBe(" LIMIT 10 OFFSET 5");
     expect(PG.paging(null, 5)).toBe(" OFFSET 5");

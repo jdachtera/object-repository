@@ -132,8 +132,11 @@ const request: fc.Arbitrary<WireRequest> = fc.oneof(
 /** Every row in a response that isn't the caller's to see: another tenant's, or a reserved model's. */
 function leaked(result: unknown, sent: WireRequest): unknown[] {
   const found: unknown[] = [];
-  // A persist reply echoes the records the caller sent, uuids it chose included: judge it by owner only.
+  // A persist reply echoes the records the caller sent, uuids it chose included: judge it by owner only, and
+  // not at all where it is, to the last field, a record of the request (a removal that found nothing).
   const echo = (sent as { method?: unknown } | null)?.method === "persist";
+  const { saves, removes } = ((echo && sent.params) || {}) as { saves?: { record: unknown }[]; removes?: { record: unknown }[] };
+  const own = new Set([...(saves ?? []), ...(removes ?? [])].map((change) => JSON.stringify(change.record)));
   const victim = (value: unknown) => !echo && typeof value === "string" && VICTIM_UUIDS.includes(value);
   const walk = (value: unknown): void => {
     if (Array.isArray(value)) {
@@ -143,7 +146,7 @@ function leaked(result: unknown, sent: WireRequest): unknown[] {
     }
     if (value === null || typeof value !== "object") return;
     const row = value as Record<string, unknown>;
-    if (victim(row.uuid) || row.owner === "alice" || row.owner === "bob") found.push(row);
+    if ((victim(row.uuid) || row.owner === "alice" || row.owner === "bob") && !own.has(JSON.stringify(row))) found.push(row);
     Object.values(row).forEach(walk);
   };
   walk(result);

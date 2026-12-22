@@ -679,6 +679,8 @@ export class MongoBackend
   private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
+  private readonly textIndexes = new Map<string, string>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
   /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
@@ -968,11 +970,14 @@ export class MongoBackend
     const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
     let existing = listed;
+    if (!migrating) this.textIndexes.delete(model);
+    const serves = (index: IndexSpec) => void (index.text && this.textIndexes.set(model, index.name));
     // Every request is issued before the first is awaited: they're independent, and deferring the
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
       planned.map(({ index, keys, options }) =>
         collection.createIndex(keys, options).then(async () => {
+          serves(index);
           // One that a process left which died while it replaced the plain index: this one is there now.
           const left = index.unique && (await listed)?.some(({ name }) => name === besideName(index.name));
           if (left) await this.dropIndexNamed(model, besideName(index.name));
@@ -981,6 +986,9 @@ export class MongoBackend
           if (code !== 85 && code !== 86) throw error;
           existing ??= this.listIndexes(model);
           const found = (await existing).find((candidate) => candidate.name === index.name);
+          // Whatever else is said of it below, the text index that is there answers where it covers the same fields.
+          const covers = ({ weights }: ListedIndex) => weights && sameValue(Object.keys(weights).sort(), index.fields.map((field) => field.path).sort());
+          if (index.text && (migrating ? found && covers(found) : (await existing).some(covers))) serves(index);
           const sameKey = sameValue(found?.key, keys);
           const filter = options.partialFilterExpression as Record<string, unknown> | undefined;
           const sameFilter = sameValue(found?.partialFilterExpression ?? null, filter ?? null);
@@ -1011,7 +1019,7 @@ export class MongoBackend
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
           const sameText =
             index.text &&
-            sameValue(Object.keys(found.weights ?? {}).sort(), index.fields.map((field) => field.path).sort()) &&
+            covers(found) &&
             (found.default_language ?? "english") === (index.language ?? "english");
           if (sameText) {
             // As 3.0.0-rc.9 and earlier built it, which is as good unless the records have the field it reads.
@@ -1219,6 +1227,9 @@ export class MongoBackend
     const { start, end } = plan.paging;
     if (matchesNone || (end !== undefined && end <= start)) return []; // Mongo reads a limit of 0 as none
     await this.ensureAll([plan.model]);
+    // A collection has one text index. Another one than was asked for (a second one declared, or the fields an
+    // earlier deploy declared) would find words in fields this one doesn't cover.
+    if (this.textIndexes.get(plan.model) !== indexName) return null;
 
     // Without the two characters that are operators to `$text`. A sign beside a word can be part of it in the index
     // ("5€"): the word is looked for with it as well.
@@ -1521,6 +1532,7 @@ export class MongoBackend
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
       await this.dropIndexNamed(op.model, op.index);
+      if (this.textIndexes.get(op.model) === op.index) this.textIndexes.delete(op.model);
       if (path === undefined) return { rows: 0 };
       const stillRead =
         listed.some((index) => index.name !== op.index && ttlCopyPath(index) === path) ||
@@ -2385,7 +2397,7 @@ function computedSortPipeline(
   const computed: Record<string, unknown> = {};
   const sort: Record<string, 1 | -1> = {};
   plan.order.forEach((key, i) => {
-    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : key.property}`;
+    const value = key.expr ? parseValue(key.expr).compile(values) : `$${key.property === "uuid" ? identity.field : fieldPath(key.property)}`;
     const name = sortField(i);
     computed[name] = value;
     if (nullsFirst(key) !== !key.descending) {
@@ -2444,6 +2456,18 @@ function isOperatorObject(value: unknown): value is Record<string, unknown> {
   return keys.length > 0 && keys.every((key) => key.startsWith("$"));
 }
 
+/**
+ * `path` as a field of the stored document. It is data from a query plan: over a transport, from the client. A
+ * `$`-prefixed segment would be read as an operator (`$where` runs server-side JavaScript) or, in an aggregation
+ * expression, as a variable (`$$ROOT`, `$$CURRENT`, …), so it is refused.
+ */
+function fieldPath(path: string): string {
+  if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
+    throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
+  }
+  return path;
+}
+
 class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   constructor(
     private readonly identity: MongoIdentity = UUID_IDENTITY,
@@ -2479,12 +2503,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
   protected prop(property: string): string {
-    // A field name is data from a query plan — over a transport, from the client. A `$`-prefixed
-    // segment would be read as an operator (`$where` runs server-side JavaScript), so refuse it.
-    if (property.split(".").some((segment) => segment.startsWith("$")) || property.includes("\0")) {
-      throw new Error(`Invalid field name ${JSON.stringify(property)}: a field name may not start with "$".`);
-    }
-    return property === "uuid" ? this.identity.field : property;
+    return property === "uuid" ? this.identity.field : fieldPath(property);
   }
   private val(property: string, value: JsonValue): unknown {
     if (this.natives.bigint(property) || this.natives.decimal(property)) return this.natives.native(property, value);
@@ -3021,6 +3040,9 @@ function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): Mongo
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
+/** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
+const textArgument = (text: string): MongoExpr => (text.startsWith("$") ? { $literal: text } : text);
+
 /**
  * Whole-value equality with an array: `$eq` matches a stored array equal to it and also one holding it as
  * an element (`[[1, 2], 3]` for `[1, 2]`), where the reference compares the whole value. `$eq` narrows (and
@@ -3050,10 +3072,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
   };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
-      // A path is data from a query plan. `$$ROOT`, `$$CURRENT`, … are aggregation variables, not fields.
-      if (path.split(".").some((segment) => segment.startsWith("$")) || path.includes("\0")) {
-        throw new Error(`Invalid field name ${JSON.stringify(path)}: a field name may not start with "$".`);
-      }
+      fieldPath(path);
       if (path === "uuid") return read(path, `$${identity.field}`);
       if (natives.bigint(path)) return bigintKeyExpr(`$${path}`);
       if (natives.decimal(path)) return decimalKeyExpr(`$${path}`, natives.decimal(path)!);
@@ -3087,10 +3106,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
       const date = toMongoDate(operand, values);
-      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone } : date };
+      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
     },
     datestring: (format, operand, timezone) => ({
-      $dateToString: { format, date: toMongoDate(operand, values), ...(timezone ? { timezone } : {}) }
+      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);

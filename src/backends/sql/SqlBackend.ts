@@ -1666,7 +1666,7 @@ export class SqlBackend
   private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string, asked: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null> {
     const table = `${plan.model}__fts_${index.name}`;
     const [there] = await this.exec.run(`SELECT json_group_array(name) AS fields FROM pragma_table_info(?)`, [table]);
-    if (String(there?.fields) !== JSON.stringify(index.fields.map((field) => field.path))) return null; // not there, or over other fields
+    if (String(there?.fields) !== JSON.stringify(index.fields.map((field) => field.path))) return null; // not there, or over the fields an earlier deploy declared
     const { include, exclude, matchesNone } = askedTerms(query);
     if (matchesNone) return [];
     if (include.length === 0 || include.length + exclude.length > MAX_FTS5_TERMS) return null;

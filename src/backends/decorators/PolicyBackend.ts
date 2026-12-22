@@ -29,11 +29,11 @@ import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, 
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
-import type { Capabilities, Context, JsonObject, SortKey, Uuid } from "../../core/types.ts";
+import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, eq, inList } from "../../expressions/builders.ts";
-import { namedPaths } from "../../expressions/names.ts";
+import { canonicalAggregate, canonicalFilter, canonicalOps, canonicalQuery, canonicalWindow, type Names } from "../../expressions/canonical.ts";
 import { parse } from "../../expressions/parse.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -143,19 +143,19 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (isAggregating(inner)) {
       this.aggregate = async (plan, ctx) => {
         const hidden = this.hidden(plan.model, ctx);
-        if (names(hidden, [plan.groupBy, plan.aggregates])) {
-          return reduceAggregatePlan(plan, await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx));
-        }
-        this.refuseHiddenReads(plan, hidden);
-        return inner.aggregate(this.rewrite(plan, ctx), ctx);
+        const read: Names = [];
+        const readable = this.readable(plan, ctx, (given, names) => canonicalAggregate(given, names, read), hidden);
+        if (!hiddenIn(hidden, read)) return inner.aggregate(readable, ctx);
+        return reduceAggregatePlan(readable, await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx));
       };
     }
     if (isWindowing(inner)) {
       this.window = async (plan, ctx) => {
         const hidden = this.hidden(plan.model, ctx);
-        if (names(hidden, plan.partitionBy)) return null;
-        this.refuseHiddenReads(plan, hidden);
-        const rows = await inner.window(this.rewrite(plan, ctx), ctx);
+        const read: Names = [];
+        const readable = this.readable(plan, ctx, (given, names) => canonicalWindow(given, names, read), hidden);
+        if (hiddenIn(hidden, read)) return null;
+        const rows = await inner.window(readable, ctx);
         return rows && rows.map((row) => this.strip(row, hidden));
       };
     }
@@ -172,13 +172,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (isTextSearching(inner)) {
       this.textSearch = async (plan, index, query, ctx, options) => {
         const hidden = this.hidden(plan.model, ctx);
-        this.refuseHiddenReads(plan, hidden);
+        const readable = this.readable(plan, ctx, canonicalQuery, hidden);
         const spec = this.indexesOf(plan.model)?.find((candidate) => candidate.name === index);
         if (!spec && hidden) return null; // no telling what it covers
         this.refuseHidden(plan.model, spec?.fields.map((field) => field.path) ?? [], hidden);
-        const readable = this.rewrite(plan, ctx);
         // Its scores would tell how common the words are among the records the filter leaves out.
-        if (readable !== plan && inner.textScoresSpanTable) return null;
+        if (inner.textScoresSpanTable && this.readFilter(plan.model, ctx)) return null;
         const hits = await inner.textSearch(readable, index, query, ctx, options);
         return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
       };
@@ -186,9 +185,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (isVectorSearching(inner)) {
       this.vectorSearch = async (plan, search, ctx) => {
         const hidden = this.hidden(plan.model, ctx);
-        this.refuseHiddenReads(plan, hidden);
+        const readable = this.readable(plan, ctx, canonicalQuery, hidden);
         this.refuseHidden(plan.model, [search.field], hidden);
-        const hits = await inner.vectorSearch(this.rewrite(plan, ctx), search, ctx);
+        const hits = await inner.vectorSearch(readable, search, ctx);
         return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
       };
     }
@@ -222,11 +221,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     ctx: Context
   ): Promise<number> {
     const hidden = this.hidden(model, ctx);
-    const plan: QueryPlan = { model, where, order: [], paging: { start: 0 } };
-    this.refuseHiddenReads(plan, hidden);
-    const named = [...Object.keys(ops), ...namedPaths(ops)].find((path) => hidden?.has(path.split(".")[0]!));
-    if (named) throw new PolicyError(`Write to "${model}.${named.split(".")[0]}" denied for the current context.`);
-    const readable = this.rewrite(plan, ctx);
+    const readable = this.readable({ model, where, order: [], paging: { start: 0 } }, ctx, canonicalQuery, hidden);
+    if (hidden || this.policy.write) {
+      const written: Names = [];
+      ops = this.rebuilt(`Patching "${model}"`, () => canonicalOps(ops, written));
+      const named = hiddenIn(hidden, written);
+      if (named) throw new PolicyError(`Write to "${model}.${named}" denied for the current context.`);
+    }
     if (!this.policy.write) return inner.patchMany(model, readable.where, ops, ctx);
     const declared = this.fields.get(model) ?? [];
     let rows = await inner.query(readable, ctx);
@@ -283,6 +284,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
+    requireName(model);
     const names = this.policy.hide?.(model, ctx);
     if (!names || names.length === 0) return null;
     const hidden = new Set(names);
@@ -296,7 +298,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // knows the index.
     const kept = [...hidden].flatMap((name) => [wordListName(name), compactName(name)]);
     for (const field of this.derivedOf(model)) if (hidden.has(field.source.split(".")[0]!)) kept.push(field.name);
-    for (const name of kept) hidden.add(name);
+    for (const name of [...kept, ...STORE_COPIES]) hidden.add(name);
     hidden.delete("uuid");
     return hidden;
   }
@@ -309,20 +311,59 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return copy;
   }
 
-  /** Refuse a plan that filters or sorts by a hidden field: its result would tell the field's value. */
-  private refuseHiddenReads(plan: { model: string; where: ExpressionNode; order?: SortKey[] }, hidden: ReadonlySet<string> | null): void {
-    if (!hidden) return;
-    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order ?? [])]) {
-      const head = path.split(".")[0]!;
-      if (hidden.has(head)) {
-        throw new PolicyError(`Reading "${plan.model}" by "${head}" is denied for the current context.`);
-      }
+  /**
+   * `plan` as the store may run it for `ctx`: with the context's read filter in it, and refused where it
+   * filters or sorts by a hidden field, since its result would tell the field's value.
+   *
+   * What is checked is what the store gets: the plan as `rebuild` makes it from its known keys, reporting the
+   * names it reads on the way (`expressions/canonical.ts`). The plan may come from outside, and one that is
+   * read here one way and by the store another would pass the check and still read the field. A plan no rule
+   * applies to is left as it is.
+   */
+  private readable<P extends { model: string; where: ExpressionNode }>(
+    plan: P,
+    ctx: Context,
+    rebuild: (plan: P, names: Names) => P,
+    hidden = this.hidden(plan.model, ctx)
+  ): P {
+    const filter = this.readFilter(plan.model, ctx);
+    const own = this.judged(plan, ctx, rebuild, hidden, filter);
+    return filter ? { ...own, where: narrowed(own.where, filter) } : own;
+  }
+
+  /** `readable`, without the read filter in it. */
+  private judged<P extends { model: string; where: ExpressionNode }>(
+    plan: P,
+    ctx: Context,
+    rebuild: (plan: P, names: Names) => P,
+    hidden = this.hidden(plan.model, ctx),
+    filter = this.readFilter(plan.model, ctx)
+  ): P {
+    const { model } = plan;
+    if (!hidden && !filter) {
+      if (joinsAnotherModel(plan.where)) throw new PolicyError(`Reading "${model}" by another model's records is denied: read that model first.`);
+      return plan;
+    }
+    const names: Names = [];
+    const own = this.rebuilt(`Reading "${model}"`, () => rebuild(plan, names));
+    const named = hiddenIn(hidden, names);
+    if (named) throw new PolicyError(`Reading "${model}" by "${named}" is denied for the current context.`);
+    return own;
+  }
+
+  /** What `rebuild` makes of what a caller sent; one it can't rebuild can't be judged, and is refused. */
+  private rebuilt<T>(what: string, rebuild: () => T): T {
+    try {
+      return rebuild();
+    } catch (error) {
+      throw new PolicyError(`${what} is denied: ${(error as Error).message}`);
     }
   }
 
   /** Refuse a search through fields hidden from the context: its hits would tell their values. */
   private refuseHidden(model: string, paths: readonly string[], hidden: ReadonlySet<string> | null): void {
-    const head = paths.map((path) => path.split(".")[0]!).find((name) => hidden?.has(name));
+    paths.forEach(requireName);
+    const head = hiddenIn(hidden, paths);
     if (head) throw new PolicyError(`Searching "${model}" by "${head}" is denied for the current context.`);
   }
 
@@ -375,22 +416,21 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   async query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {
     const hidden = this.hidden(plan.model, ctx);
-    this.refuseHiddenReads(plan, hidden);
-    const rows = await this.inner.query(this.rewrite(plan, ctx), ctx);
+    const readable = this.readable(plan, ctx, canonicalQuery, hidden);
+    if (hidden && readable.project) readable.project = readable.project.filter((path) => !hiddenIn(hidden, [path]));
+    const rows = await this.inner.query(readable, ctx);
     return hidden ? rows.map((row) => this.strip(row, hidden)) : rows;
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
-    this.refuseHiddenReads(plan, this.hidden(plan.model, ctx));
-    return this.inner.queryUuids(this.rewrite(plan, ctx), ctx);
+    return this.inner.queryUuids(this.readable(plan, ctx, canonicalQuery), ctx);
   }
 
   // Count push-down survives the policy: rewrite first, then count natively if the inner store can.
   async count(plan: QueryPlan, ctx: Context): Promise<number> {
-    this.refuseHiddenReads(plan, this.hidden(plan.model, ctx));
-    const rewritten = this.rewrite(plan, ctx);
-    if (isCounting(this.inner)) return this.inner.count(rewritten, ctx);
-    return (await this.inner.query(rewritten, ctx)).length;
+    const readable = this.readable(plan, ctx, canonicalQuery);
+    if (isCounting(this.inner)) return this.inner.count(readable, ctx);
+    return (await this.inner.query(readable, ctx)).length;
   }
 
   /**
@@ -407,26 +447,28 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const hidden = this.hidden(model, ctx);
     // What a portable index keeps of a hidden field: the context's own value was computed without that
     // field, so it is dropped here and computed again once the hidden values are back (`keepHidden`).
-    if (hidden && Object.keys(record).some((key) => hidden.has(key) && isDerivedName(key))) {
-      record = Object.fromEntries(Object.entries(record).filter(([key]) => !(hidden.has(key) && isDerivedName(key))));
+    const derived = (key: string) => isDerivedName(key) && !!hiddenIn(hidden, [key]);
+    if (Object.keys(record).some(derived)) record = Object.fromEntries(Object.entries(record).filter(([key]) => !derived(key)));
+    const written = hiddenIn(hidden, Object.keys(record));
+    if (dirty && hidden) {
+      // A store removes a field that is listed as changed and that the record doesn't hold.
+      dirty.forEach(requireName);
+      dirty = dirty.filter((path) => !hiddenIn(hidden, [path]));
     }
-    const written = hidden && Object.keys(record).find((key) => hidden.has(key));
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
     this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
   }
 
   remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
+    requireName(model);
     // A remove always names a stored row, so it is always checked against it: a uuid that isn't a
     // non-empty string (`["<uuid>"]`, which every store stringifies to the real one) is refused.
     if (typeof record.uuid !== "string" || !record.uuid) {
       throw new PolicyError(`Remove from "${model}" denied: a record's uuid must be a non-empty string.`);
     }
-    if (where) {
-      // Whether the record goes tells whether it matches, as a read by the same filter would.
-      if (joinsAnotherModel(where)) throw new PolicyError(`Remove from "${model}" by another model's records is denied: read that model first.`);
-      this.refuseHiddenReads({ model, where }, this.hidden(model, ctx));
-    }
+    // Whether the record goes tells whether it matches, as a read by the same filter would.
+    if (where) where = this.judged({ model, where }, ctx, (given, names) => ({ ...given, where: canonicalFilter(given.where, names) })).where;
     this.pending.push({ kind: "remove", model, record, ctx, where, unmet });
   }
 
@@ -510,7 +552,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       const stored = await this.inner.query(byUuid, ctx);
       for (const row of stored) rows.set(`${model}\0${String(row.uuid)}`, row);
       if (!stored.length) continue; // none exist yet: all inserts, checked as sent
-      const visible = new Set((await this.inner.query(this.rewrite(byUuid, ctx), ctx)).map((row) => String(row.uuid)));
+      const filter = this.readFilter(model, ctx);
+      const readable = filter ? await this.inner.query({ ...byUuid, where: narrowed(byUuid.where, filter) }, ctx) : stored;
+      const visible = new Set(readable.map((row) => String(row.uuid)));
       for (const row of stored) {
         const uuid = String(row.uuid);
         if (!visible.has(uuid)) {
@@ -581,18 +625,6 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
   }
 
-  /**
-   * `plan` with the context's read filter in it. A semi-join would have the store read another model past
-   * the filter and the hidden fields of that one: the repository resolves it by a read through here instead.
-   */
-  private rewrite<P extends { model: string; where: ExpressionNode }>(plan: P, ctx: Context): P {
-    if (joinsAnotherModel(plan.where)) throw new PolicyError(`Reading "${plan.model}" by another model's records is denied: read that model first.`);
-    const extra = this.readFilter(plan.model, ctx);
-    if (!extra) return plan;
-    const where = plan.where.type === "all" ? extra : and(parse(plan.where), extra);
-    return { ...plan, where: where.serialize() };
-  }
-
   private authorizeWrite(model: string, record: JsonObject, ctx: Context): void {
     if (this.policy.write && !this.policy.write(model, this.authoritative(model, record), ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
@@ -600,8 +632,26 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 }
 
-/** Whether `node` names a field in `hidden`, or a path into one. */
-const names = (hidden: ReadonlySet<string> | null, node: unknown): boolean => !!hidden && namedPaths(node).some((path) => hidden.has(path.split(".")[0]!));
+/**
+ * Where a store keeps copies of fields for its own indexes, by path beneath (Mongo: the dates of a TTL index, the
+ * folded text of a case-insensitive key). No read returns them, so no one has a use for naming them.
+ */
+const STORE_COPIES = ["__ttl", "__ci"];
+
+/** The first field of `hidden` that one of `paths` names, or reaches into. */
+const hiddenIn = (hidden: ReadonlySet<string> | null, paths: readonly string[]): string | undefined =>
+  hidden ? paths.map((path) => path.split(".")[0]!).find((head) => hidden.has(head)) : undefined;
+
+/**
+ * `where` under the read filter. The filter comes first: a condition is not evaluated on a record an earlier
+ * one leaves out, and one that fails on a value would otherwise tell of a record the context can't see.
+ */
+const narrowed = (where: ExpressionNode, filter: Expression): ExpressionNode => (where.type === "all" ? filter : and(filter, parse(where))).serialize();
+
+/** The rules are asked by name. A name that is none (`["User"]`) isn't the one they know, while a store may read it as that. */
+function requireName(name: unknown): void {
+  if (typeof name !== "string") throw new PolicyError(`${JSON.stringify(name)} isn't the name of a model or a field.`);
+}
 
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

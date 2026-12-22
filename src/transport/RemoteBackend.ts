@@ -25,6 +25,7 @@ import { ObjectRepositoryError } from "../core/errors.ts";
 import { and, gt } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { BY_UUID } from "../migrations/paging.ts";
+import { isDerivedName, withoutDerived } from "../repository/derived.ts";
 
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
@@ -107,7 +108,10 @@ export class RemoteBackend implements Backend {
   vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   private async hits(request: WireRequest, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
-    return expect(await this.send(request, ctx)) as Array<{ row: JsonObject; score: number }> | null;
+    const response = await this.send(request, ctx);
+    // An older server than the one that shook hands: during a rolling deployment, or after a rollback.
+    if (response.error?.code === "UNSUPPORTED_METHOD") return null;
+    return expect(response) as Array<{ row: JsonObject; score: number }> | null;
   }
 
   /** Take up the optional methods the server says it answers. */
@@ -139,18 +143,27 @@ export class RemoteBackend implements Backend {
     return this.remoteWrite("patchMany", { model, where, ops }, ctx, written);
   }
 
-  /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
-  private async remoteWrite(
-    method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context, written?: Uuid[]
-  ): Promise<number> {
+  /**
+   * Send a write. It may hold what this client's portable indexes keep (`__words_title`): a server without
+   * `models` stores what it is sent, and one of this version with them computes its own. A server before 3.0.0
+   * refuses such a field instead, with the whole write before any of it is stored. It is then sent again
+   * without them, request by request, since the next one may be answered by another server.
+   */
+  private async write(method: "persist" | WholeWrite, params: WriteParams, ctx: Context): Promise<unknown> {
     this.persisting++;
     let response: WireResponse;
     try {
       response = await this.send({ method, params }, ctx);
+      if (refusesOwnField(response, params)) response = await this.send({ method, params: withoutOwnFields(params) }, ctx);
     } finally {
       this.persisting--;
     }
-    const result = expect(response) as { count: number; saved: PersistedChange[] };
+    return expect(response);
+  }
+
+  /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
+  private async remoteWrite(method: WholeWrite, params: WriteParams, ctx: Context, written?: Uuid[]): Promise<number> {
+    const result = (await this.write(method, params, ctx)) as { count: number; saved: PersistedChange[] };
     this.report(result.saved, []);
     written?.push(...result.saved.map((change) => String(change.record.uuid)));
     return result.count;
@@ -250,7 +263,7 @@ export class RemoteBackend implements Backend {
   async persist(ctx: Context): Promise<PersistResult> {
     // Each removal names its condition by its place in a list, since many share one. A server that doesn't know of
     // them removes the records as it did before.
-    const conditions: Array<{ where: ExpressionNode; unmet?: UnmetRemoval }> = [];
+    const conditions: NonNullable<WriteParams["conditions"]> = [];
     const removes = this.removes.map(({ where, unmet, ...change }) => {
       if (!where) return change;
       let condition = conditions.findIndex((other) => other.where === where && other.unmet === unmet);
@@ -260,14 +273,7 @@ export class RemoteBackend implements Backend {
     const params = { saves: this.saves, removes, ...(conditions.length ? { conditions } : {}) };
     this.saves = [];
     this.removes = [];
-    this.persisting++;
-    let response: WireResponse;
-    try {
-      response = await this.send({ method: "persist", params }, ctx);
-    } finally {
-      this.persisting--;
-    }
-    const result = expect(response) as PersistResult;
+    const result = (await this.write("persist", params, ctx)) as PersistResult;
     this.report(result.saved, result.removed);
     return result;
   }
@@ -373,6 +379,38 @@ export class RemoteBackend implements Backend {
   private readonly fedDuringPersist = new Map<string, number[]>();
   private persisting = 0;
 
+}
+
+type WholeWrite = "patchMany" | "upsert";
+
+/** The parts of a write that hold fields: the records of a `persist`, the ops of a patch, both halves of an upsert. */
+interface WriteParams {
+  saves?: PersistedChange[];
+  removes?: PersistedChange[];
+  /** What the removals are conditional on. */
+  conditions?: Array<{ where: ExpressionNode; unmet?: UnmetRemoval }>;
+  model?: string;
+  where?: ExpressionNode;
+  ops?: Record<string, PatchOp>;
+  set?: JsonObject;
+  setOnInsert?: JsonObject;
+}
+
+/** Whether the server refused a write for a field of the library's own that is in it. */
+function refusesOwnField({ error }: WireResponse, { saves = [], ops, set, setOnInsert }: WriteParams): boolean {
+  if (error?.code !== "VALIDATION_FAILED" && error?.code !== "INVALID_REQUEST") return false;
+  return [...saves.map((change) => change.record), ops, set, setOnInsert].some((fields) => Object.keys(fields ?? {}).some((name) => isDerivedName(name) && error.message.includes(name)));
+}
+
+/** `params` without the fields that are the library's own. */
+function withoutOwnFields({ saves, ops, set, setOnInsert, ...rest }: WriteParams): WriteParams {
+  return {
+    ...rest,
+    ...(saves && { saves: saves.map((change) => ({ ...change, record: withoutDerived(change.record), ...(change.dirty && { dirty: change.dirty.filter((name) => !isDerivedName(name)) }) })) }),
+    ...(ops && { ops: withoutDerived(ops as JsonObject) as Record<string, PatchOp> }),
+    ...(set && { set: withoutDerived(set) }),
+    ...(setOnInsert && { setOnInsert: withoutDerived(setOnInsert) })
+  };
 }
 
 /** Whether `plan` may be read by ascending uuid: in that order, or in none. */

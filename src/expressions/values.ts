@@ -528,7 +528,7 @@ export const replaceAll = (operand: ValueInput, find: string, replacement: strin
   new Fn("replaceAll", toValueExpr(operand), [find, replacement]);
 
 /** Refuse a function's literal arguments that no engine reads alike. */
-function checkFnArgs(name: ValueFn, args: readonly JsonValue[]): void {
+export function checkFnArgs(name: ValueFn, args: readonly JsonValue[]): void {
   const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
   if (name === "substr") {
     if (!(args.length === 1 || args.length === 2) || !args.every(count)) {

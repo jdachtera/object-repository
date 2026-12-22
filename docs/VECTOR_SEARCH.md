@@ -257,9 +257,9 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
 ## Read rules
 
 - `PolicyBackend` adds the read filter to a text or vector search before the engine runs it.
-- Searching a hidden field, or a text index over one, is refused. A precomputed field is hidden with any
-  of its sources, and recomputed by the policy layer when a context that can't see them saves. A patch by
-  such a context can't touch the hidden field, so its copy stays right.
+- Searching a hidden field, or a text index over one, is refused. The copy of a hidden field is hidden with
+  it. A context that can't see the field can't write or patch it, and leaves its copy as it is when it saves
+  or patches others.
 - A client's own copy is never trusted: `BackendAdapter` computes the precomputed fields from the server's
   model, also for a client that doesn't declare the index. Sync doesn't send them at all; each replica
   computes its own for what it receives.
@@ -276,7 +276,7 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
 | Postgres without it | portable | in the database |
 | SQLite, D1 | portable | FTS5; portable under a read filter |
 | MySQL | portable | portable |
-| Mongo | portable | `$text` |
+| Mongo | portable | `$text`, through the one text index a collection has; portable through any other |
 | IndexedDB, in-memory | portable | portable |
 
 On Mongo, each of several words is searched for by itself and what all of them find is kept, so words are
