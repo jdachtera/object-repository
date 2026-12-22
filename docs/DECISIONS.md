@@ -102,6 +102,11 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
   value expressions), where compiling each op to `UPDATE … SET x = x + ?` would not.
 - For users: concurrent increments all count and an optimistic lock lets one writer through, at the
   cost of one round trip more than a compiled `UPDATE`.
+- What only the application can compute or check (a field with its own schema, `decimal()`, a key inside an
+  `embedded()` value) is, on every engine, a compare-and-set per record: written only while the record still
+  matches the filter and holds what was read, else read again. `patchWhere` writes such records one by one,
+  so a unique conflict part-way leaves the earlier ones patched. A backend without `patchMany` reads, then
+  writes, and guards nothing in between.
 
 ## 7. What to build next
 
