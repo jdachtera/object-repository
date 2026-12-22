@@ -552,13 +552,18 @@ export class SqlBackend
    * defined the model or by an interrupted run, is of the field's type, or of the one the application declares it
    * with (`declared`), which later steps lead to. One of another is what a field of that name left behind. It is
    * dropped if it holds nothing; otherwise the step fails, rather than leave the field in a column that rounds or
-   * refuses its values.
+   * refuses its values. On SQLite an empty one that later steps lead to makes way as well, and they convert the column.
    */
   async clearForField(op: Extract<MigrationOp, { kind: "addField" }>, declared: string | undefined, ctx: Context): Promise<void> {
     await this.liveColumns(op.model);
     const there = this.engineColumns.get(op.model)?.get(op.field);
-    if (!there || [op.type, declared ?? op.type].some((type) => canHold(this.dialect.name, there, type, this.dialect.columnType(type)))) return;
+    const fits = (type: string) => canHold(this.dialect.name, there!, type, this.dialect.columnType(type));
+    if (!there || fits(op.type)) return;
+    const leads = declared !== undefined && fits(declared);
+    // (SQLite's driver binds every number as a REAL: copied into a column of text, 5 would be "5.0" ever after.)
+    if (leads && !(this.dialect.name === "sqlite" && this.ensureSchema)) return;
     if (!this.ensureSchema || (await this.holdsValues(op.model, op.field))) {
+      if (leads) return;
       throw new Error(
         `Can't add "${op.field}" to "${op.model}" as ${op.type}: the table has a column of that name for ${engineTypeName(there)} values, which another field left there. ` +
           `Rename that field first (renameField) to keep them, or drop it (dropField).`

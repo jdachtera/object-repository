@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { bigint, decimal, float, integer, text, vector } from "../properties/factories.js";
+import { bigint, boolean, date, decimal, float, integer, text, vector } from "../properties/factories.js";
 import { decimalSpec } from "../core/decimal.js";
 import { eq, gte } from "../expressions/builders.js";
 import { inc } from "../repository/patch.js";
@@ -272,6 +272,28 @@ onEveryEngine(engines, "a rollback that would narrow a type is refused, and chan
   const refused = await orm.rollback([migration]).then(() => "rolled back", (error: Error) => [error.name, error.message.replace(/\s+/g, " ")]);
   return { refused, left: (await docs.all().sort("uuid").list()).map(({ v, note }: any) => [v, note]) };
 });
+
+for (const defineFirst of [true, false]) {
+  const title = `a field added, copied into and retyped in one run holds the values' own text, the model defined ${defineFirst ? "before" : "after"} the migration`;
+  onEveryEngine(engines, title, async (backend) => {
+    const old = { n: integer(), ok: boolean(), at: date() };
+    await (await defined(backend, "rty_added", old)).docs.create({ uuid: "a", n: 5, ok: true, at: new Date(1_700_000_000_000) });
+    const next = { ...old, label: text({ index: true }), flag: text(), stamp: text() };
+    const { orm } = defineFirst ? await defined(backend, "rty_added", next) : { orm: new RepositoryManager({ backend: restarted(backend) }) };
+    const FIELDS = [["n", "label", "integer"], ["ok", "flag", "boolean"], ["at", "stamp", "date"]] as const;
+    const up = (m: MigrationBuilder) => {
+      for (const [from, to, type] of FIELDS) {
+        m.addField("rty_added", to, type);
+        m.copyField("rty_added", from, to, type, { fromType: type });
+        m.retypeField("rty_added", to, type, "text");
+      }
+    };
+    await orm.migrate([{ name: "added", up }]);
+    const { docs } = await defined(backend, "rty_added", next);
+    const { label, flag, stamp } = await docs.get("a");
+    return [label, flag, stamp, await docs.all().filter(eq("label", "5")).count()];
+  }, 120_000, { "Postgres (pg-mem)": "its column becomes text, and the date in it stays a number" });
+}
 
 describe("a newer build that writes before the migration has run", () => {
   const FIELDS: Array<[field: string, from: StoredType, to: StoredType, before: unknown, ahead: unknown, want: unknown]> = [
