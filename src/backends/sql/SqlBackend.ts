@@ -74,6 +74,9 @@ import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
 import { RemovalConditionError } from "../../core/errors.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
+import { indexDifferences, type StoredIndex } from "./indexDefinition.ts";
+import { SAVEPOINT } from "./sharedConnection.ts";
+import { IndexConflictError } from "../../migrations/errors.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 import { ProvisionWarning, RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
@@ -283,7 +286,7 @@ export class SqlBackend
   private readonly otherColumns = new Map<string, ReadonlyMap<string, string>>();
   /** The physical names of vector indexes seen in the catalog as they are declared (`vectorIndexState`). */
   private readonly vectorIndexes = new Set<string>();
-  /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
+  /** What provisioning found for the operator about a model's indexes and vector columns (`ProvisionWarning`). */
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
   private held: ChangeEvent[] | null = null;
@@ -372,21 +375,6 @@ export class SqlBackend
     ctx: Context,
     record: ((tx: Backend) => Promise<void>) | null
   ): Promise<{ rows: number } | null> {
-    // SQLite: the model's FTS5 triggers name its columns; down for the step, up again after it.
-    const fts = this.dialect.name === "sqlite" && "model" in op ? [op.model] : [];
-    if (fts.length) await this.dropFts5(fts[0]!);
-    try {
-      return await this.lowerRecordedSteps(op, ctx, record);
-    } finally {
-      for (const model of fts) await this.rebuildFts5(model).catch(() => {});
-    }
-  }
-
-  private async lowerRecordedSteps(
-    op: MigrationOp,
-    ctx: Context,
-    record: ((tx: Backend) => Promise<void>) | null
-  ): Promise<{ rows: number } | null> {
     const present = "model" in op ? await this.liveColumns(op.model) : new Set<string>();
     let result: { rows: number } | null;
     let data: Statement[] = [];
@@ -401,6 +389,8 @@ export class SqlBackend
       }
       const dialect = await this.columnDialect(typesOf(op), true);
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
+      const lowered = statements;
+      if (op.kind === "addIndex" || op.kind === "createModel") statements = await this.withIndexes(op, statements, present);
       if (!statements) {
         await this.buildSearchIndexes(op);
         return null;
@@ -409,6 +399,7 @@ export class SqlBackend
       if ((op.kind === "retypeField" || op.kind === "dropField") && this.dialect.name === "sqlite") {
         statements = await this.sqliteKeepingIndexes(op, statements);
       }
+      if (this.dialect.name === "sqlite") statements = await this.keepingFts5(op, statements);
       if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
         statements = await this.withoutFunctionalDependents(op, statements);
       }
@@ -425,7 +416,12 @@ export class SqlBackend
       // transactional too, every statement does, in order: a retype there is DDL around a data copy.
       const deferred = record && this.exec.transaction ? (this.dialect.name === "sqlite" ? statements : statements.filter(isDataStatement)) : [];
       data = deferred;
-      result = { rows: await this.runStatements(op, statements.filter((statement) => !deferred.includes(statement)), this.exec) };
+      const now = statements.filter((statement) => !deferred.includes(statement));
+      const run = (exec: SqlExecutor) => this.runStatements(op, now, exec);
+      // The steps of an index's replacement belong together, as do all of SQLite's; any other statement here can run by itself.
+      result = {
+        rows: await (now.length > 1 && (statements !== lowered || this.dialect.name === "sqlite") ? this.atomically(run) : run(this.exec))
+      };
     }
     // The DDL has run (and, on MySQL, committed): follow the table's new shape now, before anything
     // that can still fail — a stale layout would name a dropped column on every later write.
@@ -455,7 +451,7 @@ export class SqlBackend
     if (this.ensureSchema || (op.kind !== "addIndex" && op.kind !== "createModel")) return;
     const types = op.kind === "addIndex" ? await this.indexColumnTypes(op) : new Map(op.fields.map((field) => [field.name, field.type]));
     for (const index of op.kind === "addIndex" ? [op.index] : (op.indexes ?? [])) {
-      if (index.text) await this.provisionTextIndex(op.model, index, types);
+      if (index.text) await this.provisionTextIndex(op.model, index, types, null);
       if (index.vector) await this.provisionVectorIndex(op.model, index, types);
     }
   }
@@ -590,9 +586,135 @@ export class SqlBackend
     return statements.map((statement) => (statement.sql === ddl ? { sql: this.dialect.finalize(sql), params: [] } : statement));
   }
 
+  /**
+   * The statements of a step that builds indexes, with what `lowerToSql` can't know:
+   *
+   * - A unique index over a value held as JSON (a path into a document, a relation), keyed as provisioning keys it.
+   *   Left to provisioning, it was never built where that is off (`ensureSchema: false`).
+   * - What the table has under the name. The same index is left as it is, as is a unique one that is the plain one
+   *   asked for otherwise, and a unique one takes the place of a plain one (`replacing`). Anything else fails an
+   *   `addIndex` (`IndexConflictError`), whose statement would pass over it, and the step count as applied with
+   *   nothing built. `createModel` leaves it: what it finds is a table that is there, and the model's
+   *   registration reports how its indexes differ.
+   */
+  private async withIndexes(
+    op: Extract<MigrationOp, { kind: "addIndex" | "createModel" }>,
+    statements: Statement[] | null,
+    present: ReadonlySet<string>
+  ): Promise<Statement[] | null> {
+    const adds = op.kind === "addIndex";
+    if (adds) await this.refuseOtherSearchIndex(op);
+    const there = present.size ? await this.storedIndexes(op.model) : null;
+    const types = adds ? await this.indexColumnTypes(op) : new Map(op.fields.map((field) => [field.name, textOfVector(field.type)]));
+    const columns = new Set([...present, ...(adds ? [] : ["uuid", ...types.keys(), OVERFLOW_COLUMN])]);
+    let result = statements;
+    for (const index of adds ? [op.index] : (op.indexes ?? [])) {
+      const name = physicalIndexName(op.model, index.name, this.dialect.maxIdentifierLength);
+      const quoted = this.dialect.column(name);
+      let statement = result?.find(({ sql }) => new RegExp(`^CREATE (UNIQUE )?INDEX (IF NOT EXISTS )?${quoted} ON `).test(sql));
+      // (How the fields of a model nobody has defined here are stored isn't known: the reference refuses the step.)
+      if (!statement && index.unique && !index.text && (!adds || this.schemas.has(op.model))) {
+        const create = await this.columnIndex(op.model, index, types, columns);
+        if (create) result = [...(result ?? []), (statement = { sql: create(name), params: [] })];
+      }
+      const sql = statement?.sql ?? (index.text && adds ? await this.textIndexSql(op.model, index, name) : null);
+      const found = there?.get(name);
+      if (!found || !sql) continue;
+      const differences = indexDifferences(found, { unique: !!index.unique, sql }, this.dialect.name, columns);
+      const stands = !differences.length || (differences.length === 1 && !index.unique && found.unique && found.valid);
+      const replaced = !stands && !!index.unique && isPlain(found);
+      if (!stands && !replaced && adds)
+        throw new IndexConflictError(op.model, index.name, `${differences.join(" and ")}: ${brief(found.sql)}`);
+      const instead = replaced ? this.replacing(op.model, name, (as) => sql.replace(quoted, this.dialect.column(as))) : [];
+      if (result && statement)
+        result = result.flatMap((other) => (other === statement ? instead.map((sql) => ({ sql, params: [] })) : [other]));
+    }
+    return result;
+  }
+
+  /** The same for an index the catalog doesn't list as one (SQLite's FTS5 tables), or whose definition has a check of its own (HNSW). */
+  private async refuseOtherSearchIndex({ model, index }: Extract<MigrationOp, { kind: "addIndex" }>): Promise<void> {
+    const refuse = (difference: string) => {
+      throw new IndexConflictError(model, index.name, difference);
+    };
+    if (index.text && this.dialect.name === "sqlite") {
+      const state = await this.ftsState(model, index.name, index.fields.map((field) => field.path));
+      if (typeof state === "object") refuse(`is over ${state.fields.join(", ")}`);
+    }
+    const vector = index.vector && this.dialect.name === "postgres" ? await this.pgVector() : null;
+    const type = vector && indexableVector(vector.version, index.vector!.dimensions);
+    if (type && (await this.vectorIndexState(model, index, type)) === "differs") refuse("has another metric or number of dimensions");
+  }
+
+  /** A table's indexes as its catalog has them, by name, or `null` where there is none to ask (pg-mem). */
+  private async storedIndexes(model: string, exec = this.exec): Promise<Map<string, StoredIndex> | null> {
+    try {
+      if (this.dialect.name === "mysql") {
+        const part = ({ name, expr }: MySqlIndex["parts"][number]) => (expr !== null ? `(${expr})` : this.dialect.column(name!));
+        return new Map(
+          [...(await this.mysqlIndexes(model, exec))].map(([name, { unique, parts }]) => [
+            name,
+            { unique, valid: true, sql: `ON (${parts.map(part).join(", ")})` }
+          ])
+        );
+      }
+      const sql =
+        this.dialect.name === "sqlite"
+          ? `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`
+          : `SELECT c.relname AS "name", pg_get_indexdef(i.indexrelid) AS "sql", i.indisvalid AS "valid" ` +
+            `FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid ` +
+            `JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace ` +
+            `WHERE n.nspname = current_schema() AND t.relname = $1`;
+      const rows = await exec.run(sql, [model]);
+      return new Map(
+        rows.map((row) => [
+          String(row.name),
+          { unique: /^CREATE UNIQUE /i.test(String(row.sql)), valid: row.valid !== false, sql: String(row.sql) }
+        ])
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The statements that put the unique index `create` makes in the place of the plain one named `name`, to be run
+   * together: where the rows refuse it, the plain one is still there. On Postgres it is built beside the other
+   * first, so that reads go on meanwhile (dropping an index locks them out until the transaction ends).
+   */
+  private replacing(model: string, name: string, create: (name: string) => string): string[] {
+    const drop = this.dialect.finalize(this.dialect.dropIndex(model, name));
+    if (this.dialect.name === "sqlite") return [drop, create(name)];
+    if (this.dialect.name === "mysql") {
+      const [sql, index] = [create(name), this.dialect.column(name)];
+      const key = sql.slice(sql.indexOf("(", sql.indexOf(" ON ")));
+      return [`ALTER TABLE ${this.dialect.ref(model)} DROP INDEX ${index}, ADD UNIQUE INDEX ${index} ${key}`];
+    }
+    const beside = physicalIndexName(model, `${name}__new`, this.dialect.maxIdentifierLength);
+    return [create(beside), drop, `ALTER INDEX ${this.dialect.column(beside)} RENAME TO ${this.dialect.column(name)}`];
+  }
+
+  /**
+   * Run statements that belong together as one transaction, or as part of the one this backend is in. SQLite begins none
+   * inside one the application has open: there they are a savepoint of it, as on the other engines.
+   */
+  private async atomically<T>(run: (exec: SqlExecutor) => Promise<T>): Promise<T> {
+    if (!this.exec.transaction) return run(this.exec);
+    if (this.dialect.name !== "sqlite" || !(await this.exec.transactionOpen?.())) return this.exec.transaction(run);
+    await this.exec.run(`SAVEPOINT ${SAVEPOINT}`, []);
+    try {
+      return await run(this.exec);
+    } catch (error) {
+      await this.exec.run(`ROLLBACK TO ${SAVEPOINT}`, []);
+      throw error;
+    } finally {
+      await this.exec.run(`RELEASE ${SAVEPOINT}`, []);
+    }
+  }
+
   /** A MySQL table's secondary indexes and their key parts, in order, from the catalog. */
-  private async mysqlIndexes(model: string): Promise<Map<string, MySqlIndex>> {
-    const rows = await this.exec.run(
+  private async mysqlIndexes(model: string, exec = this.exec): Promise<Map<string, MySqlIndex>> {
+    const rows = await exec.run(
       "SELECT index_name AS name, column_name AS col, expression AS expr, non_unique AS nonUnique, sub_part AS sub, collation AS coll FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name, seq_in_index",
       [model]
     );
@@ -656,13 +778,19 @@ export class SqlBackend
   /**
    * Column types an op's lowering depends on. An index added by a migration usually runs before the
    * model is defined in this process, so the declared layout may not know the column at all: read the
-   * table's physical types too — they decide whether MySQL needs a key-length prefix. (A copy goes by
-   * the declared types alone: every text-backed type reads back from the catalog as plain text.)
+   * table's physical types too — they decide whether MySQL needs a key-length prefix. A declared type stands
+   * where the column is one of it: the catalog says no more than "text" of an embedded document, which a
+   * partial index's `where` may look into, and "integer" of SQLite's booleans. (A copy goes by the declared
+   * types alone, for the same reason.)
    */
   private async indexColumnTypes(op: MigrationOp & { model: string }): Promise<Map<string, string>> {
     const types = this.columnTypes(op.model);
     if (op.kind !== "addIndex") return types;
-    for (const field of await this.liveFieldSpecs(op.model)) types.set(field.name, field.type);
+    for (const { name, type } of await this.liveFieldSpecs(op.model)) {
+      const declared = types.get(name);
+      if (declared === undefined || fieldTypeOfColumn(this.dialect.columnType(declared).replace(/\(.*$| COLLATE .*$/i, "")) !== type)
+        types.set(name, type);
+    }
     return types;
   }
 
@@ -740,6 +868,11 @@ export class SqlBackend
       } catch (error) {
         if (!alreadyInTargetState({ kind: "dropIndex", model, index: physical }, error)) throw error;
       }
+    }
+    if (this.dialect.name === "sqlite" && (await this.storedFts5(model)).some(({ name }) => name === declared)) {
+      await this.atomically(async (exec) => {
+        for (const sql of this.fts5Drops(model, declared)) await exec.run(sql, []);
+      });
     }
     const fields = this.indexes.get(model);
     if (fields) this.indexes.set(model, fields.filter((index) => index.name !== declared));
@@ -1041,10 +1174,18 @@ export class SqlBackend
     }
     const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
     this.vectorIndexes.delete(name);
-    // A stored value the index can't take leaves it out, and doesn't abort a transaction this runs in.
-    const create = this.dialect.vector!.index(vector.schema, model, name, this.dialect.column(field), type, dimensions, metric);
-    await this.createIndexOnce(model, index.name, name, `DO $index$ BEGIN ${create}; EXCEPTION WHEN data_exception THEN NULL; END $index$`);
-    const state = await this.vectorIndexState(model, index, type);
+    let state = await this.vectorIndexState(model, index, type);
+    if (state === "missing") {
+      // A stored value the index can't take leaves it out, and doesn't abort a transaction this runs in.
+      const create = this.dialect.vector!.index(vector.schema, model, name, this.dialect.column(field), type, dimensions, metric);
+      await this.createIndexOnce(
+        model,
+        index.name,
+        name,
+        `DO $index$ BEGIN ${create}; EXCEPTION WHEN data_exception THEN NULL; END $index$`
+      );
+      state = await this.vectorIndexState(model, index, type);
+    }
     if (state === "missing") {
       notice(
         `wasn't built: a stored vector doesn't fit it, being of another number of dimensions` +
@@ -1170,70 +1311,155 @@ export class SqlBackend
    * The GIN index of a `text` index (Postgres). Skipped where the engine has none, or a field isn't a
    * text column: `search` then reads without it, the portable way.
    */
-  private async provisionTextIndex(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
+  private async provisionTextIndex(
+    model: string,
+    index: IndexSpec,
+    types: ReadonlyMap<string, string>,
+    there: ReadonlyMap<string, StoredIndex> | null
+  ): Promise<void> {
     if (this.dialect.name === "sqlite") return this.provisionFts5(model, index, types);
-    const fullText = (await this.alterDialect()).fullText;
-    if (!fullText || !index.fields.every((field) => types.get(field.path) === "text") || this.unindexable(model, index, "text")) return;
-    const columns = index.fields.map((field) => this.dialect.column(field.path));
+    if (!index.fields.every((field) => types.get(field.path) === "text")) return;
     const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
-    await this.createIndexOnce(model, index.name, name, fullText.index(model, name, columns, index.language ?? "simple"));
+    const sql = await this.textIndexSql(model, index, name);
+    if (sql && !this.unindexable(model, index, "text")) await this.buildIndex(model, index, name, () => sql, there);
+  }
+
+  /** The statement of a `text` index, or `null` where the engine has none the library uses. */
+  private async textIndexSql(model: string, index: IndexSpec, name: string): Promise<string | null> {
+    const { fullText } = await this.alterDialect();
+    return fullText?.index(model, name, index.fields.map((field) => this.dialect.column(field.path)), index.language ?? "simple") ?? null;
   }
 
   /**
    * A `text` index on SQLite: an FTS5 table over the fields (`<model>__fts_<index>`, the model's table as
    * its content, `unicode61` folding case and accents), kept in step by triggers on the model's table, and
    * filled from it when first built. Skipped where a field isn't a text column, or the build has no FTS5.
+   *
+   * All of it is one transaction (one batch on D1): the table without its content would pass for the index at the next
+   * start, and searches through it miss every record stored before. One left that way by 3.0.0-rc.9 or
+   * earlier is built again (`ftsState`).
    */
   private async provisionFts5(model: string, index: IndexSpec, types: ReadonlyMap<string, string>): Promise<void> {
     if (!index.fields.every((field) => types.get(field.path) === "text")) return;
-    const q = (name: string) => this.dialect.column(name);
-    const table = `${model}__fts_${index.name}`;
-    const cols = index.fields.map((field) => q(field.path));
-    const existing = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
-    if (existing.length === 0) {
-      try {
-        await this.exec.run(
-          `CREATE VIRTUAL TABLE ${q(table)} USING fts5(${cols.join(", ")}, content=${sqlText(model)}, content_rowid='rowid', tokenize='unicode61 remove_diacritics 2')`,
-          []
-        );
-      } catch {
-        return; // a build without FTS5: search stays the portable one
-      }
+    const fields = index.fields.map((field) => field.path);
+    const state = await this.ftsState(model, index.name, fields);
+    if (state === "built") return;
+    if (typeof state === "object") {
+      this.notice(
+        model,
+        `The text index "${index.name}" on "${model}" isn't the one declared: in the database it is over ${state.fields.join(", ")}. ` +
+          `Searches read the matching records without it. ${rebuildingMigration(model, index)}`
+      );
+      return;
     }
+    try {
+      await this.atomically(async (exec) => {
+        for (const sql of [
+          ...(state === "unfilled" ? this.fts5Drops(model, index.name) : []),
+          ...this.fts5Creates(model, index.name, fields)
+        ])
+          await exec.run(sql, []);
+      });
+    } catch (error) {
+      // A build without FTS5: search stays the portable one.
+      if (/no such module/i.test(String((error as { message?: unknown } | null)?.message))) return;
+      if ((await this.ftsState(model, index.name, fields)) === "built") return; // by another process, started together with this one
+      throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
+    }
+  }
+
+  /**
+   * What the database has of a model's FTS5 index over `fields`: nothing, the index, one over other fields, or one
+   * that was begun and never filled. That shows in its triggers, or in the oldest records: a later write puts
+   * its own record into the index, and leaves those before it out. (A hundred of them, so that a start doesn't
+   * count a large table.)
+   */
+  private async ftsState(
+    model: string,
+    name: string,
+    fields: readonly string[]
+  ): Promise<"missing" | "built" | "unfilled" | { fields: string[] }> {
+    const table = `${model}__fts_${name}`;
+    const [row] = await this.exec.run(
+      `SELECT (SELECT json_group_array(name) FROM pragma_table_info(?)) AS fields, ` +
+        `(SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)) AS triggers`,
+      [table, `${table}_ai`, `${table}_ad`, `${table}_au`]
+    );
+    const there = JSON.parse(String(row?.fields ?? "[]")) as string[];
+    if (!there.length) return "missing";
+    if (there.join() !== fields.join()) return { fields: there };
+    if (Number(row!.triggers) < 3) return "unfilled";
+    const missed = await this.exec.run(
+      `SELECT 1 AS missed FROM (SELECT rowid AS r FROM ${this.dialect.ref(model)} ORDER BY rowid LIMIT 100) ` +
+        `WHERE r NOT IN (SELECT id FROM ${this.dialect.column(`${table}_docsize`)}) LIMIT 1`,
+      []
+    );
+    return missed.length ? "unfilled" : "built";
+  }
+
+  /** The statements that build a model's FTS5 index over `fields` and fill it. */
+  private fts5Creates(model: string, name: string, fields: readonly string[]): string[] {
+    const q = (name: string) => this.dialect.column(name);
+    const table = `${model}__fts_${name}`;
+    const cols = fields.map(q);
     const values = (row: "new" | "old") => cols.map((col) => `${row}.${col}`).join(", ");
     const remove = `INSERT INTO ${q(table)} (${q(table)}, rowid, ${cols.join(", ")}) VALUES ('delete', old.rowid, ${values("old")});`;
     const add = `INSERT INTO ${q(table)} (rowid, ${cols.join(", ")}) VALUES (new.rowid, ${values("new")});`;
     const ref = this.dialect.ref(model);
-    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_ai`)} AFTER INSERT ON ${ref} BEGIN ${add} END`, []);
-    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_ad`)} AFTER DELETE ON ${ref} BEGIN ${remove} END`, []);
-    await this.exec.run(`CREATE TRIGGER IF NOT EXISTS ${q(`${table}_au`)} AFTER UPDATE ON ${ref} BEGIN ${remove} ${add} END`, []);
-    if (existing.length === 0) await this.exec.run(`INSERT INTO ${q(table)} (${q(table)}) VALUES ('rebuild')`, []);
+    return [
+      `CREATE VIRTUAL TABLE ${q(table)} USING fts5(${cols.join(", ")}, ` +
+        `content=${sqlText(model)}, content_rowid='rowid', tokenize='unicode61 remove_diacritics 2')`,
+      `CREATE TRIGGER ${q(`${table}_ai`)} AFTER INSERT ON ${ref} BEGIN ${add} END`,
+      `CREATE TRIGGER ${q(`${table}_ad`)} AFTER DELETE ON ${ref} BEGIN ${remove} END`,
+      `CREATE TRIGGER ${q(`${table}_au`)} AFTER UPDATE ON ${ref} BEGIN ${remove} ${add} END`,
+      `INSERT INTO ${q(table)} (${q(table)}) VALUES ('rebuild')`
+    ];
+  }
+
+  private fts5Drops(model: string, name: string): string[] {
+    const table = `${model}__fts_${name}`;
+    return [
+      ...["ai", "ad", "au"].map((suffix) => `DROP TRIGGER IF EXISTS ${this.dialect.column(`${table}_${suffix}`)}`),
+      `DROP TABLE IF EXISTS ${this.dialect.column(table)}`
+    ];
+  }
+
+  /** A model's FTS5 indexes as the database has them, by name, each with its fields. */
+  private async storedFts5(model: string): Promise<Array<{ name: string; fields: string[] }>> {
+    const prefix = `${model}__fts_`;
+    const rows = await this.exec.run(
+      `SELECT name, (SELECT json_group_array(c.name) FROM pragma_table_info(m.name) c) AS fields FROM sqlite_master m ` +
+        `WHERE type = 'table' AND substr(name, 1, ?) = ? AND sql LIKE 'CREATE VIRTUAL TABLE%'`,
+      [prefix.length, prefix]
+    );
+    return rows.map((row) => ({ name: String(row.name).slice(prefix.length), fields: JSON.parse(String(row.fields)) as string[] }));
   }
 
   /**
-   * Take `model`'s FTS5 tables and their triggers down (SQLite), before a migration step changes the
-   * table: a dropped or rebuilt column would break a trigger naming it. The step's end builds them again
-   * from the table as it then is (`provisionFts5`).
+   * A step that takes a column away, renames it or builds it anew, with the model's FTS5 indexes down for it (their
+   * triggers name the columns) and up again after it, over the columns as they are then: from what the database has,
+   * for the model may not be defined in this process. An index over a column that is gone, or holds
+   * something else, goes with it, as on the other engines. All in the step's transaction, so it fails with its indexes.
    */
-  private async dropFts5(model: string): Promise<void> {
-    const prefix = `${model}__fts_`;
-    const found = await this.exec.run(
-      `SELECT type, name FROM sqlite_master WHERE (type = 'table' OR type = 'trigger') AND substr(name, 1, ?) = ?`,
-      [prefix.length, prefix]
-    );
-    for (const { type, name } of found as Array<{ type: string; name: string }>) {
-      if (type === "trigger") await this.exec.run(`DROP TRIGGER IF EXISTS ${this.dialect.column(name)}`, []);
-    }
-    for (const { type, name } of found as Array<{ type: string; name: string }>) {
-      if (type === "table" && !/_(data|idx|content|docsize|config)$/.test(name)) await this.exec.run(`DROP TABLE IF EXISTS ${this.dialect.column(name)}`, []);
-    }
-  }
-
-  /** `model`'s FTS5 tables built again, for its text indexes as they now are (after a migration step). */
-  private async rebuildFts5(model: string): Promise<void> {
-    if (!this.schemas.has(model)) return;
-    const types = this.columnTypes(model);
-    for (const index of this.indexes.get(model) ?? []) if (index.text) await this.provisionFts5(model, index, types);
+  private async keepingFts5(op: MigrationOp, statements: Statement[]): Promise<Statement[]> {
+    if (
+      !statements.length ||
+      !(op.kind === "dropField" || op.kind === "renameField" || op.kind === "retypeField" || op.kind === "dropModel")
+    )
+      return statements;
+    const there = await this.storedFts5(op.model);
+    const kept = there.flatMap(({ name, fields }) => {
+      if (op.kind === "renameField") return [{ name, fields: fields.map((field) => (field === op.from ? op.to : field)) }];
+      return op.kind === "dropModel" || (fields.includes(op.field) && !(op.kind === "retypeField" && op.to === "text"))
+        ? []
+        : [{ name, fields }];
+    });
+    const ddl = (sql: string): Statement => ({ sql, params: [] });
+    return [
+      ...there.flatMap(({ name }) => this.fts5Drops(op.model, name)).map(ddl),
+      ...statements,
+      ...kept.flatMap(({ name, fields }) => this.fts5Creates(op.model, name, fields)).map(ddl)
+    ];
   }
 
   /**
@@ -1242,8 +1468,8 @@ export class SqlBackend
    */
   private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string, asked: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null> {
     const table = `${plan.model}__fts_${index.name}`;
-    const exists = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
-    if (exists.length === 0) return null;
+    const [there] = await this.exec.run(`SELECT json_group_array(name) AS fields FROM pragma_table_info(?)`, [table]);
+    if (String(there?.fields) !== JSON.stringify(index.fields.map((field) => field.path))) return null; // not there, or over other fields
     const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
     const include = parsed.include.filter((term) => holdWords([term])); // punctuation alone is in no index
@@ -2528,6 +2754,7 @@ export class SqlBackend
     // request (a Worker) would ask the database about every model on each one; such a table is caught when
     // a row of it is read or a write to it fails (`blobLayoutFailure`).
     const fields = this.fields(model);
+    this.notices.delete(model); // an attempt before this one found the same
     const vectors = fields.filter((field) => vectorDimensions(field.type) !== null).map((field) => field.type);
     if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) {
       // Whether a vector is in a column of its own type is for the table to say, whoever made it.
@@ -2565,36 +2792,134 @@ export class SqlBackend
     }
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];
+    // What is there is left alone, unlike by a CREATE INDEX IF NOT EXISTS that finds it: on Postgres that one waits
+    // for every write to the table, and holds up those after it.
+    const there = indexes.length ? await this.storedIndexes(model) : null;
     for (const index of indexes) {
       if (index.text) {
-        await this.provisionTextIndex(model, index, types);
+        await this.provisionTextIndex(model, index, types, there);
         continue;
       }
       if (index.vector) {
         await this.provisionVectorIndex(model, index, types);
         continue;
       }
-      if (index.ttlSeconds !== undefined) continue; // TTL indexes are Mongo's
-      const keys = indexKeys(index, types, present);
-      if (keys === "retired") continue;
-      if (keys === "unkeyable") {
-        if (!index.unique) continue;
-        throw new Error(
-          `The unique index "${index.name}" on "${model}" can't be built: one of its fields (${index.fields.map((f) => f.path).join(", ")}) ` +
-            "is neither a column nor a JSON value in one — a path into a json(), array or scalar column, which no index reaches into."
-        );
-      }
-      if (!index.unique && keys.some((key) => typeof key !== "string")) continue;
-      // Scope the index name to the table: Postgres index names are schema-global, so a bare field
-      // name (e.g. "email") on a second table would collide and — under `IF NOT EXISTS` — silently
-      // skip, dropping that table's constraint. `<model>_<name>` keeps it unique per schema, shortened
-      // with a hash where it is longer than the engine keeps (`physicalIndexName`).
-      const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
-      // A partial unique index's predicate, values inlined. One with no SQL form throws here — outside the
-      // catch below — rather than build a full unique index that refuses the rows it leaves out.
-      const where = partialIndexWhere(model, index, this.dialect, types);
-      const keyed = where !== undefined && !(await this.nativePartialIndexes());
-      await this.createIndexOnce(model, index.name, name, this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed));
+      const create = await this.columnIndex(model, index, types, present);
+      if (create)
+        await this.buildIndex(model, index, physicalIndexName(model, index.name, this.dialect.maxIdentifierLength), create, there);
+    }
+  }
+
+  /**
+   * The statement that builds an index over columns, or over values in a JSON one, under the name it is given;
+   * `null` for one that is left out. A unique one that can't be built is refused (see `provision`).
+   *
+   * The name is scoped to the table: Postgres index names are schema-global, so a bare field name ("email") on a
+   * second table would collide and — under `IF NOT EXISTS` — silently skip, dropping that table's constraint.
+   * `<model>_<name>` keeps it unique per schema, shortened with a hash where it is longer than the engine keeps
+   * (`physicalIndexName`).
+   */
+  private async columnIndex(
+    model: string,
+    index: IndexSpec,
+    types: ReadonlyMap<string, string>,
+    present: ReadonlySet<string>
+  ): Promise<((name: string) => string) | null> {
+    if (index.ttlSeconds !== undefined) return null; // TTL indexes are Mongo's
+    const keys = indexKeys(index, types, present);
+    if (keys === "retired") return null;
+    if (keys === "unkeyable") {
+      if (!index.unique) return null;
+      throw new Error(
+        `The unique index "${index.name}" on "${model}" can't be built: one of its fields (${index.fields.map((f) => f.path).join(", ")}) ` +
+          "is neither a column nor a JSON value in one — a path into a json(), array or scalar column, which no index reaches into."
+      );
+    }
+    if (!index.unique && keys.some((key) => typeof key !== "string")) return null;
+    // A partial unique index's predicate, values inlined. One with no SQL form throws here rather than build a
+    // full unique index that refuses the rows it leaves out.
+    const where = partialIndexWhere(model, index, this.dialect, types);
+    const keyed = where !== undefined && !(await this.nativePartialIndexes());
+    return (name) => this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
+  }
+
+  /**
+   * Build a declared index unless the table has it (`there`). One of its name that is another index, which an
+   * earlier build of the application declared so (or an earlier release of this library built so), is replaced
+   * only where a unique one is declared and the one there is plain: then no constraint is lost, and one is missing
+   * until it is built, as with a unique index of a new name. Anything else is reported, with the migration to write
+   * (`ProvisionWarning`), and the model works as it has until now:
+   *
+   * - One that is unique guards something: the build of the application that runs beside this one while it is
+   *   deployed may rely on it. Replaced from either side at each start, two builds that declare different ones
+   *   would go on dropping each other's, and rebuild an index of a large table each time. (Not so a plain index
+   *   turned unique: to the other build, that one serves the same.)
+   * - A plain one over other fields costs only speed, and rebuilding it locks the table's writers out.
+   *
+   * Nor does a value that records share fail the model, as it does where a unique index of a new name can't be
+   * built: until now the database has taken such records, and the application has run with them. (It may be about
+   * to run the very migration that removes them.)
+   */
+  private async buildIndex(
+    model: string,
+    index: IndexSpec,
+    name: string,
+    create: (name: string) => string,
+    there: ReadonlyMap<string, StoredIndex> | null
+  ): Promise<void> {
+    const found = there?.get(name);
+    if (!found) return this.createIndexOnce(model, index.name, name, create(name));
+    const differences = indexDifferences(
+      found,
+      { unique: !!index.unique, sql: create(name) },
+      this.dialect.name,
+      new Set(this.columns(model))
+    );
+    if (!differences.length) return;
+    let instead =
+      found.unique && !index.unique
+        ? "It still refuses duplicates."
+        : index.unique
+          ? "It guards that instead of what is declared."
+          : "Queries by the declared fields read without it.";
+    if (index.unique && isPlain(found)) {
+      if (!this.exec.transaction) instead = "The database takes duplicates until it is replaced, which takes a transaction of its own.";
+      else if (await this.replaceIndex(model, index, name, create)) return;
+      else
+        instead =
+          "The declared one can't take its place while records share a value of it, and the database goes on taking duplicates. " +
+          "Remove them: the next start builds it then.";
+    }
+    this.notice(
+      model,
+      `The index "${index.name}" on "${model}" isn't the one declared: in the database it ${differences.join(" and ")}: ` +
+        `${brief(found.sql)}. ${instead} ${rebuildingMigration(model, index)}`
+    );
+  }
+
+  /**
+   * Replace the plain index `name` with the unique one declared (`replacing`), or resolve `false` where the rows
+   * refuse it. Processes that start together take turns, so only the first one builds it.
+   */
+  private async replaceIndex(model: string, index: IndexSpec, name: string, create: (name: string) => string): Promise<boolean> {
+    // Named by its database: MySQL's locks are the server's. (A service without them builds it twice at worst.)
+    const lock = (call: string) => `SELECT ${call.replace("?", "MD5(CONCAT(DATABASE(), ?))")} AS answer`;
+    try {
+      await this.atomically(async (exec) => {
+        if (this.dialect.name === "postgres") await exec.run(`LOCK TABLE ${this.dialect.ref(model)} IN SHARE ROW EXCLUSIVE MODE`, []);
+        if (this.dialect.name === "mysql") await exec.run(lock("GET_LOCK(?, -1)"), [name]).catch(() => []);
+        try {
+          const now = (await this.storedIndexes(model, exec))?.get(name);
+          if (now && !isPlain(now)) return;
+          for (const sql of this.replacing(model, name, create)) await exec.run(sql, []);
+        } finally {
+          if (this.dialect.name === "mysql") await exec.run(lock("RELEASE_LOCK(?)"), [name]).catch(() => []);
+        }
+      });
+      return true;
+    } catch (error) {
+      if (mapUniqueError(error, new Map())) return false;
+      throw provisionError(`index "${index.name}" could not be created on "${model}"`, error);
     }
   }
 
@@ -2957,6 +3282,17 @@ function columnKind(columnType: string): string | undefined {
   const kind = fieldTypeOfColumn(name);
   return kind !== "text" || /^(text|longtext|varchar|character varying)$/i.test(name) ? kind : undefined;
 }
+
+/** Whether an index guards nothing: a plain one, or a unique one that was never finished. */
+const isPlain = (index: StoredIndex): boolean => !index.unique || !index.valid;
+
+/** What a warning tells the operator to write for an index that is there as another than the declared one. */
+const rebuildingMigration = (model: string, index: IndexSpec): string =>
+  `The migration to write: m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
+  `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+
+/** A definition as a message quotes it: MySQL's of a case-insensitive key runs to a kilobyte. */
+const brief = (sql: string): string => (sql.length > 300 ? `${sql.slice(0, 300)}…` : sql);
 
 /** A provisioning step's failure: what failed, with the driver's error (if there was one) as the message's end and `cause`. */
 function provisionError(what: string, error: unknown): Error {

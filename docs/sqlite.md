@@ -20,9 +20,14 @@ SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qua
 
 A `text` index is an FTS5 table, `<model>__fts_<index>`, over the index's text fields, with the model's
 table as its content (`unicode61`, case and accents folded, no stemming). Triggers on the model's table
-keep it in step; it is filled from the table when first built, and built again after each migration step
-on the model. `search(query, { fields, index })` reads through it, best `bm25` first. A build of SQLite
-without FTS5 keeps the portable search.
+keep it in step. It is built with its triggers and filled from the table in one transaction, so a start that is
+cut short leaves none of it; one that 3.0.0-rc.9 or earlier left unfilled is filled at the next start. A
+migration step that drops, renames or retypes a column builds it again in the step's own transaction, over the
+columns as they are then, whether or not the model is defined in that process. An index over a dropped column
+goes with it.
+`search(query, { fields, index })` reads through it, best `bm25` first. A build of SQLite
+without FTS5 keeps the portable search, as does an index declared over other fields than the table has
+(`onProvisionError` names the migration to write).
 
 ## Layout
 

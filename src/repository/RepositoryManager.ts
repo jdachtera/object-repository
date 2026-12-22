@@ -79,9 +79,10 @@ export interface RepositoryManagerOptions {
    * unique-constraint mapping) are otherwise NOT retried.
    *
    * It also receives a `ProvisionWarning`: the model is provisioned and its writes go on, but the store
-   * holds something the operator should act on — on Mongo, an index an earlier deploy or release left
-   * (a TTL index the model no longer declares, a unique index built with an older filter), with the
-   * `dropIndex` to run. A warning does not reject `ready()`.
+   * holds something the operator should act on: an index of a declared name that is another one than declared (over
+   * other fields, unique where a plain one is declared, a plain one that duplicates keep from becoming the unique
+   * one), with the migration to write, or on Mongo a TTL index the model no longer declares, with the
+   * `dropIndex` to run (docs/backends.md). A warning does not reject `ready()`.
    */
   onProvisionError?: (model: string, error: unknown) => void;
   /**

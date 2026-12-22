@@ -44,7 +44,7 @@ import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
-import { MigrationNotSupportedError } from "../../migrations/errors.ts";
+import { IndexConflictError, MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
@@ -411,6 +411,12 @@ interface ListedIndex {
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
 }
+
+/** The index a unique one is built as while a plain one holds its name (`MongoBackend.replaceIndex`). */
+const besideName = (name: string): string => `${name}__new`;
+
+/** What building or dropping an index fails with while another process does the same: gone, aborted, or there again otherwise. */
+const INDEX_RACES = new Set<unknown>([27, 85, 86, 276]);
 
 /** The field `path` whose TTL copy an index is keyed on, when it is keyed on one copy alone. */
 function ttlCopyPath(index: ListedIndex): string | undefined {
@@ -892,13 +898,21 @@ export class MongoBackend
    * a unique index over already-duplicate data, most often — would otherwise surface as an unhandled
    * rejection with nothing tying it back to the model. Every index is checked before any is built,
    * so one this backend refuses fails the model's registration whole.
+   *
+   * Mongo builds no index under a name that another has. A plain one gives way to a declared unique one
+   * (`replaceIndex`): until then a constraint is missing, and none is lost. Otherwise a declared unique index
+   * fails the model, and any other is reported (`notices`, `ProvisionWarning`). A unique one is never dropped for
+   * another: a build of the application that runs beside this one may rely on it, and would build it again at its
+   * next start. A migration's `addIndex` (`migrating`) fails in every case (`IndexConflictError`), rather than count
+   * as applied.
    */
   private async provisionIndexes(
     model: string,
     indexes: IndexSpec[],
     types: ReadonlyMap<string, string> = this.fieldTypes.get(model) ?? new Map(),
     notices: string[] = [],
-    listed?: Promise<ListedIndex[]>
+    listed?: Promise<ListedIndex[]>,
+    migrating = false
   ): Promise<void> {
     const planned = indexes.filter((index) => !index.vector).map((index) => ({ index, ...this.planIndex(model, index, types) }));
     const collection = this.db.collection(model);
@@ -907,45 +921,132 @@ export class MongoBackend
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
       planned.map(({ index, keys, options }) =>
-        collection.createIndex(keys, options).catch(async (error: unknown) => {
+        collection.createIndex(keys, options).then(async () => {
+          // One that a process left which died while it replaced the plain index: this one is there now.
+          const left = index.unique && (await listed)?.some(({ name }) => name === besideName(index.name));
+          if (left) await this.dropIndexNamed(model, besideName(index.name));
+        }, async (error: unknown) => {
           const code = (error as { code?: number }).code;
+          if (code !== 85 && code !== 86) throw error;
+          existing ??= this.listIndexes(model);
+          const found = (await existing).find((candidate) => candidate.name === index.name);
+          const sameKey = sameValue(found?.key, keys);
+          const filter = options.partialFilterExpression as Record<string, unknown> | undefined;
+          const sameFilter = sameValue(found?.partialFilterExpression ?? null, filter ?? null);
+          const sameUnique = Boolean(found?.unique) === Boolean(options.unique);
           // Only the TTL changed (same key, same uniqueness and filter): Mongo applies a new
           // expireAfterSeconds in place, for a unique index as for a plain one.
-          if (code === 85 && index.ttlSeconds !== undefined && typeof this.db.command === "function") {
-            existing ??= this.listIndexes(model);
-            const found = (await existing).find((candidate) => candidate.name === index.name);
-            const same =
-              found?.expireAfterSeconds !== undefined &&
-              sameValue(found.key, keys) &&
-              Boolean(found.unique) === Boolean(options.unique) &&
-              sameValue(found.partialFilterExpression ?? null, (options.partialFilterExpression as Record<string, unknown> | undefined) ?? null);
-            if (same) {
-              try {
-                await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
-                return undefined;
-              } catch {
-                // fall through: reported or rethrown below
-              }
+          const otherTtl = index.ttlSeconds !== undefined && found?.expireAfterSeconds !== undefined && sameKey && sameUnique && sameFilter;
+          if (code === 85 && otherTtl && typeof this.db.command === "function") {
+            try {
+              await this.db.command({ collMod: model, index: { name: index.name, expireAfterSeconds: index.ttlSeconds } });
+              return;
+            } catch {
+              // fall through: reported or rethrown below
             }
           }
-          // An index without a constraint (a plain or TTL index) whose definition changed under the same
-          // name: Mongo won't build it again. Nothing it holds back is a write's correctness, so writes go
-          // on, and the operator is told how to rebuild it (`ProvisionWarning`). Failing closed here
-          // would stop every write to the model after an ordinary edit, a new `ttlSeconds` say.
-          if ((code === 85 || code === 86) && !index.unique) {
-            existing ??= this.listIndexes(model);
-            const found = (await existing).find((candidate) => candidate.name === index.name);
-            notices.push(
-              `The index "${index.name}" on "${model}" can't be built as declared: an index of that name is already there with another definition` +
-                ` (${JSON.stringify(found?.key ?? {})}${found?.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : ""})` +
-                `. Writes go on; the old index stays until it is dropped: db.${model}.dropIndex("${index.name}"), then register the model again.`
-            );
-            return undefined;
+          if (!found) {
+            // The same index under another name, or a driver view that lists none: Mongo says which.
+            if (index.unique || migrating) throw error;
+            notices.push(`The index "${index.name}" on "${model}" can't be built as declared: ${errorMessage(error)}. Writes go on.`);
+            return;
           }
-          throw error;
+          // (Not a TTL index, by which documents are deleted, nor a text one, without which `$text` fails.)
+          const plain = !found.unique && found.expireAfterSeconds === undefined && !("_fts" in (found.key ?? {}));
+          const replaceable = index.unique && plain && !options.sparse && typeof collection.dropIndex === "function";
+          if (replaceable) return this.replaceIndex(model, keys, options);
+          const migration =
+            `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
+            `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+          const definition =
+            JSON.stringify(found.key ?? {}) +
+            (found.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : "") +
+            (found.unique ? ", unique" : "") +
+            (found.partialFilterExpression ? `, partialFilterExpression ${JSON.stringify(found.partialFilterExpression)}` : "");
+          if (migrating) {
+            // A unique index that is otherwise the plain one asked for serves as that.
+            if (!index.unique && found.unique && sameKey) {
+              const asUnique = this.planIndex(model, { ...index, unique: true }, types).options.partialFilterExpression ?? null;
+              if (sameValue(found.partialFilterExpression ?? null, asUnique)) return;
+            }
+            const differences = [
+              ...(sameUnique ? [] : [found.unique ? "is unique" : "isn't unique"]),
+              ...(sameKey ? [] : ["has another key"]),
+              ...(sameFilter ? [] : ["has another filter"])
+            ];
+            throw new IndexConflictError(model, index.name, `${differences.join(" and ") || "has other options"} (${definition})`);
+          }
+          // An index without a constraint (a plain or TTL index) whose definition changed under the same
+          // name: nothing it holds back is a write's correctness, so writes go on, and the operator is told
+          // how to rebuild it (`ProvisionWarning`). Failing closed here would stop every write to the model
+          // after an ordinary edit, a new `ttlSeconds` say.
+          const message = `can't be built as declared: an index of that name is already there with another definition (${definition}).`;
+          if (index.unique) {
+            const refused = new Error(
+              `The unique index "${index.name}" on "${model}" ${message} The model's writes fail until that one is dropped. ` +
+                `The migration to write: ${migration}`
+            );
+            throw Object.assign(refused, { cause: error, code });
+          }
+          notices.push(
+            `The index "${index.name}" on "${model}" ${message} Writes go on; the old index stays until it is dropped: ` +
+              `db.${model}.dropIndex("${index.name}"), then register the model again. Or in a migration: ${migration}`
+          );
         })
       )
     );
+  }
+
+  /**
+   * Put the unique index `options` names in the place of the plain one that has its name. Mongo renames no index, so
+   * the unique one is built under another name first: where documents share a value that fails, and the plain one is
+   * still there. Then that is dropped, the unique one built again in its place, and the first one dropped. A
+   * process that dies on the way leaves the constraint in force, and the next start goes on from there. So does
+   * one that meets another doing the same: it looks again at what is there.
+   */
+  private async replaceIndex(model: string, keys: Record<string, unknown>, options: Record<string, unknown>): Promise<void> {
+    const collection = this.db.collection(model);
+    const name = String(options.name);
+    const plain = async () => (await this.listIndexes(model)).some((index) => index.name === name && !index.unique);
+    // Two unique indexes on one key have to differ in their filter; this one matches the same documents.
+    const beside = {
+      ...options,
+      name: besideName(name),
+      partialFilterExpression: {
+        $and: [...(options.partialFilterExpression ? [options.partialFilterExpression] : []), { _id: { $exists: true } }]
+      }
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        if (await plain()) {
+          await collection.createIndex(keys, beside);
+          if (await plain()) await this.dropIndexNamed(model, name);
+        }
+        await collection.createIndex(keys, options);
+        await this.dropIndexNamed(model, besideName(name));
+        return;
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if (code === 11000) {
+          const refused = new Error(
+            `The unique index "${name}" on "${model}" can't take the place of the plain one there: ` +
+              `documents share a value of it (${errorMessage(error)}). Remove the duplicates.`
+          );
+          throw Object.assign(refused, { cause: error, code });
+        }
+        if (attempt === 10 || !INDEX_RACES.has(code)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+      }
+    }
+  }
+
+  /** Drop an index, unless it has gone already. */
+  private async dropIndexNamed(model: string, name: string): Promise<void> {
+    try {
+      await this.db.collection(model).dropIndex!(name);
+    } catch (error) {
+      if ((error as { codeName?: unknown } | null)?.codeName !== "IndexNotFound") throw error;
+    }
   }
 
   /** One index as `createIndex` takes it, or the reason this backend refuses it. */
@@ -1299,9 +1400,7 @@ export class MongoBackend
         const copies = folded.map((path): Copy => ({ path, kind: "ci" }));
         await this.db.collection(op.model).updateMany({ $or: folded.map((path) => ({ [path]: { $type: "string" } })) }, [copyStage(copies)]);
       }
-      const conflicts: string[] = [];
-      await this.provisionIndexes(op.model, [op.index], types, conflicts);
-      if (conflicts.length) throw new Error(conflicts.join("\n"));
+      await this.provisionIndexes(op.model, [op.index], types, [], undefined, true);
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
       const path = op.index.fields[0]!.path;
       this.ttlFields.set(op.model, [...new Set([...(this.ttlFields.get(op.model) ?? []), path])]);
@@ -1319,11 +1418,7 @@ export class MongoBackend
       const declared = (this.indexSpecs.get(op.model) ?? []).find((index) => index.name === op.index);
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
-      try {
-        await collection.dropIndex(op.index);
-      } catch (error) {
-        if ((error as { codeName?: unknown } | null)?.codeName !== "IndexNotFound") throw error; // already gone
-      }
+      await this.dropIndexNamed(op.model, op.index);
       if (path === undefined) return { rows: 0 };
       const stillRead =
         listed.some((index) => index.name !== op.index && ttlCopyPath(index) === path) ||

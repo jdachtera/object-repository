@@ -631,11 +631,20 @@ async function executeOps(
     // A natively lowered op writes too (MySQL's DDL commits at once): prove the lease before it.
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
-    const lowered = !isMigrationLowering(backend)
-      ? null
-      : recordLowered && backend.lowerMigrationOpRecorded
-        ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
-        : await backend.lowerMigrationOp(op, options.ctx);
+    const lower = async () => {
+      if (!isMigrationLowering(backend)) return null;
+      return recordLowered && backend.lowerMigrationOpRecorded
+        ? backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
+        : backend.lowerMigrationOp(op, options.ctx);
+    };
+    const lowered = await lower().catch((error: unknown) => {
+      if (
+        (error as { code?: unknown } | null)?.code === "INDEX_CONFLICT" &&
+        isDroppedLater(op, [...ops.slice(index + 1), ...(options.later ?? [])])
+      )
+        return { rows: 0 };
+      throw error;
+    });
     if (lowered) {
       followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
@@ -673,6 +682,16 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
     }
   }
   return types;
+}
+
+/**
+ * Whether a later step drops the index `op` adds. On a new database `define()` has built it as it is in the end by
+ * now, ahead of the migrations that lead there, so one of its name that is in the way isn't left over.
+ */
+function isDroppedLater(op: MigrationOp, later: readonly MigrationOp[]): boolean {
+  return (
+    op.kind === "addIndex" && later.some((step) => step.kind === "dropIndex" && step.model === op.model && step.index === op.index.name)
+  );
 }
 
 /** The fields of `model` that `ops` add. */

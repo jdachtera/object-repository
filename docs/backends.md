@@ -23,6 +23,26 @@ columns, and the declared indexes. A change to a model that already holds data g
 migration ([MIGRATIONS.md](MIGRATIONS.md)). A new unique index is gated the same way: the library
 refuses to build it over rows that would violate it.
 
+### An index declared otherwise than it was built
+
+An index is known by its name. Where the database has one of that name that isn't what the model declares now
+(`index: true` turned `unique: true`, other fields or another order of them, another `where`,
+`caseInsensitive`), a start of the application does this:
+
+| In the database | Declared | At the start |
+|---|---|---|
+| plain | unique | The unique index takes its place. Where records share a value it can't: the plain one stays, `onProvisionError` hears of it, and duplicates go on being stored until they are removed and the application starts again. (On Mongo, which has always refused this, the model's writes fail until then.) |
+| unique | plain, or unique over something else | Nothing is changed, and `onProvisionError` names the index, the difference and the migration to write (`dropIndex`, then `addIndex`). An older build of the application that is still running may rely on the constraint. (On Mongo the model's writes fail where the declared one is unique.) |
+| plain | plain over something else | Reported in the same way. Queries read without it. |
+
+IndexedDB rebuilds any of them when it opens the database: the application there is one build at a time.
+
+The unique index is built before the plain one goes, in one transaction on Postgres, SQLite and D1 and one
+`ALTER TABLE` on MySQL. As with every unique index the library builds, writers of the table wait for it. Processes
+that start together build it once. For a large table, do it yourself beforehand: on Postgres `CREATE UNIQUE INDEX
+CONCURRENTLY` under another name, then drop the plain one and rename the new one to `<model>_<index>`. An index that
+is as declared isn't touched. A database without a catalog the library can read (pg-mem) isn't checked.
+
 ## In memory
 
 ```ts
