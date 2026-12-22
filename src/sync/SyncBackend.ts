@@ -10,9 +10,11 @@ import type {
   PendingQueue,
   PersistResult,
   SchemaAwareBackend,
-  Unsubscribe
+  TextSearchingBackend,
+  Unsubscribe,
+  VectorSearchingBackend
 } from "../core/Backend.ts";
-import { isCounting, isReservedModel, isSchemaAware } from "../core/Backend.ts";
+import { isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching } from "../core/Backend.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { SchemaAdvertisement, SchemaRefusalCode } from "../core/schema.ts";
@@ -26,7 +28,7 @@ import type { QueryPlan } from "../core/QueryPlan.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { ConflictPolicy, SyncChange, SyncCursor, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { eq, neq, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
+import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
@@ -226,6 +228,10 @@ export interface SyncBackendOptions {
  */
 export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting, MigrationObservingBackend {
   readonly capabilities: Capabilities;
+  /** The local store's own searches, over the records that aren't removed; set where it has them. */
+  readonly textSearch?: TextSearchingBackend["textSearch"];
+  readonly textScoresSpanTable?: boolean;
+  readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   private readonly local: Backend;
   private readonly remote: SyncTarget;
@@ -293,6 +299,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.onConflict = options.onConflict;
     if (this.based && this.fieldLevel) throw new Error("SyncBackend: based mode and field-level sync don't combine.");
     this.capabilities = local.capabilities;
+    if (isTextSearching(local)) {
+      this.textSearch = (plan, index, query, ctx, search) => local.textSearch(this.excludeTombstones(plan), index, query, ctx, search);
+      this.textScoresSpanTable = local.textScoresSpanTable;
+    }
+    if (isVectorSearching(local)) this.vectorSearch = (plan, search, ctx) => local.vectorSearch(this.excludeTombstones(plan), search, ctx);
     const own = [OUTBOX_MODEL, STATE_MODEL, ...(this.based ? [BASE_MODEL] : [])];
     if (isSchemaAware(local)) for (const model of own) local.registerModel(model, []);
   }
@@ -1219,7 +1230,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   private excludeTombstones(plan: QueryPlan): QueryPlan {
-    const live = neq(TOMBSTONE_FIELD, true);
+    // `not(eq)` rather than `neq`, which over a field with no column only the reference can tell from absent.
+    const live = not(eq(TOMBSTONE_FIELD, true));
     const where = plan.where.type === "all" ? live : and(parse(plan.where), live);
     return { ...plan, where: where.serialize() };
   }

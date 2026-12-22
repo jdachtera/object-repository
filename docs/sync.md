@@ -76,6 +76,10 @@ await backend.reconcile(ctx);
 `InMemoryBackend` (ephemeral). `fieldLevel: true` gives per-field last-write-wins, so concurrent edits to
 different fields of one record both survive. **Set it the same on every client.**
 
+Reads are the local store's: filters, sorting, paging and counting run in it, and so do `search(…, { index })`
+and `nearest(…)` where it has a text or vector search of its own. A portable index's word lists and compact
+vectors are kept by each replica for itself and never sent.
+
 `save()` and `remove()` are held until `persist()`, which stamps each write past the version the store holds of
 its record and stores it with its outbox entry in one flush. So an edit always beats the version it was made
 from, whatever another device's clock wrote there, and what isn't persisted neither lands nor replicates. A
