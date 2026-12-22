@@ -19,6 +19,7 @@ import type {
 } from "../core/Backend.ts";
 import { isAggregating, isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { MigrationOp } from "../migrations/types.ts";
+import { coerce } from "../migrations/coerce.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../core/types.ts";
 import type { SchemaAdvertisement, SchemaRefusalCode } from "../core/schema.ts";
 import {
@@ -463,24 +464,32 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /**
    * A migration ran on the local store (`migrationTarget`): bring the changes still queued in the
-   * outbox to the new shape, so they don't push fields the server has renamed or dropped. A renamed
-   * field is renamed in the queued record (and its field version), a copy is copied, a dropped field is
-   * dropped, and the changes of a dropped model are dropped. Retypes and transforms leave queued changes
-   * as they are: the server converts what it receives as it converts any write.
+   * outbox to the new shape. A server of the new schema refuses a record of the old one, and the edit
+   * would be dropped for that. What each op does to a stored record is done to the queued one (and to its
+   * field versions). A transform's result is taken from the store, whose record the latest change is.
    */
   async migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void> {
-    const shaping = ops.filter((op) => op.kind === "renameField" || op.kind === "copyField" || op.kind === "dropField" || op.kind === "dropModel");
+    const shaping = ops.filter((op): op is Exclude<MigrationOp, { kind: "rawSql" }> => SHAPING.has(op.kind));
     if (!shaping.length) return;
+    /** The fields transforms write, by model. */
+    const transformed = new Map<string, readonly string[]>();
+    for (const op of shaping) if (op.kind === "transform") transformed.set(op.model, [...(transformed.get(op.model) ?? []), ...op.fields]);
     await this.exclusive(async () => {
       const queued = await this.outbox(ctx);
       // The records kept to merge from are of the old shape too.
       if (this.based) await this.readyBases(ctx);
       const kept = this.based ? await this.readLocal(BASE_MODEL, isNotNull("record"), ctx) : [];
       const waiting = await this.readLocal(STATE_MODEL, isNotNull("change"), ctx);
+      const entriesOf = grouped(queued.filter(({ change }) => transformed.has(change.model)));
+      const rows = await this.localRecords([...entriesOf.values()].map((entries) => entries[0]!.change), ctx);
+      const latest = new Set(await this.latestQueued(entriesOf, ctx));
       await this.write(() => {
+        this.readAside(waiting);
         for (const row of queued) {
           const change = structuredClone(row.change);
           const reshaped = shaping.filter((op) => op.model === change.model).map((op) => reshape(op, change.record, change.fieldVersions));
+          const fields = transformed.get(change.model);
+          if (fields) reshaped.push(this.asStored(change, rows.get(keyOfChange(change)), latest.has(row.change), fields));
           if (reshaped.includes("dropped")) this.drop(OUTBOX_MODEL, row.uuid, ctx);
           else if (reshaped.includes("changed")) this.put(OUTBOX_MODEL, { ...row, change } as unknown as JsonObject, ctx);
         }
@@ -489,7 +498,6 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const reshaped = shaping.filter((op) => op.model === modelOfKey(String(row.uuid))).map((op) => reshape(op, record, undefined));
           if (reshaped.includes("changed")) this.put(BASE_MODEL, { ...row, record }, ctx);
         }
-        this.readAside(waiting);
         for (const [key, aside] of this.aside) {
           const change = structuredClone(aside.change);
           const reshaped = shaping.filter((op) => op.model === change.model).map((op) => reshape(op, change.record, change.fieldVersions));
@@ -503,6 +511,21 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
       }, ctx);
     });
+  }
+
+  /** Give a queued change what a transform made of its record in the store, in place, if it is the `latest`; `fields`: those it writes. */
+  private asStored(change: SyncChange, row: JsonObject | undefined, latest: boolean, fields: readonly string[]): "changed" | "dropped" | "same" {
+    if (change.kind === "removed") return "same";
+    // One the transform removed. (One that waits for a unique value isn't in the store either.)
+    if (!row) return this.aside.has(keyOfChange(change)) ? "same" : "dropped";
+    // Of whole records, only the one this change left; field by field, a value received since is newer wherever it goes.
+    if (!latest || isTombstone(row) || (!this.fieldLevel && versionOf(row) !== change.version)) return "same";
+    const kept = Object.fromEntries(Object.entries(change.record!).filter(([name]) => !isData(name)));
+    change.record = { ...kept, ...Object.fromEntries(Object.entries(row).filter(([name]) => isData(name))) };
+    // A field that only the transform knows is of this edit, as what it was computed from is.
+    const versions = change.fieldVersions;
+    if (versions) for (const field of fields) if (isData(field) && field in row) versions[field] ??= change.version;
+    return "changed";
   }
 
   // Reads are offline-first: always local, with tombstones filtered out by query rewriting.
@@ -1822,6 +1845,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 }
 
+/** The migration steps that change what a record holds, or whether it is there. */
+const SHAPING: ReadonlySet<MigrationOp["kind"]> = new Set(["renameField", "copyField", "addField", "dropField", "retypeField", "transform", "dropModel"]);
+
 const latestOf = (entries: readonly OutboxEntry[]): SyncChange =>
   entries.map((entry) => entry.change).reduce((a, b) => (b.version > a.version ? b : a));
 
@@ -1857,9 +1883,21 @@ function reshape(op: MigrationOp, record: JsonObject | undefined, versions: Reco
   switch (op.kind) {
     case "dropModel":
       return "dropped";
+    case "addField":
+      if (record && !isTombstone(record) && op.fill !== undefined && record[op.field] == null) {
+        record[op.field] = coerce(structuredClone(op.fill), op.type);
+        touched = true;
+      }
+      break;
+    case "retypeField":
+      if (record?.[op.field] != null) {
+        record[op.field] = coerce(record[op.field]!, op.to, op.from);
+        touched = true;
+      }
+      break;
     case "renameField":
       if (record && op.from in record) {
-        record[op.to] = record[op.from]!;
+        record[op.to] = coerce(record[op.from]!, op.type);
         delete record[op.from];
         touched = true;
       }
@@ -1871,7 +1909,7 @@ function reshape(op: MigrationOp, record: JsonObject | undefined, versions: Reco
       break;
     case "copyField":
       if (record && op.from in record && (op.overwrite || !(op.to in record))) {
-        record[op.to] = record[op.from]!;
+        record[op.to] = coerce(record[op.from]!, op.type);
         if (versions && op.from in versions) versions[op.to] = versions[op.from]!;
         touched = true;
       } else if (record && op.exact && !(op.from in record) && op.to in record) {
