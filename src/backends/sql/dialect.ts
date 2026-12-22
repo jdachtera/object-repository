@@ -649,7 +649,7 @@ export const mysqlDialect: SqlDialect = {
   name: "mysql",
   maxIdentifierLength: 64,
   column: (n) => `\`${ident(n)}\``,
-  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '$.${path.map((s) => ident(s)).join(".")}')`,
+  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '${["$", ...path.map((s) => ident(s))].join(".")}')`,
   jsonValue: () => "CAST(? AS JSON)",
   jsonKey: (column, path) => {
     const value = mysqlDialect.jsonExtract(column, path);

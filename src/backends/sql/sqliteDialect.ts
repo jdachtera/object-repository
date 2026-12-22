@@ -48,8 +48,8 @@ const SQLITE_TYPES: Record<string, string> = {
 
 const q = (name: string) => `"${ident(name)}"`;
 
-/** A JSON path into `column` at identifier segments: `$.a.b`. */
-const jsonPath = (path: readonly string[]) => `'$.${path.map((segment) => ident(segment)).join(".")}'`;
+/** A JSON path into `column` at identifier segments: `$.a.b`, or `$`, the whole value, for none. */
+const jsonPath = (path: readonly string[]) => `'${["$", ...path.map((segment) => ident(segment))].join(".")}'`;
 
 /** The JSON key part of an index: the value's JSON text, NULL where it is a JSON `null` or missing. */
 function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
