@@ -60,6 +60,7 @@ import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
+  jsonText,
   fieldTypeOfColumn,
   mysqlHash,
   mysqlIndexColumns,
@@ -3270,7 +3271,7 @@ export class SqlBackend
       };
       const native = (field: string) => cols.get(field) === "bigint" || decimalSpec(cols.get(field)) !== null;
       const keyParam = (field: string, value: JsonValue): JsonValue =>
-        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : jsonText(value, this.dialect);
       const keyHole = (field: string) => {
         const decimal = decimalSpec(cols.get(field));
         if (decimal) return this.dialect.decimalHole(decimal.precision, decimal.scale);
@@ -3349,7 +3350,7 @@ export class SqlBackend
     for (const f of fields) values.push(encodeValue(f.type, record[f.name] as JsonValue | undefined, this.dialect));
     const extra: JsonObject = {};
     for (const [key, value] of Object.entries(record)) if (!known.has(key)) extra[key] = value;
-    values.push(Object.keys(extra).length ? JSON.stringify(extra) : null);
+    values.push(Object.keys(extra).length ? jsonText(extra, this.dialect) : null);
     return values;
   }
 

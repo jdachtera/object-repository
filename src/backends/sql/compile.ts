@@ -21,7 +21,7 @@ import type { JsonValue, SortKey } from "../../core/types.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
-import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
+import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
@@ -357,7 +357,7 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     // (SQL NULL) or of another type matches; other comparators keep the scan fallback.
     if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
     const equal = `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`;
-    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [JSON.stringify(value)] };
+    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [jsonText(value, d)] };
   }
   if (!TOP.test(property)) return null;
   // An array or subdocument column holds JSON text; ordering it would order the text, where the
@@ -446,7 +446,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     if (values.length === 0) return { sql: "0=1", params: [] };
     if (!values.every(isJsonScalar)) return null;
     const extract = d.jsonExtract(json.column, json.path);
-    const encoded = values.map((v) => JSON.stringify(v));
+    const encoded = values.map((v) => jsonText(v, d));
     if (d.anyOf && encoded.length > (d.inlineListMax ?? INLINE_LIST_MAX)) return d.anyOf(extract, encoded, "jsonb");
     return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
