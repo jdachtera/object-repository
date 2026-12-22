@@ -1,4 +1,5 @@
 import type {
+  AggregatingBackend,
   Backend,
   ChangeListener,
   CountingBackend,
@@ -12,9 +13,10 @@ import type {
   SchemaAwareBackend,
   TextSearchingBackend,
   Unsubscribe,
-  VectorSearchingBackend
+  VectorSearchingBackend,
+  WindowingBackend
 } from "../core/Backend.ts";
-import { isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching } from "../core/Backend.ts";
+import { isAggregating, isCounting, isReservedModel, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../core/types.ts";
 import type { SchemaAdvertisement, SchemaRefusalCode } from "../core/schema.ts";
@@ -24,13 +26,13 @@ import {
   TOMBSTONE_FIELD,
   VERSION_FIELD
 } from "../core/types.ts";
-import type { QueryPlan } from "../core/QueryPlan.ts";
+import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { ConflictPolicy, SyncChange, SyncCursor, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
-import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
+import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HybridLogicalClock } from "./hlc.ts";
@@ -228,7 +230,9 @@ export interface SyncBackendOptions {
  */
 export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting, MigrationObservingBackend {
   readonly capabilities: Capabilities;
-  /** The local store's own searches, over the records that aren't removed; set where it has them. */
+  /** The local store's own aggregates, windows and searches, over the records that aren't removed; set where it has them. */
+  readonly aggregate?: AggregatingBackend["aggregate"];
+  readonly window?: WindowingBackend["window"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
@@ -299,6 +303,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.onConflict = options.onConflict;
     if (this.based && this.fieldLevel) throw new Error("SyncBackend: based mode and field-level sync don't combine.");
     this.capabilities = local.capabilities;
+    if (isAggregating(local)) this.aggregate = (plan, ctx) => local.aggregate(this.excludeTombstones(plan), ctx);
+    if (isWindowing(local)) this.window = (plan, ctx) => local.window(this.excludeTombstones(plan), ctx);
     if (isTextSearching(local)) {
       this.textSearch = (plan, index, query, ctx, search) => local.textSearch(this.excludeTombstones(plan), index, query, ctx, search);
       this.textScoresSpanTable = local.textScoresSpanTable;
@@ -1229,7 +1235,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return true;
   }
 
-  private excludeTombstones(plan: QueryPlan): QueryPlan {
+  private excludeTombstones<Plan extends { where: ExpressionNode }>(plan: Plan): Plan {
     // `not(eq)` rather than `neq`, which over a field with no column only the reference can tell from absent.
     const live = not(eq(TOMBSTONE_FIELD, true));
     const where = plan.where.type === "all" ? live : and(parse(plan.where), live);
@@ -1317,12 +1323,6 @@ function reshape(op: MigrationOp, record: JsonObject | undefined, versions: Reco
       break;
   }
   return touched ? "changed" : "same";
-}
-
-/** `record` without what this replica's portable indexes keep of it. */
-function withoutDerived(record: JsonObject): JsonObject {
-  if (!Object.keys(record).some(isDerivedName)) return record;
-  return Object.fromEntries(Object.entries(record).filter(([key]) => !isDerivedName(key))) as JsonObject;
 }
 
 /** The field versions a record is stored with; none if it has none. */

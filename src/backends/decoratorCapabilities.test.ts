@@ -13,6 +13,8 @@ import { observe } from "./decorators/ObservabilityBackend.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { SyncBackend } from "../sync/SyncBackend.js";
 import { integer, text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
 import { SYSTEM_CONTEXT, type Context } from "../core/types.js";
@@ -41,6 +43,7 @@ const PASSED = "passed on";
 const OWN = "its own";
 /** Anything else is why it isn't there. */
 const UNWRAPPED = "migrations and the journal reach the store through migrationTarget()";
+const UNSTAMPED = "the write would be neither stamped nor queued for the server";
 const NO_COMPILE = "no caller asks a decorator for a compiled query";
 
 const maintenance = Object.fromEntries(
@@ -82,6 +85,16 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
       compilesRelated: "the other model has read rules of its own", join: "the other model has read rules of its own",
       recurse: "each level is read under the rules",
       upsert: "judged as the patch or the insert it comes down to", transaction: "the writes inside would not be judged"
+    }
+  },
+  SyncBackend: {
+    wrap: (inner) => new SyncBackend({ local: inner, remote: new InMemorySyncTarget() }),
+    members: {
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: OWN, textScoresSpanTable: PASSED,
+      count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
+      compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
+      recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",
+      patch: UNSTAMPED, patchMany: UNSTAMPED, upsert: UNSTAMPED, transaction: UNSTAMPED
     }
   }
 };

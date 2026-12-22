@@ -67,6 +67,8 @@ for (const [title, indexes] of [["the store's own", NATIVE], ["portable", PORTAB
         prefixed: (await docs.all().filter(startsWith("title", "cream")).sort("uuid").list()).map((doc) => doc.uuid),
         uuids: (await backend.queryUuids(all("sq_docs"), ctx)).sort(),
         count: await docs.all().filter(gte("year", 2010)).count(),
+        grouped: (await docs.all().groupBy("title", (a) => ({ n: a.count(), last: a.max("year") }))).sort((x, y) => x.key.localeCompare(y.key)),
+        ranked: (await docs.all().sort("year").windowed({ partitionBy: "title" }, (w) => ({ n: w.rowNumber() }))).map(({ uuid, n }) => [uuid, n]).sort(),
         soup: ids(await docs.all().search("soup", { fields, index: "words" })).sort(),
         cream: ids(await docs.all().filter(gte("year", 2015)).search("cream -bread", { fields, index: "words" })).sort(),
         nearest: ids(await docs.all().nearest("near", [1, 0, 0.1], { limit: 4 })),
@@ -116,6 +118,7 @@ describe("a replica's store answers itself", () => {
     };
     expect(await reading(() => docs.all().sort("year", true).page({ limit: 5 }))).toBeLessThan(10);
     expect(await reading(() => docs.all().filter(gt("year", 2018)).list())).toBeLessThan(10);
+    expect(await reading(() => docs.all().aggregate((a) => ({ n: a.count(), last: a.max("year") })))).toBe(1);
     expect(await reading(() => docs.all().search("soup", { fields: ["title", "body"], index: "words" }))).toBeLessThan(15);
     // Every record's compact copy once, and the candidates.
     expect(await reading(() => docs.all().nearest("near", [1, 0, 0]))).toBeLessThan(1_900);
