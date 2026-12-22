@@ -364,6 +364,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * answer shows that the server has it from before.
    */
   private readonly deferred = new Map<string, SyncChange>();
+  /**
+   * Based mode: the records that took the server's version while they were being edited. An edit made then may be made from
+   * the copy before, so the base isn't that version. It is where none of those `writes` comes to a change (a default that
+   * gives way, a transaction rolled back), which the next read of the outbox can tell (`unsent`).
+   */
+  private readonly moving = new Map<string, { version: string | null; writes: readonly Write[] }>();
   /** The changes that wait for a value to be free, by record; read with the first reconcile's `PULLED` row. */
   private readonly aside = new Map<string, Aside>();
   /** Those whose row isn't stored yet, or not gone yet: the next `write` sees to it. */
@@ -769,7 +775,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const saved = new Set(inserts.length ? result.saved.map(({ model, record }) => keyOf(model, String(record.uuid))) : []);
       const beaten = inserts.filter(({ change }) => !saved.has(keyOfChange(change)));
       if (beaten.length) await this.write(() => beaten.forEach(({ entry }) => this.drop(OUTBOX_MODEL, entry, ctx)), ctx);
-      for (const queued of made) if (!beaten.includes(queued)) this.edited.set(keyOfChange(queued.change), queued.change.version);
+      for (const queued of made) {
+        if (beaten.includes(queued)) continue;
+        const key = keyOfChange(queued.change);
+        this.edited.set(key, queued.change.version);
+        if (this.moving.get(key)?.writes.includes(queued.write)) this.moving.delete(key);
+      }
       // As the caller made them: a removal is stored as a tombstone, and the outbox is this layer's own.
       const stored = result.saved.filter(({ model }) => model !== OUTBOX_MODEL);
       return {
@@ -1122,6 +1133,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     await this.write(() => {
       for (const { key, model, uuid } of gone) {
         this.drop(model, uuid, ctx);
+        this.moving.delete(key);
         if (this.based) this.drop(BASE_MODEL, key, ctx);
       }
       for (const key of orphaned) this.setBase(key, { version: null, held: true }, ctx);
@@ -1246,8 +1258,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         if (!passed && base?.version !== incoming.version) taken.push([key, incoming.version]);
       }
     }, ctx);
-    const moved = taken.filter(([key]) => !this.isEdited(key) && !this.aside.has(key));
-    if (moved.length) await this.write(() => moved.forEach(([key, version]) => this.setBase(key, { version, held: false }, ctx)), ctx);
+    const moved = taken.filter(([key]) => !this.aside.has(key));
+    if (moved.length) await this.write(() => moved.forEach(([key, version]) => this.moveBase(key, version, ctx)), ctx);
   }
 
   /** Whether a record was edited since the outbox was read (`unsent`), or is being edited. */
@@ -1292,6 +1304,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return this.exclusive(async () => {
       if (this.based) await this.readyBases(ctx);
       this.edited.clear();
+      const moved = [...this.moving].filter(([key, { writes }]) => !writes.some((write) => this.unsettled.get(key)?.has(write)));
+      if (moved.length) await this.write(() => moved.forEach(([key, { version }]) => this.setBase(key, { version, held: false }, ctx)), ctx);
       await this.local.persist(ctx);
       return grouped(await this.outbox(ctx));
     });
@@ -1330,7 +1344,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   private setBase(key: string, base: Omit<BaseRow, "uuid">, ctx: Context): void {
+    this.moving.delete(key);
     this.put(BASE_MODEL, { uuid: key, ...base } as unknown as JsonObject, ctx);
+  }
+
+  /** The server's `version` of a record is stored here, so its base moves there; not yet where it is being edited (`moving`). */
+  private moveBase(key: string, version: string | null, ctx: Context): void {
+    const writes = this.unsettled.get(key);
+    if (writes) this.moving.set(key, { version, writes: [...writes] });
+    else this.setBase(key, { version, held: false }, ctx);
   }
 
   /** Per record, the latest of its queued changes. Each holds the whole record, with what the ones before changed. */
@@ -1534,8 +1556,6 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const stale: Array<{ change: SyncChange; rejection: SyncRejection }> = [];
     // What each base moves to once the record it names is in the store (as in `takeTheirs`).
     const moves: Array<() => void> = [];
-    // Whether what is here isn't what the server has: edited again, or what the server has doesn't fit yet.
-    const stays = (change: SyncChange): boolean => this.editedSince(change) || this.aside.has(keyOfChange(change));
     await this.write(() => {
       for (const change of chunk) {
         const key = keyOfChange(change);
@@ -1554,6 +1574,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           continue;
         }
         const winner = conflicts.get(key);
+        // Then what is here stays, whatever becomes of that edit while this is stored.
+        const edited = this.editedSince(change);
         if (!rejection) this.isTheirs(change, ctx);
         if (rejection) {
           if (yields) this.storeTheirs(rejection.current!, ctx);
@@ -1561,28 +1583,30 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const current = rejection.current;
           // Refused for its stamp alone, the edit is queued again, from the same base.
           if (current !== undefined && rejection.code !== "VERSION_AHEAD") {
-            if (current && this.editedSince(change)) this.deferred.set(key, current);
+            if (current && edited) this.deferred.set(key, current);
             moves.push(() => {
-              if (this.editedSince(change)) return;
+              if (edited) return;
               // Where the server's doesn't fit yet, what is here is the refused edit, made from what it was made from.
               if (this.aside.has(key)) this.setBase(key, { version: change.base ?? null, held: false, ...(change.baseRecord !== undefined ? { record: change.baseRecord } : {}) }, ctx);
-              else this.setBase(key, { version: current?.version ?? null, held: false }, ctx);
+              else this.moveBase(key, current?.version ?? null, ctx);
             });
           }
         } else if (merge) {
           this.hlc.update(merge.version);
-          if (!this.editedSince(change)) this.storeTheirs(merge, ctx);
+          if (!edited) this.storeTheirs(merge, ctx);
           const missed = merge.version !== change.version && merge.base !== change.base;
           moves.push(() => {
-            // An edit made since was made from the change as pushed, without what the server merged into it.
-            if (missed && stays(change)) this.setBase(key, { version: change.version, held: false, record: change.kind === "removed" ? null : (change.record ?? null) }, ctx);
-            else this.setBase(key, { version: merge.version, held: false }, ctx);
+            if (!missed) return this.setBase(key, { version: merge.version, held: false }, ctx);
+            // What is here, or an edit made since is of, is the change as pushed, without what the server merged into it.
+            const stays = edited || this.aside.has(key);
+            if (stays || this.editedSince(change)) this.setBase(key, { version: change.version, held: false, record: change.kind === "removed" ? null : (change.record ?? null) }, ctx);
+            if (!stays) this.moveBase(key, merge.version, ctx);
           });
         } else if (winner) {
           // A target that doesn't compare and set answers last-write-wins conflicts: adopt the winner as such.
-          if (this.editedSince(change)) this.deferred.set(key, winner);
+          if (edited) this.deferred.set(key, winner);
           else if (this.receive(winner, rows, entries, ctx)) {
-            moves.push(() => stays(change) || this.setBase(key, { version: winner.version, held: false }, ctx));
+            moves.push(() => void (this.aside.has(key) || this.moveBase(key, winner.version, ctx)));
           }
         } else if (acknowledged.has(change.uuid)) {
           this.setBase(key, { version: change.version, held: false }, ctx);

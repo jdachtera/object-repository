@@ -14,7 +14,7 @@ import { BackendSyncTarget, type BackendSyncTargetOptions, type SyncMerge } from
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncTargetAdapter, type SyncTargetAdapterOptions } from "../transport/SyncTargetAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
-import { all } from "../expressions/index.js";
+import { all, eq } from "../expressions/index.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -204,6 +204,44 @@ describe("an edit made while a push is under way", () => {
   });
 });
 
+describe("an edit made while a push is under way, and discarded", () => {
+  it("leaves the next one made from what is then here", async () => {
+    // Typed before the push's answer is stored, or while it is; what the server made of the pushed edit.
+    for (const when of ["before", "while"] as const) for (const how of ["merged", "refused"] as const) {
+      const before: Hooks = {};
+      const policy = { write: (_model: string, record: JsonObject) => record.body !== "bad" };
+      const { title, b, slow, conflicts } = await aheadOfB({ local: around(new InMemoryBackend(), before), merge: byField }, how === "refused" ? { policy } : {});
+      const typing = () => edit(b, { uuid: "n1", title: "never mind", body: "b" });
+      slow.during = () => {
+        if (when === "before") typing();
+        before.persist = () => { before.persist = null; if (when === "while") typing(); else b.discardPending(); };
+      };
+      await write(b, { uuid: "n1", title: "t", body: how === "refused" ? "bad" : "B's" });
+      await b.reconcile(ctx);
+      b.discardPending();
+      const here = await note(b);
+      await write(b, { ...here, body: "B's, continued" });
+      await b.reconcile(ctx);
+      await b.reconcile(ctx);
+      const last = { uuid: "n1", title: "A's title", body: "B's, continued" };
+      expect([when, how, await title(), await note(b), conflicts]).toEqual([when, how, "A's title", last, []]);
+    }
+  });
+
+  it("is no edit to ask about where the server doesn't merge", async () => {
+    const before: Hooks = {};
+    const { title, b, slow, conflicts } = await aheadOfB({ local: around(new InMemoryBackend(), before) }, { policy: { write: (_model, record) => record.body !== "bad" } });
+    slow.during = () => { before.persist = () => { before.persist = null; edit(b, { uuid: "n1", title: "never mind", body: "b" }); }; };
+    await write(b, { uuid: "n1", title: "t", body: "bad" });
+    await b.reconcile(ctx);
+    b.discardPending();
+    expect(await note(b)).toEqual({ uuid: "n1", title: "A's title", body: "b" });
+    await write(b, { uuid: "n1", title: "B's, knowing A's", body: "b" });
+    await b.reconcile(ctx);
+    expect([await title(), conflicts]).toEqual(["B's, knowing A's", []]);
+  });
+});
+
 describe("an edit made while a pull is under way", () => {
   it("keeps its base, whether made before the pulled change is stored or while it is", async () => {
     for (const when of ["before", "while"] as const) {
@@ -245,6 +283,39 @@ describe("an edit made while a pull is under way", () => {
     await b.reconcile(ctx);
     expect((await note(b)).title).toBe("A's title");
     expect(conflicts).toEqual([]);
+  });
+
+  it("leaves the pulled change's version as what the next edit is made from, where it comes to nothing", async () => {
+    // Each made while the change is being stored: `typing` in the same turn, `after` once the pull is through.
+    const nothing: Record<string, { typing(b: SyncBackend): unknown; after?(b: SyncBackend): unknown }> = {
+      "a default that gives way": { typing: (b) => { b.save("Note", { uuid: "n1", title: "default" }, ctx, undefined, "ignore"); return b.persist(ctx); } },
+      "a transaction rolled back": { typing: (b) => edit(b, { uuid: "n1", title: "never mind" }), after: (b) => b.discardPending() },
+      "a persist that fails": { typing: (b) => { edit(b, { uuid: "n1", title: "never mind" }); b.save("Note", { uuid: "n0", title: "there" }, ctx, undefined, "fail"); return expect(b.persist(ctx)).rejects.toThrow(/Unique/); } }
+    };
+    for (const [what, { typing, after }] of Object.entries(nothing)) {
+      const { target, remote, title } = hub();
+      const before: Hooks = {};
+      const conflicts: SyncConflict[] = [];
+      const [a, b] = [device(remote, "A"), device(remote, "B", { conflicts, local: around(new InMemoryBackend(), before) })];
+      await write(b, { uuid: "n0", title: "0" });
+      await b.reconcile(ctx);
+      await write(a, { uuid: "n1", title: "A's" });
+      await a.reconcile(ctx);
+      let commits = 0;
+      let typed: unknown;
+      before.persist = () => { if (++commits === 2) { before.persist = null; typed = typing(b); } };
+      const syncing = b.reconcile(ctx);
+      await syncing;
+      await typed;
+      await after?.(b);
+      expect([what, commits]).toEqual([what, 2]);
+      const row = (await b.query({ ...plan("Note"), where: eq("uuid", "n1").serialize() }, ctx))[0]!;
+      expect(data(row)).toEqual({ uuid: "n1", title: "A's" });
+      await write(b, { uuid: "n1", title: "B's, knowing A's" });
+      await b.reconcile(ctx);
+      expect([what, await title(), conflicts.map((c) => c.theirs?.version === row._version)]).toEqual([what, "B's, knowing A's", []]);
+      expect((await target.history("Note", "n1")).length).toBe(2);
+    }
   });
 
   it("isn't undone by an older change on the log's way to the client that made it", async () => {
