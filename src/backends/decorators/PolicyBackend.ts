@@ -54,6 +54,8 @@ interface PendingWrite {
   dirty?: readonly string[];
   /** Insert-only mode from `save(..., insert)`, forwarded to the inner backend at `persist`. */
   insert?: InsertMode;
+  /** Queued with `resave`, and forwarded so. */
+  unchanged?: true;
 }
 
 /**
@@ -153,6 +155,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       };
     }
     passOn(this, inner, ["textScoresSpanTable", "migrationApplied"]);
+    // Judged as any save: where it settles a conflict, the record is written over the server's.
+    if (inner.resave) {
+      this.resave = (model, record, ctx) => {
+        this.save(model, record, ctx);
+        this.pending.at(-1)!.unchanged = true;
+      };
+    }
     // The store's own searches, with the read filter in the plan: never applied to finished hits, which
     // would leave fewer than asked for, or none.
     if (isTextSearching(inner)) {
@@ -186,6 +195,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
+  readonly resave?: Backend["resave"];
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */
@@ -431,7 +441,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         const record = this.keepHidden(change, stored);
         // A later save of the same record in this batch keeps what this one wrote, not the stored row.
         if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
-        this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
+        if (change.unchanged) this.inner.resave!(change.model, record, change.ctx);
+        else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
       } else {
         const key = `${change.model}\0${String(change.record.uuid)}`;
         removals.set(key, { ctx: change.ctx, row: stored.get(key) });

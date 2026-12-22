@@ -52,7 +52,7 @@ function isPatchOp(value: unknown): value is PatchOp {
 }
 
 /** Value equality for array ops — `===` for scalars, structural for objects/arrays. Also used for
- *  dirty-field diffing (`Repository.computeDirty`), where a field may be absent on either side. */
+ *  dirty-field diffing (`Repository.changedFields`), where a field may be absent on either side. */
 export function sameValue(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
   return a === b || JSON.stringify(a) === JSON.stringify(b);
 }

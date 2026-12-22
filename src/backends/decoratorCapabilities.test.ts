@@ -60,19 +60,19 @@ const reads = Object.fromEntries(
 const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Record<string, string> }> = {
   "observe()": {
     wrap: (inner) => observe(inner),
-    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, patch: PASSED, patchMany: PASSED, upsert: PASSED, transaction: PASSED }
+    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, patch: PASSED, patchMany: PASSED, upsert: PASSED, transaction: PASSED }
   },
   HooksBackend: {
     wrap: (inner) => new HooksBackend(inner, {}),
     members: {
-      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, count: OWN,
+      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, count: OWN,
       patch: "the hooks would not run", patchMany: "the hooks would not run", upsert: "the hooks would not run", transaction: "the hooks would not run"
     }
   },
   multiWriteBackend: {
     wrap: (inner) => multiWriteBackend({ primary: inner, secondaries: [new InMemoryBackend()] }),
     members: {
-      ...maintenance, ...queue, ...reads, compile: NO_COMPILE,
+      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, resave: PASSED,
       migrationApplied: "migrations refuse to run through it",
       patch: OWN, patchMany: OWN, upsert: "the secondary, an in-memory store, has none", transaction: "no transaction spans two stores"
     }
@@ -80,7 +80,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
   PolicyBackend: {
     wrap: (inner) => new PolicyBackend(inner, {}),
     members: {
-      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED,
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, resave: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN, raw: OWN, patch: OWN, patchMany: OWN,
       compilesRelated: "the other model has read rules of its own", join: "the other model has read rules of its own",
       recurse: "each level is read under the rules",
@@ -90,7 +90,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
   SyncBackend: {
     wrap: (inner) => new SyncBackend({ local: inner, remote: new InMemorySyncTarget() }),
     members: {
-      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: OWN, textScoresSpanTable: PASSED,
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: OWN, textScoresSpanTable: PASSED, resave: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
       compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
       recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",

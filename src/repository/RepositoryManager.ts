@@ -1,5 +1,5 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
-import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
+import type { Backend, IndexSpec, IndexField, FieldSpec, PersistResult } from "../core/Backend.ts";
 import { isDerivedName, LIBRARY_PREFIX, withDerivedFields } from "./derived.ts";
 import { vectorType, type VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
@@ -21,7 +21,7 @@ import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
-import { UnitOfWork } from "./unitOfWork.ts";
+import { HELD, UnitOfWork } from "./unitOfWork.ts";
 import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
 
@@ -426,12 +426,11 @@ export class RepositoryManager {
     // A backend that has transaction() but declares `transactions: false` (a SQL executor with no
     // transaction hook) can't isolate or roll back: it takes the write-batching path below.
     if (isTransactional(this.backend) && this.backend.capabilities.transactions) {
-      let pending: PendingWrites | undefined;
+      const pending = this.pending.begin();
       try {
-        return await this.backend.transaction(async (txBackend) => {
-          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending: new PendingWrites() };
-          const scope = this.scopeOver(closedAfter(txBackend, active), active.pending);
-          pending = active.pending;
+        const result = await this.backend.transaction(async (txBackend) => {
+          const active: ActiveTransaction = { owner: this.txState, mode: "interactive", backend: txBackend, pending };
+          const scope = this.scopeOver(closedAfter(txBackend, active), pending);
           this.enterTransaction("interactive");
           try {
             return await txContext.run(active, () => fn(scope.scope));
@@ -440,11 +439,16 @@ export class RepositoryManager {
             scope.dispose();
           }
         }, this.ctx);
+        // Committed, and the change feed has told what (`TransactionalBackend`).
+        pending.settle(pending.take(), HELD);
+        return result;
       } catch (error) {
         // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
         // left alone.
-        if (pending) PendingWrites.drop(pending.take());
+        pending.drop(pending.take());
         throw error;
+      } finally {
+        this.pending.end(pending);
       }
     }
     if (typeof this.backend.discardPending !== "function") {
@@ -457,7 +461,7 @@ export class RepositoryManager {
       owner: this.txState,
       mode: "batching",
       backend: unit.view,
-      pending: new PendingWrites(),
+      pending: this.pending.begin(),
       heldRows: (model) => unit.heldRows(model)
     };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
@@ -472,12 +476,13 @@ export class RepositoryManager {
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      PendingWrites.drop(active.pending.take());
+      active.pending.drop(active.pending.take());
+      this.pending.end(active.pending);
       if (!scoped) {
         // Without the async context, writes made through the outer repositories inside `fn` are on the
         // backend's queue: discard it, and stop serving the instances it carried.
         this.backend.discardPending();
-        PendingWrites.drop(this.pending.take());
+        this.pending.drop(this.pending.take());
       }
       throw error;
     } finally {
@@ -485,21 +490,15 @@ export class RepositoryManager {
       scope.dispose();
     }
     const taken = active.pending.take();
-    if (!scoped) {
-      // Without the async context, the writes the outer repositories made inside `fn` are on the
-      // backend's queue, and commit with the transaction.
-      for (const [holder, uuids] of this.pending.take()) {
-        const into = taken.get(holder);
-        if (into) uuids.forEach((uuid) => into.add(uuid));
-        else taken.set(holder, uuids);
-      }
-    }
+    // Without the async context, the writes the outer repositories made inside `fn` are on the
+    // backend's queue, and commit with the transaction.
+    const outer = scoped ? undefined : this.pending.take();
     // Commit. Writes other callers queued and haven't persisted are taken off the queue as they are
     // (nothing runs again: see `Backend.takePending`), so the flush carries the transaction's writes
     // alone, and put back in the same synchronous turn as the flush starts: it takes the queue in its
     // first step. A backend that can't do that flushes them with the transaction's.
     const others = scoped ? this.backend.takePending?.() : undefined;
-    let flushing: Promise<unknown>;
+    let flushing: Promise<PersistResult>;
     try {
       try {
         unit.replay();
@@ -512,10 +511,15 @@ export class RepositoryManager {
       } finally {
         if (others !== undefined) this.backend.restorePending?.(others);
       }
-      await flushing;
+      const stored = await flushing;
+      active.pending.settle(taken, stored);
+      if (outer) this.pending.settle(outer, stored);
     } catch (error) {
-      PendingWrites.drop(taken);
+      active.pending.drop(taken);
+      if (outer) this.pending.drop(outer);
       throw error;
+    } finally {
+      this.pending.end(active.pending);
     }
     return result;
   }
@@ -648,9 +652,9 @@ export class RepositoryManager {
     await this.windows.release();
     const taken = this.pending.take();
     try {
-      await this.backend.persist(this.ctx);
+      this.pending.settle(taken, await this.backend.persist(this.ctx));
     } catch (error) {
-      PendingWrites.drop(taken);
+      this.pending.drop(taken);
       throw error;
     }
     this.txState.migrating = what;

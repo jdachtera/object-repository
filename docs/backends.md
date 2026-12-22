@@ -180,8 +180,8 @@ raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add
   - `PolicyBackend` for access rules. A join, a semi-join or a recursion reads each model under its own
     rules, so those run as separate reads;
   - `observe()` for timings;
-  - `HooksBackend`, whose `beforeSave` may change the record. A patch or an upsert is read and saved, so
-    that the hooks see it;
+  - `HooksBackend`, whose `beforeSave` may change the record; the saved instance takes what was stored. A
+    patch or an upsert is read and saved, so that the hooks see it. A save that changes nothing runs none;
   - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill. Reads and searches are the primary's.
 
 ## Measuring

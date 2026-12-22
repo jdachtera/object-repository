@@ -11,6 +11,7 @@ import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } 
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
+import { copyStored } from "../core/copy.ts";
 import type { QueryPlan, AggregatePlan, AggregateResultRow, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
 import { generateUuid } from "../core/uuid.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
@@ -32,8 +33,9 @@ import { QueryCache } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
 import { storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
+import type { FieldHiding } from "../backends/decorators/passOn.ts";
 import type { MigrationOp } from "../migrations/types.ts";
-import { PendingWrites, type InstanceHolder, type TakenWrites } from "./pendingWrites.ts";
+import { PendingWrites, writes, type InstanceHolder, type QueuedWrite, type TakenWrites } from "./pendingWrites.ts";
 import { txContext, type ActiveTransaction } from "./txContext.ts";
 
 /** How many rows `reloadBaselines` asks the store for at once. */
@@ -175,13 +177,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly mergeBase = new WeakMap<Record_, JsonObject>();
   /** Writes queued through the queue this repository shares with its siblings, not yet flushed. */
   private readonly pending: PendingWrites;
-  /** This repository's identity map, as the pending-write tracker drops from it. */
-  private readonly holder: InstanceHolder = {
-    forget: (uuid) => {
-      this.cache.deleteInstance(uuid);
-      this.cache.invalidateResults();
-    }
-  };
+  /** This repository's identity map, as the pending-write tracker keeps it in step. */
+  private readonly holder: InstanceHolder;
+  /**
+   * Per loaded instance, its reference relations some of whose targets weren't found (removed, or not to be
+   * read here): what it shows, for what is stored. As long as it shows that, it is unchanged.
+   */
+  private readonly unresolved = new WeakMap<Record_, Map<string, { shown: JsonValue; stored: JsonValue }>>();
   private readonly softDelete: SoftDeleteConfig | null;
   /** Names of computed/virtual fields — never stored, so filtering/sorting by one is rejected early. */
   private readonly computedFields: ReadonlySet<string>;
@@ -223,6 +225,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.txState = txGuard?.state ?? { mode: "none" };
     this.scoped = txGuard?.scoped ?? false;
     this.pending = txGuard?.pending ?? new PendingWrites();
+    this.holder = {
+      model: modelName,
+      scoped: this.scoped,
+      forget: (uuid) => {
+        this.cache.deleteInstance(uuid);
+        this.cache.invalidateResults();
+      },
+      settle: (uuid, write, stored) => this.settleWrite(uuid, write, stored)
+    };
     this.resolve = resolve;
     this.timestamps = timestamps;
     this.softDelete = softDelete;
@@ -258,7 +269,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           return true; // can't tell: drop it
         }
       });
-      this.pending.confirm(this.holder, event.uuid);
+      this.pending.confirm(this.holder, event.uuid, (write) => {
+        const fields = new Set([...Object.keys(write.record), ...Object.keys(event.record ?? {})]);
+        return !event.record || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], event.record![name]));
+      });
       if (event.kind === "removed") {
         this.cache.deleteInstance(event.uuid);
         this.cache.deleteBaseline(event.uuid);
@@ -270,11 +284,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const cached = this.cache.getInstance(event.uuid) as Record_ | undefined;
         if (cached && previous) this.adoptCommitted(cached, previous, event.record);
         // An instance never stored before whose values aren't what was stored lost to another write of its
-        // uuid — an insert-only write ignored for an earlier one in the batch, say. Kept against this
-        // baseline, its values would read as edits and a later save would write them over the stored ones.
-        if (cached && !previous) {
+        // uuid. Kept against this baseline, its values would read as edits and a later save would write them
+        // over the stored ones. (One a flush under way carries takes the stored values when that is done.)
+        if (cached && !previous && !this.pending.carries(this.holder, event.uuid)) {
           const mine = this.serialize(cached);
-          if (Object.keys(mine).some((name) => !sameValue(mine[name], event.record![name]))) this.cache.deleteInstance(event.uuid);
+          if (Object.keys(mine).some((name) => !this.sameStored(name, mine[name], event.record![name]))) this.cache.deleteInstance(event.uuid);
         }
         this.cache.setBaseline(event.uuid, event.record);
         // A soft-delete lands as a `saved` with the marker set — evict it from the identity map so the
@@ -298,12 +312,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * before the write (`was`, the old baseline), after it (`now`), and the instance as it stands. A field
    * the write changed takes its new value, unless the instance holds something other than `was` there —
    * an edit this process hasn't saved yet, which wins (the rule `adoptMigratedValues` follows too). The
-   * repository's own echo changes nothing: whatever it wrote, the instance already holds.
+   * repository's own echo changes nothing: whatever it wrote, the instance already holds. (Where a layer
+   * below wrote something else, `settleWrite` tells that from an edit.)
    *
-   * A reference relation the write changed is pointed at the target's cached instance; when that isn't
-   * cached (or the relation is embedded), it can't be built without a read, so the instance is dropped
-   * from the identity map and the next `get()` loads it whole. A reference held from before keeps its
-   * old relation then.
+   * A relation the write changed is pointed at the targets' cached instances; when one isn't cached, it
+   * can't be built without a read, so the instance is dropped from the identity map and the next `get()`
+   * loads it whole. A reference held from before keeps its old relation then.
    */
   private adoptCommitted(instance: Record_, was: JsonObject, now: JsonObject): void {
     let changed = false;
@@ -316,38 +330,73 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const empty: JsonValue = property.kind === "relationToMany" ? [] : null;
       const before = this.storedValue(was, name) ?? empty;
       const after = this.storedValue(now, name) ?? empty;
-      if (sameValue(after, before)) continue; // not changed by that write
+      if (this.sameStored(name, after, before)) continue; // not changed by that write
       let current: JsonValue;
       try {
         current = this.currentStoredValue(instance, name, property) ?? empty;
       } catch {
         continue; // not encodable: an edit in progress — leave it
       }
-      if (!sameValue(current, before)) continue; // edited here: the local edit wins
-      if (property.kind === "scalar") {
-        if (after === null) {
-          if (property.nullable) instance[name] = null; // a nullable field reads null as null
-          else delete instance[name];
-        } else instance[name] = property.decode(after);
+      if (!this.sameStored(name, current, before)) continue; // edited here: the local edit wins
+      try {
+        if (property.kind !== "scalar") {
+          const related = this.relationOf(name, property, after);
+          if (related === undefined) {
+            unresolved = true;
+            continue;
+          }
+          this.relate(instance, name, related);
+        } else if (after !== null) instance[name] = property.decode(after);
+        else if (property.nullable) instance[name] = null; // a nullable field reads null as null
+        else delete instance[name];
         changed = true;
-        continue;
-      }
-      const resolved = property.storage === "embed" ? undefined : this.cachedTargets(property.targetModel, name, after);
-      if (resolved === undefined) {
-        unresolved = true;
-      } else {
-        instance[name] = property.kind === "relationToOne" ? (resolved[0] ?? null) : resolved;
-        changed = true;
+      } catch {
+        unresolved = true; // not a value of this field: for the next read to report
       }
     }
     if (changed) this.applyComputed(instance);
     if (unresolved) this.cache.deleteInstance(String(instance.uuid));
   }
 
+  /**
+   * A save of `uuid` (`write`) is stored. The store may hold something else than was sent: a hook or a server
+   * normalized a value. The instance takes that where it still holds what was sent; what has been changed on it
+   * since is an edit not saved yet. `stored` is the record as the flush answered it (`null`: removed since).
+   */
+  private settleWrite(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void {
+    const baseline = this.cache.getBaseline(uuid);
+    let now = baseline;
+    if (baseline === write.baseline) {
+      // The change feed hasn't told, which it does before the flush is done: go by the answer, or failing
+      // that by what was sent.
+      if (stored === undefined && write.insert) return this.holder.forget(uuid); // gave way to the record that is there
+      now = stored === undefined ? baseline && write.record : (stored ?? undefined);
+      if (now) this.cache.setBaseline(uuid, now);
+      else if (stored === null) this.cache.deleteBaseline(uuid);
+    }
+    const instance = this.cache.getInstance(uuid) as Record_ | undefined;
+    if (now && instance) this.adoptCommitted(instance, write.record, now);
+  }
+
+  /**
+   * Whether two stored values of `name` are the same: null and absent are one state (a SQL store reads a NULL
+   * column back as absent), at each level of an embedded record, whose fields have no order (a JSON column
+   * sorts them).
+   */
+  private sameStored(name: string, a: JsonValue | undefined, b: JsonValue | undefined): boolean {
+    if (sameValue(a ?? null, b ?? null)) return true;
+    const property = this.properties[name] as AnyProperty | undefined;
+    if ((property?.kind !== "relationToOne" && property?.kind !== "relationToMany") || property.storage !== "embed") return false;
+    const target = this.targetFor(property.targetModel, name);
+    const same = (x: unknown, y: unknown): boolean =>
+      isRecord(x) && isRecord(y) && [...new Set([...Object.keys(x), ...Object.keys(y)])].every((key) => target.sameStored(key, x[key], y[key]));
+    return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((item, i) => same(item, b[i])) : same(a, b);
+  }
+
   /** Whether `instance` holds something other than the stored record `was` in field `name`: an unsaved edit. */
   private editedSince(instance: Record_, was: JsonObject, name: string, property: AnyProperty): boolean {
     try {
-      return !sameValue(this.currentStoredValue(instance, name, property) ?? null, this.storedValue(was, name) ?? null);
+      return !this.sameStored(name, this.currentStoredValue(instance, name, property), this.storedValue(was, name));
     } catch {
       return true; // not encodable: an edit in progress
     }
@@ -357,34 +406,54 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private currentStoredValue(instance: Record_, name: string, property: AnyProperty): JsonValue {
     const value = instance[name];
     if (property.kind === "scalar") return value === undefined || value === null ? null : (property.encode(value) as JsonValue);
-    if (property.kind === "computed") return null;
-    if (property.kind === "relationToOne") {
-      if (!value) return null;
-      const related = value as Record_;
-      return property.storage === "embed" ? this.targetFor(property.targetModel, name).serialize(related) : (related.uuid as JsonValue);
-    }
-    const related = Array.isArray(value) ? (value as Record_[]) : [];
-    if (property.storage === "embed") {
-      const target = this.targetFor(property.targetModel, name);
-      return related.map((item) => target.serialize(item));
-    }
-    return related.map((item) => item.uuid as JsonValue);
+    return property.kind === "computed" ? null : this.storedRelation(instance, name, property);
+  }
+
+  /** A relation of an instance as it is stored: the records themselves where it embeds them, else their uuids. */
+  private storedRelation(instance: Record_, name: string, property: RelationToOneProperty | RelationToManyProperty): JsonValue {
+    const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
+    const of = (related: Record_): JsonValue => (embed ? embed.serialize(related) : (related.uuid as JsonValue));
+    const value = instance[name];
+    const stored = property.kind === "relationToMany" ? (Array.isArray(value) ? (value as Record_[]) : []).map(of) : value ? of(value as Record_) : null;
+    const gap = this.unresolved.get(instance)?.get(name);
+    return gap && sameValue(gap.shown, stored) ? gap.stored : stored;
   }
 
   /**
-   * The target repository's cached instances for a stored reference (one uuid, or a list), or
-   * `undefined` when any of them isn't in its identity map.
+   * A stored relation as an instance holds it, built from the identity maps: the targets' cached instances, or
+   * the embedded records'. `undefined` when one it references isn't cached.
    */
-  private cachedTargets(model: string, name: string, stored: JsonValue): Record_[] | undefined {
-    const target = this.targetFor(model, name);
-    const uuids = stored === null ? [] : Array.isArray(stored) ? stored : [stored];
+  private relationOf(name: string, property: RelationToOneProperty | RelationToManyProperty, stored: JsonValue): Record_ | Record_[] | null | undefined {
+    const target = this.targetFor(property.targetModel, name);
     const found: Record_[] = [];
-    for (const uuid of uuids) {
-      const instance = typeof uuid === "string" ? (target.cache.getInstance(uuid) as Record_ | undefined) : undefined;
+    for (const item of stored === null ? [] : Array.isArray(stored) ? stored : [stored]) {
+      const instance = property.storage === "embed" ? (isRecord(item) ? target.embeddedOf(item) : undefined) : typeof item === "string" ? target.cache.getInstance(item) : undefined;
       if (!instance) return undefined;
-      found.push(instance);
+      found.push(instance as Record_);
     }
-    return found;
+    return property.kind === "relationToOne" ? (found[0] ?? null) : found;
+  }
+
+  /** An embedded record as an instance, its own relations too; `undefined` as for `relationOf`. */
+  private embeddedOf(record: JsonObject): Record_ | undefined {
+    const instance = this.materialize(record);
+    for (const [name, property] of Object.entries(this.properties) as Array<[string, AnyProperty]>) {
+      if (property.kind !== "relationToOne" && property.kind !== "relationToMany") continue;
+      const related = this.relationOf(name, property, record[name] ?? null);
+      if (related === undefined) return undefined;
+      this.relate(instance, name, related);
+    }
+    return instance;
+  }
+
+  /** Give a loaded instance a relation, read from the reference(s) `stored`: some of those may not have been found. */
+  private relate(instance: Record_, name: string, related: Record_ | Record_[] | null, stored?: JsonValue): void {
+    instance[name] = related;
+    const shown = Array.isArray(related) ? related.map((item) => item.uuid as JsonValue) : related && (related.uuid as JsonValue);
+    const gaps = this.unresolved.get(instance);
+    if (stored === undefined || sameValue(shown, stored)) return void gaps?.delete(name);
+    if (gaps) gaps.set(name, { shown, stored });
+    else this.unresolved.set(instance, new Map([[name, { shown, stored }]]));
   }
 
   /** True if a filter is affected by a change from `previous` → `next` (either state matches it). */
@@ -645,7 +714,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async restore(uuid: Uuid): Promise<InferModel<P> | null> {
     if (!this.softDelete) throw new Error(`restore() requires softDelete on "${this.modelName}".`);
     if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
-    const [row] = await this.loadMany([uuid], { includeDeleted: true });
+    // As the store has it: it may have been removed by another process since it was read here.
+    const [row] = await this.loadMany([uuid], { includeDeleted: true, refresh: true });
     if (!row) return null;
     (row as Record_)[this.softDelete.field] = null;
     this.enqueueSave(row as Record_, new Set());
@@ -721,6 +791,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** `backend.persist()`, dropping what the flush carried from the identity maps if it fails. */
   private async flushNow(): Promise<PersistResult> {
     let taken: TakenWrites | undefined;
+    let result: PersistResult;
     try {
       // Saves held back while the journal was being read — this repository's and any other's, since a
       // save cascades across models — go out now that it's known which windows are open.
@@ -742,11 +813,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (joined) return await joined.backend.persist(this.ctx);
       // Taken in the same turn as the backend takes its queue, so this is exactly what the flush carries.
       taken = this.pending.take();
-      return await this.backend.persist(this.ctx);
+      result = await this.backend.persist(this.ctx);
     } catch (error) {
-      PendingWrites.drop(taken ?? this.pending.take());
+      this.pending.drop(taken ?? this.pending.take());
       throw error;
     }
+    this.pending.settle(taken, result, this.scoped);
+    return result;
   }
 
   /**
@@ -2425,7 +2498,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private materialize(row: JsonObject, merge = false): Record_ {
     const uuid = String(row.uuid);
     let instance = this.cache.getInstance(uuid) as Record_ | undefined;
-    const was = instance && merge ? this.cache.getBaseline(uuid) : undefined;
+    const before = instance && this.cache.getBaseline(uuid);
+    const was = merge ? before : undefined;
     if (instance && was) this.mergeBase.set(instance, was);
     if (!instance) {
       instance = { uuid };
@@ -2442,7 +2516,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
         // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
         // stores null as absent.)
-        if (was && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, was, name, property)) {
+        if (before && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, before, name, property)) {
           delete instance[name];
           continue;
         }
@@ -2716,7 +2790,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         instances.forEach((instance, i) => {
           if (this.keepsEdit(instance, name, property)) return;
           const ref = rows[i]![name];
-          instance[name] = typeof ref === "string" && ref ? (byId.get(ref) ?? null) : null;
+          this.relate(instance, name, typeof ref === "string" && ref ? (byId.get(ref) ?? null) : null, ref ?? null);
         });
       }
       return;
@@ -2747,7 +2821,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const byId = indexByUuid(await target.loadMany([...allRefs], { includeDeleted: property.includeDeleted }));
       instances.forEach((instance, i) => {
         if (this.keepsEdit(instance, name, property)) return;
-        instance[name] = perInstance[i]!.map((ref) => byId.get(ref)).filter((x): x is Record_ => x !== undefined);
+        this.relate(instance, name, perInstance[i]!.map((ref) => byId.get(ref)).filter((x): x is Record_ => x !== undefined), perInstance[i]!);
       });
     }
   }
@@ -2799,26 +2873,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (property.mirrors && !this.mirrors.has(property.mirrors)) continue; // retired: its window closed
         const value = instance[name];
         if (value !== undefined) json[name] = property.encode(value);
-      } else if (property.kind === "relationToOne") {
-        const related = instance[name] as Record_ | null | undefined;
-        if (property.storage === "embed") {
-          json[name] = related ? this.targetFor(property.targetModel, name).serialize(related) : null;
-        } else {
-          json[name] = related ? (related.uuid as JsonValue) : null;
-        }
-      } else {
-        const related = Array.isArray(instance[name]) ? (instance[name] as Record_[]) : [];
-        if (property.storage === "embed") {
-          const target = this.targetFor(property.targetModel, name);
-          json[name] = related.map((item) => target.serialize(item));
-        } else {
-          json[name] = related.map((item) => item.uuid as JsonValue);
-        }
-      }
+      } else json[name] = this.storedRelation(instance, name, property);
     }
     // Write through to the legacy half of an open compatibility window. It stays authoritative for as
     // long as an older build might still be writing it, so this keeps the two in step from our side —
-    // and because the key is genuinely in the record, `computeDirty` diffs it without special-casing.
+    // and because the key is genuinely in the record, `changedFields` diffs it without special-casing.
     for (const [canonical, legacy] of this.mirrors) {
       if (canonical in json) json[legacy] = json[canonical] as JsonValue;
     }
@@ -2847,24 +2906,34 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const target = this.writeTarget();
     this.cache.setInstance(uuid, instance as InferModel<P>);
-    target.pending.add(this.holder, uuid); // dropped from the identity map again if its flush fails
     this.maintainInverse(instance, visited);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
+      target.pending.add(this.holder, uuid);
       this.windows.hold(instance, () => {
         if (this.mirrors.size > 0) this.syncMirrors(instance);
-        this.write(instance, target.backend, insert);
+        this.write(instance, target, insert);
       });
       return;
     }
-    this.write(instance, target.backend, insert);
+    this.write(instance, target, insert);
   }
 
-  private write(instance: Record_, backend: Backend, insert?: InsertMode): void {
+  /**
+   * Queue `instance`'s record, with the fields that changed since the write baseline (§12) — unless none did:
+   * then there is nothing to store, and writing what was read would undo what others have written since, or
+   * bring back a record they removed. Without a baseline (never loaded nor persisted here) it is written whole.
+   */
+  private write(instance: Record_, target: { backend: Backend; pending: PendingWrites }, insert?: InsertMode): void {
     const uuid = instance.uuid as Uuid;
     const record = this.storedRecord(instance);
-    backend.save(this.modelName, record, this.ctx, this.computeDirty(uuid, record), insert);
+    const baseline = this.cache.getBaseline(uuid);
+    const dirty = baseline && this.changedFields(uuid, baseline, record);
+    if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
+    // Its instance is dropped from the identity map again if its flush fails.
+    target.pending.add(this.holder, uuid, { record: copyStored(record), dirty: dirty ?? undefined, insert, baseline });
+    target.backend.save(this.modelName, record, this.ctx, dirty ?? undefined, insert);
   }
 
   /**
@@ -3015,12 +3084,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const dirty = dirtyHint(this.patchedFields(ops));
     for (const row of rows) {
       const uuid = String(row.uuid);
-      target.backend.save(this.modelName, row, this.ctx, dirty);
+      const was = this.keepBaseline(uuid, target.pending);
       // Dropped from the identity map if the transaction rolls back.
-      target.pending.add(this.holder, uuid);
+      target.pending.add(this.holder, uuid, { record: copyStored(row), dirty, baseline: was });
+      target.backend.save(this.modelName, row, this.ctx, dirty);
       // The record's one instance takes the patched values, keeping edits made here and not yet saved.
       const instance = this.cache.getInstance(uuid) as Record_ | undefined;
-      const was = this.cache.getBaseline(uuid);
       if (instance && was) {
         this.adoptCommitted(instance, was, row);
         this.cache.setBaseline(uuid, row);
@@ -3046,6 +3115,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** Instances for stored rows, through the identity map, with their relations loaded (as `execute`). */
   private async instancesOf(rows: JsonObject[]): Promise<Record_[]> {
+    for (const row of rows) this.keepBaseline(String(row.uuid), this.writeTarget().pending);
     const instances = rows.map((row) => this.materialize(row, true));
     try {
       await this.loadRelationsForBatch(instances, rows);
@@ -3056,27 +3126,42 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return instances;
   }
 
+  /**
+   * The write baseline of `uuid`, about to become what a transaction holds and hasn't committed: it is put back
+   * if the transaction rolls back, or an instance changed in it would then count as saved.
+   */
+  private keepBaseline(uuid: Uuid, pending: PendingWrites): JsonObject | undefined {
+    const baseline = this.cache.getBaseline(uuid);
+    pending.onDrop(() => (baseline ? this.cache.setBaseline(uuid, baseline) : this.cache.deleteBaseline(uuid)));
+    return baseline;
+  }
+
   /** Where a write queued now goes, and the tracker that records the instance it carries. */
   private writeTarget(): { backend: Backend; pending: PendingWrites } {
     return this.joined() ?? { backend: this.backend, pending: this.pending };
   }
 
   /**
-   * Which top-level fields of `record` actually changed since the write baseline (§12) — `undefined`
-   * when there's no known baseline (never loaded/persisted: a genuine insert) or nothing changed
-   * (treated the same as "no hint" rather than an empty field list, which would leave a backend's
-   * scoped `UPDATE`/`SET` clause with nothing to set).
+   * The top-level fields in which `record`, an instance about to be saved, differs from the write baseline
+   * (§12), or from a save of it the store may still take (`PendingWrites.outstanding`): going back to the
+   * stored value after another save is a change too. `null` when the application has changed nothing.
    */
-  private computeDirty(uuid: Uuid, record: JsonObject): readonly string[] | undefined {
-    const baseline = this.cache.getBaseline(uuid);
-    if (!baseline) return undefined;
+  private changedFields(uuid: Uuid, baseline: JsonObject, record: JsonObject): string[] | null {
+    const outstanding = this.pending.outstanding(this.holder, uuid, baseline);
+    const hidden = this.derived.length ? (this.backend as Partial<FieldHiding>).hiddenFields?.(this.modelName, this.ctx) : null;
     const dirty: string[] = [];
-    for (const key of new Set([...Object.keys(baseline), ...Object.keys(record)])) {
-      // null and absent are one stored state (a SQL store reads a NULL column back as absent), so a
-      // nullable field read as absent and held as null hasn't changed.
-      if (key !== "uuid" && !sameValue(baseline[key] ?? null, record[key] ?? null)) dirty.push(key);
+    let changed = false;
+    for (const key of new Set([baseline, record, ...outstanding.map((write) => write.record)].flatMap(Object.keys))) {
+      const same = (other: JsonObject) => this.sameStored(key, other[key], record[key]);
+      if (key === "uuid" || (same(baseline) && outstanding.every((write) => !writes(write, key) || same(write.record)))) continue;
+      dirty.push(key);
+      // Written along with a change, but none of the application's: what a layer below keeps for itself; what an
+      // index keeps of a field hidden here; a renamed field's copy, whose old field decides while its window is
+      // open; and an empty to-many relation where there was none.
+      const empty = (baseline[key] ?? null) === null && Array.isArray(record[key]) && !record[key].length && (this.properties[key] as AnyProperty | undefined)?.kind === "relationToMany";
+      if (!RESERVED_RECORD_FIELDS.has(key) && !hidden?.has(key) && !this.mirrors.has(key) && !empty) changed = true;
     }
-    return dirtyHint(withDerivedDirty(this.derived, dirty));
+    return changed ? withDerivedDirty(this.derived, dirty) : null;
   }
 
   /**

@@ -266,7 +266,8 @@ typed codecs, version-gated migrations (§13), transactions (atomic `transaction
 check, and opt-in field-level sync (§9). A partial unique index holds its key only on the rows its
 `where` matches, on every engine. `save()` diffs an instance against a per-uuid write baseline and
 passes the changed field names through `Backend.save()`, so the SQL and Mongo backends write only those
-columns.
+columns. An instance in which nothing changed isn't written at all (`Backend.resave` tells the backends
+that want to know).
 
 Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
 

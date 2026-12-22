@@ -42,6 +42,14 @@ export interface Backend<_T = JsonObject> {
    */
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void;
 
+  /**
+   * Queue a save in which nothing has changed since the record was read or stored. There is nothing to store for
+   * it, and writing the record all the same would undo what others have written since: so a repository queues it
+   * only where a backend asks for it with this method. A `SyncBackend` does: it tells it of a record the server
+   * hasn't got as it is here. Not sent over the wire: a server knows of no other copy than its own.
+   */
+  resave?(model: string, record: JsonObject, ctx: Context): void;
+
   /** Queue a removal from `model` (soft-delete/tombstone for sync, §9) for the next `persist()`. */
   remove(model: string, record: JsonObject, ctx: Context): void;
 

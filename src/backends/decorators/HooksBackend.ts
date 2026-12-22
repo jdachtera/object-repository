@@ -29,7 +29,8 @@ import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
 /**
  * Lifecycle hooks for the write path. `before*` run when a write is queued (`save`/`remove`) — mutate
  * the record in place to derive fields, or throw to enforce an invariant. `after*` run once the write
- * is durable (after `persist`), for side effects (emit an event, cascade, write an audit row).
+ * is durable (after `persist`), for side effects (emit an event, cascade, write an audit row). A repository
+ * queues no write for an instance in which nothing changed, and the saved instance takes what was stored.
  *
  * Records are the stored JSON form (below the Repository's encode/decode), without what the library keeps
  * beside them for a `portable` index: that is computed from the record as `beforeSave` leaves it. A removal
@@ -68,7 +69,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   ) {
     this.capabilities = inner.capabilities;
     passOn(this, inner, OPTIONAL_READS.filter((name) => name !== "count"));
-    passOn(this, inner, ["migrationApplied"]);
+    passOn(this, inner, ["migrationApplied", "resave"]); // (no hook runs for a save that changes nothing)
   }
 
   /** The store's optional reads, each set while the wrapped backend has it. */
@@ -83,6 +84,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly raw?: RawQueryable["raw"];
   readonly hiddenFields?: FieldHiding["hiddenFields"];
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
+  readonly resave?: Backend["resave"];
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     this.derived.set(model, derivedFields(indexes));

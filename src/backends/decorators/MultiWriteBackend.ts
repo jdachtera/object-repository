@@ -152,6 +152,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   // Read capabilities follow the primary (that's where reads resolve). `raw` is opaque and
   // backend-native: it can't be fanned to a differently-shaped secondary, so the primary serves it.
   passOn(wrapped, primary, OPTIONAL_READS);
+  passOn(wrapped, primary, ["resave"]); // what it changes, if anything, is between the primary and its server
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to

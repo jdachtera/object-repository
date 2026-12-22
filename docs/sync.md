@@ -117,7 +117,7 @@ Each pushed change names its base, the server version its client last had. The s
 the record still stands there, merges it with what it missed (the merged record comes back in the push
 result and every client pulls it), or refuses it. A refused edit is not dropped: it stays on its client,
 held, and pulls leave it alone; `onConflict` hears what the server has instead. The client's next save of
-the record pushes from that version and settles it. A pull never replaces a record with local changes
+the record, changed or as it is, pushes from that version and settles it. A pull never replaces a record with local changes
 still to push. Queued changes of one record are pushed as one, the latest. Merging reads the base from
 the server's log, so don't `compact()` such a store. Clients without `based` stay last-write-wins on the
 same server. Based mode and `fieldLevel` don't combine.

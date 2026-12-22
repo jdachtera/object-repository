@@ -94,6 +94,8 @@ interface Write {
   ctx: Context;
   dirty?: readonly string[];
   insert?: InsertMode;
+  /** A save that changes nothing (`resave`). */
+  unchanged?: true;
   /** Field-level, for a save that doesn't say what it changed: the fields a pull has changed since it was made. */
   received?: Set<string>;
 }
@@ -236,7 +238,6 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
-
   private readonly local: Backend;
   private readonly remote: SyncTarget;
   private readonly onRejected: ((rejection: SyncRejection) => void) | undefined;
@@ -380,6 +381,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.hold({ kind: "save", model, record, ctx, dirty, insert });
   }
 
+  /**
+   * A save that changes nothing is to be pushed all the same where the server hasn't got the record as it is
+   * here: one that has never been synced (it was in the store before the sync was), and in based mode one held
+   * in a conflict, which is so settled in its favour. Any other is dropped by `persist`.
+   */
+  resave(model: string, record: JsonObject, ctx: Context): void {
+    this.hold({ kind: "save", model, record, ctx, unchanged: true });
+  }
+
   remove(model: string, record: JsonObject, ctx: Context): void {
     this.hold({ kind: "remove", model, record, ctx });
   }
@@ -449,11 +459,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /** Store these writes, each stamped past what the store holds of its record, with their outbox entries. */
-  private async commit(writes: readonly Write[], ctx: Context): Promise<PersistResult> {
+  private async commit(given: readonly Write[], ctx: Context): Promise<PersistResult> {
     try {
-      const synced = writes.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
+      const synced = given.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
       // Whole-record modes need only the stamp; a field-level write is merged into the record.
       const rows = await this.localRecords(synced, ctx, this.fieldLevel ? undefined : [VERSION_FIELD, TOMBSTONE_FIELD]);
+      const writes = given.some((write) => write.unchanged) ? await this.withoutUnchanged(given, rows, ctx) : given;
       const made: Array<{ write: Write; change: SyncChange; entry: string }> = [];
       const result = await this.write(() => {
         for (const write of writes) {
@@ -470,8 +481,20 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const queued of made) if (!beaten.includes(queued)) this.edited.set(keyOfChange(queued.change), queued.change.version);
       return result;
     } finally {
-      this.settle(writes);
+      this.settle(given);
     }
+  }
+
+  /** These writes but the saves that change nothing and say nothing to the server either (`resave`). */
+  private async withoutUnchanged(writes: readonly Write[], rows: Rows, ctx: Context): Promise<Write[]> {
+    const keyOfWrite = ({ model, record }: Write) => keyOf(model, String(record.uuid));
+    if (this.based) await this.readyBases(ctx);
+    const bases = this.based ? await this.bases(writes.filter((write) => write.unchanged).map(keyOfWrite), ctx) : new Map<string, BaseRow>();
+    return writes.filter((write) => {
+      if (!write.unchanged) return true;
+      const stored = rows.get(keyOfWrite(write));
+      return isLive(stored) && (versionOf(stored) === undefined || bases.get(keyOfWrite(write))?.held);
+    });
   }
 
   /**

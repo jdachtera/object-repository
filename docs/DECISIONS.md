@@ -22,6 +22,18 @@ instead of evicting it.
 - Reason: every other committed write updates cached instances in place.
 - For users: an instance held before a `patch()` shows the patched values afterwards.
 
+## 2a. What a `save()` writes
+
+The fields that changed since the record was last read or stored. When none did, `save()` writes nothing,
+and the related records it cascades to are held to the same. A store may keep something else than it was
+given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
+resolves, except where it has been edited since `save()`.
+
+- Reason: writing an unchanged record puts back what others have changed since, or a record they removed.
+- For users: a save that changes nothing runs no hook, sends no change event and brings no removed record
+  back. On a model with `timestamps` it still stamps `updatedAt`. A reference to a record that wasn't found
+  (soft-deleted, or hidden by an access policy) reads as `null`, and stays stored until it is changed.
+
 ## 3. Caches over a shared database
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping

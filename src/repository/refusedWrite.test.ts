@@ -93,6 +93,23 @@ describe("a refused flush leaves nothing in the identity map that the store does
         await tags.persist(); // nothing left queued to resurrect it
         expect(await tags.all().filter(eq("uuid", "t9")).count()).toBe(0);
       });
+
+      it("one that persisted them before it threw, too", async (context) => {
+        if (engine.name === "Postgres (pg-mem)") return context.skip("pg-mem keeps what a rolled-back transaction wrote");
+        const backend = await open(() => context.skip());
+        const { orm, tags } = await boot(backend);
+        const held = (await tags.get("t1"))!;
+        await expect(
+          orm.transaction(async (tx) => {
+            held.name = "react";
+            tags.save(held).save(tags.createInstance({ uuid: "t9", name: "go" }));
+            await tx.repository("rw_tags").persist();
+            throw new Error("rolled back");
+          })
+        ).rejects.toThrow("rolled back");
+        expect(await tags.get("t9")).toBeNull();
+        expect((await tags.get("t1"))!.name).toBe("rails");
+      });
     });
   }
 });

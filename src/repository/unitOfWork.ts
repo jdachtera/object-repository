@@ -3,7 +3,11 @@ import type { Context, JsonObject } from "../core/types.ts";
 
 type HeldWrite =
   | { kind: "save"; model: string; record: JsonObject; ctx: Context; dirty?: readonly string[]; insert?: InsertMode }
+  | { kind: "resave"; model: string; record: JsonObject; ctx: Context }
   | { kind: "remove"; model: string; record: JsonObject; ctx: Context };
+
+/** What a unit of work's `persist()` answers: nothing is stored yet, all of it is still held. */
+export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
 
 /**
  * One write-batching transaction's own write queue, in front of a backend that has no interactive
@@ -32,9 +36,10 @@ export class UnitOfWork {
   constructor(private readonly backend: Backend) {
     const overrides: Partial<Backend> = {
       save: (model, record, ctx, dirty, insert) => void this.held.push({ kind: "save", model, record, ctx, dirty, insert }),
+      resave: backend.resave && ((model, record, ctx) => void this.held.push({ kind: "resave", model, record, ctx })),
       remove: (model, record, ctx) => void this.held.push({ kind: "remove", model, record, ctx }),
       // Held until the transaction commits: nothing it writes is in the store before then.
-      persist: async (): Promise<PersistResult> => ({ saved: [], removed: [] }),
+      persist: async (): Promise<PersistResult> => HELD,
       discardPending: () => void (this.held = [])
     };
     this.view = new Proxy(backend, {
@@ -53,7 +58,7 @@ export class UnitOfWork {
   heldRows(model: string): Map<string, JsonObject | null> {
     const rows = new Map<string, JsonObject | null>();
     for (const write of this.held) {
-      if (write.model !== model) continue;
+      if (write.model !== model || write.kind === "resave") continue;
       rows.set(String(write.record.uuid), write.kind === "save" ? write.record : null);
     }
     return rows;
@@ -65,6 +70,7 @@ export class UnitOfWork {
     this.held = [];
     for (const write of held) {
       if (write.kind === "save") this.backend.save(write.model, write.record, write.ctx, write.dirty, write.insert);
+      else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
       else this.backend.remove(write.model, write.record, write.ctx);
     }
   }
