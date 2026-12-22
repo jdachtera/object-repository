@@ -2518,7 +2518,11 @@ export class SqlBackend
               else await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
             }
-            const params = chunk.flatMap((c) => this.encodeRow(model, c.record));
+            // A row that is there takes `updateColumns` alone, but the server looks at every value. One of a field nobody
+            // declares is read as a number, and rounded past 2^53 it may be out of its own column's range.
+            const passes = (value: unknown, i: number) =>
+              locked && typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER && updateColumns && !updateColumns.includes(columns[i]!) ? 0 : value;
+            const params = chunk.flatMap((c) => this.encodeRow(model, c.record).map(passes));
             await exec.run(this.dialect.upsertMany(model, columns, chunk.length, updateColumns), params);
           }
         }
