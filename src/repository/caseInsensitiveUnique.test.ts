@@ -229,12 +229,15 @@ describe("case-insensitive unique keys", () => {
         const { backend, db } = opened;
         const users = await build(backend, LATE);
         await users.create({ uuid: "u1", email: "ann@x" });
+        await users.create({ uuid: "u2", email: "eve@x" });
         // The release is taken back: its index is dropped, and the build before it knows of no copy.
         await db.collection("ciu_late").dropIndex("email");
         await db.collection("ciu_late").updateOne({ uuid: "u1" }, { $set: { email: "Bob@x" } });
+        await db.collection("ciu_late").updateOne({ uuid: "u2" }, { $unset: { email: "" } });
         const again = await build(backend, LATE);
         expect(await refused(() => again.create({ email: "bob@X" }))).toBe(true);
         expect(await refused(() => again.create({ email: "ann@x" }))).toBe(false);
+        expect(await refused(() => again.create({ email: "eve@x" }))).toBe(false);
       });
     });
   });

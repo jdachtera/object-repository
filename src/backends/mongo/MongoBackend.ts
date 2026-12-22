@@ -994,13 +994,13 @@ export class MongoBackend
     if (fresh.length) await this.fold(model, fresh.flatMap((index) => index.fields.filter((field) => field.caseInsensitive).map((field) => field.path)));
   }
 
-  /** Give the documents of `model` the folded copies of `paths` where they lack one, or where a build that knows nothing of it has changed the field. */
+  /** Bring the folded copies of `paths` in the documents of `model` to what the fields hold: one may lack its copy, or have been changed by a build that knows nothing of it. */
   private async fold(model: string, paths: readonly string[]): Promise<void> {
     const copies = [...new Set(paths)].map((path): Copy => ({ path, kind: "ci" }));
-    const stale = copies.map((copy) => ({
-      [copy.path]: { $type: "string" },
-      $expr: { $ne: [`$${copyShadow(copy)}`, { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, null] }] }
-    }));
+    const stale = copies.map((copy) => {
+      const folded = { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, null] };
+      return { $expr: { $ne: [{ $ifNull: [`$${copyShadow(copy)}`, null] }, folded] } };
+    });
     await this.db.collection(model).updateMany(stale.length === 1 ? stale[0]! : { $or: stale }, [copyStage(copies)]);
   }
 
