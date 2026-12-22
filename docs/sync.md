@@ -132,7 +132,7 @@ People keep editing while a sync runs:
   nothing. A save in the hook, or after it was called, does.
 - An edit made while a pull is stored keeps the version it was made from.
 - A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
-  never gets a conflict with its own edit for that.
+  never gets a conflict with its own edit for that. An edit made since goes after it, from that change.
 - `onConflict` may call `reconcile()`.
 
 A compare-and-set target also offers:

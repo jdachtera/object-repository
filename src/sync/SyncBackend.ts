@@ -377,6 +377,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly sent = new Map<string, string>();
   /** Those among them whose first push is being answered: what the answer doesn't take, the server hasn't got. */
   private answered: ReadonlySet<string> = new Set();
+  /**
+   * Based mode: the versions a push of this session carried without an answer. The server may get that push only now,
+   * so what was edited since names a base the record may be past by the time it is pushed.
+   */
+  private readonly unanswered = new Set<string>();
   /** What the `write` under way is to store. */
   private queue: Queued[] = [];
   /** Whether the bases are known to be under the keys used now (`BASE_KEYS`). */
@@ -1389,6 +1394,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           throw new RemoteError("PAYLOAD_TOO_LARGE", `${why}: ${(error as Error).message} None was pushed; all are kept to push.`);
         }
         if (!isTooLarge(error)) {
+          if (this.based && !isAtomic(error)) for (const { version } of chunk) this.unanswered.add(version);
           // A connection cut or timed out may be what a large push comes to: the next one carries less.
           const broke = !(error instanceof ObjectRepositoryError) || error.code === "TIMEOUT";
           if (broke && chunk.length > 1) this.pushSize = Math.max(MIN_PUSH_SIZE, Math.floor(size / 2));
@@ -1405,6 +1411,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         continue;
       }
       this.answered = noted;
+      for (const { version } of chunk) this.unanswered.delete(version);
       try {
         await settled(chunk, answer);
       } finally {
@@ -1433,8 +1440,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** Forget what was noted of changes that aren't in the outbox any more: they were answered. */
   private async forgetSent(unsent: Unsent, ctx: Context): Promise<void> {
-    if (!this.sent.size) return;
+    if (!this.sent.size && !this.unanswered.size) return;
     const queued = new Set([...unsent.values()].flat().map((entry) => entry.change.version));
+    for (const version of this.unanswered) if (!queued.has(version)) this.unanswered.delete(version);
     await this.dropSent([...this.sent.keys()].filter((version) => !queued.has(version)), ctx);
   }
 
@@ -1488,14 +1496,17 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         }
       }, part);
     };
-    // A record made here whose push got no answer, and that was edited since: the server is asked for the change it may
-    // have first. Were it only told of the edit, which has no base, it would take it for a new record, though
-    // another device had removed this one meanwhile.
+    // A record whose push got no answer, and that was edited since: the server is asked for the change it may have, or
+    // may still be getting, first. Were it only told of the edit, it would take one without a base for a new record,
+    // though another device had removed this one meanwhile, and merge another with the change it was made from as
+    // with somebody else's: what the edit took back of it would stay.
     const asked = latest.flatMap((change) => {
       const key = keyOfChange(change);
-      if ((bases.get(key)?.version ?? null) !== null) return [];
+      const base = bases.get(key)?.version ?? null;
       const entries = entriesOf.get(key)!;
-      const sent = entries.find((entry) => entry.change !== change && this.inDoubt(entry.change))?.change;
+      const unsure = ({ change: each }: OutboxEntry) =>
+        each !== change && each.version !== base && (this.unanswered.has(each.version) || (base === null && this.inDoubt(each)));
+      const sent = entries.find(unsure)?.change;
       return sent ? [{ key, latest: change.version, sent, upTo: entries.filter((entry) => entry.change.version <= sent.version) }] : [];
     });
     if (asked.length && !this.remote.atomic?.(ctx)) {
