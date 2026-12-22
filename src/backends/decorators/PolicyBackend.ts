@@ -224,6 +224,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   ): Promise<number> {
     const hidden = this.hidden(model, ctx);
     const readable = this.readable({ model, where, order: [], paging: { start: 0 } }, ctx, canonicalQuery, hidden);
+    // Under another uuid a store may write the row over the one that has it, which nobody has judged.
+    if ("uuid" in ops) throw new PolicyError(`Patching the uuid of "${model}" is denied.`);
     if (hidden || this.policy.write) {
       const written: Names = [];
       ops = this.rebuilt(`Patching "${model}"`, () => canonicalOps(ops, written));

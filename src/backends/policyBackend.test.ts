@@ -7,6 +7,7 @@ import { text } from "../properties/factories.js";
 import { all, eq } from "../expressions/index.js";
 import type { Context, JsonObject } from "../core/types.js";
 import type { QueryPlan, ExpressionNode } from "../core/QueryPlan.js";
+import type { PatchOp } from "../core/Backend.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -170,6 +171,16 @@ describe("PolicyBackend authorizes the stored row, not just the record a client 
     const { inner, backend } = await seededStore();
     backend.save("Note", { uuid: "n1", owner: "bob", text: "mine now" }, ctxFor("bob"));
     await expect(backend.persist(ctxFor("bob"))).rejects.toThrow(PolicyError);
+    expect(await stored(inner, "n1")).toMatchObject({ owner: "alice", text: "a1" });
+  });
+
+  it("refuses a patch of the uuid, which would write one's own row over another tenant's", async () => {
+    const { inner, backend } = await seededStore();
+    const move: Record<string, PatchOp> = { uuid: { kind: "set", value: "n1" } };
+    for (const secured of [backend, new PolicyBackend(inner, { read: ownerPolicy.read })]) {
+      await expect(secured.patchMany!("Note", eq("uuid", "n3").serialize(), move, ctxFor("bob"))).rejects.toThrow(PolicyError);
+      await expect(secured.patch!("Note", "n3", move, ctxFor("bob"))).rejects.toThrow(PolicyError);
+    }
     expect(await stored(inner, "n1")).toMatchObject({ owner: "alice", text: "a1" });
   });
 
