@@ -143,6 +143,25 @@ describe("a field renamed aside, and a new one under its name", () => {
     return (await docs.all().sort("uuid").list()).map(({ label, flag, n }: any) => [label, flag, n]);
   });
 
+  onEveryEngine(engines, "a name that passes to another field takes its declared index along", async (backend) => {
+    const old = await start(backend, "rnm_taken", { active: boolean(), score: float() });
+    await old.docs.create({ uuid: "x", active: true, score: 1.5 });
+    const next = () => ({ enabled: boolean(), active: float({ index: true }) });
+    const { orm } = await start(backend, "rnm_taken", next());
+    const up = (m: MigrationBuilder) => {
+      m.transform("rnm_taken", "double", ["score"]); // a pass over the records, which goes by the columns there are
+      m.renameField("rnm_taken", "active", "enabled", "boolean");
+      m.renameField("rnm_taken", "score", "active", "float");
+      m.addIndex("rnm_taken", { name: "active", fields: ["active"] });
+    };
+    await orm.migrate([{ name: "taken", up, transforms: { double: (row) => ({ ...row, score: Number(row.score) * 2 }) } }]);
+    const reported: string[] = [];
+    const again = new RepositoryManager({ backend: restarted(backend), onProvisionError: (_model, error) => reported.push((error as Error).message) });
+    const docs = again.define({ name: "rnm_taken", properties: next() } as never) as any;
+    await again.ready();
+    return [(await docs.all().list()).map(({ enabled, active }: any) => [enabled, active]), reported];
+  });
+
   onEveryEngine(engines, "a whole history runs on a new store whose models are defined first", async (backend) => {
     const next = { priceCents: integer(), price: decimal({ precision: 10, scale: 2 }), size: text() };
     const { orm, docs } = await start(backend, "rnm_history", next);

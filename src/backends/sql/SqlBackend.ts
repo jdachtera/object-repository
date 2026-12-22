@@ -528,7 +528,9 @@ export class SqlBackend
     const kind = vectors?.has(op.from) ? kinds.get(op.from) : columnKindOf(this.dialect.columnType(op.type));
     const declared = this.fields(op.model).find((field) => field.name === op.to)?.type;
     if (kinds.get(op.from) !== kind) return null;
-    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to) || (declared !== undefined && declared !== op.type)) {
+    // (A text column alone holds values of several types, each in a form of its own.)
+    const otherForm = kind === "text" && declared !== undefined && declared !== op.type;
+    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to) || otherForm) {
       if (!this.ensureSchema || (await this.holdsValues(op.model, op.to))) return null;
       await this.dropColumnOnly(op.model, op.to, ctx);
       present.delete(op.to);
