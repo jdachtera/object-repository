@@ -162,10 +162,10 @@ class SyncBackend implements Backend {
   constructor(options: SyncBackendOptions) {}   // { local, remote, conflict?, nodeId?, fieldLevel?, onRejected? }
   get capabilities() { return this.local.capabilities; }   // reads come from local
 
-  query(plan, ctx) { return this.local.query(plan, ctx); }            // offline-first: read local
-  save(x, ctx)     { this.local.save(x, ctx); this.outbox.enqueue(x); } // optimistic + queue
-  remove(x, ctx)   { this.local.tombstone(x, ctx); this.outbox.enqueue(x); }
-  persist(ctx)     { return this.local.persist(ctx); }                // durable locally + queued
+  query(plan, ctx) { return this.local.query(live(plan), ctx); }      // offline-first: read local, but no tombstones
+  save(x, ctx)     { this.waiting.push(x); }                          // held until persist
+  remove(x, ctx)   { this.waiting.push(tombstone(x)); }
+  persist(ctx)     { return this.storeStamped(this.waiting, ctx); }   // each record and its outbox entry, in one flush
 
   async reconcile(ctx) {                                              // background, not req/resp
     const incoming = await this.remote.pull(this.cursor, ctx);
@@ -179,8 +179,10 @@ class SyncBackend implements Backend {
 - The composite resolves conflicts because it holds both handles.
 - The remote is usually a `SyncTarget` (`pull(since)` / `push(changes)` / `checkpoint`), not a full
   `Backend`.
-- The outbox is kept in the local backend under the reserved `_outbox` model. The pull cursor and the
-  HLC are held in memory by the `SyncBackend`.
+- Writes wait in the `SyncBackend` until `persist`, which stamps each past what is stored and stores it
+  with its outbox entry. The outbox is kept in the local backend under the reserved `_outbox` model, the
+  versions based edits are made from under `_sync_base`, and how far the replica last pulled under
+  `_sync_state`. The pull cursor and the HLC are held in memory.
 
 ### Storage primitives sync needs
 

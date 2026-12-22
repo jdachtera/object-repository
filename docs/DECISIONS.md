@@ -79,7 +79,8 @@ one persist is refused on every engine, the reference included.
   plain fields are kept, so two builds can share a store during a rolling deploy; fields that name a
   store's internals are refused. Fields hidden from the writer are neither required nor defaulted.
 - **Oversized results are refused, not truncated.** `maxRows` (default 10,000) answers
-  `TOO_MANY_ROWS`, because a silently truncated `list()` looks complete. Counts and uuid lists aren't
+  `TOO_MANY_ROWS`, because a silently truncated `list()` looks complete. A client's read that says how
+  many rows it takes, in no order of its own, is asked for again in parts by uuid. Counts and uuid lists aren't
   capped, and `count` is a wire method so counting never moves rows.
 - **Field-level hiding is part of the access policy** (`AccessPolicy.hide`). It applies to reads, the
   change feed, persist results and sync. Filtering or sorting on a hidden field is refused (it would

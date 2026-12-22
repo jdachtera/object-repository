@@ -16,7 +16,8 @@ that covers.
   guides describe (a column per scalar field plus `_extra`, the SQLite layout in [sqlite.md](sqlite.md)).
 - **The wire protocol** between `RemoteBackend` and `BackendAdapter`, and between `SyncBackend` and
   `SyncTargetAdapter`. Within a major version a newer server keeps answering an older client: what it
-  adds is listed in the handshake (`patchMany`, `upsert`), and a client uses only what is listed.
+  adds is listed in the handshake (`patchMany`, `upsert`, `vectorSearch`, `textSearch`; for sync, the
+  `features` each end understands, such as `reset`), and a client uses only what is listed.
 
 ## What is not
 

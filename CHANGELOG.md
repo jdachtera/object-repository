@@ -17,6 +17,29 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   vector, and a `text` index with `portable: true` each record's words, which `nearest` and `search` go
   through on engines without a search of their own. Written with the field they are taken from; a
   migration's `addIndex` fills them for stored records (`fillIndex`).
+- `mergeRanked([textHits, vectorHits], { limit })` merges ranked lists of one repository by reciprocal rank,
+  and `search(query, { fields, index, match: "any" })` finds records holding any word or phrase of the
+  query, best first, for a question typed in full: natively on Postgres, SQLite and Mongo, elsewhere through
+  the word lists or the text, a rare word weighing more than a common one. `textSearch(fields, query, {
+  match: "any" })` is the filter.
+- A `vector()` is a native `vector(n)` column on Postgres where pgvector is there when the column is added,
+  so an exact search compares numbers instead of parsing text (10,000 rows of 1,536 dimensions: 0.09 s
+  instead of 2.8 s). Everything still reads and writes it as the text `[0.1,0.2]`; an existing text column
+  goes on working. In a migration its type is `"vector(1536)"`.
+- `nearest()` through a `RemoteBackend` is one request, and so is `search(query, { index })` where the
+  server's store has a text search: the server searches under the caller's read rules and answers with the
+  hits (wire methods `vectorSearch` and `textSearch`, listed in the handshake). `BackendAdapter`'s `maxScan`
+  bounds what such a search reads there; `ScanLimitError` crosses the wire.
+- `m.fillIndex(model, index)` computes what a `portable` index keeps, after an `sql()` step. `addIndex` with
+  `portable` also creates those fields, so it works with `ensureSchema: false`; there a migration's
+  `addIndex` and `createModel` build text and vector indexes (GIN, HNSW, FTS5) too.
+- Sync's handshake lists the optional parts of the protocol each end understands (`features`), and passes
+  over those it doesn't know, so later versions can add to it.
+- `BackendSyncTarget.compact({ keepRemovalsMs })` drops removals older than that. A client that last pulled
+  before them is told to start over (`SyncPullResult.reset`): it pulls from the beginning and drops what the
+  server no longer has, but none of its unpushed edits. Clients up to 3.0.0-rc.9 don't know the answer and
+  keep such records.
+- `pnpm bench` times `nearest()` and `search()` through an index.
 - `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
   whole table, a read rule still means the portable search.
@@ -196,6 +219,29 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Changed
 
+- A synced replica reads and searches in its local store: filters, sorting, paging, counts, aggregates and
+  windows run in SQL, and `search` and `nearest` use FTS5, Postgres' text search and pgvector where the
+  local store has them.
+- `HooksBackend` and `multiWriteBackend` pass on everything the store can do for a read (aggregates,
+  windows, joins, text and vector search), and `PolicyBackend` runs aggregates and windows in the store with
+  its read filter.
+- `PolicyBackend` judges a removal by the stored record: `write` never receives the bare `{ uuid }`, so a
+  rule on a record's fields works for `remove`, `removeWhere` and cascades. Removing a record that isn't
+  there does nothing. A removal made through the policy reaches the change feed of those who could read the
+  record.
+- A remote read that says how many records it takes (records by uuid, an unsorted slice, the pages of
+  `nearest()` and `copyBackend`) comes in smaller parts where the server's `maxRows` is lower, instead of
+  failing with `TOO_MANY_ROWS`.
+- Two different indexes of one name on a model are refused by `define()`; a store built the first and
+  skipped the other. A vector index declared without a name is called `<field>_<metric>_idx`.
+- A literal array or object `default`, or field of `defineFactory`, is copied for each record.
+- Offline edits of one record are pushed as one change, the latest.
+- Migrations are no longer called experimental: they are covered by [docs/STABILITY.md](docs/STABILITY.md).
+- A page in uuid order under a filter SQL or Mongo can't run (`textSearch`, folded matching) is read in
+  batches until it is full, instead of reading every record for each page. Searches, migration passes and
+  copies page so. A SQL read that is evaluated in memory selects only the columns its filter and result
+  need, and `!=` on a field without a column runs in SQL.
+- New SQL tables have `vector()` columns last, behind `_extra`.
 - A live query filtered across relations follows every hop (`customer.address.country`), and a related
   model wakes it only for a record that matches the filter's part on it before or after the write (or,
   on the way, whose relation changed). Before, it followed one hop and woke on any change to the related
@@ -255,6 +301,46 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Security: `BackendAdapter` and `PolicyBackend` refuse a filter that names another model (a semi-join node
+  sent as such), which let a client probe a model it may not read on SQL stores. A malformed filter is
+  `INVALID_REQUEST`.
+- An array, `embedded()` or custom value edited in place (`tags.push(…)`, `meta.note = …`) was not stored on
+  SQL and Mongo when another field changed in the same save, such as a timestamp.
+- `patchWhere` with a value the store can't compute itself (a `decimal()` or `bigint()` `inc`, a key inside
+  an `embedded()` value, a field with its own schema) lost concurrent increments and let several callers
+  through a guard. It is a compare-and-set now, in one transaction on Postgres and MySQL. Increments of two
+  keys of one embedded value both count, also with `patch`.
+- `create()` over a `SyncBackend` overwrote a record that was there, on the device or on the server. Of two
+  creates of one uuid the first stands now, and any edit beats both.
+- Sync pushes are cut by size too, so records with large fields no longer exceed the server's body limit and
+  hold up the queue. A record too large by itself is named in the error, and the others go through.
+- `based` sync works on a SQLite or Postgres replica: the versions edits are made from were stored under
+  keys these stores cut short or refuse.
+- Plain sync: an edit made after a reload is no longer dropped when a device with a faster clock wrote the
+  record last.
+- Field-level sync: an edit that beats a concurrent removal brings back the same record on every device.
+- Sync: a persist that fails no longer drops changes that were just pulled, and a refused edit no longer
+  takes along earlier or newer edits of the record, or other devices'. Several processes serving sync from
+  one SQLite file deliver each other's changes.
+- What a `beforeSave` hook changes is stored on every save; SQL and Mongo dropped a field only the hook had
+  changed.
+- Mongo: a save of a whole record (a new instance over an existing uuid, a sync, a repeated `copyBackend`)
+  replaces the document, so cleared fields no longer survive it.
+- Mongo: `patch`/`patchWhere` setting a `bigint()`, `decimal()` or ObjectId reference stored it as text,
+  which no filter found and the next `inc` failed on. Values a patch wrote so before still read correctly,
+  and are stored right again by the next patch or save of the field.
+- Mongo: a guard such as `isNull("owner")` beside a condition Mongo can't compute let several callers through.
+- A unique index declared over a field that also has `index: true`, under the field's name, was built
+  without `unique` on SQL and Mongo.
+- While a field is being renamed, `search(…, { index })`, a patch computed from the new name, and a patch or
+  filter of a path inside a renamed embedded value read or wrote only the new name, which older builds don't
+  keep.
+- A migration that adds a text index and then renames a field uses the store's own rename again, instead of
+  copying every record and leaving the old column behind.
+- Behind a `PolicyBackend`, a value whose keys are called `path`, `property` or `field` is no longer taken
+  for a reference to a hidden field.
+- A search on a Postgres client without a pool no longer commits or rolls back a transaction that is open on
+  it, and leaves the connection's settings as they were (`SqlExecutor.runWith`).
 - Field-level sync (`fieldLevel: true`): a save over a record that wasn't read replicates the fields it
   changed; a record removed and created again under its uuid replicates as a new record instead of
   vanishing, without the old one's fields; an edit refused as `VERSION_AHEAD` is queued again at once,

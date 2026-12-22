@@ -103,6 +103,10 @@ cosine, which has no direction. The collection's own order and page don't apply,
 
 Paths 2 and 3 throw `ScanLimitError` (`SCAN_LIMIT`) past `maxScan`.
 
+Over a `RemoteBackend` (after its handshake) the server runs these paths and answers with the hits, under its
+own limit (`maxScan` on `BackendAdapter`); a text search it can't run is done by the client through reads. A
+`SyncBackend` searches its local store.
+
 A condition the store can't run itself, such as `textSearch(…)` or folded matching, is tested here. Path 1 is
 then not available, and paths 2 and 3 read what the other conditions leave: every record once, in pages.
 
@@ -161,7 +165,8 @@ holds the value.
 ### Writes
 
 Every path that writes a source field writes the copy with it, and only then: `save`, `patch`, `patchWhere`,
-`upsert`. A patch that computes the source in the store (`setExpr`), or writes inside it (`"meta.note"` as
+`upsert`. A `HooksBackend` computes the copies again after `beforeSave`, and `copyBackend` from what it writes. A
+patch that computes the source in the store (`setExpr`), or writes inside it (`"meta.note"` as
 part of `meta`), needs the stored value, so it takes the checked read-and-compare path.
 
 A writer that doesn't know the index leaves the copy as it was: an older build during a rolling deploy, a
@@ -247,7 +252,7 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
 - `PolicyBackend` adds the read filter to a text or vector search before the engine runs it.
 - Searching a hidden field, or a text index over one, is refused. A precomputed field is hidden with any
   of its sources, and recomputed by the policy layer when a context that can't see them saves. A patch by
-  such a context clears it instead; the record is then compared in full until its next save.
+  such a context can't touch the hidden field, so its copy stays right.
 - A client's own copy is never trusted: `BackendAdapter` computes the precomputed fields from the server's
   model, also for a client that doesn't declare the index. Sync doesn't send them at all; each replica
   computes its own for what it receives.
@@ -300,4 +305,3 @@ NOT EXISTS vector`; if the server refuses, the model works without it and, unles
 - Cluster numbers next to the compact copy, which would let any engine skip most records through an
   ordinary index. This is the step that takes portable search past a few hundred thousand records.
 - Native search on Mongo (Vector Search), SQLite (sqlite-vec) and D1 (Vectorize).
-- `nearest()` in one request over a remote backend. Today the client pages through the compact copies.

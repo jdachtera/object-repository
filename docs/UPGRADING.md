@@ -44,7 +44,7 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   gone.** Run migrations with `orm.migrate()` / `orm.rollback()` and `Migration` from
   `object-repository/migrations` ([MIGRATIONS.md](MIGRATIONS.md)). The builder has only the portable
   operations: `createModel`, `dropModel`, `addField`, `dropField`, `renameField`, `retypeField`,
-  `copyField`, `addIndex`, `dropIndex`, `transform` and `sql` (2.x's `createTable`, `addColumn`,
+  `copyField`, `addIndex`, `fillIndex`, `dropIndex`, `transform` and `sql` (2.x's `createTable`, `addColumn`,
   `renameColumn`, `alterColumnType`, `createIndex`, … are gone).
 - **`uniqueKeySets()` is gone**; use `uniqueKeySpecs()`, which keeps a partial index's predicate.
 - **Errors:** every library error extends `ObjectRepositoryError` and has a `code`. Match on the code or
@@ -67,16 +67,35 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   `patchWhere`, `upsert` and `create` on `tx.repository(…)`: on the outer repository they are refused.
 - **Migrations:** while `orm.migrate()` or `orm.rollback()` runs, writes through the same manager throw.
   Persist pending writes first.
-- **Patches** are native and atomic on every engine; `patchWhere` returns the number of records
-  changed. `upsert()` seeds a new record with the match's equality fields.
+- **Patches** are atomic on every engine: native where the store can compute them, else written only while
+  the record is as it was read, and tried again. Through `SyncBackend`, `HooksBackend` or a remote backend
+  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed. `upsert()` seeds a new record with the match's equality fields.
 - **Reads** go through to the store on Postgres, MySQL and Mongo (`readThrough: false` turns it off).
 - **`PolicyBackend`** checks the stored row behind each uuid at `persist` (it must be visible to and
-  writable by the context); a refusal drops the batch and surfaces at `persist()`.
+  writable by the context); a refusal drops the batch and surfaces at `persist()`. `write` judges a removal
+  by the stored record alone, never by the bare uuid it was named by.
   `AccessPolicy.hide(model, ctx)` hides fields.
 - **Transports:** change feeds reconnect with backoff (missed changes aren't replayed: refetch in
   `onReconnect`); `WebSocketTransport` pings every 25 s; `HttpTransport` retries reads, never writes. The
   SSE request carries an `x-object-repository-schema` header, so a cross-origin server must list it in
   `Access-Control-Allow-Headers`. Upgrade server and clients together: a 3.0 client needs a 3.0 server.
+
+- **Index names:** two different indexes of one name on a model are refused by `define()`. An index declared
+  under a property's name replaces the property's own `index: true`.
+
+## From a 3.0 release candidate
+
+What an application on 3.0.0-rc.9 meets:
+
+- **A declared `unique` index named like a field that also has `index: true`** was built without `unique` on
+  SQL and Mongo. A new table gets it right. On an existing one, look for duplicates, then drop the plain
+  index in a migration and add it again.
+- **Mongo:** a save of a whole record replaces the document. Fields other programs keep in it, which the
+  repository has not read, are gone then.
+- **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base`
+  changed; both are taken care of when it is opened. A save over a `SyncBackend` reaches the local store when
+  it is persisted (or by the next `reconcile()`), not before. A client on rc.9 doesn't know `reset`: with
+  `compact({ keepRemovalsMs })` it keeps a record whose removal was dropped before it pulled it.
 
 ## SQLite and D1
 

@@ -339,7 +339,8 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
 13. **Renaming an indexed field.** On SQLite, IndexedDB and Mongo an index stays on the old field path
     (on SQL it follows the column). Drop the index before the rename and add it on the new name after. What
     a `portable` index kept of the old field stays under the old name: drop it too
-    (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`).
+    (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`). While the window is open,
+    `search(…, { index })` leaves a text index over the renamed field out and reads the records instead.
 14. **Live edits during a record pass.** A `transform`, or another step a store runs record by record, reads a
     page and writes it back. An edit made between the two can be lost, and a record removed between them
     comes back. (`fillIndex` and the steps SQL runs as one statement are safe.) Where the application can't

@@ -135,6 +135,8 @@ await comments.all().filter(eq("uuid", rootId)).recurse({ uuid: "parent" });   /
 await posts.all().search('creme -"no bread"', { fields: { title: 3, body: 1 }, limit: 20 }); // folded, ranked
 await posts.all().search("running", { fields: ["title", "body"], index: "posts_text" });    // tsvector / $text
 await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 });  // see below
+mergeRanked([await chunks.all().search(question, { fields: ["content"], index: "content_text", match: "any" }),
+  await chunks.all().nearest("embedding", queryVector)], { limit: 10 });                     // text and vectors, by rank
 
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
@@ -158,11 +160,11 @@ same way. For what the builder can't express, `orm.raw()` runs `{ sql, params }`
 `{ collection, pipeline }` (Mongo) through the ORM's own connection. The full surface is in
 [docs/QUERY_SURFACE.md](docs/QUERY_SURFACE.md).
 
-A conditional `patch(id, spec, { where })` is atomic on every built-in store with a native
-`patchMany` (one statement on SQLite and Mongo, locked rows on Postgres/MySQL, one transaction on
-IndexedDB and in memory) when each computed op's result is provably valid for its field's type.
-Other computed writes are read, checked and written back, which is correct but not atomic against
-another writer.
+A `patch`, with or without `{ where }`, is atomic on every built-in store: one statement on SQLite and
+Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in memory. What the store can't
+compute itself is computed here and written only while the record is still as it was read, else tried
+again. Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
+and a save.
 
 ### Typed `where`
 
@@ -329,7 +331,8 @@ counters.queueCreate({ uuid: "c2" });  // batched with other writes until persis
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
 `MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
 `model` and `fields` name the index (`["uuid"]` for the primary key), the driver's error is its `cause` —
-exported from the core entry.
+exported from the core entry. Over a `SyncBackend`, the first of two creates of one uuid stands on every
+device, and any edit beats both.
 
 SQLite and D1 store a column per scalar field, as Postgres and MySQL do ([docs/sqlite.md](docs/sqlite.md)).
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your

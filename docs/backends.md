@@ -174,7 +174,8 @@ raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add
 ## Over the network, and around any backend
 
 - `RemoteBackend` runs the same API over HTTP or a WebSocket against a server's `BackendAdapter`
-  ([deployment.md](deployment.md)). `SyncBackend` keeps an offline replica ([sync.md](sync.md)).
+  ([deployment.md](deployment.md)). `SyncBackend` keeps an offline replica ([sync.md](sync.md)): filters,
+  sorting, paging, counts, aggregates and searches run in its local store.
 - Decorators wrap any backend and keep its push-down (aggregates, windows, joins, text and vector search):
   - `PolicyBackend` for access rules. A join, a semi-join or a recursion reads each model under its own
     rules, so those run as separate reads;
