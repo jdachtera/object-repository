@@ -3154,7 +3154,16 @@ export class SqlBackend
     // full unique index that refuses the rows it leaves out.
     const where = partialIndexWhere(model, index, this.dialect, types);
     const keyed = where !== undefined && !(await this.nativePartialIndexes());
-    return (name) => this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed);
+    // MySQL keys a column of text on a prefix, which it refuses on one a migration has yet to make text: that is keyed as
+    // it is, and again with the change of its type (`keepingIndexes`).
+    const keyTypes = new Map(types);
+    if (this.dialect.name === "mysql") {
+      for (const [name, column] of this.engineColumns.get(model) ?? []) {
+        const kind = columnKindOf(engineTypeName(column));
+        if (kind !== "text" && MYSQL_PREFIXED_TYPES.has(types.get(name) ?? "")) keyTypes.set(name, kind);
+      }
+    }
+    return (name) => this.dialect.createIndex(model, name, keys, !!index.unique, keyTypes, where, keyed);
   }
 
   /**
