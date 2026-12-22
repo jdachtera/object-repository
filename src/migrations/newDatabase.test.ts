@@ -110,6 +110,14 @@ describe("a new database whose models are defined before the migrations run", ()
     expect(await columns(backend)).toEqual(["email", "handle", "n"]);
   });
 
+  onEveryEngine(engines, "a migration that drops an index is through before the models are defined, too", async (backend) => {
+    const orm = new RepositoryManager({ backend: restarted(backend) });
+    await orm.migrate([{ name: "0001_drop", up: (m) => m.dropIndex(MODEL, "words") }]); // one that an earlier build declared
+    const { users } = await start(backend, { n: integer() });
+    await users.create({ uuid: "a", n: 1 });
+    return (await users.all().list()).length;
+  });
+
   onEveryEngine(engines, "a field renamed to the name of one just dropped is read under it, by the process that migrated too", async (backend) => {
     const old = await start(backend, { size: text(), n: integer() });
     await old.users.create({ uuid: "a", size: "large", n: 5 });
