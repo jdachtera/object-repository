@@ -19,7 +19,7 @@ import { array, date, embedded, float, integer, text, vector } from "../properti
 import { and, eq, gt, or } from "../expressions/index.js";
 import { ObjectRepositoryError } from "../core/errors.js";
 import { SYSTEM_CONTEXT, type Context, type JsonObject } from "../core/types.js";
-import type { Backend } from "../core/Backend.js";
+import { isVectorSearching, type Backend } from "../core/Backend.js";
 import type { ExpressionNode } from "../core/QueryPlan.js";
 
 const RUNS = Number(process.env.PROPERTY_RUNS ?? 60);
@@ -400,6 +400,9 @@ const run = async (store: Backend) => {
   const before = await all();
   const reply = async (model: string, sent: Request, direct: boolean): Promise<string> => {
     const named = JSON.parse(JSON.stringify(sent).replaceAll(MODEL, model)) as Request;
+    // An approximate index (pgvector's) answers by a graph of all the vectors there ever were, not twice alike.
+    const search = named.params.search as { exact?: unknown } | null | undefined;
+    if (isVectorSearching(store) && typeof search === "object" && search?.exact === false) search.exact = true;
     let answer: unknown;
     try {
       answer = direct ? await straight(secured, named) : await adapter.handle(named as never, guest);

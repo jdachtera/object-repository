@@ -343,7 +343,7 @@ interface MigrationTargeting
   migrationTarget() => Backend<JsonObject>
 type Model<R> = R extends Repository<infer P> ? InferModel<P> : never
 interface MultiPatchingBackend
-  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
+  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: string[] | undefined) => Promise<number>
 interface NearestOptions
   limit?: number | undefined
   metric?: VectorMetric | undefined
@@ -401,7 +401,7 @@ interface Paging
   start: number
   end?: number | undefined
 class PatchContentionError
-  new(model: string, attempts: number, write?: "patch" | "removal") => PatchContentionError
+  new(model: string, attempts: number, write?: "patch" | "removal" | "rewrite", unmatched?: boolean) => PatchContentionError
   readonly model: string
   readonly attempts: number
   readonly code: string
@@ -502,6 +502,7 @@ interface Queryable<T>
   runRecurse?: ((plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: T; depth: number; }[] | null>) | undefined
   renaming?: ((paths: readonly string[]) => Promise<boolean>) | undefined
   runTextSearch?: ((plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined, search?: TextSearchOptions | undefined) => Promise<{ record: T; score: number; }[] | null>) | undefined
+  runWordSearch?: ((plan: QueryPlan, search: WordSearch, options?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[]>) | undefined
   runNearest?: ((plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[]>) | undefined
   readonly indexes?: readonly IndexSpec[] | undefined
   encodeKey(property: string, value: unknown) => JsonValue
@@ -602,6 +603,7 @@ class Repository<P extends PropertyMap>
   create(data?: Partial<InferModel<P>>, options?: { onConflict?: InsertMode; }) => Promise<{ inserted: boolean; instance: InferModel<P>; }>
   queueCreate(data?: Partial<InferModel<P>>, options?: { onConflict?: InsertMode; }) => InferModel<P>
   persist() => Promise<Repository<P>>
+  persistWith(queue: () => void) => Promise<PersistResult>
   patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression; returning?: false; }) => Promise<InferModel<P> | null>
   patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options: { where?: Expression; returning: true; }) => Promise<{ before: Snapshot<P>; after: Snapshot<P>; } | null>
   removeWhere(filter: Expression, options?: { hard?: boolean | undefined; } | undefined) => Promise<number>
@@ -616,6 +618,7 @@ class Repository<P extends PropertyMap>
   encodeKey(property: string, value: unknown) => JsonValue
   renaming(paths: readonly string[]) => Promise<boolean>
   runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined, search?: TextSearchOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[] | null>
+  runWordSearch(plan: QueryPlan, search: WordSearch, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[]>
   runNearest(plan: QueryPlan, property: string, query: readonly number[], options: NearestOptions, read?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[]>
   runJoin(plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }, unknown][] | null>
   runRecurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; depth: number; }[] | null>
@@ -653,6 +656,8 @@ interface RepositoryManagerOptions
   readThrough?: boolean | undefined
 interface RewritingBackend
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, ctx: Context) => void
+  readonly rewritesPerPersist?: number | undefined
+  readonly rewritesApart?: boolean | undefined
 type Rewritten = { save: JsonObject; dirty?: readonly string[]; } | { remove: true; } | null
 const SEQUENCE_MODEL: "_object_repository_sequences"
 const SOFT_DELETE_FIELD: "deletedAt"
@@ -777,6 +782,8 @@ interface SyncPullResult
   cursor: string
   hasMore?: boolean | undefined
   reset?: boolean | undefined
+interface SyncPushOptions
+  part?: boolean | undefined
 interface SyncPushResult
   acknowledged: string[]
   conflicts: SyncChange[]
@@ -790,7 +797,8 @@ interface SyncRejection
   current?: SyncChange | null | undefined
 interface SyncTarget<_T = JsonObject>
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
-  push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
+  push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions | undefined) => Promise<SyncPushResult>
+  atomic?: ((ctx: Context) => boolean) | undefined
   handshake?: ((client: SyncHandshake, ctx: Context) => Promise<SchemaCompatibility & { features?: readonly string[] | undefined; }>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   standing?: ((records: readonly Pick<SyncChange, "uuid" | "model">[], ctx: Context) => Promise<SyncChange[]>) | undefined
@@ -934,6 +942,11 @@ interface WireResponse
   result?: unknown
   error?: WireError | undefined
 type WireUnsubscribe = () => void
+interface WordSearch
+  fields: TextFields
+  query: TextQuery
+  limit?: number | undefined
+  match?: "all" | "any" | undefined
 const add: (...inputs: ValueInput[]) => ValueExpr
 const all: () => Expression
 const allOf: (...conditions: ValueInput[]) => ValueExpr
@@ -1156,6 +1169,8 @@ class D1Backend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -1175,6 +1190,7 @@ class D1Backend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1203,6 +1219,8 @@ class SQLiteBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -1222,6 +1240,7 @@ class SQLiteBackend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1264,6 +1283,9 @@ const sqliteLibraryModels: Readonly<Record<string, ModelLayout>>
 ## `./sql`
 
 ```ts
+interface AskedTerm
+  text: string
+  words: readonly string[]
 interface ResilienceOptions
   retries?: number | undefined
   timeoutMs?: number | undefined
@@ -1287,6 +1309,8 @@ class SqlBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -1306,6 +1330,7 @@ class SqlBackend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1339,9 +1364,9 @@ interface SqlDialect
   caseFold?: ((operand: string, upper: boolean, text: boolean) => string | null) | undefined
   stringFn?: ((fn: "length" | "substr" | "replaceAll" | "md5", operand: string, args: readonly JsonValue[]) => { sql: string; params: JsonValue[]; } | null) | undefined
   related?: ((node: { type: "related"; model: string; local: string; remote: string; where: ExpressionNode; }) => { sql: string; params: JsonValue[]; } | null) | undefined
-  fullText?: { index(model: string, name: string, columns: readonly string[], config: string): string; match(columns: readonly string[], config: string, query?: string | undefined): string; rank(columns: readonly string[], config: string, query?: string | undefined): string; anyQuery?(config: string, included: number, excluded: number): string; } | undefined
+  fullText?: { index(model: string, name: string, columns: readonly string[], config: string): string; match(columns: readonly string[], config: string, query?: string | undefined): string; rank(columns: readonly string[], config: string, query?: string | undefined): string; parsed?: { query(config: string): string; value(include: readonly AskedTerm[], exclude: readonly AskedTerm[], any: boolean): string | null; hasWords(query: string): string; } | undefined; } | undefined
   vector?: { columnType(schema: string, dimensions: number): string; distance(schema: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string; norm(schema: string, column: string, dimensions: number): string; index(schema: string, model: string, name: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string; } | undefined
-  json?: { has(column: string, path: readonly string[]): string; size(column: string, length: number): string; contains(column: string, value: JsonValue): { sql: string; params: JsonValue[]; }; } | undefined
+  json?: { has(column: string, path: readonly string[]): string; size(column: string, length: number): string; contains(column: string, value: JsonValue): { sql: string; params: JsonValue[]; }; containsAny?(column: string, texts: readonly string[]): { sql: string; params: JsonValue[]; }; } | undefined
   bitwise?: boolean | undefined
   likeMatch(column: string) => string
   textMatch?: ((column: string, value: string, mode: "prefix" | "suffix" | "substring", caseInsensitive: boolean) => { sql: string; params: string[]; }) | undefined
@@ -1409,6 +1434,8 @@ class PostgresBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -1428,6 +1455,7 @@ class PostgresBackend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1450,6 +1478,8 @@ class MySqlBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -1469,6 +1499,7 @@ class MySqlBackend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1492,6 +1523,7 @@ class MongoBackend
   new(database: MongoDatabase, identity?: MongoIdentity, options?: MongoBackendOptions) => MongoBackend
   readonly capabilities: Capabilities
   registeredIndexes(model: string) => IndexSpec[] | undefined
+  registeredFields(model: string) => FieldSpec[]
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
@@ -1505,6 +1537,7 @@ class MongoBackend
   upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context) => Promise<void>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  readonly rewritesApart: true
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   discardPending() => void
   takePending() => PendingQueue
@@ -1651,7 +1684,7 @@ class PolicyBackend
   readonly migrationApplied?: ((ops: MigrationOp[], ctx: Context) => Promise<void>) | undefined
   readonly resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
   readonly vectorSearch?: ((plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
-  readonly patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>) | undefined
+  readonly patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: string[] | undefined) => Promise<number>) | undefined
   readonly patch?: ((model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>) | undefined
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   hiddenFields(model: string, ctx: Context) => ReadonlySet<string> | null
@@ -1696,7 +1729,7 @@ class BackendJournal
   remove(name: string, phase: Phase) => Promise<void>
   readSchemaState() => Promise<SchemaState | null>
   writeSchemaState(state: SchemaState) => Promise<void>
-type ContractAction = "none" | "deferred" | "releasable" | "run"
+type ContractAction = "none" | "deferred" | "releasable" | "run" | "settled"
 interface DeferredContract
   migration: string
   gate: number
@@ -1722,7 +1755,19 @@ interface ExecuteOptions
   registered?: Set<string> | undefined
   typesAfter?: ReadonlyMap<string, string> | undefined
   indexesNow?: readonly IndexSpec[] | undefined
-  addedLater?: ReadonlySet<string> | undefined
+class IndexConflictError
+  new(model: string, index: string, difference: string) => IndexConflictError
+  readonly model: string
+  readonly index: string
+  readonly difference: string
+  readonly code: string
+  name: string
+  message: string
+  stack?: string | undefined
+  cause?: unknown
+  static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
+  static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
+  static stackTraceLimit: number
 type IndexInput = Omit<IndexSpec, "fields"> & { fields: Array<string | IndexField>; }
 interface JournalRow
   name: string
@@ -1751,6 +1796,7 @@ interface MigrateOptions
   onProgress?: ((progress: MigrationProgress) => void) | undefined
   models?: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[]; }> | undefined
   minSupportedSchemaVersion?: number | undefined
+  settleContracts?: readonly string[] | undefined
   interruptedPage?: "reapply" | "skip" | undefined
 interface Migration
   name: string
@@ -1773,7 +1819,7 @@ interface MigrationBlocker
   code: MigrationBlockerCode
   migration?: string | undefined
   message: string
-type MigrationBlockerCode = "STILL_DECLARED" | "CHECKSUM_DRIFT" | "VERSION_REGRESSION" | "SCHEMA_UNKNOWN" | "NARROWING_RETYPE" | "PHASE_REORDER" | "INVALID_SCHEMA_VERSION" | "JOURNAL_INCONSISTENT" | "UNRECOVERABLE_CONTRACT" | "ROLLBACK_REFUSED" | "ROLLBACK_INTERRUPTED"
+type MigrationBlockerCode = "STILL_DECLARED" | "CHECKSUM_DRIFT" | "VERSION_REGRESSION" | "SCHEMA_UNKNOWN" | "NARROWING_RETYPE" | "PHASE_REORDER" | "CONTRACT_OVERTAKEN" | "INVALID_SCHEMA_VERSION" | "JOURNAL_INCONSISTENT" | "UNRECOVERABLE_CONTRACT" | "ROLLBACK_REFUSED" | "ROLLBACK_INTERRUPTED"
 interface MigrationBuilder
   createModel(model: string, fields: FieldSpec[], indexes?: IndexInput[] | undefined) => void
   dropModel(model: string) => void
@@ -1798,6 +1844,7 @@ interface MigrationDecision
   outstanding: DeferredContract | null
   expandResume: ResumePoint | null
   contractResume: ResumePoint | null
+  overtaken: string | null
   later: { expand: MigrationOp[]; contract: MigrationOp[]; }
 class MigrationInterruptedError
   new(migration: string, op: MigrationOp, after: string | null, through: string) => MigrationInterruptedError
@@ -1850,6 +1897,7 @@ interface MigrationPlan
   steps: PlanStep[]
   deferred: DeferredContract[]
   releasable: DeferredContract[]
+  settled?: DeferredContract[] | undefined
   warnings: MigrationWarning[]
   blockers: MigrationBlocker[]
 interface MigrationProgress
@@ -1864,11 +1912,12 @@ interface MigrationReport
   contracted: string[]
   deferred: DeferredContract[]
   releasable: DeferredContract[]
+  settled?: DeferredContract[] | undefined
 interface MigrationWarning
   code: MigrationWarningCode
   migration?: string | undefined
   message: string
-type MigrationWarningCode = "COMPAT_WINDOW_OPEN" | "LEGACY_COLUMN_AUTHORITATIVE" | "RAW_SQL_NOT_PORTABLE" | "DEFERRED_CONTRACT_AGING" | "SCHEMA_STILL_DECLARED"
+type MigrationWarningCode = "CONTRACT_OVERTAKEN" | "COMPAT_WINDOW_OPEN" | "LEGACY_COLUMN_AUTHORITATIVE" | "RAW_SQL_NOT_PORTABLE" | "DEFERRED_CONTRACT_AGING" | "SCHEMA_STILL_DECLARED"
 class OpRecorder
   new() => OpRecorder
   readonly ops: MigrationOp[]
@@ -1918,6 +1967,7 @@ interface RunnerOptions
   onProgress?: ((progress: MigrationProgress) => void) | undefined
   models?: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[]; }> | undefined
   minSupportedSchemaVersion?: number | undefined
+  settleContracts?: readonly string[] | undefined
   interruptedPage?: "reapply" | "skip" | undefined
 const SCHEMA_STATE_ID: "__schema__"
 const SCHEMA_STATE_MODEL: "_object_repository_schema_state"
@@ -1954,7 +2004,7 @@ function assertNoNarrowingRetype(migration: string, ops: MigrationOp[]) => void
 function classify(op: MigrationOp) => Phase
 function coerce(value: JsonValue, to: StoredType, from?: StoredType | undefined) => JsonValue
 function downOps(migration: Migration) => Promise<MigrationOp[]>
-function evaluateMigrations(migrations: Migration[], rows: Map<string, JournalRow>, minSupported: number, applyContracts: boolean, layouts?: Layouts, columnar?: boolean) => Promise<Evaluation>
+function evaluateMigrations(migrations: Migration[], rows: Map<string, JournalRow>, minSupported: number, applyContracts: boolean, layouts?: Layouts, columnar?: boolean, options?: EvaluateOptions) => Promise<Evaluation>
 const everything: () => ExpressionNode
 function formatPlan(plan: MigrationPlan) => string
 function gateOpen(migration: Partial<Migration>, minSupported: number) => boolean
@@ -1979,6 +2029,7 @@ class BackendSyncTarget
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
   standing(records: readonly Pick<SyncChange, "uuid" | "model">[], _ctx: Context) => Promise<SyncChange[]>
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
+  atomic(ctx: Context) => boolean
   push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
   history(model: string, uuid: string, options?: { limit?: number | undefined; before?: number | undefined; }) => Promise<(SyncChange & { seq: number; })[]>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
@@ -2012,7 +2063,7 @@ class InMemorySyncTarget
 class RemoteSyncTarget
   new(transport: Transport) => RemoteSyncTarget
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
-  push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
+  push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions | undefined) => Promise<SyncPushResult>
   handshake(client: SyncHandshake, ctx: Context) => Promise<SchemaCompatibility & { features?: readonly string[] | undefined; }>
   subscribe(listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void
 class SyncBackend
@@ -2044,12 +2095,13 @@ interface SyncBackendOptions
   remote: SyncTarget<JsonObject>
   nodeId?: string | undefined
   conflict?: ConflictPolicy | undefined
-  onRejected?: ((rejection: SyncRejection) => void) | undefined
+  onRejected?: ((rejection: SyncRejectedChange) => void) | undefined
   fieldLevel?: boolean | undefined
   schema?: SchemaAdvertisement | undefined
   based?: boolean | undefined
   onConflict?: ((conflict: SyncConflict) => void | Promise<void>) | undefined
   onUniqueConflict?: ((conflict: SyncUniqueConflict) => void | Promise<void>) | undefined
+  requestTimeoutMs?: number | undefined
 interface SyncConflict
   model: string
   uuid: string
@@ -2062,6 +2114,13 @@ interface SyncMergeInput
   base: JsonObject | null
   ours: SyncChange
   theirs: SyncChange
+interface SyncRejectedChange
+  local: JsonObject | null
+  model: string
+  uuid: string
+  code: string
+  message: string
+  current?: SyncChange | null | undefined
 class SyncSchemaError
   new(code: SchemaRefusalCode, message: string) => SyncSchemaError
   readonly code: SchemaRefusalCode
@@ -2150,7 +2209,7 @@ class RemoteBackend
   new(transport: Transport, capabilities: Capabilities) => RemoteBackend
   readonly capabilities: Capabilities
   handshake(fingerprint: string, ctx: Context, schema?: SchemaVersioning | undefined) => Promise<void>
-  patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>) | undefined
+  patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: string[] | undefined) => Promise<number>) | undefined
   patch?: ((model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>) | undefined
   upsert?: ((model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context) => Promise<void>) | undefined
   textSearch?: ((plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
@@ -2702,7 +2761,7 @@ interface MigrationTargeting
   migrationTarget() => Backend<JsonObject>
 type Model<R> = R extends Repository<infer P> ? InferModel<P> : never
 interface MultiPatchingBackend
-  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
+  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: string[] | undefined) => Promise<number>
 interface NearestOptions
   limit?: number | undefined
   metric?: VectorMetric | undefined
@@ -2760,7 +2819,7 @@ interface Paging
   start: number
   end?: number | undefined
 class PatchContentionError
-  new(model: string, attempts: number, write?: "patch" | "removal") => PatchContentionError
+  new(model: string, attempts: number, write?: "patch" | "removal" | "rewrite", unmatched?: boolean) => PatchContentionError
   readonly model: string
   readonly attempts: number
   readonly code: string
@@ -2861,6 +2920,7 @@ interface Queryable<T>
   runRecurse?: ((plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: T; depth: number; }[] | null>) | undefined
   renaming?: ((paths: readonly string[]) => Promise<boolean>) | undefined
   runTextSearch?: ((plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined, search?: TextSearchOptions | undefined) => Promise<{ record: T; score: number; }[] | null>) | undefined
+  runWordSearch?: ((plan: QueryPlan, search: WordSearch, options?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[]>) | undefined
   runNearest?: ((plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions | undefined) => Promise<{ record: T; score: number; }[]>) | undefined
   readonly indexes?: readonly IndexSpec[] | undefined
   encodeKey(property: string, value: unknown) => JsonValue
@@ -2961,6 +3021,7 @@ class Repository<P extends PropertyMap>
   create(data?: Partial<InferModel<P>>, options?: { onConflict?: InsertMode; }) => Promise<{ inserted: boolean; instance: InferModel<P>; }>
   queueCreate(data?: Partial<InferModel<P>>, options?: { onConflict?: InsertMode; }) => InferModel<P>
   persist() => Promise<Repository<P>>
+  persistWith(queue: () => void) => Promise<PersistResult>
   patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression; returning?: false; }) => Promise<InferModel<P> | null>
   patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options: { where?: Expression; returning: true; }) => Promise<{ before: Snapshot<P>; after: Snapshot<P>; } | null>
   removeWhere(filter: Expression, options?: { hard?: boolean | undefined; } | undefined) => Promise<number>
@@ -2975,6 +3036,7 @@ class Repository<P extends PropertyMap>
   encodeKey(property: string, value: unknown) => JsonValue
   renaming(paths: readonly string[]) => Promise<boolean>
   runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions | undefined, search?: TextSearchOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[] | null>
+  runWordSearch(plan: QueryPlan, search: WordSearch, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[]>
   runNearest(plan: QueryPlan, property: string, query: readonly number[], options: NearestOptions, read?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; score: number; }[]>
   runJoin(plan: QueryPlan, other: unknown, otherPlan: QueryPlan, on: { local: string; remote: string; }, left: boolean, options?: ReadOptions | undefined, otherOptions?: ReadOptions | undefined) => Promise<[{ [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }, unknown][] | null>
   runRecurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, options?: ReadOptions | undefined) => Promise<{ record: { [K in keyof ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })]: ({ [K in keyof P]: P[K] extends ComputedProperty<infer R> ? R : P[K] extends ScalarProperty<infer R, any> ? R : P[K] extends RelationToOneProperty<infer M> ? M | null : P[K] extends RelationToManyProperty<infer M> ? M[] : never; } & { uuid: string; })[K]; }; depth: number; }[] | null>
@@ -3012,6 +3074,8 @@ interface RepositoryManagerOptions
   readThrough?: boolean | undefined
 interface RewritingBackend
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, ctx: Context) => void
+  readonly rewritesPerPersist?: number | undefined
+  readonly rewritesApart?: boolean | undefined
 type Rewritten = { save: JsonObject; dirty?: readonly string[]; } | { remove: true; } | null
 const SEQUENCE_MODEL: "_object_repository_sequences"
 const SOFT_DELETE_FIELD: "deletedAt"
@@ -3024,6 +3088,8 @@ class SQLiteBackend
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   lowerMigrationOp(op: MigrationOp, ctx: Context) => Promise<{ rows: number; } | null>
   lowerMigrationOpRecorded(op: MigrationOp, ctx: Context, record: (tx: Backend<JsonObject>) => Promise<void>) => Promise<{ rows: number; } | null>
+  clearForField(op: { kind: "addField"; model: string; field: string; type: StoredType; fill?: JsonValue | undefined; }, declared: string | undefined, ctx: Context) => Promise<void>
+  exactColumnType(model: string, field: string) => Promise<StoredType | undefined>
   hasModel(model: string) => Promise<boolean>
   liveFieldSpecs(model: string) => Promise<FieldSpec[]>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
@@ -3043,6 +3109,7 @@ class SQLiteBackend
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
   remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
+  rewritesPerPersist: number | undefined
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -3179,6 +3246,8 @@ interface SyncPullResult
   cursor: string
   hasMore?: boolean | undefined
   reset?: boolean | undefined
+interface SyncPushOptions
+  part?: boolean | undefined
 interface SyncPushResult
   acknowledged: string[]
   conflicts: SyncChange[]
@@ -3192,7 +3261,8 @@ interface SyncRejection
   current?: SyncChange | null | undefined
 interface SyncTarget<_T = JsonObject>
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
-  push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
+  push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions | undefined) => Promise<SyncPushResult>
+  atomic?: ((ctx: Context) => boolean) | undefined
   handshake?: ((client: SyncHandshake, ctx: Context) => Promise<SchemaCompatibility & { features?: readonly string[] | undefined; }>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
   standing?: ((records: readonly Pick<SyncChange, "uuid" | "model">[], ctx: Context) => Promise<SyncChange[]>) | undefined
@@ -3320,6 +3390,11 @@ interface WireResponse
   result?: unknown
   error?: WireError | undefined
 type WireUnsubscribe = () => void
+interface WordSearch
+  fields: TextFields
+  query: TextQuery
+  limit?: number | undefined
+  match?: "all" | "any" | undefined
 const add: (...inputs: ValueInput[]) => ValueExpr
 const all: () => Expression
 const allOf: (...conditions: ValueInput[]) => ValueExpr
