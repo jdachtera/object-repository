@@ -43,6 +43,7 @@ import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateR
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { IndexConflictError, MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -327,6 +328,13 @@ const NON_NULL_TYPES = ["double", "string", "object", "array", "binData", "objec
 
 /** How many keys one `$in` holds when `patchMany` updates and reads back the documents it matched. */
 const KEY_CHUNK = 10_000;
+
+/**
+ * `items` in the runs whose keys one `$in` holds: `KEY_CHUNK` at most, and well inside the 16 MB of a Mongo
+ * command, two such lists too.
+ */
+const keyChunks = <T,>(items: readonly T[], keyOf: (item: T) => unknown = (item) => item): T[][] =>
+  batches(items, KEY_CHUNK, 6_000_000, (item) => bytesOf(keyOf(item)));
 
 /**
  * The top-level field where the backend keeps, for each field a TTL index is declared over, a BSON date
@@ -1221,8 +1229,7 @@ export class MongoBackend
       .toArray();
     // Read under the filter again: a document may have been changed out of it since.
     const docs = new Map<string, Record<string, unknown>>();
-    for (let i = 0; i < hits.length; i += KEY_CHUNK) {
-      const ids = hits.slice(i, i + KEY_CHUNK).map((hit) => hit._id);
+    for (const ids of keyChunks(hits.map((hit) => hit._id))) {
       for (const doc of await collection.find({ $and: [filter, { _id: { $in: ids } }] }).toArray()) docs.set(String(doc._id), doc);
     }
     return hits.flatMap(({ _id, score }) => {
@@ -1467,8 +1474,8 @@ export class MongoBackend
       ? (await this.inMemory(matching, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
       : (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
-    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
-      const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
+    for (const chunk of keyChunks(keys)) {
+      const byKey = { [field]: { $in: chunk } };
       matched += matchedCount(
         await collection.updateMany({ $and: [filter, byKey] }, update).catch((error: unknown) => {
           throw this.uniqueViolation(error) ?? error;
@@ -1593,6 +1600,7 @@ export class MongoBackend
 
       const freed = new Set(changes.map((c) => String(c.record.uuid)));
       for (const change of removed) if (change.model === model) freed.add(String(change.record.uuid));
+      const whole = keyChunks([...freed]).length <= 1;
       const identity = this.identityFor(model);
       const idField = identity.field;
       const filterField = (f: string) => (f === "uuid" ? idField : f);
@@ -1608,14 +1616,23 @@ export class MongoBackend
           .map((c) => fields.map((f) => uniqueKeyValue(c.record, f)));
         if (tuples.length === 0) continue;
 
-        const keyPredicate: MongoFilter =
+        const keyPredicate = (tuples: readonly unknown[][]): MongoFilter =>
           fields.length === 1
             ? { [filterField(fields[0]!)]: { $in: tuples.map((t) => encodeVal(fields[0]!, t[0])) } }
             : { $or: tuples.map((t) => Object.fromEntries(fields.map((f, i) => [filterField(f), encodeVal(f, t[i])]))) };
         const notFreed: MongoFilter = { [idField]: { $nin: [...freed].map((u) => identity.encode(u)) } };
         const scope: MongoFilter[] = spec.where ? [this.filter(model, spec.where)] : [];
-        const found = await collection.find({ $and: [notFreed, keyPredicate, ...scope] }, { limit: 1 }).toArray();
-        if (found.length > 0) throw new UniqueConstraintError(model, fields);
+        for (const chunk of keyChunks(tuples)) {
+          // A batch whose own ids fill no more than one command leaves them to the server; of a larger one, what is
+          // found is sorted out here.
+          const found = await collection
+            .find(
+              { $and: [...(whole ? [notFreed] : []), keyPredicate(chunk), ...scope] },
+              whole ? { limit: 1 } : { projection: { [idField]: 1 } }
+            )
+            .toArray();
+          if (found.some((doc) => !freed.has(identity.decode(doc[idField])))) throw new UniqueConstraintError(model, fields);
+        }
       }
     }
   }
@@ -2077,8 +2094,7 @@ export class MongoBackend
     for (const [filter, changes] of groups) {
       const { model } = changes[0]!;
       const identity = this.identityFor(model);
-      for (let i = 0; i < changes.length; i += KEY_CHUNK) {
-        const chunk = changes.slice(i, i + KEY_CHUNK);
+      for (const chunk of keyChunks(changes, (change) => change.record.uuid)) {
         const keys = { [identity.field]: { $in: chunk.map((change) => identity.encode(String(change.record.uuid))) } };
         const docs = await this.db.collection(model).find({ $and: [keys, filter] }, { projection: { [identity.field]: 1 }, ...(session ? { session } : {}) }).toArray();
         const ids = new Set(docs.map((doc) => identity.decode(doc[identity.field])));
@@ -2113,8 +2129,8 @@ export class MongoBackend
     const identity = this.identityFor(model);
     const keys = [...ids].map((id) => identity.encode(id));
     const found = new Map<string, Record<string, unknown>>();
-    for (let i = 0; i < keys.length; i += KEY_CHUNK) {
-      const docs = await this.db.collection(model).find({ [identity.field]: { $in: keys.slice(i, i + KEY_CHUNK) } }, session && { session }).toArray();
+    for (const chunk of keyChunks(keys)) {
+      const docs = await this.db.collection(model).find({ [identity.field]: { $in: chunk } }, session && { session }).toArray();
       for (const doc of docs) found.set(identity.decode(doc[identity.field]), doc);
     }
     return found;

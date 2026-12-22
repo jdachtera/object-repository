@@ -53,6 +53,7 @@ import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregate
 import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import { batches, lengthOf } from "../util/batches.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
@@ -132,6 +133,15 @@ export interface SqlRawQuery {
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
 const MAX_BATCH_ROWS = 500;
 
+/**
+ * And how much text it carries, in characters: MySQL refuses a statement over `max_allowed_packet`, 64 MB by
+ * default and less on some services, and a character takes up to 3 bytes there.
+ */
+const MAX_BATCH_LENGTH = 4_000_000;
+
+/** The most parameters Postgres's protocol counts for a statement (16 bits). */
+const PG_MAX_PARAMS = 65_535;
+
 /** Do two declared field sets describe the same columns? */
 function sameFields(a: FieldSpec[], b: FieldSpec[]): boolean {
   if (a.length !== b.length) return false;
@@ -201,8 +211,8 @@ export interface SqlBackendOptions {
    */
   ensureSchema?: boolean;
   /**
-   * The most parameters one statement may bind (default: no limit beyond the batch size). A multi-row
-   * write or delete is split to stay within it: SQLite's limit is 32,766, D1's 100.
+   * The most parameters one statement may bind (default: 65,535 on Postgres, elsewhere no limit beyond the
+   * batch size). A multi-row write or delete is split to stay within it: SQLite's limit is 32,766, D1's 100.
    */
   maxParams?: number;
   /** Capabilities that differ from a database server's (an embedded engine's `sharedStore: false`). */
@@ -300,7 +310,7 @@ export class SqlBackend
     this.uniquePreCheck = options.uniquePreCheck ?? false;
     this.ensureSchema = options.ensureSchema ?? true;
     this.convertBlobTables = options.convertBlobTables ?? false;
-    this.maxParams = options.maxParams ?? Number.POSITIVE_INFINITY;
+    this.maxParams = options.maxParams ?? (dialect.name === "postgres" ? PG_MAX_PARAMS : Number.POSITIVE_INFINITY);
     this.onScan = options.onScan;
     this.capabilities = {
       indexes: true,
@@ -2165,6 +2175,11 @@ export class SqlBackend
     return Math.max(1, Math.min(MAX_BATCH_ROWS, Math.floor(this.maxParams / Math.max(1, perRow))));
   }
 
+  /** `changes` in the runs that a statement of `perRow` parameters a row writes each. */
+  private writeBatches(changes: readonly PersistedChange[], perRow: number): PersistedChange[][] {
+    return batches(changes, this.rowsPer(perRow), MAX_BATCH_LENGTH, ({ record }) => lengthOf(record));
+  }
+
   /**
    * The store's unique violation as the driver-agnostic `UniqueConstraintError`, as the reference raises it
    * (`mapUniqueError`): the index is told by its physical name in the driver's error, the primary key as
@@ -2225,7 +2240,7 @@ export class SqlBackend
         const plain = (rows: number) => this.dialect.upsertMany(model, columns, rows, []).replace(/ ON CONFLICT \(uuid\) DO NOTHING$/, "");
         const yielding = (rows: number) => `${this.dialect.upsertMany(model, columns, rows, [])} RETURNING ${this.dialect.column("uuid")}`;
         for (const mode of ["fail", "ignore"] as const) {
-          for (const chunk of chunked(fresh.filter((change) => change.insert === mode), this.rowsPer(columns.length))) {
+          for (const chunk of this.writeBatches(fresh.filter((change) => change.insert === mode), columns.length)) {
             const params = chunk.flatMap((change) => this.encodeRow(model, change.record));
             if (mode === "fail") {
               await exec.run(plain(chunk.length), params);
@@ -2248,7 +2263,7 @@ export class SqlBackend
       }
       const insertSql = (rows: number) =>
         `INSERT INTO ${this.dialect.ref(model)} (${columns.map((column) => this.dialect.column(column)).join(", ")}) VALUES ${Array.from({ length: rows }, () => `(${columns.map(() => "?").join(", ")})`).join(", ")}`;
-      for (const chunk of chunked(fresh, this.rowsPer(columns.length))) {
+      for (const chunk of this.writeBatches(fresh, columns.length)) {
         try {
           await exec.run(insertSql(chunk.length), chunk.flatMap((change) => this.encodeRow(model, change.record)));
         } catch (error) {
@@ -2285,7 +2300,7 @@ export class SqlBackend
       for (const [model, changes] of groupByModel(saved)) {
         const columns = this.columns(model);
         for (const { updateColumns, items } of this.bucketByDirtyColumns(model, changes)) {
-          for (const chunk of chunked(items, this.rowsPer(columns.length))) {
+          for (const chunk of this.writeBatches(items, columns.length)) {
             if (this.dialect.name === "mysql") {
               if (locked) await this.updateMySqlRun(exec, model, columns, updateColumns, chunk);
               else await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
@@ -2519,6 +2534,7 @@ export class SqlBackend
       uniquePreCheck: this.uniquePreCheck,
       onScan: this.onScan,
       ensureSchema: this.ensureSchema,
+      maxParams: this.maxParams,
       capabilities: this.capabilities
     });
     scoped.collationAnswer = this.collationAnswer;

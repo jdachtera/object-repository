@@ -29,6 +29,7 @@ import { everything, pageByUuid } from "./paging.ts";
 import { cloneValue, coerce, fitsStored } from "./coerce.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 import { unchanged, valueAt } from "../backends/util/unchanged.ts";
+import { batches, bytesOf } from "../backends/util/batches.ts";
 import { and, between, eq, inList } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { cmp, field as fieldOf, lit, switchExpr, type ValueExpr } from "../expressions/values.ts";
@@ -251,8 +252,8 @@ function staleCopies(kept: readonly DerivedField[], record: Readonly<JsonObject>
     .filter(({ field, copy }) => JSON.stringify(copy) !== JSON.stringify(record[field.name] ?? null));
 }
 
-/** How much source text one write of a fill carries: well inside the 16 MB of a Mongo command. */
-const FILL_CHARS = 4_000_000;
+/** How many bytes one write of a fill carries, the values and their copies: well inside the 16 MB of a Mongo command. */
+const FILL_BYTES = 8_000_000;
 
 /**
  * Compute what a portable index keeps, page by page, while the application goes on writing.
@@ -279,11 +280,10 @@ async function fillIndex(
   for await (const page of pageByUuid(backend, op.model, everything(), options.batchSize, options.ctx, options.after ?? null, project)) {
     const stale = page.rows.map((row) => ({ row, copies: staleCopies(kept, row) })).filter(({ copies }) => copies.length);
     if (stale.length) await options.holdLease?.();
-    for (let start = 0, end = 0; start < stale.length; start = end) {
-      for (let chars = 0; end < stale.length && chars < FILL_CHARS; end++) {
-        for (const { field } of stale[end]!.copies) chars += String(valueAt(stale[end]!.row, field.source) ?? "").length;
-      }
-      rows += await writeCopies(backend, op.model, stale.slice(start, end), options.ctx);
+    const carried = ({ row, copies }: (typeof stale)[number]) =>
+      copies.reduce((bytes, { field, copy }) => bytes + bytesOf(valueAt(row, field.source)) + bytesOf(copy) + 100, bytesOf(row.uuid));
+    for (const batch of batches(stale, options.batchSize, FILL_BYTES, carried)) {
+      rows += await writeCopies(backend, op.model, batch, options.ctx);
       report(options, op, rows);
     }
     await flushPage(backend, options, page.cursor);

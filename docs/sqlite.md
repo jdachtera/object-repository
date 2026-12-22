@@ -68,7 +68,8 @@ number in your own SQL.
   own journal and lease tables (`_object_repository_*`). Nothing is asked of the database on first use
   then, so a backend built per request (a Worker) costs no extra queries.
 - `maxParams`: the most parameters one statement may bind. The default is 32,766 on SQLite and 100 on
-  D1. Multi-row writes are split to stay within it, and `IN` lists bind as one JSON parameter.
+  D1. Multi-row writes are split to stay within it and at some 4 million characters, and `IN` lists bind as
+  one JSON parameter.
 - `convertBlobTables` (default `false`): see [Converting a 3.0.0-rc.3 database](#converting-a-300-rc3-database).
 - `uniquePreCheck`, `onScan`: as on `SqlBackend`.
 
