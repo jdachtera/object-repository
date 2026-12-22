@@ -17,6 +17,19 @@ export function unchanged(row: JsonObject, fields: Iterable<string>): Expression
   return and(...terms);
 }
 
+/**
+ * `unchanged` for a store that doesn't find an object by the value it returned: one that compares its fields in the
+ * order they are stored in (Mongo), where JavaScript has names such as "10" first. Each value inside is compared by its
+ * path instead, so only a field added to it meanwhile goes unnoticed.
+ */
+export function unchangedInside(row: JsonObject, fields: Iterable<string>): Expression {
+  const paths = (path: string, value: JsonValue | undefined): string[] => {
+    const isObject = typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
+    return isObject ? Object.keys(value).filter((key) => !key.includes(".")).flatMap((key) => paths(`${path}.${key}`, (value as JsonObject)[key])) : [path];
+  };
+  return unchanged(row, [...new Set(fields)].flatMap((field) => paths(field, valueAt(row, field))));
+}
+
 /** The value at a dotted `path` of `row`. */
 export function valueAt(row: JsonObject, path: string): JsonValue | undefined {
   let value: JsonValue | undefined = row;

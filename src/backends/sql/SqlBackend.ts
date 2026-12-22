@@ -54,6 +54,7 @@ import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
+import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
@@ -1577,6 +1578,11 @@ export class SqlBackend
     this.saveQueue.push(queuedRewrite(model, uuid, change));
   }
 
+  /** As many as D1 reads in one statement, where the rows aren't locked between the read and the write. */
+  get rewritesPerPersist(): number | undefined {
+    return this.exec.batchOnly ? this.rowsPer(1) : undefined;
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
     const { rewrites, saves } = splitRewrites(this.saveQueue);
     let saved = saves;
@@ -1632,7 +1638,7 @@ export class SqlBackend
         } catch (error) {
           // A batch taken back because a row it rewrites was written since it was read (`holdAsRead`) is made again.
           if (!rewrites.length || inserts.length || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
-          if (attempt === PATCH_ATTEMPTS) throw provisionError(`a row of "${rewrites[0]!.model}" changed before each of ${PATCH_ATTEMPTS} attempts to rewrite it`, error);
+          if (attempt === PATCH_ATTEMPTS) throw new PatchContentionError(rewrites[0]!.model, PATCH_ATTEMPTS, "rewrite");
           rewritten = { saved: [], removed: [] };
         }
       }

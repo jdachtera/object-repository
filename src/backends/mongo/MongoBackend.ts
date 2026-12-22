@@ -41,6 +41,7 @@ import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../c
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -1786,7 +1787,7 @@ export class MongoBackend
         } catch (restoreError) {
           throw new MongoRestoreError(failure, restoreError);
         }
-        if (changed) throw new Error(`"${model}" ${id}: the document changed before each of ${REWRITE_ATTEMPTS} attempts to rewrite it.`);
+        if (changed) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
         throw failure;
       }
       missed = { id, doc: docs.get(id) };

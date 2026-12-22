@@ -43,14 +43,14 @@ function define(backend: Backend) {
   return { orm, people, jobs };
 }
 
-/** `backend`, with `write` run once, just after the next read of a record: the write that gets in between. */
+/** `backend`, with `write` run once, just after the next read of a record or its uuid: the write that gets in between. */
 function interrupted(backend: Backend, write: () => Promise<unknown>): Backend {
   let armed = true;
   return new Proxy(backend, {
     get(target, key) {
       const value = Reflect.get(target, key, target) as unknown;
       if (typeof value !== "function") return value;
-      if (key !== "query") return value.bind(target);
+      if (key !== "query" && key !== "queryUuids") return value.bind(target);
       return async (...args: unknown[]) => {
         const rows = await value.apply(target, args);
         if (armed) {
@@ -98,7 +98,10 @@ describe("a write between a patch's read and its write", () => {
       const them = await seed(backend);
       const mine = define(interrupted(backend, () => them.patch("a", other as never))).jobs;
       const changed = await mine.patchWhere(filter ?? all(), spec as never);
-      const alone = define(interrupted(backend, () => them.patch("b", other as never))).jobs;
+      // One record alone is computed in the write itself: nothing comes between, only before.
+      const alone = define(backend).jobs;
+      await alone.get("b");
+      await them.patch("b", other as never);
       const one = await alone.patch("b", spec as never, filter ? { where: filter } : undefined);
       const rows = await stored(backend);
       expect({ changed, one: one !== null }).toEqual({ changed: refused ? 1 : 2, one: !refused });
@@ -147,14 +150,27 @@ describe("a write between a patch's read and its write", () => {
         const codes = new RepositoryManager({ backend }).define({ name: "prc_codes", properties: { code: text({ unique: true }), total: decimal({ scale: 2 }) } });
         for (let i = 0; i < 450; i++) codes.save(codes.createInstance({ uuid: `c${i}`, code: `c${i}`, total: "1.00" }));
         await codes.persist();
-        const begun = vi.spyOn(backend as unknown as { transaction(...args: unknown[]): Promise<unknown> }, "transaction");
+        const flushed = vi.spyOn(backend, "persist");
         expect(await codes.patchWhere(all(), { total: inc("0.50") } as never)).toBe(450);
-        expect(begun).toHaveBeenCalledTimes(1);
+        expect(flushed).toHaveBeenCalledTimes(1); // (one transaction)
         await expect(codes.patchWhere(all(), { total: inc("1.00"), code: "same" } as never)).rejects.toBeInstanceOf(UniqueConstraintError);
         expect(new Set((await codes.all().list()).map((row) => row.total))).toEqual(new Set(["1.50"]));
       });
     });
   }
+
+  onEveryEngine(engines, "it leaves what is queued to the persist() it is queued for", async (backend) => {
+    const jobs = await seed(backend);
+    jobs.save(jobs.createInstance({ uuid: "q", title: "queued" }));
+    await jobs.patch("a", { total: inc("1.00") } as never);
+    await jobs.patchWhere(all(), { "stats.views": inc(1) } as never);
+    await jobs.patch("b", { big: inc(1) } as never, { returning: true });
+    const before = (await stored(backend)).map((row) => row.uuid);
+    await jobs.persist();
+    const out = { before, after: (await stored(backend)).map((row) => [row.uuid, row.total, row.big, row.stats?.views ?? null]) };
+    expect(out).toEqual({ before: ["a", "b"], after: [["a", "2.00", "1", 2], ["b", "1.00", "2", 2], ["q", undefined, "undefined", null]] });
+    return out;
+  });
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {
     const backend = new InMemoryBackend();

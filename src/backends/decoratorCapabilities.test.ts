@@ -49,9 +49,11 @@ const NO_COMPILE = "no caller asks a decorator for a compiled query";
 const maintenance = Object.fromEntries(
   [
     "columnar", "registeredIndexes", "lowerMigrationOp", "lowerMigrationOpRecorded", "previewMigrationOps", "applySchemaOps",
-    "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel", "queueRewrite"
+    "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel"
   ].map((name) => [name, UNWRAPPED])
 );
+/** `queueRewrite`, and how many of them a persist takes. */
+const rewrites = (word: string) => ({ queueRewrite: word, rewritesPerPersist: word });
 const queue = { discardPending: OWN, takePending: OWN, restorePending: OWN, registerModel: OWN, migrationTarget: OWN };
 const reads = Object.fromEntries(
   ["count", "aggregate", "window", "compilesRelated", "join", "recurse", "textSearch", "textScoresSpanTable", "vectorSearch", "raw"].map((name) => [name, PASSED])
@@ -60,13 +62,13 @@ const reads = Object.fromEntries(
 const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Record<string, string> }> = {
   "observe()": {
     wrap: (inner) => observe(inner),
-    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, patch: PASSED, patchMany: PASSED, upsert: PASSED, transaction: PASSED }
+    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, patch: PASSED, patchMany: PASSED, ...rewrites(PASSED), upsert: PASSED, transaction: PASSED }
   },
   HooksBackend: {
     wrap: (inner) => new HooksBackend(inner, {}),
     members: {
       ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, count: OWN,
-      patch: "the hooks would not run", patchMany: "the hooks would not run", upsert: "the hooks would not run", transaction: "the hooks would not run"
+      ...rewrites("the hooks would not run"), patch: "the hooks would not run", patchMany: "the hooks would not run", upsert: "the hooks would not run", transaction: "the hooks would not run"
     }
   },
   multiWriteBackend: {
@@ -74,7 +76,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
     members: {
       ...maintenance, ...queue, ...reads, compile: NO_COMPILE, resave: PASSED,
       migrationApplied: "migrations refuse to run through it",
-      patch: OWN, patchMany: OWN, upsert: "the secondary, an in-memory store, has none", transaction: "no transaction spans two stores"
+      ...rewrites("each store would compute the record from its own"), patch: OWN, patchMany: OWN, upsert: "the secondary, an in-memory store, has none", transaction: "no transaction spans two stores"
     }
   },
   PolicyBackend: {
@@ -82,6 +84,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
     members: {
       ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, resave: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN, raw: OWN, patch: OWN, patchMany: OWN,
+      ...rewrites("what it computes would not be judged"),
       compilesRelated: "the other model has read rules of its own", join: "the other model has read rules of its own",
       recurse: "each level is read under the rules",
       upsert: "judged as the patch or the insert it comes down to", transaction: "the writes inside would not be judged"
@@ -94,7 +97,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
       compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
       recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",
-      patch: UNSTAMPED, patchMany: UNSTAMPED, upsert: UNSTAMPED, transaction: UNSTAMPED
+      ...rewrites(UNSTAMPED), patch: UNSTAMPED, patchMany: UNSTAMPED, upsert: UNSTAMPED, transaction: UNSTAMPED
     }
   }
 };

@@ -144,11 +144,17 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
 - For users: concurrent increments all count and an optimistic lock lets one writer through, at the
   cost of one round trip more than a compiled `UPDATE`.
 - What only the application can compute or check (a field with its own schema, `decimal()`, a key inside an
-  `embedded()` value) is, on every engine, a compare-and-set per record: written only while the record still
-  matches the filter and holds what was read, else read again. `patchWhere` writes such records in one
-  transaction on Postgres and MySQL, elsewhere one by one: a unique conflict part-way then leaves the
-  earlier ones patched. A backend without `patchMany` reads, then
-  writes, and guards nothing in between.
+  `embedded()` value) is computed in the flush that writes it, from the record as it stands then, on every store
+  of the library (`queueRewrite`). `patchWhere` writes all such records or none, and nothing can come in between: rows
+  are locked, or a write in between has the flush read again. In a MySQL transaction that is the row's
+  present state, not what the transaction's own reads go on showing.
+- D1 can lock nothing, so there a flush holds a hundred records: one that another client keeps writing has only
+  those read again. A conflict part-way leaves the flushes before it stored.
+- A client of a server, and a repository behind a `PolicyBackend`, can only set values: each record is written as a
+  compare-and-set, while it still matches the filter and holds what was read, else read again. A server takes some
+  twenty-five in a request (its store may be a D1, which binds 100 values in a statement), a policy judges them one
+  by one. A failure part-way leaves the earlier ones patched, and the error's message and its `patched` say how many.
+- A backend without `patchMany` reads, then writes, and guards nothing in between.
 
 ## 6d. How a vector is stored
 

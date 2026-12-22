@@ -19,7 +19,7 @@ const engines = useEngines("pfb_");
 
 /** `backend` without its native patch and transactions, so a Repository reads, computes and saves. */
 function readModifyWrite(backend: Backend): Backend {
-  const hidden = new Set<PropertyKey>(["patch", "patchMany", "transaction"]);
+  const hidden = new Set<PropertyKey>(["patch", "patchMany", "queueRewrite", "transaction"]);
   return new Proxy(backend, {
     has: (target, key) => !hidden.has(key) && key in target,
     get: (target, key) => {

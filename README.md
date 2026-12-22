@@ -163,8 +163,10 @@ same way. For what the builder can't express, `orm.raw()` runs `{ sql, params }`
 
 A `patch`, with or without `{ where }`, is atomic on every built-in store: one statement on SQLite and
 Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in memory. What the store can't
-compute itself is computed here and written only while the record is still as it was read, else tried
-again. Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
+compute itself is computed here, on the record as it stands in the write. A client of a server, or one behind a
+`PolicyBackend`, writes it only while the record is still as it was read, else tries again; there, and on D1, a
+`patchWhere` that fails part-way leaves the records before patched, and the error says how many (`patched`).
+Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
 and a save.
 
 ### Typed `where`
