@@ -11,7 +11,7 @@ import { BackendJournal, indexRows, rowId } from "./journal.ts";
 import { evaluateMigrations } from "./evaluate.ts";
 import { isColumnar } from "./execute.ts";
 import { assertUniqueNames, checkVersions, evaluateOptions, type RunnerOptions } from "./run.ts";
-import type { Layouts } from "./ops.ts";
+import { withStoredPredicates, type Layouts } from "./ops.ts";
 import type {
   DeferredContract,
   Migration,
@@ -126,7 +126,7 @@ export async function planMigrations(
     }
   }
 
-  await describeLowering(backend, steps);
+  await describeLowering(backend, steps, options.models ?? {});
 
   return {
     schema: { schemaVersion: versions.schemaVersion, minSupportedSchemaVersion: minSupported },
@@ -155,10 +155,11 @@ function stillDeclared(op: MigrationOp, models: Layouts): boolean {
  * will execute are previewed, in order, against the store's current shape: a withheld contract
  * changes nothing, so its effect must not reach the steps after it.
  */
-async function describeLowering(backend: Backend, steps: PlanStep[]): Promise<void> {
+async function describeLowering(backend: Backend, steps: PlanStep[], models: Layouts): Promise<void> {
   if (!isMigrationLowering(backend) || !backend.previewMigrationOps) return;
   const toRun = steps.filter((step) => step.status === "pending");
-  const previews = await backend.previewMigrationOps(toRun.map((step) => step.op));
+  const typesOf = (model: string) => new Map((models[model]?.fields ?? []).map(({ name, type }) => [name, type as string]));
+  const previews = await backend.previewMigrationOps(toRun.map(({ op }) => ("model" in op ? withStoredPredicates(op, typesOf(op.model)) : op)));
   toRun.forEach((step, index) => {
     const preview = previews[index] ?? [];
     if (preview.length) {

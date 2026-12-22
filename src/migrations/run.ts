@@ -29,7 +29,7 @@ import {
   type MigrationJournal,
   type SchemaState
 } from "./journal.ts";
-import { downOps, isWidening, withFills } from "./ops.ts";
+import { downOps, isWidening, withFills, withStoredPredicates } from "./ops.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import {
   decodeRollback,
@@ -695,7 +695,9 @@ async function executeOps(
   hooks: PageHooks | ((index: number) => PageHooks)
 ): Promise<void> {
   for (let index = resume?.op ?? 0; index < ops.length; index++) {
-    const op = ops[index]!;
+    const declared = ops[index]!;
+    const types = "model" in declared ? typesAfter(options, ops, index, declared.model) : new Map<string, string>();
+    const op = withStoredPredicates(declared, types);
     const { checkpoint, heartbeat, beforePage, holdLease, recordLowered, completed } = typeof hooks === "function" ? hooks(index) : hooks;
     let after = resume && index === resume.op ? resume.after : null;
     let cursor = "";
@@ -711,7 +713,7 @@ async function executeOps(
       after,
       ...("model" in op
         ? {
-            typesAfter: typesAfter(options, ops, index, op.model),
+            typesAfter: types,
             indexesNow: indexesNow(options, ops, index, op.model)
           }
         : {}),

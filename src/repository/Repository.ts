@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -2634,14 +2634,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private foldComparand(given: Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>): ExpressionNode | null {
     // A bigint() field's comparands as its stored keys first (`eq("id", 5)` names the integer 5).
-    const property = this.properties[given.property] as AnyProperty | undefined;
-    const decimals = property?.kind === "scalar" ? decimalSpec(property.type) : null;
-    const keyed =
-      property?.kind === "scalar" && property.type === "bigint"
-        ? bigintComparand(given)
-        : decimals
-          ? decimalComparand(given, decimals.precision, decimals.scale)
-          : null;
+    const keyed = keyedComparand(given, this.properties);
     const node = keyed ?? given;
     const type = storedJsonType(this.properties, node.property);
     const mistyped = (type ? foldMistypedComparand(node, type) : null) ?? foldUnorderedComparand(node) ?? keyed;

@@ -486,6 +486,22 @@ function sameIndex(listed: readonly ListedIndex[], keys: Record<string, unknown>
   );
 }
 
+/**
+ * Whether an index's partial filter matches no document of the model, so that a unique one guards nothing: a list of
+ * nothing, or an amount or a 64-bit integer compared with text, which is what a release before 3.0.0 made of
+ * `where: gte("price", "10")`.
+ */
+function matchesNothing(filter: unknown, natives: NativeFields): boolean {
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+  if (!isObject(filter)) return false;
+  return Object.entries(filter).some(([key, condition]) => {
+    if (key === "$and" || key === "$or") return Array.isArray(condition) && condition[key === "$and" ? "some" : "every"]((part) => matchesNothing(part, natives));
+    if (!isObject(condition)) return false;
+    if (Array.isArray(condition.$in) && condition.$in.length === 0) return true;
+    return (natives.bigint(key) || natives.decimal(key) !== undefined) && ["$eq", "$gt", "$gte", "$lt", "$lte"].some((operator) => typeof condition[operator] === "string");
+  });
+}
+
 /** Structural equality of two BSON values as the driver reads them back (key order aside). */
 function sameValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -1081,7 +1097,7 @@ export class MongoBackend
           // (Not a TTL index, by which documents are deleted, nor a text one, without which `$text` fails.)
           const plain = !found.unique && found.expireAfterSeconds === undefined && !("_fts" in (found.key ?? {}));
           const replaceable = index.unique && plain && !options.sparse && typeof collection.dropIndex === "function";
-          if (replaceable) return this.replaceIndex(model, keys, options);
+          if (replaceable) return this.replaceIndex(model, keys, options, ({ name, unique }) => name === index.name && !unique);
           const migration =
             `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
@@ -1125,6 +1141,12 @@ export class MongoBackend
           // how to rebuild it (`ProvisionWarning`). Failing closed here would stop every write to the model
           // after an ordinary edit, a new `ttlSeconds` say.
           const message = `can't be built as declared: an index of that name is already there with another definition (${definition}).`;
+          if (index.unique && matchesNothing(found.partialFilterExpression, this.natives(model))) {
+            // The application has run without the constraint until now, and an older build beside this one, whose writes
+            // would fail without the index it knows, goes on doing so.
+            notices.push(`The unique index "${index.name}" on "${model}" ${message} That one matches no record, and refuses none. The migration to write: ${migration}`);
+            return;
+          }
           if (index.unique) {
             const refused = new Error(
               `The unique index "${index.name}" on "${model}" ${message} The model's writes fail until that one is dropped. ` +
@@ -1146,13 +1168,18 @@ export class MongoBackend
    * the unique one is built under another name first: where documents share a value that fails, and the plain one is
    * still there. Then that is dropped, the unique one built again in its place, and the first one dropped. A
    * process that dies on the way leaves the constraint in force, and the next start goes on from there. So does
-   * one that meets another doing the same: it looks again at what is there. (`old`: the name of the one to replace, where
-   * that is the same index under the name it had.)
+   * one that meets another doing the same: it looks again at what is there. (`isOld` tells the one to replace, which may
+   * also be the same index under the name it had.)
    */
-  private async replaceIndex(model: string, keys: Record<string, unknown>, options: Record<string, unknown>, old = String(options.name)): Promise<void> {
+  private async replaceIndex(
+    model: string,
+    keys: Record<string, unknown>,
+    options: Record<string, unknown>,
+    isOld: (index: ListedIndex) => boolean
+  ): Promise<void> {
     const collection = this.db.collection(model);
     const name = String(options.name);
-    const replaced = async () => (await this.listIndexes(model)).some((index) => index.name === old && (old !== name || !index.unique));
+    const old = async () => (await this.listIndexes(model)).find(isOld)?.name;
     // Two unique indexes on one key have to differ in their filter; this one matches the same documents.
     const beside = {
       ...options,
@@ -1163,9 +1190,10 @@ export class MongoBackend
     };
     for (let attempt = 1; ; attempt++) {
       try {
-        if (await replaced()) {
+        if (await old()) {
           await collection.createIndex(keys, beside);
-          if (await replaced()) await this.dropIndexNamed(model, old);
+          const replaced = await old();
+          if (replaced) await this.dropIndexNamed(model, replaced);
         }
         await collection.createIndex(keys, options);
         await this.dropIndexNamed(model, besideName(name));
@@ -1614,7 +1642,7 @@ export class MongoBackend
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
       const renamed = found && this.servedBy(op.model, found, listed);
-      if (renamed?.options.unique) await this.replaceIndex(op.model, renamed.keys, renamed.options, op.index);
+      if (renamed?.options.unique) await this.replaceIndex(op.model, renamed.keys, renamed.options, ({ name }) => name === op.index);
       else await this.dropIndexNamed(op.model, op.index);
       if (renamed && !renamed.options.unique) await this.db.collection(op.model).createIndex(renamed.keys, renamed.options);
       if (this.textIndexes.get(op.model) === op.index) this.textIndexes.delete(op.model);
