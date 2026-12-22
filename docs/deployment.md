@@ -100,7 +100,9 @@ rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth
 old, modified or hostile. `expose` keeps internal models off the wire, and a filter that names another
 model (a semi-join sent as such, which no client of this library does) is refused. `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
-`page()` or `limit`. `maxBodyBytes` bounds a request body.
+`page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
+records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
+`maxBodyBytes` bounds a request body.
 
 ## Patches
 

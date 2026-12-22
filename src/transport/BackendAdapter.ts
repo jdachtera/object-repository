@@ -165,7 +165,7 @@ export class BackendAdapter implements TransportAdapter {
   /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
   private capped<T>(rows: T[]): WireResponse {
     if (this.maxRows !== undefined && rows.length > this.maxRows) {
-      return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`);
+      return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`, { maxRows: this.maxRows });
     }
     return ok(rows);
   }
