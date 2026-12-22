@@ -761,6 +761,8 @@ async function executeOps(
     if (lowered) {
       // The store left out what the application declares under a renamed field's old name: registered again at the end.
       if ("restore" in lowered && lowered.restore && "model" in op) options.registered.add(op.model);
+      // Nor does it know a model whose table has gone, if a later step makes it anew.
+      if (op.kind === "dropModel") options.registered.add(op.model);
       followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
     }
@@ -863,8 +865,9 @@ function followOp(options: Running, op: MigrationOp): void {
 function followLayout(options: Running, op: MigrationOp): void {
   // A model the migration itself creates has no definition to come from: its layout is the one it
   // was created with, so later ops on it in the same run can register and write it.
+  // (One made anew after it was dropped is again what the application declares.)
   if (op.kind === "createModel" && options.models && !options.models[op.model]) {
-    options.models[op.model] = { fields: [...op.fields], indexes: [...(op.indexes ?? [])] };
+    options.models[op.model] = options.declared[op.model] ?? { fields: [...op.fields], indexes: [...(op.indexes ?? [])] };
     return;
   }
   if (!("model" in op) || !options.models?.[op.model]) return;

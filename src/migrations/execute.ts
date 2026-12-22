@@ -123,6 +123,8 @@ export function reappliesSafely(op: MigrationOp): boolean {
 export async function applyOp(backend: Backend, op: MigrationOp, options: ExecuteOptions): Promise<OpResult> {
   switch (op.kind) {
     case "createModel":
+      // The model as this step makes it, which a document store takes for all there is of one that is defined already.
+      options.registered?.add(op.model);
       await register(backend, op.model, op.fields, op.indexes ?? []);
       return { rows: 0 };
 

@@ -6,8 +6,8 @@
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
-import { isNotNull } from "../expressions/index.js";
+import { bigint, decimal, integer, text } from "../properties/factories.js";
+import { eq, gt, isNotNull } from "../expressions/index.js";
 import type { Backend } from "../core/Backend.js";
 import type { SqlBackend } from "../backends/sql/SqlBackend.js";
 import type { PropertyMap } from "../properties/infer.js";
@@ -109,6 +109,38 @@ describe("a new database whose models are defined before the migrations run", ()
     await orm.migrate(history);
     expect(await columns(backend)).toEqual(["email", "handle", "n"]);
   });
+
+  onEveryEngine(engines, "a model is written as it is declared, not as the migration that created it had it", async (backend) => {
+    const properties = { email: text(), price: decimal({ precision: 12, scale: 2 }), id: bigint() };
+    const indexes: IndexDecl[] = [{ name: "login", fields: ["email"], unique: true }];
+    const { orm, users } = await start(backend, properties, indexes);
+    await orm.migrate([
+      created,
+      { name: "0002_more", up: (m) => (m.addField(MODEL, "price", "decimal(12,2)"), m.addField(MODEL, "id", "bigint")) }
+    ]);
+    const writes = [await stored(users.create({ uuid: "a", email: "x", price: "9.50", id: 5n })), await stored(users.create({ uuid: "b", email: "x" }))];
+    const { users: reading } = await start(backend, properties, indexes);
+    return [writes, await reading.all().filter(gt("price", "1.00")).count(), await reading.all().filter(eq("id", 5n)).count()];
+  }, 120_000, { "Postgres (pg-mem)": "it can't plan CREATE TABLE IF NOT EXISTS over a table that is there" });
+
+  for (const existing of [false, true]) {
+    const title = `a model dropped and made anew has the indexes the application declares, ${existing ? "over a store of the old one" : "on a new store"}`;
+    onEveryEngine(engines, title, async (backend) => {
+      if (existing) await (await start(backend, { old: text({ unique: true }) })).users.create({ uuid: "a", old: "x" });
+      const properties = { email: text(), bio: text() };
+      const indexes: IndexDecl[] = [{ name: "login", fields: ["email"], unique: true }, { name: "words", fields: ["bio"], text: true }];
+      const { orm, users } = await start(backend, properties, indexes);
+      await orm.migrate([
+        { name: "0001_old", up: (m) => m.createModel(MODEL, [{ name: "old", type: "text" }]) },
+        { name: "0002_drop", up: (m) => m.dropModel(MODEL) },
+        { name: "0003_new", up: (m) => m.createModel(MODEL, [{ name: "email", type: "text" }]) },
+        { name: "0004_bio", up: (m) => m.addField(MODEL, "bio", "text") }
+      ]);
+      const writes = [await stored(users.create({ uuid: "b", email: "x", bio: "hello world" })), await stored(users.create({ uuid: "c", email: "x" }))];
+      const next = await start(backend, properties, indexes);
+      return [writes, next.reported, (await next.users.all().search("hello", { fields: ["bio"], index: "words" })).map((hit: any) => hit.record.uuid)];
+    }, 120_000, { "Postgres (pg-mem)": "it can't plan CREATE TABLE IF NOT EXISTS over a table that is there" });
+  }
 
   onEveryEngine(engines, "a migration that drops an index is through before the models are defined, too", async (backend) => {
     const orm = new RepositoryManager({ backend: restarted(backend) });
