@@ -1,13 +1,13 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
-import type { IndexSpec, PatchOp } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isTransactional, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
+import type { IndexSpec, PatchOp, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
-import { isValueExpr, parseValue } from "../expressions/values.ts";
+import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
@@ -17,7 +17,7 @@ import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
-import { PatchContentionError, patchReturning } from "./returning.ts";
+import { backOff, PatchContentionError, patchReturning } from "./returning.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
@@ -30,7 +30,7 @@ import { parse } from "../expressions/parse.ts";
 import { getPath } from "../expressions/path.ts";
 import { QueryCache } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
-import { substitutePlan, substituteAggregate, substituteWindow, substituteNode, type Mirrors } from "./mirror.ts";
+import { storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { PendingWrites, type InstanceHolder, type TakenWrites } from "./pendingWrites.ts";
@@ -63,6 +63,9 @@ const STORED_KINDS: Readonly<Record<string, ReadonlySet<ValueKind>>> = {
  */
 /** How often a checked patch (`patchChecked`) tries a record that keeps changing under it. */
 const CHECKED_ATTEMPTS = 64;
+/** How often it tries several records together (`patchTogether`) before it goes one by one, and how many a statement holds. */
+const TOGETHER_ATTEMPTS = 3;
+const TOGETHER_CHUNK = 200;
 
 const COMPUTED_RANGE: Readonly<Record<string, number>> = {
   integer: Number.MAX_SAFE_INTEGER,
@@ -802,15 +805,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * past that check, so it is used only when the result is sure to pass it: integer arithmetic into an
    * `integer()` or `date()` field, any arithmetic into a `float()`, text into a `text()`, each with its
    * built-in schema (stored values are taken to be valid). Any other computed write — into a field
-   * with a schema of its own, a boolean, or a result that may be fractional — is read, computed and
-   * checked in JS, then written: correct, but not atomic against another writer.
+   * with a schema of its own, a `bigint()`, `decimal()` or boolean, inside an `embedded()` value, or with a
+   * result that may be fractional — is read, computed and checked in JS, then written only while the record
+   * still holds what was read, else tried again: atomic too, at the cost of another round trip.
    *
    * With `{ where }` the patch is conditional: it applies only if the record also matches the guard
    * (`patch(id, { used: inc(n) }, { where: lte("used", cap - n) })`) and resolves `null` — writing
-   * nothing — when the record is missing or the guard fails. On a backend with `patchMany` the guard
-   * and the write are one `UPDATE ... WHERE`, so concurrent callers can't both pass it (spend caps,
-   * revoke). Elsewhere, or when a computed write has to be checked in JS, it is read-then-write:
-   * correct, but not atomic against another writer.
+   * nothing — when the record is missing or the guard fails. The guard is part of the write, so
+   * concurrent callers can't both pass it (spend caps, revoke).
+   *
+   * All of that holds on every built-in store. A backend without `patchMany` (`SyncBackend`, `HooksBackend`, a
+   * remote one before its `handshake`, a custom one), and any backend for a patch of a field the model doesn't
+   * declare, takes it as read-then-write: correct, but what another writer changes in between can be written
+   * over.
    */
   async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression; returning?: false }): Promise<InferModel<P> | null>;
   /**
@@ -941,7 +948,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (isMultiPatching(this.backend) && (await this.backend.patchMany(this.modelName, and(eq("uuid", uuid), parse(range)).serialize(), ops, this.ctx)) > 0) return true;
       // Missing, or its result would leave its field's range: the checked path tells which.
     }
-    return this.patchChecked(eq("uuid", uuid).serialize(), ops);
+    return (await this.patchChecked(eq("uuid", uuid).serialize(), ops)) > 0;
   }
 
   /** Apply `ops` to `uuid` only if `guard` also holds; resolves whether a record changed. */
@@ -956,50 +963,121 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // No row passed the guard — or one did, but its result would leave its field's range.
       if (!range) return false;
     }
-    return this.patchChecked(pre.node, ops);
+    return (await this.patchChecked(pre.node, ops)) > 0;
   }
 
   /**
-   * Patch the record matching `where` by reading it, computing `ops` with `applyPatch`, holding the
-   * computed values to their fields' schemas (`checkComputed`, which throws `ValidationError`) and
-   * writing it back. Resolves whether a record matched.
+   * Patch the records matching `where` by reading them, computing `ops` with `applyPatch`, holding the
+   * computed values to their fields' schemas (`checkComputed`, which throws `ValidationError`) and writing
+   * them back. All are computed and checked before any is written, so one refused value writes nothing.
+   * Resolves how many were written; `seen` takes the cached ones' baselines as they stood before that.
    *
-   * On a store that patches in place, the write is a compare-and-set: the checked values, set only
+   * On a store that patches in place, each record's write is a compare-and-set: the checked values, set only
    * while the record still matches `where` and the fields the ops read hold what was read — else it is
    * read and tried again. So concurrent writers' `inc`s all count and a guard lets only as many through
-   * as it admits, here too. Elsewhere (and for a key that isn't a declared scalar field, which only a
-   * whole-record write stores as the reference does) it is written back whole.
+   * as it admits, here too. Several records are written together where the store has transactions
+   * (`patchTogether`), else one by one: then a write that fails (a unique key) leaves the ones before it
+   * patched. Elsewhere (and for a key the model doesn't declare, which only a
+   * whole-record write stores as the reference does) they are written back whole, in one flush.
    */
-  private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<boolean> {
-    const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
+  private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>, seen?: Map<Uuid, JsonObject | undefined>): Promise<number> {
     const kept = derivedTouched(this.derived, Object.keys(ops));
     const hidden = kept.length ? (this.backend as Backend & { hiddenFields?(model: string, ctx: Context): ReadonlySet<string> | null }).hiddenFields?.(this.modelName, this.ctx) : null;
     const keptNames = kept.map((field) => field.name);
     const written = this.patchedFields(ops);
-    const inPlace =
-      isMultiPatching(this.backend) && written.every((name) => keptNames.includes(name) || (this.properties[name] as AnyProperty | undefined)?.kind === "scalar");
+    const stored = (name: string) => {
+      const kind = (this.properties[name] as AnyProperty | undefined)?.kind;
+      return keptNames.includes(name) || (kind !== undefined && kind !== "computed");
+    };
+    const inPlace = isMultiPatching(this.backend) && written.every(stored) ? this.backend : null;
     const reads = [
-      ...Object.entries(ops).flatMap(([name, op]) => (op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name])),
+      ...Object.entries(ops).flatMap(([name, op]) => {
+        const head = this.embeddedHead(name);
+        const named = op.kind === "setExpr" ? namedPaths(op.value) : [];
+        if (head) return [head, ...named]; // a key into an embedded value is written back as the whole value
+        return op.kind === "set" || op.kind === "unset" || op.kind === "setExpr" ? named : [name];
+      }),
       // (Not one an access policy hides: it computes what the index keeps of that itself.)
       ...kept.map((field) => field.source).filter((source) => !hidden?.has(source.split(".")[0]!))
     ];
-    for (let attempt = 0; attempt < CHECKED_ATTEMPTS; attempt++) {
-      const [row] = await this.backend.query(plan, this.ctx);
-      if (!row) return false;
-      const before = structuredClone(row);
-      this.applyOps(row, ops);
-      this.checkComputed(row, ops);
-      if (!inPlace || !isMultiPatching(this.backend)) {
-        this.backend.save(this.modelName, row, this.ctx, dirtyHint(written));
-        await this.flush();
-        return true;
+    // In uuid order, as every patch locks its records: two over the same ones wait for each other, not both.
+    const read = async (node: ExpressionNode) =>
+      (await this.backend.query({ model: this.modelName, where: node, order: [], paging: { start: 0 } }, this.ctx)).sort((a, b) => (String(a.uuid) < String(b.uuid) ? -1 : 1));
+    let changed = 0;
+    let rows = await read(where);
+    if (seen) for (const [uuid, baseline] of this.baselinesOf(rows.map((row) => String(row.uuid)))) seen.set(uuid, baseline);
+    for (let attempt = 1; rows.length > 0; attempt++) {
+      const before = inPlace ? structuredClone(rows) : [];
+      for (const row of rows) {
+        this.applyOps(row, ops);
+        this.checkComputed(row, ops);
       }
-      const writes: Record<string, PatchOp> = {};
-      for (const name of written) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
-      const guard = and(parse(where), eq("uuid", String(row.uuid)), unchanged(before, reads));
-      if ((await this.backend.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) > 0) return true;
+      if (!inPlace) {
+        for (const row of rows) this.backend.save(this.modelName, row, this.ctx, dirtyHint(written));
+        await this.flush();
+        return rows.length;
+      }
+      if (rows.length > 1 && attempt <= TOGETHER_ATTEMPTS) {
+        const together = await this.patchTogether(where, rows, before, written, reads);
+        if (together) return rows.length;
+        if (together === false) {
+          await backOff(attempt);
+          rows = await read(where);
+          continue;
+        }
+      }
+      const moved: Uuid[] = [];
+      for (const [i, row] of rows.entries()) {
+        const uuid = String(row.uuid);
+        const writes: Record<string, PatchOp> = {};
+        for (const name of written) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
+        const guard = and(parse(where), eq("uuid", uuid), unchanged(before[i]!, reads));
+        if ((await inPlace.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) > 0) changed++;
+        else moved.push(uuid);
+      }
+      if (!moved.length) break;
+      if (attempt === CHECKED_ATTEMPTS) throw new PatchContentionError(this.modelName, CHECKED_ATTEMPTS);
+      await backOff(attempt);
+      rows = await read(and(parse(where), inList("uuid", moved)).serialize());
     }
-    throw new PatchContentionError(this.modelName, CHECKED_ATTEMPTS);
+    return changed;
+  }
+
+  /**
+   * The writes of `patchChecked` for several records, `rows` as computed from `before`, in one transaction and
+   * a statement or two per few hundred records, not a transaction each. Resolves `false`, nothing written,
+   * when one of them no longer is as read, and `null` where the store has no interactive transactions (or
+   * this is one already, which a miss could not roll back on its own).
+   */
+  private async patchTogether(
+    where: ExpressionNode,
+    rows: readonly JsonObject[],
+    before: readonly JsonObject[],
+    written: readonly string[],
+    reads: readonly string[]
+  ): Promise<boolean | null> {
+    if (this.scoped || !isTransactional(this.backend) || !this.backend.capabilities.transactions) return null;
+    const moved = new Error("a record changed since it was read");
+    try {
+      await this.backend.transaction(async (tx) => {
+        for (let at = 0; at < rows.length; at += TOGETHER_CHUNK) {
+          const chunk = rows.slice(at, at + TOGETHER_CHUNK);
+          // Each record its own value, told apart by the uuid.
+          const writes: Record<string, PatchOp> = {};
+          for (const name of written) {
+            const branches = chunk.map((row): [ValueExpr, ValueExpr] => [cmp(field("uuid"), "=", String(row.uuid)), lit(row[name] ?? null)]);
+            writes[name] = { kind: "setExpr", value: switchExpr(branches, null).serialize() };
+          }
+          const asRead = or(...chunk.map((row, i) => and(eq("uuid", String(row.uuid)), unchanged(before[at + i]!, reads))));
+          const guard = and(parse(where), inList("uuid", chunk.map((row) => String(row.uuid))), asRead);
+          if (!isMultiPatching(tx) || (await tx.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) < chunk.length) throw moved;
+        }
+      }, this.ctx);
+      return true;
+    } catch (error) {
+      if (error === moved) return false;
+      throw error;
+    }
   }
 
   /**
@@ -1141,11 +1219,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * Atomically mutate every record matching `filter` — `patchWhere(lt("stock", 1), { status: set("oos") })`.
-   * Uses the backend's native set-update (`updateMany` / SQL `UPDATE ... WHERE`) when available, else
-   * falls back to query-then-write. Returns the number of records the store actually changed. `filter` is preprocessed so
-   * policy/relation rewrites apply exactly as they do for a normal query. Computed values are held to
-   * their fields' schemas as in `patch`; when that has to happen in JS, every matched row is computed
-   * and checked before any is written, so one refused value writes nothing.
+   * Uses the backend's native set-update (`updateMany` / SQL `UPDATE ... WHERE`) for what the store can
+   * compute; anything else is computed here and written record by record, each only while it still matches
+   * and holds what was read (see `patch`). Returns the number of records the store actually changed. `filter`
+   * is preprocessed so policy/relation rewrites apply exactly as they do for a normal query. Computed values
+   * are held to their fields' schemas as in `patch`; when that has to happen in JS, every matched row is
+   * computed and checked before any is written, so one refused value writes nothing.
    */
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     this.assertImmediateWriteAllowed("patchWhere()");
@@ -1157,7 +1236,6 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
     if (this.batching()) return (await this.patchInTransaction(pre.node, ops)).length;
 
-    let uuids: Uuid[];
     let seen = new Map<Uuid, JsonObject | undefined>();
     let changed = 0;
     // A native update whose computed value would leave its field's range (`rangeGuard`) for some matched row
@@ -1172,26 +1250,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // in `patchMany`. The returned count is the store's own: a concurrent write can change the
       // matching set between the pre-query and the update, so `uuids.length` may be stale (and a row a
       // concurrent write moves out of range is left unpatched by the guard, not overflowed).
-      uuids = await this.backend.queryUuids(plan, this.ctx);
+      const uuids = await this.backend.queryUuids(plan, this.ctx);
       seen = this.baselinesOf(uuids);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
       if (uuids.length) changed = await this.backend.patchMany(this.modelName, where, ops, this.ctx);
-    } else {
-      const rows = await this.backend.query(plan, this.ctx);
-      // Every row is computed and checked before any is queued: one refused value writes nothing.
-      for (const row of rows) {
-        this.applyOps(row, ops);
-        this.checkComputed(row, ops);
-      }
-      uuids = rows.map((row) => String(row.uuid));
-      seen = this.baselinesOf(uuids);
-      const dirty = dirtyHint(this.patchedFields(ops));
-      for (const row of rows) {
-        this.backend.save(this.modelName, row, this.ctx, dirty);
-      }
-      if (rows.length) await this.flush();
-      changed = rows.length;
-    }
+    } else changed = await this.patchChecked(pre.node, ops, seen);
 
     this.cache.invalidateResults();
     // As in `patch`: the cached instances take the patched values, and stay the records' instances.
@@ -1216,7 +1279,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * on and not given, and a `required` field still missing is refused — on insert only, as are invalid
    * `setOnInsert` values. Returns the resulting instance (re-read by `match`).
    *
-   * On a backend with an atomic upsert (SQLite, Mongo) this is one store operation, for scalar fields;
+   * On a backend with an atomic upsert (Mongo; a server, after the `handshake`) this is one store operation, for scalar fields;
    * elsewhere — or when the record it might insert would be refused, which only an insert can tell —
    * it is read-then-write. For racing writers there, make the key a `unique` field so the store
    * rejects a duplicate insert.
@@ -1327,7 +1390,6 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (error instanceof ValidationError) return null;
       throw error;
     }
-    // What a portable index keeps of a field set inside an embedded value needs the whole record.
     const setOps = Object.fromEntries(Object.entries(encodedSet).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
     const derivedOps = deriveOps(this.derived, setOps);
     for (const field of derivedTouched(this.derived, Object.keys(encodedSet))) {
@@ -1677,13 +1739,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * Whether one of `paths` is being renamed. An older build may still write it, under its old name alone:
+   * what an index keeps of the new one, in the engine or in a word list, can't be trusted until the window
+   * closes.
+   */
+  async renaming(paths: readonly string[]): Promise<boolean> {
+    if (this.mirrors.size > 0) await this.windows?.ready;
+    return paths.some((path) => storedPath(path, this.mirrors) !== path);
+  }
+
+  /**
    * A search of the declared `text` index `index` by the engine's own full-text search, under the plan's
    * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
    */
-  async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
+  async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
     if (!isTextSearching(this.backend)) return null;
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
-    const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx);
+    const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx, search);
     if (!hits) return null;
     const records = await this.hydrate(hits.map((hit) => hit.row));
     return records.map((record, i) => ({ record, score: hits[i]!.score }));
@@ -2556,12 +2628,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  /** Mirror patch ops on a canonical field onto its legacy half, which is the one readers use. */
+  /**
+   * Mirror patch ops on a canonical field (or a path into it) onto its legacy half, which is the one readers
+   * use, and have every value they compute read that half.
+   */
   private mirrorOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     if (this.mirrors.size === 0) return ops;
-    const out = { ...ops };
-    for (const [canonical, legacy] of this.mirrors) {
-      if (canonical in ops && !(legacy in ops)) out[legacy] = ops[canonical]!;
+    const out: Record<string, PatchOp> = {};
+    for (const [name, op] of Object.entries(ops)) out[name] = op.kind === "setExpr" ? { ...op, value: substituteValue(op.value, this.mirrors) } : op;
+    for (const name of Object.keys(ops)) {
+      const legacy = this.mirrors.get(name) ?? (this.embeddedHead(name) ? storedPath(name, this.mirrors) : name);
+      if (!(legacy in out)) out[legacy] = out[name]!;
     }
     return out;
   }

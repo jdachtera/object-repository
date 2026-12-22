@@ -11,7 +11,8 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
-import { text, relationToOne } from "../properties/factories.js";
+import { embedded, text, relationToOne } from "../properties/factories.js";
+import { inc, set } from "../repository/patch.js";
 import { all, eq, startsWith } from "../expressions/index.js";
 import { field, concat } from "../expressions/values.js";
 import type { Backend, ChangeEvent } from "../core/Backend.js";
@@ -211,5 +212,19 @@ describe("AccessPolicy.hide behind other decorators and a refused batch", () => 
       const update = await adapter.handle({ method: "persist", params: { saves: [{ model: "User", record: { uuid: "u1", name: "Ada L." } }], removes: [] } as never }, guest);
       expect(update.ok).toBe(true);
     }
+  });
+});
+
+describe("a stored value whose keys are called like a filter's", () => {
+  it("is data: a guest patches, sets and compares it, though it names a hidden field", async () => {
+    const store = new InMemoryBackend();
+    const define = (ctx: Context) =>
+      new RepositoryManager({ backend: new PolicyBackend(store, policy), context: ctx }).define({ name: "User", properties: { name: text(), rule: embedded<{ path: string; hits: number }>() } });
+    const mine = define(guest);
+    await define(admin).create({ uuid: "u1", name: "Ada", rule: { path: "email", hits: 1 } });
+    expect((await mine.patch("u1", { "rule.hits": inc(1) } as never))!.rule).toEqual({ path: "email", hits: 2 });
+    expect((await mine.patch("u1", { rule: { path: "email", hits: 5 } }))!.rule.hits).toBe(5);
+    expect(await mine.all().filter(eq("rule", { path: "email", hits: 5 } as never)).count()).toBe(1);
+    await expect(mine.patch("u1", { name: set(field("email")) as never })).rejects.toBeInstanceOf(PolicyError);
   });
 });

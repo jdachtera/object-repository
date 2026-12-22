@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { generateUuid } from "./uuid.ts";
+import { copyStored } from "./copy.ts";
 import { schemaFingerprint, schemaDescriptor } from "../properties/fingerprint.ts";
 import { text, integer, computed, relationToOne } from "../properties/factories.ts";
 import { mapUniqueError } from "../backends/sqlite/uniqueError.ts";
@@ -156,5 +157,31 @@ describe("liveQuery error handling and lifecycle", () => {
     expect(lq.getSnapshot().data).toBe("fresh");
     unsub();
     expect(lq.getSnapshot()).toEqual({ data: undefined, error: undefined, loading: true });
+  });
+});
+
+describe("copyStored", () => {
+  it("shares no array, object or date with the original, and keeps every own key", () => {
+    const original = JSON.parse('{"list":[1,{"a":[2]},null],"__proto__":{"x":1},"none":null}') as Record<string, unknown>;
+    const dated: Record<string, unknown> & { at: Date } = { at: new Date(5), ...original };
+    const copy = copyStored(dated);
+    expect(copy).toEqual(dated);
+    expect(Object.keys(copyStored(original))).toEqual(Object.keys(original));
+    expect(Object.getPrototypeOf(copyStored(original))).toBe(Object.prototype);
+    (copy.list as unknown[]).push(3);
+    copy.at.setTime(6);
+    expect((original.list as unknown[]).length).toBe(3);
+    expect(dated.at.getTime()).toBe(5);
+  });
+
+  it("keeps a value with a form of its own", () => {
+    class Id {
+      constructor(readonly hex: string) {}
+      toJSON() {
+        return this.hex;
+      }
+    }
+    const id = new Id("ab");
+    expect(copyStored({ id }).id).toBe(id);
   });
 });

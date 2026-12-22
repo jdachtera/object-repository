@@ -165,14 +165,16 @@ export interface SqlDialect {
   related?(node: Extract<ExpressionNode, { type: "related" }>): { sql: string; params: JsonValue[] } | null;
   /**
    * Full-text search over text columns (Postgres): the GIN index over their `tsvector`, and the match and
-   * rank of a `websearch_to_tsquery` (one `?` each, the query). `config` is a text search configuration
-   * name. Absent where the engine has none the library uses (MySQL's FULLTEXT under a binary collation
-   * would match case-sensitively; SQLite's FTS5 needs a table of its own).
+   * rank of a query: a `websearch_to_tsquery` (one `?` each, the query), or `query`, such as `anyQuery` of
+   * terms any of which may match and others none of which may (a `?` each, in that order). `config` is a text
+   * search configuration name. Absent where the engine has none the library uses (MySQL's FULLTEXT under a
+   * binary collation would match case-sensitively; SQLite's FTS5 needs a table of its own).
    */
   fullText?: {
     index(model: string, name: string, columns: readonly string[], config: string): string;
-    match(columns: readonly string[], config: string): string;
-    rank(columns: readonly string[], config: string): string;
+    match(columns: readonly string[], config: string, query?: string): string;
+    rank(columns: readonly string[], config: string, query?: string): string;
+    anyQuery?(config: string, included: number, excluded: number): string;
   };
   /**
    * Nearest-vector search (Postgres with pgvector) over vectors kept as text: `distance` from `column` to a
@@ -534,8 +536,13 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     fullText: {
       index: (model, name, columns, config) => `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING GIN (${tsDocument(columns, config)})`,
-      match: (columns, config) => `${tsDocument(columns, config)} @@ websearch_to_tsquery('${tsConfig(config)}', ?)`,
-      rank: (columns, config) => `ts_rank(${tsDocument(columns, config)}, websearch_to_tsquery('${tsConfig(config)}', ?))`
+      // Each term as a phrase of its own: nothing in it is query syntax, and one of stop words alone is left out.
+      anyQuery: (config, included, excluded) => {
+        const term = `phraseto_tsquery('${tsConfig(config)}', ?)`;
+        return `((${Array<string>(included).fill(term).join(" || ")})${` && !!${term}`.repeat(excluded)})`;
+      },
+      match: (columns, config, query = webQuery(config)) => `${tsDocument(columns, config)} @@ ${query}`,
+      rank: (columns, config, query = webQuery(config)) => `ts_rank(${tsDocument(columns, config)}, ${query})`
     },
     vector: {
       distance: (schema, column, type, dimensions, metric) => {
@@ -760,6 +767,9 @@ function tsConfig(config: string): string {
   if (!/^[a-z_][a-z0-9_]*$/.test(config)) throw new Error(`A text index's language must be a text search configuration name such as "english"; got ${JSON.stringify(config)}.`);
   return config;
 }
+
+/** A search-box query, bound as the one `?`, as Postgres reads it: every word, `"phrases"`, `-exclusions`. */
+const webQuery = (config: string): string => `websearch_to_tsquery('${tsConfig(config)}', ?)`;
 
 /** The `tsvector` of text columns (already quoted), the expression the GIN index is built over and matched against. */
 function tsDocument(columns: readonly string[], config: string): string {

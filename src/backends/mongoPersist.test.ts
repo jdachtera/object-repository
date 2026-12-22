@@ -88,13 +88,13 @@ describe("MongoBackend.persist — $set/$unset shaping", () => {
     expect(writes).toHaveLength(0);
   });
 
-  it("a save with no dirty hint still writes the whole record", async () => {
+  it("a save with no dirty hint replaces the whole document", async () => {
     const { db, writes } = spyDb();
     const backend = new MongoBackend(db);
 
     backend.save("Note", { uuid: "u1", title: "t1" }, ctx);
     await backend.persist(ctx);
 
-    expect(updateOf(writes).$set).toMatchObject({ title: "t1" });
+    expect(writes[0]!.ops).toEqual([{ replaceOne: { filter: { uuid: "u1" }, replacement: { uuid: "u1", title: "t1" }, upsert: true } }]);
   });
 });

@@ -1,0 +1,166 @@
+/**
+ * A patch the store can't compute itself is read, computed here and written back. Another writer may get in
+ * between: the write is then a compare-and-set, tried again on the record as it stands, so every `inc`
+ * counts and a filter that guards the write (`isNull("owner")`) lets one caller through.
+ */
+import { describe, expect, it, vi } from "vitest";
+import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
+import { RepositoryManager } from "./RepositoryManager.js";
+import { inc, set } from "./patch.js";
+import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
+import { all, and, concat, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
+import { BackendAdapter } from "../transport/BackendAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { RemoteBackend } from "../transport/RemoteBackend.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
+import type { Backend } from "../core/Backend.js";
+
+const engines = useEngines("prc_");
+/** It can't show a race: it runs transactions side by side, locks nothing for FOR UPDATE and keeps the rows after a ROLLBACK. */
+const noRaces = { "Postgres (pg-mem)": "pg-mem neither locks rows nor rolls back" };
+
+type Stats = { views?: number; likes?: number; tags?: string[]; more?: { n: number } };
+
+function define(backend: Backend) {
+  const orm = new RepositoryManager({ backend });
+  const people = orm.define({ name: "prc_people", properties: { name: text() } });
+  const jobs = orm.define({
+    name: "prc_jobs",
+    indexes: [{ name: "words", fields: ["title", "body"], text: true, portable: true }],
+    properties: {
+      title: text(),
+      body: text(),
+      hits: integer(),
+      total: decimal({ scale: 2 }),
+      big: bigint(),
+      owner: text(),
+      stats: embedded<Stats>(),
+      person: relationToOne<{ uuid: string }>({ model: "prc_people" })
+    }
+  });
+  return { orm, people, jobs };
+}
+
+/** `backend`, with `write` run once, just after the next read of a record: the write that gets in between. */
+function interrupted(backend: Backend, write: () => Promise<unknown>): Backend {
+  let armed = true;
+  return new Proxy(backend, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== "function") return value;
+      if (key !== "query") return value.bind(target);
+      return async (...args: unknown[]) => {
+        const rows = await value.apply(target, args);
+        if (armed) {
+          armed = false;
+          await write();
+        }
+        return rows;
+      };
+    }
+  });
+}
+
+type Jobs = ReturnType<typeof define>["jobs"];
+const words = concat(field("title"), "!");
+
+/** Each patch, the one that gets in between its read and its write, and what the record holds after both. */
+const races: Record<string, { filter?: Expression; spec: object; other: object; want: object; refused?: true }> = {
+  "a decimal inc": { spec: { total: inc("1.50" as never) }, other: { total: inc("2.25" as never) }, want: { total: "4.75" } },
+  "a bigint inc beside a relation": { spec: { big: inc(1), person: "p" }, other: { big: inc(2) }, want: { big: "4", person: "p" } },
+  "an inc beside a computed text": { spec: { hits: inc(1), title: set(words as never) }, other: { hits: inc(10), title: "new" }, want: { hits: 12, title: "new!" } },
+  "an inc inside an embedded value": { spec: { "stats.views": inc(1) }, other: { "stats.views": inc(10) }, want: { stats: { views: 12, likes: 1, tags: ["x"], more: { n: 1 } } } },
+  "another key of one embedded value": { spec: { "stats.views": inc(1) }, other: { "stats.likes": inc(10) }, want: { stats: { views: 2, likes: 11, tags: ["x"], more: { n: 1 } } } },
+  "a new key of one embedded value": { spec: { "stats.more.a": inc(1) }, other: { "stats.more.b": inc(2) }, want: { stats: { views: 1, likes: 1, tags: ["x"], more: { n: 1, b: 2, a: 1 } } } },
+  "a claim": { filter: isNull("owner"), spec: { owner: "me", "stats.more.n": inc(1) }, other: { owner: "them" }, want: { owner: "them", stats: { views: 1, likes: 1, tags: ["x"], more: { n: 1 } } }, refused: true },
+  "a cap": { filter: lte("hits", 9), spec: { hits: inc(1), "stats.likes": 5 }, other: { hits: 10 }, want: { hits: 10 }, refused: true }
+};
+
+const stored = async (backend: Backend) => {
+  const { jobs } = define(backend);
+  return (await jobs.all().sort("uuid").list()).map((job) => ({ ...job, big: String(job.big), person: job.person?.uuid ?? null }));
+};
+
+async function seed(backend: Backend): Promise<Jobs> {
+  const { people, jobs } = define(backend);
+  await people.create({ uuid: "p", name: "Ann" });
+  for (const uuid of ["a", "b"]) {
+    await jobs.create({ uuid, title: "old", body: "kept", hits: 1, total: "1.00", big: 1n, stats: { views: 1, likes: 1, tags: ["x"], more: { n: 1 } } } as never);
+  }
+  return jobs;
+}
+
+describe("a write between a patch's read and its write", () => {
+  for (const [name, { filter, spec, other, want, refused }] of Object.entries(races)) {
+    onEveryEngine(engines, name, async (backend) => {
+      const them = await seed(backend);
+      const mine = define(interrupted(backend, () => them.patch("a", other as never))).jobs;
+      const changed = await mine.patchWhere(filter ?? all(), spec as never);
+      const alone = define(interrupted(backend, () => them.patch("b", other as never))).jobs;
+      const one = await alone.patch("b", spec as never, filter ? { where: filter } : undefined);
+      const rows = await stored(backend);
+      expect({ changed, one: one !== null }).toEqual({ changed: refused ? 1 : 2, one: !refused });
+      expect(rows).toMatchObject([{ uuid: "a", ...want }, { uuid: "b" }]);
+      expect(rows[0]!.stats).toEqual((want as { stats?: Stats }).stats ?? rows[0]!.stats);
+      return { rows, found: (await them.all().search("new", { fields: ["title", "body"], index: "words" })).length > 0 };
+    }, undefined, noRaces);
+  }
+
+  for (const [name, { filter, spec, other, want, refused }] of Object.entries(races)) {
+    it(`${name}, patched by a client of a server`, async () => {
+      const store = new InMemoryBackend();
+      const them = await seed(store);
+      const server = define(store);
+      const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: store, models: server.orm })), store.capabilities);
+      const mine = define(interrupted(remote, () => them.patch("a", other as never)));
+      await remote.handshake(mine.orm.fingerprint(), SYSTEM_CONTEXT);
+      expect(await mine.jobs.patchWhere(filter ?? all(), spec as never)).toBe(refused ? 1 : 2);
+      expect((await stored(store))[0]).toMatchObject(want);
+    });
+  }
+
+  onEveryEngine(engines, "many at once: every inc counts, one claim wins", async (backend) => {
+    await seed(backend);
+    const callers = [0, 1, 2].map(() => define(backend).jobs);
+    const runs = callers.flatMap((jobs, k) => [0, 1, 2].map((i) => jobs.patchWhere(all(), { total: inc("1.00" as never), [`stats.more.${"abc"[k]}`]: inc(1), hits: i } as never)));
+    const claims = callers.map((jobs, k) => jobs.patchWhere(isNull("owner"), { owner: `me${k}`, "stats.likes": inc(1) } as never));
+    await Promise.all(runs);
+    const won = (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
+    const rows = await stored(backend);
+    return { won, rows: rows.map(({ total, stats }) => ({ total, likes: stats.likes, more: Object.entries(stats.more!).sort() })) };
+  }, undefined, noRaces);
+
+  onEveryEngine(engines, "many at once: a claim holds beside a condition the store can't compute", async (backend) => {
+    await seed(backend);
+    const free = and(isNull("owner"), includesText("title", "OLD", { fold: true }));
+    const claims = [0, 1, 2, 3, 4].map((k) => define(backend).jobs.patchWhere(free, { owner: `me${k}` }));
+    return (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
+  }, undefined, noRaces);
+
+  for (const name of ["Postgres", "MySQL"]) {
+    it(`writes several records together, or none: a unique conflict among them [${name}]`, async (context) => {
+      await engines.exclusive(name, async () => {
+        const backend = await engines.list.find((engine) => engine.name === name)!.open();
+        if (!backend) return context.skip();
+        const codes = new RepositoryManager({ backend }).define({ name: "prc_codes", properties: { code: text({ unique: true }), total: decimal({ scale: 2 }) } });
+        for (let i = 0; i < 450; i++) codes.save(codes.createInstance({ uuid: `c${i}`, code: `c${i}`, total: "1.00" }));
+        await codes.persist();
+        const begun = vi.spyOn(backend as unknown as { transaction(...args: unknown[]): Promise<unknown> }, "transaction");
+        expect(await codes.patchWhere(all(), { total: inc("0.50") } as never)).toBe(450);
+        expect(begun).toHaveBeenCalledTimes(1);
+        await expect(codes.patchWhere(all(), { total: inc("1.00"), code: "same" } as never)).rejects.toBeInstanceOf(UniqueConstraintError);
+        expect(new Set((await codes.all().list()).map((row) => row.total))).toEqual(new Set(["1.50"]));
+      });
+    });
+  }
+
+  it("writes nothing when one of the records would hold a value its field refuses", async () => {
+    const backend = new InMemoryBackend();
+    const jobs = await seed(backend);
+    await jobs.patch("b", { hits: Number.MAX_SAFE_INTEGER });
+    await expect(jobs.patchWhere(all(), { hits: inc(1), "stats.views": inc(1) } as never)).rejects.toThrow();
+    expect((await stored(backend)).map((row) => row.stats.views)).toEqual([1, 1]);
+  });
+});

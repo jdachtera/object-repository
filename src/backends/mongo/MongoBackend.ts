@@ -20,7 +20,7 @@ import type {
   PendingQueue,
   InsertMode
 } from "../../core/Backend.ts";
-import { parseTextQuery } from "../../expressions/textSearch.ts";
+import { parseTextQuery, textWords } from "../../expressions/textSearch.ts";
 import { ProvisionWarning, isReservedModel } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan, Comparator, AggregatePlan, AggregateResultRow, AggregateStage, ExpressionNode, DatePart, ValueNode, TextMode } from "../../core/QueryPlan.ts";
@@ -40,7 +40,7 @@ import { scan } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
-import { all, inList } from "../../expressions/builders.ts";
+import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -357,6 +357,15 @@ interface Copy {
 }
 
 const copyShadow = (copy: Copy): string => (copy.kind === "ttl" ? ttlShadow(copy.path) : `${CI_FIELD}.${copy.path}`);
+
+/** Set the value at a dotted `path` of `doc`, as `$set` would: a replacement document takes no paths. */
+function setPath(doc: Record<string, unknown>, path: string, value: unknown): void {
+  const segments = path.split(".");
+  const last = segments.pop()!;
+  let at = doc;
+  for (const segment of segments) at = (at[segment] ??= {}) as Record<string, unknown>;
+  at[last] = value;
+}
 
 /** The copy of `value` a write stores, or `null` where the field holds nothing to copy (it is unset). */
 function copyValue(copy: Copy, value: unknown): unknown {
@@ -954,24 +963,35 @@ export class MongoBackend
    * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
    * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
    * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
-   * would match any of several words, and a phrase isn't stemmed. A `-` one excludes. `null` where it can't:
-   * no such index, a query with nothing to look for, a filter with a condition Mongo can't compute.
+   * would match any of several words, and a phrase isn't stemmed. With `match: "any"` they go as words. A `-`
+   * one excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
+   * several terms any of which may match (`$text` requires each phrase), a filter with a condition Mongo
+   * can't compute.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
-    if ((asked.match ?? "all") !== "all") return null;
+    const any = asked.match === "any";
+    if (!any && (asked.match ?? "all") !== "all") return null;
     const index = this.indexSpecs.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index) return null;
-    const parsed = parseTextQuery(query);
+    const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
     const { filter, residual } = this.split(plan.model, plan.where);
     if (residual) return null;
-    await this.ensureAll([plan.model]);
     const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
-    // `$text` matches any of several words; as phrases each is required, but a phrase matches as written
-    // (no stemming). So one word goes as a word, stemmed, and several as phrases.
-    const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
-    const required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
-    const search = [...required, ...parsed.exclude.map((term) => `-${phrase(term)}`)].join(" ");
+    let required: string[];
+    if (any && parsed.include.length > 1) {
+      const words = parsed.include.map(textWords);
+      if (words.some((sequence) => sequence.length > 1)) return null;
+      required = words.flat();
+    } else {
+      const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
+      required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
+    }
+    if (required.length === 0) return null;
+    await this.ensureAll([plan.model]);
+    // One word excludes itself (and its other forms, stemmed); as a phrase it would exclude every word it is part of.
+    const excluded = parsed.exclude.map((term) => (textWords(term).length === 1 ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
+    const search = [...required, ...excluded].join(" ");
     const score = { $meta: "textScore" };
     const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
     if (plan.paging.start) options.skip = plan.paging.start;
@@ -1094,12 +1114,26 @@ export class MongoBackend
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const key = keyFilter(uuid, this.identityFor(model));
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     await collection.updateOne(key, update).catch((error: unknown) => {
       throw this.uniqueViolation(error) ?? error;
     });
     if (after) await collection.updateOne(key, after);
     await this.emitWritten(model, key);
+  }
+
+  /**
+   * `ops` with each `set` value in the form a save stores it in (`toStoredFields`): a bigint() or decimal()
+   * key as the native number, a reference as the identity's id.
+   */
+  private storedOps(model: string, ops: Record<string, PatchOp>): Record<string, PatchOp> {
+    const [identity, natives] = [this.identityFor(model), this.natives(model)];
+    return Object.fromEntries(
+      Object.entries(ops).map(([name, op]): [string, PatchOp] => {
+        if (op.kind !== "set" || name === "uuid") return [name, op];
+        return [name, { kind: "set", value: toStoredFields({ [name]: op.value }, model, identity, natives)[name] as JsonValue }];
+      })
+    );
   }
 
   /**
@@ -1196,21 +1230,19 @@ export class MongoBackend
    * a conditional patch is still checked by the update itself. The keys go `KEY_CHUNK` at a time, so a
    * command stays well inside Mongo's 16 MB.
    */
-  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
-    const split = this.split(model, where);
-    if (split.residual) {
-      // Matched in memory, then patched by uuid: the part of `where` Mongo can't compute isn't re-checked
-      // in the update, so a write in between can still move a record out of it.
-      const rows = await this.inMemory({ model, where, order: [], paging: { start: 0 } }, split.filter, split.residual);
-      return rows.length ? this.patchMany(model, inList("uuid", rows.map((row) => String(row.uuid))).serialize(), ops, ctx) : 0;
-    }
-    const filter = split.filter;
-    const { update, after } = compileMongoUpdate(ops, this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
+    const { filter, residual } = this.split(model, where);
+    const matching: QueryPlan = { model, where, order: [], paging: { start: 0 } };
+    const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
+    // What Mongo can't compute of `where` is matched in memory, and not checked again by the update: a write in
+    // between can still move a record out of that part. The rest still guards the write.
+    const keys = residual
+      ? (await this.inMemory(matching, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
+      : (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
       const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };
@@ -1435,35 +1467,41 @@ export class MongoBackend
     };
     for (const change of saved) {
       const id = String(change.record.uuid);
-      // With a `dirty` hint (§12), $set/$unset only the fields that actually changed instead of the
-      // whole document — `record` always carries the complete row regardless, so this is purely an
-      // optimization: a field absent from `dirty` keeps whatever value the document already has.
+      const filter = keyFilter(id, this.identityFor(change.model));
+      // Without a `dirty` hint the record replaces the document, but for its `_id`: a field it doesn't hold
+      // is gone. With one (§12), $set/$unset only the fields that actually changed instead: `record` always
+      // carries the complete row regardless, but a field absent from `dirty` keeps the value the document
+      // has by now.
       const fields = change.dirty
         ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
         : change.record;
       const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
+      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
+      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
+      // The BSON date copy of each TTL field this write sets (or clears).
+      const whole = !change.dirty && !change.insert;
+      for (const copy of this.copies(change.model)) {
+        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
+        const value = copyValue(copy, getPath(change.record, copy.path));
+        if (value === null) unset[copyShadow(copy)] = "";
+        else if (whole) setPath(stored, copyShadow(copy), value);
+        else stored[copyShadow(copy)] = value;
+      }
+      if (whole) {
+        push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
+        continue;
+      }
       // Mongo rejects an empty `$set` (`FailedToParse: '$set' is empty`) and that failure takes the
       // whole `bulkWrite` — every unrelated write batched with it — down. A dirty hint naming only
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
-      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
-      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
-      // The BSON date copy of each TTL field this write sets (or clears).
-      for (const copy of this.copies(change.model)) {
-        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
-        const value = copyValue(copy, getPath(change.record, copy.path));
-        if (value !== null) stored[copyShadow(copy)] = value;
-        else unset[copyShadow(copy)] = "";
-      }
       const update: Record<string, object> = {};
       // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
       if (change.insert) update.$setOnInsert = stored;
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
-      push(change.model, id, {
-        updateOne: { filter: keyFilter(id, this.identityFor(change.model)), update, upsert: true }
-      });
+      push(change.model, id, { updateOne: { filter, update, upsert: true } });
     }
     for (const change of removed) {
       const id = String(change.record.uuid);

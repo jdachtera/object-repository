@@ -2,8 +2,8 @@ import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, Expr
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
 import { all, and, contains, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
-import type { IndexSpec } from "../core/Backend.ts";
-import { parseTextQuery, textScore, textSearch, textWords, wordScore, type TextFields } from "../expressions/textSearch.ts";
+import type { IndexSpec, TextSearchOptions } from "../core/Backend.ts";
+import { parseTextQuery, scoreRecords, textSearch, textWords, type TextFields, type TextQuery } from "../expressions/textSearch.ts";
 import { wordListName } from "./derived.ts";
 import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
@@ -93,8 +93,10 @@ export interface Queryable<T> {
     step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
     options?: ReadOptions
   ): Promise<Array<{ record: T; depth: number }> | null>;
+  /** Whether one of these fields is being renamed: what an index keeps of it may be out of date (`mirror.ts`). */
+  renaming?(paths: readonly string[]): Promise<boolean>;
   /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
-  runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
+  runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: T; score: number }> | null>;
   /** The records whose vector is nearest to a given one (`nearest`), best first. */
   runNearest?(plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
   /** The model's indexes, for what a `portable` one keeps. */
@@ -584,49 +586,52 @@ export class QueryCollection<T> {
    * ties in this collection's order; `limit` keeps the best ones. Every match is read and scored in
    * memory: narrow the collection first where the set is large.
    *
+   * Every word and phrase of the query is required. With `match: "any"` one is enough, for a question typed
+   * in full or for one half of a retrieval (`mergeRanked`): records are then ranked by the words they hold,
+   * a rare one weighing more than a common one.
+   *
    * With `index`, the name of a declared `text` index over those fields, an engine with full-text search
-   * (Postgres, Mongo) runs it instead, through the index, under this collection's filter: then matching
+   * (Postgres, Mongo, SQLite) runs it instead, through the index, under this collection's filter: then matching
    * and ranking are the engine's (stemming and stop words by the index's `language`, its own score), not
    * the portable ones. The engine searches the index as a whole, so with only some of its fields in
-   * `fields` it isn't asked. Elsewhere it is the portable search, over the records holding every word of
-   * the query where the index is `portable`: that one matches whole words, and takes only its fields.
+   * `fields` it isn't asked. Elsewhere it is the portable search, over the records holding the words of
+   * the query where the index is `portable`: that one matches whole words, and takes only its fields. While
+   * one of the fields is being renamed (its window is open), the index is left out, and all is read.
    */
-  async search(query: string, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }>> {
-    const index = options.index === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === options.index && spec.text);
-    const names: readonly string[] = Array.isArray(options.fields) ? options.fields : Object.keys(options.fields);
-    if (options.index !== undefined && this.source.runTextSearch && (index?.fields.every((field) => names.includes(field.path)) ?? true)) {
-      const paging: Paging = options.limit === undefined ? { start: 0 } : { start: 0, end: options.limit };
-      const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, options.index, query, this.opts());
+  async search(query: string, options: { fields: TextFields; index?: string; limit?: number; match?: "all" | "any" }): Promise<Array<{ record: T; score: number }>> {
+    const { fields, limit, match } = options;
+    const names: readonly string[] = Array.isArray(fields) ? fields : Object.keys(fields);
+    const indexName = options.index !== undefined && !(await this.source.renaming?.(names)) ? options.index : undefined;
+    const index = indexName === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === indexName && spec.text);
+    if (indexName !== undefined && this.source.runTextSearch && (index?.fields.every((field) => names.includes(field.path)) ?? true)) {
+      const paging: Paging = limit === undefined ? { start: 0 } : { start: 0, end: limit };
+      const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, indexName, query, this.opts(), { match });
       if (native) return native;
     }
-    const parsed = parseTextQuery(query);
-    const byWords = await this.searchWords(parsed, options);
-    if (byWords) return byWords;
-    const rows = await this.filter(textSearch(options.fields, query)).list();
-    const scored = rows.map((record, index) => ({ record, score: textScore(record as object, options.fields, parsed), index }));
-    scored.sort((a, b) => b.score - a.score || a.index - b.index);
-    const kept = options.limit === undefined ? scored : scored.slice(0, options.limit);
-    return kept.map(({ record, score }) => ({ record, score }));
+    const parsed = parseTextQuery(query, { match });
+    const holding = index?.portable ? this.holdingWords(parsed, names, index, match) : null;
+    const records = await this.filter(holding ?? textSearch(fields, query, { match })).list();
+    const scores = scoreRecords(records as object[], fields, parsed, { match, matching: holding ? "words" : "parts" });
+    // The word lists only narrow what is read; the filter without them has decided what matches.
+    const hits = records.flatMap((record, at) => (holding && scores[at] === null ? [] : [{ record, score: scores[at] ?? 0, at }]));
+    hits.sort((a, b) => b.score - a.score || a.at - b.at);
+    return (limit === undefined ? hits : hits.slice(0, limit)).map(({ record, score }) => ({ record, score }));
   }
 
   /**
-   * `search` through the word lists a `portable` text index keeps, one per field: the store finds the records
-   * holding every word of the query in one of `fields` (and those without a list yet), which are matched by
-   * whole word and scored here.
+   * The records a `portable` text index leaves to look at for `parsed`, by the word lists it keeps, one per
+   * field: those holding the words of every term (of any, with `match: "any"`) in one of `names`, and those
+   * without a list yet. All of them for a query of exclusions alone. `null` for one without a word.
    */
-  private async searchWords(parsed: ReturnType<typeof parseTextQuery>, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }> | null> {
-    const index = options.index === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === options.index && spec.text);
-    const words = [...new Set(parsed.include.flatMap(textWords))];
-    if (!index?.portable || words.length === 0) return null;
-    const names: readonly string[] = Array.isArray(options.fields) ? options.fields : Object.keys(options.fields);
+  private holdingWords(parsed: TextQuery, names: readonly string[], index: IndexSpec, match: "all" | "any" | undefined): Expression | null {
+    const terms = parsed.include.map(textWords).filter((words) => words.length > 0);
+    if (terms.length === 0 && (parsed.include.length > 0 || parsed.exclude.length === 0)) return null;
     const outside = names.find((name) => !index.fields.some((field) => field.path === name));
     if (outside !== undefined) throw new Error(`search(): "${outside}" is not covered by the index "${index.name}".`);
+    if (terms.length === 0) return all();
     const lists = names.map(wordListName);
-    const holds = and(...words.map((word) => or(...lists.map((list) => contains(list, word)))));
-    const rows = await this.filter(or(...lists.map((list) => isNull(list)), holds)).list();
-    const scored = rows.map((record, at) => ({ record, score: wordScore(record as object, options.fields, parsed), at })).filter(({ score }) => score > 0);
-    scored.sort((a, b) => b.score - a.score || a.at - b.at);
-    return (options.limit === undefined ? scored : scored.slice(0, options.limit)).map(({ record, score }) => ({ record, score }));
+    const holds = (words: readonly string[]) => and(...[...new Set(words)].map((word) => or(...lists.map((list) => contains(list, word)))));
+    return or(...lists.map((list) => isNull(list)), match === "any" && terms.length > 1 ? or(...terms.map(holds)) : holds(terms.flat()));
   }
 
   /**

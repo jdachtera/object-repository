@@ -63,6 +63,8 @@ for application-level gaps.
   on SQL, one read per level elsewhere and behind a `PolicyBackend`.
 - **Search:** `search(query, { fields, limit })` and the filter `textSearch(fields, query)`: words,
   `"phrases"` and `-exclusions`, folded, ranked by `textScore`; matched in memory over the narrowed rows.
+  Every word is required; `match: "any"` takes a record holding any of them, the rarest words counting most,
+  for a question typed in full.
   With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
   (`tsvector @@ websearch_to_tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
   and accents folded) search through it with their own matching and ranking (stemming by `language` on

@@ -7,7 +7,11 @@
  * `-"two words"`) to exclude. A term matches as a substring of any of `fields`. The filter is built of
  * `includesText(…, { fold: true })`, so it runs where folded matching runs: in memory over the rows the
  * rest of the filter narrows to in the store. It is not an inverted index: no stemming, no stop words.
+ *
+ * With `match: "any"` one of the words or phrases is enough, as a question typed in full needs; punctuation
+ * around a word ("password?") isn't part of it then.
  */
+import type { TextSearchOptions } from "../core/Backend.ts";
 import type { Expression } from "./Expression.ts";
 import { all, and, includesText, not, or } from "./builders.ts";
 import { foldText } from "./nodes.ts";
@@ -27,11 +31,14 @@ export function textWords(text: string): string[] {
 export type TextFields = readonly string[] | Readonly<Record<string, number>>;
 
 /** Parse a search-box query (see the module comment). Empty terms are dropped. */
-export function parseTextQuery(query: string): TextQuery {
+export function parseTextQuery(query: string, options: TextSearchOptions = {}): TextQuery {
   const include: string[] = [];
   const exclude: string[] = [];
+  // What surrounds a word in a sentence; `c++` and `c#` keep their ends.
+  const around = /^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}+#]+$/gu;
+  const bare = (word: string) => (options.match === "any" ? word.replace(around, "") : word);
   for (const match of query.matchAll(/(-?)(?:"([^"]*)"?|(\S+))/g)) {
-    const term = foldText((match[2] ?? match[3] ?? "").trim().replace(/\s+/g, " "));
+    const term = foldText((match[2] ?? bare(match[3] ?? "")).trim().replace(/\s+/g, " "));
     if (!term || (match[1] === "" && term === "-")) continue;
     (match[1] ? exclude : include).push(term);
   }
@@ -44,12 +51,16 @@ function fieldNames(fields: TextFields): string[] {
   return names as string[];
 }
 
-/** A filter: every included term in one of `fields`, no excluded term in any. An empty query matches all. */
-export function textSearch(fields: TextFields, query: string): Expression {
+/**
+ * A filter: every included term in one of `fields` (with `match: "any"`, one of them), no excluded term in
+ * any. An empty query matches all.
+ */
+export function textSearch(fields: TextFields, query: string, options: TextSearchOptions = {}): Expression {
   const names = fieldNames(fields);
-  const parsed = parseTextQuery(query);
+  const parsed = parseTextQuery(query, options);
   const anyField = (term: string) => or(...names.map((name) => includesText(name, term, { fold: true })));
-  const parts = [...parsed.include.map(anyField), ...parsed.exclude.map((term) => not(anyField(term)))];
+  const included = parsed.include.map(anyField);
+  const parts = [...(options.match === "any" && included.length > 1 ? [or(...included)] : included), ...parsed.exclude.map((term) => not(anyField(term)))];
   return parts.length === 0 ? all() : parts.length === 1 ? parts[0]! : and(...parts);
 }
 
@@ -77,27 +88,62 @@ function sequences(words: readonly string[], term: readonly string[]): number {
   return count;
 }
 
+/** How a term is looked for: as a part of the text (a whole word counts twice), or by whole words, as an engine's text index does. */
+type Matching = "parts" | "words";
+
+const weighted = (fields: TextFields): Array<[string, number]> =>
+  Array.isArray(fields) ? fields.map((name: string) => [name, 1]) : Object.entries(fields as Record<string, number>);
+
 /**
- * `textScore` by whole words, as an engine's text index matches: a term counts where its words follow one
- * another in a field. 0 when an included term is nowhere, or an excluded one is somewhere.
+ * How often `record` holds each included term of `query`, a field's occurrences times its weight; `null` for a
+ * term of punctuation alone, which no whole word matches. `null` when it holds an excluded one.
  */
-export function wordScore(record: object, fields: TextFields, query: TextQuery): number {
-  const texts = (Array.isArray(fields) ? fields.map((name): [string, number] => [name as string, 1]) : Object.entries(fields as Record<string, number>)).map(
-    ([name, weight]) => ({ words: textWords(textAt(record, name)), weight })
-  );
-  const scoreOf = (term: string) => {
-    const words = textWords(term);
-    return words.length === 0 ? null : texts.reduce((sum, text) => sum + sequences(text.words, words) * text.weight, 0);
+function termCounts(record: object, fields: TextFields, query: TextQuery, matching: Matching): Array<number | null> | null {
+  // How often a term is in each field, by the field's text prepared once.
+  const byParts = (text: string) => {
+    const folded = foldText(text);
+    return (term: string) => {
+      const found = occurrences(folded, term);
+      return found.all + found.words;
+    };
   };
-  if (query.exclude.some((term) => (scoreOf(term) ?? 0) > 0)) return 0;
-  let score = 0;
-  for (const term of query.include) {
-    const found = scoreOf(term);
-    if (found === null) continue; // nothing but punctuation: no word to look for
-    if (found === 0) return 0;
-    score += found;
+  const byWords = (text: string) => {
+    const words = textWords(text);
+    return (term: string) => sequences(words, textWords(term));
+  };
+  const texts = weighted(fields).map(([name, weight]) => ({ in: (matching === "words" ? byWords : byParts)(textAt(record, name)), weight }));
+  const count = (term: string): number | null =>
+    matching === "words" && textWords(term).length === 0 ? null : texts.reduce((sum, text) => sum + text.in(term) * text.weight, 0);
+  return query.exclude.some((term) => (count(term) ?? 0) > 0) ? null : query.include.map(count);
+}
+
+/** BM25's saturation: how soon another occurrence of a word stops adding to a score. */
+const SATURATION = 1.2;
+
+/**
+ * The score of each of `records` for `query`, higher being better; `null` for one that doesn't match. Where
+ * every term is required it is the sum of `termCounts`. Where any is enough, a term weighs by how rare it is
+ * among the matching records (BM25's weight), so that a question's "how" and "the" count for little, and
+ * one repeated often doesn't outweigh the others.
+ */
+export function scoreRecords(
+  records: readonly object[],
+  fields: TextFields,
+  query: TextQuery,
+  options: TextSearchOptions & { matching: Matching }
+): Array<number | null> {
+  const counts = records.map((record) => termCounts(record, fields, query, options.matching));
+  if (options.match !== "any" || query.include.length === 0) {
+    return counts.map((terms) => (!terms || terms.includes(0) ? null : terms.reduce<number>((sum, n) => sum + (n ?? 0), 0)));
   }
-  return score;
+  const matching = counts.map((terms) => (terms?.some((n) => n) ? terms : null));
+  const total = matching.filter(Boolean).length;
+  const weights = query.include.map((_, i) => {
+    const holding = matching.filter((terms) => terms?.[i]).length;
+    return Math.log(1 + (total - holding + 0.5) / (holding + 0.5));
+  });
+  const saturated = (n: number) => (n * (SATURATION + 1)) / (n + SATURATION);
+  return matching.map((terms) => terms && terms.reduce<number>((sum, n, i) => sum + weights[i]! * saturated(n ?? 0), 0));
 }
 
 /**
@@ -106,19 +152,5 @@ export function wordScore(record: object, fields: TextFields, query: TextQuery):
  * or an excluded one is present — a record `textSearch` leaves out. Higher is better.
  */
 export function textScore(record: object, fields: TextFields, query: string | TextQuery): number {
-  const weights: Record<string, number> = Array.isArray(fields) ? Object.fromEntries(fields.map((name) => [name, 1])) : { ...(fields as Record<string, number>) };
-  const parsed = typeof query === "string" ? parseTextQuery(query) : query;
-  const texts = Object.keys(weights).map((name) => ({ text: foldText(textAt(record, name)), weight: weights[name]! }));
-  if (parsed.exclude.some((term) => texts.some(({ text }) => text.includes(term)))) return 0;
-  let score = 0;
-  for (const term of parsed.include) {
-    let termScore = 0;
-    for (const { text, weight } of texts) {
-      const { all, words } = occurrences(text, term);
-      termScore += (all + words) * weight;
-    }
-    if (termScore === 0) return 0;
-    score += termScore;
-  }
-  return score;
+  return scoreRecords([record], fields, typeof query === "string" ? parseTextQuery(query) : query, { matching: "parts" })[0] ?? 0;
 }

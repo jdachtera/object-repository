@@ -13,7 +13,8 @@ import { gte } from "../expressions/index.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
-import type { Backend } from "../core/Backend.js";
+import type { Backend, TextSearchingBackend } from "../core/Backend.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -66,6 +67,29 @@ describe("the engine's own full-text search", () => {
           const ranked = await posts.all().search("cream", { fields: ["title", "body"], index: "posts_text" });
           expect(ranked[0]!.record.uuid).toBe("p1"); // three mentions beat one
           expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score);
+        } finally {
+          (backend as Partial<{ close(): void }>).close?.();
+        }
+      });
+    });
+  }
+
+  for (const name of ["Postgres", "Mongo", "SQLite"]) {
+    it(`answers a search for any of the words [${name}]`, async (ctx) => {
+      const engine = engines.list.find((candidate) => candidate.name === name)!;
+      await engines.exclusive(name, async () => {
+        const backend = await engine.open();
+        if (!backend) return ctx.skip();
+        try {
+          const posts = await setup(backend, "english");
+          const plan = { model: "nts_posts", where: gte("year", 2020).serialize(), order: [], paging: { start: 0, end: 10 } };
+          const native = async (query: string) => (await (backend as unknown as TextSearchingBackend).textSearch(plan, "posts_text", query, SYSTEM_CONTEXT, { match: "any" }))?.map((hit) => hit.row.uuid);
+          const word = name === "SQLite" ? "running" : "runs"; // FTS5 doesn't stem
+          expect((await native(`who ${word} for tomatoes? tomato`))!.sort()).toEqual(["p3", "p4"]);
+          expect(await native("bread, -fresh")).toEqual([]);
+          const hits = await posts.all().search("cream, dairy or tomato?", { fields: ["title", "body"], index: "posts_text", match: "any" });
+          expect(ids(hits)).toEqual(["p1", "p2", "p3"]);
+          if (name !== "Mongo") expect(hits[0]!.record.uuid).toBe("p3"); // two of the words beat one: Mongo's score counts mentions
         } finally {
           (backend as Partial<{ close(): void }>).close?.();
         }

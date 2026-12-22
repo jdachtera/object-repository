@@ -93,6 +93,10 @@ export class QueryCache<T> {
   getBaseline(uuid: Uuid): JsonObject | undefined {
     return this.baseline.get(uuid);
   }
+  /**
+   * Copied one level deep: what is nested is shared with `record`, never with an instance, which holds copies of
+   * its own (`ScalarProperty.decode`).
+   */
   setBaseline(uuid: Uuid, record: JsonObject): void {
     this.baseline.set(uuid, { ...record });
   }

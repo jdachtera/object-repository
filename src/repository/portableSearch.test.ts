@@ -388,3 +388,30 @@ onEveryEngine(engines, "an index name no store takes as a column, and long or ne
   expect(new Set([long, `${long}_too`, "meta.note"].map(wordListName)).size).toBe(3);
   return [await hits("one", long), await hits("two", `${long}_too`), await hits("three", "meta.note"), await hits("one", `${long}_too`), (await notes.all().nearest("embedding" as never, [1, 0], { metric: "dot" })).length];
 });
+
+describe("an upsert with a portable index over several fields", () => {
+  const define = (backend: Backend) =>
+    new RepositoryManager({ backend }).define({
+      name: "ps_keyed",
+      properties: { key: text({ unique: true }), title: text(), body: text(), meta: embedded<{ note?: string; n?: number }>() },
+      indexes: [{ name: "words", fields: ["title", "body", "meta.note"], text: true, portable: true }]
+    });
+
+  it("stays one operation of the store, whichever of them it sets [Mongo]", async (context) => {
+    await engines.exclusive("Mongo", async () => {
+      const backend = await engines.list.find((engine) => engine.name === "Mongo")!.open();
+      if (!backend) return context.skip();
+      const upsert = vi.spyOn(backend as unknown as { upsert(...args: unknown[]): Promise<void> }, "upsert");
+      const callers = [define(backend), define(backend), define(backend)];
+      for (const [key, set] of [["a", { title: "granite" }], ["b", { meta: { note: "granite", n: 1 } }]] as const) {
+        for (let round = 0; round < 3; round++) await Promise.all(callers.map((docs) => docs.upsert(eq("key", key), { set, setOnInsert: { body: "marble" } })));
+      }
+      expect(upsert).toHaveBeenCalledTimes(18);
+      expect(await callers[0]!.all().count()).toBe(2);
+      const found = await callers[0]!.all().search("granite marble", { fields: ["title", "body", "meta.note"], index: "words" });
+      expect(found.map((hit) => hit.record.key).sort()).toEqual(["a", "b"]);
+      const row = (await backend.query({ model: "ps_keyed", where: eq("key", "b").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT))[0]!;
+      expect(row[wordListName("meta.note")]).toEqual(["", "granite"]);
+    });
+  });
+});
