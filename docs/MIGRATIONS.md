@@ -375,7 +375,8 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     every read.
 12. **Older builds writing a retyped field during a window.** A widening `retypeField` runs at the
     expand, while older builds still write the old type: SQL converts it, a document store keeps it as
-    written, and text written into a field retyped to `json` is stored as raw text. An older build reads
+    written (as it keeps what a newer build wrote in the new type before the migration ran), and text
+    written into a field retyped to `json` is stored as raw text. An older build reads
     a wider decimal column, but one of a release before 3.0.0 fails on the digits it doesn't expect. Retype
     after every older build is gone, or add a new field of the new type behind a rename window.
 13. **Renaming an indexed field.** On SQLite, IndexedDB and Mongo an index stays on the old field path

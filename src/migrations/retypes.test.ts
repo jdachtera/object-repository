@@ -62,11 +62,11 @@ const PAIRS: Array<[from: StoredType, to: StoredType]> = [
 /** Those a SQL store can't do in statements alone: it rewrites the records, and needs the model for that. */
 const NEEDS_MODEL = new Set(["float", "vector(3)"]);
 
-function property(type: string) {
+function property(type: string, options: object = { unique: true }) {
   const spec = decimalSpec(type);
-  if (spec) return decimal({ ...spec, unique: true });
+  if (spec) return decimal({ ...spec, ...options });
   if (type === "vector(3)") return vector({ dimensions: 3 });
-  return { integer, bigint, float, text }[type as "integer"]({ unique: true });
+  return { integer, bigint, float, text }[type as "integer"](options);
 }
 
 const plain = (value: unknown): unknown => (typeof value === "bigint" ? `${value}n` : value);
@@ -271,6 +271,46 @@ onEveryEngine(engines, "a rollback that would narrow a type is refused, and chan
   await docs.create({ uuid: "b", v: "9.9999", note: "n" });
   const refused = await orm.rollback([migration]).then(() => "rolled back", (error: Error) => [error.name, error.message.replace(/\s+/g, " ")]);
   return { refused, left: (await docs.all().sort("uuid").list()).map(({ v, note }: any) => [v, note]) };
+});
+
+describe("a newer build that writes before the migration has run", () => {
+  const FIELDS: Array<[field: string, from: StoredType, to: StoredType, before: unknown, ahead: unknown, want: unknown]> = [
+    ["a", "integer", "decimal(20,4)", 5, "7.1234", "5.0000"],
+    ["b", "bigint", "decimal(22,2)", 9007199254740995n, "7.12", "9007199254740995.00"],
+    ["c", "decimal(12,2)", "decimal(16,4)", "1.50", "2.2512", "1.5000"],
+    ["d", "bigint", "text", 9007199254740995n, "012", "9007199254740995"],
+    ["e", "decimal(12,2)", "text", "1.50", "12.5 or so", "1.50"]
+  ];
+  const shape = (at: 1 | 2) => ({ ...Object.fromEntries(FIELDS.map((field) => [field[0], property(field[at], {})])), note: text() });
+  const reason = "its column refuses or rounds what the old type can't hold, and the application is told";
+  for (const defineFirst of [true, false]) {
+    onEveryEngine(
+      engines,
+      `doesn't stop it, and keeps what it wrote, the model defined ${defineFirst ? "before" : "after"} the migration`,
+      async (backend) => {
+        const old = await defined(backend, "rty_ahead", shape(1));
+        await old.docs.create({ uuid: "a", ...Object.fromEntries(FIELDS.map(([field, , , before]) => [field, before])) });
+        const newer = await defined(backend, "rty_ahead", shape(2));
+        for (const [field, , , , ahead] of FIELDS) await newer.docs.create({ uuid: `b${field}`, [field]: ahead });
+        // The older one still reads an amount of more decimal places than it knows.
+        expect((await (await defined(backend, "rty_ahead", shape(1))).docs.get("bc")).c).toBe("2.2512");
+        const { orm } = defineFirst ? await defined(backend, "rty_ahead", shape(2)) : { orm: new RepositoryManager({ backend: restarted(backend) }) };
+        const up = (m: MigrationBuilder) => {
+          m.transform("rty_ahead", "note", ["note"], undefined, { phase: "expand" });
+          for (const [field, from, to] of FIELDS) m.retypeField("rty_ahead", field, from, to);
+        };
+        await orm.migrate([{ name: "types", up, transforms: { note: (record) => ({ ...record, note: "seen" }) } }]);
+        const { docs } = await defined(backend, "rty_ahead", shape(2));
+        for (const [field, , , , ahead, want] of FIELDS) {
+          expect([(await docs.get("a"))[field], (await docs.get(`b${field}`))[field]]).toEqual([want, ahead]);
+          expect(await docs.all().filter(eq(field, ahead as never)).count()).toBe(1);
+        }
+        return (await docs.all().sort("uuid").list()).map((record: any) => record.note);
+      },
+      120_000,
+      { SQLite: reason, "Postgres (pg-mem)": reason, Postgres: reason, MySQL: reason }
+    );
+  }
 });
 
 describe("a bigint() or decimal() in Mongo", () => {

@@ -112,6 +112,14 @@ export function decimalKeyOf(value: unknown, precision: number, scale: number): 
   return decimalKey(units, precision, scale);
 }
 
+/** The key of an amount at the scale it is written with, whatever its field's is; null where no `decimal()` holds it. */
+export function ownDecimalKey(text: string): string | null {
+  const plain = plainDecimal(text);
+  const scale = plain.split(".")[1]?.length ?? 0;
+  const units = scale > DECIMAL_MAX_SCALE ? "" : decimalUnits(plain, DECIMAL_MAX_PRECISION, scale);
+  return typeof units === "string" ? null : decimalKey(units, DECIMAL_MAX_PRECISION, scale);
+}
+
 /** Plain decimal digits without the zeros a fraction ends in. */
 const withoutZeros = (text: string): string => (text.includes(".") ? text.replace(/\.?0+$/, "") : text);
 
