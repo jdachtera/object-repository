@@ -6,11 +6,13 @@
  * plain column references — no JSON extraction or casts.
  */
 import { describe, it, expect } from "vitest";
-import { compileWhere, compileValue, compileAggregate } from "./sql/compile.js";
+import fc from "fast-check";
+import { compileWhere, compileValue, compileAggregate, compileOrder, compileWindow } from "./sql/compile.js";
 import { postgresDialect as PG, mysqlDialect as MY, physicalIndexName } from "./sql/dialect.js";
+import { sqliteDialect as SQLITE } from "./sql/sqliteDialect.js";
 import { lowerToSql } from "./sql/lower.js";
 import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mul, cond, cmp } from "../expressions/index.js";
-import type { AggregatePlan } from "../core/QueryPlan.js";
+import type { AggregatePlan, ExpressionNode, ValueNode } from "../core/QueryPlan.js";
 
 const w = (expr: { serialize: () => import("../core/QueryPlan.js").ExpressionNode }, d: typeof PG | typeof MY) =>
   compileWhere(expr.serialize(), d);
@@ -299,6 +301,52 @@ describe("SQL dialect compilation (columnar)", () => {
       params: ["a", 1, 2, "a", 1, 2]
     });
     expect(w(and(gt(mul(field("n"), 2), 5)), PG)!.sql).not.toContain("CASE");
+  });
+
+  // Placeholders take their values by position. MySQL's driver leaves out what is one too many at the end, so every
+  // condition behind the miscounted one is compared with another's value, an access rule's among them.
+  it("binds a value for every place in a statement, and no other", () => {
+    const columns = new Map([["name", "text"], ["n", "integer"], ["f", "float"], ["on", "boolean"], ["at", "date"], ["tags", "array"], ["big", "bigint"], ["price", "decimal(10,2)"]]);
+    const { value: node } = fc.letrec<Record<"value", ValueNode>>((tie) => {
+      const [value, op] = [tie("value"), fc.constantFrom("=", "!=", ">", "<", ">=", "<=")];
+      const some = fc.array(value, { minLength: 1, maxLength: 3 });
+      return {
+        value: fc.oneof(
+          { maxDepth: 4, withCrossShrink: true },
+          fc.oneof(
+            fc.constantFrom("name", "name", "n", "f", "on", "at", "uuid", "owner").map((path) => ({ type: "field", path })),
+            fc.constantFrom("?", "a", "", 0, 2, -1.5, true, null).map((literal) => ({ type: "lit", value: literal }))
+          ),
+          fc.record({ type: fc.constant("arith"), op: fc.constantFrom("+", "-", "*", "/", "%", "&", "|", "^"), operands: fc.array(value, { minLength: 2, maxLength: 2 }) }),
+          fc.record({ type: fc.constantFrom("concat", "coalesce", "vand", "vor"), operands: some }),
+          fc.record({ type: fc.constantFrom("neg", "vnot"), operand: value }),
+          fc.record({ type: fc.constant("vcompare"), op, left: value, right: value }),
+          fc.record({ type: fc.constant("cond"), test: value, then: value, otherwise: value }),
+          fc.record({ type: fc.constant("switch"), branches: fc.array(fc.record({ when: value, then: value }), { minLength: 1, maxLength: 2 }), otherwise: value }),
+          fc.record({ type: fc.constant("fn"), fn: fc.constantFrom("lower", "upper", "length", "md5", "toNumber", "toInt"), operand: value }),
+          fc.record({ type: fc.constant("fn"), fn: fc.constant("substr"), operand: value, args: fc.constantFrom([1], [0, 2]) }),
+          fc.record({ type: fc.constant("fn"), fn: fc.constant("replaceAll"), operand: value, args: fc.constantFrom(["a", "b"], ["?", ""]) })
+        ) as fc.Arbitrary<ValueNode>
+      };
+    });
+    const holes = (sql: string) => sql.split("?").length - 1;
+    let compiled = 0;
+    fc.assert(
+      fc.property(node, node, (a, b) => {
+        for (const d of [PG, MY, SQLITE]) {
+          const where = { type: "and", expressions: [eq("name", "x").serialize(), { type: "expr", left: a, comparator: ">", right: b }] } as ExpressionNode;
+          const order = [{ property: "", expr: a, descending: true, nulls: "first" as const }];
+          const plan = { model: "m", where: { type: "all" as const } };
+          const window = compileWindow({ ...plan, partitionBy: [b], order, functions: [{ name: "r", kind: "rowNumber" }] }, d, columns);
+          const grouped = compileAggregate({ ...plan, groupBy: [a], aggregates: [{ name: "x", op: "sum", value: b }, { name: "y", op: "countDistinct", value: b }] }, d, columns, d === PG);
+          const frags = [compileValue(a, d, columns), compileWhere(where, d, columns), compileOrder(order, d, columns), window && { sql: window.columns, params: window.params }];
+          frags.push(grouped && { sql: grouped.columns + grouped.groupBy, params: [...grouped.params, ...grouped.groupParams] });
+          for (const frag of frags) if (frag && ++compiled) expect([d.name, frag.sql, frag.params.length]).toEqual([d.name, frag.sql, holes(frag.sql)]);
+        }
+      }),
+      { numRuns: 1000 }
+    );
+    expect(compiled).toBeGreaterThan(1000);
   });
 
   it("paging clauses differ (Postgres bare OFFSET, MySQL max-LIMIT OFFSET)", () => {

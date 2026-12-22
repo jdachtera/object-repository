@@ -26,7 +26,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { applied, arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -575,28 +575,19 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     case "fn": {
       const operand = value(node.operand);
       if (!operand) return null;
-      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
+      const { fn } = node;
+      if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
-        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
-        if (!compiled) return null;
-        // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
-        const uses = compiled.sql.split(operand.sql).length - 1;
-        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+        return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
       }
-      if (node.fn === "lower" || node.fn === "upper") {
-        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
-        if (!sql) return null;
-        // The operand may appear more than once in the folded SQL: bind its params for each.
-        const uses = sql.split(operand.sql).length - 1;
-        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+      if (fn === "lower" || fn === "upper") {
+        return applied(operand, (sql) => d.caseFold?.(sql, fn === "upper", textOperand(node.operand, columns)));
       }
       // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
       // already numeric on every row compiles; text casts run in memory.
       if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
-      if (node.fn === "toNumber") return operand;
-      const truncated = d.truncate(operand.sql);
-      const uses = truncated.split(operand.sql).length - 1;
-      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+      if (fn === "toNumber") return operand;
+      return applied(operand, (sql) => `(${d.truncate(sql)} + 0)`);
     }
     default:
       return null; // datepart / datestring → scan fallback

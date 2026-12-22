@@ -77,6 +77,28 @@ export function truncated(q: SqlFragment, truncate: (sql: string) => string): Sq
 }
 
 /**
+ * What `call`, a dialect's rendering of a function, makes of `operand`: with the operand's params once for every
+ * place it is named in, and the function's own (`replaceAll`'s texts) where its placeholders are. `call` is given
+ * a stand-in, for an operand that is a bare `?` can't be told from those. `null` where the dialect has no such
+ * function, or its placeholders and params don't pair up.
+ */
+export function applied(operand: SqlFragment, call: (sql: string) => SqlFragment | string | null | undefined): SqlFragment | null {
+  const rendered = call(OPERAND);
+  if (!rendered) return null;
+  const { sql, params } = typeof rendered === "string" ? { sql: rendered, params: [] } : rendered;
+  const pieces = sql.split(OPERAND);
+  const bound: JsonValue[] = [];
+  let own = 0;
+  pieces.forEach((piece, i) => {
+    if (i > 0) bound.push(...operand.params);
+    const holes = piece.split("?").length - 1;
+    bound.push(...params.slice(own, own + holes));
+    own += holes;
+  });
+  return own === params.length ? { sql: pieces.join(operand.sql), params: bound } : null;
+}
+
+/**
  * Arithmetic over already-compiled operands. Each operand is `COALESCE`d to 0 because the in-memory
  * reference coerces a null/missing operand to 0 (`num()`) — a bare `a + b` would NULL-propagate. The
  * reference is JS arithmetic, so:

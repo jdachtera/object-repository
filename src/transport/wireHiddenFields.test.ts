@@ -149,6 +149,21 @@ describe("a guest is told nothing of a hidden field", () => {
     ];
   });
 
+  // The value of a statement's every place is bound by its position: one too many before them, and the rule's own
+  // conditions are compared with what the guest wrote.
+  onEveryEngine(engines, "nor of a record it can't read, by a value bound in the place of another", async (store) => {
+    const { send } = await serve(store);
+    const swap = { type: "fn", fn: "replaceAll", operand: lit("-"), args: ["b", "b"] };
+    const labelled = { type: "concat", operands: [field("name"), swap] };
+    const reply = [
+      byGroup(await send("aggregate", aggregate({ op: "count" }, [labelled]))),
+      byGroup(await send("aggregate", aggregate({ op: "countDistinct", value: labelled }))),
+      await send("query", query({ type: "expr", left: swap, comparator: "=", right: lit("-") }, [{ property: "", expr: labelled, descending: true }]))
+    ];
+    expect(reply).toMatchObject([[{ key: ["Ada-"] }, { key: ["Bob-"] }], [{ key: ["u1"] }, { key: ["u2"] }], [{ name: "Bob" }, { name: "Ada" }]]);
+    return reply;
+  });
+
   onEveryEngine(engines, "nor can it take a part of one away", async (store) => {
     const { secured, users } = await serve(store);
     secured.save(MODEL, { uuid: "u1", name: "Ada L.", team: "a", n: 1 }, guest, ["name", "vault.key", "secret"]);

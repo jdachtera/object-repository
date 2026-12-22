@@ -8,7 +8,7 @@ import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer } from "../properties/factories.js";
 import { eq, gt, inList } from "./builders.js";
-import { field, strLen, substr, replaceAll, applyFn, concat, md5 } from "./values.js";
+import { field, lit, strLen, substr, replaceAll, applyFn, concat, md5, upper } from "./values.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
@@ -74,6 +74,17 @@ describe("string functions on every engine", () => {
       literal: uuids(await rows.all().filter(eq(replaceAll(field("sku"), ".", ""), "AB*C")).list()),
       byLength: (await rows.all().filter(inList("uuid", ["a", "b", "c", "f"])).sort(strLen(field("name"))).sort("uuid").list()).map((row) => row.uuid),
       groups: groups.map((g) => [g.key, g.n]).sort((x, y) => String(x[0]).localeCompare(String(y[0])))
+    };
+  });
+
+  onEveryEngine(engines, "over a text of the query's own", async (backend) => {
+    const rows = await seed(backend);
+    const written = replaceAll(lit("A/B"), "/", "-");
+    return {
+      equal: uuids(await rows.all().filter(eq(concat(written, field("sku")), "A-BXY")).list()),
+      beside: uuids(await rows.all().filter(eq(written, "A-B")).filter(eq("sku", "XY")).list()),
+      groups: (await rows.all().groupByExpr(concat(written, field("sku")), (a) => ({ n: a.count() }))).map((g) => [g.key, g.n]).sort(),
+      cut: uuids(await rows.all().filter(eq(concat(substr(lit("XYZ"), 0, 2), upper(lit("z"))), concat(field("sku"), "Z"))).list())
     };
   });
 
