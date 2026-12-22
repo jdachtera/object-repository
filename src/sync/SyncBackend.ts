@@ -47,13 +47,11 @@ import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 const OUTBOX_MODEL = "_outbox";
 /** Reserved model of the bases in based mode: per record, the server version the local copy was made from. */
 const BASE_MODEL = "_sync_base";
-/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `BASE_KEYS`, `KEPT`, `COUNTED`, `ASIDE`, `SENT`). */
+/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `KEPT`, `COUNTED`, `ASIDE`, `SENT`). */
 const STATE_MODEL = "_sync_state";
 
 /** The state row holding the cursor of the last pull that went to its end (`SyncPullOptions.holds`). */
 const PULLED = "pulled";
-/** The state row saying the bases are stored under `keyOf`, not under the `model\0uuid` of 3.0.0-rc.9 and before. */
-const BASE_KEYS = "base-keys";
 /**
  * Leads the state row of a record only this replica may have: the server refused it without saying what it holds
  * instead, or it was here before this build (`COUNTED`) and the server's log says nothing of it.
@@ -380,7 +378,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private answered: ReadonlySet<string> = new Set();
   /** What the `write` under way is to store. */
   private queue: Queued[] = [];
-  /** Whether the bases are known to be under the keys used now (`BASE_KEYS`). */
+  /** Whether the bases are known to be under the keys used now (`readyBases`). */
   private basesReady = false;
   /** The last reconcile, which the next one waits for. */
   private reconciling: Promise<unknown> = Promise.resolve();
@@ -1310,22 +1308,21 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /**
-   * Bring the bases a build up to 3.0.0-rc.9 stored to the keys used now, once per store. A SQLite store cut
-   * its keys at the NUL, so all of a model's records share one row there: nothing can be told from it, and a
-   * pull gives the records their bases again.
+   * Bring the bases a build up to 3.0.0-rc.9 stored (under `model\0uuid`) to the keys used now, once a session: one
+   * may have opened the store since the last (a release rolled back, a tab still open), and what it knew then, a
+   * conflict it opened say, is newer than what is here under our keys. A SQLite store cut its keys at the NUL, so all of a
+   * model's records share one row there: nothing can be told from it, and a pull gives the records their bases again.
    */
   private async readyBases(ctx: Context): Promise<void> {
     if (this.basesReady) return;
-    if (!(await this.readLocal(STATE_MODEL, eq("uuid", BASE_KEYS), ctx)).length) {
-      const stored = await this.readLocal(BASE_MODEL, all(), ctx);
-      const old = stored.filter(({ uuid }) => String(uuid).includes("\0") || !String(uuid).includes("/"));
+    const old = (await this.readLocal(BASE_MODEL, all(), ctx)).filter(({ uuid }) => String(uuid).includes("\0") || !String(uuid).includes("/"));
+    if (old.length) {
       await this.write(() => {
         for (const row of old) {
           const [model, uuid] = String(row.uuid).split("\0");
           this.drop(BASE_MODEL, String(row.uuid), ctx);
           if (uuid !== undefined) this.put(BASE_MODEL, { ...row, uuid: keyOf(model!, uuid) }, ctx);
         }
-        this.put(STATE_MODEL, { uuid: BASE_KEYS }, ctx);
       }, ctx);
     }
     this.basesReady = true;

@@ -287,6 +287,33 @@ describe("bases a build up to 3.0.0-rc.9 stored", () => {
     });
   }
 
+  // A release rolled back, or a tab that is still open: such a build stores its bases under its own keys again.
+  it("since this one has opened the store are taken over too: the edit a conflict holds is not lost", async () => {
+    const { remote } = serve("based");
+    const local = new IndexedDBBackend({ name: `sb_old_${stores++}` });
+    const first = open(remote, "A", "based", { local });
+    const b = open(remote, "B", "based");
+    await first.notes.create({ uuid: "n1", title: "t0" });
+    await settle([first, b], 1);
+    await b.edit("n1", { title: "B's" });
+    await b.sync();
+    const [synced] = await local.query(plan("_sync_base"), ctx);
+    await first.edit("n1", { title: "A's" });
+    await first.sync();
+    expect(first.heard).toHaveLength(1);
+    // As if a build up to rc.9 had heard of it: the conflict in a row of its own, beside the one this build left.
+    const [held] = await local.query(plan("_sync_base"), ctx);
+    local.save("_sync_base", { ...held, uuid: "Note\0n1" } as JsonObject, ctx);
+    local.save("_sync_base", synced!, ctx);
+    await local.persist(ctx);
+    const again = open(remote, "A", "based", { local });
+    await again.sync();
+    expect(await again.rows()).toEqual([{ uuid: "n1", title: "A's" }]);
+    await again.edit("n1", { title: "A's, settled" });
+    await settle([again, b]);
+    expect([await again.rows(), await b.rows(), again.heard]).toEqual([[{ uuid: "n1", title: "A's, settled" }], [{ uuid: "n1", title: "A's, settled" }], []]);
+  });
+
   it("cut short by SQLite are given up, and a pull gives the records theirs", async () => {
     const { remote } = serve("based");
     const local = new SQLiteBackend(new DatabaseSync(":memory:"));
