@@ -111,6 +111,20 @@ for (const [server, url] of [["standalone", process.env.MONGO_URL ?? "mongodb://
       }
     }
 
+    it("a save of another field, through hooks, isn't taken for a change of the value beside it", async (context) => {
+      if (!db) return context.skip();
+      await db.dropDatabase();
+      const { orm, docs } = define(new HooksBackend(new MongoBackend(db as never), { beforeSave: () => {} }));
+      await orm.ready();
+      const ref = new ObjectId();
+      await db.collection("pbv_docs").insertOne({ uuid: "a", title: "t", n: 1, info: { b: 1, ref } } as never);
+      const doc = (await docs.get("a"))!;
+      await db.collection("pbv_docs").updateOne({ uuid: "a" } as never, { $set: { "info.b": 5 } });
+      doc.title = "mine";
+      await docs.save(doc).persist();
+      expect(await db.collection("pbv_docs").findOne({ uuid: "a" } as never, { projection: { _id: 0 } })).toEqual({ uuid: "a", title: "mine", n: 1, info: { b: 5, ref } });
+    });
+
     it("a client of a server, which is sent an ObjectId as text, is told at once that it can't", async (context) => {
       if (!db) return context.skip();
       await db.dropDatabase();

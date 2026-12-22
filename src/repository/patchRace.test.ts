@@ -4,7 +4,7 @@
  * counts and a filter that guards the write (`isNull("owner")`) lets one caller through.
  */
 import { describe, expect, it, vi } from "vitest";
-import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
+import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { inc, set } from "./patch.js";
 import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
@@ -18,6 +18,8 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("prc_");
+withD1(engines);
+withReplicaSet(engines);
 /** It can't show a race: it runs transactions side by side, locks nothing for FOR UPDATE and keeps the rows after a ROLLBACK. */
 const noRaces = { "Postgres (pg-mem)": "pg-mem neither locks rows nor rolls back" };
 
@@ -133,6 +135,16 @@ describe("a write between a patch's read and its write", () => {
     const won = (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
     const rows = await stored(backend);
     return { won, rows: rows.map(({ total, stats }) => ({ total, likes: stats.likes, more: Object.entries(stats.more!).sort() })) };
+  }, undefined, noRaces);
+
+  onEveryEngine(engines, "many at once: of one record, each told what its own write made of it", async (backend) => {
+    const jobs = await seed(backend);
+    const told = await Promise.all(Array.from({ length: 20 }, () => jobs.patch("a", { total: inc("0.50"), "stats.views": inc(1) } as never, { returning: true })));
+    const views = told.map((row) => row!.after.stats!.views!).sort((a, b) => a - b);
+    expect(views).toEqual(Array.from({ length: 20 }, (_, i) => i + 2));
+    expect(told.every((row) => row!.after.stats!.views === row!.before.stats!.views! + 1)).toBe(true);
+    const [row] = await stored(backend);
+    return [row!.total, row!.stats.views];
   }, undefined, noRaces);
 
   onEveryEngine(engines, "many at once: a claim holds beside a condition the store can't compute", async (backend) => {

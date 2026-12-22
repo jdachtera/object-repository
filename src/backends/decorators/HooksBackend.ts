@@ -23,6 +23,7 @@ import type {
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
+import { copyStored } from "../../core/copy.ts";
 import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../../repository/derived.ts";
 import { sameValue } from "../../repository/patch.ts";
 import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
@@ -117,7 +118,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     if (this.hooks.beforeSave) {
       const derived = this.derived.get(model) ?? [];
       for (const { name } of derived) delete record[name];
-      const before = dirty && structuredClone(record);
+      const before = dirty && copyStored(record);
       this.hooks.beforeSave(model, record, ctx);
       for (const field of derived) applyDerived(record, field);
       // What the hook changed is written too, by a store that writes only the fields named.
