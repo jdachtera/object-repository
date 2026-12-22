@@ -193,6 +193,12 @@ export class PendingWrites {
     return [...this.transactions].some((tx) => tx.carries(holder, uuid));
   }
 
+  /** The save of `uuid` that a flush under way carries. */
+  sent(holder: InstanceHolder, uuid: Uuid): QueuedWrite | undefined {
+    for (const batch of this.flying) if (batch.writes.get(holder)?.has(uuid)) return batch.writes.get(holder)!.get(uuid);
+    return undefined;
+  }
+
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
   outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []);

@@ -268,7 +268,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // The record's stored form before this change (for the relevance test below) — captured before
       // we overwrite the baseline. `next` is the post-change form (absent on a delete).
       const previous = this.cache.getBaseline(event.uuid);
-      const next = event.kind === "removed" ? undefined : event.record;
+      const next = event.kind === "removed" ? undefined : event.record && this.asStored(event.uuid, event.record, previous);
       // Only the cached results this write can change: the record matches their filter before or after
       // it, or is one of their records (which also covers a record whose prior state isn't known here).
       this.cache.invalidateResults((matcher, uuids) => {
@@ -280,30 +280,30 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         }
       });
       this.pending.confirm(this.holder, event.uuid, (write) => {
-        const fields = new Set([...Object.keys(write.record), ...Object.keys(event.record ?? {})]);
-        return !event.record || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], event.record![name]));
+        const fields = new Set([...Object.keys(write.record), ...Object.keys(next ?? {})]);
+        return !next || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], next[name]));
       });
       if (event.kind === "removed") {
         this.cache.deleteInstance(event.uuid);
         this.cache.deleteBaseline(event.uuid);
-      } else if (event.record) {
+      } else if (next) {
         // A write made through another Repository object (a transaction scope, a second manager, sync)
         // moves the baseline below; the cached instance has to move with it, or `get()` serves the old
         // values and the next save of it diffs them as edits against the new baseline — writing them
         // back over the committed ones. The instance's own echo is a no-op here (see `adoptCommitted`).
         const cached = this.cache.getInstance(event.uuid) as Record_ | undefined;
-        if (cached && previous) this.adoptCommitted(cached, previous, event.record);
+        if (cached && previous) this.adoptCommitted(cached, previous, next);
         // An instance never stored before whose values aren't what was stored lost to another write of its
         // uuid. Kept against this baseline, its values would read as edits and a later save would write them
         // over the stored ones. (One a flush under way carries takes the stored values when that is done.)
         if (cached && !previous && !this.pending.carries(this.holder, event.uuid)) {
           const mine = this.serialize(cached);
-          if (Object.keys(mine).some((name) => !this.sameStored(name, mine[name], event.record![name]))) this.cache.deleteInstance(event.uuid);
+          if (Object.keys(mine).some((name) => !this.sameStored(name, mine[name], next[name]))) this.cache.deleteInstance(event.uuid);
         }
-        this.cache.setBaseline(event.uuid, event.record);
+        this.cache.setBaseline(event.uuid, next);
         // A soft-delete lands as a `saved` with the marker set — evict it from the identity map so the
         // next `get()`/relation load re-queries and the default live filter excludes it.
-        if (this.softDelete && event.record[this.softDelete.field] != null) {
+        if (this.softDelete && next[this.softDelete.field] != null) {
           this.cache.deleteInstance(event.uuid);
         }
       }
@@ -315,6 +315,23 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (listener.affects(previous, next)) listener.notify();
       }
     }, ctx);
+  }
+
+  /**
+   * The record a change event tells of, as far as that is known better here. That of a save made here has the fields the save
+   * didn't write as they were known when it was made: where the baseline (`previous`) has moved since (a `patch()` before
+   * the flush), the store holds what that says.
+   */
+  private asStored(uuid: Uuid, record: JsonObject, previous: JsonObject | undefined): JsonObject {
+    const write = this.pending.sent(this.holder, uuid);
+    if (!previous || !write?.dirty || previous === write.baseline) return record;
+    const now = { ...record };
+    for (const name of new Set([...Object.keys(record), ...Object.keys(previous)])) {
+      if (writes(write, name) || !this.sameStored(name, record[name], write.record[name])) continue; // written, or news
+      if (previous[name] === undefined) delete now[name];
+      else now[name] = previous[name];
+    }
+    return now;
   }
 
   /**

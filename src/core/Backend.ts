@@ -36,9 +36,10 @@ export interface Backend<_T = JsonObject> {
   /**
    * Queue a record to be written to `model` on the next `persist()`. `dirty`, when present, names
    * the top-level fields that actually changed since the caller's last-known-persisted state (an
-   * optimization hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): a
-   * backend *may* use it to write only those fields instead of the whole record, but `record` is
-   * always the complete, authoritative row, so ignoring `dirty` is always correct.
+   * hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): `record` is always the
+   * complete row, but the fields not named are in it as the caller knew them. The library's stores write
+   * only those named, and what another writer has changed of the others stays. A backend that ignores
+   * `dirty` stores what this caller has seen of the record.
    */
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void;
 
