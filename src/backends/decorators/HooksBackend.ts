@@ -89,7 +89,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly raw?: RawQueryable["raw"];
   readonly hiddenFields?: FieldHiding["hiddenFields"];
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
-  readonly resave?: Backend["resave"];
+  readonly resave?: NonNullable<Backend["resave"]>;
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     this.derived.set(model, derivedFields(indexes));

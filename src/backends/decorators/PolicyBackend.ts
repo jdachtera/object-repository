@@ -200,7 +200,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly textScoresSpanTable?: boolean;
   readonly textMatchesAny?: boolean;
   readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
-  readonly resave?: Backend["resave"];
+  readonly resave?: NonNullable<Backend["resave"]>;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */

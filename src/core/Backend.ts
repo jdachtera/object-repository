@@ -686,7 +686,7 @@ export interface RewritingBackend {
    * How many rewrites one `persist()` had better hold, where it has to make all of them again once a record of one was
    * written meanwhile (D1): many at once would be a long while in which that can happen. Unset: any number.
    */
-  readonly rewritesPerPersist?: number;
+  readonly rewritesPerPersist?: number | undefined;
   /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
   readonly rewritesApart?: boolean;
 }
