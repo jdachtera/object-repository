@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
+import { defineFactory } from "./factory.js";
 import { array, embedded, integer, scalar, text, relationToOne } from "../properties/factories.js";
 import { anySchema } from "../properties/schema.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -178,5 +179,15 @@ describe("a value edited in place belongs to its instance alone", () => {
     a.meta.deep!.list.push(1);
     expect([b.tags, b.meta]).toEqual([[], { deep: { list: [] } }]);
     expect(docs.createInstance().tags).toEqual([]);
+  });
+
+  it("isn't shared between records a factory built from one literal", async () => {
+    const { docs } = open(new InMemoryBackend());
+    const factory = defineFactory(docs, { defaults: { tags: ["base"] } });
+    const [a, b] = await factory.createMany(2, { meta: { deep: { list: [1] } } });
+    a!.tags.push("a");
+    a!.meta.deep!.list.push(2);
+    await docs.save(a!).save(b!).persist();
+    expect([b!.tags, b!.meta]).toEqual([["base"], { deep: { list: [1] } }]);
   });
 });

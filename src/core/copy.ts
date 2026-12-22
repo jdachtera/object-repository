@@ -12,3 +12,12 @@ export function copyStored<T>(value: T): T {
   for (const key in copy) if (typeof copy[key] === "object") copy[key] = copyStored(copy[key]);
   return copy as T;
 }
+
+/**
+ * A literal value several records are made from (a default, a factory's field), for one of them: an array or a
+ * plain object is copied, so that editing one record's doesn't edit the others'; anything else is itself.
+ */
+export function copyLiteral<T>(value: T): T {
+  const plain = Array.isArray(value) || (typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype);
+  return plain ? copyStored(value) : value;
+}

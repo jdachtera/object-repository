@@ -1,6 +1,6 @@
 import type { StandardSchemaV1 } from "../core/standardSchema.ts";
 import type { JsonValue } from "../core/types.ts";
-import { copyStored } from "../core/copy.ts";
+import { copyLiteral, copyStored } from "../core/copy.ts";
 import type { Codec } from "./types.ts";
 import { validateSync, validateAsync, ValidationError, jsonNulIssue, NUL_MESSAGE, UNSAFE_INTEGER_MESSAGE } from "./schema.ts";
 
@@ -96,15 +96,11 @@ export class ScalarProperty<Runtime, Stored extends JsonValue = JsonValue> {
     this.dimensions = config.dimensions;
   }
 
-  /**
-   * Produce this property's default (calling the factory if it is one) and validate it. A literal array or
-   * object is copied, so that no two records hold (and edit) the same one.
-   */
+  /** Produce this property's default (calling the factory if it is one, copying a literal) and validate it. */
   makeDefault(): Runtime {
     const spec = this.defaultSpec;
-    if (typeof spec === "function") return this.validate((spec as () => Runtime)());
-    const literal = Array.isArray(spec) || (typeof spec === "object" && spec !== null && Object.getPrototypeOf(spec) === Object.prototype);
-    return this.validate(literal ? copyStored(spec) : spec);
+    const value = typeof spec === "function" ? (spec as () => Runtime)() : copyLiteral(spec as Runtime);
+    return this.validate(value);
   }
 
   /**

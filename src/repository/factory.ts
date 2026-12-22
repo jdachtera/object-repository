@@ -1,5 +1,6 @@
 import type { Repository } from "./Repository.ts";
 import type { InferModel, PropertyMap } from "../properties/infer.ts";
+import { copyLiteral } from "../core/copy.ts";
 
 /**
  * Model factories for seeding dev/test data.
@@ -47,13 +48,14 @@ function isProducer<T>(value: FactoryField<T>): value is (ctx: BuildContext) => 
   return typeof value === "function";
 }
 
-function resolveInput<M>(input: FactoryInput<M> | undefined, ctx: BuildContext): Partial<M> {
+/** The given fields' values for one build. A literal scalar is copied; a related record stays the one it is. */
+function resolveInput<M>(input: FactoryInput<M> | undefined, ctx: BuildContext, properties: PropertyMap): Partial<M> {
   const out: Partial<M> = {};
   if (!input) return out;
   for (const key of Object.keys(input) as Array<keyof M>) {
     const field = input[key] as FactoryField<M[keyof M]> | undefined;
     if (field === undefined) continue;
-    out[key] = isProducer(field) ? field(ctx) : field;
+    out[key] = isProducer(field) ? field(ctx) : properties[key as string]?.kind === "scalar" ? copyLiteral(field) : field;
   }
   return out;
 }
@@ -78,7 +80,7 @@ export function defineFactory<P extends PropertyMap>(
 
   const build = (overrides?: FactoryInput<M>): M => {
     const ctx: BuildContext = { seq: seq++ };
-    const data = { ...resolveInput(options.defaults, ctx), ...resolveInput(overrides, ctx) };
+    const data = { ...resolveInput(options.defaults, ctx, repository.properties), ...resolveInput(overrides, ctx, repository.properties) };
     const instance = repository.createInstance(data as Partial<M>);
     options.onBuild?.(instance, ctx);
     return instance;
