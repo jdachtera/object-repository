@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
+import { integer, text, vector } from "../properties/factories.js";
 import { gte } from "../expressions/index.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -220,5 +220,47 @@ describe("a search through an index", () => {
     const { db } = store;
     store.db = { collection: (name) => db.collection(name) }; // as a service would that has no such explain
     expect((await search("cream soup")).sort()).toEqual(["apart", "both", "half", "third", "wide"]);
+  });
+});
+
+describe("an index over a field its table still holds as numbers", () => {
+  const MODEL = "nts_retyped";
+  /** The build before stored numbers in both fields; this one declares a text and a vector, and an index on each. */
+  async function deploy(backend: Backend) {
+    const before = new RepositoryManager({ backend }).define({ name: MODEL, properties: { code: integer(), place: integer() } });
+    for (const n of [7, 42]) before.save(before.createInstance({ uuid: `r${n}`, code: n }));
+    await before.persist();
+    const reported: string[] = [];
+    const orm = new RepositoryManager({ backend, onProvisionError: (_model, error) => reported.push((error as Error).message) });
+    const records = orm.define({
+      name: MODEL,
+      properties: { code: text(), place: vector({ dimensions: 2 }) },
+      indexes: [{ name: "words", fields: ["code"], text: true }, { name: "near", fields: ["place"], vector: {} }]
+    });
+    return { orm, records, reported };
+  }
+
+  onEveryEngine(engines, "leaves the model at work, and is built once a migration has changed the column", async (backend) => {
+    const { orm, records } = await deploy(backend);
+    await orm.ready();
+    const search = async () => [
+      (await records.all().search("42", { fields: ["code"], index: "words" })).map((hit) => hit.record.uuid),
+      (await records.all().nearest("place", [1, 0], { limit: 1 })).map((hit) => hit.record.uuid)
+    ];
+    expect(await records.all().count()).toBe(2);
+    expect((await search())[1]).toEqual([]);
+    await orm.migrate([{ name: "0001_text", up: (m) => (m.retypeField(MODEL, "code", "integer", "text"), m.dropField(MODEL, "place"), m.addField(MODEL, "place", "vector(2)")) }]);
+    await records.create({ uuid: "new", code: "gate 42", place: [1, 1] });
+    return (await search()).map((found) => found.sort());
+  });
+
+  it("says which index, which field and what to do [Postgres]", async (ctx) => {
+    await engines.exclusive("Postgres", async () => {
+      const backend = await engines.list.find((engine) => engine.name === "Postgres")!.open();
+      if (!backend) return ctx.skip();
+      const { orm, reported } = await deploy(backend);
+      await orm.ready();
+      expect(reported).toEqual([expect.stringMatching(/text index "words" on "nts_retyped" wasn't built: "code" .* bigint.*retypeField.*vector index "near" on "nts_retyped" wasn't built: "place" .* bigint/s)]);
+    });
   });
 });

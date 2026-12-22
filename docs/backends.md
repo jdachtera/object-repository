@@ -104,6 +104,9 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   fields' `tsvector`, which `search(query, { index })` reads through (`language` picks the text search
   configuration; `simple`, without stemming, by default). `nearest()` runs in the database where the
   `vector` extension (pgvector 0.5 or later) is installed or can be created; a `vector` index is HNSW.
+  Where the column still has another type than the field is declared with (`bigint`, say), neither index can
+  be built: `onProvisionError` hears of it, and searches read the matching records until a migration has
+  changed the column.
 - **Limits:** a value in `_extra` or in an `array()`/`embedded()` column is JSON text, so a range or a
   sort over it runs in memory. Declare a column for a field you sort or range over.
 
