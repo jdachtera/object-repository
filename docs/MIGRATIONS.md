@@ -280,7 +280,8 @@ twice for a record: compute from the record alone.
 What makes the read and the write one step differs. Postgres and MySQL lock the page's rows, SQLite and IndexedDB
 have one writer at a time, and Mongo uses a transaction on a replica set or a sharded cluster. D1 and a
 standalone Mongo find out in the write that a record was changed, and start over from there; one that changes before
-each of 64 attempts fails the run, and the next run resumes it.
+each of 64 attempts fails the run, with nothing of its page written. Resume that as any
+[interrupted run](#interrupted-runs) (on Mongo, a `transform` takes `interruptedPage: "reapply"`).
 
 Nothing is lost, but a writer may have to wait. On Postgres a phase is one transaction, so a record it has rewritten
 is free again only when it commits. So is the whole table where the phase changes the table itself, or the model
