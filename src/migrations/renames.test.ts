@@ -2,12 +2,12 @@
  * Renames, on every engine, with the model defined before the migration and after it: what a field held is found
  * under its new name, whatever type it is of, and a new field under its old name is of its own type.
  */
-import { describe } from "vitest";
+import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { bigint, decimal, text, vector } from "../properties/factories.js";
+import { bigint, boolean, decimal, float, integer, text, vector } from "../properties/factories.js";
 import { eq } from "../expressions/builders.js";
 import type { Backend } from "../core/Backend.js";
-import type { Migration, StoredType } from "./types.js";
+import type { Migration, MigrationBuilder, StoredType } from "./types.js";
 import { onEveryEngine, useEngines, withReplicaSet } from "../testing/engines.testutil.js";
 import { restarted } from "../testing/migrationScenarios.testutil.js";
 
@@ -66,5 +66,119 @@ describe("a renamed field of a type of its own", () => {
         PG_MEM
       );
     }
+  }
+});
+
+describe("a field renamed aside, and a new one under its name", () => {
+  const FRESH: Array<[StoredType, () => unknown, unknown]> = [
+    ["decimal(10,2)", () => decimal({ precision: 10, scale: 2, unique: true }), "9.90"],
+    ["float", () => float(), 9.9],
+    ["text", () => text({ unique: true }), "nine"],
+    ["integer", () => integer({ unique: true }), 9]
+  ];
+  for (const defineFirst of [true, false]) {
+    onEveryEngine(engines, `is of the new one's type, the model defined ${defineFirst ? "before" : "after"} the migration`, async (backend) => {
+      const results: Record<string, unknown> = {};
+      for (const [i, [type, property, value]] of FRESH.entries()) {
+        const name = `rnm_new${i}`;
+        const old = await start(backend, name, { price: integer() });
+        for (const price of [990, 5]) await old.docs.create({ uuid: `old${price}`, price });
+        await old.docs.create({ uuid: "none" });
+        const properties = () => ({ priceCents: integer({ index: true }), price: property() });
+        const orm = new RepositoryManager({ backend: restarted(backend) });
+        if (defineFirst) {
+          orm.define({ name, properties: properties() } as never);
+          await orm.ready().catch(() => {}); // (MySQL can't build the index of a text field over the old column yet)
+        }
+        // (A step over the records before them registers the model as it is at that point; on SQL it needs the model.)
+        const double = (m: MigrationBuilder) => (defineFirst && i % 2 ? m.transform(name, "double", ["price"]) : undefined);
+        const up = (m: MigrationBuilder) => (double(m), m.renameField(name, "price", "priceCents", "integer"), m.addField(name, "price", type));
+        const transforms: Migration["transforms"] = { double: (row) => ({ ...row, price: row.price == null ? null : Number(row.price) * 1 }) };
+        await orm.migrate([{ name: `aside_${i}`, up, transforms }]);
+        // The process that migrated writes on, and one that starts now reads.
+        const docs = defineFirst ? (orm.repository(name) as any) : (await start(backend, name, properties())).docs;
+        await docs.create({ uuid: "new", priceCents: 1, price: value });
+        const twice = await docs.create({ uuid: "twice", price: value }).then(() => "stored", (error: Error) => error.name);
+        const seen = await start(backend, name, properties());
+        results[type] = {
+          twice: type === "float" ? null : twice,
+          values: (await seen.docs.all().sort("uuid").list()).filter(({ uuid }: any) => uuid !== "twice").map((doc: any) => [doc.uuid, plain(doc.priceCents), plain(doc.price)]),
+          found: [await seen.docs.all().filter(eq("priceCents", 990)).count(), await seen.docs.all().filter(eq("price", value as never)).count() - (type === "float" ? 1 : 0)]
+        };
+      }
+      return results;
+    });
+  }
+
+  onEveryEngine(engines, "values the application wrote under the new name before the migration give way to the renamed ones", async (backend) => {
+    const old = await start(backend, "rnm_both", { a: text() });
+    await old.docs.create({ uuid: "x", a: "old" });
+    await old.docs.create({ uuid: "y" });
+    const { orm, docs } = await start(backend, "rnm_both", { b: text({ unique: true }) });
+    await docs.patch("x", { b: "early" });
+    await docs.patch("y", { b: "kept" });
+    await orm.migrate([{ name: "rename", up: (m) => m.renameField("rnm_both", "a", "b", "text") }]);
+    const seen = await start(backend, "rnm_both", { b: text({ unique: true }) });
+    return [
+      (await seen.docs.all().sort("uuid").list()).map((doc: any) => doc.b),
+      await seen.docs.create({ uuid: "z", b: "old" }).then(() => "stored", (error: Error) => error.name)
+    ];
+  });
+
+  onEveryEngine(engines, "a later step takes the renamed field to the type the model declares", async (backend) => {
+    const old = await start(backend, "rnm_later", { n: integer(), ok: boolean() });
+    await old.docs.create({ uuid: "x", n: 5, ok: true });
+    await old.docs.create({ uuid: "y", n: -7, ok: false });
+    const next = { label: text(), flag: text(), n: text() };
+    const { orm } = await start(backend, "rnm_later", next);
+    const up = (m: MigrationBuilder) => {
+      m.renameField("rnm_later", "n", "label", "integer");
+      m.retypeField("rnm_later", "label", "integer", "text");
+      m.renameField("rnm_later", "ok", "flag", "boolean");
+      m.retypeField("rnm_later", "flag", "boolean", "text");
+      m.addField("rnm_later", "n", "text", { fill: "none" });
+    };
+    await orm.migrate([{ name: "steps", up }]);
+    const { docs } = await start(backend, "rnm_later", next);
+    return (await docs.all().sort("uuid").list()).map(({ label, flag, n }: any) => [label, flag, n]);
+  }, 120_000, { "Postgres (pg-mem)": "pg-mem finds a row by its key as it was before a column of it was renamed" });
+
+  onEveryEngine(engines, "a whole history runs on a new store whose models are defined first", async (backend) => {
+    const next = { priceCents: integer(), price: decimal({ precision: 10, scale: 2 }), size: text() };
+    const { orm, docs } = await start(backend, "rnm_history", next);
+    await docs.create({ uuid: "a" }); // before the migration, as a store seeded at its first start has one
+    await orm.migrate([
+      { name: "1", up: (m) => m.createModel("rnm_history", [{ name: "price", type: "integer" }]) },
+      { name: "2", up: (m) => (m.renameField("rnm_history", "price", "priceCents", "integer"), m.addField("rnm_history", "price", "decimal(10,2)")) },
+      { name: "3", up: (m) => (m.addField("rnm_history", "size", "integer", { fill: 5 }), m.retypeField("rnm_history", "size", "integer", "text")) }
+    ]);
+    await docs.create({ uuid: "x", priceCents: 990, price: "9.90", size: "XL" });
+    const seen = await start(backend, "rnm_history", next);
+    return (await seen.docs.all().sort("uuid").list()).map(({ priceCents, price, size }: any) => [plain(priceCents), plain(price), size]);
+  }, 120_000, { "Postgres (pg-mem)": "pg-mem can't plan CREATE TABLE IF NOT EXISTS over an existing table" });
+});
+
+describe("a new field whose column another one left", () => {
+  for (const engine of ["SQLite", "Postgres", "MySQL"]) {
+    it(`takes the column's place if it holds nothing, and is refused otherwise [${engine}]`, async (context) => {
+      const backend = await engines.list.find(({ name }) => name === engine)!.open();
+      if (!backend) return context.skip();
+      const old = await start(backend, "rnm_left", { size: integer({ unique: true }), weight: integer() });
+      await old.docs.create({ uuid: "x", weight: 5 });
+      const next = { size: text(), weight: float() };
+      const add = (field: string, type: StoredType) => new RepositoryManager({ backend: restarted(backend) }).migrate([{ name: `add_${field}`, up: (m) => m.addField("rnm_left", field, type) }]);
+      await add("size", "text");
+      const beside = new RepositoryManager({ backend: restarted(backend) });
+      beside.define({ name: "rnm_left", properties: { size: text(), weight: float() } } as never);
+      const up = (m: MigrationBuilder) => (m.transform("rnm_left", "same", ["size"]), m.addField("rnm_left", "weight", "float"));
+      await expect(beside.migrate([{ name: "beside", up, transforms: { same: (row) => row } }])).rejects.toThrow(/Can't add "weight"/);
+      await expect(add("weight", "float")).rejects.toThrow(/Can't add "weight" to "rnm_left" as float: the table has a column of that name for (bigint|INTEGER) values/);
+      expect((await old.docs.get("x")).weight).toBe(5);
+      const migrated = new RepositoryManager({ backend: restarted(backend) });
+      await migrated.migrate([{ name: "aside", up: (m) => (m.renameField("rnm_left", "weight", "grams", "integer"), m.addField("rnm_left", "weight", "float")) }]);
+      const { docs } = await start(backend, "rnm_left", { ...next, grams: integer() });
+      await docs.create({ uuid: "y", size: "XL", weight: 2.5 });
+      expect((await docs.all().sort("uuid").list()).map(({ size, weight, grams }: any) => [size ?? null, weight ?? null, grams ?? null])).toEqual([[null, null, 5], ["XL", 2.5, null]]);
+    });
   }
 });

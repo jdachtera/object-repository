@@ -6,6 +6,7 @@
  */
 import { decimalSpec } from "../../core/decimal.ts";
 import type { StoredType } from "../../migrations/types.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 import { isWidening } from "../../migrations/ops.ts";
 import { fieldTypeOfColumn } from "./dialect.ts";
 
@@ -65,6 +66,24 @@ export function narrowerColumn(engine: "postgres" | "mysql" | "sqlite", column: 
   if (want) return want.scale > 0 || want.precision > whole ? "bigint" : undefined;
   return declared === "text" || type !== "bigint" ? "bigint" : undefined;
 }
+
+/**
+ * Whether a field of `declared`, for which `columnType` is made, can be in `column`: `false` only for two types known
+ * to hold different things. A column too narrow for its values can't hold them either.
+ */
+export function canHold(engine: "postgres" | "mysql" | "sqlite", column: EngineColumn, declared: string, columnType: string): boolean {
+  const [type, wanted] = [column.type.toLowerCase(), columnType.toLowerCase().replace(/\(.*$| collate .*$/, "")];
+  const kind = fieldTypeOfColumn(type);
+  if (vectorDimensions(declared) !== null || (kind === "text" && !TEXT.has(type))) return true;
+  if (engine === "sqlite") return isExact(type) || kind === fieldTypeOfColumn(wanted);
+  if (decimalSpec(declared)) return kind === "text" || kind === "boolean" ? false : column.precision === null || ((isExact(type) || kind === "integer") && narrowerColumn(engine, column, declared) === undefined);
+  if (!isExact(type)) return kind === fieldTypeOfColumn(wanted);
+  const whole = fieldTypeOfColumn(wanted) === "integer";
+  return (whole || wanted === "double" || wanted === "double precision") && (column.scale === null || (whole && column.scale === 0));
+}
+
+/** The names of the types a text column here has; one of another name (`uuid`, `timestamptz`, an enum) says nothing. */
+const TEXT = new Set(["text", "longtext", "varchar", "character varying"]);
 
 /** What to tell the operator of a column that holds less than its field (`narrowerColumn`). */
 export function narrowerColumnNotice(engine: "postgres" | "mysql" | "sqlite", model: string, field: string, column: EngineColumn, holds: StoredType, declared: string): string {

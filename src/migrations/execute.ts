@@ -20,7 +20,7 @@
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
 import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp, Rewritten } from "../core/Backend.ts";
-import { isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
+import { isMigrationLowering, isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { copyStored } from "../core/copy.ts";
@@ -176,8 +176,8 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         return { ...record, [op.to]: coerce(cloneValue(record[op.from] as JsonValue), op.type) };
       });
 
-    case "renameField":
-      return rewrite(backend, op, options, [op.from, op.to], (record) => {
+    case "renameField": {
+      const moved = await rewrite(backend, op, options, [op.from, op.to], (record) => {
         if (record[op.from] === undefined) return null;
         if (record[op.from] === null) {
           // Unset, as a NULL column is: the old key goes, and nothing is carried to the new one.
@@ -189,6 +189,10 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         delete next[op.from];
         return next;
       });
+      // On a table the old field is also a column, which a field added later under that name would be put in.
+      if (isColumnar(backend) && isMigrationLowering(backend)) await backend.lowerMigrationOp({ kind: "dropField", model: op.model, field: op.from }, options.ctx);
+      return moved;
+    }
 
     case "retypeField": {
       // Registered under the new type, a store that holds it in a type of its driver's reads the old value as the new
@@ -611,6 +615,16 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
       seen.add(key);
     }
   }
+}
+
+/**
+ * Before an `addField` on a store with columns: refuse one whose column is there and holds another field's values,
+ * and clear one that holds none (`SqlBackend.clearForField`).
+ */
+export async function clearForField(backend: Backend, op: MigrationOp & { kind: "addField" }, options: ExecuteOptions): Promise<void> {
+  const { clearForField: clear } = backend as Partial<{ clearForField(op: MigrationOp, declared: string | undefined, ctx: Context): Promise<void> }>;
+  const declared = options.models[op.model]?.fields.find(({ name }) => name === op.field)?.type;
+  if (typeof clear === "function") await clear.call(backend, op, declared, options.ctx);
 }
 
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {

@@ -177,6 +177,10 @@ Withheld by the version gate (1):
 - A `transform` rewrites records in place. It may not change a record's `uuid`; a `uuid` it leaves out
   is kept. Changes are found by diffing each record, so a field missing from `fields` is still written.
   It sees every physical column, including ones the model no longer declares.
+- Models may be defined before the migration runs or after it. Defined first, a renamed field's new column is there
+  already: the values move into it and the old column is dropped, so a field added under the old name gets a
+  column of its own type. An `addField` whose column is there with values of another type fails, naming it:
+  rename or drop what the other field left first. (One that holds nothing is replaced.)
 - A unique `addIndex` over data that already has duplicates fails the run with `UniqueConstraintError`
   on every store. A key with a null or absent part isn't enforced, as in SQL. Once built, the index
   holds for the rest of the run.

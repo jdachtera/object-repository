@@ -16,7 +16,7 @@ import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransaction
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { applyOp, assertUniqueBuildable, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
+import { applyOp, assertUniqueBuildable, clearForField, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
 import { MigrationBlockedError, MigrationInterruptedError, SchemaVersionError } from "./errors.ts";
 import {
   acquireLock,
@@ -375,7 +375,8 @@ function rollbackRefusal(
  */
 async function narrowedByDown(expand: JournalRow, migration: Migration): Promise<string | null> {
   if (decodeRollback(expand.cursor)) return null;
-  const narrowed = (await downOps(migration)).find((op) => op.kind === "retypeField" && !isWidening(op.from, op.to)) as Extract<MigrationOp, { kind: "retypeField" }> | undefined;
+  const ops = await downOps(migration).catch((): MigrationOp[] => []); // one that throws fails in its turn
+  const narrowed = ops.find((op): op is Extract<MigrationOp, { kind: "retypeField" }> => op.kind === "retypeField" && !isWidening(op.from, op.to));
   return narrowed
     ? `The \`down\` of ${JSON.stringify(expand.name)} narrows ${narrowed.model}.${narrowed.field} from ${narrowed.from} to ${narrowed.to}, which loses values. Roll forward instead: add a new field of the new type and convert the values with a transform.`
     : null;
@@ -644,12 +645,15 @@ async function executeOps(
     // A natively lowered op writes too (MySQL's DDL commits at once): prove the lease before it.
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
+    if (op.kind === "addField") await clearForField(backend, op, executing);
     const lowered = !isMigrationLowering(backend)
       ? null
       : recordLowered && backend.lowerMigrationOpRecorded
         ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
         : await backend.lowerMigrationOp(op, options.ctx);
     if (lowered) {
+      // The store left out what the application declares under a renamed field's old name: registered again at the end.
+      if ("restore" in lowered && lowered.restore && "model" in op) options.registered.add(op.model);
       followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
     }
@@ -757,7 +761,10 @@ function followLayout(options: Running, op: MigrationOp): void {
     const at = layout.fields.findIndex((field) => field.name === op.to || field.name === op.from);
     if (at >= 0) {
       const renamed = { name: op.to, type: op.type };
-      const fields = layout.fields.filter((field) => field.name !== op.from && field.name !== op.to);
+      // Declared beside it, the old name is another field's by now, unless it is the older half of a window.
+      const declared = layout.fields.find((field) => field.name === op.to);
+      const reused = declared !== undefined && declared.mirroredBy !== op.from;
+      const fields = layout.fields.filter((field) => (field.name !== op.from || reused) && field.name !== op.to);
       fields.splice(Math.min(at, fields.length), 0, renamed);
       options.models[op.model] = { ...layout, fields };
     }

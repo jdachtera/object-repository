@@ -44,7 +44,7 @@ import type {
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { MigrationOp, StoredType } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
-import { columnKindOf, engineColumns, engineTypeName, narrowerColumn, narrowerColumnNotice, type EngineColumn } from "./engineColumns.ts";
+import { canHold, columnKindOf, engineColumns, engineTypeName, narrowerColumn, narrowerColumnNotice, type EngineColumn } from "./engineColumns.ts";
 import { blobConversionStatements } from "../sqlite/blobLayout.ts";
 import { bigintKeyOf } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
@@ -125,6 +125,12 @@ export interface TransactionOptions {
 export interface SqlRawQuery {
   sql: string;
   params?: unknown[];
+}
+
+/** A migration step done natively. `restore`: the model has to be registered again after the run (`refreshModel`). */
+interface Lowered {
+  rows: number;
+  restore?: boolean;
 }
 
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
@@ -389,14 +395,18 @@ export class SqlBackend
     op: MigrationOp,
     ctx: Context,
     record: ((tx: Backend) => Promise<void>) | null
-  ): Promise<{ rows: number } | null> {
+  ): Promise<Lowered | null> {
     const present = "model" in op ? await this.liveColumns(op.model) : new Set<string>();
-    let result: { rows: number } | null;
+    let result: Lowered | null;
     let data: Statement[] = [];
     if (op.kind === "dropIndex") {
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
+      if (op.kind === "renameField" && present.has(op.from) && present.has(op.to)) {
+        const moved = await this.renameOnto(op, ctx, record, present);
+        if (moved !== "clear") return moved;
+      }
       if (op.kind === "addField" && present.size && !present.has(op.field)) {
         // Safe to repeat, so it needs no place in the transaction below; what is left of the op is its fill.
         await this.addColumn(op.model, op.field, op.type);
@@ -434,7 +444,7 @@ export class SqlBackend
     }
     // The DDL has run (and, on MySQL, committed): follow the table's new shape now, before anything
     // that can still fail — a stale layout would name a dropped column on every later write.
-    if ("model" in op && changesColumns(op)) this.refreshModel(op);
+    if ("model" in op && changesColumns(op) && this.refreshModel(op)) result = { ...result!, restore: true };
     if (op.kind === "createModel" && !record) await this.buildSearchIndexes(op);
     if (record) {
       // On SQLite not provisioned first: the op's own DDL runs in this transaction, and provisioning the
@@ -450,6 +460,73 @@ export class SqlBackend
       else await this.transaction(journal, ctx);
     }
     return result;
+  }
+
+  /**
+   * Rename a field whose new column is there: an application that defines its models before it migrates has added
+   * it. The values move into it and the old column goes, as one that was renamed would have: left in place,
+   * its name and its type would be taken for those of a field added later under that name. A new column of
+   * another type (the one a later step takes the field to) makes way for the old one while it holds nothing:
+   * `"clear"`, to be renamed like any other. `null` where neither will do: the reference moves each value, and drops
+   * the column after.
+   */
+  private async renameOnto(
+    op: Extract<MigrationOp, { kind: "renameField" }>,
+    ctx: Context,
+    record: ((tx: Backend) => Promise<void>) | null,
+    present: Set<string>
+  ): Promise<Lowered | null | "clear"> {
+    const [table, from, to] = [this.dialect.ref(op.model), this.dialect.column(op.from), this.dialect.column(op.to)];
+    // What an older build writes to the old column between the statements would go with it.
+    if (this.held && (await this.alterDialect()).collation) await this.exec.run(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`, []);
+    const vectors = this.vectorColumns.get(op.model);
+    const kinds = await this.columnKinds(op.model);
+    const kind = vectors?.has(op.from) ? kinds.get(op.from) : columnKindOf(this.dialect.columnType(op.type));
+    const declared = this.fields(op.model).find((field) => field.name === op.to)?.type;
+    if (kinds.get(op.from) !== kind) return null;
+    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to) || (declared !== undefined && declared !== op.type)) {
+      if (!this.ensureSchema || (await this.holdsValues(op.model, op.to))) return null;
+      await this.dropColumnOnly(op.model, op.to, ctx);
+      present.delete(op.to);
+      return "clear";
+    }
+    await this.exec.run(this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`), []);
+    await this.dropColumnOnly(op.model, op.from, ctx);
+    const restore = this.refreshModel(op);
+    if (record) await (this.dialect.name === "sqlite" ? this.inTransaction(record, ctx, false) : this.transaction(record, ctx));
+    return { rows: 0, restore };
+  }
+
+  private async holdsValues(model: string, field: string): Promise<boolean> {
+    return (await this.exec.run(`SELECT 1 AS held FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column(field)} IS NOT NULL LIMIT 1`, [])).length > 0;
+  }
+
+  /**
+   * Before a migration's `addField`: a column of that name that is there already, added by an application that
+   * defined the model or by an interrupted run, is of the field's type, or of the one the application declares it
+   * with (`declared`), which later steps lead to. One of another is what a field of that name left behind. It is
+   * dropped if it holds nothing; otherwise the step fails, rather than leave the field in a column that rounds or
+   * refuses its values.
+   */
+  async clearForField(op: Extract<MigrationOp, { kind: "addField" }>, declared: string | undefined, ctx: Context): Promise<void> {
+    await this.liveColumns(op.model);
+    const there = this.engineColumns.get(op.model)?.get(op.field);
+    if (!there || [op.type, declared ?? op.type].some((type) => canHold(this.dialect.name, there, type, this.dialect.columnType(type)))) return;
+    if (!this.ensureSchema || (await this.holdsValues(op.model, op.field))) {
+      throw new Error(
+        `Can't add "${op.field}" to "${op.model}" as ${op.type}: the table has a column of that name for ${engineTypeName(there)} values, which another field left there. ` +
+          `Rename that field first (renameField) to keep them, or drop it (dropField).`
+      );
+    }
+    await this.dropColumnOnly(op.model, op.field, ctx);
+  }
+
+  /** Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. */
+  private async dropColumnOnly(model: string, field: string, ctx: Context): Promise<void> {
+    const [fields, indexes] = [this.schemas.get(model), this.indexes.get(model)];
+    await this.lowerRecordedSteps({ kind: "dropField", model, field }, ctx, null);
+    if (fields) this.schemas.set(model, fields);
+    if (indexes) this.indexes.set(model, indexes);
   }
 
   /**
@@ -935,8 +1012,10 @@ export class SqlBackend
    * just added. And `schemas` drives both `encodeRow` and `decodeRow`, so after an
    * `ALTER TABLE ... RENAME COLUMN` the physical column has moved but reads would still look for the
    * old name and silently return nothing for it.
+   *
+   * Whether something the model is registered with was left out, to be registered again once the run is over.
    */
-  private refreshModel(op: MigrationOp & { model: string }): void {
+  private refreshModel(op: MigrationOp & { model: string }): boolean {
     this.touched.add(op.model);
     this.provisioned.delete(op.model);
 
@@ -964,6 +1043,14 @@ export class SqlBackend
         if (fields) this.schemas.set(op.model, fields.filter((field) => field.name !== op.field));
         break;
       case "renameField":
+        // An application that has defined the model declares the new name already, and maybe another field under the
+        // old one, which has no column until a later step adds it: nor can what is declared over it be built yet.
+        if (fields?.some((field) => field.name === op.to)) {
+          this.schemas.set(op.model, fields.filter((field) => field.name !== op.from));
+          const over = (index: IndexSpec) => [...index.fields.map((field) => field.path), ...fieldPathsOf(index.where)].some((path) => path.split(".")[0] === op.from);
+          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !over(index)));
+          return true;
+        }
         if (fields) {
           this.schemas.set(
             op.model,
@@ -986,6 +1073,7 @@ export class SqlBackend
         }
         break;
     }
+    return false;
   }
 
   async query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {

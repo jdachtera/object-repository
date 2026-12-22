@@ -81,8 +81,10 @@ export function lowerToSql(
         // Bound exactly as a write would bind it: the stored form under `op.type`, encoded for the
         // column. Bound raw, an array fill would become a Postgres array literal that later reads can't decode.
         const column = dialect.column(op.field);
+        // SQLite's driver binds every number as a REAL, which is "5.0" in a column a later step has text in.
+        const value = dialect.name === "sqlite" && dialect.columnType(op.type) === "INTEGER" ? "CAST(? AS INTEGER)" : "?";
         statements.push({
-          sql: dialect.finalize(`UPDATE ${dialect.ref(op.model)} SET ${column} = ? WHERE ${column} IS NULL`),
+          sql: dialect.finalize(`UPDATE ${dialect.ref(op.model)} SET ${column} = ${value} WHERE ${column} IS NULL`),
           params: [encodeValue(op.type, coerce(op.fill, op.type), dialect)]
         });
       }
