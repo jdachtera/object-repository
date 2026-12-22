@@ -43,6 +43,7 @@ import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateR
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
+import { DuplicateTries } from "../util/duplicateTries.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -721,6 +722,9 @@ export class MongoBackend
   private readonly ciFields = new Map<string, readonly string[]>();
   /** Each model's index build, which every write to it waits for (`ensure`). */
   private readonly provisioned = new Map<string, Promise<void>>();
+  /** Where a unique index found duplicates: what it failed with, and when it is tried for again. */
+  private readonly duplicates = new DuplicateTries();
+  private readonly duplicateErrors = new Map<string, unknown>();
   /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
   private readonly textIndexes = new Map<string, string>();
   /** The declared indexes that are in the database under another name, by model and that name (`provisionIndexes`). */
@@ -826,6 +830,7 @@ export class MongoBackend
           `with Decimal128 imported from "mongodb".`
       );
     }
+    if (JSON.stringify(this.indexSpecs.get(model)) !== JSON.stringify(indexes)) this.duplicates.forget(model); // others may be built
     this.indexSpecs.set(model, indexes);
     // A registration without a layout (a migration changing one index of a model this process doesn't
     // define) keeps the field types already known.
@@ -856,19 +861,28 @@ export class MongoBackend
    * to refuse already stored would fail to build, for good. A build that fails is not kept: the model's next
    * write builds it again, so a passing failure heals on its own and a lasting one (duplicates already
    * stored, an index refused as declared) fails every write with its cause, rather than letting one land
-   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it.
+   * in a collection without a declared unique index. One attempt runs at a time; writes meanwhile share it, and for
+   * duplicates, which take a read of the whole collection to find, they are spaced (`DuplicateTries`).
    */
   private ensure(model: string): Promise<void> {
     const indexes = this.indexSpecs.get(model);
     if (!indexes) return Promise.resolve();
     let pending = this.provisioned.get(model);
     if (!pending) {
+      if (this.duplicates.areKnown(model)) return Promise.reject(this.duplicateErrors.get(model));
+      const began = Date.now();
       const attempt = this.provisionModel(model, indexes);
       pending = attempt;
       this.provisioned.set(model, attempt);
-      attempt.catch(() => {
-        if (this.provisioned.get(model) === attempt) this.provisioned.delete(model);
-      });
+      attempt.then(
+        () => this.duplicates.forget(model),
+        (error: unknown) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisioned.delete(model);
+          this.duplicateErrors.set(model, error);
+          this.duplicates.settle(model, began, (error as { code?: unknown } | null)?.code === 11000);
+        }
+      );
     }
     return pending;
   }

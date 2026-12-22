@@ -280,6 +280,24 @@ describe("records that share a value of the declared unique index", () => {
     expect(await store.index()).toMatch(/UNIQUE/);
     expect(await outcome(later.items.create({ uuid: "fourth", email: "first@x" }))).toBe("UNIQUE_CONSTRAINT");
   });
+
+  onSql("don't have an index of a new name tried for again by each operation, which holds up the table's writers each time", async (store) => {
+    const old = await start(store.open(), fields);
+    await seed(old.items);
+    await old.items.create({ uuid: "twin", email: "first@x" });
+    const { ready, items } = await start(store.open(), fields, [KEY]);
+    expect(ready).toMatch(/could not be created/);
+    store.sent.length = 0;
+    const told = new Set<string>();
+    for (let i = 0; i < 300; i++) await items.all().count().catch((error: Error) => told.add(error.message));
+    expect([...told]).toEqual([expect.stringMatching(/index "key" could not be created on "ixr_items"/)]);
+    expect(store.sent.filter((sql) => /^(CREATE UNIQUE|ALTER TABLE .* ADD UNIQUE)/.test(sql)).length).toBeLessThan(30);
+    await store.sql(`DELETE FROM ${MODEL} WHERE uuid = 'twin'`);
+    let count: number | undefined;
+    for (const until = Date.now() + 60_000; count === undefined && Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 20))) count = await items.all().count().catch(() => undefined);
+    expect(count).toBe(2);
+    expect(await store.index()).toMatch(/UNIQUE/);
+  });
 });
 
 describe("an index that differs otherwise", () => {

@@ -73,9 +73,10 @@ import {
   type VectorColumnType,
   type SqlDialect
 } from "./dialect.ts";
+import { DuplicateTries } from "../util/duplicateTries.ts";
 import { RemovalConditions, unmet as unmetRemoval } from "../util/removals.ts";
 import { RemovalConditionError } from "../../core/errors.ts";
-import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict } from "../util/unique.ts";
+import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, uniqueScope, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { indexDifferences, type StoredIndex } from "./indexDefinition.ts";
 import { SAVEPOINT } from "./sharedConnection.ts";
@@ -298,6 +299,7 @@ export class SqlBackend
   private readonly provisioned = new Map<string, Promise<unknown>>();
   /** Each model's latest provisioning failure, until a later attempt succeeds (see `ensure`). */
   private readonly provisionErrors = new Map<string, unknown>();
+  private readonly duplicates = new DuplicateTries();
   /**
    * On a transaction's scoped backend: provisioning failures it must not retry. It never provisions
    * a model the outer backend failed to: that DDL would run inside the transaction, and on MySQL commit
@@ -385,6 +387,7 @@ export class SqlBackend
     if (!previous || !sameFields(previous, fields) || JSON.stringify(previousIndexes ?? []) !== JSON.stringify(indexes)) {
       this.provisioned.delete(model);
       this.provisionErrors.delete(model); // a new layout is a new attempt, not the old failure
+      this.duplicates.forget(model);
       this.refused?.delete(model);
     }
     this.schemas.set(model, fields);
@@ -2884,11 +2887,15 @@ export class SqlBackend
    * every operation on the model with its cause, rather than letting one run against a table missing a
    * declared column or unique index. One attempt runs at a time; calls meanwhile share it. A
    * transaction's scope never attempts one the outer backend failed: it rejects with that failure.
+   * Duplicates that keep a unique index from being built are the one failure that isn't looked for again each time
+   * (`DuplicateTries`).
    */
   private ensure(model: string): Promise<unknown> {
     let pending = this.provisioned.get(model);
     if (!pending) {
       if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
+      if (this.duplicates.areKnown(model)) return Promise.reject(this.provisionErrors.get(model));
+      const began = Date.now();
       // In a transaction that is open on the connection it can still be rolled back: not for good yet.
       const attempt = this.provision(model).then((asked) => asked && this.exec.transactionOpen?.());
       pending = attempt;
@@ -2897,12 +2904,14 @@ export class SqlBackend
         (open) => {
           if (this.provisioned.get(model) !== attempt) return;
           this.provisionErrors.delete(model);
+          this.duplicates.forget(model);
           if (open) this.provisioned.delete(model);
         },
         (error: unknown) => {
           if (this.provisioned.get(model) !== attempt) return;
           this.provisioned.delete(model);
           this.provisionErrors.set(model, error);
+          this.duplicates.settle(model, began, mapUniqueError((error as { cause?: unknown } | null)?.cause, new Map()) !== undefined);
         }
       );
     }
