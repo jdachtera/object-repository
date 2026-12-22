@@ -1,4 +1,4 @@
-import type { JsonObject, Paging, SortKey } from "../../core/types.ts";
+import type { JsonObject, JsonValue, Paging, SortKey } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import { and, gt } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
@@ -34,6 +34,19 @@ export function fieldsNamed(node: unknown, into = new Set<string>()): Set<string
 /** The conditions of a filter that all have to hold. */
 export function conjuncts(where: ExpressionNode): ExpressionNode[] {
   return where.type === "and" ? where.expressions.flatMap(conjuncts) : [where];
+}
+
+/**
+ * The uuids a filter names, where it can match no other record: by a `uuid = …` or `uuid IN (…)` that has to hold.
+ * A store keyed by uuid then reads those records rather than the table. `null` where it names none.
+ */
+export function uuidsNamed(where: ExpressionNode): string[] | null {
+  let named: readonly JsonValue[] | null = null;
+  for (const node of conjuncts(where)) {
+    const values = node.type === "in" ? node.values : node.type === "compare" && node.comparator === "=" ? [node.value] : null;
+    if (values && (node as { property: string }).property === "uuid" && (!named || values.length < named.length)) named = values;
+  }
+  return named && [...new Set(named.filter((value) => typeof value === "string"))];
 }
 
 /** Fewest and most records `scanPage` asks for at once, unless the page itself is larger. */

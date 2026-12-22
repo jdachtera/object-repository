@@ -21,7 +21,7 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
-import { scan } from "../util/scan.ts";
+import { scan, uuidsNamed } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
@@ -39,6 +39,9 @@ const CAPABILITIES: Capabilities = {
   changeFeed: true,
   insertOnly: true
 };
+
+/** Up to so many records are read one by one whatever the store holds (`byKey`). */
+const FEW_KEYS = 20;
 
 /** `DOMStringList` predates the iteration protocol and isn't spreadable under this package's lib set. */
 function nameList(list: DOMStringList): string[] {
@@ -147,23 +150,29 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
 
     const tx = db.transaction(plan.model, "readonly");
     const store = tx.objectStore(plan.model);
-    if (!hint) {
-      const listed = await this.byWord(store, plan.where);
-      if (listed) {
-        await transactionDone(tx);
-        const result = scan(listed, plan);
-        return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
-      }
-    }
-    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
-    const candidates = await requestResult<JsonObject[]>(
-      hint ? source.getAll(hint.range) : store.getAll()
-    );
+    const narrowed = (await this.byKey(store, plan.where)) ?? (hint ? null : await this.byWord(store, plan.where));
+    const candidates = narrowed ?? (await this.inRange(store, hint));
     await transactionDone(tx);
 
     // Push-down only narrows; re-apply the full filter, then order + page.
     const result = scan(candidates, plan);
     return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
+  }
+
+  private inRange(store: IDBObjectStore, hint: IndexHint | null): Promise<JsonObject[]> {
+    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
+    return requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+  }
+
+  /**
+   * The records of the uuids a filter names, each read by its key, in the order `getAll()` has them in. `null` for any
+   * other filter, and for a list so long beside the store that reading that at once takes less.
+   */
+  private async byKey(store: IDBObjectStore, where: ExpressionNode): Promise<JsonObject[] | null> {
+    const named = uuidsNamed(where);
+    if (!named || (named.length > FEW_KEYS && named.length * 4 > (await requestResult<number>(store.count())))) return null;
+    const found = await Promise.all(named.sort().map((uuid) => requestResult<JsonObject | undefined>(store.get(uuid))));
+    return found.filter((record) => record !== undefined);
   }
 
   /**
@@ -535,8 +544,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const hint = parse(where).compile(new IndexHintVisitor(this.indexedProperties(model), this.keyRange));
     const tx = db.transaction(model, "readwrite");
     const store = tx.objectStore(model);
-    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
-    const candidates = await requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+    const candidates = (await this.byKey(store, where)) ?? (await this.inRange(store, hint));
     const saved: PersistedChange[] = scan(candidates, plan).map((record) => {
       applyPatch(record, ops);
       return { model, record };
