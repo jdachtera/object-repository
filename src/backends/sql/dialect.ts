@@ -207,6 +207,8 @@ export interface SqlDialect {
     has(column: string, path: readonly string[]): string;
     size(column: string, length: number): string;
     contains(column: string, value: JsonValue): { sql: string; params: JsonValue[] };
+    /** `contains` for any of several texts, bound as one parameter. Without it, one `contains` each. */
+    containsAny?(column: string, texts: readonly string[]): { sql: string; params: JsonValue[] };
   };
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
@@ -674,7 +676,8 @@ export const mysqlDialect: SqlDialect = {
   json: {
     has: (column, path) => `JSON_CONTAINS_PATH(${column}, 'one', '$.${path.join(".")}')`,
     size: (column, length) => `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_LENGTH(${column}) = ${Number(length)})`,
-    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] })
+    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] }),
+    containsAny: (column, texts) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_OVERLAPS(${column}, CAST(? AS JSON)))`, params: [JSON.stringify(texts)] })
   },
   // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
   stringFn: (fn, operand, args) =>

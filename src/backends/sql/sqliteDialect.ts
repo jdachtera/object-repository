@@ -98,7 +98,11 @@ export const sqliteDialect: SqlDialect = {
               ? { sql: "type IN ('integer', 'real') AND value = ?", params: [value] }
               : { sql: "type = 'text' AND value = ?", params: [value] };
       return { sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE ${match.sql}))`, params: match.params };
-    }
+    },
+    containsAny: (column, texts) => ({
+      sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE type = 'text' AND value IN (SELECT value FROM json_each(?))))`,
+      params: [JSON.stringify(texts)]
+    })
   },
   // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
