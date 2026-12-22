@@ -18,8 +18,8 @@ import { all, and, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expres
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
-import { SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
-import { HybridLogicalClock, hlcMadeAt } from "./hlc.ts";
+import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
+import { HybridLogicalClock, hlcMadeAt, hlcPast } from "./hlc.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
 export interface SyncMergeInput {
@@ -126,9 +126,9 @@ interface Cursor {
 }
 
 /**
- * The uuid of the log's own row, which is no change: its `seq` is `-1 - n`, where no change numbered `n` or
- * below is sure to be there still if it was a removal (`compact`). Below zero, so no pull and no build of
- * before it takes it for a change.
+ * The uuid of the log's own row, which is no change: it says which removals may be gone from the log
+ * (`forgetRemovals`), those numbered up to `n` as a `seq` of `-1 - n` and those up to a version as its
+ * `version`. The number is below zero, so no pull and no build of before it takes the row for a change.
  */
 const FORGOTTEN = "-1";
 
@@ -138,8 +138,8 @@ export interface CompactOptions {
    * How long (ms) a removal is kept; without it, for good. Older ones are dropped from the log with all that is
    * left of their records, and a client that last pulled before them starts over (`SyncPullResult.reset`): it
    * drops its copies of what the server no longer has, but not its unpushed edits. Choose it longer than
-   * devices usually stay away: an edit made before such a removal and pushed after it was dropped brings the
-   * record back, and a client up to 3.0.0-rc.9, which knows no `reset`, keeps its copy.
+   * devices usually stay away: an edit of such a record pushed after its removal was dropped brings the record
+   * back, whichever was made later, and a client up to 3.0.0-rc.9, which knows no `reset`, keeps its copy.
    */
   keepRemovalsMs?: number;
 }
@@ -208,11 +208,13 @@ export class BackendSyncTarget implements SyncTarget {
   private readonly atomic: BackendSyncTargetOptions["atomic"];
   private readonly backend: Backend;
   private readonly changelogModel: string;
+  private readonly nodeId: string;
 
   constructor(backend: Backend, options: BackendSyncTargetOptions = {}) {
     this.compareAndSet = options.compareAndSet ?? false;
     this.merge = options.merge;
-    this.clock = new HybridLogicalClock(options.nodeId ?? "server");
+    this.nodeId = options.nodeId ?? "server";
+    this.clock = new HybridLogicalClock(this.nodeId);
     this.stamp = options.stamp;
     this.beforeCommit = options.beforeCommit;
     this.partition = options.partition;
@@ -252,7 +254,7 @@ export class BackendSyncTarget implements SyncTarget {
       this.ready = (async () => {
         const top = await this.changes.all().sort("seq", true).page({ limit: 1 });
         const row = top.items[0] as ChangeRow | undefined;
-        this.sequence = this.orm.sequence(this.sequenceName, { start: Math.max(0, row?.seq ?? 0, await this.forgotten()) + 1 });
+        this.sequence = this.orm.sequence(this.sequenceName, { start: Math.max(0, row?.seq ?? 0, (await this.forgotten()).upTo) + 1 });
       })();
       this.ready.catch(() => (this.ready = null));
     }
@@ -264,7 +266,7 @@ export class BackendSyncTarget implements SyncTarget {
     const scope = this.partition ? this.partition.scope(ctx) : null;
     const inScope = scope === null ? null : eq("part", scope);
     const limit = options?.limit !== undefined && options.limit > 0 ? options.limit : undefined;
-    const forgotten = await this.forgotten();
+    const { upTo: forgotten } = await this.forgotten();
     // A first pull of a compare-and-set log: each record's current change, not its whole history.
     let at: Cursor = cursor ? readCursor(cursor) : { seq: 0, gaps: [], first: this.compareAndSet, forgotten };
     // How far the client had every removal: by its cursor, or by what it says it holds. (A client that says
@@ -408,10 +410,14 @@ export class BackendSyncTarget implements SyncTarget {
     const latest = new Map<string, string>();
     // The change each record stands at after this batch's accepted changes (compare and set).
     const standing = new Map<string, SyncChange>();
+    let { version: forgotten } = await this.forgotten();
     // The stored latest change of every record a whole-record change names, read in one query per model.
-    const stored = await this.latestRows(changes.filter((change) => !change.fieldVersions));
-    for (const change of changes) {
-      const key = `${change.model}\u0000${change.uuid}`;
+    const stored = await this.latestRows(changes.filter((change) => !change.fieldVersions || forgotten));
+    for (const sent of changes) {
+      const key = `${sent.model}\u0000${sent.uuid}`;
+      const unknown = sent.version <= forgotten && !stored.has(key) && !standing.has(key);
+      const change = unknown ? this.pastForgotten(sent, forgotten) : sent;
+      if (unknown) forgotten = change.version; // another one of this push is past it
       if (this.compareAndSet && change.base !== undefined && !change.fieldVersions) {
         const row = stored.get(key);
         const current = standing.get(key) ?? (row ? toChange(row) : null);
@@ -437,7 +443,7 @@ export class BackendSyncTarget implements SyncTarget {
         accepted.push(entry);
         standing.set(key, entry);
         latest.set(key, entry.version);
-        if (outcome.kind === "as-is" && entry === taken) acknowledged.push(change.uuid);
+        if (outcome.kind === "as-is" && entry === taken && !unknown) acknowledged.push(change.uuid);
         else merged.push({ ...entry, base: outcome.kind === "merged" ? current!.version : change.base });
         continue;
       }
@@ -482,6 +488,19 @@ export class BackendSyncTarget implements SyncTarget {
       notifyAll(this.listeners, accepted);
     }
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
+  }
+
+  /**
+   * A change of a record the log doesn't know, from before removals it has forgotten: one of them may have been
+   * of this record, and a device that still knows of it would take that for the later word, over this change
+   * and any that follows it here. Taken here, it counts everywhere: it is stored under a version just past
+   * them, and so are its fields.
+   */
+  private pastForgotten(change: SyncChange, forgotten: string): SyncChange {
+    const version = hlcPast(forgotten, this.nodeId)!;
+    const fieldVersions = change.fieldVersions && Object.fromEntries(Object.keys(change.fieldVersions).map((field) => [field, version]));
+    const stamps = { [VERSION_FIELD]: version, ...(fieldVersions ? { [FIELD_VERSIONS_FIELD]: fieldVersions } : {}) };
+    return { ...change, version, ...(change.record ? { record: { ...change.record, ...stamps } } : {}), ...(fieldVersions ? { fieldVersions } : {}) };
   }
 
   /**
@@ -661,7 +680,8 @@ export class BackendSyncTarget implements SyncTarget {
   private async forgetRemovals(until: number): Promise<number> {
     const now = Date.now();
     const obsolete: string[] = [];
-    let last = 0;
+    let upTo = 0;
+    let version = "";
     for (let after = -1, ended = false; !ended; ) {
       const later = this.changes.all().filter(gt("seq", after)).sort("seq");
       const page = (await later.page({ limit: LATEST_BATCH })).items as unknown as ChangeRow[];
@@ -681,7 +701,8 @@ export class BackendSyncTarget implements SyncTarget {
         for (const removal of removals) {
           if (removal.srcModel !== model || standing.get(removal.srcUuid)?.version !== removal.version) continue; // made again since
           obsolete.push(...rows.filter((row) => row.srcUuid === removal.srcUuid).map((row) => row.uuid));
-          last = Math.max(last, removal.seq);
+          upTo = Math.max(upTo, removal.seq);
+          if (removal.version > version) version = removal.version;
         }
       }
     }
@@ -689,15 +710,16 @@ export class BackendSyncTarget implements SyncTarget {
     // Told first: a client that finds the removal gone must find this, whenever it asks.
     const note = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
     await this.changes.create(note as never, { onConflict: "ignore" });
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - last)), { seq: -1 - last } as never);
+    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - upTo)), { seq: -1 - upTo } as never);
+    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), lt("version", version)), { version } as never);
     await this.removeRows(obsolete);
     return obsolete.length;
   }
 
-  /** The number up to which removals may be gone from the log (`forgetRemovals`); 0 for none. */
-  private async forgotten(): Promise<number> {
+  /** The number and the version up to which removals may be gone from the log (`forgetRemovals`); 0 and `""` for none. */
+  private async forgotten(): Promise<{ upTo: number; version: string }> {
     const [row] = (await this.changes.all().filter(eq("uuid", FORGOTTEN)).list()) as unknown as ChangeRow[];
-    return row ? -1 - row.seq : 0;
+    return row ? { upTo: -1 - row.seq, version: row.version } : { upTo: 0, version: "" };
   }
 
   private async removeRows(uuids: readonly string[]): Promise<void> {

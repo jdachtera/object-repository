@@ -167,7 +167,16 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     if (op === 3 && mode !== "based") {
       trace.push("compact");
       at(0);
-      await target.compact(options.forget && random(2) ? { keepRemovalsMs: 200_000 } : {});
+      const before = [...log];
+      await target.compact(options.forget ? { keepRemovalsMs: random(4) * 30_000 } : {});
+      // Where a removal stood, what it removed is gone for good: an edit that beats it later brings its own copy.
+      for (const uuid of UUIDS) {
+        const changes = before.filter((change) => change.uuid === uuid);
+        const last = changes.reduce<SyncChange | null>((a, b) => (a && a.version >= b.version ? a : b), null);
+        if (last?.kind !== "removed") continue;
+        const left = new Set((await target.history("Note", uuid)).map((change) => change.version));
+        for (const change of changes) if (change.kind === "saved" && !left.has(change.version)) log.splice(log.indexOf(change), 1);
+      }
       return;
     }
     const note = await d.notes.get(uuid);
@@ -284,6 +293,6 @@ describe.each(MODES)("replicas converge [%s]", (mode) => {
   afterEach(() => void vi.useRealTimers());
 
   it("under random histories", async () => {
-    for (let seed = FROM; seed < FROM + SEEDS; seed++) await run(mode, seed, { sqlite: seed % 6 === 0, forget: seed % 5 === 0, refuse: seed % 4 === 0 });
+    for (let seed = FROM; seed < FROM + SEEDS; seed++) await run(mode, seed, { sqlite: seed % 6 === 0, forget: seed % 3 === 0, refuse: seed % 4 === 0 });
   }, 600_000);
 });

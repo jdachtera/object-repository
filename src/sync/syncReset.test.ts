@@ -11,7 +11,7 @@ import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { BackendSyncTarget } from "./BackendSyncTarget.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
-import { MODES, open, serve, settle, type Mode, type Replica } from "./replicas.testutil.js";
+import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const DAY = 86_400_000;
@@ -160,6 +160,58 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
     await away.edit("n1", { title: "still mine" });
     await settle([away, a], 2);
     for (const replica of [a, away]) expect((await replica.rows())[0]).toEqual({ uuid: "n1", title: "still mine", body: "b0" });
+  });
+
+  it("what is pushed of a record it forgot counts on the devices that still know of the removal", async () => {
+    for (const how of ["created", "edited before the removal"] as const) {
+      const { remote, target } = serve(mode);
+      const [a, b, c] = [open(remote, "A", mode), open(remote, "B", mode), open(remote, "C", mode)];
+      await a.notes.create({ uuid: "n1", title: "t0", body: "b0" });
+      await a.notes.create({ uuid: "n2", title: "t0" });
+      await settle(how === "created" ? [a, b] : [a, b, c], 1);
+      if (how !== "created") await c.edit("n1", { title: "C's" }); // and then C is away
+      later(1);
+      await a.remove("n1");
+      await settle([a, b], 1);
+      later(100);
+      await a.edit("n2", { title: "t1" });
+      await settle([a, b], 1);
+      expect(await target.compact({ keepRemovalsMs: 30 * DAY })).toBeGreaterThan(0);
+      if (how === "created") await c.notes.create({ uuid: "n1", title: "C's" });
+      await settle([c, a, b], 2);
+      if (mode === "based" && how !== "created") {
+        expect(c.heard).toEqual(["conflict n1"]); // made from a version the server no longer has
+        continue;
+      }
+      const fresh = open(remote, "F", mode);
+      await fresh.sync();
+      const n1 = { uuid: "n1", title: "C's", ...(how === "created" ? {} : { body: "b0" }) };
+      for (const replica of [c, a, b, fresh]) expect([replica.nodeId, (await replica.rows())[0]]).toEqual([replica.nodeId, n1]);
+      await c.edit("n1", { tag: "later" });
+      await settle([c, a, b], 2);
+      for (const replica of [c, a, b]) expect((await replica.rows())[0]).toEqual({ ...n1, tag: "later" });
+    }
+  });
+
+  it("a late removal of a record it forgot doesn't leave an edit brought in after it to some devices only", async () => {
+    if (mode === "based") return; // both are refused: made from a version the server no longer has
+    const { remote, target } = serve(mode);
+    const [a, b, c] = [open(remote, "A", mode), open(remote, "B", mode), open(remote, "C", mode)];
+    for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0", body: "b0" });
+    await settle([a, b, c], 1);
+    await b.remove("n1");
+    await withClock(1_000, () => c.edit("n1", { title: "C's" }));
+    later(1);
+    await a.remove("n1");
+    await a.sync();
+    later(100);
+    await a.edit("n2", { title: "t1" });
+    await a.sync();
+    await target.compact({ keepRemovalsMs: 30 * DAY });
+    await settle([b, c, a], 2);
+    const fresh = open(remote, "F", mode);
+    await fresh.sync();
+    for (const replica of [a, b, c, fresh]) expect([replica.nodeId, await uuids(replica)]).toEqual([replica.nodeId, ["n2"]]);
   });
 
   it("starting over goes on after a pull that failed midway, also in another session", async () => {

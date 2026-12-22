@@ -29,9 +29,7 @@ export class HybridLogicalClock {
    */
   after(version: string | undefined): string {
     const now = this.now();
-    if (version === undefined || now > version) return now;
-    const { physical, counter } = parse(version);
-    return Number.isFinite(physical) && Number.isFinite(counter) ? format(physical, counter + 1, this.nodeId) : now;
+    return version === undefined || now > version ? now : (hlcPast(version, this.nodeId) ?? now);
   }
 
   /**
@@ -108,6 +106,12 @@ export function hlcPhysicalTime(timestamp: unknown): number | null {
   if (typeof timestamp !== "string" || !/^\d{15}:\d{6,}:/.test(timestamp)) return null;
   const physical = Number(timestamp.slice(0, PHYSICAL_WIDTH));
   return Number.isSafeInteger(physical) ? physical : null;
+}
+
+/** The timestamp just past `version`, by `nodeId`; `null` for a version that isn't a timestamp. */
+export function hlcPast(version: string, nodeId: string): string | null {
+  const { physical, counter } = parse(version);
+  return Number.isFinite(physical) && Number.isFinite(counter) ? format(physical, counter + 1, nodeId) : null;
 }
 
 /** When a timestamp was made (ms), a creation's (`HybridLogicalClock.created`) too; `null` where it doesn't say. */
