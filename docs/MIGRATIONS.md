@@ -313,6 +313,8 @@ the type the step asks for; one of another type fails whichever came second.
 - **Postgres**: each phase's operations and journal rows commit in one transaction, DDL included.
 - **MySQL** commits implicitly on DDL, so a phase is journalled page by page and its DDL is safe to
   re-run. A native op's data changes commit with the journal marker, so a retry never repeats them.
+- A commit whose answer is lost with the connection (`resilience` runs the transaction again) is looked up in the
+  journal first, on both: what it holds as done isn't done twice.
 - **Other stores**: a record pass keeps a resume marker and continues from its last persisted page, so
   a non-idempotent `transform` (`price * 100`) is not applied twice. On MySQL, SQLite, D1, IndexedDB and
   in memory the page and its marker persist together and a resume is exact.
