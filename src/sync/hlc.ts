@@ -108,6 +108,16 @@ export function hlcPhysicalTime(timestamp: unknown): number | null {
   return Number.isSafeInteger(physical) ? physical : null;
 }
 
+/** Whether this is an edit's timestamp, which is above those of what its device did before; a creation's is not. */
+export function hlcIsEdit(timestamp: string): boolean {
+  return (hlcPhysicalTime(timestamp) ?? 0) >= CREATED;
+}
+
+/** The end of a timestamp that says who made it: `:` and the node id. */
+export function hlcNode(timestamp: string): string {
+  return timestamp.slice(timestamp.indexOf(":", timestamp.indexOf(":") + 1));
+}
+
 /** The timestamp just past `version`, by `nodeId`; `null` for a version that isn't a timestamp. */
 export function hlcPast(version: string, nodeId: string): string | null {
   const { physical, counter } = parse(version);

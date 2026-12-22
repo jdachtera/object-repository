@@ -17,7 +17,7 @@ import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../c
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites } from "../util/rewrites.ts";
-import { scan } from "../util/scan.ts";
+import { scan, uuidsNamed } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
@@ -51,6 +51,9 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   readonly capabilities = CAPABILITIES;
 
   private readonly store = new Map<string, Map<Uuid, JsonObject>>();
+  /** Each record's place in the order the records were added in, which is the order of a read that asks for none. */
+  private readonly places = new Map<string, Map<Uuid, number>>();
+  private added = 0;
   /**
    * Per model, the keys that must be unique (single-field hints + compound `unique` indexes), each with
    * its partial-index predicate: a record outside it holds no key.
@@ -88,11 +91,20 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
     // Scan the live records (the matcher/order/paging only *read* them), then clone just the rows
     // that survive — filtering before cloning turns an O(table) deep-clone into O(page).
-    const matched = scan([...this.modelStore(plan.model).values()], plan);
+    const matched = scan(this.candidates(plan.model, plan.where), plan);
     return matched.map((record) => {
       const isolated = clone(record);
       return plan.project ? pickFields(isolated, plan.project!) : isolated;
     });
+  }
+
+  /** The records a filter has to look at: those it names by uuid, or all of them. */
+  private candidates(model: string, where: ExpressionNode): JsonObject[] {
+    const store = this.modelStore(model);
+    const named = uuidsNamed(where);
+    if (!named || named.length > store.size) return [...store.values()];
+    const places = this.places.get(model);
+    return named.filter((uuid) => store.has(uuid)).sort((a, b) => places!.get(a)! - places!.get(b)!).map((uuid) => store.get(uuid)!);
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -145,10 +157,10 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     for (const change of [...saved, ...removed]) this.removeFromUniqueIndex(change.model, String(change.record.uuid));
 
     for (const change of saved) {
-      this.modelStore(change.model).set(change.record.uuid as Uuid, clone(change.record));
+      this.put(change.model, clone(change.record));
     }
     for (const change of removed) {
-      this.modelStore(change.model).delete(String(change.record.uuid));
+      this.drop(change.model, String(change.record.uuid));
     }
 
     for (const change of saved) this.addToUniqueIndex(change.model, change.record);
@@ -197,7 +209,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
    * number of records patched.
    */
   async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
-    const matched = scan([...this.modelStore(model).values()], { model, where, order: [], paging: { start: 0 } });
+    const matched = scan(this.candidates(model, where), { model, where, order: [], paging: { start: 0 } });
     const saved: PersistedChange[] = matched.map((stored) => {
       const record = clone(stored);
       applyPatch(record, ops);
@@ -206,7 +218,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     if (saved.length === 0) return 0;
     this.checkUnique(saved, []);
     for (const change of saved) this.removeFromUniqueIndex(model, String(change.record.uuid));
-    for (const change of saved) this.modelStore(model).set(change.record.uuid as Uuid, clone(change.record));
+    for (const change of saved) this.put(model, clone(change.record));
     for (const change of saved) this.addToUniqueIndex(model, change.record);
     for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
     return saved.length;
@@ -235,13 +247,13 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     const store = this.modelStore(model);
     const held = store.get(key);
     if (held && String(held.owner) !== owner && Number(held.expiresAt ?? 0) > now) return false;
-    store.set(key, { ...held, uuid: key, owner, expiresAt: now + ttlMs });
+    this.put(model, { ...held, uuid: key, owner, expiresAt: now + ttlMs });
     return true;
   }
 
   async releaseLease(model: string, key: string, owner: string, _ctx: Context): Promise<void> {
     const store = this.modelStore(model);
-    if (String(store.get(key)?.owner) === owner) store.delete(key);
+    if (String(store.get(key)?.owner) === owner) this.drop(model, key);
   }
 
   changes(listener: ChangeListener, _ctx: Context): Unsubscribe {
@@ -330,6 +342,21 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       const key = uniqueKey(record, spec);
       if (key !== null) index.get(ki)!.set(key, uuid);
     });
+  }
+
+  private put(model: string, record: JsonObject): void {
+    const store = this.modelStore(model);
+    const uuid = record.uuid as Uuid;
+    if (!store.has(uuid)) {
+      if (!this.places.has(model)) this.places.set(model, new Map());
+      this.places.get(model)!.set(uuid, this.added++);
+    }
+    store.set(uuid, record);
+  }
+
+  private drop(model: string, uuid: Uuid): void {
+    this.modelStore(model).delete(uuid);
+    this.places.get(model)?.delete(uuid);
   }
 
   private modelStore(model: string): Map<Uuid, JsonObject> {

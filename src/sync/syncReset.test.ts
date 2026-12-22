@@ -8,6 +8,8 @@ import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
 import type { SyncPullOptions, SyncPullResult, SyncTarget } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { neq } from "../expressions/index.js";
+import { text } from "../properties/factories.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { BackendSyncTarget } from "./BackendSyncTarget.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
@@ -330,6 +332,118 @@ describe("a record the server refused without a word on what it holds", () => {
     await away.sync();
     expect(await uuids(away)).toEqual(["n3"]);
     expect(await away.backend.query({ model: "Private", where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).toHaveLength(1);
+  });
+});
+
+/** As `Private` of a store kept by a build before this one: refused by the server, without a word stored of that. */
+const DRAFT = { uuid: "d1", title: "my draft", _version: `${String(START - DAY).padStart(15, "0")}:000000:B` };
+const everything = (name: string) => ({ model: name, where: { type: "all" as const }, order: [], paging: { start: 0 } });
+/** A second model on a device, defined whenever it is called. */
+const define = (replica: Replica, name: string) => replica.orm.define({ name, properties: { title: text() } });
+
+describe.each(MODES)("what a device that starts over has and the server doesn't name [%s]", (mode) => {
+  /** Remove and forget what is left of `Note`, and let the log forget it. */
+  async function forget(a: Replica, target: BackendSyncTarget, uuids: readonly string[]) {
+    for (const uuid of uuids) await a.remove(uuid);
+    await a.sync();
+    later(100);
+    await a.notes.create({ uuid: `later ${Date.now()}`, title: "t0" });
+    await a.sync();
+    expect(await target.compact({ keepRemovalsMs: 30 * DAY })).toBeGreaterThan(0);
+  }
+
+  for (const reset of [true, false]) for (const defined of ["at the start", "late", "never"] as const) {
+    it(`a model the server doesn't serve stays, from a store an older build kept: defined ${defined}, ${reset ? "starting over at once" : "and only later"}`, async () => {
+      const { remote, target } = serve(mode);
+      const a = open(remote, "A", mode);
+      for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0" });
+      const before = open(remote, "B", mode);
+      await settle([a, before], 1);
+      // As an older build left it: no word on how far it had pulled, nor of what was refused.
+      const local = before.local;
+      for (const row of await local.query(everything("_sync_state"), ctx)) local.remove("_sync_state", row, ctx);
+      local.save("Draft", { ...DRAFT }, ctx);
+      await local.persist(ctx);
+      if (reset) await forget(a, target, ["n1"]);
+      const drafts = () => local.query(everything("Draft"), ctx);
+      for (let session = 0; session < 3; session++) {
+        const b = open(remote, "B", mode, { local });
+        if (defined === "at the start") define(b, "Draft");
+        await b.sync();
+        if (defined === "late") define(b, "Draft");
+        await settle([b], 2);
+        expect([session, await drafts()]).toEqual([session, [expect.objectContaining({ title: "my draft" })]]);
+        expect([session, (await b.rows()).filter((row) => row.uuid === "n1")]).toEqual([session, reset || session ? [] : [expect.anything()]]);
+        // The next time it is away for long, and starts over.
+        await forget(a, target, session ? (await a.rows()).map((row) => String(row.uuid)).slice(0, 1) : reset ? ["n2"] : ["n1"]);
+      }
+    });
+  }
+
+  it("a model defined only after the first sync is cleaned as the others are", async () => {
+    for (const again of [false, true]) {
+      const { remote, target } = serve(mode, { adapter: { models: null } });
+      const [a, first] = [open(remote, "A", mode), open(remote, "B", mode)];
+      await a.notes.create({ uuid: "n1", title: "t0" });
+      const lazy = define(a, "Lazy");
+      for (const uuid of ["l1", "l2"]) await lazy.create({ uuid, title: "t0" });
+      define(first, "Lazy");
+      await settle([a, first], 1);
+      for (const uuid of ["l1", "l2"]) lazy.remove((await lazy.get(uuid))!);
+      await lazy.persist();
+      await forget(a, target, []);
+      const b = open(remote, "B", mode, { local: first.local });
+      await b.sync();
+      const page = define(b, "Lazy");
+      if (again) await b.sync();
+      expect(await page.all().list()).toEqual([]);
+    }
+  });
+
+  it("a record it once refused is the server's from when it took it", async () => {
+    let served = false;
+    const { remote, target } = serve(mode, { adapter: { models: null, policy: { write: (name) => served || name !== "Draft" } } });
+    // The server doesn't say what it has instead, as one that can't look.
+    const mute: SyncTarget = {
+      pull: (cursor, c, options) => remote.pull(cursor, c, options),
+      push: async (changes, c, options) => {
+        const answer = await remote.push(changes, c, options);
+        return { ...answer, ...(answer.rejected ? { rejected: answer.rejected.map(({ current: _current, ...rejection }) => rejection) } : {}) };
+      }
+    };
+    const [a, b] = [open(remote, "A", mode), open(mute, "B", mode)];
+    await a.notes.create({ uuid: "n1", title: "t0" });
+    const drafts = define(b, "Draft");
+    await drafts.create({ uuid: "d1", title: "mine" });
+    await settle([a, b], 1);
+    expect(b.heard).toEqual(["rejected FORBIDDEN d1"]);
+    served = true;
+    await drafts.patch("d1", { title: "served now" });
+    await settle([b, a], 1);
+    const theirs = define(a, "Draft");
+    theirs.remove((await theirs.get("d1"))!);
+    await theirs.persist();
+    await forget(a, target, []);
+    const again = open(remote, "B", mode, { local: b.local });
+    const left = define(again, "Draft");
+    await again.sync();
+    expect(await left.all().list()).toEqual([]);
+  });
+
+  it("records a changed policy hides go, those never pushed and those without a version stay", async () => {
+    let hidden = false;
+    const { remote, target } = serve(mode, { adapter: { models: null, policy: { read: () => (hidden ? neq("tag", "secret") : null) } } });
+    const [a, b] = [open(remote, "A", mode), open(remote, "B", mode)];
+    for (const [uuid, tag] of [["n1", "secret"], ["n2", "open"], ["n3", "open"]] as const) await a.notes.create({ uuid, title: "t0", tag });
+    await settle([a, b], 1);
+    b.local.save("Note", { uuid: "local", title: "from before there was sync" }, ctx);
+    await b.local.persist(ctx);
+    hidden = true;
+    await a.remove("n3");
+    await forget(a, target, []);
+    await b.notes.create({ uuid: "own", title: "not pushed" });
+    await b.sync();
+    expect((await b.rows()).map((row) => row.uuid).filter((uuid) => !String(uuid).startsWith("later"))).toEqual(["local", "n2", "own"]);
   });
 });
 

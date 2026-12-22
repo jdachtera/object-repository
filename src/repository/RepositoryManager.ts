@@ -19,6 +19,7 @@ import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
+import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
 import { HELD, UnitOfWork } from "./unitOfWork.ts";
@@ -514,6 +515,7 @@ export class RepositoryManager {
       active.pending.settle(taken, stored);
       if (outer) this.pending.settle(outer, stored);
     } catch (error) {
+      forgetFlush(error); // rolled back: nothing of it is left for a later persist
       active.pending.drop(taken);
       if (outer) this.pending.drop(outer);
       throw error;

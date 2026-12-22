@@ -64,7 +64,7 @@ import { IndexedDBBackend } from "object-repository/indexeddb";
 import { SyncBackend, RemoteSyncTarget } from "object-repository/sync";
 import { HttpTransport } from "object-repository/transport";
 
-const remote = new RemoteSyncTarget(new HttpTransport("https://api.example.com"));
+const remote = new RemoteSyncTarget(new HttpTransport("https://api.example.com", { timeoutMs: 60_000 }));
 const backend = new SyncBackend({ local: new IndexedDBBackend(), remote, nodeId: deviceId, fieldLevel: true });
 const orm = new RepositoryManager({ backend });
 
@@ -93,7 +93,9 @@ second device hears of it through `onConflict`, except for an `onConflict: "igno
 which gives way.
 
 **A removal and an edit made at the same time**: the later one counts. An edit that is later than a removal it
-didn't know of brings the record back, on every device, with all the fields it had.
+didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
+that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
+same uuid, and the new one stays. Once a push has, the removal counts, also where its answer was lost.
 
 ## No overwritten edits (based mode)
 
@@ -144,9 +146,15 @@ A compare-and-set target also offers:
   A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
   is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
-  its context names. It is no access rule; scope the adapter's policy as well.
+  its context names. `of` is given the change with the record as the server then has it (for a removal, the record
+  it removes). A record that moves to another partition stays on the clients of the one it was in. It is no access
+  rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
-- `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
+- `atomic(ctx)`: pushes it answers `true` for are all or nothing: where one change is refused or beaten, or the
+  adapter's policy or model refuses it, none is stored and the others come back `NOT_APPLIED`. It is meant for a
+  server's own multi-record writes. A `SyncBackend` under such a context pushes all it has queued at once, and one
+  refusal undoes all of it. What is more than the server takes in one push (`maxPush`, `maxBodyBytes`) isn't sent in
+  parts: it stays on the device, and `reconcile()` rejects with `PAYLOAD_TOO_LARGE`, so raise those limits.
 - `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
   two changes from the same version commit; the other push is read again and merged or refused, as often as
@@ -220,15 +228,26 @@ through the same instance by itself. On Cloudflare, see
   pushes can go on meanwhile.
 - **Old removals.** `target.compact({ keepRemovalsMs: 90 * 86_400_000 })` also drops removals older than that.
   A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
-  beginning and then drops the records it holds that the server no longer has. Edits it hasn't pushed stay and
-  are pushed; one of a record removed that long ago brings the record back. Clients up to 3.0.0-rc.9 don't know
-  of starting over and keep their copies, so set it once those are gone.
+  beginning and then drops the records it holds that the server had and no longer has, also of models the app
+  hasn't defined yet. Edits it hasn't pushed stay and are pushed; one of a record removed that long ago brings the
+  record back. What the server never had stays: records of a model it doesn't serve, ones it refused without saying
+  what it has instead, ones from before the store was synced. A record the policy has since hidden from the device
+  goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
+  A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
+  the log names no record stays for good, though the server may have served and lost all of it.
 - **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
   whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
   the large field in a model of its own.
 - **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
   server's notices. A notice carries no data: what it says is only that a pull would return something.
-  Calls run one after another. The first of a session pulls the log from the beginning.
+  Calls run one after another, and those made while one waits for its turn come down to that one. The first of a
+  session pulls the log from the beginning.
+- **A server that doesn't answer.** A connection can die without an error (a network switch, a laptop that slept),
+  and the request on it never end. `SyncBackend` gives a request a minute (`requestTimeoutMs`), then `reconcile()`
+  rejects with `TIMEOUT` and the next one asks anew. A push has a second more per 8 kB, and after a timeout the next
+  request has twice as long and carries less, so a slow connection gets there. An answer that comes later is passed
+  over, and a push that did reach the server is recognized. Set the transport's own `timeoutMs` as well: it ends the
+  request, of which a browser allows only so many at a time.
 - **The handshake** names the optional parts of the protocol each end understands (`features`, now `reset`).
   Names the other end doesn't know are ignored, so either end can be updated first.
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
@@ -253,8 +272,9 @@ through the same instance by itself. On Cloudflare, see
   table the server keeps in `beforeCommit` (`UNIQUE_CONSTRAINT`), comes back in the push result's
   `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
-  its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
-  then go on their own (not in based mode, which pushes one change per record). A change refused only for its
+  its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
+  user had it: the place to keep it for them. Earlier edits of the record still queued
+  then go on their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused only for its
   stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions

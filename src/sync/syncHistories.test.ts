@@ -1,13 +1,14 @@
 /**
  * Histories that left replicas apart, or dropped an edit: an edit after a reload under another device's fast
- * clock, a field cleared for good, a removal in the same persist as an edit, an edit against a removal, and
- * edits refused by the server.
+ * clock, a field cleared for good, a removal in the same persist as an edit, an edit against a removal, a
+ * record whose first push was stored and not answered, and edits refused by the server.
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
-import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import type { SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
+import type { SyncRejectedChange } from "./SyncBackend.js";
 import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
@@ -20,6 +21,8 @@ async function sharing(mode: Mode, ids: readonly string[], options: Parameters<t
   await settle(devices, 1);
   return { ...server, devices };
 }
+/** A record without the sync layer's own fields. */
+const plainly = (record: JsonObject | null | undefined) => (record ? Object.fromEntries(Object.entries(record).filter(([name, value]) => !name.startsWith("_") && value !== null)) : null);
 const all = (replicas: readonly Replica[]) => Promise.all(replicas.map((replica) => replica.rows()));
 
 describe.each(MODES)("sync histories [%s]", (mode) => {
@@ -163,6 +166,24 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     expect(await a.outbox()).toEqual([]);
   });
 
+  it("the application is handed what was refused, as it was here", async () => {
+    const refused: unknown[] = [];
+    const { remote } = serve(mode, { adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
+    const onRejected = ({ code, uuid, local, current }: SyncRejectedChange) => void refused.push([code, uuid, plainly(local), plainly(current?.record)]);
+    const a = open(remote, "A", mode, { sync: { onRejected } });
+    await a.notes.create({ uuid: "n1", title: "t0", body: "b0" });
+    await a.sync();
+    if (mode === "based") await a.edit("n1", { title: "t1" }); // goes with the refused one: one change per record
+    await a.edit("n1", { title: "t2", tag: "bad" });
+    await a.notes.create({ uuid: "n2", title: "new", tag: "bad" });
+    await a.sync();
+    expect(refused.sort()).toEqual([
+      ["FORBIDDEN", "n1", { uuid: "n1", title: "t2", body: "b0", tag: "bad" }, { uuid: "n1", title: "t0", body: "b0" }],
+      ["FORBIDDEN", "n2", { uuid: "n2", title: "new", tag: "bad" }, null]
+    ]);
+    expect(await a.rows()).toEqual([{ uuid: "n1", title: "t0", body: "b0" }]);
+  });
+
   it("a refused edit leaves a newer one of the same record alone", async () => {
     const server = serve(mode, { adapter: { policy: { write: (_model, record) => record.tag !== "bad" } } });
     let during: (() => Promise<void>) | null = null;
@@ -203,6 +224,110 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     }
     await syncing.catch(() => undefined); // Slug isn't served
     expect((await a.rows()).length).toBe(31);
+  });
+});
+
+/** A server that keeps the next push while its answer is lost, once `lose` is set. */
+function lossy(remote: SyncTarget) {
+  const how = { lose: false };
+  const target: SyncTarget = {
+    pull: (cursor, c, options) => remote.pull(cursor, c, options),
+    push: async (changes, c, options) => {
+      const answer = await remote.push(changes, c, options);
+      if (!how.lose) return answer;
+      how.lose = false;
+      throw new Error("answer lost");
+    }
+  };
+  return { how, target };
+}
+
+describe.each(MODES)("a record removed elsewhere before its device heard that it had been stored [%s]", (mode) => {
+  const cases = (["create", "save"] as const).flatMap((made) => [false, true].flatMap((restarted) => [false, true].map((edited) => ({ made, restarted, edited }))));
+  /** Where a server's log no longer shows the create itself: compacted, or (field by field) answered as it stands. */
+  const logs = mode === "based" ? ["whole"] : ["whole", "compacted", "under a read rule"];
+
+  for (const { made, restarted, edited } of cases) {
+    it(`stays removed: ${made === "create" ? "create()" : "a save"}${edited ? ", and an edit since" : ""}${restarted ? ", after a restart" : ""}`, async () => {
+      for (const log of logs) for (const slow of [0, -60_000]) {
+        const where = { log, slow };
+        const server = serve(mode, log === "under a read rule" ? { adapter: { policy: { read: () => null } } } : {});
+        const { how, target } = lossy(server.remote);
+        let a = open(target, "A", mode);
+        const b = open(server.remote, "B", mode);
+        if (made === "create") await a.notes.create({ uuid: "n1", title: "from A" });
+        else {
+          a.notes.save(a.notes.createInstance({ uuid: "n1", title: "from A" }));
+          await a.notes.persist();
+        }
+        how.lose = true;
+        await expect(a.sync()).rejects.toThrow("answer lost");
+        if (edited) await a.edit("n1", { title: "A's edit" });
+        await b.sync();
+        await tick();
+        // Also by a device whose clock is behind: by its time, before the record was made.
+        await withClock(slow, () => b.remove("n1"));
+        if (slow && edited) continue; // the edit is the later one, by the clocks
+        await b.sync();
+        if (log === "compacted") await server.target.compact();
+        if (restarted) a = open(server.remote, "A", mode, { local: a.local });
+        await settle([a, b]);
+        // Based, an edit the removal didn't know of is A's to settle.
+        if (mode === "based" && edited) {
+          expect([where, a.heard]).toEqual([where, ["conflict n1"]]);
+          expect([where, await b.rows()]).toEqual([where, []]);
+        } else {
+          expect([where, await all([a, b])]).toEqual([where, [[], []]]);
+          expect([where, a.heard, b.heard]).toEqual([where, [], []]);
+        }
+        expect(await a.outbox()).toEqual([]);
+      }
+    });
+  }
+
+  it("stays removed: one made anew, of a uuid whose last record was removed", async () => {
+    for (const restarted of [false, true]) {
+      const { remote } = serve(mode);
+      const { how, target } = lossy(remote);
+      const b = open(remote, "B", mode);
+      await b.notes.create({ uuid: "n1", title: "old" });
+      await b.edit("n1", { body: "old" });
+      await b.sync();
+      await b.remove("n1");
+      await b.sync();
+      let a = open(target, "A", mode);
+      await a.notes.create({ uuid: "n1", title: "new" }); // not knowing of the old one
+      how.lose = true;
+      await expect(a.sync()).rejects.toThrow("answer lost");
+      await b.sync();
+      expect(await b.rows()).toEqual([{ uuid: "n1", title: "new" }]);
+      await tick();
+      await b.remove("n1");
+      await b.sync();
+      if (restarted) a = open(remote, "A", mode, { local: a.local });
+      await settle([a, b]);
+      // Based, A is asked where the server had to give its change another stamp: it can't tell it is the same.
+      if (mode === "based") expect(a.heard).toEqual(["conflict n1"]);
+      else expect([restarted, await a.rows()]).toEqual([restarted, []]);
+      expect([restarted, await b.rows()]).toEqual([restarted, []]);
+    }
+  });
+
+  it("one made here that the server never had stays, whenever an earlier one of its uuid was removed", async () => {
+    for (const restarted of [false, true]) for (const removed of [-60_000, 60_000]) {
+      const { remote } = serve(mode);
+      const b = open(remote, "B", mode);
+      await b.notes.create({ uuid: "day", title: "old", body: "old" });
+      await b.sync();
+      let a = open(remote, "A", mode);
+      await a.notes.create({ uuid: "day", title: "new" }); // offline: A has never seen the old one
+      await a.edit("day", { tag: "x" });
+      await withClock(removed, () => b.remove("day"));
+      await b.sync();
+      if (restarted) a = open(remote, "A", mode, { local: a.local });
+      await settle([a, b]);
+      for (const replica of [a, b]) expect([restarted, removed, await replica.rows()]).toEqual([restarted, removed, [{ uuid: "day", title: "new", tag: "x" }]]);
+    }
   });
 });
 

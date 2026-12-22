@@ -105,6 +105,7 @@ export type {
   SyncChange,
   SyncHandshake,
   SyncPullOptions,
+  SyncPushOptions,
   SyncPullResult,
   SyncPushResult,
   SyncRejection,
