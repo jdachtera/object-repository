@@ -76,7 +76,8 @@ interface Backend<_T = JsonObject>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, ctx: Context) => void
+  resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending?: (() => void) | undefined
   takePending?: (() => PendingQueue | undefined) | undefined
@@ -273,7 +274,8 @@ class InMemoryBackend
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context) => Promise<number>
@@ -399,7 +401,7 @@ interface Paging
   start: number
   end?: number | undefined
 class PatchContentionError
-  new(model: string, attempts: number) => PatchContentionError
+  new(model: string, attempts: number, write?: "patch" | "removal") => PatchContentionError
   readonly model: string
   readonly attempts: number
   readonly code: string
@@ -423,6 +425,8 @@ interface PersistedChange
   record: JsonObject
   dirty?: readonly string[] | undefined
   insert?: InsertMode | undefined
+  where?: ExpressionNode | undefined
+  unmet?: UnmetRemoval | undefined
 type PropertyMap = Record<string, AnyProperty>
 class ProvisionWarning
   new(model: string, message: string) => ProvisionWarning
@@ -569,6 +573,18 @@ class RemoteError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
+class RemovalConditionError
+  new(model: string, uuid: string) => RemovalConditionError
+  readonly model: string
+  readonly uuid: string
+  readonly code: string
+  name: string
+  message: string
+  stack?: string | undefined
+  cause?: unknown
+  static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
+  static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
+  static stackTraceLimit: number
 class Repository<P extends PropertyMap>
   new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
@@ -635,6 +651,9 @@ interface RepositoryManagerOptions
   onProvisionError?: ((model: string, error: unknown) => void) | undefined
   schema?: SchemaVersioning | undefined
   readThrough?: boolean | undefined
+interface RewritingBackend
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, ctx: Context) => void
+type Rewritten = { save: JsonObject; dirty?: readonly string[]; } | { remove: true; } | null
 const SEQUENCE_MODEL: "_object_repository_sequences"
 const SOFT_DELETE_FIELD: "deletedAt"
 const SYSTEM_CONTEXT: Context
@@ -752,6 +771,7 @@ interface SyncHandshake
 interface SyncPullOptions
   limit?: number | undefined
   holds?: string | undefined
+  merged?: boolean | undefined
 interface SyncPullResult
   changes: SyncChange[]
   cursor: string
@@ -773,6 +793,7 @@ interface SyncTarget<_T = JsonObject>
   push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
   handshake?: ((client: SyncHandshake, ctx: Context) => Promise<SchemaCompatibility & { features?: readonly string[] | undefined; }>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
+  standing?: ((records: readonly Pick<SyncChange, "uuid" | "model">[], ctx: Context) => Promise<SyncChange[]>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
 type TextFields = readonly string[] | Readonly<Record<string, number>>
 class TextMatch
@@ -832,6 +853,7 @@ interface UniqueKeySpec
   readonly fields: string[]
   readonly where?: ExpressionNode | undefined
   readonly folded?: readonly string[] | undefined
+type UnmetRemoval = "ignore" | "fail"
 type Unsubscribe = () => void
 interface UpsertingBackend
   upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context) => Promise<void>
@@ -989,6 +1011,7 @@ function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Rec
 function isRecursing(backend: object) => backend is RecursingBackend
 function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
+function isRewriting(backend: object) => backend is RewritingBackend
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
 function isTextSearching(backend: object) => backend is TextSearchingBackend
@@ -1088,7 +1111,8 @@ class IndexedDBBackend
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   acquireLease(model: string, key: string, owner: string, now: number, ttlMs: number, _ctx: Context) => Promise<boolean>
   releaseLease(model: string, key: string, owner: string, _ctx: Context) => Promise<void>
@@ -1149,7 +1173,8 @@ class D1Backend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1195,7 +1220,8 @@ class SQLiteBackend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1278,7 +1304,8 @@ class SqlBackend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1342,10 +1369,11 @@ interface SqlDialect
   nullsOrder(descending: boolean) => string
 interface SqlExecutor
   run(sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>
-  transaction?: (<T>(fn: (tx: SqlExecutor) => Promise<T>) => Promise<T>) | undefined
+  transaction?: (<T>(fn: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions | undefined) => Promise<T>) | undefined
   readonly batchOnly?: boolean | undefined
   queue?: ((sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>) | undefined
   runWith?: ((settings: Readonly<Record<string, string>>, sql: string, params: unknown[]) => Promise<Record<string, unknown>[]>) | undefined
+  transactionOpen?: (() => Promise<boolean>) | undefined
 interface SqlRawQuery
   sql: string
   params?: unknown[] | undefined
@@ -1359,6 +1387,8 @@ class TimeoutError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
+interface TransactionOptions
+  interactive?: boolean | undefined
 const mysqlDialect: SqlDialect
 const postgresDialect: SqlDialect
 function resilientExecutor(inner: SqlExecutor, options?: ResilienceOptions) => SqlExecutor
@@ -1369,7 +1399,7 @@ function resilientExecutor(inner: SqlExecutor, options?: ResilienceOptions) => S
 ```ts
 interface PgClient
   query(sql: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[]; }>
-  connect?: (() => Promise<{ query: (sql: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[]; }>; release?: (() => void) | undefined; }>) | undefined
+  connect?: (() => Promise<void | { query: (sql: string, params: unknown[]) => Promise<{ rows: Record<string, unknown>[]; }>; release?: (() => void) | undefined; }>) | undefined
 class PostgresBackend
   new(client: PgClient, resilience?: ResilienceOptions | undefined, options?: SqlBackendOptions | undefined) => PostgresBackend
   readonly capabilities: Capabilities
@@ -1396,7 +1426,8 @@ class PostgresBackend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1436,7 +1467,8 @@ class MySqlBackend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -1472,7 +1504,8 @@ class MongoBackend
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context) => Promise<number>
   upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, _ctx: Context) => Promise<void>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   discardPending() => void
   takePending() => PendingQueue
   restorePending(taken: PendingQueue) => void
@@ -1506,6 +1539,7 @@ interface MongoFindOptions
   skip?: number | undefined
   limit?: number | undefined
   projection?: Record<string, 0 | 1> | undefined
+  session?: MongoSession | undefined
 interface MongoIdentity
   field: string
   encode(id: string) => unknown
@@ -1577,13 +1611,14 @@ class HooksBackend
   readonly raw?: ((query: unknown, ctx: Context) => Promise<Record<string, unknown>[]>) | undefined
   readonly hiddenFields?: ((model: string, ctx: Context) => ReadonlySet<string> | null) | undefined
   readonly migrationApplied?: ((ops: MigrationOp[], ctx: Context) => Promise<void>) | undefined
+  readonly resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[] | undefined) => void | Promise<void>
   migrationTarget() => Backend<JsonObject>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, ctx: Context) => void
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending() => void
   takePending() => PendingQueue | undefined
@@ -1614,6 +1649,7 @@ class PolicyBackend
   readonly textSearch?: ((plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly textScoresSpanTable?: boolean | undefined
   readonly migrationApplied?: ((ops: MigrationOp[], ctx: Context) => Promise<void>) | undefined
+  readonly resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
   readonly vectorSearch?: ((plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>) | undefined
   readonly patch?: ((model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>) | undefined
@@ -1625,7 +1661,7 @@ class PolicyBackend
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, ctx: Context) => void
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending() => void
   takePending() => PendingQueue
@@ -1941,6 +1977,7 @@ function validateMigrationNames(names: readonly string[]) => void
 class BackendSyncTarget
   new(backend: Backend<JsonObject>, options?: BackendSyncTargetOptions) => BackendSyncTarget
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
+  standing(records: readonly Pick<SyncChange, "uuid" | "model">[], _ctx: Context) => Promise<SyncChange[]>
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
   push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
   history(model: string, uuid: string, options?: { limit?: number | undefined; before?: number | undefined; }) => Promise<(SyncChange & { seq: number; })[]>
@@ -1971,6 +2008,7 @@ class InMemorySyncTarget
   push(changes: SyncChange[], _ctx: Context) => Promise<SyncPushResult>
   subscribe(listener: SyncChangesListener, _ctx: Context) => () => void
   latest(model: string, uuid: string, _ctx: Context) => Promise<SyncChange | null>
+  standing(records: readonly Pick<SyncChange, "uuid" | "model">[], _ctx: Context) => Promise<SyncChange[]>
 class RemoteSyncTarget
   new(transport: Transport) => RemoteSyncTarget
   pull(cursor: string | null, ctx: Context, options?: SyncPullOptions | undefined) => Promise<SyncPullResult>
@@ -1992,7 +2030,8 @@ class SyncBackend
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, ctx: Context) => Promise<number>
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, ctx: Context) => void
+  resave(model: string, record: JsonObject, ctx: Context) => void
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending() => void
   takePending() => PendingQueue
@@ -2010,6 +2049,7 @@ interface SyncBackendOptions
   schema?: SchemaAdvertisement | undefined
   based?: boolean | undefined
   onConflict?: ((conflict: SyncConflict) => void | Promise<void>) | undefined
+  onUniqueConflict?: ((conflict: SyncUniqueConflict) => void | Promise<void>) | undefined
 interface SyncConflict
   model: string
   uuid: string
@@ -2037,6 +2077,12 @@ interface SyncStampInput
   record: JsonObject
   current: SyncChange | null
   ctx: Context
+interface SyncUniqueConflict
+  model: string
+  uuid: string
+  fields: string[]
+  holder: string | null
+  theirs: SyncChange
 interface SyncWatchOptions
   onError?: ((error: unknown) => void) | undefined
   onEnd?: (() => void) | undefined
@@ -2116,7 +2162,7 @@ class RemoteBackend
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   aggregate(plan: AggregatePlan, ctx: Context) => Promise<AggregateResultRow[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending() => void
   takePending() => PendingQueue
@@ -2408,7 +2454,8 @@ interface Backend<_T = JsonObject>
   query(plan: QueryPlan, ctx: Context) => Promise<JsonObject[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, ctx: Context) => void
+  resave?: ((model: string, record: JsonObject, ctx: Context) => void) | undefined
+  remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
   persist(ctx: Context) => Promise<PersistResult>
   discardPending?: (() => void) | undefined
   takePending?: (() => PendingQueue | undefined) | undefined
@@ -2713,7 +2760,7 @@ interface Paging
   start: number
   end?: number | undefined
 class PatchContentionError
-  new(model: string, attempts: number) => PatchContentionError
+  new(model: string, attempts: number, write?: "patch" | "removal") => PatchContentionError
   readonly model: string
   readonly attempts: number
   readonly code: string
@@ -2737,6 +2784,8 @@ interface PersistedChange
   record: JsonObject
   dirty?: readonly string[] | undefined
   insert?: InsertMode | undefined
+  where?: ExpressionNode | undefined
+  unmet?: UnmetRemoval | undefined
 type PropertyMap = Record<string, AnyProperty>
 class ProvisionWarning
   new(model: string, message: string) => ProvisionWarning
@@ -2883,6 +2932,18 @@ class RemoteError
   static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
   static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
   static stackTraceLimit: number
+class RemovalConditionError
+  new(model: string, uuid: string) => RemovalConditionError
+  readonly model: string
+  readonly uuid: string
+  readonly code: string
+  name: string
+  message: string
+  stack?: string | undefined
+  cause?: unknown
+  static captureStackTrace: (targetObject: object, constructorOpt?: Function | undefined) => void
+  static prepareStackTrace: (err: Error, stackTraces: CallSite[]) => any
+  static stackTraceLimit: number
 class Repository<P extends PropertyMap>
   new<P extends PropertyMap>(modelName: string, properties: P, backend: Backend<JsonObject>, ctx: Context, resolve: RelationResolver, timestamps?: TimestampFields | null, softDelete?: SoftDeleteConfig | null, generateId?: () => string, txGuard?: { state: TransactionState; scoped: boolean; pending?: PendingWrites | undefined; } | undefined, windows?: WindowState | null, readThrough?: boolean, indexes?: readonly IndexSpec[]) => Repository<P>
   readonly modelName: string
@@ -2949,6 +3010,9 @@ interface RepositoryManagerOptions
   onProvisionError?: ((model: string, error: unknown) => void) | undefined
   schema?: SchemaVersioning | undefined
   readThrough?: boolean | undefined
+interface RewritingBackend
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, ctx: Context) => void
+type Rewritten = { save: JsonObject; dirty?: readonly string[]; } | { remove: true; } | null
 const SEQUENCE_MODEL: "_object_repository_sequences"
 const SOFT_DELETE_FIELD: "deletedAt"
 class SQLiteBackend
@@ -2977,7 +3041,8 @@ class SQLiteBackend
   window(plan: WindowPlan, _ctx: Context) => Promise<JsonObject[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: SqlRawQuery, _ctx: Context) => Promise<R[]>
   save(model: string, record: JsonObject, _ctx: Context, dirty?: readonly string[] | undefined, insert?: InsertMode | undefined) => void
-  remove(model: string, record: JsonObject, _ctx: Context) => void
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode | undefined, unmet?: UnmetRemoval | undefined) => void
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context) => void
   persist(_ctx: Context) => Promise<PersistResult>
   patch(model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>
   patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>
@@ -3108,6 +3173,7 @@ interface SyncHandshake
 interface SyncPullOptions
   limit?: number | undefined
   holds?: string | undefined
+  merged?: boolean | undefined
 interface SyncPullResult
   changes: SyncChange[]
   cursor: string
@@ -3129,6 +3195,7 @@ interface SyncTarget<_T = JsonObject>
   push(changes: SyncChange[], ctx: Context) => Promise<SyncPushResult>
   handshake?: ((client: SyncHandshake, ctx: Context) => Promise<SchemaCompatibility & { features?: readonly string[] | undefined; }>) | undefined
   latest?: ((model: string, uuid: string, ctx: Context) => Promise<SyncChange | null>) | undefined
+  standing?: ((records: readonly Pick<SyncChange, "uuid" | "model">[], ctx: Context) => Promise<SyncChange[]>) | undefined
   subscribe?: ((listener: SyncChangesListener, ctx: Context, onEnd?: (() => void) | undefined) => () => void) | undefined
 type TextFields = readonly string[] | Readonly<Record<string, number>>
 class TextMatch
@@ -3172,6 +3239,7 @@ interface TransportAdapter
   handle(request: WireRequest, ctx: Context) => Promise<WireResponse>
   subscribe?: ((onEvent: (event: unknown, id?: string | undefined) => void, ctx: Context, resume?: string | undefined) => WireUnsubscribe & { resumed?: boolean | undefined; }) | undefined
   admitSubscriber?: ((schema: SchemaAdvertisement | undefined) => WireError | null) | undefined
+type UnmetRemoval = "ignore" | "fail"
 type Unsubscribe = () => void
 interface UpsertingBackend
   upsert(model: string, where: ExpressionNode, set: JsonObject, setOnInsert: JsonObject, ctx: Context) => Promise<void>
@@ -3326,6 +3394,7 @@ function isRawQueryable(backend: object) => backend is RawQueryable<unknown, Rec
 function isRecursing(backend: object) => backend is RecursingBackend
 function isRelatedPushdown(backend: object) => backend is RelatedPushdownBackend
 function isReservedModel(model: string) => boolean
+function isRewriting(backend: object) => backend is RewritingBackend
 function isSchemaAware(backend: object) => backend is SchemaAwareBackend
 function isSchemaRefusal(code: unknown) => code is SchemaRefusalCode
 function isTextSearching(backend: object) => backend is TextSearchingBackend
