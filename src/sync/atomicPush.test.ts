@@ -110,6 +110,26 @@ describe.each(MODES)("a server that takes a push as a whole or not at all [%s]",
     expect(pushes).toEqual([3]);
   });
 
+  it("goes on after a push that was stored and not answered", async () => {
+    const { remote } = serve(mode, atomic);
+    let lost = false;
+    const lossy: SyncTarget = {
+      pull: (cursor, c, options) => remote.pull(cursor, c, options),
+      push: async (changes, c, options) => {
+        const answer = await remote.push(changes, c, options);
+        if (!lost) throw ((lost = true), new Error("answer lost"));
+        return answer;
+      }
+    };
+    const a = open(lossy, "A", mode);
+    await put(a, { n1: "1" });
+    await expect(a.sync()).rejects.toThrow("answer lost");
+    await put(a, { n2: "2" }); // goes with the one the server has
+    await settle([a]);
+    expect([await titles(a), a.heard, await a.outbox()]).toEqual([{ n1: "1", n2: "2" }, [], []]);
+    expect(await stored(mode, remote)).toEqual({ n1: "1", n2: "2" });
+  });
+
   it("takes others' pushes in parts, by the context they come in", async () => {
     const { remote } = serve(mode, { target: { atomic: (c) => c.identity?.id === "server" }, adapter: { maxPush: 2 } });
     const a = open(remote, "A", mode);

@@ -575,7 +575,11 @@ export class BackendSyncTarget implements SyncTarget {
       } else {
         // Beaten by the stored change, or by one earlier in this batch.
         const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
-        conflicts.push(winner);
+        if (winner.version === change.version) {
+          // The very change, from a push whose answer was lost: nothing beat it, nor the others of an all-or-nothing push.
+          acknowledged.push(change.uuid);
+          known.push(change);
+        } else conflicts.push(winner);
       }
     }
     if ((rejected.length || conflicts.length) && accepted.length && this.atomic(ctx)) {
@@ -588,12 +592,15 @@ export class BackendSyncTarget implements SyncTarget {
         const row = stored.get(key);
         rejected.push({ model: change.model, uuid: change.uuid, code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored.", current: row ? toChange(row) : null });
       }
-      const before = new Set(known.map((change) => `${change.model}\u0000${change.uuid}`));
+      // Those stored before are answered as they would be alone (`stamp`: as they were stamped).
+      const before = new Set(known.map(recordKey));
+      const stamped = merged.filter((change) => before.has(recordKey(change)));
+      const answered = new Set(stamped.map(recordKey));
       return {
-        acknowledged: this.stamp ? [] : known.map((change) => change.uuid),
+        acknowledged: known.filter((change) => !answered.has(recordKey(change))).map((change) => change.uuid),
         conflicts,
         rejected,
-        ...(this.stamp && known.length ? { merged: merged.filter((change) => before.has(`${change.model}\u0000${change.uuid}`)) } : {})
+        ...(stamped.length ? { merged: stamped } : {})
       };
     }
     if (accepted.length) await this.append(accepted, parents, ctx);
