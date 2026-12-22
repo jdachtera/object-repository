@@ -9,6 +9,7 @@ import { isMigrationLowering, migrationTarget } from "../core/Backend.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { BackendJournal, indexRows, rowId } from "./journal.ts";
 import { evaluateMigrations } from "./evaluate.ts";
+import { isColumnar } from "./execute.ts";
 import { assertUniqueNames, checkVersions, type RunnerOptions } from "./run.ts";
 import type {
   DeferredContract,
@@ -34,7 +35,8 @@ export async function planMigrations(
   const rows = await journal.load();
 
   // The very evaluation a run performs, so a clean plan is a run that won't be refused.
-  const evaluation = await evaluateMigrations(migrations, indexRows(rows), minSupported, options.applyContracts ?? false);
+  const release = options.applyContracts ?? false;
+  const evaluation = await evaluateMigrations(migrations, indexRows(rows), minSupported, release, options.models, isColumnar(backend));
   const blockers: MigrationBlocker[] = [...evaluation.blockers];
   if (versions.error) blockers.unshift({ code: versions.code!, message: versions.error.message });
 
@@ -86,6 +88,12 @@ export async function planMigrations(
         migration: name,
         message: `"${name}" contains raw SQL, which only runs on a SQL backend.`
       });
+    }
+  }
+
+  for (const { row, resume } of evaluation.unfilled) {
+    for (const op of row.ops.slice(resume.op)) {
+      steps.push({ migration: row.name, phase: row.phase, op, status: "pending", lowering: "generic", preview: [] });
     }
   }
 

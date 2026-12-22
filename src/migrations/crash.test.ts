@@ -24,7 +24,7 @@ import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MigrationLockedError } from "./journal.js";
 import { MigrationInterruptedError } from "./errors.js";
 import type { JsonObject } from "../core/types.js";
-import type { Backend, FieldSpec } from "../core/Backend.js";
+import type { Backend, FieldSpec, MultiPatchingBackend } from "../core/Backend.js";
 import {
   ALL_KINDS,
   MODEL,
@@ -147,7 +147,7 @@ function crashing(backend: Backend, crasher?: Crasher): Backend {
   if (backend instanceof NonAtomicStore) {
     // Crash between the models of one persist, not only around it.
     backend.between = crasher ? (write) => crasher.around(write) : (write) => write();
-    return backend;
+    return crashingFills(backend, crasher);
   }
   const own = backend as { persist: Backend["persist"] };
   delete (own as Partial<typeof own>).persist; // back to the prototype's
@@ -155,6 +155,15 @@ function crashing(backend: Backend, crasher?: Crasher): Backend {
     const persist = backend.persist.bind(backend);
     own.persist = (c) => crasher.around(() => persist(c));
   }
+  return crashingFills(backend, crasher);
+}
+
+/** What a portable index's fill writes with, a page at a time. */
+function crashingFills(backend: Backend, crasher?: Crasher): Backend {
+  const own = backend as Backend & Partial<MultiPatchingBackend>;
+  delete own.patchMany;
+  const patchMany = own.patchMany!.bind(backend);
+  if (crasher) own.patchMany = (...args) => crasher.around(() => patchMany(...args));
   return backend;
 }
 
@@ -356,7 +365,8 @@ async function crashThenRestart(store: Store, { initial, rows, mode, late }: Sce
       try {
         await script.deploys[next]!(storage.backend(crasher), { skipLock: true, batchSize: BATCH });
       } catch (error) {
-        if (!(error instanceof Crash)) throw error;
+        // (A provisioning step names what failed, and carries the crash as its cause.)
+        if (!(error instanceof Crash || (error as Error).cause instanceof Crash)) throw error;
         break;
       }
     }
@@ -411,6 +421,14 @@ const REGRESSIONS: Scenario[] = [
     intents: [I("index", 0), I("rename", 30281), I("transform", 0), I("unindex", 0), { ...I("add", 0), fill: true }],
     mode: "plain",
     late: [{ uuid: "w00" }]
+  },
+  // A portable index beside a step that must not run twice (a word more): its fill is a run of pages after the
+  // migration's own steps (their transaction, where there is one), and starts over on none of them
+  {
+    initial: [{ name: "a", type: "text" }, { name: "b", type: "text" }],
+    rows: [{ uuid: "r00", a: "one", b: "uno" }, { uuid: "r01", b: "dos" }, { uuid: "r02", a: "three" }],
+    intents: [I("portable", 0), I("copy", 1, 0), I("transform", 0)],
+    mode: "plain"
   }
 ];
 

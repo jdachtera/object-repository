@@ -333,10 +333,11 @@ describe("a migration adding a portable index", () => {
   it("resumes, writing only the records that need it", async () => {
     const backend = new InMemoryBackend();
     await open(backend);
-    const save = vi.spyOn(backend, "save");
     const { orm } = await open(backend, [WORDS, COMPACT], false);
+    const written: string[] = [];
+    backend.changes((event) => void (event.model === MODEL && written.push(event.uuid)), SYSTEM_CONTEXT);
     await orm.migrate([add()]);
-    expect(save.mock.calls.filter(([model]) => model === MODEL)).toEqual([]);
+    expect(written).toEqual([]);
   });
 
   it("creates a new model with it, and drops it", async () => {

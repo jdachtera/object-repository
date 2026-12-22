@@ -9,15 +9,19 @@ import { decimalSpec } from "../core/decimal.ts";
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { derivedFieldNames, withDerivedFields } from "../repository/derived.ts";
+import { derivedFieldsOf, derivedTouched, withDerivedFields } from "../repository/derived.ts";
 import { MigrationBlockedError } from "./errors.ts";
-import type { Migration, MigrationBlocker, MigrationBuilder, MigrationOp, PhasedOps, Phase, StoredType } from "./types.ts";
+import type { IndexInput, Migration, MigrationBlocker, MigrationBuilder, MigrationOp, PhasedOps, Phase, StoredType } from "./types.ts";
+
+/** Each model's stored layout, as `MigrateOptions.models` holds them. */
+export type Layouts = Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }>;
 
 /** Collects the ops an `up`/`down` body declares, in call order. */
 export class OpRecorder implements MigrationBuilder {
   readonly ops: MigrationOp[] = [];
 
-  createModel(model: string, fields: FieldSpec[], indexes?: IndexSpec[]): void {
+  createModel(model: string, fields: FieldSpec[], declared?: IndexInput[]): void {
+    const indexes = declared?.map((index) => indexSpec(model, index));
     this.ops.push({ kind: "createModel", model, fields: withDerivedFields(fields, indexes), ...(indexes ? { indexes } : {}) });
   }
   dropModel(model: string): void {
@@ -46,9 +50,19 @@ export class OpRecorder implements MigrationBuilder {
       ...(options?.fromType ? { fromType: options.fromType } : {})
     });
   }
-  addIndex(model: string, index: IndexSpec): void {
+  addIndex(model: string, declared: IndexInput): void {
+    const index = indexSpec(model, declared);
+    const kept = derivedFieldsOf(index);
+    // Steps of their own: a store that leaves its schema to migrations (`ensureSchema: false`) has no other
+    // hand to create the columns.
+    for (const { name, type } of kept) this.addField(model, name, type);
     this.ops.push({ kind: "addIndex", model, index });
-    if (derivedFieldNames(index).length) this.ops.push({ kind: "fillIndex", model, index, phase: "expand" });
+    if (kept.length) this.fillIndex(model, index);
+  }
+  fillIndex(model: string, declared: IndexInput): void {
+    const index = indexSpec(model, declared);
+    if (!derivedFieldsOf(index).length) throw new Error(`fillIndex("${model}"): "${index.name}" isn't portable: nothing to fill.`);
+    this.ops.push({ kind: "fillIndex", model, index, phase: "expand" });
   }
   dropIndex(model: string, name: string): void {
     this.ops.push({ kind: "dropIndex", model, index: name });
@@ -66,6 +80,35 @@ export class OpRecorder implements MigrationBuilder {
   sql(statement: string, params: JsonValue[] = [], options?: { phase?: Phase }): void {
     this.ops.push({ kind: "rawSql", dialect: "*", statement, params, phase: options?.phase ?? "expand" });
   }
+}
+
+/**
+ * An index as the ops hold it. One that can't work is refused here, where the migration is only being
+ * recorded: found out by the step that builds or fills it, it would leave the migration interrupted on a
+ * store that commits as it goes, and the corrected one refused as an edit of it (`CHECKSUM_DRIFT`).
+ */
+function indexSpec(model: string, index: IndexInput): IndexSpec {
+  const refuse = (why: string) => new Error(`Index ${JSON.stringify(index.name ?? null)} on "${model}": ${why}`);
+  // (A plain index without one was always taken, from JavaScript: a history may hold it.)
+  if (!index.name && (index.portable || index.vector)) throw refuse("it needs a name.");
+  const fields = (Array.isArray(index.fields) ? index.fields : []).map((field) => (typeof field === "string" ? { path: field } : field));
+  if (!fields.length || fields.some((field) => typeof field?.path !== "string" || !field.path)) {
+    throw refuse("it takes at least one field, by name or as { path }.");
+  }
+  if (index.portable && !index.text) {
+    throw refuse(`portable belongs to a text index (a vector index takes vector: { portable: "compact" }).`);
+  }
+  if (index.vector) {
+    const { metric, dimensions, portable } = index.vector;
+    if (fields.length !== 1) throw refuse("a vector index takes exactly one vector() field.");
+    if (!["cosine", "dot", "euclidean"].includes(metric)) throw refuse(`unknown metric "${String(metric)}" (cosine, dot or euclidean).`);
+    if (!Number.isInteger(dimensions) || dimensions < 1) throw refuse("vector.dimensions must be its field's number of dimensions.");
+    if (portable !== undefined && portable !== "compact") throw refuse(`vector.portable must be "compact".`);
+    if (index.unique || index.text || index.ttlSeconds !== undefined || index.where) {
+      throw refuse("a vector index can't also be unique, text, TTL or partial.");
+    }
+  }
+  return { ...index, fields };
 }
 
 /**
@@ -210,6 +253,112 @@ function desugar(ops: MigrationOp[]): PhasedOps {
   return { expand, contract };
 }
 
+/** The indexes an op adds. */
+const indexesAdded = (op: MigrationOp): readonly IndexSpec[] =>
+  op.kind === "addIndex" ? [op.index] : op.kind === "createModel" ? (op.indexes ?? []) : [];
+
+/**
+ * The field `op` rewrites in the store itself, without the reference executor (which writes a portable
+ * index's copy with its source, `rewrite`): any on a `columnar` store, and a drop on Mongo too.
+ */
+function rewrittenNatively(op: MigrationOp, columnar: boolean): string[] {
+  if (op.kind === "dropField") return [op.field];
+  if (!columnar) return [];
+  if (op.kind === "retypeField" || (op.kind === "addField" && op.fill !== undefined)) return [op.field];
+  return op.kind === "copyField" || op.kind === "renameField" ? [op.to] : [];
+}
+
+/**
+ * A phase's ops with its fills last, where the runner takes them off to run once every phase has
+ * (`runFills`): what a portable index keeps is computed from the value stored at that moment, so a fill
+ * belongs after everything else that writes one. An index whose fields the phase rewrote natively gets a fill
+ * too: one the ops add, or that `layouts` declares and none of the phases after this one (`later`) adds.
+ */
+export function withFills(
+  ops: MigrationOp[],
+  phase: Phase,
+  later: readonly MigrationOp[],
+  layouts: Layouts,
+  columnar: boolean
+): MigrationOp[] {
+  const key = (model: string, index: string) => `${model}\0${index}`;
+  const fills = new Map<string, MigrationOp>();
+  const standing = new Map<string, { model: string; index: IndexSpec }>();
+  for (const [model, { indexes }] of Object.entries(layouts)) {
+    for (const index of indexes) standing.set(key(model, index.name), { model, index });
+  }
+  for (const op of later) if ("model" in op) for (const { name } of indexesAdded(op)) standing.delete(key(op.model, name));
+  for (const op of ops) {
+    if (!("model" in op)) continue;
+    for (const index of indexesAdded(op)) standing.set(key(op.model, index.name), { model: op.model, index });
+    if (op.kind === "fillIndex") fills.set(key(op.model, op.index.name), op);
+    if (op.kind !== "dropIndex" && op.kind !== "dropModel") continue;
+    for (const at of [...standing.keys(), ...fills.keys()]) {
+      if (op.kind === "dropModel" ? !at.startsWith(key(op.model, "")) : at !== key(op.model, op.index)) continue;
+      standing.delete(at);
+      fills.delete(at);
+    }
+  }
+  for (const [at, { model, index }] of standing) {
+    const rewritten = ops.flatMap((op) => ("model" in op && op.model === model ? rewrittenNatively(op, columnar) : []));
+    if (fills.has(at) || !derivedTouched(derivedFieldsOf(index), rewritten).length) continue;
+    fills.set(at, { kind: "fillIndex", model, index, phase });
+  }
+  return [...ops.filter((op) => op.kind !== "fillIndex"), ...fills.values()];
+}
+
+/**
+ * Portable and vector indexes that can't be built or filled for want of a layout: one over a field its model
+ * doesn't declare and no migration (`named`, every op of all of them) mentions, as the history of a field
+ * since dropped would, or on a table (`columnar`) of a model nobody defines.
+ */
+export function unknownIndexFields(
+  migration: string,
+  ops: MigrationOp[],
+  named: readonly MigrationOp[],
+  layouts: Layouts,
+  columnar: boolean
+): MigrationBlocker[] {
+  const blocker = (what: string): MigrationBlocker => {
+    return { code: "SCHEMA_UNKNOWN", migration, message: `"${migration}" adds the index ${what}` };
+  };
+  return ops.flatMap((op) => {
+    const indexes = indexesAdded(op).filter((index) => index.vector || index.portable);
+    if (!indexes.length || !("model" in op)) return [];
+    const { model } = op;
+    const others = named.filter((other) => "model" in other && other.model === model);
+    if (!layouts[model]) {
+      if (!columnar || others.some((other) => other.kind === "createModel")) return [];
+      return indexes.map(({ name }) => blocker(`"${name}" on "${model}", which isn't defined here: define() it before migrating.`));
+    }
+    const known = new Set(["uuid", ...layouts[model].fields.map((field) => field.name), ...others.flatMap(fieldsNamed)]);
+    return indexes.flatMap(({ name, fields }) =>
+      fields
+        .filter(({ path }) => !known.has(path.split(".")[0]!))
+        .map(({ path }) => blocker(`"${name}" over ${model}.${path}, but "${model}" declares no such field and no migration names one.`))
+    );
+  });
+}
+
+/** The fields an op names, an index's aside. */
+function fieldsNamed(op: MigrationOp): string[] {
+  switch (op.kind) {
+    case "createModel":
+      return op.fields.map((field) => field.name);
+    case "addField":
+    case "dropField":
+    case "retypeField":
+      return [op.field];
+    case "copyField":
+    case "renameField":
+      return [op.from, op.to];
+    case "transform":
+      return op.fields;
+    default:
+      return [];
+  }
+}
+
 /** Narrowing retypes, refused before anything runs — the values they would destroy are not recoverable. */
 export function narrowingRetypes(migration: string, ops: MigrationOp[]): MigrationBlocker[] {
   const blockers: MigrationBlocker[] = [];
@@ -259,20 +408,18 @@ function touched(op: MigrationOp): string[] {
   if (!("model" in op)) return [];
   const key = (field: string) => `${op.model}\0${field}`;
   switch (op.kind) {
-    case "addField":
-    case "dropField":
-    case "retypeField":
-      return [key(op.field)];
-    case "renameField":
-    case "copyField":
-      return [key(op.from), key(op.to)];
     case "addIndex":
-    case "fillIndex":
       return [...op.index.fields.map((field) => key(field.path)), key(`#${op.index.name}`)];
     case "dropIndex":
       return [key(`#${op.index}`)];
+    case "fillIndex":
+      return []; // runs last of all, and again with the contract
+    case "transform":
+    case "createModel":
+    case "dropModel":
+      return [key("*")];
     default:
-      return [key("*")]; // a transform, a model created or dropped
+      return fieldsNamed(op).map(key);
   }
 }
 

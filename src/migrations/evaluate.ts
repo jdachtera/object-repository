@@ -7,7 +7,17 @@
  * the point: a blocker discovered after an earlier migration's contract already executed is a
  * post-mortem, not a safeguard.
  */
-import { classify, narrowingRetypes, phaseReorders, opsHash, OpRecorder, splitPhases } from "./ops.ts";
+import {
+  classify,
+  narrowingRetypes,
+  phaseReorders,
+  opsHash,
+  OpRecorder,
+  splitPhases,
+  unknownIndexFields,
+  withFills,
+  type Layouts
+} from "./ops.ts";
 import { rowId, type JournalRow } from "./journal.ts";
 import type { DeferredContract, Migration, MigrationBlocker, MigrationOp } from "./types.ts";
 
@@ -40,6 +50,11 @@ export interface MigrationDecision {
   expandResume: ResumePoint | null;
   /** Where an interrupted contract pass stopped. */
   contractResume: ResumePoint | null;
+  /**
+   * What is still to run once each half has: the ops of every later phase, withheld contracts among them.
+   * The application's layout is the shape after all of them.
+   */
+  later: { expand: MigrationOp[]; contract: MigrationOp[] };
 }
 
 /** An interrupted pass: the op it was on, and the last uuid whose page was persisted. */
@@ -67,6 +82,18 @@ function decodeResume(cursor: string | null): ResumePoint | null {
 }
 
 /**
+ * Where the fills of an applied phase are, kept on its row until the last is done (`runFills`). The phase is
+ * applied all the same, to every build that reads the journal: one that doesn't know this note passes over it.
+ */
+export function encodeFills(point: ResumePoint): string {
+  return JSON.stringify({ fills: point });
+}
+
+function decodeFills(cursor: string | null): ResumePoint | null {
+  return decodeNote(cursor, "fills");
+}
+
+/**
  * A rollback's resume point, kept on the applied expand row it is undoing: where its `down` stopped.
  * Without it a retried rollback would run `down` from the start, over pages it already reverted.
  */
@@ -75,9 +102,13 @@ export function encodeRollback(point: ResumePoint): string {
 }
 
 export function decodeRollback(cursor: string | null): ResumePoint | null {
+  return decodeNote(cursor, "rollback");
+}
+
+function decodeNote(cursor: string | null, note: "fills" | "rollback"): ResumePoint | null {
   if (!cursor) return null;
   try {
-    return resumeOf((JSON.parse(cursor) as { rollback?: unknown }).rollback);
+    return resumeOf((JSON.parse(cursor) as Record<string, unknown>)[note]);
   } catch {
     return null;
   }
@@ -95,6 +126,8 @@ function resumeOf(value: unknown): ResumePoint | null {
 export interface Evaluation {
   decisions: MigrationDecision[];
   blockers: MigrationBlocker[];
+  /** Applied phases whose fills an earlier run didn't finish, oldest first, and where they stopped. */
+  unfilled: Array<{ row: JournalRow; resume: ResumePoint }>;
 }
 
 /** Is this migration's contract half permitted to run? */
@@ -102,19 +135,27 @@ export function gateOpen(migration: Partial<Migration>, minSupported: number): b
   return migration.schemaVersion === undefined || minSupported >= migration.schemaVersion;
 }
 
+/** `columnar`: the store realizes a migration's steps itself (`SchemaAwareBackend.columnar`). */
 export async function evaluateMigrations(
   migrations: Migration[],
   rows: Map<string, JournalRow>,
   minSupported: number,
-  applyContracts: boolean
+  applyContracts: boolean,
+  layouts: Layouts = {},
+  columnar = false
 ): Promise<Evaluation> {
   const decisions: MigrationDecision[] = [];
   const blockers: MigrationBlocker[] = [];
   const declared = new Set(migrations.map((migration) => migration.name));
-
+  const recorders = new Map<Migration, OpRecorder>();
   for (const migration of migrations) {
     const recorder = new OpRecorder();
     await migration.up(recorder);
+    recorders.set(migration, recorder);
+  }
+  const named = [...recorders.values()].flatMap((recorder) => recorder.ops);
+
+  for (const [migration, recorder] of recorders) {
     blockers.push(...narrowingRetypes(migration.name, recorder.ops));
     if (migration.schemaVersion !== undefined) blockers.push(...phaseReorders(migration.name, recorder.ops));
     const bodyHash = opsHash(recorder.ops);
@@ -154,6 +195,7 @@ export async function evaluateMigrations(
       owed = whole ? [] : splitPhases(recorder.ops, false).contract;
       expandResume = decodeResume(expandRow.cursor);
     } else if (!expandApplied) {
+      blockers.push(...unknownIndexFields(migration.name, recorder.ops, named, layouts, columnar));
       whole = migration.schemaVersion === undefined || (open && applyContracts);
       const phases = splitPhases(recorder.ops, whole);
       expand = phases.expand;
@@ -230,7 +272,29 @@ export async function evaluateMigrations(
     decisions.push(decision);
   }
 
-  return { decisions, blockers };
+  const left = decisions.map(({ expand, owed }) => ({ expand: expand ?? [], contract: owed }));
+  const later = () => left.flatMap(({ expand, contract }) => [...expand, ...contract]);
+  decisions.forEach((decision, i) => {
+    // An interrupted phase goes on with exactly the ops it was journalled with: its resume point counts them.
+    left[i]!.expand = [];
+    decision.later.expand = later();
+    if (decision.expand && !decision.expandResume) {
+      decision.expand = withFills(decision.expand, "expand", decision.later.expand, layouts, columnar);
+    }
+    if (decision.contract !== "run") return;
+    left[i]!.contract = [];
+    decision.later.contract = later();
+    if (!decision.contractResume) decision.owed = withFills(decision.owed, "contract", decision.later.contract, layouts, columnar);
+  });
+  // Of a table this application doesn't define nothing can be filled: left to a build that does.
+  const fillable = (op: MigrationOp) => !columnar || !("model" in op) || layouts[op.model] !== undefined;
+  const unfilled = [...rows.values()]
+    .flatMap((row) => {
+      const resume = row.status === "applied" ? decodeFills(row.cursor) : null;
+      return resume && row.ops.slice(resume.op).every(fillable) ? [{ row, resume }] : [];
+    })
+    .sort((a, b) => a.row.appliedAt - b.row.appliedAt);
+  return { decisions, blockers, unfilled };
 }
 
 function decide(
@@ -265,7 +329,8 @@ function decide(
     contract,
     outstanding,
     expandResume: null,
-    contractResume: null
+    contractResume: null,
+    later: { expand: [], contract: [] }
   };
 }
 

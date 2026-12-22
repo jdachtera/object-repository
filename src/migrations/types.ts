@@ -23,7 +23,7 @@
  * deferred contract survives the migration being edited or deleted months later.
  */
 import type { DecimalType } from "../core/decimal.ts";
-import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
+import type { FieldSpec, IndexField, IndexSpec } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
@@ -81,10 +81,15 @@ export type MigrationOp =
   /**
    * Compute what a `portable` index keeps, for the records already stored. `addIndex` records one after
    * itself (expand); a gated migration runs it again as a contract, for what older builds wrote meanwhile.
+   * They run after every other op, and a phase gets one for each index whose fields it rewrote natively
+   * (`withFills`).
    */
   | { kind: "fillIndex"; model: string; index: IndexSpec; phase: Phase }
   | { kind: "dropIndex"; model: string; index: string }
   | { kind: "rawSql"; dialect: "postgres" | "mysql" | "*"; statement: string; params: JsonValue[]; phase: Phase };
+
+/** An index as a migration declares it: a field by its name, as `define()` takes one, or as `{ path }`. */
+export type IndexInput = Omit<IndexSpec, "fields"> & { fields: Array<string | IndexField> };
 
 /** A migration's ops split by phase. The contract half is what the version gate withholds. */
 export interface PhasedOps {
@@ -97,7 +102,7 @@ export interface PhasedOps {
  * until the runner has the full op list, classified and phased.
  */
 export interface MigrationBuilder {
-  createModel(model: string, fields: FieldSpec[], indexes?: IndexSpec[]): void;
+  createModel(model: string, fields: FieldSpec[], indexes?: IndexInput[]): void;
   dropModel(model: string): void;
   addField(model: string, field: string, type: StoredType, options?: { fill?: JsonValue }): void;
   dropField(model: string, field: string): void;
@@ -116,8 +121,17 @@ export interface MigrationBuilder {
    * text: an `array`, `scalar` or `json` value arrives as its JSON text.
    */
   copyField(model: string, from: string, to: string, type: StoredType, options?: { overwrite?: boolean; fromType?: StoredType }): void;
-  /** A `portable` index's field is also computed for the stored records (`fillIndex`), page by page. */
-  addIndex(model: string, index: IndexSpec): void;
+  /**
+   * Add an index. For a `portable` one this also creates the fields it keeps (`addField`) and computes them
+   * for the stored records (`fillIndex`), page by page.
+   */
+  addIndex(model: string, index: IndexInput): void;
+  /**
+   * Compute again what a `portable` index keeps, for the stored records whose copy isn't their value's. Only
+   * needed after something the library can't follow has rewritten an indexed field, such as `sql()`: every
+   * other operation leaves the copies right.
+   */
+  fillIndex(model: string, index: IndexInput): void;
   dropIndex(model: string, name: string): void;
   /**
    * Portable record rewrite. `transformId` keys into `Migration.transforms`; `fields` is the dirty hint.

@@ -10,7 +10,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text, integer, array, boolean } from "../properties/factories.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { eq, gt, lte } from "../expressions/index.js";
-import { inc, push, addToSet, pull } from "../repository/patch.js";
+import { inc, push, addToSet, pull, set } from "../repository/patch.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -253,6 +253,29 @@ describe("D1Backend under concurrent writers", () => {
 });
 
 describe("D1Backend per request", () => {
+  it("fills a portable index for the stored records, leaving an edit made meanwhile its own words", async () => {
+    const backend = new D1Backend(new FakeD1(new DatabaseSync(":memory:")));
+    const properties = { body: text() };
+    const before = new RepositoryManager({ backend }).define({ name: "Doc", properties });
+    for (const uuid of ["a", "b", "c"]) await before.create({ uuid, body: `old ${uuid}` });
+    const index = { name: "words", fields: ["body"], text: true, portable: true };
+    const orm = new RepositoryManager({ backend });
+    const docs = orm.define({ name: "Doc", properties, indexes: [index] });
+    await orm.ready();
+    const live = new RepositoryManager({ backend }).define({ name: "Doc", properties, indexes: [index] });
+    const query = vi.spyOn(backend, "query");
+    query.mockImplementation(async (...args) => {
+      const rows = await D1Backend.prototype.query.apply(backend, args);
+      if (args[0].model === "Doc" && args[0].paging.end !== undefined && rows.length === 3) await live.patch("b", { body: set("new") });
+      return rows;
+    });
+    await orm.migrate([{ name: "0001_words", up: (m) => m.addIndex("Doc", index) }]);
+    query.mockRestore();
+    const words = (await backend.query({ model: "Doc", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, SYSTEM_CONTEXT)).map((row) => row.__words_body);
+    expect(words).toEqual([["", "a", "old"], ["", "new"], ["", "c", "old"]]);
+    expect((await docs.all().search("new", { fields: ["body"], index: "words" })).map((hit) => hit.record.uuid)).toEqual(["b"]);
+  });
+
   it("asks nothing about the layout with ensureSchema: false", async () => {
     const d1 = new FakeD1(new DatabaseSync(":memory:"));
     const setup = new RepositoryManager({ backend: new D1Backend(d1) });

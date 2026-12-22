@@ -115,9 +115,10 @@ with it.
 ### Every refusal comes first
 
 An edited migration (`CHECKSUM_DRIFT`), a narrowing retype, an invalid or regressed version, an
-inconsistent journal and an unrecoverable debt are all checked before any operation touches the
-store, so a refused run changes nothing. `plan()` runs the same checks and lists them under
-`blockers`.
+inconsistent journal, an unrecoverable debt and a portable or vector index over a field nobody declares
+(`SCHEMA_UNKNOWN`) are all checked before any operation touches the store, so a refused run changes
+nothing. `plan()` runs the same checks and lists them under `blockers`. An index that is malformed (no
+fields, a vector index without `dimensions`) throws as early, from `migrate()` and `plan()` alike.
 
 ## Seeing what a deploy will do
 
@@ -166,7 +167,8 @@ Withheld by the version gate (1):
 | `transform` | **contract** by default | it can delete records or overwrite values. Declare `{ phase: "expand" }` for a pure backfill; an expand transform that tries to delete fails the run instead |
 | `retypeField` (widening) | expand | value-preserving by the type lattice |
 | `addIndex` | expand | …unless `unique` |
-| `addIndex` with `portable` | expand, and its fill again as **contract** | also computes what the index keeps for the stored records (`fillIndex`), page by page; the second pass corrects what older builds wrote meanwhile. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) |
+| `addIndex` with `portable` | expand, and its fill again as **contract** | also adds the fields the index keeps (`addField`) and computes them for the stored records (`fillIndex`); the second pass corrects what older builds wrote meanwhile. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) |
+| `fillIndex` | expand, and again as **contract** | computes what a `portable` index keeps for the records whose copy isn't their value's. Only needed after `sql()` rewrote an indexed field |
 | `addIndex` with `unique: true` | **contract** | rejects writes an older supported build may legitimately make; on IndexedDB a unique index over already-duplicate data aborts the upgrade transaction and bricks the local database |
 | `dropField`, `dropModel`, `dropIndex`, `renameField` | **contract** | destroys the old shape |
 | `retypeField` (narrowing) | **refused** | add a new field of the new type and convert values with a `transform`. A rename's window can't change a type: both halves must match |
@@ -187,6 +189,13 @@ Withheld by the version gate (1):
   followed by an expand on the same field (drop then add of the same name, rename then retype of
   either half, anything withheld on a model before a `transform` of it) is refused (`PHASE_REORDER`).
   Reorder the steps or split the migration.
+- An index's fields are given by name (`fields: ["email"]`) or as `{ path, descending }`, as in `define()`.
+- Whatever rewrites a field a `portable` index covers leaves the index's copies right: a pass over the
+  records writes them with the field, and where the store ran the step itself (an `UPDATE`, a renamed
+  column) a `fillIndex` is added, which `plan()` lists. That goes for the indexes the
+  application's models declare as well as those the migration adds. Only `sql()` can't be followed: add
+  `m.fillIndex(model, index)` after it. A `transform` doesn't see the copies.
+- Fills run last, once every other step of the run has: `plan()` lists each with its migration.
 - A value converted by a retype, fill or typed copy lands as the same stored value on every store. One
   that can't be converted exactly (`"abc"` to a number, `3.7` to an integer) fails the run.
 - A `transform` returns stored forms (an integer field a safe integer, a date epoch ms, a `json` field
@@ -268,6 +277,12 @@ timer every minute meanwhile, so one statement that outlasts the lease (a native
 - **Other stores**: a record pass keeps a resume marker and continues from its last persisted page, so
   a non-idempotent `transform` (`price * 100`) is not applied twice. On in-memory and IndexedDB the
   page and marker persist together and a resume is exact.
+- **Fills of portable indexes** come after all of this, page by page on every store, Postgres included: one
+  long transaction would hold up every writer of a record already filled. The migration counts as applied
+  by then, and the next run goes on where an interrupted fill stopped, or leaves it if it drops the index.
+  The application may go on writing: a copy is written only while the record's value is the one it was
+  computed from, and nothing else is. (A rollback's fills are steps of the rollback, inside its transaction
+  on Postgres.)
 - **Mongo** (and a journal kept in another store) writes the marker after the page. A `transform` or a
   `retypeField` to `json` is not safe to apply twice, so a run that resumes onto such a page stops with
   `MigrationInterruptedError` naming the records it can't vouch for. Check them, then re-run with
@@ -322,7 +337,13 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     written, and text written into a field retyped to `json` is stored as raw text. Retype after every
     older build is gone, or add a new field of the new type behind a rename window.
 13. **Renaming an indexed field.** On SQLite, IndexedDB and Mongo an index stays on the old field path
-    (on SQL it follows the column). Drop the index before the rename and add it on the new name after.
+    (on SQL it follows the column). Drop the index before the rename and add it on the new name after. What
+    a `portable` index kept of the old field stays under the old name: drop it too
+    (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`).
+14. **Live edits during a record pass.** A `transform`, or another step a store runs record by record, reads a
+    page and writes it back. An edit made between the two can be lost, and a record removed between them
+    comes back. (`fillIndex` and the steps SQL runs as one statement are safe.) Where the application can't
+    pause, prefer expand steps that fill a new field.
 
 ## Rollback
 

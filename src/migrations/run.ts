@@ -16,7 +16,7 @@ import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransaction
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { applyOp, assertUniqueBuildable, reappliesSafely, type ExecuteOptions } from "./execute.ts";
+import { applyOp, assertUniqueBuildable, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
 import { MigrationBlockedError, MigrationInterruptedError, SchemaVersionError } from "./errors.ts";
 import {
   acquireLock,
@@ -29,8 +29,17 @@ import {
   type MigrationJournal,
   type SchemaState
 } from "./journal.ts";
-import { downOps } from "./ops.ts";
-import { decodeRollback, destroysInWholePass, encodeResume, encodeRollback, evaluateMigrations, type ResumePoint } from "./evaluate.ts";
+import { downOps, withFills } from "./ops.ts";
+import {
+  decodeRollback,
+  destroysInWholePass,
+  encodeFills,
+  encodeResume,
+  encodeRollback,
+  evaluateMigrations,
+  type MigrationDecision,
+  type ResumePoint
+} from "./evaluate.ts";
 import type {
   MigrationBlocker,
   MigrateOptions,
@@ -167,11 +176,13 @@ async function applyAll(
   const state = await resolveVersions(journal, options);
 
   const rows = indexRows(await journal.load());
-  const { decisions, blockers } = await evaluateMigrations(
+  const { decisions, blockers, unfilled } = await evaluateMigrations(
     migrations,
     rows,
     state.minSupportedSchemaVersion,
-    options.applyContracts ?? false
+    options.applyContracts ?? false,
+    options.models,
+    isColumnar(backend)
   );
   if (blockers.length) throw new MigrationBlockedError(blockers);
 
@@ -184,6 +195,31 @@ async function applyAll(
     releasable: []
   };
 
+  // The fills to run once every phase has: an earlier run's unfinished ones, then this run's. `since`: the ops
+  // applied after the phase they belong to.
+  const fills = unfilled.map((entry) => ({ ...entry, since: [] as MigrationOp[] }));
+  /** Run one half of a migration up to its fills, and journal it as applied together with `owed`. */
+  const apply = async (
+    decision: MigrationDecision,
+    phase: Phase,
+    ops: MigrationOp[],
+    resume: ResumePoint | null,
+    owed: () => JournalRow[] = () => []
+  ): Promise<void> => {
+    const { migration, bodyHash } = decision;
+    const steps = ops.filter((op) => op.kind !== "fillIndex"); // the rest come last (`withFills`)
+    const filling = steps.length < ops.length ? { op: steps.length, after: null } : null;
+    let applied: JournalRow | undefined;
+    await runPhase(backend, migration, steps, phase, { ...options, later: decision.later[phase] }, {
+      resume,
+      progress: (point) => row(migration, phase, "pending", ops, bodyHash, now(), encodeResume(point)),
+      done: () => [(applied = row(migration, phase, "applied", ops, bodyHash, now(), filling && encodeFills(filling))), ...owed()]
+    });
+    for (const { since } of fills) since.push(...ops);
+    if (filling) fills.push({ row: applied!, resume: filling, since: [] });
+    await options.observer?.migrationApplied(ops, options.ctx);
+  };
+
   for (const decision of decisions) {
     const { migration, bodyHash } = decision;
 
@@ -191,17 +227,11 @@ async function applyAll(
       // The expand's completion and what the contract half owes are recorded together, with the
       // phase's own writes where the store allows: that debt has to outlive this source file being
       // edited, reordered or deleted, so it must never be lost between two separate writes.
-      await runPhase(backend, migration, decision.expand, "expand", options, {
-        resume: decision.expandResume,
-        progress: (point) => row(migration, "expand", "pending", decision.expand!, bodyHash, now(), encodeResume(point)),
-        done: () => [
-          row(migration, "expand", "applied", decision.expand!, bodyHash, now()),
-          decision.owed.length
-            ? row(migration, "contract", "pending", decision.owed, bodyHash, now())
-            : row(migration, "contract", "applied", [], bodyHash, now())
-        ]
-      });
-      await options.observer?.migrationApplied(decision.expand, options.ctx);
+      await apply(decision, "expand", decision.expand, decision.expandResume, () => [
+        decision.owed.length
+          ? row(migration, "contract", "pending", decision.owed, bodyHash, now())
+          : row(migration, "contract", "applied", [], bodyHash, now())
+      ]);
       report.expanded.push(migration.name);
       report.applied.push(migration.name);
       if (decision.whole && destroysInWholePass(decision.expand)) report.contracted.push(migration.name);
@@ -219,12 +249,7 @@ async function applyAll(
         report.releasable.push(decision.outstanding!);
         break;
       case "run":
-        await runPhase(backend, migration, decision.owed, "contract", options, {
-          resume: decision.contractResume,
-          progress: (point) => row(migration, "contract", "pending", decision.owed, bodyHash, now(), encodeResume(point)),
-          done: () => [row(migration, "contract", "applied", decision.owed, bodyHash, now())]
-        });
-        await options.observer?.migrationApplied(decision.owed, options.ctx);
+        await apply(decision, "contract", decision.owed, decision.contractResume);
         report.contracted.push(migration.name);
         if (!report.applied.includes(migration.name)) report.applied.push(migration.name);
         break;
@@ -242,6 +267,8 @@ async function applyAll(
       : storedFloor
   });
 
+  // Last, so that one that can't be finished holds up no migration, the one that drops its index among them.
+  for (const { row: applied, resume, since } of fills) await runFills(backend, applied, resume, since, options);
   return report;
 }
 
@@ -296,10 +323,11 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
 
   for (const target of targets) {
     const migration = byName.get(target.name)!;
+    const ops = withFills(await downOps(migration), "expand", [], options.models ?? {}, isColumnar(backend));
     // The resume point lives on the expand row being undone, so an interrupted rollback continues where
     // it stopped instead of reverting reverted pages again — and a run meanwhile refuses to treat the
     // half-reverted migration as applied.
-    await runPhase(backend, migration, await downOps(migration), "expand", options, {
+    await runPhase(backend, migration, ops, "expand", options, {
       resume: decodeRollback(target.cursor),
       progress: (point) => ({ ...target, cursor: encodeRollback(point) }),
       done: () => [],
@@ -349,6 +377,8 @@ type Running = RunnerOptions & {
   registered: Set<string>;
   /** Unique indexes an op of this run has built (`model\0name`): see `ExecuteOptions.built`. */
   built: Set<string>;
+  /** The ops of the phases still to run after this one (`MigrationDecision.later`). */
+  later?: readonly MigrationOp[];
   /** Told of each phase once it is applied (`MigrationObservingBackend`). */
   observer?: { migrationApplied(ops: MigrationOp[], ctx: Context): Promise<void> };
 };
@@ -365,15 +395,15 @@ type Running = RunnerOptions & {
  */
 async function restoreRegistrations(backend: Backend, registered: Set<string>, options: RunnerOptions, failed = false): Promise<void> {
   if (!isSchemaAware(backend)) return;
-  const live = (backend as Partial<{ liveFieldSpecs(model: string): Promise<FieldSpec[]> }>).liveFieldSpecs;
   for (const model of registered) {
     const schema = options.models?.[model];
     if (!schema) continue;
     try {
       let fields = schema.fields;
       if (failed && backend.columnar) {
-        if (typeof live !== "function") continue; // can't tell what exists: leave the registration as the run left it
-        const present = new Set((await live.call(backend, model)).map((field) => field.name));
+        const live = await liveFields(backend, model);
+        if (!live) continue; // can't tell what exists: leave the registration as the run left it
+        const present = new Set(live.map((field) => field.name));
         fields = fields.filter((field) => present.has(field.name));
       }
       await backend.registerModel(model, schema.indexes, fields);
@@ -402,7 +432,7 @@ interface PhaseRecord {
  * either the whole phase recorded or none of it — never a column added with no record of why, which
  * the retry would then trip over. Statements issued inside the transaction run on its own connection,
  * outside the executor's per-statement timeout, so a long backfill can't time out client-side while
- * it quietly commits server-side.
+ * it quietly commits server-side. (The fills a phase ends with come after it: `runFills`.)
  *
  * Elsewhere, each page of a record pass is persisted together with a resume marker, so an interrupted
  * pass continues from where it stopped rather than re-applying a non-idempotent transform to pages
@@ -451,7 +481,45 @@ async function runPhase(
     if (!journalled) await settle(journal, record);
     return;
   }
+  // The ops before the resume point ran in an earlier attempt: this run's layouts must still follow
+  // them, or a re-registration would re-provision a field one of them dropped.
+  for (const op of ops.slice(0, record.resume?.op ?? 0)) followOp(options, op);
+  await runPaged(backend, migration, ops, phase, options, record);
+}
 
+/**
+ * Run the fills an applied phase ends with, from `resume` on. The phase already counts as applied:
+ * a fill only brings copies up to date, while a rename's window, say, closed when its field was dropped, and
+ * a process that starts meanwhile has to be told so. The resume point is a note on the applied row, taken
+ * off at the end.
+ *
+ * Page by page on every store. In the phase's own transaction, where it has one, a fill would hold up every
+ * writer of a record already filled until the last one is, and start over after a crash.
+ *
+ * `since`: what has been applied after the phase. An index that dropped has nothing left to fill, and one it
+ * fills again is filled then.
+ */
+async function runFills(backend: Backend, applied: JournalRow, resume: ResumePoint, since: MigrationOp[], options: Running): Promise<void> {
+  const wanted = (op: MigrationOp) => withFills([op, ...since], applied.phase, [], {}, false).includes(op);
+  const next = applied.ops[resume.op];
+  const row = { ...applied, ops: [...applied.ops.slice(0, resume.op), ...applied.ops.slice(resume.op).filter(wanted)] };
+  await runPaged(backend, { name: row.name, up: () => {} }, row.ops, row.phase, options, {
+    resume: { op: resume.op, after: next && wanted(next) ? resume.after : null },
+    progress: (point) => ({ ...row, cursor: encodeFills(point) }),
+    done: () => [{ ...row, cursor: null }]
+  });
+}
+
+/** Run `ops` from the resume point on, a page and its resume marker at a time. */
+async function runPaged(
+  backend: Backend,
+  migration: Migration,
+  ops: MigrationOp[],
+  phase: Phase,
+  options: Running,
+  record: PhaseRecord
+): Promise<void> {
+  const { journal, lease } = options;
   const progress = record.progress;
   const at = (op: number) => (cursor: string) => progress({ op, after: cursor });
   // A marker staged with its page shares the page's flush — atomic only where that flush is (not a
@@ -524,15 +592,6 @@ async function executeOps(
   resume: ResumePoint | null,
   hooks: PageHooks | ((index: number) => PageHooks)
 ): Promise<void> {
-  // The ops before the resume point ran in an earlier attempt: this run's layouts must still follow
-  // them, or a re-registration would re-provision a field one of them dropped.
-  const built = (op: MigrationOp) => {
-    if (op.kind === "addIndex" && op.index.unique) options.built.add(`${op.model}\0${op.index.name}`);
-  };
-  for (let index = 0; index < (resume?.op ?? 0); index++) {
-    followLayout(options, ops[index]!);
-    built(ops[index]!);
-  }
   for (let index = resume?.op ?? 0; index < ops.length; index++) {
     const op = ops[index]!;
     const { checkpoint, heartbeat, beforePage, holdLease, recordLowered, completed } = typeof hooks === "function" ? hooks(index) : hooks;
@@ -548,7 +607,13 @@ async function executeOps(
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
       backendName: backend.constructor?.name ?? "this backend",
       after,
-      ...("model" in op ? { typesAfter: typesAfter(options, ops, index, op.model), indexesNow: indexesNow(options, ops, index, op.model) } : {}),
+      ...("model" in op
+        ? {
+            typesAfter: typesAfter(options, ops, index, op.model),
+            indexesNow: indexesNow(options, ops, index, op.model),
+            addedLater: fieldsAdded(options.later ?? [], op.model)
+          }
+        : {}),
       ...(beforePage ? { beforePage } : {}),
       ...(holdLease ? { holdLease } : {}),
       ...(checkpoint
@@ -572,8 +637,7 @@ async function executeOps(
         ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
         : await backend.lowerMigrationOp(op, options.ctx);
     if (lowered) {
-      followLayout(options, op);
-      built(op);
+      followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
     }
 
@@ -583,8 +647,7 @@ async function executeOps(
       if (options.interruptedPage === "skip") after = resume.inFlight.through;
     }
     await applyOp(backend, op, { ...executing, after });
-    followLayout(options, op);
-    built(op);
+    followOp(options, op);
     await completed?.();
   }
 }
@@ -612,6 +675,16 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
   return types;
 }
 
+/** The fields of `model` that `ops` add. */
+function fieldsAdded(ops: readonly MigrationOp[], model: string): Set<string> {
+  const added = new Set<string>();
+  for (const op of ops) {
+    if (op.kind === "addField" && op.model === model) added.add(op.field);
+    if (op.kind === "renameField" && op.model === model) added.add(op.to);
+  }
+  return added;
+}
+
 /**
  * The model's indexes as they stand at op `index`: the layout's, less every index a later op of this
  * run adds or drops. The layout is the application's (the shape after the whole migration, followed
@@ -622,12 +695,17 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
  */
 function indexesNow(options: Running, ops: MigrationOp[], index: number, model: string): IndexSpec[] {
   const later = new Set<string>();
-  for (let next = index + 1; next < ops.length; next++) {
-    const op = ops[next]!;
+  for (const op of [...ops.slice(index + 1), ...(options.later ?? [])]) {
     if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
     if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
   }
   return (options.models?.[model]?.indexes ?? []).filter((spec) => !later.has(spec.name));
+}
+
+/** Take an op that has been applied, in this run or an interrupted one before it, into account for those after it. */
+function followOp(options: Running, op: MigrationOp): void {
+  followLayout(options, op);
+  if (op.kind === "addIndex" && op.index.unique) options.built.add(`${op.model}\0${op.index.name}`);
 }
 
 /**

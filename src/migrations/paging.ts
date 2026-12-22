@@ -36,7 +36,9 @@ export async function* pageByUuid(
   where: ExpressionNode,
   batchSize: number,
   ctx: Context,
-  after: string | null = null
+  after: string | null = null,
+  /** The only top-level fields wanted (`QueryPlan.project`), `uuid` among them. */
+  project?: string[]
 ): AsyncGenerator<Page> {
   const size = Math.max(1, Math.floor(batchSize));
   let cursor = after;
@@ -44,7 +46,7 @@ export async function* pageByUuid(
     // uuid compares lexicographically, matching `BY_UUID` on every backend, so the window never skips
     // or repeats a row even as rows are written behind it.
     const scoped: ExpressionNode = cursor === null ? where : and(parse(where), gt("uuid", cursor)).serialize();
-    const plan: QueryPlan = { model, where: scoped, order: BY_UUID, paging: { start: 0, end: size } };
+    const plan: QueryPlan = { model, where: scoped, order: BY_UUID, paging: { start: 0, end: size }, ...(project ? { project } : {}) };
     const rows = await backend.query(plan, ctx);
     if (rows.length === 0) return;
     cursor = String(rows[rows.length - 1]!.uuid);
