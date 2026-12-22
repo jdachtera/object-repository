@@ -64,6 +64,7 @@ describe("operands of another type than an expression computes with", () => {
     [eq(add(field("label"), 1), 1), "bcd"],
     [eq(mul(field("flag"), 5), 5), "a"],
     [lt(neg(field("label")), 0), "a"],
+    [eq(add(field("label"), field("flag"), " 7 "), 10), "a"],
     [eq(div(field("n"), field("label")), 0.5), "a"]
   ]);
   finds("a computed number and text are never equal, and in no order", [
@@ -73,7 +74,9 @@ describe("operands of another type than an expression computes with", () => {
     [not(lt(add(field("n"), 1), field("label"))), "abcd"],
     [gt(concat(field("label"), "x"), 5), ""],
     [eq(strLen(field("label")), "3"), ""],
-    [lte(lower(field("label")), 7), ""]
+    [lte(lower(field("label")), 7), ""],
+    [lt(strLen(field("label")), field("flag")), ""],
+    [neq(field("flag"), strLen(field("label"))), "abc"]
   ]);
   finds("a value may be of one type or another", [
     [eq(coalesce(field("n"), field("label")), 1), "a"],

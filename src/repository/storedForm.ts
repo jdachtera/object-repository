@@ -458,10 +458,14 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
   const left = valueJsonType(folded.left, properties);
   const right = valueJsonType(folded.right, properties);
   if (left && right && left !== right) return { type: "lit", value: folded.op === "!=" };
-  // So with a computed value, whose type is as fixed. (Both sides null are equal, whatever their types: one never is.)
+  // So with a computed value, whose type is as fixed. Where both sides may be null, that is all they can have in common.
   const [leftType, rightType] = [left ?? keyType(folded.left, properties), right ?? keyType(folded.right, properties)];
-  if (leftType && rightType && leftType !== rightType && (nullability(folded.left) === "never" || nullability(folded.right) === "never")) {
-    return { type: "lit", value: folded.op === "!=" };
+  if (leftType && rightType && leftType !== rightType) {
+    if (folded.op === "<" || folded.op === ">") return { type: "lit", value: false };
+    if (nullability(folded.left) === "never" || nullability(folded.right) === "never") return { type: "lit", value: folded.op === "!=" };
+    const isNull = (side: ValueNode): ValueNode => ({ type: "vcompare", op: "=", left: side, right: { type: "lit", value: null } });
+    const bothNull: ValueNode = { type: "vand", operands: [isNull(folded.left), isNull(folded.right)] };
+    return folded.op === "!=" ? { type: "vnot", operand: bothNull } : bothNull;
   }
   return foldNulCompare(folded, properties) ?? folded;
 }
@@ -598,6 +602,7 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
 export function foldMistypedExpr(node: Extract<ExpressionNode, { type: "expr" }>, properties: PropertyMap): ExpressionNode {
   const comparison = foldMistypedValue({ type: "vcompare", op: node.comparator, left: node.left, right: node.right }, properties);
   if (comparison.type === "lit") return comparison.value === true ? { type: "all" } : { type: "in", property: "uuid", values: [] };
+  if (comparison.type === "vand" || comparison.type === "vnot") return { type: "expr", left: comparison, comparator: "=", right: { type: "lit", value: true } };
   if (comparison.type !== "vcompare" || (comparison.left === node.left && comparison.right === node.right && comparison.op === node.comparator)) return node;
   // The fold may change the comparator too (a NUL bound's `<` becomes `<=` its prefix, and a literal
   // on the left swaps the sides): take the folded comparison whole.

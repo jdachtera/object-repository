@@ -3093,11 +3093,15 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
  * and gives null.
  */
 function toMongoDate(value: MongoExpr): MongoExpr {
-  // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
+  return { $toDate: { $convert: { input: asNumber(value), to: "long", onError: null, onNull: null } } };
+}
+
+/** A value of any type as `Number()` reads it, `null` where that is no number: it trims text, and reads an empty one as 0. */
+function asNumber(value: MongoExpr): MongoExpr {
+  // `$convert` refuses both.
   const trimmed = { $trim: { input: value } };
   const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
-  const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
-  return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
+  return { $convert: { input: read, to: "double", onError: null, onNull: null } };
 }
 
 /** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
@@ -3165,7 +3169,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
   const numeric = (operand: ValueExpr): MongoExpr => {
     const node = operand.serialize();
     const known = !natives.declared || givesKey(node, natives) || numericOperand(node, (path) => natives.type(path));
-    return known ? unkeyed(operand) : toDouble(computed(operand));
+    return known ? unkeyed(operand) : asNumber(computed(operand));
   };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {

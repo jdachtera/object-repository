@@ -607,8 +607,8 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
 }
 
 /**
- * Whether values of which an expression gives one or another are text on every row, or numbers, or booleans. A result of
- * two types is one no statement of Postgres has, and elsewhere a boolean comes back as a number.
+ * Whether values that an expression compares, or gives one or another of, are text on every row, or numbers, or
+ * booleans. A result of two types is one no statement of Postgres has, and elsewhere a boolean comes back as a number.
  */
 function oneType(nodes: readonly ValueNode[], columns?: ReadonlyMap<string, string>): boolean {
   if (!columns) return true;
@@ -680,6 +680,7 @@ function compileTruth(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<stri
  * SQLite compiler shares): a null or absent column equals null, differs from 5, and orders nowhere.
  */
 function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (!oneType([left, right], columns)) return null; // Postgres refuses it, and the others compare the two each their own way
   const l = compileValue(left, d, columns);
   const r = compileValue(right, d, columns);
   return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;
