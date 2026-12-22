@@ -165,10 +165,10 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
 import { MongoClient, Decimal128 } from "mongodb";
 import { MongoBackend } from "object-repository/mongo";
 const client = await new MongoClient(url).connect();
-const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), { decimal128: Decimal128 }) });
+const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), undefined, { decimal128: Decimal128 }) });
 ```
 
-- **Options:**
+- **Options**, the third argument (the second is the `MongoIdentity`, uuids by default):
   - `transactions`: a persist of several records runs as one multi-document transaction. It defaults to
     whether the server is a replica set or a sharded cluster; a standalone server has none, and the
     backend then puts back what it had written when a persist fails, the last write first.

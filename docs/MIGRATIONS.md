@@ -170,12 +170,12 @@ schema version 7, minSupported 5 (store: 7 / 0)
 
 Will run 2 operation(s):
   0012_fullname [expand] add User.fullName: text  (native)
-      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "fullName" text
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "fullName" text COLLATE "C"
   0012_fullname [expand] copy User.name → fullName  (native)
       UPDATE "User" SET "fullName" = "name" WHERE "fullName" IS NULL AND "name" IS NOT NULL
 
 Withheld by the version gate (1):
-  "0012_fullname" drops User.name at schema version 7; minSupportedSchemaVersion is 5.
+  "0012_fullname" overwrites User.fullName from name, drops User.name at schema version 7; minSupportedSchemaVersion is 5.
 ```
 
 ## Running a migration safely
