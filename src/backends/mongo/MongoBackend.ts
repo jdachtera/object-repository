@@ -701,6 +701,9 @@ export class MongoBackend
   }
 
   private readonly decimal128?: Decimal128Class;
+  /** `$text` scores a document by itself. */
+  readonly textScoresSpanTable = false;
+  readonly textMatchesAny = true;
 
   constructor(database: MongoDatabase, identity: MongoIdentity = UUID_IDENTITY, options: MongoBackendOptions = {}) {
     this.db = database;

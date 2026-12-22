@@ -105,6 +105,8 @@ export class RemoteBackend implements Backend {
    * without a search of its own. `null` where the server can't answer this one.
    */
   textSearch?: TextSearchingBackend["textSearch"];
+  /** The server says `null` where its store can't. */
+  readonly textMatchesAny = true;
   vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   private async hits(request: WireRequest, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {

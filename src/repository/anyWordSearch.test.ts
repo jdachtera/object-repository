@@ -13,6 +13,7 @@ import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
+import type { Context } from "../core/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const engines = useEngines("aws_");
@@ -27,6 +28,19 @@ const CHUNKS = [
 ] as const;
 
 type Variant = "portable" | "plain" | "none";
+
+/** `backend` through a layer written for 3.0.0-rc.9, whose `textSearch` takes a query and no options, and which passes on no more than it knows. */
+function older(backend: Backend): Backend {
+  return new Proxy(backend, {
+    get(target, key) {
+      if (key === "textScoresSpanTable" || key === "textMatchesAny") return undefined;
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== "function") return value;
+      if (key === "textSearch") return (...args: unknown[]) => value.apply(target, args.slice(0, 4));
+      return value.bind(target);
+    }
+  });
+}
 
 async function open(backend: Backend, variant: Variant, language?: string) {
   const orm = new RepositoryManager({ backend });
@@ -50,6 +64,13 @@ describe("a question", () => {
         expect((await search(question, { match: "any" }))[0]).toBe(chunk);
         expect(await search(question, { match: "any", limit: 1 })).toEqual([chunk]);
       }
+      return null;
+    });
+
+    onEveryEngine(engines, `finds its chunk first through a layer from before 3.0.0 too [index: ${variant}]`, async (backend) => {
+      const { search } = await open(older(backend), variant, "english");
+      for (const [question, chunk] of Object.entries(QUESTIONS)) expect((await search(question, { match: "any" }))[0]).toBe(chunk);
+      expect((await search("refunds paid"))[0]).toBe("refunds");
       return null;
     });
 
@@ -112,6 +133,20 @@ describe("a question", () => {
     const orm = new RepositoryManager({ backend: new PolicyBackend(store, { read: () => gte("n", 3) }) });
     const chunks = orm.define({ name: "aws_chunks", properties: { title: text(), body: text(), n: integer() }, indexes: [{ name: "content", fields: ["title", "body"], text: true, portable: true }] });
     expect((await chunks.all().search("password soup", { fields: ["title", "body"], index: "content", match: "any" })).map((hit) => hit.record.uuid)).toEqual(["cream"]);
+  });
+
+  it("nor does a layer from before 3.0.0 over SQLite tell a caller how common a word is among the records it can't read", async () => {
+    const scores = async (elsewhere: string) => {
+      const secured = new PolicyBackend(older(new SQLiteBackend(new DatabaseSync(":memory:"))), { read: (_model, ctx) => (ctx.identity ? gte("n", 100) : null) });
+      const define = (context?: Context) =>
+        new RepositoryManager({ backend: secured, context }).define({ name: "aws_notes", properties: { body: text(), n: integer() }, indexes: [{ name: "body", fields: ["body"], text: true }] });
+      const [notes, mine] = [define(), define({ identity: { id: "me" } })];
+      for (let i = 0; i < 20; i++) notes.save(notes.createInstance({ body: elsewhere, n: i }));
+      for (const [uuid, body] of [["a", "merger soup"], ["b", "bread"]] as const) notes.save(notes.createInstance({ uuid, body, n: 100 }));
+      await notes.persist();
+      return (await mine.all().search("merger", { fields: ["body"], index: "body" })).map((hit) => [hit.record.uuid, hit.score]);
+    };
+    expect(await scores("the merger")).toEqual(await scores("the lunch"));
   });
 
   it("keeps a record found in a field its instance holds in another form", async () => {

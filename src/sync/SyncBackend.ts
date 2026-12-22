@@ -328,6 +328,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   readonly window?: WindowingBackend["window"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
+  readonly textMatchesAny?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
   private readonly local: Backend;
   private readonly remote: SyncTarget;
@@ -433,6 +434,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (isTextSearching(local)) {
       this.textSearch = (plan, index, query, ctx, search) => local.textSearch(this.excludeTombstones(plan), index, query, ctx, search);
       this.textScoresSpanTable = local.textScoresSpanTable;
+      this.textMatchesAny = local.textMatchesAny;
     }
     if (isVectorSearching(local)) this.vectorSearch = (plan, search, ctx) => local.vectorSearch(this.excludeTombstones(plan), search, ctx);
     const own = [OUTBOX_MODEL, STATE_MODEL, ...(this.based ? [BASE_MODEL] : [])];

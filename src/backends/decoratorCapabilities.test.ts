@@ -56,7 +56,7 @@ const maintenance = Object.fromEntries(
 const rewrites = (word: string) => ({ queueRewrite: word, rewritesPerPersist: word, rewritesApart: word });
 const queue = { discardPending: OWN, takePending: OWN, restorePending: OWN, registerModel: OWN, migrationTarget: OWN };
 const reads = Object.fromEntries(
-  ["count", "aggregate", "window", "compilesRelated", "join", "recurse", "textSearch", "textScoresSpanTable", "vectorSearch", "raw"].map((name) => [name, PASSED])
+  ["count", "aggregate", "window", "compilesRelated", "join", "recurse", "textSearch", "textScoresSpanTable", "textMatchesAny", "vectorSearch", "raw"].map((name) => [name, PASSED])
 );
 
 const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Record<string, string> }> = {
@@ -82,7 +82,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
   PolicyBackend: {
     wrap: (inner) => new PolicyBackend(inner, {}),
     members: {
-      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, resave: OWN,
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, textMatchesAny: PASSED, resave: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN, raw: OWN, patch: OWN, patchMany: OWN,
       ...rewrites("what it computes would not be judged"),
       compilesRelated: "the other model has read rules of its own", join: "the other model has read rules of its own",
@@ -93,7 +93,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
   SyncBackend: {
     wrap: (inner) => new SyncBackend({ local: inner, remote: new InMemorySyncTarget() }),
     members: {
-      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: OWN, textScoresSpanTable: PASSED, resave: OWN,
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: OWN, textScoresSpanTable: PASSED, textMatchesAny: PASSED, resave: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
       compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
       recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",
@@ -107,7 +107,7 @@ function everything(): Backend & Record<string, ReturnType<typeof vi.fn>> {
   const inner: Record<string, unknown> = Object.fromEntries(optionalMembers().map((name) => [name, vi.fn(async () => null)]));
   const store = new InMemoryBackend();
   for (const name of ["query", "queryUuids", "save", "remove", "persist", "changes"] as const) inner[name] = (store[name] as (...args: unknown[]) => unknown).bind(store);
-  return Object.assign(inner, { capabilities: store.capabilities, textScoresSpanTable: true }) as never;
+  return Object.assign(inner, { capabilities: store.capabilities, textScoresSpanTable: true, textMatchesAny: true }) as never;
 }
 
 /** One that has none of them. */
@@ -134,7 +134,7 @@ describe.each(Object.entries(DECORATORS))("%s", (_name, { wrap, members }) => {
     const without = wrap(bare()) as unknown as Record<string, unknown>;
     for (const name of Object.keys(members).filter((name) => members[name] === PASSED)) {
       expect([name, without[name]]).toEqual([name, undefined]);
-      if (name === "textScoresSpanTable") {
+      if (name === "textScoresSpanTable" || name === "textMatchesAny") {
         expect(wrapped[name]).toBe(true);
         continue;
       }

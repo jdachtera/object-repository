@@ -2045,7 +2045,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
    */
   async runTextSearch(plan: QueryPlan, index: string, query: string, options?: ReadOptions, search?: TextSearchOptions): Promise<Array<{ record: InferModel<P>; score: number }> | null> {
-    if (!isTextSearching(this.backend)) return null;
+    if (!isTextSearching(this.backend) || (search?.match === "any" && !this.backend.textMatchesAny)) return null;
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted) };
     const hits = await this.backend.textSearch(await this.effectivePlan(plan), index, query, this.ctx, search);
     if (!hits) return null;

@@ -290,6 +290,7 @@ export class SqlBackend
   readonly columnar = true;
   /** SQLite's `bm25` weighs a word by its rarity in the whole table; Postgres's `ts_rank` reads only the row. */
   readonly textScoresSpanTable: boolean;
+  readonly textMatchesAny = true;
 
   private readonly dialect: SqlDialect;
   private readonly exec: SqlExecutor;

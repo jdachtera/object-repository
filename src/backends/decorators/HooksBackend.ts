@@ -84,6 +84,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   readonly recurse?: RecursingBackend["recurse"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
   readonly textScoresSpanTable?: boolean;
+  readonly textMatchesAny?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
   readonly raw?: RawQueryable["raw"];
   readonly hiddenFields?: FieldHiding["hiddenFields"];
