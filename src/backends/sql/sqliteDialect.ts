@@ -136,7 +136,7 @@ export const sqliteDialect: SqlDialect = {
     return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q(name)} ON ${q(model)} (${parts.join(", ")})${partial}`;
   },
   dropIndex: (_model, name) => `DROP INDEX IF EXISTS ${q(name)}`,
-  columnsQuery: (model) => ({ sql: `SELECT name AS column_name FROM pragma_table_info(?)`, params: [ident(model)] }),
+  columnsQuery: (model) => sqliteDialect.columnTypesQuery(model),
   indexesQuery: (model) => ({
     sql: `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`,
     params: [ident(model)]

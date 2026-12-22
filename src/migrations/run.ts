@@ -16,7 +16,7 @@ import { isMigrationLowering, isMigrationObserving, isModelProbing, isSchemaAwar
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { applyOp, assertUniqueBuildable, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
+import { applyOp, assertUniqueBuildable, clearForField, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
 import { MigrationBlockedError, MigrationInterruptedError, SchemaVersionError } from "./errors.ts";
 import {
   acquireLock,
@@ -29,7 +29,7 @@ import {
   type MigrationJournal,
   type SchemaState
 } from "./journal.ts";
-import { downOps, withFills } from "./ops.ts";
+import { downOps, isWidening, withFills } from "./ops.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import {
   decodeRollback,
@@ -346,7 +346,7 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
 
   const blockers: MigrationBlocker[] = [];
   for (const target of targets) {
-    const refusal = rollbackRefusal(target, byName.get(target.name), rows);
+    const refusal = rollbackRefusal(target, byName.get(target.name), rows) ?? (await narrowedByDown(target, byName.get(target.name)!));
     if (refusal) blockers.push({ code: "ROLLBACK_REFUSED", migration: target.name, message: refusal });
   }
   if (blockers.length) throw new MigrationBlockedError(blockers);
@@ -420,6 +420,20 @@ interface Registrations {
 
 const uniqueIndexesOf = (ops: MigrationOp[]): string[] =>
   ops.flatMap((op) => (op.kind === "addIndex" && op.index.unique ? [`${op.model}\0${op.index.name}`] : []));
+
+/**
+ * Why this `down` can't undo a retype, or `null`: the narrower type may not hold what has been written since, a
+ * retype back from `json` isn't what `text` was, and a SQL column would stay as wide as it is. (One an earlier
+ * release began is left to finish: nothing else could.)
+ */
+async function narrowedByDown(expand: JournalRow, migration: Migration): Promise<string | null> {
+  if (decodeRollback(expand.cursor)) return null;
+  const ops = await downOps(migration).catch((): MigrationOp[] => []); // one that throws fails in its turn
+  const narrowed = ops.find((op): op is Extract<MigrationOp, { kind: "retypeField" }> => op.kind === "retypeField" && !isWidening(op.from, op.to));
+  return narrowed
+    ? `The \`down\` of ${JSON.stringify(expand.name)} narrows ${narrowed.model}.${narrowed.field} from ${narrowed.from} to ${narrowed.to}, which loses values. Roll forward instead: add a new field of the new type and convert the values with a transform.`
+    : null;
+}
 
 /** The runner's options once resolved, plus the lease it holds. */
 type Running = RunnerOptions & Registrations & {
@@ -513,23 +527,38 @@ async function runPhase(
     const registered = new Set<string>();
     const built = new Set(options.built);
     const layouts = options.models ? { ...options.models } : undefined;
+    const startOver = () => {
+      built.clear();
+      for (const index of options.built) built.add(index);
+      if (!options.models || !layouts) return;
+      for (const model of Object.keys(options.models)) delete options.models[model];
+      Object.assign(options.models, layouts);
+    };
     let journalled = false;
+    let attempts = 0;
     try {
       await backend.transaction(async (tx) => {
+        const scoped = journal.within?.(tx);
+        // Called again by a store that repeats a transaction whose connection broke (`resilience`), which can't
+        // tell whether it had committed. The journal can: if so, only what this process knows is left to follow.
+        if (attempts++ > 0) {
+          if (scoped && (await settled(scoped, record))) {
+            for (const op of ops) if ("model" in op) registered.add(op.model);
+            journalled = true;
+            return;
+          }
+          startOver();
+        }
         await executeOps(tx, migration, ops, phase, { ...options, registered, built }, null, {
           heartbeat: async () => lease?.renew(false, tx)
         });
-        const scoped = journal.within?.(tx);
         if (scoped) {
           await settle(scoped, record);
           journalled = true;
         }
       }, options.ctx);
     } catch (error) {
-      if (options.models && layouts) {
-        for (const model of Object.keys(options.models)) delete options.models[model];
-        Object.assign(options.models, layouts);
-      }
+      startOver();
       throw error;
     }
     for (const model of registered) options.registered.add(model);
@@ -583,9 +612,16 @@ async function runPaged(
   const sharedFlush = !!journal.stage && backend.capabilities.transactions;
   // A natively lowered op is journalled as done in the transaction that holds its data changes, so a
   // retry resumes after it rather than running a JSON-quoting UPDATE twice.
-  const recordLowered = (index: number) => async (tx: Backend) => {
-    const scoped = journal.within?.(tx) ?? journal;
-    await scoped.write(progress({ op: index + 1, after: null }));
+  const recordLowered = (index: number) => {
+    let attempts = 0;
+    return async (tx: Backend) => {
+      const scoped = journal.within?.(tx) ?? journal;
+      const row = progress({ op: index + 1, after: null });
+      // The transaction again, after its connection broke (`runPhase`): had it committed, its statements have just
+      // run a second time, and go with the error.
+      if (attempts++ > 0 && (await scoped.load()).some((at) => at.name === row.name && at.phase === row.phase && at.cursor === row.cursor)) throw new AlreadyJournalled();
+      await scoped.write(row);
+    };
   };
   // A finished op is recorded before the next one starts. The next may change the schema outside any
   // transaction (MySQL's DDL), and a resume that replayed this op over it would act on the wrong
@@ -624,6 +660,16 @@ async function runPaged(
   );
   await settle(journal, record);
 }
+
+/** Whether the journal has the phase as complete already. */
+async function settled(journal: MigrationJournal, record: PhaseRecord): Promise<boolean> {
+  const rows = await journal.load();
+  const at = (entry: { name: string; phase: Phase }) => rows.find((row) => row.name === entry.name && row.phase === entry.phase);
+  return record.done().every((entry) => at(entry)?.status === entry.status) && (record.forget ?? []).every((entry) => !at(entry));
+}
+
+/** A native step's transaction is run again after it had committed: the journal has it as done. */
+class AlreadyJournalled extends Error {}
 
 async function settle(journal: MigrationJournal, record: PhaseRecord): Promise<void> {
   for (const entry of record.done()) await journal.write(entry);
@@ -686,12 +732,18 @@ async function executeOps(
     // A natively lowered op writes too (MySQL's DDL commits at once): prove the lease before it.
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
+    if (op.kind === "addField") await clearForField(backend, op, executing);
     const lowered = !isMigrationLowering(backend)
       ? null
       : recordLowered && backend.lowerMigrationOpRecorded
-        ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
+        ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered).catch((error: unknown) => {
+            if (error instanceof AlreadyJournalled) return { rows: 0, restore: true };
+            throw error;
+          })
         : await backend.lowerMigrationOp(op, options.ctx);
     if (lowered) {
+      // The store left out what the application declares under a renamed field's old name: registered again at the end.
+      if ("restore" in lowered && lowered.restore && "model" in op) options.registered.add(op.model);
       followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
     }
@@ -806,7 +858,10 @@ function followLayout(options: Running, op: MigrationOp): void {
     const at = layout.fields.findIndex((field) => field.name === op.to || field.name === op.from);
     if (at >= 0) {
       const renamed = { name: op.to, type: op.type };
-      const fields = layout.fields.filter((field) => field.name !== op.from && field.name !== op.to);
+      // Declared beside it, the old name is another field's by now, unless it is the older half of a window.
+      const declared = layout.fields.find((field) => field.name === op.to);
+      const reused = declared !== undefined && declared.mirroredBy !== op.from;
+      const fields = layout.fields.filter((field) => (field.name !== op.from || reused) && field.name !== op.to);
       fields.splice(Math.min(at, fields.length), 0, renamed);
       options.models[op.model] = { ...layout, fields };
     }

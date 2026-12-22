@@ -20,9 +20,11 @@
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
 import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp, Rewritten } from "../core/Backend.ts";
-import { isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
+import { isMigrationLowering, isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
+import { copyStored } from "../core/copy.ts";
+import { decimalSpec } from "../core/decimal.ts";
 import { sameValue } from "../repository/patch.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
@@ -173,8 +175,8 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         return { ...record, [op.to]: coerce(cloneValue(record[op.from] as JsonValue), op.type) };
       });
 
-    case "renameField":
-      return rewrite(backend, op, options, [op.from, op.to], (record) => {
+    case "renameField": {
+      const moved = await rewrite(backend, op, options, [op.from, op.to], (record) => {
         if (record[op.from] === undefined) return null;
         if (record[op.from] === null) {
           // Unset, as a NULL column is: the old key goes, and nothing is carried to the new one.
@@ -186,14 +188,22 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         delete next[op.from];
         return next;
       });
+      // On a table the old field is also a column, which a field added later under that name would be put in.
+      if (isColumnar(backend) && isMigrationLowering(backend)) await backend.lowerMigrationOp({ kind: "dropField", model: op.model, field: op.from }, options.ctx);
+      return moved;
+    }
 
-    case "retypeField":
+    case "retypeField": {
+      // Registered under the new type, a store that holds it in a type of its driver's reads the old value as the new
+      // one: it is written all the same, or it stays the number of the old type.
+      const native = (op.to === "bigint" || decimalSpec(op.to) !== null) && isSchemaAware(backend) && !isColumnar(backend);
       return rewrite(backend, op, options, [op.field], (record) => {
         const value = record[op.field];
-        if (value === undefined) return null;
+        if (value === undefined || value === null) return null;
         const converted = coerce(value, op.to, op.from);
-        return converted === value ? null : { ...record, [op.field]: converted };
+        return converted === value && !native ? null : { ...record, [op.field]: converted };
       });
+    }
 
     case "transform": {
       const transform = options.transforms[op.transform];
@@ -342,7 +352,7 @@ async function rewrite(
   where = everything()
 ): Promise<OpResult> {
   const known = typesNow(options);
-  await reregister(backend, op.model, options, false, [...fieldsWritten(op), ...known]);
+  await reregister(backend, op.model, options, false, [...fieldsWritten(op), ...known, ...(await undeclaredSource(backend, op, options))]);
   const kept = derivedFields(indexesOf(backend, op.model, options));
   const removeOnNull = op.kind === "transform";
   const types = new Map<string, StoredType>((options.typesAfter ? known : []).map((field) => [field.name, field.type as StoredType]));
@@ -354,7 +364,7 @@ async function rewrite(
     // A transform gets its own copy: one that edits a nested value in place would otherwise edit
     // `row` too, and the diff against it — what a store that writes only changed fields relies
     // on — would find nothing to write.
-    const next = change(op.kind === "transform" ? withoutFields(structuredClone(row), kept) : row);
+    const next = change(op.kind === "transform" ? withoutFields(copyStored(row), kept) : row);
     if (next === null) {
       if (!removeOnNull) return null; // unchanged — skip, which is what makes a re-run free
       if (op.kind === "transform" && op.phase === "expand") {
@@ -470,7 +480,7 @@ async function flushPage(backend: Backend, options: ExecuteOptions, cursor: stri
 function fieldsWritten(op: MigrationOp): FieldSpec[] {
   switch (op.kind) {
     case "renameField":
-      return [{ name: op.from, type: op.type }];
+      return [{ name: op.from, type: op.type }, { name: op.to, type: op.type }];
     case "copyField":
       return [{ name: op.to, type: op.type }, ...(op.fromType ? [{ name: op.from, type: op.fromType }] : [])];
     case "addField":
@@ -482,6 +492,19 @@ function fieldsWritten(op: MigrationOp): FieldSpec[] {
     default:
       return [];
   }
+}
+
+/**
+ * The type of a copy's source that neither the application nor the copy names (`fromType`), where the store can tell
+ * it exactly: an amount or a 64-bit integer, which it otherwise reads as a number, rounded past 2^53. Not for a
+ * target that takes the number itself.
+ */
+async function undeclaredSource(backend: Backend, op: MigrationOp & { model: string }, options: ExecuteOptions): Promise<FieldSpec[]> {
+  if (op.kind !== "copyField" || op.fromType || ["json", "scalar", "array", "boolean"].includes(op.type)) return [];
+  if (options.typesAfter?.has(op.from) || options.models[op.model]?.fields.some(({ name }) => name === op.from)) return [];
+  const exact = (backend as Partial<{ exactColumnType(model: string, field: string): Promise<StoredType | undefined> }>).exactColumnType;
+  const type = typeof exact === "function" ? await exact.call(backend, op.model, op.from) : undefined;
+  return type ? [{ name: op.from, type }] : [];
 }
 
 /** The types the runner worked out for this op's model (`ExecuteOptions.typesAfter`), as field specs. */
@@ -520,10 +543,13 @@ async function reregister(
   if (!isSchemaAware(backend)) return;
   const schema = options.models[model];
   if (!schema) {
-    // A document store writes whole records whatever it was told: without a layout it keeps the
-    // registration it has. Only a columnar store would misplace every value.
-    if (!backend.columnar) return;
-    throw new SchemaUnknownError(model);
+    if (backend.columnar) throw new SchemaUnknownError(model); // it would misplace every value
+    // A document store writes whole records whatever it was told: without a layout it keeps the registration it
+    // has, with the types the op knows. One that stores a type in its driver's own (Mongo's Decimal128) can neither
+    // read nor write the field without.
+    const fields = registeredFields(backend, model);
+    if (fields && hints.length) await register(backend, model, firstOfEach([...hints, ...fields]), backend.registeredIndexes?.(model) ?? []);
+    return;
   }
   // A record pass registers the model so a columnar store knows its columns, but leaves its unique
   // indexes out. A unique index is a contract, created by an explicit `addIndex` behind the gate;
@@ -553,10 +579,20 @@ async function fieldsNow(backend: Backend, model: string, options: ExecuteOption
     const declared = new Set(fields.map((field) => field.name));
     fields = [...fields, ...live.filter((field) => !declared.has(field.name))];
   }
-  // Only re-types a field the store knows (declared or physical): a hint never provisions a column.
   // The first hint for a field wins: the op's own knowledge before the runner's reconstruction.
-  return fields.map((field) => hints.find((hint) => hint.name === field.name) ?? field);
+  const typed = fields.map((field) => hints.find((hint) => hint.name === field.name) ?? field);
+  // On a store with columns a hint only re-types a field it knows (declared or physical), and never provisions one.
+  return isColumnar(backend) ? typed : firstOfEach([...typed, ...hints]);
 }
+
+/** The field types a document store has `model` registered with; `null` on a store that doesn't tell. */
+function registeredFields(backend: Backend, model: string): FieldSpec[] | null {
+  const registered = (backend as Partial<{ registeredFields(model: string): FieldSpec[] }>).registeredFields;
+  return typeof registered === "function" ? registered.call(backend, model) : null;
+}
+
+/** `fields` without those whose name one before them has. */
+const firstOfEach = (fields: readonly FieldSpec[]): FieldSpec[] => fields.filter(({ name }, i) => fields.findIndex((field) => field.name === name) === i);
 
 /**
  * Refuse a unique index the data already violates, before any store tries to build it. Each store
@@ -580,6 +616,16 @@ export async function assertUniqueBuildable(backend: Backend, op: MigrationOp & 
       seen.add(key);
     }
   }
+}
+
+/**
+ * Before an `addField` on a store with columns: refuse one whose column is there and holds another field's values,
+ * and clear one that holds none (`SqlBackend.clearForField`).
+ */
+export async function clearForField(backend: Backend, op: MigrationOp & { kind: "addField" }, options: ExecuteOptions): Promise<void> {
+  const { clearForField: clear } = backend as Partial<{ clearForField(op: MigrationOp, declared: string | undefined, ctx: Context): Promise<void> }>;
+  const declared = options.models[op.model]?.fields.find(({ name }) => name === op.field)?.type;
+  if (typeof clear === "function") await clear.call(backend, op, declared, options.ctx);
 }
 
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {

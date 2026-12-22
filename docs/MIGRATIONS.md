@@ -201,7 +201,7 @@ Withheld by the version gate (1):
 | `createModel`, `addField`, `copyField` | expand | nothing pre-existing is disturbed |
 | `copyField` with `overwrite: true` | **contract** | clobbers whatever the target already holds |
 | `transform` | **contract** by default | it can delete records or overwrite values. Declare `{ phase: "expand" }` for a pure backfill; an expand transform that tries to delete fails the run instead |
-| `retypeField` (widening) | expand | value-preserving by the type lattice |
+| `retypeField` (widening) | expand | value-preserving by the type lattice (below); a SQL column changes its type with it |
 | `addIndex` | expand | …unless `unique` |
 | `addIndex` with `portable` | expand, and its fill again as **contract** | also adds the fields the index keeps (`addField`) and computes them for the stored records (`fillIndex`); the second pass corrects what older builds wrote meanwhile. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) |
 | `fillIndex` | expand, and again as **contract** | computes what a `portable` index keeps for the records whose copy isn't their value's. Only needed after `sql()` rewrote an indexed field |
@@ -213,6 +213,10 @@ Withheld by the version gate (1):
 - A `transform` rewrites records in place. It may not change a record's `uuid`; a `uuid` it leaves out
   is kept. Changes are found by diffing each record, so a field missing from `fields` is still written.
   It sees every physical column, including ones the model no longer declares.
+- Models may be defined before the migration runs or after it. Defined first, a renamed field's new column is there
+  already: the values move into it and the old column is dropped, so a field added under the old name gets a
+  column of its own type. An `addField` whose column is there with values of another type fails, naming it:
+  rename or drop what the other field left first. (One that holds nothing is replaced.)
 - A unique `addIndex` over data that already has duplicates fails the run with `UniqueConstraintError`
   on every store. A key with a null or absent part isn't enforced, as in SQL. Once built, the index
   holds for the rest of the run.
@@ -241,6 +245,11 @@ Withheld by the version gate (1):
   its text), and nothing converts them. A value outside its field's stored form (`31.1` in an integer
   field, `"8"` in a number field) fails the run (`TRANSFORM_VALUE_INVALID`) rather than being left to
   each store: MySQL would round it, Postgres refuse it, the in-memory store keep it.
+- What a type may widen to: `integer` to `bigint`, `float`, `text`, `json`, `scalar`, or a `decimal(p,s)` with 16
+  digits before the point; `bigint` to `text`, or a decimal with 19; `decimal(p,s)` to a decimal with as many
+  digits on both sides of the point, or `text`; `vector(n)` to `text`; `float`, `boolean` and `date` to `text`, `json`
+  or `scalar`; `text` and `array` to `json` or `scalar`. On SQLite, a unique index over the records where a
+  field compares with a number has to be dropped before the field becomes a decimal, and declared anew after.
 - An unrecognised operation kind classifies as contract.
 
 ## Per-backend support
@@ -259,7 +268,13 @@ out a field's type from the model and the steps still to come, later migrations'
 skipped a release runs several migrations at once, and each sees the fields as it would have in a run of
 its own. A field nothing declares (one a later `dropField` removes) has no known type: when copying from
 it, pass `m.copyField(model, from, to, type, { fromType })`, or an `array`, `json` or `scalar` value
-arrives as its JSON text.
+arrives as its JSON text, and on SQLite a `decimal` as the digits it is kept as.
+
+A SQL column that holds less than its field is reported when the model is defined (a `ProvisionWarning`, through
+`onProvisionError`): `price` declared `decimal(16,4)` over a `numeric(12,2)` would have every amount rounded to two
+places. That is so between `define()` and the migration that retypes the field, and after a retype by a
+release before 3.0.0, which left some columns as they were; the warning names the step that changes it.
+Provisioning itself only adds columns. A column of another kind than numbers, or as wide, is never reported.
 
 ## Client and server
 
@@ -324,8 +339,8 @@ each of 64 attempts fails the run, with nothing of its page written. Resume that
 [interrupted run](#interrupted-runs) (on Mongo, a `transform` takes `interruptedPage: "reapply"`).
 
 Nothing is lost, but a writer may have to wait. On Postgres a phase is one transaction, so a record it has rewritten
-is free again only when it commits. So is the whole table where the phase changes the table itself, or the model
-has a unique index.
+is free again only when it commits. So is the whole table where the phase changes the table itself: adds or alters
+a column, or builds an index.
 
 A record the pass is past is written as the application writes it: what an older build stores there in the old
 form isn't transformed. A rename's window and `portable` indexes have a second pass for that, in the contract half.
@@ -338,6 +353,8 @@ the type the step asks for; one of another type fails whichever came second.
 - **Postgres**: each phase's operations and journal rows commit in one transaction, DDL included.
 - **MySQL** commits implicitly on DDL, so a phase is journalled page by page and its DDL is safe to
   re-run. A native op's data changes commit with the journal marker, so a retry never repeats them.
+- A commit whose answer is lost with the connection (`resilience` runs the transaction again) is looked up in the
+  journal first, on both: what it holds as done isn't done twice.
 - **Other stores**: a record pass keeps a resume marker and continues from its last persisted page, so
   a non-idempotent `transform` (`price * 100`) is not applied twice. On MySQL, SQLite, D1, IndexedDB and
   in memory the page and its marker persist together and a resume is exact.
@@ -398,8 +415,10 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     every read.
 12. **Older builds writing a retyped field during a window.** A widening `retypeField` runs at the
     expand, while older builds still write the old type: SQL converts it, a document store keeps it as
-    written, and text written into a field retyped to `json` is stored as raw text. Retype after every
-    older build is gone, or add a new field of the new type behind a rename window.
+    written (as it keeps what a newer build wrote in the new type before the migration ran), and text
+    written into a field retyped to `json` is stored as raw text. An older build reads
+    a wider decimal column, but one of a release before 3.0.0 fails on the digits it doesn't expect. Retype
+    after every older build is gone, or add a new field of the new type behind a rename window.
 13. **Renaming an indexed field.** On SQLite, IndexedDB and Mongo an index stays on the old field path
     (on SQL it follows the column). Drop the index before the rename and add it on the new name after. What
     a `portable` index kept of the old field stays under the old name: drop it too
@@ -424,6 +443,7 @@ target is refused when:
 - it declares no `down`, or is no longer declared at all;
 - its window is still open (the `down` would overwrite the authoritative legacy values), or its contract was
   given up (`settleContracts`), so the steps `down` undoes never ran;
-- what it ran destroyed data `down` can't restore: a bare drop (a rename is fine).
+- what it ran destroyed data `down` can't restore: a bare drop (a rename is fine);
+- its `down` narrows a type (a `retypeField` back): the old type may not hold what has been written since.
 
 Prefer rolling forward in production. `down` is most useful in development.

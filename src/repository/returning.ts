@@ -14,6 +14,7 @@ import { isMultiPatching } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
+import { copyStored } from "../core/copy.ts";
 import { sameValue } from "./patch.ts";
 
 /** How many times a contended compare-and-set is tried before giving up (`PatchContentionError`). */
@@ -51,8 +52,8 @@ export async function patchReturning(
   for (let attempt = 1; attempt <= RETURNING_ATTEMPTS; attempt++) {
     const [row] = await backend.query({ model, where, order: [], paging: { start: 0, end: 1 } }, ctx);
     if (!row) return null;
-    const before = structuredClone(row);
-    const after = compute(structuredClone(row));
+    const before = copyStored(row);
+    const after = compute(copyStored(row));
     const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((name) => name !== "uuid" && !sameValue(before[name], after[name]));
     if (changed.length === 0) return { before, after };
     const guard: ExpressionNode = {

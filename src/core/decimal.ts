@@ -104,13 +104,27 @@ export function decimalKeyOf(value: unknown, precision: number, scale: number): 
   if (isDecimalKey(value)) return value;
   if (typeof value === "string" && KEY.test(`\u0000${value}`)) return `\u0000${value}`;
   const text = typeof value === "object" ? String(value) : typeof value === "number" ? String(value) : String(value);
-  const units = decimalUnits(plainDecimal(text), precision, scale);
+  const plain = plainDecimal(text);
+  let units = decimalUnits(plain, precision, scale);
+  // A column with more fraction digits than the field: a later build has widened it, and this one still reads it.
+  if (typeof units === "string") units = decimalUnits(withoutZeros(plain), precision, scale);
   if (typeof units === "string") throw new TypeError(`Not a decimal(${precision},${scale}): ${text} (${units})`);
   return decimalKey(units, precision, scale);
 }
 
+/** The key of an amount at the scale it is written with, whatever its field's is; null where no `decimal()` holds it. */
+export function ownDecimalKey(text: string): string | null {
+  const plain = plainDecimal(text);
+  const scale = plain.split(".")[1]?.length ?? 0;
+  const units = scale > DECIMAL_MAX_SCALE ? "" : decimalUnits(plain, DECIMAL_MAX_PRECISION, scale);
+  return typeof units === "string" ? null : decimalKey(units, DECIMAL_MAX_PRECISION, scale);
+}
+
+/** Plain decimal digits without the zeros a fraction ends in. */
+const withoutZeros = (text: string): string => (text.includes(".") ? text.replace(/\.?0+$/, "") : text);
+
 /** Text in exponent form (`1.2E+3`, as Decimal128 or a float prints) as plain decimal digits. */
-function plainDecimal(text: string): string {
+export function plainDecimal(text: string): string {
   const match = /^([+-]?)(\d*)(?:\.(\d*))?[eE]([+-]?\d+)$/.exec(text.trim());
   if (!match) return text;
   const [, sign, whole = "", fraction = "", exponentText] = match;

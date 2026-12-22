@@ -1083,7 +1083,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     let rows = await read(where);
     if (seen) for (const [uuid, baseline] of this.baselinesOf(rows.map((row) => String(row.uuid)))) seen.set(uuid, baseline);
     for (let attempt = 1; rows.length > 0; attempt++) {
-      const before = inPlace ? structuredClone(rows) : [];
+      const before = inPlace ? copyStored(rows) : [];
       for (const row of rows) {
         this.applyOps(row, ops);
         this.checkComputed(row, ops);
@@ -1186,13 +1186,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private applyOps(row: JsonObject, ops: Record<string, PatchOp>): void {
     const nested = Object.keys(ops).filter((name) => this.embeddedHead(name));
     if (!nested.length) return applyPatch(row, ops);
-    const before = structuredClone(row);
+    const before = copyStored(row);
     applyPatch(row, Object.fromEntries(Object.entries(ops).filter(([name]) => !nested.includes(name))));
     for (const name of nested) {
       const path = name.split(".");
       const head = path[0]!;
       const value = row[head];
-      const root: JsonObject = typeof value === "object" && value !== null && !Array.isArray(value) ? structuredClone(value) : {};
+      const root: JsonObject = typeof value === "object" && value !== null && !Array.isArray(value) ? copyStored(value) : {};
       let target = root;
       let source: JsonValue | undefined = before[head];
       for (const segment of path.slice(1, -1)) {
@@ -3126,7 +3126,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (held && held.size > 0) {
       const where = parse(plan.where);
       matched = rows.filter((row) => !held.has(String(row.uuid)));
-      for (const record of held.values()) if (record && where.match(record)) matched.push(structuredClone(record));
+      for (const record of held.values()) if (record && where.match(record)) matched.push(copyStored(record));
     }
     return plan.paging.end !== undefined ? matched.slice(0, plan.paging.end) : matched;
   }

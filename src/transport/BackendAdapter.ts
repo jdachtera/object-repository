@@ -15,6 +15,7 @@ import {
 } from "../core/Backend.ts";
 import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
+import { copyStored } from "../core/copy.ts";
 import { and, eq, inList } from "../expressions/builders.ts";
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
@@ -489,7 +490,7 @@ export class BackendAdapter implements TransportAdapter {
       if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it.`);
       const moved: string[] = [];
       for (const row of rows) {
-        const after = structuredClone(row);
+        const after = copyStored(row);
         applyPatch(after, ops);
         const record: JsonObject = this.models ? validateWireRecord(this.lookup, model, after, [], hidden, derived) : after;
         // Built with `Object.fromEntries`, which defines each client-chosen name as an own property: no

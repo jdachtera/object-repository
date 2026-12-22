@@ -37,6 +37,7 @@ import { namedPaths } from "../../expressions/names.ts";
 import { parse } from "../../expressions/parse.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
+import { copyStored } from "../../core/copy.ts";
 
 /** Thrown when a write is denied by the access policy. */
 export class PolicyError extends ObjectRepositoryError {
@@ -235,7 +236,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       const moved: string[] = [];
       for (const row of rows) {
         this.authorizeWrite(model, row, ctx);
-        const after = structuredClone(row);
+        const after = copyStored(row);
         applyPatch(after, ops);
         this.authorizeWrite(model, after, ctx);
         const fields = [...declared, ...Object.keys(row)].filter((name) => name !== "uuid");

@@ -37,7 +37,7 @@ import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
-import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey, ownDecimalKey } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
@@ -191,13 +191,31 @@ export function objectIdIdentity(
   };
 }
 
+/**
+ * The stored key `read` makes of what a document holds in a bigint() or decimal() field. A newer build may have
+ * written the type a migration has yet to give the field: an amount is the key it has at its own scale then, and
+ * text stays text, as in the in-memory store. Refusing them would stop every pass over the model's records.
+ */
+function heldKey(value: unknown, read: (value: unknown) => string | null): unknown {
+  try {
+    return read(value);
+  } catch (error) {
+    if (typeof value === "string") return value;
+    const key = (value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null;
+    if (key === null) throw error;
+    return key;
+  }
+}
+
 /** Map a stored document to an ORM record: extract `uuid` from the key, decode FK ids, drop `_id`. */
 function fromStored(doc: Record<string, unknown>, model: string, identity: MongoIdentity, natives: NativeFields = NO_NATIVES): JsonObject {
   const record: Record<string, unknown> = { ...doc, uuid: identity.decode(doc[identity.field]) };
   // A bigint() field holds a NumberLong (a number where the driver promotes a small one): its stored key.
-  for (const name of natives.bigints) if (record[name] !== undefined && record[name] !== null) record[name] = bigintKeyOf(record[name]);
+  for (const name of natives.bigints) if (record[name] !== undefined && record[name] !== null) record[name] = heldKey(record[name], bigintKeyOf);
   // A decimal() field holds a Decimal128: its stored key, from the amount it prints.
-  for (const [name, { precision, scale }] of natives.decimals) if (record[name] != null) record[name] = decimalKeyOf(record[name], precision, scale);
+  for (const [name, { precision, scale }] of natives.decimals) {
+    if (record[name] != null) record[name] = heldKey(record[name], (value) => decimalKeyOf(value, precision, scale));
+  }
   if (identity.field !== "uuid") delete record[identity.field];
   delete record._id; // BSON internal: the key for _id-identity (already extracted), or Mongo's auto id
   delete record[TTL_FIELD]; // the backend's own copy of the TTL fields' dates
@@ -707,6 +725,14 @@ export class MongoBackend
 
   registeredIndexes(model: string): IndexSpec[] | undefined {
     return this.indexSpecs.get(model);
+  }
+
+  /**
+   * The field types the model is registered with. A migration adds those its step names to them, for a model or a
+   * field this process doesn't declare: a bigint() or decimal() is read and written in the driver's own types.
+   */
+  registeredFields(model: string): FieldSpec[] {
+    return [...(this.fieldTypes.get(model) ?? [])].map(([name, type]) => ({ name, type }));
   }
 
   /**
