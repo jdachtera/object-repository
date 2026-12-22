@@ -72,9 +72,28 @@ const orm = new RepositoryManager({ backend });
 await backend.reconcile(ctx);
 ```
 
-`local` can be any backend: usually `IndexedDBBackend` (persists across reloads), or `InMemoryBackend`
-(ephemeral; re-downloads the log each session). `fieldLevel: true` gives per-field last-write-wins, so
-concurrent edits to different fields of one record both survive. **Set it the same on every client.**
+`local` can be any backend: usually `IndexedDBBackend` or `SQLiteBackend` (persists across reloads), or
+`InMemoryBackend` (ephemeral). `fieldLevel: true` gives per-field last-write-wins, so concurrent edits to
+different fields of one record both survive. **Set it the same on every client.**
+
+Reads are the local store's: filters, sorting, paging and counting run in it, and so do `search(…, { index })`
+and `nearest(…)` where it has a text or vector search of its own. A portable index's word lists and compact
+vectors are kept by each replica for itself and never sent.
+
+`save()` and `remove()` are held until `persist()`, which stamps each write past the version the store holds of
+its record and stores it with its outbox entry in one flush. So an edit always beats the version it was made
+from, whatever another device's clock wrote there, and what isn't persisted neither lands nor replicates. A
+`reconcile()` first persists what was saved before it was called.
+
+**`create()`** never overwrites, here as on any store: a uuid that is taken is refused, or left alone with
+`onConflict: "ignore"`, and a removed record's uuid is free. A device can't know of a record it hasn't pulled,
+though. When two devices create one uuid (the settings an application seeds on every device), the first of the
+two creates stands and any edit of the record beats both, in whichever order they are pushed. In based mode the
+second device hears of it through `onConflict`, except for an `onConflict: "ignore"` create nobody edited since,
+which gives way.
+
+**A removal and an edit made at the same time**: the later one counts. An edit that is later than a removal it
+didn't know of brings the record back, on every device, with all the fields it had.
 
 ## No overwritten edits (based mode)
 
@@ -112,7 +131,7 @@ People keep editing while a sync runs:
 - An edit made while a pull is stored keeps the version it was made from.
 - A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
   never gets a conflict with its own edit for that.
-- `reconcile()` calls run one after another. `onConflict` may call it.
+- `onConflict` may call `reconcile()`.
 
 A compare-and-set target also offers:
 
@@ -165,24 +184,41 @@ through the same instance by itself. On Cloudflare, see
   remembers the numbers below it it hasn't seen and asks for them again until they turn up, or for
   `gapTimeoutMs` (default 60 s), so no change is skipped. Two processes may both accept a push of the
   same record; every client still ends on the higher version.
-- **Compaction.** `target.compact()` removes the changes a later whole-record change of the same record
-  makes obsolete, and keeps each record's latest change (a removal's tombstone too) and field-level
-  changes. Run it from a scheduled job; pulls and pushes can go on meanwhile.
+- **Compaction.** `target.compact()` removes the changes later ones of the same record make obsolete: those
+  before a whole-record change or a removal that stands, and a field-level change each field of which later ones
+  hold as new or newer. What a record comes to is kept, a removal too. Run it from a scheduled job; pulls and
+  pushes can go on meanwhile.
+- **Old removals.** `target.compact({ keepRemovalsMs: 90 * 86_400_000 })` also drops removals older than that.
+  A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
+  beginning and then drops the records it holds that the server no longer has. Edits it hasn't pushed stay and
+  are pushed; one of a record removed that long ago brings the record back. Clients up to 3.0.0-rc.9 don't know
+  of starting over and keep their copies, so set it once those are gone.
+- **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
+  whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
+  the large field in a model of its own.
 - **Reconcile is client-driven or notified.** Call `reconcile()` yourself, or `watch()` it on the
   server's notices. A notice carries no data: what it says is only that a pull would return something.
+  Calls run one after another. The first of a session pulls the log from the beginning.
+- **The handshake** names the optional parts of the protocol each end understands (`features`, now `reset`).
+  Names the other end doesn't know are ignored, so either end can be updated first.
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,
   so a client can't take over another's record by pushing under its uuid. A pushed record without its
-  hidden fields keeps their stored values; one that sets them is refused. A record that stops matching
-  the read filter (its owner changed) stays on the clients that already had it.
+  hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
+  are dropped in both directions. A record that stops matching the read filter (its owner changed) stays
+  on the clients that already had it.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
-  keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes;
-  `SyncBackend` pushes its outbox 500 at a time.
+  keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
+  servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at
+  a time, and less once a server answers that it was too much (`TOO_MANY_CHANGES`, `PAYLOAD_TOO_LARGE`, a
+  proxy's 413) or connections keep breaking on it. A record too large by itself stays in the outbox while the
+  others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.
 - **Refusals are per change.** A change the policy or the model refuses comes back in the push
   result's `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
-  its copy if the server has none it may see), and calls `onRejected`. A change refused only for its
+  its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
+  then go on their own (not in based mode, which pushes one change per record). A change refused only for its
   stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions

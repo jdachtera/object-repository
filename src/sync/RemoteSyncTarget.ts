@@ -6,6 +6,7 @@ import { SyncSchemaError } from "./SyncBackend.ts";
 import type {
   SyncChange,
   SyncCursor,
+  SyncHandshake,
   SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
@@ -30,8 +31,7 @@ export class RemoteSyncTarget implements SyncTarget {
   constructor(private readonly transport: Transport) {}
 
   async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
-    const params = options?.limit !== undefined ? { cursor, limit: options.limit } : { cursor };
-    return expect(await this.send({ method: "pull", params }, ctx), "Sync pull failed.") as SyncPullResult;
+    return expect(await this.send({ method: "pull", params: { cursor, ...options } }, ctx), "Sync pull failed.") as SyncPullResult;
   }
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
@@ -43,12 +43,17 @@ export class RemoteSyncTarget implements SyncTarget {
    * refusal (an authorization error, a gateway's 401) is an error, not a pass: failing open here would
    * be remembered for the session.
    */
-  async handshake(client: SchemaAdvertisement, ctx: Context): Promise<SchemaCompatibility> {
-    this.advertisement = { ...client };
+  async handshake(client: SyncHandshake, ctx: Context): Promise<SchemaCompatibility & { features?: readonly string[] }> {
+    const { features: _features, ...advertisement } = client;
+    this.advertisement = advertisement;
     const response = await this.transport.request({ method: "handshake", params: { ...client } }, ctx);
     if (response.ok) {
-      const basis = (response.result as { basis?: unknown } | null)?.basis;
-      return { compatible: true, basis: basis === "fingerprint" || basis === "unchecked" ? basis : "version" };
+      const { basis, features } = (response.result ?? {}) as { basis?: unknown; features?: unknown };
+      return {
+        compatible: true,
+        basis: basis === "fingerprint" || basis === "unchecked" ? basis : "version",
+        features: Array.isArray(features) ? features.map(String) : []
+      };
     }
     const code = response.error?.code;
     if (isSchemaRefusal(code)) return { compatible: false, code, message: response.error?.message ?? code };

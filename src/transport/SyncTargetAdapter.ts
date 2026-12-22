@@ -2,6 +2,7 @@ import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { TransportAdapter, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
+import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { hlcPhysicalTime } from "../sync/hlc.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
@@ -9,6 +10,7 @@ import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
 import { validateWireRecord } from "./validateWrite.ts";
+import { isDerivedName } from "../repository/derived.ts";
 
 /**
  * How a `SyncTargetAdapter` serves a sync target: it scopes what each client pulls and pushes,
@@ -178,12 +180,13 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       switch (request.method) {
         case "pull": {
-          const { cursor, limit } = (request.params ?? {}) as { cursor?: SyncCursor | null; limit?: unknown };
+          const { cursor, limit, holds } = (request.params ?? {}) as { cursor?: SyncCursor | null; limit?: unknown; holds?: unknown };
           if (cursor !== undefined && cursor !== null && typeof cursor !== "string") return fail("INVALID_REQUEST", "A cursor must be a string.");
           // At least 1: a target reads a limit of 0 as "no limit".
           const asked = typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : undefined;
           const cap = this.maxChanges === undefined ? asked : Math.min(asked ?? this.maxChanges, this.maxChanges);
-          const result = await this.target.pull(cursor ?? null, ctx, cap === undefined ? undefined : { limit: cap });
+          const options = { ...(cap === undefined ? {} : { limit: cap }), ...(typeof holds === "string" ? { holds } : {}) };
+          const result = await this.target.pull(cursor ?? null, ctx, options);
           return { ok: true, result: this.scopePull(result, ctx) };
         }
         case "push": {
@@ -208,7 +211,8 @@ export class SyncTargetAdapter implements TransportAdapter {
           const server = this.advertisement();
           const verdict = checkSchemaCompatibility(client, server);
           if (!verdict.compatible) return { ok: false, error: { code: verdict.code, message: verdict.message } };
-          return { ok: true, result: { ...verdict, server } };
+          // What the client's own list names is for a later version to use: a name this one doesn't know means nothing here.
+          return { ok: true, result: { ...verdict, server, features: SYNC_FEATURES } };
         }
         default:
           return fail("UNSUPPORTED_METHOD", `SyncTargetAdapter handles pull/push/handshake, not "${request.method}".`);
@@ -246,19 +250,15 @@ export class SyncTargetAdapter implements TransportAdapter {
     if (!this.modelAllowed(change.model)) return null;
     if (change.kind === "removed" || !change.record) return change;
     if (!this.visible(change.model, change.record, ctx)) return null;
+    // Without the fields hidden from it, nor those a store keeps for itself: a portable index's words of a
+    // hidden field would tell it, and a replica computes its own.
     const hidden = this.hidden(change.model, ctx);
-    if (!hidden) return change;
-    const record: JsonObject = {};
-    for (const [key, value] of Object.entries(change.record)) if (!hidden.has(key)) record[key] = value;
+    const shown = <T>(fields: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(fields).filter(([key]) => !hidden?.has(key) && !isDerivedName(key)));
+    const record = shown(change.record);
     const stamps = record[FIELD_VERSIONS_FIELD];
-    if (isVersionMap(stamps)) {
-      record[FIELD_VERSIONS_FIELD] = Object.fromEntries(Object.entries(stamps).filter(([key]) => !hidden.has(key)));
-    }
-    const scoped: SyncChange = { ...change, record };
-    if (change.fieldVersions) {
-      scoped.fieldVersions = Object.fromEntries(Object.entries(change.fieldVersions).filter(([key]) => !hidden.has(key)));
-    }
-    return scoped;
+    if (isVersionMap(stamps)) record[FIELD_VERSIONS_FIELD] = shown(stamps);
+    return { ...change, record, ...(change.fieldVersions ? { fieldVersions: shown(change.fieldVersions) } : {}) };
   }
 
   private scopePull(result: SyncPullResult, ctx: Context): SyncPullResult {
@@ -339,11 +339,13 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
+      const fieldVersions = change.fieldVersions && withoutOwn(change.fieldVersions);
       const hidden = this.hidden(model, ctx);
       const checkRecord = (sent: unknown, missing: string): JsonObject => {
         if (typeof sent !== "object" || sent === null || Array.isArray(sent)) throw new ValidationError([{ message: missing }]);
         // The sync layer's own bookkeeping rides in the record; the rest is the model's data.
-        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = sent as JsonObject;
+        const own = withoutOwn(sent as JsonObject);
+        const { [VERSION_FIELD]: _stamp, [FIELD_VERSIONS_FIELD]: _versions, [TOMBSTONE_FIELD]: _tombstone, ...data } = own;
         const checked = this.models ? validateWireRecord((name) => this.models!.repository(name)?.properties, model, data, [], hidden ?? undefined) : { ...data };
         if (checked.uuid !== undefined && checked.uuid !== null && checked.uuid !== "" && checked.uuid !== uuid) {
           throw new ValidationError([{ message: "A change's record must carry the change's uuid." }]);
@@ -364,9 +366,9 @@ export class SyncTargetAdapter implements TransportAdapter {
         // carries, so a stamp of the client's own choosing would outrank later changes there.
         record.uuid = uuid;
         record[VERSION_FIELD] = change.version;
-        if (change.fieldVersions !== undefined) record[FIELD_VERSIONS_FIELD] = { ...change.fieldVersions };
+        if (fieldVersions) record[FIELD_VERSIONS_FIELD] = fieldVersions;
       }
-      if (hidden && change.fieldVersions && Object.keys(change.fieldVersions).some((key) => hidden.has(key))) {
+      if (hidden && fieldVersions && Object.keys(fieldVersions).some((key) => hidden.has(key))) {
         throw new PolicyError(`Write to a hidden field of "${model}" denied for the current context.`);
       }
       if (this.policy) {
@@ -388,7 +390,12 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       // A removal's record is only its tombstone: built here, so a client can't slip data in with it.
       const tombstone: JsonObject = { uuid, [VERSION_FIELD]: change.version, [TOMBSTONE_FIELD]: true };
-      return { ...change, record: kind === "saved" ? record : tombstone, ...(baseRecord !== undefined ? { baseRecord } : {}) };
+      return {
+        ...change,
+        record: kind === "saved" ? record : tombstone,
+        ...(fieldVersions ? { fieldVersions } : {}),
+        ...(baseRecord !== undefined ? { baseRecord } : {})
+      };
     }
   }
 
@@ -415,6 +422,11 @@ class VersionAheadError extends ValidationError {
 function positive(name: string, value: number): number | undefined {
   if (!(value > 0)) throw new Error(`SyncTargetAdapter: ${name} must be a positive number (or Infinity).`);
   return value === Infinity ? undefined : Math.floor(value);
+}
+
+/** `fields` without those the library keeps for itself (`__…`): each store its own, whatever a client sends. */
+function withoutOwn<T>(fields: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(fields).filter(([key]) => !isDerivedName(key)));
 }
 
 function isVersionMap(value: unknown): value is Record<string, string> {

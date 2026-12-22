@@ -27,8 +27,11 @@ export interface SyncTarget<_T = JsonObject> {
    * present, `SyncBackend.reconcile` calls it once per session. Without it a client months out of date
    * silently pulls records in a shape it cannot interpret and pushes records the server no longer
    * understands, which is the failure mode this exists to turn into a clear error.
+   *
+   * Both ends also name the optional parts of the protocol they understand (`SyncHandshake.features`), so
+   * each can use what the other does. A server from before features (3.0.0-rc.9) answers none.
    */
-  handshake?(client: SchemaAdvertisement, ctx: Context): Promise<SchemaCompatibility>;
+  handshake?(client: SyncHandshake, ctx: Context): Promise<SchemaCompatibility & { features?: readonly string[] }>;
 
   /**
    * The change that currently stands for a record (the highest version), or `null`. Optional; a
@@ -49,9 +52,27 @@ export interface SyncTarget<_T = JsonObject> {
 /** Called with the changes a target accepted, or an empty list when it can't say which. */
 export type SyncChangesListener = (changes: readonly SyncChange[]) => void;
 
+/** What a sync client says of itself in the handshake. */
+export interface SyncHandshake extends SchemaAdvertisement {
+  /** The optional parts of the protocol it understands (`SYNC_FEATURES`); a name the other end doesn't know is ignored. */
+  features?: readonly string[];
+}
+
+/**
+ * The optional parts of the sync protocol this build understands, as it lists them in the handshake:
+ * - `reset`: a pull may answer "start over" (`SyncPullResult.reset`).
+ */
+export const SYNC_FEATURES: readonly string[] = ["reset"];
+
 export interface SyncPullOptions {
   /** The most changes to return; the rest follow on the next pull (`SyncPullResult.hasMore`). */
   limit?: number;
+  /**
+   * With a pull from the beginning (`cursor` null): how far the client had pulled before, as the cursor its
+   * last complete pull ended at, or `""` where it doesn't know. The records it holds may since have been
+   * removed, and a target that no longer has all of those removals answers `reset`.
+   */
+  holds?: SyncCursor;
 }
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */
@@ -95,6 +116,14 @@ export interface SyncPullResult {
   cursor: SyncCursor;
   /** More changes follow the returned cursor (the pull was cut at `SyncPullOptions.limit`). */
   hasMore?: boolean;
+  /**
+   * "Start over": the target no longer has every removal since the asked cursor (or since what the client
+   * `holds`), so its changes alone don't bring the client up to date. The client pulls from the beginning,
+   * and what it then holds that no change named is gone, except its own edits it hasn't pushed. The answer
+   * is otherwise an ordinary one, for clients that don't know of this (3.0.0-rc.9 and before): they keep
+   * records removed that long ago.
+   */
+  reset?: boolean;
 }
 
 export interface SyncPushResult {
