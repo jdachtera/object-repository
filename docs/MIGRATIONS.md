@@ -110,14 +110,48 @@ whole, in order (so SQL keeps its `RENAME COLUMN`), and is reported under both `
 The journal records what the contract half still owes. If the migration is removed from the array,
 its debt is still reported (`orphaned: true`) and released by `applyContracts`. A debt that runs a
 `transform` is refused (`UNRECOVERABLE_CONTRACT`) until the migration is restored, since its code went
-with it.
+with it, or the debt given up (`settleContracts`, below).
+
+### A later migration waits for the contract it builds on
+
+A withheld contract runs after everything shipped in the meantime. Where that would change what comes of
+it, the later migration is refused (`PHASE_REORDER`) until the contract is released: it adds a field again
+that an earlier one still has to drop, say, or retypes a field that a withheld `transform` rewrites. Then
+either
+
+- **release the earlier contract**: a run with `applyContracts: true` and a `minSupportedSchemaVersion` of
+  at least its version. The same run goes on to the later migration. Or
+- **give it up**, if its steps are no longer wanted:
+  `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` records what an earlier run left owed as
+  done and runs none of it. The field keeps its old values. What is still wanted of the contract goes into
+  a new migration.
+
+Indexes, new fields, a copy out of a field that is still to be dropped, and a `transform` of other fields
+don't wait. A `transform` counts for the fields it lists, so list every field it reads or writes. (A retype,
+or an ungated drop or rename, waits for any `transform` owed on its model.)
+
+Up to 3.0.0-rc.9 this wasn't refused, so a store may have run the later migration while the contract was
+still owed. Releasing that contract would delete or misread what has been written since, and is refused
+(`CONTRACT_OVERTAKEN`; `plan()` warns of it before you release anything). Give it up as above.
+
+A field can also come back without a migration, by being declared again. The runner can't tell that from a
+property nobody has removed yet, and the release drops it: `plan()` warns (`SCHEMA_STILL_DECLARED`).
+
+**New stores and skipped releases.** A store that is new to the migrations gets the whole history in one
+run. If it is empty (no run has completed on it and no model has a record), a history that would be
+refused like this runs whole and in order, contracts included. One that holds records needs the release
+asked for, once no older build uses it:
+`migrate(migrations, { applyContracts: true, minSupportedSchemaVersion: 7 })`. So does the database a
+client keeps for itself, if the client may have been away while a contract was released.
 
 ### Every refusal comes first
 
 An edited migration (`CHECKSUM_DRIFT`), a narrowing retype, an invalid or regressed version, an
-inconsistent journal, an unrecoverable debt and a portable or vector index over a field nobody declares
-(`SCHEMA_UNKNOWN`) are all checked before any operation touches the store, so a refused run changes
-nothing. `plan()` runs the same checks and lists them under `blockers`. An index that is malformed (no
+inconsistent journal, an unrecoverable debt, a step on what an earlier contract still owes
+(`PHASE_REORDER`), the release of a contract that has been overtaken (`CONTRACT_OVERTAKEN`) and a portable
+or vector index over a field nobody declares (`SCHEMA_UNKNOWN`) are all checked before any operation
+touches the store, so a refused run changes nothing. `plan()` runs the same checks and lists them under
+`blockers`. An index that is malformed (no
 fields, a vector index without `dimensions`) throws as early, from `migrate()` and `plan()` alike.
 
 ## Seeing what a deploy will do
@@ -190,7 +224,8 @@ Withheld by the version gate (1):
 - In a versioned migration, contract steps run after the expand steps written after them. A contract
   followed by an expand on the same field (drop then add of the same name, rename then retype of
   either half, anything withheld on a model before a `transform` of it) is refused (`PHASE_REORDER`).
-  Reorder the steps or split the migration.
+  Reorder the steps, or put the later one into a migration of its own and
+  [release the first before deploying it](#a-later-migration-waits-for-the-contract-it-builds-on).
 - An index's fields are given by name (`fields: ["email"]`) or as `{ path, descending }`, as in `define()`.
 - Whatever rewrites a field a `portable` index covers leaves the index's copies right: a pass over the
   records writes them with the field, and where the store ran the step itself (an `UPDATE`, a renamed
@@ -361,7 +396,8 @@ order. If any target can't be reverted safely, the whole rollback is refused bef
 target is refused when:
 
 - it declares no `down`, or is no longer declared at all;
-- its window is still open (the `down` would overwrite the authoritative legacy values);
+- its window is still open (the `down` would overwrite the authoritative legacy values), or its contract was
+  given up (`settleContracts`), so the steps `down` undoes never ran;
 - what it ran destroyed data `down` can't restore: a bare drop (a rename is fine).
 
 Prefer rolling forward in production. `down` is most useful in development.

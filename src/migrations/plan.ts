@@ -10,11 +10,13 @@ import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { BackendJournal, indexRows, rowId } from "./journal.ts";
 import { evaluateMigrations } from "./evaluate.ts";
 import { isColumnar } from "./execute.ts";
-import { assertUniqueNames, checkVersions, type RunnerOptions } from "./run.ts";
+import { assertUniqueNames, checkVersions, evaluateOptions, type RunnerOptions } from "./run.ts";
+import type { Layouts } from "./ops.ts";
 import type {
   DeferredContract,
   Migration,
   MigrationBlocker,
+  MigrationOp,
   MigrationPlan,
   MigrationWarning,
   PlanStep
@@ -36,13 +38,22 @@ export async function planMigrations(
 
   // The very evaluation a run performs, so a clean plan is a run that won't be refused.
   const release = options.applyContracts ?? false;
-  const evaluation = await evaluateMigrations(migrations, indexRows(rows), minSupported, release, options.models, isColumnar(backend));
+  const evaluation = await evaluateMigrations(
+    migrations,
+    indexRows(rows),
+    minSupported,
+    release,
+    options.models,
+    isColumnar(backend),
+    evaluateOptions(backend, stored, { ...options, ctx })
+  );
   const blockers: MigrationBlocker[] = [...evaluation.blockers];
   if (versions.error) blockers.unshift({ code: versions.code!, message: versions.error.message });
 
   const steps: PlanStep[] = [];
   const deferred: DeferredContract[] = [];
   const releasable: DeferredContract[] = [];
+  const settled: DeferredContract[] = [];
   const warnings: MigrationWarning[] = [];
 
   for (const decision of evaluation.decisions) {
@@ -60,6 +71,10 @@ export async function planMigrations(
       });
     }
 
+    if (decision.contract === "settled") {
+      settled.push(decision.outstanding!);
+      continue; // none of it runs
+    }
     for (const op of decision.owed) {
       steps.push({
         migration: name,
@@ -73,6 +88,20 @@ export async function planMigrations(
 
     if (decision.contract === "deferred") deferred.push(decision.outstanding!);
     if (decision.contract === "releasable" || decision.contract === "run") releasable.push(decision.outstanding!);
+
+    // (One about to run is a blocker.)
+    if (decision.overtaken && decision.contract !== "run") {
+      warnings.push({ code: "CONTRACT_OVERTAKEN", migration: name, message: decision.overtaken });
+    }
+
+    for (const op of decision.owed) {
+      if (decision.overtaken || !stillDeclared(op, options.models ?? {}, decision.later.contract)) continue;
+      warnings.push({
+        code: "SCHEMA_STILL_DECLARED",
+        migration: name,
+        message: `"${name}" owes "${describeOp(op)}", which this build still declares: the release deletes what the application keeps there. If it is in use again, pass settleContracts: ${JSON.stringify([name])}; if not, take it out of the model.`
+      });
+    }
 
     if (decision.contract === "deferred" && !decision.expand) {
       warnings.push({
@@ -105,9 +134,23 @@ export async function planMigrations(
     steps,
     deferred,
     releasable,
+    ...(settled.length ? { settled } : {}),
     warnings,
     blockers
   };
+}
+
+/**
+ * Whether an owed drop is of something the application's models declare, and no migration to run after it adds
+ * again. A field can come back by being declared, without a step the runner could tell it by. (The legacy
+ * field of a window is declared until its release.)
+ */
+function stillDeclared(op: MigrationOp, models: Layouts, later: readonly MigrationOp[]): boolean {
+  if (op.kind === "dropModel") return models[op.model] !== undefined && !later.some((next) => next.kind === "createModel" && next.model === op.model);
+  if (op.kind !== "dropField" || op.closes || !models[op.model]?.fields.some((field) => field.name === op.field)) return false;
+  return !later.some(
+    (next) => (next.kind === "addField" && next.model === op.model && next.field === op.field) || (next.kind === "renameField" && next.model === op.model && next.to === op.field)
+  );
 }
 
 /**
@@ -154,6 +197,11 @@ export function formatPlan(plan: MigrationPlan): string {
       lines.push(`  ${item.migration}:`);
       for (const op of item.ops) lines.push(`      ${describeOp(op)}`);
     }
+  }
+
+  if (plan.settled) {
+    lines.push("", `Given up, to be recorded as done without running (${plan.settled.length}):`);
+    for (const item of plan.settled) lines.push(`  ${item.reason}`);
   }
 
   for (const warning of plan.warnings) lines.push("", `warning [${warning.code}] ${warning.message}`);

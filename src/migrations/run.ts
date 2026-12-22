@@ -12,7 +12,7 @@
  */
 import { withDerivedFields } from "../repository/derived.ts";
 import type { Backend, FieldSpec, IndexSpec, TransactionalBackend } from "../core/Backend.ts";
-import { isMigrationLowering, isMigrationObserving, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
+import { isMigrationLowering, isMigrationObserving, isModelProbing, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
@@ -30,6 +30,7 @@ import {
   type SchemaState
 } from "./journal.ts";
 import { downOps, withFills } from "./ops.ts";
+import { everything, pageByUuid } from "./paging.ts";
 import {
   decodeRollback,
   destroysInWholePass,
@@ -37,6 +38,8 @@ import {
   encodeResume,
   encodeRollback,
   evaluateMigrations,
+  SETTLED,
+  type EvaluateOptions,
   type MigrationDecision,
   type ResumePoint
 } from "./evaluate.ts";
@@ -182,10 +185,11 @@ async function applyAll(
     state.minSupportedSchemaVersion,
     options.applyContracts ?? false,
     options.models,
-    isColumnar(backend)
+    isColumnar(backend),
+    evaluateOptions(backend, state.stored, options)
   );
   if (blockers.length) throw new MigrationBlockedError(blockers);
-  for (const index of uniqueIndexesOf(decisions.flatMap(({ owed }) => owed))) options.withheld.add(index);
+  for (const index of uniqueIndexesOf(decisions.flatMap(({ owed, contract }) => (contract === "settled" ? [] : owed)))) options.withheld.add(index);
 
   const report: MigrationReport = {
     applied: [],
@@ -254,6 +258,11 @@ async function applyAll(
         report.contracted.push(migration.name);
         if (!report.applied.includes(migration.name)) report.applied.push(migration.name);
         break;
+      case "settled":
+        await options.lease?.renew(true);
+        await journal.write(row(migration, "contract", "applied", [], bodyHash, now(), SETTLED));
+        (report.settled ??= []).push(decision.outstanding!);
+        break;
     }
   }
 
@@ -271,6 +280,26 @@ async function applyAll(
   // Last, so that one that can't be finished holds up no migration, the one that drops its index among them.
   for (const { row: applied, resume, since } of fills) await runFills(backend, applied, resume, since, options);
   return report;
+}
+
+/** What the pre-flight needs of the options and the store: the same for a run and its plan. */
+export function evaluateOptions(backend: Backend, stored: SchemaState | null, options: RunnerOptions): EvaluateOptions {
+  return {
+    settle: options.settleContracts ?? [],
+    ...(stored ? {} : { unused: (models: string[]) => holdsNothing(backend, models, options.ctx ?? SYSTEM_CONTEXT) })
+  };
+}
+
+async function holdsNothing(backend: Backend, models: string[], ctx: Context): Promise<boolean> {
+  for (const model of models) {
+    if (isModelProbing(backend) && !(await backend.hasModel(model))) continue;
+    try {
+      for await (const page of pageByUuid(backend, model, everything(), 1, ctx, null, ["uuid"])) if (page.rows.length) return false;
+    } catch {
+      return false; // a table by that name which isn't the library's: not to be called empty
+    }
+  }
+  return true;
 }
 
 /** Revert the most recently applied migrations that declare a `down`. */
@@ -366,6 +395,10 @@ function rollbackRefusal(
     // Mid-window, the legacy field is the authoritative copy: a `down` reversing the rename would
     // copy the new build's stale mirror over what older builds have been writing.
     return `${name} is mid-window — its contract hasn't run, and the legacy field still holds the authoritative values. Roll forward instead, or release the contract first.`;
+  }
+  if (contract?.cursor === SETTLED) {
+    // For a rename that means the same; and `down` was written to undo steps that never ran.
+    return `${name} had its contract given up (settleContracts), so its \`down\` would undo steps that never ran. Roll forward instead.`;
   }
   // If what ran destroyed data, `down` can restore the schema but not the values: it would hand back
   // an empty column. (A rename's drop is exempt — its values live on under the new name.)
@@ -686,6 +719,7 @@ const remaining = (options: Running, ops: MigrationOp[], index: number): Migrati
 function typesAfter(options: Running, ops: MigrationOp[], index: number, model: string): Map<string, string> {
   const types = new Map((options.models?.[model]?.fields ?? []).map((field) => [field.name, field.type as string]));
   const ahead = remaining(options, ops, index);
+  const inPhase = ops.length - index - 1;
   let created = false;
   for (let at = ahead.length - 1; at >= 0; at--) {
     const op = ahead[at]!;
@@ -701,7 +735,7 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
       if (!types.has(op.to)) types.set(op.to, op.type);
     } else if (op.kind === "addField") {
       types.delete(op.field); // not there yet, or there from before a drop, in a type not known here
-    } else if (op.kind === "dropField" && ops.includes(op)) {
+    } else if (op.kind === "dropField" && at < inPhase) {
       types.delete(op.field); // its type isn't known here
       // (A later phase's drop leaves it: a window's legacy field is declared until its contract runs.)
     } else if (op.kind === "createModel") {

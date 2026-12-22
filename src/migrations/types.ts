@@ -185,6 +185,13 @@ export interface MigrateOptions {
   /** Overrides the manager's declared value, for a migration run with no model definitions loaded. */
   minSupportedSchemaVersion?: number;
   /**
+   * Contracts to give up, by migration name: what an earlier run left owed is recorded as done, and none of
+   * its steps runs, now or later. For one that a later migration has overtaken (`CONTRACT_OVERTAKEN`), or
+   * that is no longer wanted and holds a later one up (`PHASE_REORDER`). What is still wanted of it goes into
+   * a new migration. A name that owes nothing is passed over, so the option can stay in a deploy script.
+   */
+  settleContracts?: readonly string[];
+  /**
    * How to resume a page an earlier run was interrupted writing, when its op is not safe to apply
    * twice and the store couldn't commit the page with its resume marker (see `MigrationInterruptedError`).
    * `"reapply"` runs the page again; `"skip"` treats it as done. Unset, such a resume refuses.
@@ -214,6 +221,8 @@ export interface MigrationReport {
   deferred: DeferredContract[];
   /** Contracts the gate now permits, which `applyContracts` would run. Empty once they have run. */
   releasable: DeferredContract[];
+  /** Contracts given up in this call (`MigrateOptions.settleContracts`), when there were any. */
+  settled?: DeferredContract[];
 }
 
 /** A destructive change the gate is holding back, and exactly why. */
@@ -233,6 +242,7 @@ export interface DeferredContract {
 }
 
 export type MigrationWarningCode =
+  | "CONTRACT_OVERTAKEN"
   | "COMPAT_WINDOW_OPEN"
   | "LEGACY_COLUMN_AUTHORITATIVE"
   | "RAW_SQL_NOT_PORTABLE"
@@ -246,6 +256,7 @@ export type MigrationBlockerCode =
   | "SCHEMA_UNKNOWN"
   | "NARROWING_RETYPE"
   | "PHASE_REORDER"
+  | "CONTRACT_OVERTAKEN"
   | "INVALID_SCHEMA_VERSION"
   | "JOURNAL_INCONSISTENT"
   | "UNRECOVERABLE_CONTRACT"
@@ -284,6 +295,8 @@ export interface MigrationPlan {
   deferred: DeferredContract[];
   /** What `applyContracts: true` would destroy right now. */
   releasable: DeferredContract[];
+  /** What `settleContracts` would give up, when it names a contract that is owed. */
+  settled?: DeferredContract[];
   warnings: MigrationWarning[];
   blockers: MigrationBlocker[];
 }

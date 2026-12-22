@@ -12,6 +12,8 @@ import { array, bigint, decimal, float, integer, text } from "../properties/fact
 import type { PropertyMap } from "../properties/infer.js";
 import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
+import { MigrationBlockedError } from "./errors.js";
+import { BackendJournal } from "./journal.js";
 import type { Migration, MigrationBuilder } from "./types.js";
 
 const engines = useEngines("sv_");
@@ -371,4 +373,147 @@ describe("a unique index the gate withholds", () => {
     expect(await write(backend, props, at(3, 3), { uuid: "h", email: "z@x", n: 0 }, [UNIQUE])).not.toBe("ok");
     return read(backend, props);
   });
+});
+
+describe("a contract still owed when a migration on the same field arrives", () => {
+  interface Pair {
+    label: string;
+    before: PropertyMap;
+    first: Migration;
+    /** What the first build declares beside, while its contract waits. */
+    between: PropertyMap;
+    second: Migration;
+    after: PropertyMap;
+    old: JsonObject;
+    /** A record the build that brought the second writes. */
+    own: JsonObject;
+    /** The old record once both have run, in order. */
+    want: Record<string, unknown>;
+    /** ... and where the second had run already and the first's contract was given up. */
+    settled: Record<string, unknown>;
+  }
+  const pairs: Pair[] = [
+    {
+      label: "a drop, then the name added again",
+      before: { name: text(), nick: text() },
+      first: { name: "0001_drop_nick", schemaVersion: 2, up: (m) => m.dropField(MODEL, "nick") },
+      between: { name: text() },
+      second: { name: "0002_nick", schemaVersion: 3, up: (m) => m.addField(MODEL, "nick", "text") },
+      after: { name: text(), nick: text() },
+      old: { uuid: "a", name: "Ann", nick: "old" },
+      own: { uuid: "b", name: "Bo", nick: "new" },
+      want: { uuid: "a", name: "Ann" },
+      settled: { uuid: "a", name: "Ann", nick: "old" }
+    },
+    {
+      label: "a transform, then its field retyped",
+      before: { price: integer() },
+      first: {
+        name: "0001_cents",
+        schemaVersion: 2,
+        transforms: { cents: (row) => (typeof row.price === "number" ? { ...row, price: row.price * 100 } : row) },
+        up: (m) => m.transform(MODEL, "cents", ["price"])
+      },
+      between: { price: integer() },
+      second: { name: "0002_type", schemaVersion: 3, up: (m) => m.retypeField(MODEL, "price", "integer", "text") },
+      after: { price: text() },
+      old: { uuid: "a", price: 5 },
+      own: { uuid: "b", price: "700" },
+      want: { uuid: "a", price: "500" },
+      settled: { uuid: "a", price: "5" }
+    },
+    {
+      label: "a rename, then the old name used for something else",
+      before: { name: text() },
+      first: { name: "0001_full_name", schemaVersion: 2, up: (m) => m.renameField(MODEL, "name", "fullName", "text") },
+      between: { fullName: text() },
+      second: { name: "0002_name", schemaVersion: 3, up: (m) => m.addField(MODEL, "name", "text", { fill: "none" }) },
+      after: { fullName: text(), name: text() },
+      old: { uuid: "a", name: "Ann" },
+      own: { uuid: "b", fullName: "Bo", name: "bee" },
+      want: { uuid: "a", fullName: "Ann", name: "none" },
+      settled: { uuid: "a", fullName: "Ann", name: "Ann" }
+    }
+  ];
+  const codes = (list: Array<{ code: string; migration?: string }>) => list.map(({ code, migration }) => `${code} ${migration}`);
+  const blockers = async (run: Promise<unknown>) =>
+    run.then(
+      () => [],
+      (error: unknown) => (error instanceof MigrationBlockedError ? codes(error.blockers) : Promise.reject(error as Error))
+    );
+  const create = (built: Built, record: JsonObject) => built.items.create(structuredClone(record) as Record<string, never>);
+
+  for (const { label, before, first, between, second, after, old, own, want, settled } of pairs) {
+    const both = [first, second];
+    const reorder = [`PHASE_REORDER ${second.name}`];
+    const overtaken = [`CONTRACT_OVERTAKEN ${first.name}`];
+
+    onEveryEngine(engines, `${label}: the second waits for the first's release`, async (backend) => {
+      await seed(backend, before, [old], at(1, 1));
+      // A store that skipped the first's release gets them together: refused before anything runs.
+      const skipped = new RepositoryManager({ backend, schema: at(3, 1) });
+      expect(await blockers(skipped.migrate(both))).toEqual(reorder);
+      expect(await read(backend, before)).toEqual([old]);
+
+      expect((await build(backend, between, at(2, 1)).orm.migrate([first])).deferred).toHaveLength(1);
+      for (const floor of [1, 3]) {
+        const waiting = new RepositoryManager({ backend, schema: at(3, floor) });
+        expect(codes((await waiting.plan(both)).blockers)).toEqual(reorder);
+        expect(await blockers(waiting.migrate(both))).toEqual(reorder);
+      }
+
+      // Released, the second goes ahead: in the same run too.
+      const next = build(backend, after, at(3, 2));
+      expect((await next.orm.plan(both, { applyContracts: true })).blockers).toEqual([]);
+      expect(await next.orm.migrate(both, { applyContracts: true })).toMatchObject({ contracted: [first.name], expanded: [second.name], deferred: [] });
+      await create(next, own);
+      expect(await read(backend, after)).toEqual([want, own]);
+      return read(backend, after);
+    });
+
+    onEveryEngine(engines, `${label}: a first one already overtaken isn't released, and can be given up`, async (backend) => {
+      await seed(backend, before, [old], at(1, 1));
+      await build(backend, between, at(2, 1)).orm.migrate([first]);
+      // What 3.0.0-rc.9 let happen: the second ran while the first's contract was owed.
+      const journal = new BackendJournal(backend, SYSTEM_CONTEXT);
+      const debt = (await journal.load()).find((row) => row.name === first.name && row.phase === "contract")!;
+      await journal.remove(first.name, "contract");
+      const app = build(backend, after, at(3, 1));
+      await app.orm.migrate([second]);
+      await journal.write(debt);
+      await create(app, own);
+
+      // It stops no deploy that leaves it owed, and a plan says so before anyone releases it.
+      const plan = await app.orm.plan(both);
+      expect([codes(plan.blockers), codes(plan.warnings.filter(({ code }) => code !== "COMPAT_WINDOW_OPEN"))]).toEqual([[], overtaken]);
+      expect((await app.orm.migrate(both)).deferred.map((entry) => entry.migration)).toEqual([first.name]);
+
+      const later = build(backend, after, at(3, 3));
+      expect(codes((await later.orm.plan(both, { applyContracts: true })).blockers)).toEqual(overtaken);
+      expect(await blockers(later.orm.migrate(both, { applyContracts: true }))).toEqual(overtaken);
+      // Nor once its migration is gone from the array.
+      expect(await blockers(later.orm.migrate([second], { applyContracts: true }))).toContain(overtaken[0]);
+      expect(await read(backend, after)).toEqual([settled, own]);
+
+      const giveUp = { applyContracts: true, settleContracts: [first.name] };
+      expect(await later.orm.plan(both, giveUp)).toMatchObject({ blockers: [], releasable: [], settled: [{ migration: first.name }] });
+      expect(await later.orm.migrate(both, giveUp)).toMatchObject({ contracted: [], releasable: [], settled: [{ migration: first.name }] });
+      expect(await later.orm.migrate(both, { applyContracts: true })).toMatchObject({ skipped: [first.name, second.name], contracted: [] });
+      expect(await read(backend, after)).toEqual([settled, own]);
+      return read(backend, after);
+    });
+
+    // Every client's store, every test database: the whole history at once, over nothing.
+    onEveryEngine(engines, `${label}: a new store runs both in order`, async (backend) => {
+      const app = build(backend, after, at(3, 1));
+      const plan = await app.orm.plan(both);
+      expect(plan.blockers).toEqual([]);
+      expect(await app.orm.migrate(both)).toMatchObject({ applied: [first.name, second.name], deferred: [], releasable: [] });
+      await create(app, own);
+      // So a later release finds nothing of it owed.
+      expect((await build(backend, after, at(3, 3)).orm.migrate(both, { applyContracts: true })).contracted).toEqual([]);
+      expect(await read(backend, after)).toEqual([own]);
+      return read(backend, after);
+    });
+  }
 });

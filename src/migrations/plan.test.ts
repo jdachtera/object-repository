@@ -196,6 +196,36 @@ describe("formatPlan", () => {
   });
 });
 
+describe("a contract that may no longer mean what it did", () => {
+  const at = (minSupportedSchemaVersion: number, schemaVersion = 3) => ({ models, now, schemaVersion, minSupportedSchemaVersion });
+  const drop: Migration = { name: "0001_drop_nick", schemaVersion: 2, up: (m) => m.dropField("User", "nick") };
+  const declaring = { User: { fields: [{ name: "name", type: "text" as const }, { name: "nick", type: "text" as const }], indexes: [] } };
+
+  it("is warned about while the build still declares what it drops", async () => {
+    const backend = await seeded();
+    await runMigrations(backend, [drop], at(1));
+    const plan = await planMigrations(backend, [drop], { ...at(3), models: declaring });
+    expect(plan.blockers).toEqual([]);
+    expect(plan.warnings).toMatchObject([{ code: "SCHEMA_STILL_DECLARED", migration: "0001_drop_nick" }]);
+    expect(formatPlan(plan)).toContain('"0001_drop_nick" owes "drop User.nick", which this build still declares');
+    // Not where the build doesn't, nor where a migration adds it again after the release.
+    expect((await planMigrations(backend, [drop], at(3))).warnings).toEqual([]);
+    const again: Migration = { name: "0002_nick", schemaVersion: 3, up: (m) => m.addField("User", "nick", "text") };
+    expect(await planMigrations(backend, [drop, again], { ...at(3), models: declaring, applyContracts: true })).toMatchObject({ warnings: [], blockers: [] });
+    // Nor for a window's legacy field, declared until its release.
+    const window = await planMigrations(backend, [drop, { name: "0003_nickname", schemaVersion: 3, up: (m) => m.renameField("User", "name", "nickname", "text") }], { ...at(3), models: { User: { fields: [{ name: "name", type: "text" }], indexes: [] } } });
+    expect(window.warnings).toEqual([]);
+  });
+
+  it("is listed as given up, and none of it as a step", async () => {
+    const backend = await seeded();
+    await runMigrations(backend, [drop], at(1));
+    const plan = await planMigrations(backend, [drop], { ...at(3), applyContracts: true, settleContracts: ["0001_drop_nick"] });
+    expect(plan).toMatchObject({ steps: [], deferred: [], releasable: [], settled: [{ migration: "0001_drop_nick" }] });
+    expect(formatPlan(plan)).toContain("Given up, to be recorded as done without running (1):");
+  });
+});
+
 describe("plan refuses whatever run refuses", () => {
   it("reports a narrowing retype as a blocker", async () => {
     const plan = await planMigrations(await seeded(), [
