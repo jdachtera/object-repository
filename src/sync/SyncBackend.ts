@@ -189,6 +189,9 @@ const PUSH_SIZE = 512 * 1024;
 /** … and at least, where it isn't the server that says a push is too large but the connection that keeps failing. */
 const MIN_PUSH_SIZE = 64 * 1024;
 
+/** What a server answers a part of a push it takes as a whole or not at all (`SyncPushOptions.part`). */
+const isAtomic = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === "ATOMIC_PUSH";
+
 /** What a server, or a proxy before it, answers a push that is too large for it. */
 const TOO_LARGE = new Set(["PAYLOAD_TOO_LARGE", "HTTP_413", "FRAME_TOO_LARGE", "TOO_MANY_CHANGES"]);
 const isTooLarge = (error: unknown): boolean => TOO_LARGE.has(String((error as { code?: unknown } | null)?.code));
@@ -1185,29 +1188,40 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Push these changes in chunks a server takes, `settled` storing each answer before the next goes. One the
    * server finds too large is cut in half and goes again, and so do the later ones. A record too large by
-   * itself is passed over and stays in the outbox: resolves the error to report once the others are through.
+   * itself is passed over and stays in the outbox: resolves the error to report once the others are through. A
+   * server that takes a push as a whole or not at all gets everything in one. `part`: these aren't all there is.
    */
   private async send(
     changes: readonly SyncChange[],
     ctx: Context,
-    settled: (chunk: readonly SyncChange[], answer: SyncPushResult) => Promise<void>
+    settled: (chunk: readonly SyncChange[], answer: SyncPushResult) => Promise<void>,
+    part = false
   ): Promise<Error | null> {
     const tooLarge: SyncChange[] = [];
     let refusal: Error | null = null;
+    let whole = this.remote.atomic?.(ctx) ?? false;
     for (let at = 0; at < changes.length; ) {
       const chunk: SyncChange[] = [];
       let size = 0;
-      while (at + chunk.length < changes.length && chunk.length < this.pushChunk) {
+      while (at + chunk.length < changes.length && (whole || chunk.length < this.pushChunk)) {
         const change = changes[at + chunk.length]!;
         const more = JSON.stringify(change).length;
-        if (chunk.length && size + more > this.pushSize) break;
+        if (chunk.length && size + more > this.pushSize && !whole) break;
         chunk.push(change);
         size += more;
       }
       let answer: SyncPushResult;
       try {
-        answer = await this.remote.push(chunk, ctx);
+        answer = await (part || chunk.length < changes.length ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx));
       } catch (error) {
+        if (isAtomic(error) && !part && !whole) {
+          whole = true;
+          continue;
+        }
+        if (isTooLarge(error) && whole) {
+          const why = `The server takes a push as a whole or not at all, and these ${changes.length} changes are too much for one`;
+          throw new RemoteError("PAYLOAD_TOO_LARGE", `${why}: ${(error as Error).message} None was pushed; all are kept to push.`);
+        }
         if (!isTooLarge(error)) {
           // A connection cut or timed out may be what a large push comes to: the next one carries less.
           const broke = !(error instanceof ObjectRepositoryError) || error.code === "TIMEOUT";
@@ -1389,13 +1403,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     let entriesOf = await this.unsent(ctx);
     let tooLarge: Error | null = null;
     for (let first = true; entriesOf.size; first = false) {
-      // An edit the server refuses doesn't stand for the ones before it: those then go on their own.
+      // An edit the server refuses doesn't stand for the ones before it: those then go on their own. Not where a push
+      // is all or nothing: without the rest of what they were made with, they would be a part of it.
       const earlier: Unsent = new Map();
       const sending = entriesOf;
-      const failed = await this.send(await this.latestQueued(sending, ctx), ctx, (chunk, answer) =>
+      const settle = (chunk: readonly SyncChange[], answer: SyncPushResult) =>
         this.exclusive(async () => {
           const rows = await this.localRecords(chunk, ctx);
           const rejected = byKey(answer.rejected);
+          const atomic = [...rejected.values()].some(({ code }) => code === "NOT_APPLIED");
           await this.write(() => {
             // The remote rejected some in favour of a newer version: adopt it locally.
             for (const conflict of answer.conflicts) this.receive(conflict, rows, sending.get(keyOfChange(conflict)), ctx);
@@ -1406,7 +1422,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
               if (rejection) {
                 this.adoptRejected(rejection, rows, this.editedSince(change), ctx);
                 const others = settled.filter((entry) => entry.change.version !== change.version);
-                if (rejection.code !== "VERSION_AHEAD" && others.length) {
+                if (rejection.code !== "VERSION_AHEAD" && others.length && !atomic) {
                   settled = settled.filter((entry) => !others.includes(entry));
                   earlier.set(key, others);
                 }
@@ -1415,9 +1431,18 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
               this.dropEntries(settled, ctx);
             }
           }, ctx);
-        })
-      );
-      tooLarge ??= failed;
+        });
+      let atomic = !first && (this.remote.atomic?.(ctx) ?? false);
+      if (!atomic) {
+        try {
+          const failed = await this.send(await this.latestQueued(sending, ctx), ctx, settle, !first);
+          tooLarge ??= failed;
+        } catch (error) {
+          if (first || !isAtomic(error)) throw error;
+          atomic = true;
+        }
+      }
+      if (atomic) await this.exclusive(() => this.write(() => [...sending.values()].forEach((entries) => this.dropEntries(entries, ctx)), ctx));
       entriesOf = earlier;
     }
     if (tooLarge) throw tooLarge;

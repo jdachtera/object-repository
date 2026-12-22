@@ -212,13 +212,16 @@ export class SyncTargetAdapter implements TransportAdapter {
           return { ok: true, result: this.scopePull(result, ctx) };
         }
         case "push": {
-          const { changes } = (request.params ?? {}) as { changes?: unknown };
+          const { changes, part } = (request.params ?? {}) as { changes?: unknown; part?: unknown };
           if (changes !== undefined && !Array.isArray(changes)) return fail("INVALID_REQUEST", "push takes an array of changes.");
           const list = (changes ?? []) as SyncChange[];
           if (this.maxPush !== undefined && list.length > this.maxPush) {
             return fail("TOO_MANY_CHANGES", `A push may carry at most ${this.maxPush} changes; push the rest separately.`);
           }
+          const atomic = this.target.atomic?.(ctx) ?? false;
+          if (atomic && part === true) return fail("ATOMIC_PUSH", "A push is taken as a whole or not at all here: push all there is at once.");
           const { accepted, rejected } = await this.checkPush(list, ctx);
+          if (atomic && rejected.length) rejected.push(...(await this.notApplied(accepted.splice(0), ctx)));
           const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
           // A target that reports its own pushes notifies through `targetFeed` instead.
           if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
@@ -366,6 +369,16 @@ export class SyncTargetAdapter implements TransportAdapter {
       return { model, uuid, code: error.code, message: error.message, ...(current !== undefined ? { current } : {}) };
     });
     return { accepted, rejected };
+  }
+
+  /** The refusals of the changes of an all-or-nothing push that would have been taken, but for another one. */
+  private async notApplied(changes: readonly SyncChange[], ctx: Context): Promise<SyncRejection[]> {
+    const logged = await this.logOf(changes, ctx);
+    return changes.map(({ model, uuid }) => {
+      const stored = standingChange(logged.get(recordKey({ model, uuid })) ?? []);
+      const current = this.target.standing || this.target.latest ? { current: stored && this.visibleChange(stored, ctx) } : {};
+      return { model, uuid, code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored.", ...current };
+    });
   }
 
   /** What the target has logged of the records `changes` name that tells what they stand at, by `recordKey`. */

@@ -18,7 +18,13 @@ export interface SyncTarget<_T = JsonObject> {
   pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult>;
 
   /** Push the client's queued local changes. Idempotent: replays upsert by uuid (§9). */
-  push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult>;
+  push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions): Promise<SyncPushResult>;
+
+  /**
+   * Whether a push under this context is all or nothing. Optional; without it, it isn't. Asked by a `SyncTargetAdapter`,
+   * which then passes on a push as a whole or not at all, and by a `SyncBackend` with no wire in between.
+   */
+  atomic?(ctx: Context): boolean;
 
   /**
    * Check this client's schema against the server's before syncing (ARCHITECTURE.md §13).
@@ -88,6 +94,15 @@ export interface SyncPullOptions {
    * know it answers the changes as they are.
    */
   merged?: boolean;
+}
+
+export interface SyncPushOptions {
+  /**
+   * These changes are a part of what the client has to push: the rest goes in other pushes, or was refused before. A
+   * server that takes this client's pushes as a whole or not at all refuses it (`ATOMIC_PUSH`), and the client sends
+   * everything at once. One that doesn't know it (3.0.0-rc.9 and before) takes the part as a push of its own.
+   */
+  part?: boolean;
 }
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */

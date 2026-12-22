@@ -146,7 +146,11 @@ A compare-and-set target also offers:
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. It is no access rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
-- `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
+- `atomic(ctx)`: pushes it answers `true` for are all or nothing: where one change is refused or beaten, or the
+  adapter's policy or model refuses it, none is stored and the others come back `NOT_APPLIED`. It is meant for a
+  server's own multi-record writes. A `SyncBackend` under such a context pushes all it has queued at once, and one
+  refusal undoes all of it. What is more than the server takes in one push (`maxPush`, `maxBodyBytes`) isn't sent in
+  parts: it stays on the device, and `reconcile()` rejects with `PAYLOAD_TOO_LARGE`, so raise those limits.
 - `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
   two changes from the same version commit; the other push is read again and merged or refused, as often as
@@ -254,7 +258,7 @@ through the same instance by itself. On Cloudflare, see
   `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
-  then go on their own (not in based mode, which pushes one change per record). A change refused only for its
+  then go on their own (not in based mode, which pushes one change per record, nor where pushes are `atomic`). A change refused only for its
   stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions

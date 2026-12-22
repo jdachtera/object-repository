@@ -87,7 +87,9 @@ export interface BackendSyncTargetOptions {
   /**
    * Pushes for which it answers `true` are all or nothing: when one of their changes is refused or
    * beaten, none is stored, and the others come back refused as `NOT_APPLIED` (with the record they
-   * would have replaced). For a server's own multi-record writes; a based client keeps per-record pushes.
+   * would have replaced). For a server's own multi-record writes. A `SyncBackend` it answers `true` for pushes all it has
+   * queued at once, whatever it is of, and gets all of it stored or none; what is more than the server takes in one
+   * push (`SyncTargetAdapterOptions.maxPush`, `maxBodyBytes`) stays on the device.
    */
   atomic?: (ctx: Context) => boolean;
 }
@@ -217,7 +219,7 @@ export class BackendSyncTarget implements SyncTarget {
   private readonly stamp: BackendSyncTargetOptions["stamp"];
   private readonly beforeCommit: BackendSyncTargetOptions["beforeCommit"];
   private readonly partition: BackendSyncTargetOptions["partition"];
-  private readonly atomic: BackendSyncTargetOptions["atomic"];
+  private readonly allOrNothing: BackendSyncTargetOptions["atomic"];
   private readonly backend: Backend;
   private readonly changelogModel: string;
   private readonly nodeId: string;
@@ -230,7 +232,7 @@ export class BackendSyncTarget implements SyncTarget {
     this.stamp = options.stamp;
     this.beforeCommit = options.beforeCommit;
     this.partition = options.partition;
-    this.atomic = options.atomic;
+    this.allOrNothing = options.atomic;
     this.backend = backend;
     this.changelogModel = options.changelogModel ?? "__sync_changes__";
     // Another process may append to the same store: its changes are never on this one's feed, so nothing is cached.
@@ -427,6 +429,10 @@ export class BackendSyncTarget implements SyncTarget {
     return row ? toChange(row) : null;
   }
 
+  atomic(ctx: Context): boolean {
+    return this.allOrNothing?.(ctx) ?? false;
+  }
+
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
     return this.alone(() => this.applyPushFitting(changes, ctx));
@@ -452,7 +458,7 @@ export class BackendSyncTarget implements SyncTarget {
       try {
         answers.push(await this.applyPushTrying(part, ctx));
       } catch (error) {
-        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic?.(ctx)) throw error;
+        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic(ctx)) throw error;
         if (part.length === 1) return void refused.push({ change: part[0]!, fields: error.fields });
         const half = part.length >> 1;
         await take(part.slice(0, half));
@@ -570,7 +576,7 @@ export class BackendSyncTarget implements SyncTarget {
         conflicts.push(winner);
       }
     }
-    if ((rejected.length || conflicts.length) && accepted.length && this.atomic?.(ctx)) {
+    if ((rejected.length || conflicts.length) && accepted.length && this.atomic(ctx)) {
       // All or nothing: the changes that would have gone through are refused too, and nothing is stored.
       const refusedKeys = new Set([...rejected, ...conflicts, ...known].map((change) => `${change.model}\u0000${change.uuid}`));
       for (const change of changes) {

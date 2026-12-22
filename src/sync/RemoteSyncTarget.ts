@@ -9,6 +9,7 @@ import type {
   SyncHandshake,
   SyncPullOptions,
   SyncPullResult,
+  SyncPushOptions,
   SyncPushResult,
   SyncTarget,
   SyncChangesListener
@@ -34,8 +35,8 @@ export class RemoteSyncTarget implements SyncTarget {
     return expect(await this.send({ method: "pull", params: { cursor, ...options } }, ctx), "Sync pull failed.") as SyncPullResult;
   }
 
-  async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
-    return expect(await this.send({ method: "push", params: { changes } }, ctx), "Sync push failed.") as SyncPushResult;
+  async push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions): Promise<SyncPushResult> {
+    return expect(await this.send({ method: "push", params: { changes, ...options } }, ctx), "Sync push failed.") as SyncPushResult;
   }
 
   /**
