@@ -134,9 +134,14 @@ rules, hidden fields and `maxRows` hold as for a query. `maxScan` on `BackendAda
 records one such comparison reads (20,000 vectors or 200,000 compact copies unless set); past it the
 client gets a `ScanLimitError`, and its own `maxScan` doesn't apply.
 
+A server with `models: null` may not know that the records have compact copies. Where comparing the vectors is
+too much for it, and it sets no `maxScan`, the client reads the copies itself, under its own `maxScan`.
+
 A text search the store can't run (MySQL, IndexedDB, in memory, SQLite under a read rule) the client does
 by reading the records that match, as it does every search without the handshake or against an older
-server. Give the index `portable: true` there, so that those are the records holding the words.
+server. Give the index `portable: true` there, so that those are the records holding the words. An older
+server refuses what such an index keeps, so to one each write of those fields is sent twice: with it, then
+without.
 
 ## Errors
 

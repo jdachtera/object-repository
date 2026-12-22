@@ -19,6 +19,7 @@ import { canonicalAggregate, canonicalFilter, canonicalOp, canonicalQuery, Malfo
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyPatch } from "../repository/patch.ts";
+import { registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
@@ -387,14 +388,21 @@ export class BackendAdapter implements TransportAdapter {
       const hits = await this.backend.vectorSearch(plan, { ...wanted, exact, ...(candidates === undefined ? {} : { candidates }) }, ctx);
       if (hits) return hits;
     }
-    const compact = this.models?.repository(model)?.indexes?.some((index) => index.vector?.portable && index.vector.metric === metric && index.fields[0]!.path === field);
-    return nearestRows(this.backend, ctx, model, where, {
+    const indexes = this.models ? this.models.repository(model)?.indexes : registeredIndexes(this.backend, model);
+    const compact = indexes?.some((index) => index.vector?.portable && index.vector.metric === metric && index.fields[0]!.path === field);
+    const searched = nearestRows(this.backend, ctx, model, where, {
       ...wanted,
       compact: compact && !exact ? compactName(field) : null,
       // As in process (`runNearest`), but each is read whole and held to be scored: no more of them than
       // rows one query returns by default.
       candidates: Math.min(candidates ?? Math.max(200, wanted.limit * 20), Math.max(most, DEFAULT_MAX_ROWS)),
       maxScan: this.maxScan
+    });
+    return searched.catch((error: unknown) => {
+      // Without models this server may not know of the compact copies that are there. The client may, and then
+      // reads them itself, as without this method and under its own `maxScan`.
+      if (error instanceof ScanLimitError && !this.models && this.maxScan === undefined) return null;
+      throw error;
     });
   }
 
