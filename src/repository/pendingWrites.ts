@@ -55,8 +55,8 @@ export class Batch {
   refused?: { reason: unknown };
   /** Whether what it carried is queued again, since its flush couldn't begin (`PendingWrites.requeue`). */
   isRequeued = false;
-  /** What failed flushes carried, where this one takes along what they may have left on the backend's queue. */
-  retried: TakenWrites[] = [];
+  /** Up to which failed flush this one takes along what they may have left on the backend's queue (`PendingWrites.failures`). */
+  retried = 0;
 
   /** Write the held saves. The batch has to be the current one (`PendingWrites.within`). */
   release(): void {
@@ -106,9 +106,13 @@ export class PendingWrites {
   private uncommitted: TakenWrites = new Map();
   /**
    * What failed flushes carried, until one of the whole queue succeeds: a store that wasn't reached may have kept it
-   * queued (IndexedDB does), and one whose answer was lost may have stored it.
+   * queued (IndexedDB does), and one whose answer was lost may have stored it. All of one record as one write, with the
+   * last flush it was part of: a store can be down for long.
    */
-  private failed: TakenWrites[] = [];
+  private readonly failed = new Map<InstanceHolder, Map<Uuid, { write: QueuedWrite; at: number }>>();
+  /** How many flushes have failed, and up to which of them one that succeeded has answered. */
+  private failures = 0;
+  private answered = 0;
   /** The transactions open on the same repositories, which may hold writes of these instances too. */
   private readonly transactions = new Set<PendingWrites>();
   /** Puts back what a transaction has changed here ahead of its commit; run if its writes are dropped. */
@@ -158,7 +162,7 @@ export class PendingWrites {
 
   /** Whether the backend's queue may hold more than that: what a failed flush left on it. */
   get hasFailed(): boolean {
-    return this.failed.length > 0;
+    return this.failures > this.answered;
   }
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
@@ -192,10 +196,8 @@ export class PendingWrites {
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
   outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []);
-    for (const taken of this.failed) {
-      const write = taken.get(holder)?.get(uuid);
-      if (write?.baseline === baseline) found.push(write); // else it has been read, or told of, since
-    }
+    const failed = this.failed.get(holder)?.get(uuid)?.write;
+    if (failed?.baseline === baseline) found.push(failed); // else it has been read, or told of, since
     for (const tx of this.transactions) found.push(...tx.outstanding(holder, uuid, baseline));
     return found;
   }
@@ -221,7 +223,7 @@ export class PendingWrites {
     const batch = this.current;
     batch.queue = backend.restorePending && backend.takePending?.();
     if (batch.queue === undefined) return batch;
-    batch.retried = [...this.failed];
+    batch.retried = this.failures;
     this.current = new Batch();
     this.waiting.add(batch);
     return batch;
@@ -264,7 +266,7 @@ export class PendingWrites {
    */
   launch(batch: Batch): void {
     if (batch === this.current) {
-      batch.retried = [...this.failed];
+      batch.retried = this.failures;
       this.current = new Batch();
     }
     this.waiting.delete(batch);
@@ -348,7 +350,7 @@ export class PendingWrites {
     this.flying.delete(batch);
     if (committed) {
       this.undo = [];
-      this.failed = this.failed.filter((writes) => !batch.retried.includes(writes));
+      this.forgetFailed(batch.retried);
     }
     const stored = new Map<string, JsonObject | null>();
     for (const { model, record } of result.saved) stored.set(`${model}\0${String(record.uuid)}`, record);
@@ -365,9 +367,32 @@ export class PendingWrites {
   drop(batch: Batch, reason: unknown): void {
     this.flying.delete(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
-    if (!refused && batch.writes.size > 0) this.failed.push(batch.writes);
+    if (!refused && batch.writes.size > 0) this.rememberFailed(batch.writes);
     for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);
     for (const undo of this.undo.splice(0).reverse()) undo();
+  }
+
+  private rememberFailed(writes: TakenWrites): void {
+    const at = ++this.failures;
+    for (const [holder, queued] of writes) {
+      for (const [uuid, write] of queued) {
+        if (!write?.baseline) continue; // a later save of it is written whole anyway
+        const failed = this.failed.get(holder) ?? new Map<Uuid, { write: QueuedWrite; at: number }>();
+        this.failed.set(holder, failed);
+        const before = failed.get(uuid)?.write;
+        failed.set(uuid, { write: before?.baseline === write.baseline ? eitherOf(before, write) : write, at });
+      }
+    }
+  }
+
+  /** A flush has succeeded that took along what the first `upTo` that failed may have left. */
+  private forgetFailed(upTo: number): void {
+    if (upTo <= this.answered) return;
+    this.answered = upTo;
+    for (const [holder, failed] of this.failed) {
+      for (const [uuid, { at }] of failed) if (at <= upTo) failed.delete(uuid);
+      if (failed.size === 0) this.failed.delete(holder);
+    }
   }
 
   /** Have `undo` run if what is queued is dropped. */
@@ -407,4 +432,13 @@ function note(writes: TakenWrites, holder: InstanceHolder, uuid: Uuid, write: Qu
 function together(first: QueuedWrite | undefined, then: QueuedWrite | undefined): QueuedWrite | undefined {
   if (!first || !then) return then ?? first;
   return { ...then, dirty: first.dirty && then.dirty && [...new Set([...first.dirty, ...then.dirty])], baseline: first.baseline };
+}
+
+/**
+ * Two saves of one record on top of the same baseline, either of which may be stored, as one. Of a field both write it has
+ * the first one's value: that isn't the baseline's (or it wouldn't have been written), as the second one's can be.
+ */
+function eitherOf(first: QueuedWrite, then: QueuedWrite): QueuedWrite {
+  const fields = first.dirty ?? Object.keys(first.record);
+  return { ...together(first, then)!, record: { ...then.record, ...Object.fromEntries(fields.map((field) => [field, first.record[field]!])) } };
 }

@@ -376,6 +376,49 @@ describe("a store under several callers", () => {
 });
 
 describe("a flush that failed", () => {
+  it("is remembered once for each record, however long the store is down, and a value it may have stored is written again", async () => {
+    let down = false;
+    let landed = false;
+    const store = new InMemoryBackend();
+    const persist = store.persist.bind(store);
+    store.persist = async (context) => {
+      if (!down) return persist(context);
+      if (landed) await persist(context); // stored, and the answer lost
+      else store.discardPending();
+      throw new Error("down");
+    };
+    const { items } = await open(store);
+    const one = (await items.get("1"))!;
+    // (No event told of what landed, as from a server.)
+    const listeners = (store as unknown as { listeners: Set<unknown> }).listeners;
+    const told_ = [...listeners];
+    const save = (n: number) => {
+      one.n = n;
+      return items.save(one).persist().catch(() => {});
+    };
+    down = true;
+    landed = true;
+    listeners.clear();
+    await save(5);
+    for (const listener of told_) listeners.add(listener);
+    landed = false;
+    for (let i = 0; i <= 301; i++) await save(i % 7); // the last one of what it was
+    for (let i = 0; i < 300; i++) await items.create({ uuid: `c${i}`, key: `c${i}` }).catch(() => {});
+    /** Every map, set and list the tracker holds, and what is in them. */
+    const size = (value: unknown, seen = new Set<unknown>()): number => {
+      if (typeof value !== "object" || value === null || seen.has(value) || !(value instanceof Map || value instanceof Set || Array.isArray(value))) return 0;
+      seen.add(value);
+      const inside = value instanceof Map ? [...value.values()] : [...(value as Iterable<unknown>)];
+      return inside.length + inside.reduce<number>((sum, item) => sum + size(item, seen), 0);
+    };
+    const held = Object.values((items as unknown as { pending: Record<string, unknown> }).pending).reduce<number>((sum, value) => sum + size(value), 0);
+    expect(held).toBeLessThan(20);
+    down = false;
+    await save(0); // what this process last read, but not what the store holds
+    const [row] = await store.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect(row!.n).toBe(0);
+  });
+
   it("is forgotten once the store has answered again, by a process that only ever creates too", async () => {
     let down = false;
     const store = new InMemoryBackend();
@@ -386,18 +429,18 @@ describe("a flush that failed", () => {
       throw new Error("down");
     };
     const { items, save, stored } = await open(store);
-    const left = () => (items as unknown as { pending: { failed: unknown[] } }).pending.failed.length;
+    const left = () => (items as unknown as { pending: { hasFailed: boolean } }).pending.hasFailed;
     for (let i = 0; i < 3; i++) await told(items.create({ uuid: `x${i}`, key: "taken" }));
-    expect(left()).toBe(0); // refused, and so not stored: nothing to remember
+    expect(left()).toBe(false); // refused, and so not stored: nothing to remember
     down = true;
     expect(await told(items.create({ uuid: "a", key: "a" }))).toEqual(["Error: down"]);
     save("b");
     expect(await told(items.create({ uuid: "c", key: "c" }))).toEqual(["Error: down"]);
-    expect(left()).toBe(3);
+    expect(left()).toBe(true);
     down = false;
     expect(await told(items.persist())).toEqual(["Error: down"]); // of "b", which nobody has been told of yet
     expect(await told(items.create({ uuid: "d", key: "d" }), items.create({ uuid: "e", key: "e" }))).toEqual(["ok", "ok"]);
-    expect([left(), await stored()]).toEqual([0, ["0", "1", "d", "e"]]);
+    expect([left(), await stored()]).toEqual([false, ["0", "1", "d", "e"]]);
   });
 });
 
