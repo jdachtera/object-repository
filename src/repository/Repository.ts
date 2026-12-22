@@ -3,6 +3,7 @@ import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRe
 import type { IndexSpec, PatchOp, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
+import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
@@ -1885,6 +1886,19 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (!hits) return null;
     const records = await this.hydrate(hits.map((hit) => hit.row));
     return records.map((record, i) => ({ record, score: hits[i]!.score }));
+  }
+
+  /** The portable search of a `portable` text index, among the records of `plan` (`wordSearchRows`). */
+  async runWordSearch(plan: QueryPlan, search: WordSearch, options?: ReadOptions): Promise<Array<{ record: InferModel<P>; score: number }>> {
+    this.guardOrder(plan.order);
+    const [where, order] = [this.liveWhere(plan.where, options?.includeDeleted), await this.resolveOrder(plan.order)];
+    const effective = await this.effectivePlan({ ...plan, where, order });
+    const hits = await wordSearchRows(this.backend, this.ctx, effective, search);
+    const records = await this.hydrate(hits.map((hit) => hit.row));
+    const found = records.map((record, i) => ({ record, score: hits[i]!.score }));
+    // As `runQuery` has it: one removed here and not persisted yet is still live in the store.
+    if (!this.readThrough || !this.softDelete || options?.includeDeleted) return found;
+    return found.filter(({ record }) => (record as Record_)[this.softDelete!.field] == null);
   }
 
   /**

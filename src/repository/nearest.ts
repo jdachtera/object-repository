@@ -146,7 +146,8 @@ export async function nearestRows(
   return final.sorted().map(({ uuid, score }) => ({ row: found.get(uuid)!, score }));
 }
 
-function byUuid(backend: Backend, ctx: Context, model: string, where: ExpressionNode, uuids: string[], project?: string[]): Promise<JsonObject[]> {
+/** The records named by `uuids` that `where` matches, whole or their uuid and `project`. */
+export function byUuid(backend: Backend, ctx: Context, model: string, where: ExpressionNode, uuids: string[], project?: string[]): Promise<JsonObject[]> {
   const plan: QueryPlan = { model, where: and(parse(where), inList("uuid", uuids)).serialize(), order: [], paging: { start: 0 } };
   return backend.query(project ? { ...plan, project } : plan, ctx);
 }
@@ -155,7 +156,7 @@ function byUuid(backend: Backend, ctx: Context, model: string, where: Expression
  * The matching records' uuid and `project`, in pages by uuid, up to a record past `max`. A store that sorts
  * in memory reads everything for each page, so there it is one read.
  */
-async function* pages(
+export async function* pages(
   backend: Backend,
   ctx: Context,
   model: string,
