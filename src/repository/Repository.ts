@@ -863,6 +863,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return ahead ? pending.exclusive(flush) : flush();
   }
 
+  /**
+   * Store what is queued before a write that is stored at once reads the records it is about: it is to find them as they are
+   * saved, and to come after that. (`flushOwn` waits for the flushes under way too, and sees to what one that failed left.)
+   */
+  private async queuedFirst(): Promise<void> {
+    const target = this.writeTarget();
+    if (target.pending.isQueued && !this.batching()) await target.pending.exclusive(() => this.flushEarlier(target));
+  }
+
   /** Store what is queued and not asked for yet, ahead of a write that is stored at once (`flushOwn`). */
   private async flushEarlier(target: WriteTarget): Promise<void> {
     const { backend, pending } = target;
@@ -1474,6 +1483,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async removeWhere(filter: Expression, options?: { hard?: boolean }): Promise<number> {
     this.assertImmediateWriteAllowed("removeWhere()");
+    await this.queuedFirst();
     if (this.softDelete && !options?.hard) {
       const live = and(filter, isNull(this.softDelete.field));
       return this.patchWhere(live, { [this.softDelete.field]: new Date() } as unknown as PatchSpecFor<InferModel<P>>);
@@ -1524,10 +1534,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * `removeWhere` over a model whose removals have consequences: those are worked out for the records as read, so
    * the flush goes through only if all of them still match, and is worked out and tried again if not. It carries
-   * nothing of other callers': what they had queued goes first, as in any flush, and what they queue meanwhile waits.
+   * nothing of other callers': what they had queued went first, and what they queue meanwhile waits.
    */
   private async removeFollowed(plan: QueryPlan): Promise<number> {
-    await this.pending.exclusive(() => this.flushEarlier(this.writeTarget()));
     for (let attempt = 1; ; attempt++) {
       const uuids = await this.backend.queryUuids(plan, this.ctx);
       if (uuids.length === 0) return 0;
@@ -1621,6 +1630,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     data: { set?: Partial<InferModel<P>>; setOnInsert?: Partial<InferModel<P>> }
   ): Promise<InferModel<P>> {
     this.assertImmediateWriteAllowed("upsert()");
+    await this.queuedFirst();
     const set = data.set ?? {};
     const setOnInsert = data.setOnInsert ?? {};
     const pre = await this.preprocessWhere(match.serialize());

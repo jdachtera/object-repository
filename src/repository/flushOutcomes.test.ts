@@ -180,6 +180,25 @@ describe("several flushes at once on one manager", () => {
   }
 });
 
+describe("a write that is stored at once, after others that are only queued", () => {
+  onEveryEngine(engines, "finds what they make of the records, and has the last word", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    save("a");
+    const removed = await items.removeWhere(eq("key", "a"));
+    save("b");
+    const upserted = await items.upsert(eq("key", "b"), { set: { n: 1 } });
+    const one = (await items.get("1"))!;
+    one.n = 5;
+    items.save(one);
+    await items.upsert(eq("uuid", "1"), { set: { n: 6 } });
+    await items.persist();
+    const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    const out = { removed, upserted: [upserted.uuid, upserted.n], n: row!.n, stored: await stored() };
+    expect(out).toEqual({ removed: 1, upserted: ["b", 1], n: 6, stored: ["0", "1", "b"] });
+    return out;
+  });
+});
+
 describe("a change listener that writes", () => {
   onEveryEngine(engines, "queues for the next persist(), whichever flush it is told of", async (backend) => {
     const { orm, items, logs, save } = await open(backend);
