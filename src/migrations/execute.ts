@@ -79,8 +79,9 @@ export interface ExecuteOptions {
   registered?: Set<string>;
   /**
    * Each field's type right after this op, as the runner works it out from the application's layout by
-   * undoing the phase's later ops. The layout alone is the shape after the whole migration: it can give
-   * a field its later type, or omit one a later step renames away.
+   * undoing every op of the run still to come, later migrations' among them. The layout alone is the shape
+   * after all of them: it can give a field its later type, name one a later step adds, or omit one a later
+   * step renames away.
    */
   typesAfter?: ReadonlyMap<string, string>;
   /**
@@ -88,8 +89,6 @@ export interface ExecuteOptions {
    * every index a later op adds or drops (which would otherwise be built before its step).
    */
   indexesNow?: readonly IndexSpec[];
-  /** The model's fields that a later migration adds: declared, and not to be written before it has run. */
-  addedLater?: ReadonlySet<string>;
 }
 
 /** How many records an op rewrote. */
@@ -535,11 +534,13 @@ async function fieldsNow(backend: Backend, model: string, options: ExecuteOption
   // shape after the whole migration, and provisioning from it creates columns a later step is meant to
   // create — a rename's target, which then keeps the native rename from running and leaves the old
   // column behind under a name a later step may reuse with another type.
-  let fields: FieldSpec[] = options.typesAfter ? typesNow(options) : (options.models[model]?.fields ?? []);
+  const layout = options.models[model]?.fields ?? [];
+  let fields: FieldSpec[] = options.typesAfter ? typesNow(options) : layout;
   const live = await liveFields(backend, model);
   if (live) {
-    // A column a later migration adds isn't this one's to create, nor there to be written.
-    fields = fields.filter((field) => !options.addedLater?.has(field.name) || live.some(({ name }) => name === field.name));
+    // What only a later step names (a rename's source, a field dropped since) is typed where it has a column,
+    // and isn't given one: its values may be in the overflow.
+    fields = fields.filter((field) => [...layout, ...live].some(({ name }) => name === field.name));
     const declared = new Set(fields.map((field) => field.name));
     fields = [...fields, ...live.filter((field) => !declared.has(field.name))];
   }

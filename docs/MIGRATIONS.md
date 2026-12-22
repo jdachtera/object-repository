@@ -216,10 +216,11 @@ Every operation works everywhere; this is only about how:
 | in-memory | none | everything: it is the reference |
 
 A SQL table reads `text`, `json`, `array` and `scalar` columns all back as text, so the runner works
-out a field's type from the model and the migration's later steps. A field nothing declares (one a
-later `dropField` removes) has no known type: when copying from it, pass
-`m.copyField(model, from, to, type, { fromType })`, or an `array`, `json` or `scalar` value arrives as
-its JSON text.
+out a field's type from the model and the steps still to come, later migrations' among them: a store that
+skipped a release runs several migrations at once, and each sees the fields as it would have in a run of
+its own. A field nothing declares (one a later `dropField` removes) has no known type: when copying from
+it, pass `m.copyField(model, from, to, type, { fromType })`, or an `array`, `json` or `scalar` value
+arrives as its JSON text.
 
 ## Client and server
 

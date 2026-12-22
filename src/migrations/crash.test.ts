@@ -29,6 +29,8 @@ import {
   ALL_KINDS,
   MODEL,
   MODES,
+  cutsArb,
+  describeSteps,
   exceeds15Digits,
   intentArb,
   layoutArb,
@@ -38,6 +40,7 @@ import {
   recordsOf,
   scriptOf,
   seed,
+  type Cuts,
   type Intent,
   type Mode,
   type Plan
@@ -317,18 +320,19 @@ const scenarioArb = layoutArb.chain((initial) =>
     intents: fc.array(intentArb(ALL_KINDS), { minLength: 1, maxLength: 5 }),
     mode: fc.constantFrom(...MODES),
     late: lateRowsOf(initial),
+    cuts: cutsArb,
     crashAt: fc.nat(),
     after: fc.boolean()
   })
 );
 
-type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late?: JsonObject[] };
+type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late?: JsonObject[]; cuts?: Cuts };
 
-/** What the scenario's deploys leave on the in-memory reference, or `null` if one is refused. */
-async function reference({ initial, rows, mode, late }: Scenario, planned: Plan): Promise<JsonObject[] | null> {
+/** What the scenario's deploys, one for each migration, leave on the in-memory reference, or `null` if one is refused. */
+async function reference({ initial, rows, mode, late, cuts }: Scenario, planned: Plan): Promise<JsonObject[] | null> {
   const backend = new InMemoryBackend();
   await seed(backend, initial, rows);
-  const script = scriptOf(planned, mode, late);
+  const script = scriptOf(planned, mode, late, cuts, true);
   try {
     for (const deploy of script.deploys) await deploy(backend, { skipLock: true, batchSize: BATCH });
   } catch {
@@ -338,12 +342,12 @@ async function reference({ initial, rows, mode, late }: Scenario, planned: Plan)
 }
 
 /** How many writes the uninterrupted deploys make on `store`. */
-async function writesOf(store: Store, { initial, rows, mode, late }: Scenario, planned: Plan): Promise<number> {
+async function writesOf(store: Store, { initial, rows, mode, late, cuts }: Scenario, planned: Plan): Promise<number> {
   const dry = (await store.open())!;
   const counter = new Crasher(Number.POSITIVE_INFINITY, false);
   try {
     await seed(dry.backend(), initial, rows);
-    for (const deploy of scriptOf(planned, mode, late).deploys) await deploy(dry.backend(counter), { skipLock: true, batchSize: BATCH });
+    for (const deploy of scriptOf(planned, mode, late, cuts).deploys) await deploy(dry.backend(counter), { skipLock: true, batchSize: BATCH });
   } finally {
     await dry.close();
   }
@@ -354,9 +358,9 @@ async function writesOf(store: Store, { initial, rows, mode, late }: Scenario, p
  * Crash at write `at` (before or after it lands), wherever in the deploys it falls; restart the deploy
  * it fell in, then run the rest; return what they left.
  */
-async function crashThenRestart(store: Store, { initial, rows, mode, late }: Scenario, planned: Plan, at: number, after: boolean): Promise<JsonObject[]> {
+async function crashThenRestart(store: Store, { initial, rows, mode, late, cuts }: Scenario, planned: Plan, at: number, after: boolean): Promise<JsonObject[]> {
   const storage = (await store.open())!;
-  const script = scriptOf(planned, mode, late);
+  const script = scriptOf(planned, mode, late, cuts);
   try {
     await seed(storage.backend(), initial, rows);
     const crasher = new Crasher(at, after, storage.inspect);
@@ -429,6 +433,21 @@ const REGRESSIONS: Scenario[] = [
     rows: [{ uuid: "r00", a: "one", b: "uno" }, { uuid: "r01", b: "dos" }, { uuid: "r02", a: "three" }],
     intents: [I("portable", 0), I("copy", 1, 0), I("transform", 0)],
     mode: "plain"
+  },
+  // Three migrations in one run, stopped anywhere: the retry sees each field in the type it has by then
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }, { uuid: "r01", b: [] }, { uuid: "r02", a: -1 }],
+    intents: [I("transform", 0), { ...I("retype", 0), type: "float" }, I("rename", 1), I("rename", 0)],
+    mode: "plain",
+    cuts: [true, false, true]
+  },
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }, { uuid: "r01", b: [] }, { uuid: "r02", a: -1 }],
+    intents: [I("rename", 0), I("transform", 0), I("rename", 0)],
+    mode: "rollback",
+    cuts: [true, true]
   }
 ];
 
@@ -462,7 +481,7 @@ describe("a migration interrupted anywhere, then run again", () => {
             const count = await writesOf(store, scenario, planned);
             fc.pre(count > 0);
             const actual = await crashThenRestart(store, scenario, planned, 1 + (crashAt % count), after);
-            const steps = [`(${mode})`, ...planned.describe];
+            const steps = [`(${mode})`, ...describeSteps(planned, scenario.cuts)];
             expect({ steps, crashAt, after, rows: actual }).toEqual({ steps, crashAt, after, rows: expected });
           }),
           { numRuns: RUNS, ...(SEED === undefined ? {} : { seed: SEED }) }
@@ -482,7 +501,8 @@ describe("a migration interrupted anywhere, then run again", () => {
           for (let at = 1; at <= count; at++) {
             for (const after of [false, true]) {
               const actual = await crashThenRestart(store, scenario, planned, at, after);
-              expect({ steps: planned.describe, at, after, rows: actual }).toEqual({ steps: planned.describe, at, after, rows: expected });
+              const steps = describeSteps(planned, scenario.cuts);
+              expect({ steps, at, after, rows: actual }).toEqual({ steps, at, after, rows: expected });
             }
           }
         }
@@ -499,18 +519,18 @@ describe("two runners started together", () => {
         if (!probe) return context.skip() as never;
         await probe.close();
         await fc.assert(
-          fc.asyncProperty(scenarioArb, async ({ initial, rows, intents }) => {
+          fc.asyncProperty(scenarioArb, async ({ initial, rows, intents, cuts }) => {
             const planned = plan(initial, intents);
             if (!planned.steps.length) return;
             fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits(rows)));
-            const expected = await reference({ initial, rows, intents, mode: "plain" }, planned);
+            const expected = await reference({ initial, rows, intents, mode: "plain", cuts }, planned);
             fc.pre(expected !== null);
 
             const storage = (await store.open())!;
             try {
               await seed(storage.backend(), initial, rows);
               // Both hold the lease protocol; one runs, the other is turned away or finds it done.
-              const [deploy] = scriptOf(planned, "plain").deploys;
+              const [deploy] = scriptOf(planned, "plain", [], cuts).deploys;
               const both = await Promise.allSettled([deploy!(storage.backend(), { batchSize: BATCH }), deploy!(storage.backend(), { batchSize: BATCH })]);
               for (const result of both) {
                 if (result.status === "rejected") expect(result.reason).toBeInstanceOf(MigrationLockedError);

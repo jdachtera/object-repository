@@ -8,6 +8,9 @@
  * before it produced. Every backend must leave exactly the record set the in-memory reference does, or
  * refuse exactly when the reference refuses.
  *
+ * Half of them are split over several migrations, all pending in one run. The reference then gets a run (and
+ * a build of the application) for each: which of them a store meets together must not matter.
+ *
  * A failure prints fast-check's seed and the shrunk counterexample; `PROPERTY_SEED` replays it and
  * `PROPERTY_RUNS` raises the run count (CI keeps the default, a soak run can go much higher).
  */
@@ -33,6 +36,8 @@ import {
   ALL_KINDS,
   MODEL,
   MODES,
+  cutsArb,
+  describeSteps,
   exceeds15Digits,
   intentArb,
   layoutArb,
@@ -43,9 +48,10 @@ import {
   scriptOf,
   seed,
   wrongCopies,
+  type Cuts,
   type Intent,
   type Mode,
-  type Plan
+  type Script
 } from "../testing/migrationScenarios.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -55,9 +61,8 @@ const SEED = process.env.PROPERTY_SEED === undefined ? undefined : Number(proces
 type Outcome = { refused: string } | { rows: JsonObject[] };
 
 /** Every deploy of the scenario's script in turn; the first refusal ends it. */
-async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[], planned: Plan, mode: Mode, late: JsonObject[]): Promise<Outcome> {
+async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[], script: Script): Promise<Outcome> {
   await seed(backend, initial, rows);
-  const script = scriptOf(planned, mode, late);
   for (const deploy of script.deploys) {
     try {
       await deploy(backend, { skipLock: true });
@@ -138,6 +143,8 @@ afterAll(async () => {
 
 let dbSeq = 0;
 const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
+  // The reference itself: several migrations in one run against a run for each.
+  ["in-memory", async () => new InMemoryBackend()],
   ["SQLite", async () => new SQLiteBackend(new DatabaseSync(":memory:"))],
   ["IndexedDB", async () => new IndexedDBBackend({ name: `property-${dbSeq++}` })],
   [
@@ -170,7 +177,7 @@ const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
 // documents, and real Postgres covers the same lowering.
 void newDb;
 
-type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late: JsonObject[] };
+type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late: JsonObject[]; cuts?: Cuts };
 const I = (kind: Intent["kind"], pick: number, pick2: number, type: StoredType = "text", overwrite = false): Intent => ({
   kind,
   pick,
@@ -283,6 +290,24 @@ const REGRESSIONS: Scenario[] = ([
       intents: [{ ...I("add", 0, 0), fill: true }, I("index", 332534235, 0, "text", true)],
       mode: "gated",
       late: [{ uuid: "w00" }]
+    },
+    // a transform read its field in the type a later migration of the run gives it, and did nothing
+    {
+      initial: [{ name: "a", type: "integer" }, { name: "b", type: "text" }],
+      rows: [{ uuid: "r00", a: 5 }, { uuid: "r01" }],
+      intents: [I("transform", 0, 0), I("retype", 0, 0, "text")],
+      mode: "plain",
+      late: [],
+      cuts: [true]
+    },
+    // ... and one field under the name the next migration gives it, the other as text
+    {
+      initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+      rows: [{ uuid: "r00", a: 5, b: ["x"] }],
+      intents: [I("transform", 0, 0), I("rename", 1, 0), I("rename", 0, 0), I("transform", 0, 0)],
+      mode: "gated",
+      late: [],
+      cuts: [true, false, true]
     }
   ]);
 
@@ -292,26 +317,27 @@ const scenarioArb = layoutArb.chain((initial) =>
     rows: recordsOf(initial),
     intents: fc.array(intentArb(ALL_KINDS), { minLength: 1, maxLength: 5 }),
     mode: fc.constantFrom(...MODES),
-    late: lateRowsOf(initial)
+    late: lateRowsOf(initial),
+    cuts: cutsArb
   })
 );
 
 describe("random migrations over random records", () => {
   for (const [name, make] of BACKENDS) {
-    it(`${name} matches the in-memory reference`, async (context) => {
+    it(`${name} ${name === "in-memory" ? "leaves the same from one run as from a run for each" : "matches the in-memory reference"}`, async (context) => {
       const probe = await make();
       if (!probe) return context.skip();
       await fc.assert(
-        fc.asyncProperty(scenarioArb, async ({ initial, rows, intents, mode, late }) => {
+        fc.asyncProperty(scenarioArb as fc.Arbitrary<Scenario>, async ({ initial, rows, intents, mode, late, cuts }) => {
           const planned = plan(initial, intents);
-          const description = [`(${mode})`, ...planned.describe];
+          const description = [`(${mode})`, ...describeSteps(planned, cuts)];
           if (!planned.steps.length) return;
           fc.pre(!(name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...late])));
-          const expected = await outcome(new InMemoryBackend(), initial, rows, planned, mode, late);
+          const expected = await outcome(new InMemoryBackend(), initial, rows, scriptOf(planned, mode, late, cuts, true));
           // The one thing the reference could get wrong with every store: a rolled back index keeps nothing.
           if ("rows" in expected && mode !== "rollback") expect(wrongCopies(expected.rows, planned.indexes)).toEqual([]);
           const backend = (await make())!;
-          const actual = await outcome(backend, initial, rows, planned, mode, late);
+          const actual = await outcome(backend, initial, rows, scriptOf(planned, mode, late, cuts));
           (backend as Partial<{ close(): void }>).close?.();
           expect({ steps: description, ...actual }).toEqual({ steps: description, ...expected });
         }),

@@ -321,13 +321,18 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
   }
   if (blockers.length) throw new MigrationBlockedError(blockers);
 
-  for (const target of targets) {
+  // What each `down` leaves still to run, as in a run: those after it, and the contracts other migrations owe.
+  // (One that throws does so again in its turn, once the ones before it are reverted.)
+  const downs = await Promise.all(targets.map((target) => downOps(byName.get(target.name)!).catch(() => [])));
+  const owed = rows.filter((row) => row.phase === "contract" && row.status === "pending").flatMap((row) => row.ops);
+  for (const [index, target] of targets.entries()) {
     const migration = byName.get(target.name)!;
-    const ops = withFills(await downOps(migration), "expand", [], options.models ?? {}, isColumnar(backend));
+    const later = [...downs.slice(index + 1).flat(), ...owed];
+    const ops = withFills(await downOps(migration), "expand", later, options.models ?? {}, isColumnar(backend));
     // The resume point lives on the expand row being undone, so an interrupted rollback continues where
     // it stopped instead of reverting reverted pages again — and a run meanwhile refuses to treat the
     // half-reverted migration as applied.
-    await runPhase(backend, migration, ops, "expand", options, {
+    await runPhase(backend, migration, ops, "expand", { ...options, later }, {
       resume: decodeRollback(target.cursor),
       progress: (point) => ({ ...target, cursor: encodeRollback(point) }),
       done: () => [],
@@ -610,8 +615,7 @@ async function executeOps(
       ...("model" in op
         ? {
             typesAfter: typesAfter(options, ops, index, op.model),
-            indexesNow: indexesNow(options, ops, index, op.model),
-            addedLater: fieldsAdded(options.later ?? [], op.model)
+            indexesNow: indexesNow(options, ops, index, op.model)
           }
         : {}),
       ...(beforePage ? { beforePage } : {}),
@@ -652,37 +656,43 @@ async function executeOps(
   }
 }
 
+/** What is still to run after `ops[index]`: the rest of its phase, then every later phase of the run. */
+const remaining = (options: Running, ops: MigrationOp[], index: number): MigrationOp[] => [...ops.slice(index + 1), ...(options.later ?? [])];
+
 /**
- * `model`'s field types right after `ops[index]`: the run's layout (the shape once the remaining ops
- * have run) with every later op of the phase undone, back to front. A field a later step renames away
- * gets the type it has now, and one a later step retypes its current type, rather than being read as
- * whatever the catalog says (plain text, for every text-backed type) or as its later type.
+ * `model`'s field types right after `ops[index]`: the run's layout (the shape once every remaining op has
+ * run, those of the migrations after this one too) with each remaining op undone, back to front. A field a
+ * later step renames away gets the type it has now, and one a later step retypes its current type, rather
+ * than being read as whatever the catalog says (plain text, for every text-backed type) or as its later type.
  */
 function typesAfter(options: Running, ops: MigrationOp[], index: number, model: string): Map<string, string> {
   const types = new Map((options.models?.[model]?.fields ?? []).map((field) => [field.name, field.type as string]));
-  for (let later = ops.length - 1; later > index; later--) {
-    const op = ops[later]!;
+  const ahead = remaining(options, ops, index);
+  let created = false;
+  for (let at = ahead.length - 1; at >= 0; at--) {
+    const op = ahead[at]!;
     if (!("model" in op) || op.model !== model) continue;
     if (op.kind === "renameField") {
       types.delete(op.to);
       types.set(op.from, op.type);
     } else if (op.kind === "retypeField" && op.from !== undefined) {
       types.set(op.field, op.from);
-    } else if (op.kind === "addField" || op.kind === "dropField") {
-      types.delete(op.field); // added later: not there yet; dropped later: its type isn't known here
+    } else if (op.kind === "copyField") {
+      // The only thing to say what a field dropped after the copy holds.
+      if (op.fromType !== undefined && !types.has(op.from)) types.set(op.from, op.fromType);
+      if (!types.has(op.to)) types.set(op.to, op.type);
+    } else if (op.kind === "addField") {
+      types.delete(op.field); // not there yet, or there from before a drop, in a type not known here
+    } else if (op.kind === "dropField" && ops.includes(op)) {
+      types.delete(op.field); // its type isn't known here
+      // (A later phase's drop leaves it: a window's legacy field is declared until its contract runs.)
+    } else if (op.kind === "createModel") {
+      created = true;
+    } else if (op.kind === "dropModel" && created) {
+      types.clear(); // the layout is that of the model created in its place
     }
   }
   return types;
-}
-
-/** The fields of `model` that `ops` add. */
-function fieldsAdded(ops: readonly MigrationOp[], model: string): Set<string> {
-  const added = new Set<string>();
-  for (const op of ops) {
-    if (op.kind === "addField" && op.model === model) added.add(op.field);
-    if (op.kind === "renameField" && op.model === model) added.add(op.to);
-  }
-  return added;
 }
 
 /**
@@ -695,8 +705,9 @@ function fieldsAdded(ops: readonly MigrationOp[], model: string): Set<string> {
  */
 function indexesNow(options: Running, ops: MigrationOp[], index: number, model: string): IndexSpec[] {
   const later = new Set<string>();
-  for (const op of [...ops.slice(index + 1), ...(options.later ?? [])]) {
+  for (const op of remaining(options, ops, index)) {
     if (op.kind === "addIndex" && op.model === model) later.add(op.index.name);
+    if (op.kind === "createModel" && op.model === model) for (const { name } of op.indexes ?? []) later.add(name);
     if (op.kind === "dropIndex" && op.model === model) later.add(op.index);
   }
   return (options.models?.[model]?.indexes ?? []).filter((spec) => !later.has(spec.name));
