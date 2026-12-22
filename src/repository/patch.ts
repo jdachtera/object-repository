@@ -54,7 +54,16 @@ function isPatchOp(value: unknown): value is PatchOp {
 /** Value equality for array ops — `===` for scalars, structural for objects/arrays. Also used for
  *  dirty-field diffing (`Repository.changedFields`), where a field may be absent on either side. */
 export function sameValue(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
+  return a === b || comparable(a) === comparable(b);
+}
+
+function comparable(value: JsonValue | undefined): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    // A bigint inside it, which has no JSON: Mongo's driver returns a 64-bit integer as one with `useBigInt64`.
+    return JSON.stringify(value, (_key, part: unknown) => (typeof part === "bigint" ? `${part}n` : part));
+  }
 }
 
 /**

@@ -17,8 +17,9 @@
 import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
+import { copyStored } from "../core/copy.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../core/bigint.ts";
-import { decimalKey, decimalKeyText, decimalSpec, decimalUnits, isDecimalKey, type DecimalType } from "../core/decimal.ts";
+import { decimalKey, decimalKeyText, decimalSpec, decimalUnits, isDecimalKey, plainDecimal, type DecimalType } from "../core/decimal.ts";
 import { canonicalVector, formatVector, parseVector, vectorDimensions, vectorIssue, type VectorType } from "../core/vector.ts";
 
 /** A value that has no exact representation under the target type. */
@@ -45,6 +46,7 @@ export class CoercionError extends ObjectRepositoryError {
 export function coerce(value: JsonValue, to: StoredType, from?: StoredType): JsonValue {
   if (value === null) return null;
   if (from === to) return value;
+  if (to !== "json" && to !== "scalar" && to !== "array") value = ofDriver(value);
   const decimal = decimalSpec(to);
   if (decimal) {
     // An amount at the target's precision and scale: a key re-scaled (only ever widened), else a number or text.
@@ -100,6 +102,7 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
       }
       return JSON.stringify(value);
     case "scalar":
+    default: // or a type this doesn't know, such as "embedded": kept as it is, never dropped
       return value;
   }
 }
@@ -161,5 +164,16 @@ function toBoolean(value: JsonValue): boolean {
 
 /** A private copy of a value, so a copied field never aliases its source (objects, arrays). */
 export function cloneValue<T extends JsonValue>(value: T): T {
-  return value !== null && typeof value === "object" ? structuredClone(value) : value;
+  return copyStored(value);
+}
+
+/**
+ * A number or an id in a document store's own type (Mongo's Long, Decimal128, ObjectId) in a form `coerce` knows:
+ * how a field the store wasn't told the type of comes back. Anything else is itself.
+ */
+function ofDriver(value: JsonValue): JsonValue {
+  const type = typeof value === "object" && value !== null ? (value as { _bsontype?: unknown })._bsontype : undefined;
+  if (type === "Long") return bigintKeyOf(value)!;
+  if (type === "Decimal128") return plainDecimal(String(value));
+  return type === "ObjectId" ? String(value) : value;
 }

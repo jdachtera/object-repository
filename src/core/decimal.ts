@@ -110,7 +110,7 @@ export function decimalKeyOf(value: unknown, precision: number, scale: number): 
 }
 
 /** Text in exponent form (`1.2E+3`, as Decimal128 or a float prints) as plain decimal digits. */
-function plainDecimal(text: string): string {
+export function plainDecimal(text: string): string {
   const match = /^([+-]?)(\d*)(?:\.(\d*))?[eE]([+-]?\d+)$/.exec(text.trim());
   if (!match) return text;
   const [, sign, whole = "", fraction = "", exponentText] = match;

@@ -23,6 +23,7 @@ import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp, Rewr
 import { isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
+import { copyStored } from "../core/copy.ts";
 import { sameValue } from "../repository/patch.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
@@ -355,7 +356,7 @@ async function rewrite(
     // A transform gets its own copy: one that edits a nested value in place would otherwise edit
     // `row` too, and the diff against it — what a store that writes only changed fields relies
     // on — would find nothing to write.
-    const next = change(op.kind === "transform" ? withoutFields(structuredClone(row), kept) : row);
+    const next = change(op.kind === "transform" ? withoutFields(copyStored(row), kept) : row);
     if (next === null) {
       if (!removeOnNull) return null; // unchanged — skip, which is what makes a re-run free
       if (op.kind === "transform" && op.phase === "expand") {
