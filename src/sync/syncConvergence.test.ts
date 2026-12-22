@@ -302,7 +302,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     }
     await settle();
     const now = await agree(`the last edits of phase ${phase}`);
-    expect(Object.fromEntries(Object.keys(last).map((uuid) => [uuid, now[uuid]?.tag])), trace.join("; ")).toEqual(last);
+    expect(Object.fromEntries(Object.keys(last).map((uuid) => [uuid, now[uuid]?.tag])), `${mode} seed ${seed}: ${trace.join("; ")}`).toEqual(last);
   }
   for (const d of devices) (d.local as Partial<{ close(): void }>).close?.();
 }

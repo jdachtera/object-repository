@@ -37,6 +37,10 @@ export class WhatUsersDid {
   /** The versions the server stored, and those it refused, with the record each is of. */
   private readonly taken = new Map<string, string>();
   private readonly refused = new Map<string, string>();
+  /** The versions a replica saved a user's record under again by itself, with that record's. */
+  private readonly again = new Map<string, string>();
+  /** What each record a replica stored was merged of, with field-level sync. */
+  private readonly merged: Array<Set<string>> = [];
   /** When the server first had something of each version, by itself or as that of a field. */
   private readonly arrived = new Map<string, number>();
 
@@ -55,6 +59,7 @@ export class WhatUsersDid {
         if (name === "save") {
           return (...args: Parameters<Backend["save"]>) => {
             if (args[0] === "_outbox") queued.push(structuredClone(args[1]) as never);
+            else if (args[1]._fieldVersions) this.merged.push(new Set(versionsIn(args[1])));
             return target.save(...args);
           };
         }
@@ -83,11 +88,13 @@ export class WhatUsersDid {
     for (const { change, insert } of entries) {
       const { uuid, kind, version, record } = change;
       const stood = before.get(uuid);
+      if (stood?._version === version) continue; // a save that changed nothing
       const made = kind === "saved" && (insert !== undefined || !stood || stood._deleted === true) ? (insert || this.based ? "create" : "save") : undefined;
       // Without the context: a user's save a conflict was opened over, or what the replica saved again by itself.
       const again = !user && kind === "saved" ? this.done.filter((each) => each.uuid === uuid && data(each.record) === data(record!)).pop() : undefined;
       this.from.set(version, [...versionsIn(stood), ...(user?.knowing ?? []), ...(again ? [again.version] : [])]);
-      if (!again) this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, ...(made ? { made } : {}) });
+      if (again) this.again.set(version, again.version);
+      else this.done.push({ uuid, kind, version, record: record!, fields: change.fieldVersions ?? {}, ...(made ? { made } : {}) });
       before.set(uuid, record!);
     }
   }
@@ -164,13 +171,25 @@ export class WhatUsersDid {
     for (const [field, value] of Object.entries(record)) {
       const by = saves.filter((save) => save.record[field] === value && (save.fields[field] ?? save.version) === save.version);
       if (!by.length) return `${uuid}.${field}=${String(value)} is nobody's`;
-      const when = (version: string) => this.arrived.get(version) ?? Infinity;
+      const names = (version: string) => [version, ...[...this.again].filter(([, of]) => of === version).map(([each]) => each)];
+      const when = (version: string) => Math.min(...names(version).map((each) => this.arrived.get(each) ?? Infinity));
       const byField = Object.keys(by[0]!.fields).length > 0;
-      // An edit that beats every removal of `a`, of a record that `root` made and the server had merged with it by then.
+      // An edit that beats every removal of `a`, of a record that `root` made and that was one with it by then: on the
+      // server, before the removal got there, or on a device that hadn't heard of the removal.
+      const isOne = (a: Done, root: Done, edit: Done) => {
+        const [one, other] = [names(a.version), [...names(root.version), ...names(edit.version)]];
+        return this.merged.some((versions) => one.some((each) => versions.has(each)) && other.some((each) => versions.has(each)));
+      };
       const bringsBack = (edit: Done, root: Done, a: Done) =>
-        removals.every((removal) => !removal.knew.has(a.version) || (edit.version > removal.version && (root.made === "save" || when(root.version) < when(removal.version))));
+        removals.every((removal) => {
+          if (!removal.knew.has(a.version)) return true;
+          if (names(edit.version).every((version) => version < removal.version)) return false;
+          return root.made === "save" || when(removal.version) >= Math.min(when(root.version), when(edit.version)) || isOne(a, root, edit);
+        });
       const sameRecord = (a: Done, b: Done) => a === b || roots.get(b)!.some((root) => roots.get(a)!.includes(root) || (byField && bringsBack(b, root, a)));
-      if (!by.some((save) => standing.some((each) => sameRecord(save, each)))) return `${uuid}.${field}=${String(value)} is of a record that was removed`;
+      // A server that merges an edit with what it missed takes it into whatever record is there by then.
+      const unseen = (save: Done) => this.based && !removals.some((removal) => removal.knew.has(save.version));
+      if (!by.some((save) => unseen(save) || standing.some((each) => sameRecord(save, each)))) return `${uuid}.${field}=${String(value)} is of a record that was removed`;
     }
     return null;
   }
