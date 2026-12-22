@@ -477,8 +477,9 @@ export class SqlBackend
     present: Set<string>
   ): Promise<Lowered | null | "clear"> {
     const [table, from, to] = [this.dialect.ref(op.model), this.dialect.column(op.from), this.dialect.column(op.to)];
+    if (this.dialect.collation && !(await this.alterDialect()).collation) return null; // pg-mem: a row found by its key is the one before the ALTER
     // What an older build writes to the old column between the statements would go with it.
-    if (this.held && (await this.alterDialect()).collation) await this.exec.run(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`, []);
+    if (this.held && this.dialect.collation) await this.exec.run(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`, []);
     const vectors = this.vectorColumns.get(op.model);
     const kinds = await this.columnKinds(op.model);
     const kind = vectors?.has(op.from) ? kinds.get(op.from) : columnKindOf(this.dialect.columnType(op.type));

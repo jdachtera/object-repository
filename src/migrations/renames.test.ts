@@ -141,7 +141,7 @@ describe("a field renamed aside, and a new one under its name", () => {
     await orm.migrate([{ name: "steps", up }]);
     const { docs } = await start(backend, "rnm_later", next);
     return (await docs.all().sort("uuid").list()).map(({ label, flag, n }: any) => [label, flag, n]);
-  }, 120_000, { "Postgres (pg-mem)": "pg-mem finds a row by its key as it was before a column of it was renamed" });
+  });
 
   onEveryEngine(engines, "a whole history runs on a new store whose models are defined first", async (backend) => {
     const next = { priceCents: integer(), price: decimal({ precision: 10, scale: 2 }), size: text() };
