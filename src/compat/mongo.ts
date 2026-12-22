@@ -18,7 +18,7 @@ import type { JsonValue } from "../core/types.ts";
 import type { Repository } from "../repository/Repository.ts";
 import type { QueryCollection } from "../repository/QueryCollection.ts";
 import type { InferModel, PropertyMap } from "../properties/infer.ts";
-import { set, unset, inc, mul, push, addToSet, pull, type PatchSpec, type PatchSpecFor } from "../repository/patch.ts";
+import { set, unset, inc, mul, push, addToSet, pull, applyPatch, normalizePatch, type PatchSpec, type PatchSpecFor } from "../repository/patch.ts";
 // `parseMongoFilter` lives in the expression layer (core-reachable, no Mongo-driver dependency); this
 // facade re-exports it so `object-repository/compat/mongo` stays a one-stop surface for a Mongo-syntax migration.
 import { parseMongoFilter, isOperatorObject, type MongoFilter } from "../expressions/mongoFilter.ts";
@@ -245,15 +245,17 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
   };
 
   /**
-   * `write` what matches, or insert the seed document of an upsert (filter equality + $set + $setOnInsert) where
-   * nothing does (`write` answers `null`). A document that is there by the time of the insert may be the one another
+   * `write` what matches, or insert the document of an upsert where nothing does (`write` answers `null`): the filter's
+   * equalities and `$setOnInsert`, with the update's other operators applied, so `$inc` counts from 0 as it does in Mongo. A document that is there by the time of the insert may be the one another
    * upsert has just inserted: it is looked for once more, and only refused if it doesn't match.
    */
   const writeOrInsert = async <R>(filter: MongoFilter, update: MongoUpdate, write: () => Promise<R | null>): Promise<{ written: R } | { inserted: T }> => {
     const written = await write();
     if (written !== null) return { written };
     try {
-      const [inserted] = await insert([{ ...equalityFields(filter), ...plainObject(update.$set), ...plainObject(update.$setOnInsert) } as Partial<T>]);
+      const seed: Record<string, JsonValue> = { ...equalityFields(filter), ...plainObject(update.$setOnInsert) };
+      applyPatch(seed, normalizePatch(parseMongoUpdate(update)));
+      const [inserted] = await insert([seed as Partial<T>]);
       return { inserted: inserted! };
     } catch (error) {
       const again = error instanceof UniqueConstraintError ? await write() : null;

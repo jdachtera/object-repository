@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { mongoCollection } from "./mongo.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
+import { array, date, integer, text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -139,6 +139,37 @@ describe("inserts of a document whose uuid is stored", () => {
 
   it("are refused on a backend that has no insert-only writes too", async () => {
     expect(await scenario(multiWriteBackend({ primary: new InMemoryBackend(), secondaries: [new InMemoryBackend()] }))).toEqual(answer);
+  });
+});
+
+describe("an upsert that inserts", () => {
+  onEveryEngine(engines, "applies every operator of the update, as the next one does", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const counters = mongoCollection(orm.define({ name: "cmw_count", properties: { n: integer(), twice: integer(), tags: array<string>(), by: text(), at: date(), gone: text() } }));
+    await orm.ready();
+    const update = {
+      $inc: { n: 2 },
+      $mul: { twice: 2 },
+      $push: { tags: { $each: ["a", "b"] } },
+      $set: { by: "ann" },
+      $setOnInsert: { gone: "never", at: new Date(5) },
+      $unset: { gone: "" }
+    };
+    const seen: unknown[] = [];
+    const read = async (uuid: string) => {
+      const { n, twice, tags, by, at, gone } = (await counters.findOne({ uuid }))!;
+      seen.push([n, twice, tags, by, at?.getTime(), gone ?? null]);
+    };
+    for (let i = 0; i < 2; i++) {
+      await counters.updateOne({ uuid: "one" }, update, { upsert: true });
+      await read("one");
+    }
+    await counters.updateMany({ uuid: "many" }, { $inc: { n: 1 }, $addToSet: { tags: "x" } }, { upsert: true });
+    await read("many");
+    const found = await counters.findOneAndUpdate({ uuid: "found" }, { $inc: { n: -1 } }, { upsert: true });
+    seen.push(found?.n);
+    expect(seen).toEqual([[2, 0, ["a", "b"], "ann", 5, null], [4, 0, ["a", "b", "a", "b"], "ann", 5, null], [1, undefined, ["x"], undefined, undefined, null], -1]);
+    return seen.length;
   });
 });
 
