@@ -147,7 +147,8 @@ A compare-and-set target also offers:
 - `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
 - `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
-  two changes from the same version commit; the other push is read again and merged or refused. A
+  two changes from the same version commit; the other push is read again and merged or refused, as often as
+  others get there first (for ten seconds at most: it then fails, and the client pushes again). A
   changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
 
 ## Server-pushed sync

@@ -99,8 +99,13 @@ export interface SyncStampInput {
   ctx: Context;
 }
 
-/** How often a push is tried again when another process took a record's next version first. */
-const MAX_TRIES = 8;
+/**
+ * How long a push is tried again when another process took a record's next version first, and how often at
+ * least. Each such loss is another push stored, so on a record many write at once any count can be reached
+ * by a push that is merely unlucky.
+ */
+const TRY_MS = 10_000;
+const MIN_TRIES = 8;
 
 /** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`): the highest ones. */
 const MAX_GAPS = 1_000;
@@ -391,13 +396,16 @@ export class BackendSyncTarget implements SyncTarget {
 
   /** A push, again from a fresh read when another process took a record's next version first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
+    const until = Date.now() + TRY_MS;
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.applyPush(changes, ctx);
       } catch (error) {
         // Only the log's own guard: a unique key of the application's (beforeCommit) fails as it is.
-        if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel || attempt >= MAX_TRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.random() * 15 * attempt));
+        if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel) throw error;
+        if (attempt >= MIN_TRIES && Date.now() > until) throw error;
+        // Not longer with each loss: that would leave the race to the others, who don't wait.
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
       }
     }
   }
