@@ -85,7 +85,7 @@ Paths 2 and 3 throw `ScanLimitError` (`SCAN_LIMIT`) past `maxScan`.
 
 | Index | Field | Holds |
 | --- | --- | --- |
-| `vector: { portable: "compact" }` | `__vec_<field>` | one bit per dimension (its sign), base64: 256 characters for 1,536 dimensions |
+| `vector: { portable: "compact" }` | `__vec_<field>` | one bit per dimension and three numbers, base64: 268 characters for 1,536 dimensions |
 | `text: true, portable: true` | `__words_<field>` | the distinct words of that field, folded (case and accents) |
 
 The field never appears on an instance. Property names starting with `__` are refused. Two indexes over one
@@ -94,11 +94,31 @@ takes it as a column: `derivedFieldNames(index)` gives the names.
 It is written on every engine, Postgres included: a replica synced to IndexedDB or a Postgres without
 pgvector can then use it. Leave `portable` out where only pgvector will ever search.
 
-**Compact vectors.** The search reads only uuids and compact copies, ranks them against the full query
-vector, then loads the best `candidates` and scores them on their full vectors. Scores are therefore
-always exact; only which records reach the last step is approximate. This saves transfer and parsing, not
-the pass over the matching records. IndexedDB reads whole records either way, so there it saves only the
-parsing.
+**Compact vectors.** The copy says for each dimension whether the value is above the vector's own mean, and
+holds the mean, the standard deviation and the size of a typical step from the mean. The search reads only
+uuids and compact copies, estimates each score from them and the full query vector, then loads the best
+`candidates` and scores them on their full vectors. Scores are therefore always exact; only which records
+reach the last step is approximate. This saves transfer and parsing, not the pass over the matching
+records. IndexedDB reads whole records either way, so there it saves only the parsing.
+
+How much of the true top 10 it finds depends on the data. Measured with 20,000 vectors of 768 dimensions and
+the default 200 candidates (cosine / dot / euclidean):
+
+| Vectors | Found |
+| --- | --- |
+| clustered, as text embeddings are | 0.86 / 0.86 / 0.86 |
+| independent random values, unrelated query | 0.77 / 0.78 / 0.91 |
+| the same, of very different lengths | 0.80 / 0.94 / 1.00 |
+| no negative values, uniform | 0.92 / 1.00 / 0.91 |
+| no negative values, half of them 0 | 0.93 / 0.93 / 0.93 |
+| word counts, 95% zeros | 0.82 / 0.96 / 0.49 |
+| random signed values, 95% zeros | 0.40 / 0.61 / 0.65 |
+| no negative values, a few far larger than the rest | 0.32 / 0.32 / 0.32 |
+
+So it suits embeddings. For very sparse data, or where a few dimensions carry most of a vector, raise
+`candidates` or search with `exact: true`, and check the result against `exact: true` on your own data either
+way. All-zero and constant vectors, as some applications store for a failed embedding, don't take the places
+of others.
 
 **Words.** With the engine's own text search unavailable, `search(…, { index })` asks the store for records
 holding every word of the query instead of reading all of them. Matching is by whole word, as in an

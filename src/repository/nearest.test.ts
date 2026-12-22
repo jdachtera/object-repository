@@ -85,6 +85,38 @@ describe("nearest()", () => {
     expect(found / 200).toBeGreaterThan(0.9); // 24 dimensions is far fewer than a model's hundreds
   });
 
+  it("does so for vectors without negative values, of any length, by every metric", async () => {
+    const random = seededRandom(21);
+    const positive = (scale: number) => Array.from({ length: DIMENSIONS }, () => scale * random());
+    const { chunks } = await setup(new InMemoryBackend(), METRICS.map(portable), 0);
+    for (let n = 0; n < 3000; n++) chunks.save(chunks.createInstance({ uuid: `p${n}`, n, embedding: positive(1 + 3 * random()) }));
+    await chunks.persist();
+    for (const metric of METRICS) {
+      let found = 0;
+      for (let q = 0; q < 20; q++) {
+        const query = positive(2);
+        const exact = new Set((await chunks.all().nearest("embedding", query, { metric, exact: true })).map((hit) => hit.record.uuid));
+        for (const hit of await chunks.all().nearest("embedding", query, { metric })) if (exact.has(hit.record.uuid)) found++;
+      }
+      expect([metric, found / 200]).toEqual([metric, expect.toSatisfy((recall: number) => recall > 0.9)]);
+    }
+  });
+
+  it("isn't crowded out by all-zero and constant vectors, by any metric", async () => {
+    const { chunks } = await setup(new InMemoryBackend(), METRICS.map(portable), 0);
+    const query = vectors(1, 13)[0]!.map((value) => value - 0.2); // its sum is below zero, where a copy of no bits scores high
+    for (const [n, embedding] of vectors(15, 17).entries()) chunks.save(chunks.createInstance({ uuid: `r${n}`, n, embedding }));
+    for (let n = 0; n < 300; n++) {
+      chunks.save(chunks.createInstance({ uuid: `a-zero${n}`, n, embedding: new Array(DIMENSIONS).fill(0) }));
+      chunks.save(chunks.createInstance({ uuid: `b-constant${n}`, n, embedding: new Array(DIMENSIONS).fill(0.01 * (n + 1)) }));
+    }
+    await chunks.persist();
+    for (const metric of METRICS) {
+      const through = await chunks.all().nearest("embedding", query, { metric });
+      expect([metric, plain(through)]).toEqual([metric, plain(await chunks.all().nearest("embedding", query, { metric, exact: true }))]);
+    }
+  });
+
   it("still finds a record whose compact copy is missing", async () => {
     const backend = new InMemoryBackend();
     const { chunks } = await setup(backend, [portable("cosine")]);

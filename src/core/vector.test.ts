@@ -1,6 +1,6 @@
 /** Vectors as text, their scores, and the compact copy a `portable` vector index keeps. */
 import { describe, expect, it } from "vitest";
-import { compactScorer, compactVector, formatVector, parseVector, vectorIssue, vectorScore } from "./vector.js";
+import { compactScorer, compactVector, formatVector, isFlatCopy, parseVector, vectorIssue, vectorScore } from "./vector.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
 describe("the stored form", () => {
@@ -40,22 +40,56 @@ describe("scores", () => {
 });
 
 describe("compact copies", () => {
-  it("take one bit a dimension and are ranked by the signs' weighted sum", () => {
-    const random = seededRandom(2);
-    for (const size of [1, 5, 6, 7, 1536]) {
-      const query = Array.from({ length: size }, () => random() - 0.5);
-      const stored = Array.from({ length: size }, () => random() - 0.5);
+  const random = seededRandom(2);
+  const make = (size: number, value = () => random() - 0.5) => Array.from({ length: size }, value);
+  const spread = (vector: number[]) => {
+    const mean = vector.reduce((sum, value) => sum + value, 0) / vector.length;
+    return { mean, offsets: vector.map((value) => value - mean) };
+  };
+
+  it("hold the signs of the values around their mean, and estimate the dot product from them", () => {
+    for (const size of [2, 5, 6, 7, 1536]) {
+      const [query, stored] = [make(size), make(size, () => 3 + random())];
       const copy = compactVector(stored);
-      expect(copy).toHaveLength(Math.ceil(size / 6));
-      const byHand = query.reduce((sum, value, i) => sum + (stored[i]! > 0 ? value : -value), 0);
-      expect(compactScorer(query)(copy)).toBeCloseTo(byHand, 9);
+      expect(copy).toHaveLength(12 + Math.ceil(size / 6));
+      const [q, s] = [spread(query), spread(stored)];
+      const step = s.offsets.reduce((sum, value) => sum + value * value, 0) / s.offsets.reduce((sum, value) => sum + Math.abs(value), 0);
+      const byHand = size * q.mean * s.mean + q.offsets.reduce((sum, value, i) => sum + (s.offsets[i]! > 0 ? value : -value) * step, 0);
+      const estimate = compactScorer("dot", query)(copy)!;
+      expect(Math.abs(estimate - byHand)).toBeLessThan(1e-3 * (1 + Math.abs(byHand))); // the three numbers keep 4 digits
+    }
+  });
+
+  it("give a vector without any spread its exact place, by every metric", () => {
+    const query = make(30);
+    const stored = [new Array(30).fill(0), new Array(30).fill(0.7), new Array(30).fill(-2), new Array(1).fill(5)] as number[][];
+    for (const metric of ["cosine", "dot", "euclidean"] as const) {
+      const rank = compactScorer(metric, query);
+      const [zero, up, down, other] = stored.map((vector) => rank(compactVector(vector)));
+      const exact = stored.map((vector) => vectorScore(metric, query, vector));
+      expect(other).toBeNull();
+      expect(stored.map((vector) => isFlatCopy(compactVector(vector)))).toEqual([true, true, true, true]);
+      expect(up! > down!).toBe(exact[1]! > exact[2]!);
+      if (metric === "cosine") expect(zero).toBeNaN(); // it has no direction, so no score
+      else expect(zero! > up!).toBe(exact[0]! > exact[1]!);
+    }
+  });
+
+  it("stay in range for the largest and the smallest values", () => {
+    for (const scale of [3.4e38, 1, 1e-44]) {
+      const near = make(60, () => (random() > 0.5 ? scale : -scale));
+      const far = near.map((value) => -value);
+      const rank = compactScorer("cosine", near.map((value) => value / scale));
+      expect(rank(compactVector(near))!).toBeGreaterThan(rank(compactVector(far))!);
+      expect(isFlatCopy(compactVector(near))).toBe(false);
     }
   });
 
   it("score nothing for a copy of another length or of other characters", () => {
-    const rank = compactScorer(new Array(12).fill(1));
-    expect(rank("A")).toBeNull();
-    expect(rank("A!")).toBeNull();
-    expect(rank("Aé")).toBeNull();
+    const query = make(12);
+    const rank = compactScorer("cosine", query);
+    const copy = compactVector(query);
+    expect(rank(copy)).not.toBeNull();
+    for (const other of [copy.slice(1), `${copy}A`, `${copy.slice(0, -1)}!`, `é${copy.slice(1)}`, `!${copy.slice(1)}`]) expect(rank(other)).toBeNull();
   });
 });
