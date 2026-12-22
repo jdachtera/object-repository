@@ -219,7 +219,8 @@ export class BackendSyncTarget implements SyncTarget {
     this.atomic = options.atomic;
     this.backend = backend;
     this.changelogModel = options.changelogModel ?? "__sync_changes__";
-    const orm = new RepositoryManager({ backend });
+    // Another process may append to the same store: its changes are never on this one's feed, so nothing is cached.
+    const orm = new RepositoryManager({ backend, readThrough: true });
     this.orm = orm;
     this.sequenceName = `${options.changelogModel ?? "__sync_changes__"}.seq`;
     this.gapTimeoutMs = options.gapTimeoutMs ?? 60_000;

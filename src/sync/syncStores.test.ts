@@ -3,6 +3,9 @@
  * its bases in included), and as the one the server keeps its log in.
  */
 import "fake-indexeddb/auto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -70,6 +73,29 @@ onEveryEngine(engines, "the server's log forgets removals, and tells who missed 
     log: (await target.pull(null, ctx)).changes.map((change) => [change.uuid, change.kind]),
     resets: [await reset(null), await reset(null, ""), await reset("3"), await reset(null, "3"), await reset(cursor), await reset((await target.pull(null, ctx)).cursor)]
   };
+});
+
+describe("two server processes over one SQLite file", () => {
+  it("each pulls what the other took, asked the same again and again", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sync-hubs-"));
+    const open = () => new SQLiteBackend(new DatabaseSync(join(dir, "log.db")));
+    try {
+      const [one, two] = [new BackendSyncTarget(open()), new BackendSyncTarget(open())];
+      const put = (hub: BackendSyncTarget, uuid: string, at: number) => {
+        const version = `${String(at).padStart(15, "0")}:000000:A`;
+        return hub.push([{ model: "Note", uuid, kind: "saved", version, record: { uuid, _version: version } }], ctx);
+      };
+      await put(one, "n1", 1);
+      const { cursor } = await one.pull(null, ctx);
+      expect((await one.pull(cursor, ctx)).changes).toEqual([]);
+      await put(two, "n2", 2);
+      expect((await one.pull(cursor, ctx)).changes.map((change) => change.uuid)).toEqual(["n2"]);
+      // Beaten by what the other process stored.
+      expect((await put(one, "n2", 1)).conflicts.map((change) => change.uuid)).toEqual(["n2"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("bases a build up to 3.0.0-rc.9 stored", () => {
