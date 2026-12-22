@@ -65,6 +65,19 @@ function interrupted(backend: Backend, write: () => Promise<unknown>): Backend {
   });
 }
 
+/** `backend` through a layer written for 3.0.0-rc.9: it passes on patches and transactions, and knows of no `queueRewrite`. */
+function older(backend: Backend): Backend {
+  return new Proxy(backend, {
+    get(target, key) {
+      if (key === "queueRewrite" || key === "rewritesPerPersist" || key === "rewritesApart") return undefined;
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== "function") return value;
+      if (key === "transaction") return (run: (tx: Backend) => Promise<unknown>, ...rest: unknown[]) => value.call(target, (tx: Backend) => run(older(tx)), ...rest);
+      return value.bind(target);
+    }
+  });
+}
+
 type Jobs = ReturnType<typeof define>["jobs"];
 const words = concat(field("title"), "!");
 
@@ -135,6 +148,14 @@ describe("a write between a patch's read and its write", () => {
     const won = (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
     const rows = await stored(backend);
     return { won, rows: rows.map(({ total, stats }) => ({ total, likes: stats.likes, more: Object.entries(stats.more!).sort() })) };
+  }, undefined, noRaces);
+
+  onEveryEngine(engines, "many at once: every inc counts, through a layer from before 3.0.0 too", async (backend) => {
+    await seed(backend);
+    const callers = [0, 1, 2].map(() => define(older(backend)).jobs);
+    await Promise.all(callers.flatMap((jobs) => [0, 1, 2].map(() => jobs.patch("a", { total: inc("1.00"), "stats.views": inc(1) } as never))));
+    await Promise.all(callers.map((jobs) => jobs.patchWhere(all(), { total: inc("0.50") } as never)));
+    return (await stored(backend)).map((row) => [row.total, row.stats.views]);
   }, undefined, noRaces);
 
   onEveryEngine(engines, "many at once: of one record, each told what its own write made of it", async (backend) => {
