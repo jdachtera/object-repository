@@ -69,6 +69,9 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
+- A flush a store couldn't begin (IndexedDB, while another tab holds up its upgrade) fails too. What a `persist()` was
+  to store is then queued for the next one, whose consequences for other records are worked out again; a write that is
+  stored at once is forgotten with its error, so that making it again doesn't make it twice.
 
 ## 3. Caches over a shared database
 

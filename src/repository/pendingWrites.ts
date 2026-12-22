@@ -53,6 +53,8 @@ export class Batch {
   outcome?: Promise<PersistResult>;
   /** Why it can't be stored any more: something of it went ahead, and was refused (`PendingWrites.refuse`). */
   refused?: { reason: unknown };
+  /** Whether what it carried is queued again, since its flush couldn't begin (`PendingWrites.requeue`). */
+  isRequeued = false;
   /** What failed flushes carried, where this one takes along what they may have left on the backend's queue. */
   retried: TakenWrites[] = [];
 
@@ -285,6 +287,18 @@ export class PendingWrites {
     if (batch === this.current) backend.discardPending?.();
     this.launch(batch);
     this.drop(batch, reason);
+  }
+
+  /**
+   * The flush of `batch`, which has failed, hadn't begun, and the store is to be asked again: what `batch` carried is
+   * queued for the next `persist()`, ahead of what is queued since, as it was before it was claimed.
+   */
+  requeue(batch: Batch, backend: Backend): void {
+    const again = new Batch();
+    again.join(batch);
+    again.join(this.current);
+    this.current = again;
+    backend.restorePending!(batch.queue!);
   }
 
   /**

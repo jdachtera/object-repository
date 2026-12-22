@@ -65,8 +65,8 @@ export interface Backend<_T = JsonObject> {
    * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
    * whole queue in the call's first synchronous step, before any `await`; a flush that fails leaves
    * nothing queued (and, where `capabilities.transactions` is set, stores none of it). But a flush a store
-   * couldn't begin (IndexedDB, while another tab keeps it from opening) goes back on the queue for the next one;
-   * `RepositoryManager.transaction` takes it off again.
+   * couldn't begin (IndexedDB, while another tab keeps it from opening) goes back on the queue for the next one. A
+   * repository takes it off again for a transaction and for a write that is stored at once (`Repository.create`).
    */
   persist(ctx: Context): Promise<PersistResult>;
 

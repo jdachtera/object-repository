@@ -24,6 +24,7 @@ import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "..
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
 import { backOff, PatchContentionError, patchReturning } from "./returning.ts";
 import { unchanged, unchangedInside } from "../backends/util/unchanged.ts";
+import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { hasNode, namedPaths } from "../expressions/names.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
@@ -794,7 +795,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const target = this.writeTarget();
     const batch = target.pending.claim(target.backend);
     batch.refused ??= target.pending.takeRefused();
-    await target.pending.exclusive(() => (batch.outcome ??= this.flushBatch(batch, target)));
+    await target.pending.exclusive(() => (batch.outcome ??= this.flushQueued(batch, target)));
     return this;
   }
 
@@ -829,7 +830,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         pending.discard(own, backend, error); // part of it may be queued
         throw error;
       }
-      return { queued, result: await (own.outcome = this.flushBatch(own, target)) };
+      try {
+        return { queued, result: await (own.outcome = this.flushBatch(own, target)) };
+      } catch (error) {
+        forgetFlush(error); // the caller's to make again: a store that couldn't begin the flush doesn't keep it for the next one
+        throw error;
+      }
     };
     return ahead ? pending.exclusive(flush) : flush();
   }
@@ -840,9 +846,24 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const { isQueued } = pending;
     if (pending.isRefused || !(isQueued || pending.hasFailed)) return;
     const batch = pending.claim(backend);
-    const flushing = (batch.outcome = this.flushBatch(batch, target));
+    const flushing = (batch.outcome = this.flushQueued(batch, target));
     if (pending.inTransaction) await flushing;
-    else await flushing.catch((error: unknown) => isQueued && pending.refuse(error)); // (else it has been told of)
+    // (One of what a failed flush left has been told of; and what waits for the store still is the next `persist()`'s to store.)
+    else await flushing.catch((error: unknown) => isQueued && !batch.isRequeued && pending.refuse(error));
+  }
+
+  /**
+   * `flushBatch`, for what was queued for a `persist()`: when the store couldn't begin the flush (`keptFlush.ts`), it
+   * waits for the next one, which works out anew what the removals come to.
+   */
+  private async flushQueued(batch: Batch, target: WriteTarget): Promise<PersistResult> {
+    try {
+      return await this.flushBatch(batch, target);
+    } catch (error) {
+      batch.isRequeued = batch.queue !== undefined && forgetFlush(error);
+      if (batch.isRequeued) target.pending.requeue(batch, target.backend);
+      throw error;
+    }
   }
 
   /**
@@ -873,6 +894,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         });
       } catch (error) {
         // A relation (`restrict`), or a layer below as a consequence was queued, refused it: none of it is stored.
+        batch.removals.unshift(...removals);
         pending.discard(batch, backend, error);
         throw error;
       }
@@ -885,6 +907,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const moved = consequences.length > 0 && (error as { code?: unknown } | null)?.code === REMOVAL_CONDITION;
         const again = own !== undefined && !queue && moved && attempt < CHECKED_ATTEMPTS;
         if (!again) {
+          batch.removals.unshift(...removals);
           pending.drop(batch, error);
           throw error;
         }

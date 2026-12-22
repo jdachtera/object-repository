@@ -1,8 +1,8 @@
 /**
  * A flush that a store couldn't even begin (IndexedDB, while another tab keeps the database from opening) goes back on
  * the store's queue, for the next `persist()` to write: the error says so, and invites that. A caller for whom the
- * failure is final, a transaction that has rolled back, forgets it by that error, which reaches it through whatever
- * layers are in between.
+ * failure is final (a transaction that has rolled back, a write that is stored at once), or that keeps the flush
+ * itself (`Repository.persist`), forgets it by that error, which reaches it through whatever layers are in between.
  */
 const kept = new WeakMap<object, () => void>();
 
