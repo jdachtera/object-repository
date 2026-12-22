@@ -65,7 +65,7 @@ describe("a question", () => {
         excludedPhrase: await sorted('item -"put it" -"no such words"'),
         filtered: await sorted("password shipping refunds", 1),
         punctuation: await sorted("(password), shipping!"),
-        syntax: await sorted("password' | shipping:* & ) \\ \"soup\" OR"),
+        syntax: await sorted("password' | shipping:* & ) \\ \"soup\" \"!!\" OR"),
         nothing: await sorted("nowhere absent"),
         all: (await search("password account")).sort()
       };

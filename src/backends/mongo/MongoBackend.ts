@@ -1225,21 +1225,18 @@ export class MongoBackend
    * a conditional patch is still checked by the update itself. The keys go `KEY_CHUNK` at a time, so a
    * command stays well inside Mongo's 16 MB.
    */
-  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
+  async patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, _ctx: Context): Promise<number> {
     await this.ensure(model);
     this.refuseArrayOps(model, ops);
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
-    const split = this.split(model, where);
-    if (split.residual) {
-      // Matched in memory, then patched by uuid: the part of `where` Mongo can't compute isn't re-checked
-      // in the update, so a write in between can still move a record out of it.
-      const rows = await this.inMemory({ model, where, order: [], paging: { start: 0 } }, split.filter, split.residual);
-      return rows.length ? this.patchMany(model, inList("uuid", rows.map((row) => String(row.uuid))).serialize(), ops, ctx) : 0;
-    }
-    const filter = split.filter;
+    const { filter, residual } = this.split(model, where);
     const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
-    const keys = (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
+    // What Mongo can't compute of `where` is matched in memory, and not checked again by the update: a write in
+    // between can still move a record out of that part. The rest still guards the write.
+    const keys = residual
+      ? (await this.inMemory({ model, where, order: [], paging: { start: 0 } }, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
+      : (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
       const byKey = { [field]: { $in: keys.slice(i, i + KEY_CHUNK) } };

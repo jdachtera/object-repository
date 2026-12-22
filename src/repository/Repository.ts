@@ -992,7 +992,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const read = (node: ExpressionNode) => this.backend.query({ model: this.modelName, where: node, order: [], paging: { start: 0 } }, this.ctx);
     let changed = 0;
     let rows = await read(where);
-    for (const [uuid, baseline] of this.baselinesOf(rows.map((row) => String(row.uuid)))) seen?.set(uuid, baseline);
+    if (seen) for (const [uuid, baseline] of this.baselinesOf(rows.map((row) => String(row.uuid)))) seen.set(uuid, baseline);
     for (let attempt = 1; rows.length > 0; attempt++) {
       const before = inPlace ? structuredClone(rows) : [];
       for (const row of rows) {

@@ -8,7 +8,7 @@ import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { inc, set } from "./patch.js";
 import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
-import { all, concat, field, isNull, lte, type Expression } from "../expressions/index.js";
+import { all, and, concat, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("prc_");
@@ -109,6 +109,13 @@ describe("a write between a patch's read and its write", () => {
     const won = (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
     const rows = await stored(backend);
     return { won, rows: rows.map(({ total, stats }) => ({ total, likes: stats.likes, more: Object.entries(stats.more!).sort() })) };
+  }, undefined, { "Postgres (pg-mem)": "pg-mem runs transactions side by side: FOR UPDATE locks nothing there" });
+
+  onEveryEngine(engines, "many at once: a claim holds beside a condition the store can't compute", async (backend) => {
+    await seed(backend);
+    const free = and(isNull("owner"), includesText("title", "OLD", { fold: true }));
+    const claims = [0, 1, 2, 3, 4].map((k) => define(backend).jobs.patchWhere(free, { owner: `me${k}` }));
+    return (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
   }, undefined, { "Postgres (pg-mem)": "pg-mem runs transactions side by side: FOR UPDATE locks nothing there" });
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {
