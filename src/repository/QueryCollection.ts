@@ -93,6 +93,8 @@ export interface Queryable<T> {
     step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number },
     options?: ReadOptions
   ): Promise<Array<{ record: T; depth: number }> | null>;
+  /** Whether one of these fields is being renamed: what an index keeps of it may be out of date (`mirror.ts`). */
+  renaming?(paths: readonly string[]): Promise<boolean>;
   /** The engine's own full-text search of a declared `text` index, or `null` where it has none. */
   runTextSearch?(plan: QueryPlan, index: string, query: string, options?: ReadOptions): Promise<Array<{ record: T; score: number }> | null>;
   /** The records whose vector is nearest to a given one (`nearest`), best first. */
@@ -589,11 +591,13 @@ export class QueryCollection<T> {
    * and ranking are the engine's (stemming and stop words by the index's `language`, its own score), not
    * the portable ones. The engine searches the index as a whole, so with only some of its fields in
    * `fields` it isn't asked. Elsewhere it is the portable search, over the records holding every word of
-   * the query where the index is `portable`: that one matches whole words, and takes only its fields.
+   * the query where the index is `portable`: that one matches whole words, and takes only its fields. While
+   * one of the fields is being renamed (its window is open), the index is left out, and all is read.
    */
   async search(query: string, options: { fields: TextFields; index?: string; limit?: number }): Promise<Array<{ record: T; score: number }>> {
     const index = options.index === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === options.index && spec.text);
     const names: readonly string[] = Array.isArray(options.fields) ? options.fields : Object.keys(options.fields);
+    if (options.index !== undefined && (await this.source.renaming?.(names))) options = { ...options, index: undefined };
     if (options.index !== undefined && this.source.runTextSearch && (index?.fields.every((field) => names.includes(field.path)) ?? true)) {
       const paging: Paging = options.limit === undefined ? { start: 0 } : { start: 0, end: options.limit };
       const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, options.index, query, this.opts());

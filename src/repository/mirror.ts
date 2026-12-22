@@ -25,6 +25,16 @@ import type { SortKey } from "../core/types.ts";
 /** canonical field name → the legacy field that actually holds its value. */
 export type Mirrors = ReadonlyMap<string, string>;
 
+/** The path that holds the value of `path`: itself, or the same path under a mirrored field's legacy name. */
+export function storedPath(path: string, mirrors: Mirrors): string {
+  if (mirrors.size === 0) return path;
+  for (let end = path.length; end > 0; end = path.lastIndexOf(".", end - 1)) {
+    const legacy = mirrors.get(path.slice(0, end));
+    if (legacy !== undefined) return legacy + path.slice(end);
+  }
+  return path;
+}
+
 /** Rewrite a plan so every reference to a mirrored field names the field that holds the value. */
 export function substitutePlan(plan: QueryPlan, mirrors: Mirrors): QueryPlan {
   if (mirrors.size === 0) return plan;
@@ -60,7 +70,8 @@ export function substituteWindow(plan: WindowPlan, mirrors: Mirrors): WindowPlan
 function substituteOrder(order: SortKey[], mirrors: Mirrors): SortKey[] {
   return order.map((key) => {
     if (key.expr) return { ...key, expr: substituteValue(key.expr, mirrors) };
-    return mirrors.has(key.property) ? { ...key, property: mirrors.get(key.property)! } : key;
+    const property = storedPath(key.property, mirrors);
+    return property === key.property ? key : { ...key, property };
   });
 }
 
@@ -102,7 +113,7 @@ function rewrite(node: unknown, mirrors: Mirrors): unknown {
 
   for (const [key, value] of Object.entries(source)) {
     if ((key === "property" || key === "path") && typeof value === "string") {
-      out[key] = mirrors.get(value) ?? value;
+      out[key] = storedPath(value, mirrors);
     } else if (source.type === "any" && key === "predicate") {
       // `any(items, pred)`: the predicate names fields of each *element*, not of this model, so the
       // model's windows don't apply inside it.

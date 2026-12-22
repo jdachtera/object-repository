@@ -30,7 +30,7 @@ import { parse } from "../expressions/parse.ts";
 import { getPath } from "../expressions/path.ts";
 import { QueryCache } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
-import { substitutePlan, substituteAggregate, substituteWindow, substituteNode, type Mirrors } from "./mirror.ts";
+import { storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { PendingWrites, type InstanceHolder, type TakenWrites } from "./pendingWrites.ts";
@@ -1680,6 +1680,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * Whether one of `paths` is being renamed. An older build may still write it, under its old name alone:
+   * what an index keeps of the new one, in the engine or in a word list, can't be trusted until the window
+   * closes.
+   */
+  async renaming(paths: readonly string[]): Promise<boolean> {
+    if (this.mirrors.size > 0) await this.windows?.ready;
+    return paths.some((path) => storedPath(path, this.mirrors) !== path);
+  }
+
+  /**
    * A search of the declared `text` index `index` by the engine's own full-text search, under the plan's
    * filter, best first (`TextSearchingBackend`); `null` where the backend has none for it.
    */
@@ -2559,12 +2569,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  /** Mirror patch ops on a canonical field onto its legacy half, which is the one readers use. */
+  /**
+   * Mirror patch ops on a canonical field (or a path into it) onto its legacy half, which is the one readers
+   * use, and have every value they compute read that half.
+   */
   private mirrorOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     if (this.mirrors.size === 0) return ops;
-    const out = { ...ops };
-    for (const [canonical, legacy] of this.mirrors) {
-      if (canonical in ops && !(legacy in ops)) out[legacy] = ops[canonical]!;
+    const out = Object.fromEntries(
+      Object.entries(ops).map(([name, op]): [string, PatchOp] => [name, op.kind === "setExpr" ? { ...op, value: substituteValue(op.value, this.mirrors) } : op])
+    );
+    for (const name of Object.keys(ops)) {
+      const legacy = this.mirrors.get(name) ?? (this.embeddedHead(name) ? storedPath(name, this.mirrors) : name);
+      if (!(legacy in out)) out[legacy] = out[name]!;
     }
     return out;
   }
