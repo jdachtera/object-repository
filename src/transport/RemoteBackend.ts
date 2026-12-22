@@ -11,7 +11,9 @@ import type {
   PatchOp,
   PatchingBackend,
   PersistResult,
+  TextSearchingBackend,
   UpsertingBackend,
+  VectorSearchingBackend,
   PersistedChange,
   Unsubscribe, PendingQueue
 } from "../core/Backend.ts";
@@ -95,8 +97,27 @@ export class RemoteBackend implements Backend {
    */
   upsert?: UpsertingBackend["upsert"];
 
+  /**
+   * Set when the server searches (its handshake lists them): `nearest()`, or a `search()` through a declared
+   * index, is then one request for its hits. Without them the client searches by reads, as on any backend
+   * without a search of its own. `null` where the server can't answer this one.
+   */
+  textSearch?: TextSearchingBackend["textSearch"];
+  vectorSearch?: VectorSearchingBackend["vectorSearch"];
+
+  private async hits(request: WireRequest, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    return expect(await this.send(request, ctx)) as Array<{ row: JsonObject; score: number }> | null;
+  }
+
   /** Take up the optional methods the server says it answers. */
   private serve(methods: unknown[]): void {
+    if (methods.includes("textSearch")) {
+      this.textSearch = (plan, index, query, ctx, options) =>
+        this.hits({ method: "textSearch", params: { plan, index, query, ...(options?.match ? { match: options.match } : {}) } }, ctx);
+    } else delete this.textSearch;
+    if (methods.includes("vectorSearch")) {
+      this.vectorSearch = (plan, search, ctx) => this.hits({ method: "vectorSearch", params: { plan, search } }, ctx);
+    } else delete this.vectorSearch;
     if (methods.includes("upsert")) {
       this.upsert = async (model, where, set, setOnInsert, ctx) => {
         await this.remoteWrite("upsert", { model, where, set, setOnInsert }, ctx);

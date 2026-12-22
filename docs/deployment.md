@@ -120,10 +120,24 @@ none of them refused; a key held by a record the caller can't see is a `UniqueCo
 overwrite. Without the handshake, or against an older server, a patch or upsert is read on the client
 and written back in a second request, which two clients at once can interleave.
 
+## Searches
+
+After the handshake, a client's `nearest()` is one request, and so is a `search()` through a declared `text`
+index where the server's store has a text search of its own. The server answers with the hits alone: by the
+store's own search ([VECTOR_SEARCH.md](VECTOR_SEARCH.md#engines)), or, for vectors on a store without one, by
+comparing the matching records itself, through the compact copies the server's model declares. The read
+rules, hidden fields and `maxRows` hold as for a query. `maxScan` on `BackendAdapter` bounds how many
+records one such comparison reads (20,000 vectors or 200,000 compact copies unless set); past it the
+client gets a `ScanLimitError`, and its own `maxScan` doesn't apply.
+
+A text search the store can't run (MySQL, IndexedDB, in memory, SQLite under a read rule) the client does
+by reading the records that match, as it does every search without the handshake or against an older
+server. Give the index `portable: true` there, so that those are the records holding the words.
+
 ## Errors
 
 A refusal reaches the client with its code and details, as a typed error (`ValidationError`,
-`UniqueConstraintError`, `PolicyError`; others as `RemoteError` with the code). Anything else — a
+`UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
 log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.
