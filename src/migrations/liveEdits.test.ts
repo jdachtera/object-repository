@@ -3,6 +3,9 @@
  * its write stands. A record it removed stays removed, a field it changed keeps the change, and where the
  * migration writes that field too, it writes what it makes of the new value.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Decimal128, MongoClient } from "mongodb";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
@@ -14,6 +17,7 @@ import { MongoBackend } from "../backends/mongo/MongoBackend.js";
 import { SqlBackend } from "../backends/sql/SqlBackend.js";
 import { resilientExecutor } from "../backends/sql/resilience.js";
 import { sqliteDialect } from "../backends/sql/sqliteDialect.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { sqliteExecutor } from "../backends/sqlite/sqliteExecutor.js";
 import { D1Backend } from "../backends/sqlite/D1Backend.js";
 import { isMultiPatching, isSchemaAware, type Backend, type FieldSpec, type IndexSpec, type PatchOp } from "../core/Backend.js";
@@ -306,6 +310,66 @@ describe("what another process adds to the schema at the same time", () => {
     afterColumnsRead(backend, MODEL, "addField", () => provision(other, ["added"]) as Promise<void>);
     await migrate(backend, [{ name: "0001_added", up: (m) => m.addField(MODEL, "added", "integer", { fill: 7 }) }], { models: { [MODEL]: { fields: [{ name: "title", type: "text" }, { name: "added", type: "integer" }], indexes: [] } } });
     return rows(backend);
+  });
+});
+
+describe("a column SQLite rebuilds for its new type", () => {
+  const retype: Migration = { name: "0001_text", up: (m) => m.retypeField(MODEL, "price", "float", "text") };
+  /** A database file, and `during` run once in the rebuild, before the old column goes. */
+  const rebuilding = async (during: (other: InstanceType<typeof DatabaseSync>) => void, test: (backend: Backend) => Promise<void>) => {
+    const directory = mkdtempSync(join(tmpdir(), "live-edits-"));
+    const [own, other] = [0, 1].map(() => new DatabaseSync(join(directory, "store.db")));
+    try {
+      const prepare = own!.prepare.bind(own);
+      let pending = true;
+      own!.prepare = (sql: string) => {
+        if (pending && /DROP COLUMN/.test(sql)) {
+          pending = false;
+          during(other!);
+        }
+        return prepare(sql);
+      };
+      const backend = new SQLiteBackend(own!);
+      await seed(backend, [{ uuid: "a", price: 1.5 }, { uuid: "b", price: 1e21 }]);
+      await test(backend);
+      expect(pending).toBe(false);
+    } finally {
+      own!.close();
+      other!.close();
+      rmSync(directory, { recursive: true });
+    }
+  };
+
+  it("loses no write of another process", async () => {
+    let refused = false;
+    const write = (other: InstanceType<typeof DatabaseSync>) => void other.prepare(`UPDATE "${MODEL}" SET price = 2.5 WHERE uuid = 'a'`).run();
+    await rebuilding(
+      (other) => {
+        try {
+          write(other);
+        } catch (error) {
+          refused = /locked/.test(String(error)); // it waits for the migration, as any writer of the file does for another
+        }
+      },
+      async (backend) => {
+        await migrate(backend, [retype]);
+        expect(refused || (await rows(backend))[0]!.price === "2.5").toBe(true);
+        expect((await rows(backend))[1]).toEqual({ uuid: "b", price: "1e+21" });
+      }
+    );
+  });
+
+  it("is rebuilt from the start when the process dies half-way", async () => {
+    await rebuilding(
+      () => {
+        throw new Error("the process dies here");
+      },
+      async (backend) => {
+        await expect(migrate(backend, [retype])).rejects.toThrow("dies here");
+        await migrate(backend, [retype]);
+        expect(await rows(backend)).toEqual([{ uuid: "a", price: "1.5" }, { uuid: "b", price: "1e+21" }]);
+      }
+    );
   });
 });
 

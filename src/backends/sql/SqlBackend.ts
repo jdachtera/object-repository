@@ -395,8 +395,10 @@ export class SqlBackend
       }
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
-        // `coerce()`'s text form (safe to repeat, so no journalling needed here).
-        await this.runStatements(op, statements, this.exec);
+        // `coerce()`'s text form (safe to repeat, so no journalling needed here). SQLite rebuilds the column in
+        // several statements: in one transaction, or a write to it in between would go with the old column.
+        const run = (exec: SqlExecutor) => this.runStatements(op, statements, exec);
+        await (this.dialect.name === "sqlite" && this.exec.transaction ? this.exec.transaction(run) : run(this.exec));
         if ("model" in op) this.refreshModel(op);
         return null;
       }
