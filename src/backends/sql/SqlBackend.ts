@@ -2789,6 +2789,9 @@ export class SqlBackend
 
   /** Build one index with `create`; one that is there already counts as built. */
   private async createIndexOnce(model: string, declared: string, name: string, create: string): Promise<void> {
+    // Postgres locks the table against writes before `IF NOT EXISTS` finds the index there: until the transaction
+    // ends, which for a migration's pass over the records is a long one.
+    if (this.dialect.name === "postgres" && (await this.indexNames(model))?.has(name)) return;
     // Two processes building the same index at once: Postgres can fail the second
     // `CREATE INDEX IF NOT EXISTS` on its own catalog's unique index (23505) while the first is not yet
     // committed — inside a transaction that may stay open a while. Running the statement again waits

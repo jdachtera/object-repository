@@ -299,8 +299,8 @@ each of 64 attempts fails the run, with nothing of its page written. Resume that
 [interrupted run](#interrupted-runs) (on Mongo, a `transform` takes `interruptedPage: "reapply"`).
 
 Nothing is lost, but a writer may have to wait. On Postgres a phase is one transaction, so a record it has rewritten
-is free again only when it commits. So is the whole table where the phase changes the table itself, or the model
-has a unique index.
+is free again only when it commits. So is the whole table where the phase changes the table itself: adds or alters
+a column, or builds an index.
 
 A record the pass is past is written as the application writes it: what an older build stores there in the old
 form isn't transformed. A rename's window and `portable` indexes have a second pass for that, in the contract half.

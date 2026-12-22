@@ -104,6 +104,17 @@ const reprice: RecordTransform = (row) => {
 const transform: Migration = { name: "0001_reprice", up: (m) => m.transform(MODEL, "reprice", ["n", "body", "meta"]), transforms: { reprice } };
 
 describe("a transform beside a running application", () => {
+  onEveryEngine(engines, "a model with indexes keeps no writer waiting for the records the pass hasn't come to", async (backend) => {
+    // Registered without its unique index for the pass: the others are there, and nothing is built.
+    const indexes: IndexSpec[] = [
+      { name: "title", fields: [{ path: "title" }], unique: true },
+      { name: "n", fields: [{ path: "n" }] },
+      { name: "body", fields: [{ path: "body" }], text: true }
+    ];
+    await seed(backend, ["a", "b", "c"].map((uuid, i) => ({ uuid, title: uuid, body: "x", n: i + 1 })), indexes);
+    return racing(backend, { c: { title: "live" } }, () => migrate(backend, [transform], { batchSize: 1 }, indexes), 2);
+  }, 20_000);
+
   const RECORDS: JsonObject[] = [
     { uuid: "a-other-field", title: "old", body: "one", n: 1 },
     { uuid: "b-written-field", title: "old", body: "two", n: 2 },
