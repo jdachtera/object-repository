@@ -112,7 +112,10 @@ describe("InMemorySyncTarget", () => {
   it("takes a push without going through its log for each change", async () => {
     const server = new InMemorySyncTarget();
     let read = 0;
-    const change = (n: number, version: string) => ({ model: "Note", uuid: `n${n}`, kind: "saved" as const, version, record: { uuid: `n${n}`, version } });
+    const change = (n: number, version: string) => {
+      const uuid = `n${n}`;
+      return { model: "Note", uuid, kind: "saved" as const, version, record: { uuid, version } };
+    };
     await server.push([Object.defineProperty(change(0, "1"), "uuid", { get: () => (read++, "n0"), enumerable: true })], ctx);
     read = 0;
     await server.push(Array.from({ length: 50 }, (_, i) => change(i + 1, "1")), ctx);

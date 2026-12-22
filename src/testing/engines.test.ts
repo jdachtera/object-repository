@@ -8,8 +8,11 @@ withD1(engines);
 withReplicaSet(engines);
 
 /** A fixture's table, and those the library keeps for itself. */
-const TABLES = ["en_note", "_outbox", "_sync_state", "_sync_base", "__sync_changes__", ...["migration_log", "schema_state", "sequences", "anything"].map((name) => RESERVED_MODEL_PREFIX + name)];
-const rows = async (store: Backend, model: string) => (await store.query({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).length;
+const SYNC = ["_outbox", "_sync_state", "_sync_base", "__sync_changes__"];
+const TABLES = ["en_note", ...SYNC, ...["migration_log", "schema_state", "sequences", "anything"].map((name) => RESERVED_MODEL_PREFIX + name)];
+const rows = async (store: Backend, model: string): Promise<number> => {
+  return (await store.query({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).length;
+};
 
 // Twice, on one server and in one schema: the second must find nothing of the first, the library's own tables included.
 for (const time of ["first", "second"]) {

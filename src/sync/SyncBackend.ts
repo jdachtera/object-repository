@@ -1310,7 +1310,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (this.based) await this.readyBases(ctx);
       this.edited.clear();
       const moved = [...this.moving].filter(([key, { writes }]) => !writes.some((write) => this.unsettled.get(key)?.has(write)));
-      if (moved.length) await this.write(() => moved.forEach(([key, { version }]) => this.setBase(key, { version, held: false }, ctx)), ctx);
+      const move = (): void => moved.forEach(([key, { version }]) => this.setBase(key, { version, held: false }, ctx));
+      if (moved.length) await this.write(move, ctx);
       await this.local.persist(ctx);
       return grouped(await this.outbox(ctx));
     });
@@ -1528,8 +1529,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const doubted = (change: SyncChange): boolean =>
         base === null ? this.inDoubt(change) : movedOn && this.unanswered.has(change.version) && change.version > base;
       const entries = entriesOf.get(key)!;
-      const [first] = entries.map((entry) => entry.change).filter((each) => each !== change && doubted(each)).sort((a, b) => (a.version < b.version ? -1 : 1));
-      return first ? [{ key, latest: change.version, sent: first, upTo: entries.filter((entry) => entry.change.version <= first.version) }] : [];
+      const inDoubt = entries.map((entry) => entry.change).filter((each) => each !== change && doubted(each));
+      if (!inDoubt.length) return [];
+      const sent = inDoubt.reduce((a, b) => (b.version < a.version ? b : a));
+      return [{ key, latest: change.version, sent, upTo: entries.filter((entry) => entry.change.version <= sent.version) }];
     });
     let whole = this.remote.atomic?.(ctx) ?? false;
     for (let rounds = 0, asked = toAsk(); asked.length && rounds < MAX_ASKS && !whole; rounds++, asked = toAsk()) {
@@ -1614,7 +1617,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
             if (!missed) return this.setBase(key, { version: merge.version, held: false }, ctx);
             // What is here, or an edit made since is of, is the change as pushed, without what the server merged into it.
             const stays = edited || this.aside.has(key);
-            if (stays || this.editedSince(change)) this.setBase(key, { version: change.version, held: false, record: change.kind === "removed" ? null : (change.record ?? null) }, ctx);
+            const record = change.kind === "removed" ? null : (change.record ?? null);
+            if (stays || this.editedSince(change)) this.setBase(key, { version: change.version, held: false, record }, ctx);
             if (!stays) this.moveBase(key, merge.version, ctx);
           });
         } else if (winner) {

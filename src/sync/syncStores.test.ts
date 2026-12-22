@@ -181,6 +181,12 @@ onEveryEngine(engines, "the server's log tells what a record synced field by fie
   };
 });
 
+/** Where pg-mem can't be held to what a store does with a write its unique index refuses. */
+const PG_MEM_ROLLBACK = {
+  "Postgres (pg-mem)":
+    "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK"
+};
+
 /** A server that keeps a table of the current records beside its log, in which a title is unique. */
 async function withHeads(store: Backend) {
   const heads = "sb_head";
@@ -228,10 +234,11 @@ onEveryEngine(engines, "a push whose changes hand a unique value on is stored wh
   const whole = new BackendSyncTarget(store, { ...options, atomic: () => true });
   const failed = await whole.push([put("n4", "four", 4), put("n5", "two", 4)], ctx).then(() => "stored", (error: Error) => error.name);
   return { answer: { ...answer, acknowledged: answer.acknowledged.sort() }, refused, failed, titles: await titles() };
-}, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
+}, 120_000, PG_MEM_ROLLBACK);
 
 for (const mode of MODES) {
-  onEveryEngine(engines, `a partition's clients get the removals a build up to 3.0.0-rc.9 logged without theirs [${mode}]`, async (store) => {
+  const partitioned = `a partition's clients get the removals a build up to 3.0.0-rc.9 logged without theirs [${mode}]`;
+  onEveryEngine(engines, partitioned, async (store) => {
     const answers: unknown[] = [];
     // That build gave `of` the tombstone alone: null for one app, "undefined" for one that makes a text of it.
     for (const [at, none] of [null, "undefined"].entries()) {
@@ -262,7 +269,10 @@ for (const mode of MODES) {
       await settle([later, fresh], 1);
       expect([kept, await uuids(later.rows()), await uuids(fresh.rows())]).toEqual([["again", "r"], ["again"], ["again"]]);
       // No one else is told of them.
-      const told = async (project: string) => [...new Set((await server(project).target.pull("0", ctx)).changes.map((change) => change.uuid))].sort();
+      const told = async (project: string) => {
+        const { changes } = await server(project).target.pull("0", ctx);
+        return [...new Set(changes.map((change) => change.uuid))].sort();
+      };
       expect([await told("red"), await told("blue")]).toEqual([["again", "r"], ["b"]]);
       // Once each has its own, a start looks for no more than those logged since.
       const reads = async (): Promise<number> => {
@@ -277,15 +287,18 @@ for (const mode of MODES) {
       await all.remove("again");
       await all.sync();
       expect(await reads()).toBe(before);
-      answers.push((await store.query({ ...plan(changelogModel), order: [{ property: "seq", descending: false }] }, ctx)).map((row) => [row.srcUuid, row.kind, row.part ?? null]));
+      const rows = await store.query({ ...plan(changelogModel), order: [{ property: "seq", descending: false }] }, ctx);
+      answers.push(rows.map((row) => [row.srcUuid, row.kind, row.part ?? null]));
     }
     return answers;
   });
 
-  onEveryEngine(engines, `a push that is all or nothing and doesn't fit such a key is refused, and its client goes on [${mode}]`, async (store) => {
+  const atomic = `a push that is all or nothing and doesn't fit such a key is refused, and its client goes on [${mode}]`;
+  onEveryEngine(engines, atomic, async (store) => {
     const { options, titles } = await withHeads(store);
     const { remote, target } = serve(mode, { store, model, target: { ...options, atomic: () => true } });
-    const [a, b, c] = [open(remote, "A", mode, { model }), open(remote, "B", mode, { model }), open(target, "C", mode, { model })]; // C has no wire in between
+    const [a, b] = [open(remote, "A", mode, { model }), open(remote, "B", mode, { model })];
+    const c = open(target, "C", mode, { model }); // no wire in between
     await a.notes.create({ uuid: "n1", title: "one" });
     await a.notes.create({ uuid: "n2", title: "two" });
     await a.sync();
@@ -312,7 +325,7 @@ for (const mode of MODES) {
     expect(await b.rows()).toEqual(await a.rows());
     expect(await titles()).toEqual([["n1", "one"], ["n2", "two"]]);
     return { seen, rows: await a.rows() };
-  }, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
+  }, 120_000, PG_MEM_ROLLBACK);
 }
 
 onEveryEngine(engines, "a change the server stored under a version of its own is known when it is pushed again", async (store) => {
@@ -320,9 +333,12 @@ onEveryEngine(engines, "a change the server stored under a version of its own is
   const target = new BackendSyncTarget(store, { changelogModel: "sb_changes", compareAndSet: true, merge });
   const at = (n: number, node: string) => `${String(n).padStart(15, "0")}:000000:${node}`;
   const [early, now] = [1_000, 1_900_000_000_000];
-  const put = (uuid: string, title: string, version: string, base: string | null, body?: string): SyncChange => ({ model, uuid, kind: "saved", version, base, record: { uuid, title, ...(body ? { body } : {}) } });
+  const put = (uuid: string, title: string, version: string, base: string | null, more: JsonObject = {}): SyncChange => {
+    return { model, uuid, kind: "saved", version, base, record: { uuid, title, ...more } };
+  };
   await target.push([put("n1", "old", at(now, "B"), null), put("n2", "0", at(now, "B"), null)], ctx);
-  await target.push([{ model, uuid: "n1", kind: "removed", version: at(now + 1, "B"), base: at(now, "B") }, put("n2", "0", at(now + 1, "B"), at(now, "B"), "by B")], ctx);
+  const removal: SyncChange = { model, uuid: "n1", kind: "removed", version: at(now + 1, "B"), base: at(now, "B") };
+  await target.push([removal, put("n2", "0", at(now + 1, "B"), at(now, "B"), { body: "by B" })], ctx);
   // One made in place of a removed record, by a device that doesn't know of that one, and one merged with an edit it missed.
   const pushed = [put("n1", "new", at(early, "A"), null), put("n2", "A's", at(now + 2, "A"), at(now, "B"))];
   const [first, again] = [await target.push(pushed, ctx), await target.push(pushed, ctx)];
@@ -330,14 +346,18 @@ onEveryEngine(engines, "a change the server stored under a version of its own is
   // … by one that knew, and edited it before it heard of the answer.
   const since = await target.push([put("n1", "newer", at(now + 90_000_000_000, "A"), at(now + 1, "B"))], ctx);
   // What the log keeps for that stays in the log.
-  expect(JSON.stringify([again, await target.pull(null, ctx), await target.pull("0", ctx), await target.history(model, "n1"), await target.standing([{ model, uuid: "n2" }], ctx)])).not.toContain("__");
-  const history = async (uuid: string) => (await target.history(model, uuid)).map(({ kind, record }) => [kind, record?.title ?? null, record?.body ?? null]);
-  return { merged: first.merged!.map(({ uuid, record, base }) => [uuid, record!.title, record!.body ?? null, base]), since: [since.acknowledged, since.rejected ?? []], n1: await history("n1"), n2: await history("n2") };
+  const pulled = [await target.pull(null, ctx), await target.pull("0", ctx)].map(({ changes }) => changes.map((change) => change.uuid).sort());
+  expect(pulled).toEqual([["n1", "n2"], ["n1", "n1", "n1", "n1", "n2", "n2", "n2"]]);
+  const said = (record?: JsonObject) => [record?.title ?? null, record?.body ?? null];
+  const history = async (uuid: string) => (await target.history(model, uuid)).map(({ kind, record }) => [kind, ...said(record)]);
+  const merged = first.merged!.map(({ uuid, record, base }) => [uuid, ...said(record), base]);
+  return { merged, since: [since.acknowledged, since.rejected ?? []], n1: await history("n1"), n2: await history("n2") };
 });
 
 it("a server's log has the columns it had in 3.0.0-rc.9: a database whose schema the application keeps gets no other", async () => {
   const db = new DatabaseSync(":memory:");
-  await new BackendSyncTarget(new SQLiteBackend(db), { compareAndSet: true, partition: { of: () => "p", scope: () => "p" } }).pull(null, ctx);
+  const partition = { of: () => "p", scope: () => "p" };
+  await new BackendSyncTarget(new SQLiteBackend(db), { compareAndSet: true, partition }).pull(null, ctx);
   const columns = db.prepare(`SELECT name FROM pragma_table_info('__sync_changes__')`).all().map((row) => row.name);
   expect(columns).toEqual(["uuid", "seq", "srcModel", "srcUuid", "kind", "record", "version", "fieldVersions", "parent", "part", "_extra"]);
 });

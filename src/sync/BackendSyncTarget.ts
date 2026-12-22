@@ -153,7 +153,16 @@ interface Cursor {
  */
 const FORGOTTEN = "-1";
 /** That row, before anything is noted. */
-const OWN_ROW = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed" as const, record: null, version: "", fieldVersions: null };
+const OWN_ROW = {
+  uuid: FORGOTTEN,
+  seq: -1,
+  srcModel: "",
+  srcUuid: "",
+  kind: "removed" as const,
+  record: null,
+  version: "",
+  fieldVersions: null
+};
 
 /** What `BackendSyncTarget.compact` takes. */
 export interface CompactOptions {
@@ -323,7 +332,8 @@ export class BackendSyncTarget implements SyncTarget {
     const read = async (where: ReturnType<typeof and>, end?: number): Promise<ChangeRow[]> => {
       const project = ["uuid", "seq", "srcModel", "srcUuid", "part"];
       const paging = { start: 0, ...(end === undefined ? {} : { end }) };
-      const plan = { model: this.changelogModel, where: where.serialize(), order: [{ property: "seq", descending: false }], paging, project };
+      const order = [{ property: "seq", descending: false }];
+      const plan = { model: this.changelogModel, where: where.serialize(), order, paging, project };
       return (await this.backend.query(plan, SYSTEM_CONTEXT)) as unknown as ChangeRow[];
     };
     for (let after = placed ?? 0; ; ) {
@@ -331,11 +341,15 @@ export class BackendSyncTarget implements SyncTarget {
       const removals = await read(placed === undefined ? later : and(later, isNull("part")), LATEST_BATCH);
       const saves = new Map<string, ChangeRow[]>();
       for (const [model, named] of batches(removals.map(({ srcModel, srcUuid }) => ({ model: srcModel, uuid: srcUuid })), null)) {
-        for (const save of await read(and(named, eq("kind", "saved")))) saves.set(`${model}\u0000${save.srcUuid}`, [...(saves.get(`${model}\u0000${save.srcUuid}`) ?? []), save]);
+        for (const save of await read(and(named, eq("kind", "saved")))) {
+          const key = recordKey({ model, uuid: save.srcUuid });
+          saves.set(key, [...(saves.get(key) ?? []), save]);
+        }
       }
       const byPart = new Map<string, string[]>();
       for (const { uuid, seq, srcModel, srcUuid, part } of removals) {
-        const was = saves.get(`${srcModel}\u0000${srcUuid}`)?.filter((save) => save.seq < seq).pop()?.part ?? null;
+        const before = saves.get(recordKey({ model: srcModel, uuid: srcUuid }))?.filter((save) => save.seq < seq);
+        const was = before?.pop()?.part ?? null;
         if (was !== null && was !== (part ?? null)) byPart.set(was, [...(byPart.get(was) ?? []), uuid]);
       }
       for (const [part, uuids] of byPart) await this.changes.patchWhere(inList("uuid", uuids), { part } as never);
@@ -808,19 +822,25 @@ export class BackendSyncTarget implements SyncTarget {
   private async compareAndSetOne(
     change: SyncChange,
     current: SyncChange | null
-  ): Promise<{ kind: "as-is" | "restamped" | "merged"; change: SyncChange } | { kind: "known"; change: SyncChange; base?: string | null } | { kind: "refused"; message: string }> {
+  ): Promise<
+    | { kind: "as-is" | "restamped" | "merged"; change: SyncChange }
+    | { kind: "known"; change: SyncChange; base?: string | null }
+    | { kind: "refused"; message: string }
+  > {
     if (current?.version === change.version) return { kind: "known", change: current };
     const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
     const follows = (current?.version ?? null) === change.base;
     const logged = follows ? [] : await this.loggedOf(change);
     const stored = logged.find((row) => row.version === change.version || row.pushed === change.version);
-    if (stored) return { kind: "known", change: toChange(stored), ...(stored.version === change.version ? {} : { base: await this.madeFrom(stored, change.base ?? null) }) };
+    if (stored?.version === change.version) return { kind: "known", change: toChange(stored) };
+    if (stored) return { kind: "known", change: toChange(stored), base: await this.madeFrom(stored, change.base ?? null) };
     const node = hlcNode(change.version);
     /** The version its device gave a change it made; `""` for another's. */
-    const madeAs = (row: Logged): string => [row.version, row.pushed ?? ""].find((version) => hlcNode(version) === node) ?? "";
+    const madeAs = (row: Logged): string => [row.version, row.pushed ?? ""].find((version) => version && hlcNode(version) === node) ?? "";
     // Its device made it from an earlier one of its own, stored in the meantime in place of what that was made from, under a
     // version it hasn't been told.
-    const before = logged.find((row) => row.pushed !== undefined && row.parent === change.base && madeAs(row) && madeAs(row) < change.version);
+    const inPlace = logged.find((row) => row.pushed !== undefined && row.parent === change.base);
+    const before = inPlace && madeAs(inPlace) && madeAs(inPlace) < change.version ? inPlace : undefined;
     const from = before?.version ?? change.base ?? null;
     // What the same device has stored since: this is then a push it had given up on that arrives only now, and what it
     // changed is in the later one. Merged, it would undo that. (A creation's stamp tells nothing of when it was made.)
@@ -843,7 +863,8 @@ export class BackendSyncTarget implements SyncTarget {
       base = record && record[TOMBSTONE_FIELD] !== true ? record : null;
       if (base && !gone) removed = await this.removalSince(change, from);
     }
-    const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current, ...(removed ? { removed } : {}) });
+    const { model, uuid } = change;
+    const record = await this.merge({ model, uuid, base, ours: change, theirs: current, ...(removed ? { removed } : {}) });
     if (!record) return { kind: "refused", message: `${missed}, and the two don't merge.` };
     return { kind: "merged", change: this.stamped(change, record, current) };
   }
@@ -858,11 +879,16 @@ export class BackendSyncTarget implements SyncTarget {
     const since = based.length && hlcIsEdit(version) ? [and(gt("version", version), endsWith("version", hlcNode(version)))] : [];
     const rows = await this.listRows(and(eq("srcModel", model), eq("srcUuid", uuid), or(eq("version", version), ...based, ...since)));
     const inPlace = rows.filter((row) => row.parent && row.parent === base).map((row) => eq("uuid", pushedRow(row.seq)));
-    const pushed = await this.listRows(and(eq("srcModel", ""), eq("srcUuid", pushedKey(change)), or(eq("version", version), ...inPlace, ...since)));
+    const pushed = await this.pushedRows(change, or(eq("version", version), ...inPlace, ...since));
     const under = new Map(pushed.map((note) => [-note.seq, note.version]));
     const others = [...under.keys()].filter((seq) => !rows.some((row) => row.seq === seq));
     if (others.length) rows.push(...(await this.listRows(inList("uuid", others.map(String)))));
     return rows.map((row) => (under.has(row.seq) ? { ...row, pushed: under.get(row.seq)! } : row));
+  }
+
+  /** The rows that say under which versions changes of a record were pushed (`pushedRow`), those `where` holds of. */
+  private pushedRows(change: SyncChange, where: ReturnType<typeof or>): Promise<ChangeRow[]> {
+    return this.listRows(and(eq("srcModel", ""), eq("srcUuid", pushedKey(change)), where));
   }
 
   private async listRows(where: ReturnType<typeof and>): Promise<ChangeRow[]> {
@@ -873,10 +899,9 @@ export class BackendSyncTarget implements SyncTarget {
   private async removalSince(change: SyncChange, base: string): Promise<SyncChange | undefined> {
     const { model, uuid } = change;
     const rows = await this.listRows(and(eq("srcModel", model), eq("srcUuid", uuid), or(eq("kind", "removed"), eq("version", base))));
-    let from = rows.find((row) => row.version === base)?.seq;
-    // A version its device pushed, and the server stored under another.
-    if (from === undefined) from = (await this.listRows(and(eq("srcModel", ""), eq("srcUuid", pushedKey(change)), eq("version", base)))).map((note) => -note.seq)[0];
-    const since = rows.filter((row) => row.kind === "removed" && row.seq > (from ?? Infinity)).sort((a, b) => b.seq - a.seq);
+    // Or a version its device pushed, and the server stored under another.
+    const from = rows.find((row) => row.version === base)?.seq ?? -((await this.pushedRows(change, eq("version", base)))[0]?.seq ?? -Infinity);
+    const since = rows.filter((row) => row.kind === "removed" && row.seq > from).sort((a, b) => b.seq - a.seq);
     return since[0] && toChange(since[0]);
   }
 
@@ -1076,7 +1101,8 @@ export class BackendSyncTarget implements SyncTarget {
 
   /** The row that goes with a change stored under another version than it was `pushed` under. */
   private toPushedRow(change: SyncChange, seq: number, pushed: string): JsonObject {
-    return this.encoded({ ...OWN_ROW, uuid: pushedRow(seq), seq: -seq, srcUuid: pushedKey(change), version: pushed, parent: null, part: null });
+    const own = { uuid: pushedRow(seq), seq: -seq, srcUuid: pushedKey(change), version: pushed };
+    return this.encoded({ ...OWN_ROW, ...own, parent: null, part: null });
   }
 
   private encoded(row: ChangeRow): JsonObject {

@@ -38,7 +38,8 @@ describe("expression match (in-memory evaluation)", () => {
 
   it("finds a value in a list by the same equality as eq(), whatever it is", () => {
     const values: JsonValue[] = [0, -1.5, "0", "", true, null, NaN, [1, "a"], { a: 1 }, { a: 1, b: [2] }];
-    const seen: Array<JsonValue | undefined> = [...values.map((value) => structuredClone(value)), undefined, false, 1, "1", [1], [], {}, { b: 1 }];
+    const others: Array<JsonValue | undefined> = [undefined, false, 1, "1", [1], [], {}, { b: 1 }];
+    const seen = [...values.map((value) => structuredClone(value)), ...others];
     for (const value of seen) {
       const record = { x: value } as never;
       const member = values.some((each) => eq("x", each).match(record));

@@ -210,7 +210,8 @@ describe("an edit made while a push is under way, and discarded", () => {
     for (const when of ["before", "while"] as const) for (const how of ["merged", "refused"] as const) {
       const before: Hooks = {};
       const policy = { write: (_model: string, record: JsonObject) => record.body !== "bad" };
-      const { title, b, slow, conflicts } = await aheadOfB({ local: around(new InMemoryBackend(), before), merge: byField }, how === "refused" ? { policy } : {});
+      const local = around(new InMemoryBackend(), before);
+      const { title, b, slow, conflicts } = await aheadOfB({ local, merge: byField }, how === "refused" ? { policy } : {});
       const typing = () => edit(b, { uuid: "n1", title: "never mind", body: "b" });
       slow.during = () => {
         if (when === "before") typing();
@@ -230,7 +231,8 @@ describe("an edit made while a push is under way, and discarded", () => {
 
   it("is no edit to ask about where the server doesn't merge", async () => {
     const before: Hooks = {};
-    const { title, b, slow, conflicts } = await aheadOfB({ local: around(new InMemoryBackend(), before) }, { policy: { write: (_model, record) => record.body !== "bad" } });
+    const policy = { write: (_model: string, record: JsonObject) => record.body !== "bad" };
+    const { title, b, slow, conflicts } = await aheadOfB({ local: around(new InMemoryBackend(), before) }, { policy });
     slow.during = () => { before.persist = () => { before.persist = null; edit(b, { uuid: "n1", title: "never mind", body: "b" }); }; };
     await write(b, { uuid: "n1", title: "t", body: "bad" });
     await b.reconcile(ctx);
@@ -247,8 +249,9 @@ describe("a merge hook", () => {
     const told: unknown[] = [];
     for (const refuses of [false, true]) {
       const merge: SyncMerge = (input) => {
-        told.push([data(input.base).body, data(input.ours.record).body, data(input.theirs.record).body, input.removed && [input.removed.kind, input.removed.version === removal]]);
-        return refuses && input.removed ? null : { ...data(input.theirs.record), body: data(input.ours.record).body! };
+        const { base, ours, theirs, removed } = input;
+        told.push([...[base, ours.record, theirs.record].map((record) => data(record).body), removed && [removed.kind, removed.version === removal]]);
+        return refuses && removed ? null : { ...data(theirs.record), body: data(ours.record).body! };
       };
       let removal = "";
       const { target, a, b, conflicts } = await aheadOfB({ merge });
@@ -264,7 +267,8 @@ describe("a merge hook", () => {
       await a.reconcile(ctx);
       await b.reconcile(ctx);
       expect(told.splice(0)).toEqual([["b", "B's", "b", undefined], ["B's", "B's, continued", "a", ["removed", true]]]);
-      expect([await note(b), conflicts.length]).toEqual(refuses ? [{ uuid: "n1", title: "A's title", body: "B's, continued" }, 1] : [{ uuid: "n1", title: "another", body: "B's, continued" }, 0]);
+      expect(await note(b)).toEqual({ uuid: "n1", title: refuses ? "A's title" : "another", body: "B's, continued" });
+      expect(conflicts.length).toBe(refuses ? 1 : 0);
     }
   });
 });
@@ -314,10 +318,22 @@ describe("an edit made while a pull is under way", () => {
 
   it("leaves the pulled change's version as what the next edit is made from, where it comes to nothing", async () => {
     // Each made while the change is being stored: `typing` in the same turn, `after` once the pull is through.
+    const create = (b: SyncBackend, record: JsonObject, insert: "ignore" | "fail") => b.save("Note", record, ctx, undefined, insert);
     const nothing: Record<string, { typing(b: SyncBackend): unknown; after?(b: SyncBackend): unknown }> = {
-      "a default that gives way": { typing: (b) => { b.save("Note", { uuid: "n1", title: "default" }, ctx, undefined, "ignore"); return b.persist(ctx); } },
+      "a default that gives way": {
+        typing: (b) => {
+          create(b, { uuid: "n1", title: "default" }, "ignore");
+          return b.persist(ctx);
+        }
+      },
       "a transaction rolled back": { typing: (b) => edit(b, { uuid: "n1", title: "never mind" }), after: (b) => b.discardPending() },
-      "a persist that fails": { typing: (b) => { edit(b, { uuid: "n1", title: "never mind" }); b.save("Note", { uuid: "n0", title: "there" }, ctx, undefined, "fail"); return expect(b.persist(ctx)).rejects.toThrow(/Unique/); } }
+      "a persist that fails": {
+        typing: (b) => {
+          edit(b, { uuid: "n1", title: "never mind" });
+          create(b, { uuid: "n0", title: "there" }, "fail");
+          return expect(b.persist(ctx)).rejects.toThrow(/Unique/);
+        }
+      }
     };
     for (const [what, { typing, after }] of Object.entries(nothing)) {
       const { target, remote, title } = hub();
@@ -423,7 +439,9 @@ describe("a client's own edits are no conflict", () => {
 
   it("a record made in place of a removed one is taken once, though the server stores it under a stamp of its own", async () => {
     // What happened since the push whose answer was lost: nothing, an edit of the client's own, one by another device, or both.
-    for (const stamp of [undefined, ({ record }: { record: JsonObject }) => ({ ...record, by: "server" })]) for (const since of ["nothing", "own", "other", "both"] as const) {
+    const byServer = ({ record }: { record: JsonObject }) => ({ ...record, by: "server" });
+    for (const stamp of [undefined, byServer]) for (const since of ["nothing", "own", "other", "both"] as const) {
+      const [edited, others] = [since === "own" || since === "both", since === "other" || since === "both"];
       const { target, remote, title } = hub({ stamp, ...(since === "both" ? { merge: byField } : {}) });
       const { slow, remote: flaky } = whilePushing(remote);
       const conflicts: SyncConflict[] = [];
@@ -437,15 +455,15 @@ describe("a client's own edits are no conflict", () => {
       await a.persist(ctx);
       slow.lose = true;
       await expect(a.reconcile(ctx)).rejects.toThrow("connection lost");
-      if (since === "other" || since === "both") {
+      if (others) {
         await b.reconcile(ctx);
         await write(b, { ...(await note(b)), body: "by B" });
         await b.reconcile(ctx);
       }
-      if (since === "own" || since === "both") await write(a, { uuid: "n1", title: "2", body: "b" });
+      if (edited) await write(a, { uuid: "n1", title: "2", body: "b" });
       await a.reconcile(ctx);
       await a.reconcile(ctx);
-      const want = { uuid: "n1", title: since === "own" || since === "both" ? "2" : "1", body: since === "other" || since === "both" ? "by B" : "b" };
+      const want = { uuid: "n1", title: edited ? "2" : "1", body: others ? "by B" : "b" };
       const { by: _by, ...here } = await note(a);
       expect([since, here, conflicts, await title()]).toEqual([since, want, [], want.title]);
       expect((await target.history("Note", "n1")).length).toBe({ nothing: 3, own: 4, other: 4, both: 5 }[since]);
@@ -486,7 +504,8 @@ describe("a client's own edits are no conflict", () => {
       await write(b, { uuid: "n1", title: "t", body });
       for (const d of [b, b, a]) await d.reconcile(ctx);
       const both = { uuid: "n1", title: "A's title", body };
-      expect([lost, await note(a), await note(b), data((await target.latest("Note", "n1", ctx))!.record), conflicts]).toEqual([lost, both, both, both, []]);
+      const stored = data((await target.latest("Note", "n1", ctx))!.record);
+      expect([lost, await note(a), await note(b), stored, conflicts]).toEqual([lost, both, both, both, []]);
     }
   });
 
