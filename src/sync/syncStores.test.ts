@@ -329,6 +329,8 @@ onEveryEngine(engines, "a change the server stored under a version of its own is
   expect(again).toEqual(first);
   // … by one that knew, and edited it before it heard of the answer.
   const since = await target.push([put("n1", "newer", at(now + 90_000_000_000, "A"), at(now + 1, "B"))], ctx);
+  // What the log keeps for that stays in the log.
+  expect(JSON.stringify([again, await target.pull(null, ctx), await target.pull("0", ctx), await target.history(model, "n1"), await target.standing([{ model, uuid: "n2" }], ctx)])).not.toContain("__");
   const history = async (uuid: string) => (await target.history(model, uuid)).map(({ kind, record }) => [kind, record?.title ?? null, record?.body ?? null]);
   return { merged: first.merged!.map(({ uuid, record, base }) => [uuid, record!.title, record!.body ?? null, base]), since: [since.acknowledged, since.rejected ?? []], n1: await history("n1"), n2: await history("n2") };
 });
