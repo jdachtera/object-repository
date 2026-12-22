@@ -12,6 +12,8 @@ import { field, concat } from "../expressions/values.js";
 import { set } from "./patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { MongoBackend } from "../backends/mongo/MongoBackend.js";
+import type { Db } from "mongodb";
 import type { Backend } from "../core/Backend.js";
 import type { Migration } from "../migrations/types.js";
 
@@ -150,12 +152,92 @@ const migrationIndex = async (backend: Backend) => {
   };
 };
 
+const LATE = [{ name: "email", fields: [{ path: "email", caseInsensitive: true }], unique: true }];
+
+/** A build of the application that declares `indexes`, over what the ones before it have stored. */
+async function build(backend: Backend, indexes: typeof LATE = []) {
+  const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+  const users = orm.define({ name: "ciu_late", properties: { email: text(), name: text() }, indexes });
+  await orm.ready();
+  return users;
+}
+
+const declaredLater = async (backend: Backend) => {
+  const before = await build(backend);
+  for (const user of [{ uuid: "u1", email: "Ann@x" }, { uuid: "u2", email: "bob@x" }, { uuid: "u3" }]) before.save(before.createInstance(user));
+  await before.persist();
+  const outcomes = [];
+  for (const suffix of ["", "2"]) {
+    const users = await build(backend, LATE); // the start that builds it, and the next one
+    outcomes.push([
+      await refused(() => users.create({ uuid: `a${suffix}`, email: "ann@X" })),
+      await refused(() => users.patch("u2", { email: "ANN@x" })),
+      await refused(() => users.patchWhere(eq("uuid", "u3"), { email: concat("aNN", "@x") })),
+      await refused(() => users.create({ uuid: `c${suffix}`, email: `carl${suffix}@x` })),
+      await refused(() => users.create({ uuid: `d${suffix}`, email: `CARL${suffix}@x` }))
+    ]);
+  }
+  return { outcomes, stored: (await (await build(backend, LATE)).all().sort("uuid").list()).map((user) => ({ ...user })) };
+};
+
 describe("case-insensitive unique keys", () => {
   onEveryEngine(engines, "refuse a value that differs only in ASCII case, on every write path", writePaths);
 
   onEveryEngine(engines, "a partial key, and reads that never show the folded copy", partialKey);
 
   onEveryEngine(engines, "an index a migration adds over existing rows", migrationIndex);
+
+  onEveryEngine(engines, "an index a later build declares over the records that are there", declaredLater);
+
+  describe("on Mongo, which keeps a folded copy of the value", () => {
+    const mongo = async () => {
+      const backend = await engines.list.find(({ name }) => name === "Mongo")!.open();
+      return backend && { backend, db: (backend as unknown as { db: Db }).db };
+    };
+
+    it("a later start leaves the collection alone, and processes that start together each enforce it", async (context) => {
+      await engines.exclusive("Mongo", async () => {
+        const opened = await mongo();
+        if (!opened) return context.skip();
+        const { backend, db } = opened;
+        const users = await build(backend);
+        for (let i = 0; i < 300; i++) users.save(users.createInstance({ uuid: `u${i}`, email: `User${i}@x` }));
+        await users.persist();
+        const updates: unknown[] = [];
+        const collection = (name: string) =>
+          new Proxy(db.collection(name), {
+            get: (target, method) => {
+              const value = Reflect.get(target, method) as unknown;
+              if (method === "updateMany") return (...args: unknown[]) => (updates.push(args[0]), (value as (...args: unknown[]) => unknown).apply(target, args));
+              return typeof value === "function" ? value.bind(target) : value;
+            }
+          });
+        const open = () => new MongoBackend({ collection, command: (command: object) => db.command(command) } as never);
+        const starts = await Promise.all([0, 1, 2].map(() => build(open(), LATE)));
+        for (const [i, started] of starts.entries()) expect(await refused(() => started.create({ email: `USER${i}@x` }))).toBe(true);
+        expect(await db.collection("ciu_late").countDocuments({ "__ci.email": /^user/ })).toBe(300);
+        updates.length = 0;
+        await build(open(), LATE);
+        expect(updates).toEqual([]);
+      });
+    });
+
+    it("a copy an older build let go stale is brought up to date with the index", async (context) => {
+      await engines.exclusive("Mongo", async () => {
+        const opened = await mongo();
+        if (!opened) return context.skip();
+        const { backend, db } = opened;
+        const users = await build(backend, LATE);
+        await users.create({ uuid: "u1", email: "ann@x" });
+        // The release is taken back: its index is dropped, and the build before it knows of no copy.
+        await db.collection("ciu_late").dropIndex("email");
+        await db.collection("ciu_late").updateOne({ uuid: "u1" }, { $set: { email: "Bob@x" } });
+        const again = await build(backend, LATE);
+        expect(await refused(() => again.create({ email: "bob@X" }))).toBe(true);
+        expect(await refused(() => again.create({ email: "ann@x" }))).toBe(false);
+      });
+    });
+  });
 
   it("the reference's answers", async () => {
     const reference = engines.reference();

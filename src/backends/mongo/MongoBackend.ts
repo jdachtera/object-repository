@@ -441,6 +441,7 @@ interface ListedIndex {
   name?: string;
   key?: Record<string, unknown>;
   unique?: boolean;
+  sparse?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
   /** A text index's: its fields, and the options that name a language. */
@@ -466,6 +467,23 @@ const INDEX_RACES = new Set<unknown>([27, 85, 86, 276]);
 function ttlCopyPath(index: ListedIndex): string | undefined {
   const keys = Object.keys(index.key ?? {});
   return keys.length === 1 && keys[0]!.startsWith(`${TTL_FIELD}.`) ? keys[0]!.slice(TTL_FIELD.length + 1) : undefined;
+}
+
+/**
+ * The index among `listed` that is the one `keys` and `options` describe, whatever its name: Mongo builds no second one.
+ * (`sameValue` leaves out the order of an index's fields, which makes another index.)
+ */
+function sameIndex(listed: readonly ListedIndex[], keys: Record<string, unknown>, options: Record<string, unknown>): ListedIndex | undefined {
+  const order = Object.keys(keys).join("\0");
+  return listed.find(
+    (index) =>
+      sameValue(index.key, keys) &&
+      Object.keys(index.key ?? {}).join("\0") === order &&
+      Boolean(index.unique) === Boolean(options.unique) &&
+      Boolean(index.sparse) === Boolean(options.sparse) &&
+      index.expireAfterSeconds === options.expireAfterSeconds &&
+      sameValue(index.partialFilterExpression ?? null, options.partialFilterExpression ?? null)
+  );
 }
 
 /** Structural equality of two BSON values as the driver reads them back (key order aside). */
@@ -689,6 +707,8 @@ export class MongoBackend
   private readonly provisioned = new Map<string, Promise<void>>();
   /** Each model's declared text index that is the collection's: `$text` searches that one, whichever is meant. */
   private readonly textIndexes = new Map<string, string>();
+  /** The declared indexes that are in the database under another name, by model and that name (`provisionIndexes`). */
+  private readonly renamedIndexes = new Map<string, IndexSpec>();
   /** What each model's last index build found for the operator (`ProvisionWarning`), by model. */
   private readonly provisionNotices = new Map<string, string[]>();
   /** Models `registerModel` is registering: it reports their notices itself, as a `ProvisionWarning`. */
@@ -868,6 +888,8 @@ export class MongoBackend
     }
     // The builds are issued at once; the listing runs beside them.
     const listing = this.listIndexes(model);
+    const folding = indexes.filter((index) => index.unique && !index.text && index.fields.some((field) => field.caseInsensitive));
+    if (folding.length) await this.foldForNew(model, folding, listing);
     const [existing] = await Promise.all([
       listing,
       this.provisionIndexes(model, indexes, this.fieldTypes.get(model) ?? new Map(), notices, listing),
@@ -927,6 +949,29 @@ export class MongoBackend
         const code = (error as { code?: number } | null)?.code;
         if (code !== 85 && code !== 86) throw error;
       });
+  }
+
+  /**
+   * Before these unique indexes over case-insensitive fields are built: the records that are there get their folded copies,
+   * which is all it covers. Without them it would take a second "ann@x" beside the "Ann@x" stored before it was
+   * declared. That reads the whole collection, so only while the database has no such index yet: from then on
+   * every write keeps the copy. Processes that start together may each do it, and write what the other wrote.
+   */
+  private async foldForNew(model: string, indexes: readonly IndexSpec[], listing: Promise<ListedIndex[]>): Promise<void> {
+    const existing = (await listing).filter((index) => index.unique);
+    const shadows = (index: IndexSpec) => index.fields.filter((field) => field.caseInsensitive).map(({ path }) => copyShadow({ path, kind: "ci" }));
+    const fresh = indexes.filter((index) => !existing.some(({ name, key = {} }) => name === index.name || shadows(index).every((shadow) => shadow in key)));
+    if (fresh.length) await this.fold(model, fresh.flatMap((index) => index.fields.filter((field) => field.caseInsensitive).map((field) => field.path)));
+  }
+
+  /** Give the documents of `model` the folded copies of `paths` where they lack one, or where a build that knows nothing of it has changed the field. */
+  private async fold(model: string, paths: readonly string[]): Promise<void> {
+    const copies = [...new Set(paths)].map((path): Copy => ({ path, kind: "ci" }));
+    const stale = copies.map((copy) => ({
+      [copy.path]: { $type: "string" },
+      $expr: { $ne: [`$${copyShadow(copy)}`, { $cond: [{ $eq: [{ $type: `$${copy.path}` }, "string"] }, { $toLower: `$${copy.path}` }, null] }] }
+    }));
+    await this.db.collection(model).updateMany(stale.length === 1 ? stale[0]! : { $or: stale }, [copyStage(copies)]);
   }
 
   /** The fields of `model` the backend keeps a copy of on every write: TTL dates, case-insensitive keys. */
@@ -1012,8 +1057,23 @@ export class MongoBackend
               // fall through: reported or rethrown below
             }
           }
+          // Renamed in the declaration: the one that is there holds what is declared, and can't be built twice. It
+          // keeps its name, by which the build of the application before this one knows it, until a migration drops it.
+          // (Listed again, for one of the model's own that has been built since.)
+          const twin = found || index.text ? undefined : (sameIndex(await existing, keys, options) ?? sameIndex(await this.listIndexes(model), keys, options));
+          if (twin) {
+            const [asked, there] = [JSON.stringify(index.name), JSON.stringify(twin.name)];
+            if (migrating) throw new IndexConflictError(model, String(twin.name), `is the one asked for as ${asked}, which Mongo doesn't build twice`);
+            this.renamedIndexes.set(`${model}\0${twin.name}`, index);
+            if (indexes.some(({ name }) => name === twin.name)) return;
+            notices.push(
+              `The index ${asked} on "${model}" is in the database as ${there}, and serves as declared under that name. ` +
+                `To rename it, drop that one in a migration: m.dropIndex(${JSON.stringify(model)}, ${there}).`
+            );
+            return;
+          }
           if (!found) {
-            // The same index under another name, or a driver view that lists none: Mongo says which.
+            // A driver view that lists none, or a text index beside another: Mongo says which.
             if (index.unique || migrating) throw error;
             notices.push(`The index "${index.name}" on "${model}" can't be built as declared: ${errorMessage(error)}. Writes go on.`);
             return;
@@ -1086,12 +1146,13 @@ export class MongoBackend
    * the unique one is built under another name first: where documents share a value that fails, and the plain one is
    * still there. Then that is dropped, the unique one built again in its place, and the first one dropped. A
    * process that dies on the way leaves the constraint in force, and the next start goes on from there. So does
-   * one that meets another doing the same: it looks again at what is there.
+   * one that meets another doing the same: it looks again at what is there. (`old`: the name of the one to replace, where
+   * that is the same index under the name it had.)
    */
-  private async replaceIndex(model: string, keys: Record<string, unknown>, options: Record<string, unknown>): Promise<void> {
+  private async replaceIndex(model: string, keys: Record<string, unknown>, options: Record<string, unknown>, old = String(options.name)): Promise<void> {
     const collection = this.db.collection(model);
     const name = String(options.name);
-    const plain = async () => (await this.listIndexes(model)).some((index) => index.name === name && !index.unique);
+    const replaced = async () => (await this.listIndexes(model)).some((index) => index.name === old && (old !== name || !index.unique));
     // Two unique indexes on one key have to differ in their filter; this one matches the same documents.
     const beside = {
       ...options,
@@ -1102,9 +1163,9 @@ export class MongoBackend
     };
     for (let attempt = 1; ; attempt++) {
       try {
-        if (await plain()) {
+        if (await replaced()) {
           await collection.createIndex(keys, beside);
-          if (await plain()) await this.dropIndexNamed(model, name);
+          if (await replaced()) await this.dropIndexNamed(model, old);
         }
         await collection.createIndex(keys, options);
         await this.dropIndexNamed(model, besideName(name));
@@ -1122,6 +1183,20 @@ export class MongoBackend
         await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
       }
     }
+  }
+
+  /** The declared index that `found` serves as under a name of its own (`provisionIndexes`), as `createIndex` takes it. */
+  private servedBy(model: string, found: ListedIndex, listed: readonly ListedIndex[]): ReturnType<MongoBackend["planIndex"]> | undefined {
+    for (const index of this.indexSpecs.get(model) ?? []) {
+      if (index.text || index.vector || listed.some(({ name }) => name === index.name)) continue;
+      try {
+        const planned = this.planIndex(model, index, this.fieldTypes.get(model) ?? new Map());
+        if (sameIndex([found], planned.keys, planned.options)) return planned;
+      } catch {
+        // one this backend refuses, as the model's registration has said
+      }
+    }
+    return undefined;
   }
 
   /** Drop an index, unless it has gone already. */
@@ -1518,8 +1593,7 @@ export class MongoBackend
       const folded = op.index.text ? [] : op.index.fields.filter((field) => field.caseInsensitive).map((field) => field.path);
       if (folded.length) {
         this.ciFields.set(op.model, [...new Set([...(this.ciFields.get(op.model) ?? []), ...folded])]);
-        const copies = folded.map((path): Copy => ({ path, kind: "ci" }));
-        await this.db.collection(op.model).updateMany({ $or: folded.map((path) => ({ [path]: { $type: "string" } })) }, [copyStage(copies)]);
+        await this.fold(op.model, folded);
       }
       await this.provisionIndexes(op.model, [op.index], types, [], undefined, true);
       if (op.index.ttlSeconds === undefined) return { rows: 0 };
@@ -1539,7 +1613,10 @@ export class MongoBackend
       const declared = (this.indexSpecs.get(op.model) ?? []).find((index) => index.name === op.index);
       const found = listed.find((index) => index.name === op.index);
       const path = found ? ttlCopyPath(found) : declared && this.declaredTtlPaths([declared])[0];
-      await this.dropIndexNamed(op.model, op.index);
+      const renamed = found && this.servedBy(op.model, found, listed);
+      if (renamed?.options.unique) await this.replaceIndex(op.model, renamed.keys, renamed.options, op.index);
+      else await this.dropIndexNamed(op.model, op.index);
+      if (renamed && !renamed.options.unique) await this.db.collection(op.model).createIndex(renamed.keys, renamed.options);
       if (this.textIndexes.get(op.model) === op.index) this.textIndexes.delete(op.model);
       if (path === undefined) return { rows: 0 };
       const stillRead =
@@ -2083,7 +2160,7 @@ export class MongoBackend
     const text = String(failed?.message ?? first?.errmsg ?? "");
     const model = /collection: [^.\s]+\.(\S+)/.exec(text)?.[1] ?? (models.length === 1 ? models[0]! : "unknown");
     const indexName = /index: (\S+)/.exec(text)?.[1];
-    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName);
+    const spec = this.indexSpecs.get(model)?.find((index) => index.name === indexName) ?? this.renamedIndexes.get(`${model}\0${indexName}`);
     const keys = failed?.keyPattern && typeof failed.keyPattern === "object" ? Object.keys(failed.keyPattern) : [];
     const identity = this.identityFor(model).field;
     const fields = spec

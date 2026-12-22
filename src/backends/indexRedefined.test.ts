@@ -330,6 +330,67 @@ describe("an index that differs otherwise", () => {
   });
 });
 
+describe("an index renamed in a later build", () => {
+  const key = (index: Omit<IndexDecl, "name">) => (name: string): IndexDecl => ({ name, ...index });
+  const cases: Record<string, (name: string) => IndexDecl> = {
+    unique: key({ fields: ["email"], unique: true }),
+    "unique, compound and partial": key({ fields: ["org", "email"], unique: true, where: eq("status", "live") }),
+    "unique and case-insensitive": key({ fields: [{ path: "email", caseInsensitive: true }], unique: true }),
+    plain: key({ fields: ["email"] })
+  };
+  for (const [name, index] of Object.entries(cases)) {
+    onEveryEngine(engines, `goes on holding, before a migration drops the old one and after: ${name}`, async (backend) => {
+      await seed((await start(backend, fields, [index("old")])).items);
+      const twice = async (items: Items, uuid: string) => [
+        await outcome(items.create({ uuid, email: `${uuid}@x`, org: "a", status: "live" })),
+        await outcome(items.create({ uuid: `${uuid}2`, email: `${uuid}@x`, org: "a", status: "live" }))
+      ];
+      const renamed = await start(backend, fields, [index("new")]);
+      const out: Record<string, unknown> = { ready: renamed.ready, renamed: await twice(renamed.items, "a") };
+      // The build before it, started again beside it.
+      const old = await start(backend, fields, [index("old")]);
+      out.old = [old.ready, await twice(old.items, "b")];
+      const moved = await start(backend, fields, [index("new")], (m) => m.dropIndex(MODEL, "old"));
+      out.moved = [moved.migrated, await twice(moved.items, "c")];
+      const last = await start(backend, fields, [index("new")]);
+      out.last = [last.ready, last.reported.map(String), await twice(last.items, "d")];
+      return out;
+    });
+  }
+
+  onEveryEngine(engines, "leads a new database, which define() has brought to the end already, there too", async (backend) => {
+    const { orm, items } = await start(backend, fields, [cases.unique!("new")]);
+    const { applied } = await orm.migrate([
+      { name: "0001", up: (m) => m.addIndex(MODEL, { name: "old", fields: ["email"], unique: true }) },
+      { name: "0002", up: (m) => (m.dropIndex(MODEL, "old"), m.addIndex(MODEL, { name: "new", fields: ["email"], unique: true })) }
+    ]);
+    return { applied, twice: [await outcome(items.create({ uuid: "a", email: "x" })), await outcome(items.create({ uuid: "b", email: "x" }))] };
+  });
+
+  it("is said on Mongo, which has it once, to be there under the old name", async (context) => {
+    await engines.exclusive("Mongo", async () => {
+      const backend = await engines.list.find(({ name }) => name === "Mongo")!.open();
+      if (!backend) return context.skip();
+      const indexes = () => (backend as unknown as { db: { collection(name: string): { listIndexes(): { toArray(): Promise<Array<{ name: string }>> } } } }).db.collection(MODEL).listIndexes().toArray();
+      const names = async () => (await indexes()).map(({ name }) => name).filter((name) => !name.startsWith("_id") && name !== "uuid_1");
+      const [old, now] = [cases.unique!("old"), cases.unique!("new")];
+      await seed((await start(backend, fields, [old])).items);
+      const { reported, items } = await start(backend, fields, [now]);
+      expect(reported.map((error) => [isProvisionWarning(error), error.message])).toEqual([[true, expect.stringMatching(/"new" on "ixr_items" is in the database as "old".*dropIndex\("ixr_items", "old"\)/s)]]);
+      await expect(items.create({ email: "first@x" })).rejects.toMatchObject({ code: "UNIQUE_CONSTRAINT", fields: ["email"] });
+      expect(await names()).toEqual(["old"]);
+      // Two of one kind, both declared: nothing to say.
+      const both = await start(backend, fields, [old, now]);
+      expect([both.ready, both.reported]).toEqual(["ready", []]);
+      const { migrated } = await start(backend, fields, [now], (m) => m.dropIndex(MODEL, "old"));
+      expect([migrated, await names()]).toEqual([["0001"], ["new"]]);
+      // A migration is to drop the one before it adds the other: there is no second one to build.
+      const add = { name: "0002", up: (m: MigrationBuilder) => m.addIndex(MODEL, { name: "old", fields: ["email"], unique: true }) };
+      await expect((await start(backend, fields)).orm.migrate([add])).rejects.toMatchObject({ code: "INDEX_CONFLICT", message: expect.stringMatching(/dropIndex\("ixr_items", "new"\)/) });
+    });
+  });
+});
+
 describe("an index that is as declared", () => {
   const properties = {
     ...fields,
