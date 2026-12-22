@@ -434,7 +434,17 @@ const REGRESSIONS: Scenario[] = [
     intents: [I("portable", 0), I("copy", 1, 0), I("transform", 0)],
     mode: "plain"
   },
-  // Three migrations in one run, stopped anywhere: the retry sees each field in the type it has by then
+  // Two migrations in one run, stopped anywhere: the retry sees the field in the type it has by then
+  {
+    initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+    rows: [{ uuid: "r00", a: 5, b: ["x"] }],
+    intents: [I("transform", 0), { ...I("retype", 0), type: "float" }],
+    mode: "plain",
+    cuts: [true]
+  }
+];
+/** The same with more migrations: a run and its retry for each write is too many round trips to a server. */
+const LONGER: Scenario[] = [
   {
     initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
     rows: [{ uuid: "r00", a: 5, b: ["x"] }, { uuid: "r01", b: [] }, { uuid: "r02", a: -1 }],
@@ -494,7 +504,7 @@ describe("a migration interrupted anywhere, then run again", () => {
         const probe = await store.open();
         if (!probe) return context.skip() as never;
         await probe.close();
-        for (const scenario of REGRESSIONS) {
+        for (const scenario of [...REGRESSIONS, ...(store.name.includes("real") ? [] : LONGER)]) {
           const planned = plan(scenario.initial, scenario.intents);
           const expected = await reference(scenario, planned);
           const count = await writesOf(store, scenario, planned);
