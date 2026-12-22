@@ -1084,7 +1084,9 @@ function namedIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined
     // A property's own `index: true` says less than a declaration of that index, which takes its place.
     const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector;
     if (same && !refined && definition(same) !== definition(spec)) {
-      throw new Error(`Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`);
+      throw new Error(
+        `Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`
+      );
     }
     if (!same || refined) byName.set(spec.name, refined && same.unique ? { ...spec, unique: true } : spec);
   });

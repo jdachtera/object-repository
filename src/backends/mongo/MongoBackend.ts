@@ -40,7 +40,7 @@ import { scan } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
-import { all, inList } from "../../expressions/builders.ts";
+import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -1127,8 +1127,13 @@ export class MongoBackend
    * key as the native number, a reference as the identity's id.
    */
   private storedOps(model: string, ops: Record<string, PatchOp>): Record<string, PatchOp> {
-    const stored = (name: string, value: JsonValue) => toStoredFields({ [name]: value }, model, this.identityFor(model), this.natives(model))[name] as JsonValue;
-    return Object.fromEntries(Object.entries(ops).map(([name, op]) => [name, op.kind === "set" && name !== "uuid" ? { kind: "set", value: stored(name, op.value) } : op]));
+    const [identity, natives] = [this.identityFor(model), this.natives(model)];
+    return Object.fromEntries(
+      Object.entries(ops).map(([name, op]): [string, PatchOp] => {
+        if (op.kind !== "set" || name === "uuid") return [name, op];
+        return [name, { kind: "set", value: toStoredFields({ [name]: op.value }, model, identity, natives)[name] as JsonValue }];
+      })
+    );
   }
 
   /**
@@ -1231,11 +1236,12 @@ export class MongoBackend
     const collection = this.db.collection(model);
     const field = this.identityFor(model).field;
     const { filter, residual } = this.split(model, where);
+    const matching: QueryPlan = { model, where, order: [], paging: { start: 0 } };
     const { update, after } = compileMongoUpdate(this.storedOps(model, ops), this.copies(model), this.valuesFor(model), this.idFieldsFor(model));
     // What Mongo can't compute of `where` is matched in memory, and not checked again by the update: a write in
     // between can still move a record out of that part. The rest still guards the write.
     const keys = residual
-      ? (await this.inMemory({ model, where, order: [], paging: { start: 0 } }, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
+      ? (await this.inMemory(matching, filter, residual)).map((row) => this.identityFor(model).encode(String(row.uuid)))
       : (await collection.find(filter, { projection: { [field]: 1 } }).toArray()).map((doc) => doc[field]);
     let matched = 0;
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {

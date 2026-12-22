@@ -612,7 +612,8 @@ export class QueryCollection<T> {
     const holding = index?.portable ? this.holdingWords(parsed, names, index, match) : null;
     const records = await this.filter(holding ?? textSearch(fields, query, { match })).list();
     const scores = scoreRecords(records as object[], fields, parsed, { match, matching: holding ? "words" : "parts" });
-    const hits = records.flatMap((record, at) => (scores[at] === null ? [] : [{ record, score: scores[at]!, at }]));
+    // The word lists only narrow what is read; the filter without them has decided what matches.
+    const hits = records.flatMap((record, at) => (holding && scores[at] === null ? [] : [{ record, score: scores[at] ?? 0, at }]));
     hits.sort((a, b) => b.score - a.score || a.at - b.at);
     return (limit === undefined ? hits : hits.slice(0, limit)).map(({ record, score }) => ({ record, score }));
   }

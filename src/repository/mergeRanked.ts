@@ -13,7 +13,10 @@ const RANK_OFFSET = 60;
  *   ]);
  *   const best = mergeRanked([byText, byVector], { limit: 10 });
  */
-export function mergeRanked<T extends { uuid: string }>(lists: ReadonlyArray<ReadonlyArray<{ record: T; score: number }>>, options: { limit?: number } = {}): Array<{ record: T; score: number }> {
+export function mergeRanked<T extends { uuid: string }>(
+  lists: ReadonlyArray<ReadonlyArray<{ record: T; score: number }>>,
+  options: { limit?: number } = {}
+): Array<{ record: T; score: number }> {
   const merged = new Map<string, { record: T; score: number }>();
   for (const list of lists) {
     list.forEach(({ record }, at) => {

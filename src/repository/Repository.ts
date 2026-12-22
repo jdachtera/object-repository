@@ -980,12 +980,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const hidden = kept.length ? (this.backend as Backend & { hiddenFields?(model: string, ctx: Context): ReadonlySet<string> | null }).hiddenFields?.(this.modelName, this.ctx) : null;
     const keptNames = kept.map((field) => field.name);
     const written = this.patchedFields(ops);
-    const stored = (name: string) => keptNames.includes(name) || (name in this.properties && (this.properties[name] as AnyProperty).kind !== "computed");
+    const stored = (name: string) => {
+      const kind = (this.properties[name] as AnyProperty | undefined)?.kind;
+      return keptNames.includes(name) || (kind !== undefined && kind !== "computed");
+    };
     const inPlace = isMultiPatching(this.backend) && written.every(stored) ? this.backend : null;
     const reads = [
-      // (A key into an embedded value is written back as the whole value.)
-      ...Object.entries(ops).flatMap(([name, op]) => this.embeddedHead(name) ?? (op.kind === "set" || op.kind === "unset" || op.kind === "setExpr" ? [] : name)),
-      ...Object.values(ops).flatMap((op) => (op.kind === "setExpr" ? namedPaths(op.value) : [])),
+      ...Object.entries(ops).flatMap(([name, op]) => {
+        const head = this.embeddedHead(name);
+        const named = op.kind === "setExpr" ? namedPaths(op.value) : [];
+        if (head) return [head, ...named]; // a key into an embedded value is written back as the whole value
+        return op.kind === "set" || op.kind === "unset" || op.kind === "setExpr" ? named : [name];
+      }),
       // (Not one an access policy hides: it computes what the index keeps of that itself.)
       ...kept.map((field) => field.source).filter((source) => !hidden?.has(source.split(".")[0]!))
     ];
@@ -1007,7 +1013,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const moved: Uuid[] = [];
       for (const [i, row] of rows.entries()) {
         const uuid = String(row.uuid);
-        const writes = Object.fromEntries(written.map((name): [string, PatchOp] => [name, row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! }]));
+        const writes: Record<string, PatchOp> = {};
+        for (const name of written) writes[name] = row[name] === undefined ? { kind: "unset" } : { kind: "set", value: row[name]! };
         const guard = and(parse(where), eq("uuid", uuid), unchanged(before[i]!, reads));
         if ((await inPlace.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) > 0) changed++;
         else moved.push(uuid);
@@ -2574,9 +2581,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private mirrorOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     if (this.mirrors.size === 0) return ops;
-    const out = Object.fromEntries(
-      Object.entries(ops).map(([name, op]): [string, PatchOp] => [name, op.kind === "setExpr" ? { ...op, value: substituteValue(op.value, this.mirrors) } : op])
-    );
+    const out: Record<string, PatchOp> = {};
+    for (const [name, op] of Object.entries(ops)) out[name] = op.kind === "setExpr" ? { ...op, value: substituteValue(op.value, this.mirrors) } : op;
     for (const name of Object.keys(ops)) {
       const legacy = this.mirrors.get(name) ?? (this.embeddedHead(name) ? storedPath(name, this.mirrors) : name);
       if (!(legacy in out)) out[legacy] = out[name]!;

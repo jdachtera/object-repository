@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
 import { mergeRanked } from "./mergeRanked.js";
-import { text, integer, vector } from "../properties/factories.js";
+import { json, text, integer, vector } from "../properties/factories.js";
 import { gte, textSearch } from "../expressions/index.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -112,6 +112,12 @@ describe("a question", () => {
     const orm = new RepositoryManager({ backend: new PolicyBackend(store, { read: () => gte("n", 3) }) });
     const chunks = orm.define({ name: "aws_chunks", properties: { title: text(), body: text(), n: integer() }, indexes: [{ name: "content", fields: ["title", "body"], text: true, portable: true }] });
     expect((await chunks.all().search("password soup", { fields: ["title", "body"], index: "content", match: "any" })).map((hit) => hit.record.uuid)).toEqual(["cream"]);
+  });
+
+  it("keeps a record found in a field its instance holds in another form", async () => {
+    const notes = new RepositoryManager({ backend: new InMemoryBackend() }).define({ name: "aws_notes", properties: { data: json<{ topic: string }>() } });
+    await notes.create({ uuid: "n", data: { topic: "soup" } });
+    for (const match of ["all", "any"] as const) expect(await notes.all().search("soup", { fields: ["data"], match })).toHaveLength(1);
   });
 
   it("is a filter too", async () => {

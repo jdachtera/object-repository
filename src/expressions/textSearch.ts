@@ -35,7 +35,8 @@ export function parseTextQuery(query: string, options: TextSearchOptions = {}): 
   const include: string[] = [];
   const exclude: string[] = [];
   // What surrounds a word in a sentence; `c++` and `c#` keep their ends.
-  const bare = (word: string) => (options.match === "any" ? word.replace(/^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}+#]+$/gu, "") : word);
+  const around = /^[^\p{L}\p{N}\p{M}]+|[^\p{L}\p{N}\p{M}+#]+$/gu;
+  const bare = (word: string) => (options.match === "any" ? word.replace(around, "") : word);
   for (const match of query.matchAll(/(-?)(?:"([^"]*)"?|(\S+))/g)) {
     const term = foldText((match[2] ?? bare(match[3] ?? "")).trim().replace(/\s+/g, " "));
     if (!term || (match[1] === "" && term === "-")) continue;
@@ -87,7 +88,7 @@ function sequences(words: readonly string[], term: readonly string[]): number {
   return count;
 }
 
-/** How a term is looked for: as a part of the text, a whole word counting twice, or as an engine's text index does, by whole words. */
+/** How a term is looked for: as a part of the text (a whole word counts twice), or by whole words, as an engine's text index does. */
 type Matching = "parts" | "words";
 
 const weighted = (fields: TextFields): Array<[string, number]> =>
@@ -98,17 +99,21 @@ const weighted = (fields: TextFields): Array<[string, number]> =>
  * term of punctuation alone, which no whole word matches. `null` when it holds an excluded one.
  */
 function termCounts(record: object, fields: TextFields, query: TextQuery, matching: Matching): Array<number | null> | null {
-  const texts = weighted(fields).map(([name, weight]) => ({ text: foldText(textAt(record, name)), weight }));
-  const words = matching === "words" ? texts.map(({ text }) => textWords(text)) : [];
-  const count = (term: string): number | null => {
-    const sequence = matching === "words" ? textWords(term) : null;
-    if (sequence?.length === 0) return null;
-    return texts.reduce((sum, { text, weight }, i) => {
-      if (sequence) return sum + sequences(words[i]!, sequence) * weight;
-      const found = occurrences(text, term);
-      return sum + (found.all + found.words) * weight;
-    }, 0);
+  // How often a term is in each field, by the field's text prepared once.
+  const byParts = (text: string) => {
+    const folded = foldText(text);
+    return (term: string) => {
+      const found = occurrences(folded, term);
+      return found.all + found.words;
+    };
   };
+  const byWords = (text: string) => {
+    const words = textWords(text);
+    return (term: string) => sequences(words, textWords(term));
+  };
+  const texts = weighted(fields).map(([name, weight]) => ({ in: (matching === "words" ? byWords : byParts)(textAt(record, name)), weight }));
+  const count = (term: string): number | null =>
+    matching === "words" && textWords(term).length === 0 ? null : texts.reduce((sum, text) => sum + text.in(term) * text.weight, 0);
   return query.exclude.some((term) => (count(term) ?? 0) > 0) ? null : query.include.map(count);
 }
 
@@ -121,7 +126,12 @@ const SATURATION = 1.2;
  * among the matching records (BM25's weight), so that a question's "how" and "the" count for little, and
  * one repeated often doesn't outweigh the others.
  */
-export function scoreRecords(records: readonly object[], fields: TextFields, query: TextQuery, options: TextSearchOptions & { matching: Matching }): Array<number | null> {
+export function scoreRecords(
+  records: readonly object[],
+  fields: TextFields,
+  query: TextQuery,
+  options: TextSearchOptions & { matching: Matching }
+): Array<number | null> {
   const counts = records.map((record) => termCounts(record, fields, query, options.matching));
   if (options.match !== "any" || query.include.length === 0) {
     return counts.map((terms) => (!terms || terms.includes(0) ? null : terms.reduce<number>((sum, n) => sum + (n ?? 0), 0)));
@@ -132,7 +142,8 @@ export function scoreRecords(records: readonly object[], fields: TextFields, que
     const holding = matching.filter((terms) => terms?.[i]).length;
     return Math.log(1 + (total - holding + 0.5) / (holding + 0.5));
   });
-  return matching.map((terms) => terms && terms.reduce<number>((sum, n, i) => sum + (n ? (weights[i]! * n * (SATURATION + 1)) / (n + SATURATION) : 0), 0));
+  const saturated = (n: number) => (n * (SATURATION + 1)) / (n + SATURATION);
+  return matching.map((terms) => terms && terms.reduce<number>((sum, n, i) => sum + weights[i]! * saturated(n ?? 0), 0));
 }
 
 /**
