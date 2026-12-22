@@ -418,7 +418,18 @@ interface ListedIndex {
   unique?: boolean;
   expireAfterSeconds?: number;
   partialFilterExpression?: Record<string, unknown>;
+  /** A text index's: its fields, and the options that name a language. */
+  weights?: Record<string, unknown>;
+  default_language?: string;
+  language_override?: string;
 }
+
+/**
+ * The field a text index takes a document's own language from. Mongo's default is `language`, a name an
+ * application's model may well have: it refused a record with "de-DE" there, and stemmed one with "german" in
+ * German. No record has this one (a name that starts with `__` is the library's).
+ */
+const LANGUAGE_FIELD = "__language";
 
 /** The index a unique one is built as while a plain one holds its name (`MongoBackend.replaceIndex`). */
 const besideName = (name: string): string => `${name}__new`;
@@ -966,8 +977,25 @@ export class MongoBackend
           const migration =
             `m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index.name)}); ` +
             `m.addIndex(${JSON.stringify(model)}, ${JSON.stringify(index)});`;
+          const sameText =
+            index.text &&
+            sameValue(Object.keys(found.weights ?? {}).sort(), index.fields.map((field) => field.path).sort()) &&
+            (found.default_language ?? "english") === (index.language ?? "english");
+          if (sameText) {
+            // As 3.0.0-rc.9 and earlier built it, which is as good unless the records have the field it reads.
+            if (!types.has("language")) return;
+            const reads =
+              `takes a record's "language" for the language to index it in: ` +
+              `Mongo refuses one it doesn't know ("de-DE"), and reads the text by one it does`;
+            if (migrating) throw new IndexConflictError(model, index.name, `was built by an earlier release and ${reads}`);
+            notices.push(
+              `The text index "${index.name}" on "${model}" was built by an earlier release and ${reads}. ` +
+                `Writes go on. The migration to write: ${migration}`
+            );
+            return;
+          }
           const definition =
-            JSON.stringify(found.key ?? {}) +
+            JSON.stringify(index.text ? (found.weights ?? found.key ?? {}) : (found.key ?? {})) +
             (found.expireAfterSeconds !== undefined ? `, expireAfterSeconds ${found.expireAfterSeconds}` : "") +
             (found.unique ? ", unique" : "") +
             (found.partialFilterExpression ? `, partialFilterExpression ${JSON.stringify(found.partialFilterExpression)}` : "");
@@ -1097,6 +1125,7 @@ export class MongoBackend
     // Only when asked: a text index built before kept Mongo's default (english), and another option would
     // be another index under the same name.
     if (index.text && index.language !== undefined) options.default_language = index.language;
+    if (index.text) options.language_override = LANGUAGE_FIELD;
     const where = index.where ? compilePartialFilter(index.where, identity, model, index.name, this.natives(model)) : undefined;
     // Mongo indexes a missing or null field as `null`, and two nulls collide: a second record leaving an
     // optional unique field out would be refused. Every other store (and the migration runner's check)

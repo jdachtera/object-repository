@@ -185,7 +185,10 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   `$text` (one text index per collection). `nearest()` compares in the process. `$text` can't require several
   words, so each is searched for by itself, in one aggregation, and what all of them find is kept.
   - Words match in any form their `language` gives them, and its stop words are ignored. Without a `language`
-    that is English, Mongo's default; `language: "none"` matches words as they are.
+    that is English, Mongo's default; `language: "none"` matches words as they are. A record's own `language`
+    field changes nothing. (An index that 3.0.0-rc.9 or earlier built takes it for the language of the text, and
+    Mongo refuses one it doesn't know, such as `"de-DE"`. A model with such a field is told so through
+    `onProvisionError`: drop the index and add it again in a migration.)
   - A `"phrase"` is compared with the text as it stands: punctuation between its words counts. An underscore
     is part of a word.
 - **Limits:**
