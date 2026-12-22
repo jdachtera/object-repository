@@ -99,6 +99,7 @@ export type {
   SyncTarget,
   SyncCursor,
   SyncChange,
+  SyncHandshake,
   SyncPullOptions,
   SyncPullResult,
   SyncPushResult,
