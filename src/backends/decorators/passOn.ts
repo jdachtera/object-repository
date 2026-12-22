@@ -2,7 +2,6 @@ import type {
   AggregatingBackend,
   CountingBackend,
   JoiningBackend,
-  MigrationObservingBackend,
   RawQueryable,
   RecursingBackend,
   RelatedPushdownBackend,
@@ -48,11 +47,11 @@ export const OPTIONAL_READS = [
  * they are asked for (`isTextSearching` and its like). Looked up at each use, not now: a `RemoteBackend`
  * takes some of them up with its handshake, and is wrapped before that. `wrap` stands in for a method.
  */
-export function passOn<Names extends keyof (OptionalReads & MigrationObservingBackend) | (string & {})>(
+export function passOn<Name extends string>(
   decorator: object,
   inner: object,
-  names: readonly Names[],
-  wrap: (name: Names, method: (...args: never[]) => unknown) => unknown = (_name, method) => method
+  names: readonly Name[],
+  wrap: (name: Name, method: (...args: never[]) => unknown) => unknown = (_name, method) => method
 ): void {
   for (const name of names) {
     let last: { from: unknown; to: unknown } | undefined;

@@ -113,7 +113,7 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   }
   // Optional capabilities: each is there exactly while the inner backend has it, so push-down is preserved.
   passOn(wrapped, backend, ["compilesRelated", "textScoresSpanTable", "hiddenFields", "migrationApplied"]);
-  passOn(wrapped, backend, Object.keys(TIMED) as Array<keyof typeof TIMED>, (name, method) => (...args: unknown[]) => {
+  passOn(wrapped, backend, Object.keys(TIMED) as (keyof typeof TIMED)[], (name, method) => (...args: unknown[]) => {
     const { operation, model } = TIMED[name];
     const rows = name === "transaction" ? () => undefined : magnitude; // its callback's own result
     return timed(operation, model(args[0]), rows, () => (method as (...args: unknown[]) => Promise<unknown>)(...args));

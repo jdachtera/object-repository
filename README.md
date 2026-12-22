@@ -288,7 +288,8 @@ wraps any backend to time each operation (`onOperation`, `onSlowQuery`) without 
 `BackendAdapter` validates every write a client sends against the server's models, exposes only
 those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) so
 clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
-server runs atomically, checked against its models and policy. Authorization lives in `PolicyBackend`:
+server runs atomically, checked against its models and policy, and a `nearest()` or an indexed `search()`
+one that it answers with the hits. Authorization lives in `PolicyBackend`:
 `read` is part of every query, and `write` judges a save by the record sent and the stored one it
 replaces, a removal by the stored one. Authentication sets the `ctx` the transport passes in. Errors keep
 their class across the wire: every library error extends `ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
