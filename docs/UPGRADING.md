@@ -56,6 +56,9 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
 
 ## Behaviour changes
 
+- **`save()` writes what changed**, and nothing when nothing did: it runs no hook then, sends no change event and
+  brings back no record another writer removed. The saved instance takes what was stored for it, where a hook or
+  a server changed a value ([DECISIONS.md](DECISIONS.md), 2a).
 - **Validation:** `integer()` holds safe integers only (|n| ≤ 2^53 − 1); `text()`, and strings inside
   `array()` and `embedded()` values, refuse U+0000; so does a uuid. Stored rows that break these read
   but can't be saved (see the SQLite checks below).
@@ -153,5 +156,8 @@ What an application on 3.0.0-rc.9 meets:
   in the flush. What isn't removed is left out of `PersistResult.removed`, or with `unmet: "fail"` fails the flush
   with a `RemovalConditionError`. `removeWhere()` relies on it: a backend that ignores the arguments removes a record
   another writer has changed since it was read. Decorators forward them.
+- `resave(model, record, ctx)`, optional, is told of a save in which nothing changed: the repository no longer
+  writes one. `SyncBackend` has it (a save settles a conflict in based mode), so a decorator of your own over a
+  `SyncBackend` forwards it.
 - `SqlDialect.createIndex(model, name, keys, unique, columnTypes?, where?, keyed?)` takes `IndexKey[]`;
   new members `maxIdentifierLength`, `jsonKey`, optional `anyOf` and `collation`.

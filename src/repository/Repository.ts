@@ -681,7 +681,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return instances as InferModel<P>[];
   }
 
-  /** Queue an instance (and, via back-references, related instances) for the next `persist`. */
+  /**
+   * Queue an instance (and, via back-references, related instances) for the next `persist`: the fields that
+   * changed since its record was last read or stored, so nothing at all for one in which none did.
+   */
   save(instance: InferModel<P>): this {
     this.enqueueSave(instance as Record_, new Set());
     return this;
