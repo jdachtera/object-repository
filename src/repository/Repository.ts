@@ -1711,7 +1711,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (this.mirrors.size > 0) await this.windows?.ready;
     const effective = await this.effectivePlan({ ...plan, where: this.liveWhere(plan.where, read?.includeDeleted), order: [], paging: { start: 0 } });
     const field = this.mirrors.get(property) ?? property;
-    const native = isVectorSearching(this.backend) ? await this.backend.vectorSearch(effective, { field, vector, metric, limit, exact }, this.ctx) : null;
+    const native = isVectorSearching(this.backend) ? await this.backend.vectorSearch(effective, { field, vector, metric, limit, exact, ...(options.candidates ? { candidates: options.candidates } : {}) }, this.ctx) : null;
     const hits =
       native ??
       (await nearestRows(this.backend, this.ctx, this.modelName, effective.where, {

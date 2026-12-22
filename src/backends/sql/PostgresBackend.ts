@@ -26,28 +26,97 @@ export interface PgClient {
   connect?(): Promise<{ query: PgClient["query"]; release?: () => void }>;
 }
 
+type Query = PgClient["query"];
+type Settings = Readonly<Record<string, string | null>>;
+
+/**
+ * Apply `settings` until the transaction ends (outside one, for this statement alone), and resolve to what
+ * they were. `null` is the server's default: also what a setting of an extension is that nothing has loaded yet.
+ */
+async function set(query: Query, settings: Settings): Promise<Settings> {
+  const names = Object.keys(settings);
+  const columns = names.map((name, i) => `nullif(current_setting('${name}', true), '') AS "was${i}", set_config('${name}', $${i + 1}, true) AS "now${i}"`);
+  const [row] = (await query(`SELECT ${columns.join(", ")}`, Object.values(settings))).rows;
+  return Object.fromEntries(names.map((name, i) => [name, row![`was${i}`] as string | null]));
+}
+
+/** A read under settings applied to the transaction that is open on the connection, which had them as `before`. */
+async function readInTransaction(query: Query, before: Settings, sql: string, params: unknown[]): Promise<Record<string, unknown>[]> {
+  try {
+    return (await query(sql, params)).rows;
+  } finally {
+    // Refused after a failed read: the transaction can only be rolled back then, and its settings with it.
+    await set(query, before).catch(() => {});
+  }
+}
+
 export class PostgresBackend extends SqlBackend {
   /** `resilience` adds a per-call timeout + safe retry-with-backoff (reads/transactions) — see `resilientExecutor`.
    *  `options` carries backend-level flags such as `uniquePreCheck`. */
   constructor(client: PgClient, resilience?: ResilienceOptions, options?: SqlBackendOptions) {
-    const executor: SqlExecutor = {
-      run: async (sql, params) => (await client.query(sql, params)).rows,
+    const pooled = typeof client.connect === "function";
+    const shared: Query = (sql, params) => client.query(sql, params);
+    // On a bare client: how many of the library's transactions are open on it, and its last search.
+    let open = 0;
+    let search: Promise<unknown> = Promise.resolve();
+
+    const transaction = async <T>(fn: (tx: SqlExecutor, query: Query) => Promise<T>): Promise<T> => {
       // A pool checks out one connection for the whole transaction; a bare client runs BEGIN/COMMIT
       // on itself. Either way, an error rolls back and re-throws.
+      const conn = pooled ? await client.connect!() : client;
+      const query: Query = (sql, params) => conn.query(sql, params);
+      const tx: SqlExecutor = {
+        run: async (sql, params) => (await query(sql, params)).rows,
+        runWith: async (settings, sql, params) => readInTransaction(query, await set(query, settings), sql, params)
+      };
+      try {
+        await query("BEGIN", []);
+        const result = await fn(tx, query);
+        await query("COMMIT", []);
+        return result;
+      } catch (error) {
+        await query("ROLLBACK", []).catch(() => {});
+        throw error;
+      } finally {
+        if (pooled) (conn as { release?: () => void }).release?.();
+      }
+    };
+
+    const readAlone = (settings: Settings, sql: string, params: unknown[]) =>
+      transaction(async (tx, query) => {
+        await set(query, settings);
+        return tx.run(sql, params);
+      });
+
+    /**
+     * A bare client is one connection, shared with the application. A transaction of the application's own may
+     * be open on it, and a BEGIN and COMMIT here would commit that one. The settings tell: outside a
+     * transaction they are gone by the next statement.
+     */
+    const readShared = async (settings: Settings, sql: string, params: unknown[]) => {
+      const before = await set(shared, settings);
+      const kept = Object.keys(settings).map((name, i) => `current_setting('${name}', true) = $${i + 1}`);
+      const inside = open > 0 || (await shared(`SELECT ${kept.join(" AND ")} AS "kept"`, Object.values(settings))).rows[0]!.kept === true;
+      return inside || open > 0 ? readInTransaction(shared, before, sql, params) : readAlone(settings, sql, params);
+    };
+
+    const executor: SqlExecutor = {
+      run: async (sql, params) => (await client.query(sql, params)).rows,
       transaction: async (fn) => {
-        const pooled = typeof client.connect === "function";
-        const conn = pooled ? await client.connect!() : client;
+        if (pooled) return transaction(fn);
+        open++;
         try {
-          await conn.query("BEGIN", []);
-          const result = await fn({ run: async (sql, params) => (await conn.query(sql, params)).rows });
-          await conn.query("COMMIT", []);
-          return result;
-        } catch (error) {
-          await conn.query("ROLLBACK", []).catch(() => {});
-          throw error;
+          await search; // it may be in a transaction of its own
+          return await transaction(fn);
         } finally {
-          if (pooled) (conn as { release?: () => void }).release?.();
+          open--;
         }
+      },
+      runWith: (settings, sql, params) => {
+        if (pooled) return readAlone(settings, sql, params);
+        const result = search.then(() => readShared(settings, sql, params));
+        search = result.catch(() => {});
+        return result;
       }
     };
     super(postgresDialect, resilience ? resilientExecutor(executor, resilience) : executor, options);

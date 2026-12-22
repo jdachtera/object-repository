@@ -92,6 +92,12 @@ export interface SqlExecutor {
    * run — so don't await it inside the transaction. `run` would run a statement with `RETURNING` at once.
    */
   queue?(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
+  /**
+   * Run one read under server settings of its own (Postgres). A transaction that is open on the connection,
+   * the library's or the application's, stays open and keeps its settings. Without it, the settings are left
+   * out: they change how a search finds its records, not what a record is.
+   */
+  runWith?(settings: Readonly<Record<string, string>>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
 }
 
 /**
@@ -252,6 +258,8 @@ export class SqlBackend
    * none): read from the catalog, since a `vector(n)` field is text in a table made without the extension.
    */
   private readonly vectorColumns = new Map<string, ReadonlyMap<string, number>>();
+  /** The physical names of vector indexes seen in the catalog as they are declared (`vectorIndexState`). */
+  private readonly vectorIndexes = new Set<string>();
   /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
@@ -939,7 +947,7 @@ export class SqlBackend
   }
 
   /**
-   * A `vector` index: HNSW over the text column cast to pgvector's type (Postgres), creating the extension
+   * A `vector` index: HNSW over the column, a text one cast to pgvector's type (Postgres), creating the extension
    * where the server allows it. Elsewhere there is nothing to build. What keeps it from being built doesn't
    * fail the model, which works without: it is reported (`ProvisionWarning`), unless the index is `portable`
    * and so has another way to be fast.
@@ -963,16 +971,39 @@ export class SqlBackend
       return;
     }
     const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
-    await this.createIndexOnce(model, index.name, name, this.dialect.vector!.index(vector.schema, model, name, this.dialect.column(field), type, dimensions, metric));
-    // `IF NOT EXISTS` keeps an index of the name whatever it is over: one of another metric or size serves nothing.
-    const [built] = await this.exec.run("SELECT indexdef AS \"def\" FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1", [name]);
-    const ops = { cosine: "cosine", dot: "ip", euclidean: "l2" }[metric];
-    const def = String(built?.def ?? "");
-    // Over a native column the index is on the column, whose type says the dimensions, not on a cast.
-    const sized = def.includes(`${type}(${dimensions})`) || (type === "vector" && this.vectorColumns.get(model)?.get(field) === dimensions);
-    if (built && !(sized && def.includes(`${type}_${ops}_ops`))) {
+    this.vectorIndexes.delete(name);
+    // A stored value the index can't take leaves it out, and doesn't abort a transaction this runs in.
+    const create = this.dialect.vector!.index(vector.schema, model, name, this.dialect.column(field), type, dimensions, metric);
+    await this.createIndexOnce(model, index.name, name, `DO $index$ BEGIN ${create}; EXCEPTION WHEN data_exception THEN NULL; END $index$`);
+    const state = await this.vectorIndexState(model, index, type);
+    if (state === "missing") {
+      notice(
+        `wasn't built: a stored vector doesn't fit it, being of another number of dimensions${type === "halfvec" ? ", or holding a value of 65,520 or more, which an index of more than 2,000 dimensions can't" : ""}. ` +
+          `nearest() compares every matching record in the database.`
+      );
+    } else if (state === "differs") {
       notice(`was built with another metric or number of dimensions, so searches don't use it. Drop it and add it again in a migration.`);
     }
+  }
+
+  /**
+   * Whether the table has the vector index `index` with the metric and size it is declared with. `IF NOT EXISTS`
+   * keeps one of its name whatever it is over, and one can be missing: a search must not count on it. Asked
+   * until it is there.
+   */
+  private async vectorIndexState(model: string, index: IndexSpec, type: VectorColumnType): Promise<"built" | "differs" | "missing"> {
+    const { metric, dimensions } = index.vector!;
+    const name = physicalIndexName(model, index.name, this.dialect.maxIdentifierLength);
+    if (this.vectorIndexes.has(name)) return "built";
+    const [built] = await this.exec.run("SELECT indexdef AS \"def\" FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1", [name]);
+    if (!built) return "missing";
+    const def = String(built.def);
+    const ops = { cosine: "cosine", dot: "ip", euclidean: "l2" }[metric];
+    // Over a native column the index is on the column, whose type says the dimensions, not on a cast.
+    const sized = def.includes(`${type}(${dimensions})`) || (type === "vector" && this.vectorColumns.get(model)?.get(index.fields[0]!.path) === dimensions);
+    if (!sized || !def.includes(`${type}_${ops}_ops`)) return "differs";
+    this.vectorIndexes.add(name);
+    return "built";
   }
 
   private notice(model: string, message: string): void {
@@ -992,39 +1023,62 @@ export class SqlBackend
     const where = compileWhere(plan.where, dialect, cols);
     if (!where) return null;
     const dimensions = search.vector.length;
-    const indexed = this.indexes
-      .get(plan.model)
-      ?.some((index) => index.vector?.metric === search.metric && index.vector.dimensions === dimensions && index.fields[0]!.path === search.field);
-    const type = indexed ? indexableVector(vector.version, dimensions) : null;
+    const native = this.vectorColumns.get(plan.model)?.get(search.field) ?? -1;
+    if (native >= 0 && native !== dimensions) return []; // no stored vector is of this size
     const column = dialect.column(search.field);
-    const read = async (exec: SqlExecutor, approximate: boolean) => {
-      // The stored form is exact to 32 bits, so what is measured without an index is the full vector.
-      const distance = dialect.vector!.distance(vector.schema, column, approximate ? type! : "vector", dimensions, search.metric);
-      const sql = dialect.finalize(
-        // `+ 0` keeps the index out of an exact search.
-        `SELECT *, ${distance}${approximate ? "" : " + 0"} AS "__distance" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${column} IS NOT NULL` +
-          ` ORDER BY "__distance"${approximate ? "" : `, ${dialect.column("uuid")}`}` +
-          dialect.paging(search.limit, 0)
-      );
-      const rows = await exec.run(sql, coerce([formatVector(search.vector), ...where.params]));
-      const hits = rows.flatMap(({ __distance: _distance, ...raw }) => {
-        const row = this.decodeRow(plan.model, raw);
-        // Scored here again, so a record's score is the same number on every engine (pgvector sums in 32 bits).
-        const stored = parseVector(row[search.field]);
-        const score = stored && vectorScore(search.metric, search.vector, stored);
-        return score === null ? [] : [{ row, score }];
-      });
-      return hits.sort((a, b) => b.score - a.score || compareText(String(a.row.uuid), String(b.row.uuid)));
+    const matching = `FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${column} IS NOT NULL`;
+    const query = formatVector(search.vector);
+    const scored = (rows: Record<string, unknown>[]) =>
+      rows
+        .flatMap(({ __distance: _distance, __outside: _outside, ...raw }) => {
+          const row = this.decodeRow(plan.model, raw);
+          // Scored here again, so a record's score is the same number on every engine (pgvector sums in 32 bits).
+          const stored = parseVector(row[search.field]);
+          const score = stored && vectorScore(search.metric, search.vector, stored);
+          return score === null ? [] : [{ row, score }];
+        })
+        .sort((a, b) => b.score - a.score || compareText(String(a.row.uuid), String(b.row.uuid)))
+        .slice(0, search.limit);
+
+    const index = this.indexes
+      .get(plan.model)
+      ?.find((candidate) => candidate.vector?.metric === search.metric && candidate.vector.dimensions === dimensions && candidate.fields[0]!.path === search.field);
+    const type = index && !search.exact && search.limit <= MAX_EF_SEARCH ? indexableVector(vector.version, dimensions) : null;
+    if (type && (await this.vectorIndexState(plan.model, index!, type)) === "built") {
+      const settings = {
+        // The planner takes a comparison for almost free, and from some limit on would rather make all of them.
+        enable_seqscan: "off",
+        "hnsw.ef_search": String(Math.min(MAX_EF_SEARCH, Math.max(100, search.limit * 4, search.candidates ?? 0))),
+        ...(vector.version >= 8 ? { "hnsw.iterative_scan": "relaxed_order" } : {})
+      };
+      const distance = dialect.vector!.distance(vector.schema, column, type, dimensions, search.metric);
+      const sql = dialect.finalize(`SELECT *, ${distance} AS "__distance" ${matching} ORDER BY "__distance"${dialect.paging(search.limit, 0)}`);
+      const params = coerce([query, ...where.params]);
+      const hits = scored(await (this.exec.runWith ? this.exec.runWith(settings, sql, params) : this.exec.run(sql, params)));
+      // HNSW filters what it found, so a strict filter can leave fewer than match.
+      if (hits.length >= search.limit) return hits;
+    }
+
+    // pgvector sums squares in 32 bits: past this range they turn into infinity or 0, and the distance into
+    // one of the values below, whatever the vectors are.
+    const inRange = (norm: string) => `(${norm} BETWEEN 1e-15 AND 1e15 OR ${norm} = 0)`;
+    const length = Math.sqrt(search.vector.reduce((sum, value) => sum + value * value, 0));
+    if (length !== 0 && !(length >= 1e-15 && length <= 1e15)) return null;
+    const norm = dialect.vector!.norm(vector.schema, column, dimensions);
+    const distance = dialect.vector!.distance(vector.schema, column, "vector", dimensions, search.metric);
+    const exact = async (condition = "") => {
+      const suspect = `"__distance" IN (0, 1, 2, 'NaN', 'Infinity', '-Infinity')`;
+      // Computed once a row, behind OFFSET 0. The stored form is exact to 32 bits, so this measures the full vector.
+      const sql =
+        `SELECT *, CASE WHEN ${suspect} THEN NOT ${inRange(norm)} ELSE FALSE END AS "__outside" FROM (SELECT *, ${distance} AS "__distance" ${matching}${condition} OFFSET 0) "__near" ` +
+        `ORDER BY "__outside" DESC, "__distance", ${dialect.column("uuid")}${dialect.paging(search.limit, 0)}`;
+      return this.exec.run(dialect.finalize(sql), coerce([query, ...where.params]));
     };
-    if (search.exact || !type || search.limit > MAX_EF_SEARCH) return read(this.exec, false);
-    const approximate = async (exec: SqlExecutor) => {
-      await exec.run(`SET LOCAL hnsw.ef_search = ${Math.min(MAX_EF_SEARCH, Math.max(100, search.limit * 4))}`, []);
-      if (vector.version >= 8) await exec.run("SET LOCAL hnsw.iterative_scan = relaxed_order", []);
-      return read(exec, true);
-    };
-    const hits = await (this.exec.transaction ? this.exec.transaction(approximate) : approximate(this.exec));
-    // HNSW filters what it found, so a strict filter can leave fewer than match.
-    return hits.length < search.limit ? read(this.exec, false) : hits;
+    const rows = await exact();
+    if (rows[0]?.__outside !== true) return scored(rows);
+    // Some stored vectors are outside it: those are scored here, and only the others in the database.
+    const outside = await this.exec.run(dialect.finalize(`SELECT * ${matching} AND NOT ${inRange(norm)}${dialect.paging(MAX_OUTSIDE + 1, 0)}`), coerce(where.params));
+    return outside.length > MAX_OUTSIDE ? null : scored([...outside, ...(await exact(` AND ${inRange(norm)}`))]);
   }
 
   /**
@@ -1959,6 +2013,7 @@ export class SqlBackend
     scoped.collationAnswer = this.collationAnswer;
     scoped.vectorAnswer = { ...this.vectorAnswer }; // an extension created in the transaction goes with it, unless it commits
     this.vectorColumns.forEach((columns, model) => scoped.vectorColumns.set(model, columns));
+    this.vectorIndexes.forEach((name) => scoped.vectorIndexes.add(name));
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
@@ -2719,6 +2774,9 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     collation: undefined
   };
 }
+
+/** How many vectors of a length pgvector can't compute with an exact search reads beside its own. */
+const MAX_OUTSIDE = 1000;
 
 /** pgvector's largest `hnsw.ef_search`, and so the most rows one index scan of it returns. */
 const MAX_EF_SEARCH = 1000;

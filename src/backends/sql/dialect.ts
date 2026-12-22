@@ -184,6 +184,8 @@ export interface SqlDialect {
   vector?: {
     columnType(schema: string, dimensions: number): string;
     distance(schema: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
+    /** A vector's length, summed in 64 bits. */
+    norm(schema: string, column: string, dimensions: number): string;
     index(schema: string, model: string, name: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
   };
   json?: {
@@ -553,6 +555,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
         const cast = `${pgSchema(schema)}.${type}(${Number(dimensions)})`;
         return `(${column}::${cast} OPERATOR(${pgSchema(schema)}.${PG_VECTOR[metric].operator}) ?::${cast})`;
       },
+      norm: (schema, column, dimensions) => `${pgSchema(schema)}.vector_norm(${column}::${pgSchema(schema)}.vector(${Number(dimensions)}))`,
       index: (schema, model, name, column, type, dimensions, metric) =>
         `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::${pgSchema(schema)}.${type}(${Number(dimensions)})) ${pgSchema(schema)}.${type}_${PG_VECTOR[metric].ops}_ops)`
     },

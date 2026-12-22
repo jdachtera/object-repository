@@ -22,7 +22,11 @@ export interface NearestOptions {
   index?: string;
   /** Compare every matching record's vector in full, instead of going through an approximate index or copy. */
   exact?: boolean;
-  /** How many records the ranking of compact copies hands to the exact scoring (default: 20 × `limit`, at least 200). */
+  /**
+   * How many records an approximate search weighs; more find more of the true nearest. Through compact copies,
+   * how many are scored in full (default: 20 × `limit`, at least 200). Through HNSW on Postgres, its
+   * `hnsw.ef_search` (default: 4 × `limit`; at least 100, at most 1,000).
+   */
   candidates?: number;
   /**
    * How many records the portable search may read before it fails with `ScanLimitError` (default: 20,000

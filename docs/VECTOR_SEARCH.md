@@ -80,8 +80,13 @@ In a migration the field's type is `"vector(1536)"`: `m.addField("chunks", "embe
 | `metric` | the index's, else `"cosine"` | `"cosine"`, `"dot"` or `"euclidean"` |
 | `index` | the field's index for that metric | a declared vector index, by name |
 | `exact` | `false` | compare every matching vector in full |
-| `candidates` | `max(20 × limit, 200)` | how many records the approximate step hands to the exact one |
+| `candidates` | see below | how many records an approximate search weighs: more of them find more of the true nearest, and take longer |
 | `maxScan` | 20,000 full, 200,000 compact | how many records the portable paths may read |
+
+What `candidates` is depends on the path. Through compact copies: how many records are read in full and
+scored, `max(20 × limit, 200)` by default. Through HNSW on Postgres: `hnsw.ef_search`, how many vectors the index
+keeps in view while it searches; the default is `max(4 × limit, 100)`, which is also the least it goes down to,
+and pgvector's own most is 1,000. An exact search has no use for it.
 
 A higher score is better for every metric: cosine similarity, dot product, or the negated euclidean
 distance. Ties go by uuid. Records without a vector never match, nor does an all-zero vector under
@@ -90,7 +95,9 @@ cosine, which has no direction. The collection's own order and page don't apply,
 ### Which path runs
 
 1. **The engine's own search**, on Postgres with the pgvector extension. With a declared vector index it
-   goes through HNSW; without one, or with `exact`, Postgres compares every matching row itself.
+   goes through HNSW, up to a `limit` of 1,000; without one, or with `exact`, Postgres compares every matching
+   row itself. An ordinary index over a filtered field can still win over HNSW: Postgres then compares only
+   the rows it leads to, all of them.
 2. **The compact copy**, for a `portable: "compact"` index.
 3. **The plain scan**: matching records' vectors are read in pages and compared here.
 
@@ -212,6 +219,17 @@ A vector index on Postgres is HNSW over the vectors, or over them as `halfvec` f
 extension may be in any schema the role can use. Provisioning runs `CREATE EXTENSION IF
 NOT EXISTS vector`; if the server refuses, the model works without it and, unless the index is
 `portable`, a warning goes to `onProvisionError`.
+
+- **`halfvec` holds 16-bit numbers**, up to 65,504. With an index over more than 2,000 dimensions Postgres
+  refuses to save a larger value, where every other engine, and Postgres without the index, takes it.
+  An index declared over data with such a value (or, in a text column, with vectors of another length) isn't
+  built: that is reported, and searches compare every matching record.
+- **pgvector computes in 32 bits.** For vectors of a length from 1e-15 to 1e15 that decides nothing but ties. A
+  query outside that range is compared here, not in the database, and so are up to 1,000 stored vectors for
+  which the database's sums overflow or come to nothing. Embeddings are nowhere near it.
+- **A search through HNSW sets three options** (`enable_seqscan`, `hnsw.ef_search`, `hnsw.iterative_scan`) for
+  itself alone. With a pool that takes a short transaction. On a single client, or inside `orm.transaction`,
+  a transaction that is open stays open and has its own values back afterwards.
 
 ## Build order
 
