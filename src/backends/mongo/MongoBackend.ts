@@ -358,6 +358,15 @@ interface Copy {
 
 const copyShadow = (copy: Copy): string => (copy.kind === "ttl" ? ttlShadow(copy.path) : `${CI_FIELD}.${copy.path}`);
 
+/** Set the value at a dotted `path` of `doc`, as `$set` would: a replacement document takes no paths. */
+function setPath(doc: Record<string, unknown>, path: string, value: unknown): void {
+  const segments = path.split(".");
+  const last = segments.pop()!;
+  let at = doc;
+  for (const segment of segments) at = (at[segment] ??= {}) as Record<string, unknown>;
+  at[last] = value;
+}
+
 /** The copy of `value` a write stores, or `null` where the field holds nothing to copy (it is unset). */
 function copyValue(copy: Copy, value: unknown): unknown {
   if (copy.kind === "ttl") return ttlDate(value);
@@ -1444,35 +1453,41 @@ export class MongoBackend
     };
     for (const change of saved) {
       const id = String(change.record.uuid);
-      // With a `dirty` hint (§12), $set/$unset only the fields that actually changed instead of the
-      // whole document — `record` always carries the complete row regardless, so this is purely an
-      // optimization: a field absent from `dirty` keeps whatever value the document already has.
+      const filter = keyFilter(id, this.identityFor(change.model));
+      // Without a `dirty` hint the record replaces the document, but for its `_id`: a field it doesn't hold
+      // is gone. With one (§12), $set/$unset only the fields that actually changed instead: `record` always
+      // carries the complete row regardless, but a field absent from `dirty` keeps the value the document
+      // has by now.
       const fields = change.dirty
         ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
         : change.record;
       const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
+      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
+      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
+      // The BSON date copy of each TTL field this write sets (or clears).
+      const whole = !change.dirty && !change.insert;
+      for (const copy of this.copies(change.model)) {
+        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
+        const value = copyValue(copy, getPath(change.record, copy.path));
+        if (value === null) unset[copyShadow(copy)] = "";
+        else if (whole) setPath(stored, copyShadow(copy), value);
+        else stored[copyShadow(copy)] = value;
+      }
+      if (whole) {
+        push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
+        continue;
+      }
       // Mongo rejects an empty `$set` (`FailedToParse: '$set' is empty`) and that failure takes the
       // whole `bulkWrite` — every unrelated write batched with it — down. A dirty hint naming only
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
-      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
-      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
-      // The BSON date copy of each TTL field this write sets (or clears).
-      for (const copy of this.copies(change.model)) {
-        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
-        const value = copyValue(copy, getPath(change.record, copy.path));
-        if (value !== null) stored[copyShadow(copy)] = value;
-        else unset[copyShadow(copy)] = "";
-      }
       const update: Record<string, object> = {};
       // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
       if (change.insert) update.$setOnInsert = stored;
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
-      push(change.model, id, {
-        updateOne: { filter: keyFilter(id, this.identityFor(change.model)), update, upsert: true }
-      });
+      push(change.model, id, { updateOne: { filter, update, upsert: true } });
     }
     for (const change of removed) {
       const id = String(change.record.uuid);

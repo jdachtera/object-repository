@@ -291,7 +291,7 @@ class FakeCollection implements MongoCollection {
     }
     if (options.skip) result = result.slice(options.skip);
     if (options.limit !== undefined) result = result.slice(0, options.limit);
-    return { toArray: async () => result.map((doc) => ({ ...doc })) };
+    return { toArray: async () => structuredClone(result) };
   }
 
   async countDocuments(filter: MongoFilter): Promise<number> {
@@ -327,7 +327,7 @@ class FakeCollection implements MongoCollection {
   }
 
   async bulkWrite(operations: object[]): Promise<unknown> {
-    for (const op of operations as Array<Record<string, { filter: { uuid: unknown }; update?: object }>>) {
+    for (const op of operations as Array<Record<string, { filter: { uuid: unknown }; update?: object; replacement?: Record<string, unknown> }>>) {
       if (op.updateOne) {
         const { filter, update } = op.updateOne;
         const idx = this.docs.findIndex((d) => d.uuid === filter.uuid);
@@ -339,6 +339,9 @@ class FakeCollection implements MongoCollection {
           applyUpdate(inserted, update!);
           this.docs.push(inserted);
         }
+      } else if (op.replaceOne) {
+        const { filter, replacement } = op.replaceOne;
+        this.docs = [...this.docs.filter((d) => d.uuid !== filter.uuid), structuredClone(replacement!)];
       } else if (op.deleteOne) {
         const target = op.deleteOne.filter.uuid;
         this.docs = this.docs.filter((d) => d.uuid !== target);
