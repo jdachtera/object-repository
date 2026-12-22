@@ -97,7 +97,8 @@ Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (se
 With `models`, the adapter checks every record a client persists against the server's definitions
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
 rest with `VALIDATION_FAILED`. Keep the server's definitions the source of truth: a client build can be
-old, modified or hostile. `expose` keeps internal models off the wire. `maxRows` refuses a result
+old, modified or hostile. `expose` keeps internal models off the wire, and a filter that names another
+model (a semi-join sent as such, which no client of this library does) is refused. `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. `maxBodyBytes` bounds a request body.
 

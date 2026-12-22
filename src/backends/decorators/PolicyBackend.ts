@@ -546,7 +546,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
   }
 
+  /**
+   * `plan` with the context's read filter in it. A semi-join would have the store read another model past
+   * the filter and the hidden fields of that one: the repository resolves it by a read through here instead.
+   */
   private rewrite<P extends { model: string; where: ExpressionNode }>(plan: P, ctx: Context): P {
+    if (joinsAnotherModel(plan.where)) throw new PolicyError(`Reading "${plan.model}" by another model's records is denied: read that model first.`);
     const extra = this.readFilter(plan.model, ctx);
     if (!extra) return plan;
     const where = plan.where.type === "all" ? extra : and(parse(plan.where), extra);
@@ -565,6 +570,14 @@ const names = (hidden: ReadonlySet<string> | null, node: unknown): boolean => !!
 
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
+
+/** Whether a filter holds a semi-join (`related`), which a store answers by reading another model. */
+export function joinsAnotherModel(node: ExpressionNode): boolean {
+  if (node.type === "and" || node.type === "or") return node.expressions.some(joinsAnotherModel);
+  if (node.type === "not") return joinsAnotherModel(node.expression);
+  if (node.type === "any") return joinsAnotherModel(node.predicate);
+  return node.type === "related";
+}
 
 /**
  * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element

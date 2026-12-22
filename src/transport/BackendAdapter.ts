@@ -24,7 +24,7 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
+import { PolicyError, joinsAnotherModel, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
 import { isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
@@ -180,6 +180,29 @@ export class BackendAdapter implements TransportAdapter {
     return this.allowedModels ? this.allowedModels.has(model) : true;
   }
 
+  /**
+   * The model and the filter of a request, or of its plan: a model this adapter exposes, and a filter every
+   * backend can evaluate on that model's records alone. One that names another model (a semi-join, which a
+   * client's repository resolves by a read of its own) would reach past `expose` and that model's read rules.
+   */
+  private readable(source: unknown): { model: string; where: ExpressionNode } {
+    const { model, where } = (isRecord(source) ? source : {}) as { model?: unknown; where?: unknown };
+    if (typeof model !== "string" || !this.modelAllowed(model)) throw new InvalidRequest(`Model "${String(model)}" is not exposed.`, "FORBIDDEN_MODEL");
+    try {
+      parse(where as ExpressionNode).serialize(); // reaches every node of it
+    } catch {
+      throw new InvalidRequest("The filter is missing or malformed.");
+    }
+    if (joinsAnotherModel(where as ExpressionNode)) throw new InvalidRequest("A filter can't name another model: read that model first.");
+    return { model, where: where as ExpressionNode };
+  }
+
+  private planOf<P extends QueryPlan | AggregatePlan>(params: unknown): P {
+    const plan = isRecord(params) ? params.plan : undefined;
+    this.readable(plan);
+    return plan as P;
+  }
+
   /** What `model`'s portable indexes keep, as the server declares them. */
   private derivedOf(model: string): readonly DerivedField[] {
     return this.models?.repository(model)?.derived ?? [];
@@ -207,27 +230,23 @@ export class BackendAdapter implements TransportAdapter {
           return ok({ fingerprint: this.schemaFingerprint ?? null, ...(this.schema ?? {}), methods });
         }
         case "query": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           return this.capped(await this.backend.query(this.clamp(plan), ctx));
         }
         case "queryUuids": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
           if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
           return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
         }
         case "count": {
-          const { plan } = request.params as unknown as { plan: QueryPlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<QueryPlan>(request.params);
           const whole = { ...plan, paging: { start: 0 } };
           if (isCounting(this.backend)) return ok(await this.backend.count(whole, ctx));
           return ok((await this.backend.queryUuids(whole, ctx)).length);
         }
         case "aggregate": {
-          const { plan } = request.params as unknown as { plan: AggregatePlan };
-          if (!this.modelAllowed(plan.model)) return err("FORBIDDEN_MODEL", `Model "${plan.model}" is not exposed.`);
+          const plan = this.planOf<AggregatePlan>(request.params);
           // Reduce next to the data: natively if the store compiles `GROUP BY` / `$group`, else with
           // the shared reference reducer over the filtered rows. Either way only the summary returns.
           if (isAggregating(this.backend)) return this.capped(await this.backend.aggregate(plan, ctx));
@@ -272,18 +291,16 @@ export class BackendAdapter implements TransportAdapter {
         }
         case "patchMany": {
           if (!isMultiPatching(this.backend)) return err("UNSUPPORTED_METHOD", "This server's store can't patch in place.");
-          const { model, where, ops } = (request.params ?? {}) as { model?: unknown; where?: unknown; ops?: unknown };
-          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
-          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "patchMany takes a filter.");
+          const { model, where } = this.readable(request.params);
+          const { ops } = request.params as { ops?: unknown };
           const refused = this.refuseOps(model, ops);
           if (refused) return err("INVALID_REQUEST", refused);
-          return ok(await this.patchMany(this.backend, model, where as ExpressionNode, ops as Record<string, PatchOp>, ctx));
+          return ok(await this.patchMany(this.backend, model, where, ops as Record<string, PatchOp>, ctx));
         }
         case "upsert": {
           if (!isMultiPatching(this.backend) || !this.backend.capabilities.insertOnly) return err("UNSUPPORTED_METHOD", "This server's store can't upsert atomically.");
-          const { model, where, set, setOnInsert } = (request.params ?? {}) as { model?: unknown; where?: unknown; set?: unknown; setOnInsert?: unknown };
-          if (typeof model !== "string" || !this.modelAllowed(model)) return err("FORBIDDEN_MODEL", `Model "${String(model)}" is not exposed.`);
-          if (typeof where !== "object" || where === null || Array.isArray(where)) return err("INVALID_REQUEST", "upsert takes a filter.");
+          const { model, where } = this.readable(request.params);
+          const { set, setOnInsert } = request.params as { set?: unknown; setOnInsert?: unknown };
           if (!isRecord(set) || !isRecord(setOnInsert)) return err("INVALID_REQUEST", "upsert takes set and setOnInsert records.");
           const ops: Record<string, PatchOp> = Object.fromEntries(Object.entries(set).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
           if (Object.keys(ops).length) {
@@ -291,7 +308,7 @@ export class BackendAdapter implements TransportAdapter {
             if (refused) return err("INVALID_REQUEST", refused);
           }
           try {
-            return ok(await this.upsert(this.backend, model, where as ExpressionNode, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
+            return ok(await this.upsert(this.backend, model, where, ops, { ...setOnInsert, ...set } as JsonObject, ctx));
           } catch (error) {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
@@ -305,7 +322,7 @@ export class BackendAdapter implements TransportAdapter {
           return err("UNSUPPORTED_METHOD", `Adapter cannot handle "${request.method}"`);
       }
     } catch (error) {
-      if (error instanceof InvalidRequest) return err("INVALID_REQUEST", error.message);
+      if (error instanceof InvalidRequest) return err(error.code, error.message);
       return this.failure("BACKEND_ERROR", error, request, ctx);
     }
   }
@@ -557,8 +574,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** A malformed request: the client's mistake, answered as such. */
-class InvalidRequest extends Error {}
+/** A request that can't be served as it is: the client's mistake, answered as such. */
+class InvalidRequest extends Error {
+  constructor(
+    message: string,
+    readonly code = "INVALID_REQUEST"
+  ) {
+    super(message);
+  }
+}
 
 function ok(result: unknown): WireResponse {
   return { ok: true, result: result as WireResponse["result"] };
