@@ -1101,8 +1101,10 @@ function namedIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined
   specs.forEach((spec) => {
     const same = byName.get(spec.name);
     const path = (index: IndexSpec) => index.fields.map((f) => f.path).join(", ");
-    // A property's own `index: true` says less than a declaration of that index, which takes its place.
-    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector;
+    // A property's own `index: true` says less than a declaration of that index, which takes its place. `unique: true`
+    // says more than one that holds the key for some of the records (`where`), or for none (a TTL index).
+    const weaker = same?.unique && (spec.where !== undefined || spec.ttlSeconds !== undefined);
+    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector && !weaker;
     if (same && !refined && definition(same) !== definition(spec)) {
       throw new Error(
         `Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`
