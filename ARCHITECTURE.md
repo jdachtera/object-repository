@@ -297,10 +297,12 @@ hashed to detect a later edit, and journalled so a deferred contract survives th
 **Destruction waits for an explicit decision.** Every operation classifies as `expand` (nothing
 existing is disturbed) or `contract` (destroys the old shape). Expands apply immediately. A contract
 declared at schema version N applies only once `minSupportedSchemaVersion` reaches N and the caller
-passes `applyContracts`, so a bare `migrate()` never destroys what a versioned migration declares.
+passes `applyContracts`, so a bare `migrate()` never destroys what a versioned migration declares (on a
+new store that holds nothing yet, a history that would otherwise be refused runs whole).
 Deferred contracts are always reported. Every refusal (drift, a narrowing retype, a bad version, an
-unpayable debt) is decided in a pre-flight pass before any operation runs, and `plan()` runs the same
-pass (`src/migrations/evaluate.ts`, `src/migrations/gate.test.ts`).
+unpayable debt, a step that would pass a contract an earlier migration still owes) is decided in a
+pre-flight pass before any operation runs, and `plan()` runs the same pass
+(`src/migrations/evaluate.ts`, `src/migrations/gate.test.ts`).
 
 The two version numbers move independently: a developer bumps `schemaVersion` with a migration; an
 operator bumps `minSupportedSchemaVersion` once no running build or returning offline client depends on

@@ -70,10 +70,12 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   `patchWhere`, `upsert` and `create` on `tx.repository(…)`: on the outer repository they are refused.
 - **Migrations:** while `orm.migrate()` or `orm.rollback()` runs, writes through the same manager throw.
   Persist pending writes first.
-- **Patches** are atomic on every engine: native where the store can compute them, else written only while
-  the record is as it was read, and tried again. Through `SyncBackend`, `HooksBackend` or a remote backend
-  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed.
-  `upsert()` seeds a new record with the match's equality fields.
+- **Patches** are atomic on every engine: native where the store can compute them, else computed on the
+  record as it stands in the write. A client of a server, or one behind a `PolicyBackend`, writes only while
+  the record is as it was read, and tries again. Through `SyncBackend`, `HooksBackend` or a remote backend
+  before its `handshake` they are read-then-write. `patchWhere` returns the number of records changed; one
+  that fails part-way on D1, through a server or behind a policy leaves the records before it patched, and
+  the error's `patched` says how many. `upsert()` seeds a new record with the match's equality fields.
 - **Reads** go through to the store on Postgres, MySQL and Mongo (`readThrough: false` turns it off).
 - **`PolicyBackend`** checks the stored row behind each uuid at `persist` (it must be visible to and
   writable by the context); a refusal drops the batch and surfaces at `persist()`. `write` judges a removal
@@ -83,16 +85,44 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
   `onReconnect`); `WebSocketTransport` pings every 25 s; `HttpTransport` retries reads, never writes. The
   SSE request carries an `x-object-repository-schema` header, so a cross-origin server must list it in
   `Access-Control-Allow-Headers`. Upgrade server and clients together: a 3.0 client needs a 3.0 server.
-- **Index names:** two different indexes of one name on a model are refused by `define()`. An index declared
-  under a property's name replaces the property's own `index: true`.
+- **Index names:** two different indexes of one name on a model are refused by `define()`, two unnamed ones
+  over the same fields among them (one of them partial, say): name the second. An index declared under a
+  property's name replaces the property's own `index: true`; a partial or TTL index can't have the name of a
+  `unique: true` property.
 
 ## From a 3.0 release candidate
 
 What an application on 3.0.0-rc.9 meets:
 
+- **Upgrade servers first.** A client could send SQL of its own to a `BackendAdapter` over a SQL store, on
+  2.0.0 and on every release candidate up to rc.9 (CHANGELOG, Security). Nothing changes for the library's
+  own clients: a server now answers `INVALID_REQUEST` to a plan, filter, sort key, aggregate or patch it
+  can't rebuild from its known keys.
 - **A declared `unique` index named like a field that also has `index: true`** was built without `unique` on
-  SQL and Mongo. A new table gets it right. On an existing one, look for duplicates, then drop the plain
-  index in a migration and add it again.
+  SQL and Mongo, and so was a field changed from `index: true` to `unique: true` on SQL. The first start of
+  3.0 builds the unique index in the place of the plain one; writes to the table wait meanwhile. Look for
+  duplicates beforehand (`SELECT email, count(*) FROM users GROUP BY email HAVING count(*) > 1`): where
+  records share a value, the plain index stays on SQL and `onProvisionError` hears of it at each start until
+  they are removed; on Mongo the model's writes fail until then. For a large table see
+  [backends.md](backends.md).
+- **Indexes that differ from their declaration** are reported through `onProvisionError`, with the migration
+  to write (`dropIndex`, then `addIndex`). A migration's `addIndex` that finds another index of its name
+  fails with `IndexConflictError` (`INDEX_CONFLICT`); it counted as applied before.
+- **Flushes:** `persist()` stores and answers for what was queued when it was called. `create()`,
+  `upsert()`, `removeWhere()` and `restore()` store their own write alone, after what was queued before. So
+  `save(a)` and then a refused `create(b)` stores `a`: use `queueCreate` and one `persist()`, or a
+  transaction, for records that only make sense together. A refusal of what was queued before is told by the
+  next `persist()`.
+- **Transactions on Postgres:** if the callback catches a refused write and returns, `transaction()` rejects
+  with that error. Postgres had rolled all of it back, without a word.
+- **Unsaved edits** survive a query that reads the instance again on every engine. Code that relied on a
+  query to throw them away on SQLite, IndexedDB or in memory has to do that itself.
+- **Access policy:** where a `PolicyBackend` rule applies, a filter node of your own type is refused with
+  `PolicyError`. Express it with the library's nodes, or read the model through the backend beneath the
+  policy.
+- **Searches:** a query has words, "phrases" and -exclusions and no other operator on any engine. On
+  Postgres `or` was one: use `search(query, { match: "any" })`. Scores of Postgres searches with an
+  exclusion or a hyphenated word differ from before.
 - **Mongo:** a save of a whole record replaces the document. Fields other programs keep in it, which the
   repository has not read, are gone then.
 - **Arrays on Mongo:** a comparison on a field nobody declared, or an `embedded()` one, is with a stored array
@@ -103,6 +133,18 @@ What an application on 3.0.0-rc.9 meets:
 - **Migrations:** a `transform` can be called again for a record the application changed while the migration
   ran: compute from the record alone. A backend of your own needs `queueRewrite` (`RewritingBackend`) for the
   application to go on writing beside a migration; without it, migrations work as before.
+- **A later migration waits for an earlier contract on the same field.** If one migration drops a field and
+  a later one adds it again, or one has a `transform` and a later one retypes a field of its model, the
+  later one is refused (`PHASE_REORDER`) while the first one's contract is owed. Release it
+  (`applyContracts: true` with `minSupportedSchemaVersion` at its version or higher; the same run goes on to
+  the later migration) or give it up (`settleContracts: [name]`). If a store has run both already, releasing
+  the first is refused (`CONTRACT_OVERTAKEN`): give it up. Run `plan()` with your migrations before
+  upgrading. A client that migrates its own database on open needs `{ applyContracts: true,
+  minSupportedSchemaVersion: <its version> }` if it can have missed a release and its history has such a
+  pair.
+- **Retype to a wider decimal only after every build older than 3.0.0 is gone:** such a build fails on the
+  decimal places it doesn't expect. A rollback whose `down` retypes a field back to a narrower type is
+  refused; roll forward with a new field instead.
 - **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base`
   changed; both are taken care of when it is opened. A save over a `SyncBackend` reaches the local store when
   it is persisted (or by the next `reconcile()`), not before. A client on rc.9 doesn't know `reset`: with
@@ -111,8 +153,110 @@ What an application on 3.0.0-rc.9 meets:
   `reconcile()` reject; pass `onUniqueConflict` to hear of it. On a server whose `beforeCommit` writes to a
   table with a unique key, a record that breaks it comes back in `rejected` as `UNIQUE_CONSTRAINT`, and the hook
   is called again for parts of the push; `target.push()` throws for it only where `atomic(ctx)` is true.
+- **Requests of a sync** have a minute to be answered (`requestTimeoutMs`); then `reconcile()` rejects with
+  a `RemoteError` `TIMEOUT` and the next call asks anew. Set `Infinity` for the old behaviour. Set
+  `HttpTransport`'s `timeoutMs` too, which ends the request.
+- **A partitioned sync log:** `partition.of` is called with the record as the server has it: for a removal,
+  `change.record` is the removed record with `_deleted: true`, where it was only the tombstone. Removals
+  logged before the update keep the partition they were stored with.
+- **A `SyncTarget` of your own**, or a wrapper around one, passes on `push`'s third argument and, where
+  pushes can be all or nothing, implements `atomic(ctx)`. Without them a `SyncBackend` may push in parts to
+  an atomic server.
+- **A device updated from rc.9** keeps for good what it has of a model of which the server's log names no
+  record: it can't tell a model the server doesn't serve from one whose every record was removed and
+  forgotten.
 - **Field-level sync under an access policy** reads the logged changes of the records a pull or push names: run
   `compact()` regularly.
+- **Text indexes:** on SQLite and D1, one that an interrupted start or a failed migration step left empty is
+  filled at the first start. On Mongo, one built by rc.9 reads a record's `language` field as the language of the
+  text; a model with such a field is told so through `onProvisionError`: drop the index and add it again in a
+  migration.
+
+### Columns a release candidate's `retypeField` left behind
+
+A `retypeField` to a decimal or to text left the SQL column at its old type: `integer` or `bigint` to
+`decimal(p,s)`, `decimal(p,s)` to a wider one, `bigint` or `decimal` to `text`. What was written after it was
+rounded by MySQL and Postgres (`2.2512` in a `numeric(12,2)` became `2.25`) or refused by Postgres, and digits
+written as text lost their zeros (`"012"` became `"12"`). Those values can't be recovered from the table. On
+SQLite a decimal that became text reads as its stored digits (`d020999999999995` for `-0.05`). 3.0 changes the
+column with the type, and reports at `define()` a column narrower than its field (`onProvisionError`).
+
+To check beforehand, find the steps that ran (the name may need backticks on MySQL):
+
+```sql
+SELECT name, ops FROM _object_repository_migration_log WHERE phase = 'expand' AND ops LIKE '%"retypeField"%';
+```
+
+and compare the columns with your models. A column listed here is wrong where its field is a `decimal` of other
+digits, or `text()`:
+
+```sql
+-- Postgres
+SELECT table_name, column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns
+WHERE table_schema = current_schema() AND data_type IN ('bigint', 'numeric') ORDER BY 1, 2;
+-- MySQL
+SELECT table_name, column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns
+WHERE table_schema = DATABASE() AND data_type IN ('bigint', 'decimal') ORDER BY 1, 2;
+-- SQLite, D1: number columns
+SELECT m.name AS "table", p.name AS "column", p.type FROM sqlite_master m JOIN pragma_table_info(m.name) p
+WHERE m.type = 'table' AND p.type IN ('INTEGER', 'REAL') ORDER BY 1, 2;
+-- SQLite, D1: a decimal that became text (per text field)
+SELECT "uuid", "label" FROM "Item"
+WHERE "label" GLOB 'd[0-9][0-9][0-9]*' AND substr("label", 2) NOT GLOB '*[^0-9]*';
+```
+
+To repair, give the same step again in a new migration. It works on every SQL engine, and is the only way on
+SQLite and D1:
+
+```ts
+{ name: "0042_price_column", up: (m) => m.retypeField("Item", "price", "decimal(12,2)", "decimal(16,4)") }
+```
+
+or change the column by hand on Postgres and MySQL:
+
+```sql
+ALTER TABLE "Item" ALTER COLUMN "price" TYPE numeric(16,4);     -- Postgres, a decimal
+ALTER TABLE "Item" ALTER COLUMN "label" TYPE text COLLATE "C";  -- Postgres, text
+ALTER TABLE `Item` MODIFY COLUMN `price` decimal(16,4);         -- MySQL, a decimal
+ALTER TABLE `Item` MODIFY COLUMN `label` longtext;              -- MySQL, text
+```
+
+A field added under the old name of a renamed one, in a migration that ran after `define()`, sits in the renamed
+field's old column (`price` renamed to `priceCents` and a new `price: decimal(10,2)`: an integer column).
+`define()` reports it. Where every value in the column belongs to the new field, change its type by hand as above.
+
+On Mongo, a retype of a `bigint()` or `decimal()` to `text` stored the driver's JSON
+(`{"$numberDecimal":"-0.05"}`, or `{"high":…,"low":…,"unsigned":false}` for an integer past 2^53). A step to such
+a type that ran before `define()` stored the library's own text for the value: it reads right, but no filter
+finds it. A rename or copy failed; on 3.0 the migration goes on. To find them:
+
+```js
+db.Item.find({ label: /^\{"(\$numberDecimal|high)":/ }); // a text() field
+db.Item.find({ price: { $type: "string" } }); // a decimal() or bigint() field
+```
+
+The second kind is repaired by retyping the field to its own type, the first by a transform (leave it out for a
+text field that may hold JSON of that shape on purpose):
+
+```ts
+const digits = (value: unknown) => {
+  if (typeof value !== "string" || !value.startsWith("{")) return value;
+  const { $numberDecimal, high, low } = JSON.parse(value);
+  if (typeof $numberDecimal === "string") return $numberDecimal;
+  return typeof high === "number" && typeof low === "number" ? String((BigInt(high) << 32n) | BigInt(low >>> 0)) : value;
+};
+const repair = {
+  name: "0043_amounts",
+  transforms: { digits: (record) => ({ ...record, label: digits(record.label) }) },
+  up: (m) => {
+    m.retypeField("Item", "price", "decimal(12,2)", "decimal(12,2)");
+    m.transform("Item", "digits", ["label"]);
+  }
+};
+```
+
+ObjectId, Decimal128, Long and Binary values that the model doesn't declare and an earlier `transform` went over
+are plain objects now, and can't be restored.
 
 ## SQLite and D1
 
@@ -174,4 +318,7 @@ What an application on 3.0.0-rc.9 meets:
   writes one. `SyncBackend` has it (a save settles a conflict in based mode), so a decorator of your own over a
   `SyncBackend` forwards it.
 - `SqlDialect.createIndex(model, name, keys, unique, columnTypes?, where?, keyed?)` takes `IndexKey[]`;
-  new members `maxIdentifierLength`, `jsonKey`, optional `anyOf` and `collation`.
+  new members `maxIdentifierLength`, `jsonKey`, optional `anyOf`, `collation` and `json.containsAny`.
+  `fullText.match` and `rank` get the parsed query as a third argument, an SQL expression with one `?`
+  (`fullText.parsed`). A dialect that ignores it goes on getting the query as typed, and is not asked for
+  `match: "any"`.

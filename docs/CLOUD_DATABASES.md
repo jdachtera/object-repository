@@ -98,8 +98,8 @@ aggregates push down to SQL.
 - **Persist is all or nothing.** On a replica set or sharded cluster, Atlas included, a persist runs
   as one multi-document transaction; on a standalone server the backend undoes what it wrote when a
   write fails.
-- **Change feed and text.** The change feed is process-local. Text indexes are created but unused:
-  text matching compiles to `$regex`.
+- **Change feed and text.** The change feed is process-local. `search(query, { index })` reads through
+  a declared text index with `$text`; filters such as `includesText` compile to `$regex`.
 
 ### 3.4 Cloudflare D1
 

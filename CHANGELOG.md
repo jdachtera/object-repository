@@ -45,6 +45,18 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
   queued write computed from the record as it stands when it is written), `SyncTarget.standing()` and
   `SyncPullOptions.merged`.
+- `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
+  owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
+  build still declares (`SCHEMA_STILL_DECLARED`), and of a contract a later migration has overtaken
+  (`CONTRACT_OVERTAKEN`).
+- `onProvisionError` hears of a SQL column that holds less than its field (`decimal(16,4)` over a
+  `numeric(12,2)` column), and of an index in the database that isn't the one declared, each with the
+  migration to write.
+- `SyncBackendOptions.requestTimeoutMs` (default a minute): a request to the server that isn't answered in
+  time fails its `reconcile()` with `TIMEOUT` instead of holding up the later ones. `onRejected` is handed
+  the refused record as it was on the device (`local`).
+- For sync targets of one's own, optional: `SyncTarget.atomic(ctx)` and `push`'s third argument
+  (`SyncPushOptions.part`).
 - `pnpm bench` times `nearest()` and `search()` through an index.
 - `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
@@ -250,6 +262,30 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   `neq`/`notInList` match a record whose undeclared or `embedded()` field holds an array, and `eq`,
   `inList`, orderings, `between` and text matches no longer look into it, nor through an array on a dotted
   path. Use `contains` or `any` to look for an element.
+- `persist()` stores what was queued when it was called, and answers for exactly that. `create()`,
+  `upsert()`, `removeWhere()` and `restore()` store their own writes alone: what was queued before goes
+  ahead in a flush of its own, and if that is refused, the next `persist()` says so.
+- Patches a store can't compute (`decimal()`, a key inside an `embedded()`, a field with its own schema) are
+  computed on the record as it stands in the write, on every built-in store. A `patchWhere` writes all of
+  them or none, except on D1 (a hundred per flush), through a server and behind a policy: there an error
+  part-way says how many were patched (`patched`).
+- A query that reads an instance again keeps its unsaved edits on SQLite, IndexedDB and in memory too, as on
+  Postgres, MySQL and Mongo.
+- A migration that builds on what an earlier one's withheld contract still has to do (adds a field again
+  that is still to be dropped, retypes a field a withheld `transform` rewrites) is refused with
+  `PHASE_REORDER` until that contract is released; the same run may do both. Before, the release deleted or
+  misread the new values. A new, empty store runs such a history whole and in order.
+- A rollback whose `down` narrows a type (a `retypeField` back) is refused before anything runs.
+- A unique index declared where the database has a plain one of its name (`index: true` turned `unique:
+  true`) is built in its place at the next start. A migration's `addIndex` over a different index of that
+  name fails with `IndexConflictError` (`INDEX_CONFLICT`) instead of counting as applied.
+- `define()` refuses a partial or TTL index named like a `unique: true` property.
+- A search query is words, `"phrases"` and `-exclusions` on every engine, and nothing else is an operator:
+  on Postgres `or` was one, and a free-standing hyphen. Hyphens alone (`--`) are ignored.
+- Where a `PolicyBackend` rule applies, a filter node of a type the library doesn't know is refused with
+  `PolicyError`.
+- IndexedDB reads records named by uuid by their keys. Pulling 20,000 records into a replica takes 2 s
+  instead of 5 s, and pulling one edit no longer reads the table.
 - `search("", { index })` finds every record on Postgres too, and a query of punctuation alone finds nothing
   through an index on every engine.
 - A literal array or object `default`, or field of `defineFactory`, is copied for each record.
@@ -319,12 +355,87 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
-- Security: `BackendAdapter` and `PolicyBackend` refuse a filter that names another model (a semi-join node
-  sent as such), which let a client probe a model it may not read on SQL stores. A malformed filter is
+- Security: any client of a `BackendAdapter` over a SQL store could run SQL of its own through the operator
+  of an arithmetic expression in a filter or an aggregate: a subquery over any table of the database,
+  whatever `expose` and the access policy said. 2.0.0 and every 3.0 release candidate up to rc.9 are
+  affected. Operators are checked before they are written into a statement now.
+- Security: a field hidden by `AccessPolicy.hide` could be read, or guessed at, through a crafted request (a
+  name wrapped in an array, on every engine; on Mongo also a date format or timezone starting with `$`, a
+  sort through `$ROOT`, and the store's own `__ci` and `__ttl` copies). A request is rebuilt from the keys
+  its type has before the adapter, the policy or the store looks at it, and one that can't be is
   `INVALID_REQUEST`.
+- Security: a computation out of range no longer fails a query on Postgres and MySQL over records that its
+  other conditions, or the read rule, leave out.
+- Security: `BackendAdapter` and `PolicyBackend` refuse a filter that names another model (a semi-join node
+  sent as such), which let a client probe a model it may not read on SQL stores.
 - Security: with field-level sync, an access policy judges the merged record instead of the log's latest
   change. A former owner could go on writing a record handed to someone else, and the new owner missed
   edits; an edit of a removed record could bring it back past the policy.
+- `retypeField` from `integer` or `bigint` to a decimal, to a wider decimal, and from `bigint` or a decimal
+  to `text` left the SQL column at its old type, so MySQL and Postgres rounded amounts written afterwards,
+  or Postgres refused them. The column changes with the type now. See docs/UPGRADING.md for tables an
+  earlier release candidate migrated.
+- With several migrations pending in one `migrate()`, a step sees each field in the type and under the name
+  it has at that point. A `transform` followed by a later migration's retype of its field did nothing and
+  was recorded as applied, or failed the run.
+- A unique index whose contract is withheld is no longer built at the end of a run or rollback that rewrites
+  its model. It refused writes of the build still supported, and over stored duplicates it left the model
+  unusable in the process that had migrated.
+- With models defined before `migrate()`, a field added under the old name of a renamed one kept the old
+  field's column, and with it the old type. `addField` fails where a column of another type holds values.
+- Mongo: `renameField` and `copyField` of a `decimal()`, or of a `bigint()` past 2^53, failed; a retype of
+  either to `text` stored the driver's JSON instead of the digits; and a `transform` or retype turned
+  ObjectId, Decimal128, Long and Binary values the model doesn't declare into plain objects.
+- With `resilience`, a migration whose commit got no answer was run again in full, applying a `transform`
+  twice.
+- On Postgres and MySQL, a refused write that a transaction's callback catches no longer makes the rest look
+  stored. MySQL takes the refused part back and goes on; on Postgres `transaction()` rejects with the error.
+- MySQL: a computed patch inside a transaction works on a record that another connection has changed since
+  the transaction's first read.
+- Mongo: patching a key inside an embedded value keeps the ObjectId, Long or Decimal128 values beside it,
+  and saving a changed field of a record another process has removed stores the whole record again, not just
+  its uuid and that field.
+- `onDelete` cascades to, or clears, only the records that still reference the removed one when the removal
+  is written.
+- `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` of the Mongo facade write a document only
+  while it still matches the filter, so two workers never claim the same job.
+- A hook that throws part-way through `removeWhere()` or `create()` no longer leaves the writes before it
+  queued. A factory's literal list for a to-many relation is no longer shared by the records it builds.
+- With `ensureSchema: false`, a migration builds a unique index over a nested path or a relation on SQLite,
+  Postgres and MySQL; it counted as applied and wasn't there.
+- SQLite and D1: a text index is built whole or not at all, and one an interrupted start left empty is
+  filled at the next one. A migration no longer loses it.
+- Postgres: a start, and a migration's pass over the records, no longer lock a table's writers out over
+  indexes that are already there.
+- Large bulk writes are split by size: MySQL refused a persist of 500 long records (`max_allowed_packet`),
+  Postgres one of 500 records with more than 131 columns, and Mongo a patch or read of 10,000 long keys.
+- Mongo: a model with a text index can have a field named `language`; "de-DE" there was refused, and
+  "german" changed how the record was indexed. A search asks only for the text index the collection really
+  has; for any other it goes the portable way.
+- SQLite: a table first made by a read inside your own transaction is made again after its ROLLBACK ("no
+  such table" before). Several `SQLiteBackend`s over one database handle take turns; their writes failed
+  when they met.
+- A record saved twice in one `persist()` no longer keeps its first value of a unique field from other
+  records, in memory. Mongo without transactions: a refused `persist()` that moved unique values between
+  records is undone completely.
+- Postgres: a search with an exclusion ranks by the words looked for, a joined word also finds its parts
+  written apart ("frank-herbert" finds "Frank Herbert"), and stop words beside an exclusion are treated
+  alike. Mongo: a search finds accented words as they are typed ("Ärzte"), and a phrase matches its words in
+  a row whatever punctuation is between them. U+0000 in a query is a blank on every engine.
+- `eq`, `neq` and `inList` of a plain value on a whole `embedded()` field no longer fail on SQLite and
+  MySQL. An `or` of many `contains` over one array field is one bound parameter on SQLite, D1 and MySQL
+  (more than 100 failed on D1).
+- Sorting by a constant number sorted by the column at that position on SQL stores.
+- Over a log split with `partition`, clients scoped to a partition hear of removals, and of field-level
+  edits by a device that doesn't know the record has moved to them.
+- An `atomic` push is refused as a whole also where the adapter's policy or model refuses one of its
+  changes. A `SyncBackend` under such a context pushes all it has queued at once; what is more than the
+  server takes in one push stays on the device, and `reconcile()` rejects with `PAYLOAD_TOO_LARGE`.
+- Based sync: a new record whose first push was stored but not answered no longer comes back after a restart
+  when another device has removed it, and a push that reaches the server after a later one of the same
+  device is no longer merged over it.
+- A transaction whose commit fails because IndexedDB can't open the database is rolled back for good; the
+  next `persist()` used to store it.
 - `save()` of a loaded instance writes only what changed. One in which nothing had changed wrote the whole
   record back and undid what others had changed since it was read.
 - After a save, the instance takes the values that were stored, where a hook or a server changed them on the
@@ -366,8 +477,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   SQL and Mongo when another field changed in the same save, such as a timestamp.
 - `patchWhere` with a value the store can't compute itself (a `decimal()` or `bigint()` `inc`, a key inside
   an `embedded()` value, a field with its own schema) lost concurrent increments and let several callers
-  through a guard. It is a compare-and-set now, in one transaction on Postgres and MySQL. Increments of two
-  keys of one embedded value both count, also with `patch`.
+  through a guard. Increments of two keys of one embedded value both count now, also with `patch`.
 - `create()` over a `SyncBackend` overwrote a record that was there, on the device or on the server. Of two
   creates of one uuid the first stands now, and any edit beats both.
 - Sync pushes are cut by size too, so records with large fields no longer exceed the server's body limit and
@@ -389,7 +499,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   and are stored right again by the next patch or save of the field.
 - Mongo: a guard such as `isNull("owner")` beside a condition Mongo can't compute let several callers through.
 - A unique index declared over a field that also has `index: true`, under the field's name, was built
-  without `unique` on SQL and Mongo.
+  without `unique` on SQL and Mongo. One that is there is replaced at the next start.
 - While a field is being renamed, `search(…, { index })`, a patch computed from the new name, and a patch or
   filter of a path inside a renamed embedded value read or wrote only the new name, which older builds don't
   keep.
