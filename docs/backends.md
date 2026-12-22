@@ -77,6 +77,11 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
 
 - **Driver:** anything with `query(text, params) => { rows }`. With a `Pool`, a transaction checks
   out one connection.
+- **One connection instead of a pool** (a connected `Client`, or `{ query }` over one): the library's
+  transactions take turns on it. While your own `BEGIN` is open on it, what the library writes is part of
+  your transaction, committed or rolled back with it, and a write that fails takes back its own statements
+  alone (a savepoint). So library writes and your own SQL can be one transaction. Don't open or end one while a
+  call of the library's is still running.
 - **Options:**
   - The second argument, `{ timeoutMs, retries }`, adds a per-call timeout. Reads and whole
     transactions retry; a write only times out, because retrying it could apply it twice.
@@ -116,6 +121,8 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
   pass the key (`serverPublicKey`), or, for a local server, `allowPublicKeyRetrieval: true` (or
   `?allowPublicKeyRetrieval=true` in the URL).
 - **Options:** the same as Postgres.
+- **One connection instead of a pool:** as on Postgres, a write joins the transaction you have open on it. DDL
+  commits it, though, so let `await orm.ready()` finish before you open one.
 - **Provisioning:** the same layout as Postgres, with `longtext` for JSON columns.
   - DDL is not transactional on MySQL. A migration's phases each commit on their own, and an
     interrupted one resumes from its journal ([MIGRATIONS.md](MIGRATIONS.md)).

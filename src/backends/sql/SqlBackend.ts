@@ -80,7 +80,7 @@ import { canonicalVector, formatVector, parseVector, vectorDimensions, vectorSco
  */
 export interface SqlExecutor {
   run(sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
-  transaction?<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  transaction?<T>(fn: (tx: SqlExecutor) => Promise<T>, options?: TransactionOptions): Promise<T>;
   /**
    * The driver has no interactive transaction (Cloudflare D1): a transaction's writes are sent as one
    * batch when it ends and its reads run at once, outside it. So the backend never reads-then-writes
@@ -98,6 +98,17 @@ export interface SqlExecutor {
    * out: they change how a search finds its records, not what a record is.
    */
   runWith?(settings: Readonly<Record<string, string>>, sql: string, params: unknown[]): Promise<Record<string, unknown>[]>;
+  /**
+   * Whether a transaction is open on the connection `run` uses, so that what it creates there can still be
+   * rolled back. For one connection shared with the application, on an engine whose DDL a rollback undoes.
+   */
+  transactionOpen?(): Promise<boolean>;
+}
+
+/** What an executor is told of a transaction it is asked for; one may ignore it. */
+export interface TransactionOptions {
+  /** `fn` runs the application's code, which may wait for another transaction on the same executor. */
+  interactive?: boolean;
 }
 
 /**
@@ -2015,12 +2026,13 @@ export class SqlBackend
       const result = await fn(scoped);
       await scoped.persist(ctx);
       return result;
-    });
+    }, { interactive: true });
     // Committed. Anything the scope learned about table shapes (a migration's DDL, a re-registered
     // model) is now true of the database, so this backend must stop encoding against the old one.
     // And what it wrote is now stored: only now do this backend's listeners hear of it.
     if (scoped) {
       this.adoptSchema(scoped);
+      if (scoped.touched.size > 0 && (await this.exec.transactionOpen?.())) for (const model of scoped.touched) this.provisioned.delete(model);
       for (const event of scoped.held ?? []) this.emit(event);
     }
     return result;
@@ -2189,12 +2201,15 @@ export class SqlBackend
     let pending = this.provisioned.get(model);
     if (!pending) {
       if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
-      const attempt = this.provision(model);
+      // In a transaction that is open on the connection it can still be rolled back: not for good yet.
+      const attempt = this.provision(model).then(() => this.exec.transactionOpen?.());
       pending = attempt;
       this.provisioned.set(model, attempt);
       attempt.then(
-        () => {
-          if (this.provisioned.get(model) === attempt) this.provisionErrors.delete(model);
+        (open) => {
+          if (this.provisioned.get(model) !== attempt) return;
+          this.provisionErrors.delete(model);
+          if (open) this.provisioned.delete(model);
         },
         (error: unknown) => {
           if (this.provisioned.get(model) !== attempt) return;
