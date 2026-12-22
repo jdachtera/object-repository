@@ -435,6 +435,9 @@ await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] }).s
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```
 
+As in Mongo, `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` write a document only while it still matches, so
+of several workers that claim jobs with one filter each gets a job of its own. `replaceOne` finds and then saves.
+
 ## Packaging
 
 ESM with `"sideEffects": false`. The core entry contains no driver code, and no driver is bundled.

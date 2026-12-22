@@ -3,11 +3,11 @@
  * `dirty`), and a store may write only those. On every engine, with its native patch hidden: the whole
  * change is stored, and the rest of the record is kept.
  */
-import { describe } from "vitest";
+import { describe, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { unset } from "./patch.js";
 import { embedded, integer, relationToOne, text } from "../properties/factories.js";
-import { all, inList } from "../expressions/index.js";
+import { all, eq, inList } from "../expressions/index.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
@@ -69,6 +69,25 @@ async function scenario(store: Backend, open: (store: Backend) => Backend) {
     }))
     .sort((x, y) => (String((x as { uuid?: unknown }).uuid) < String((y as { uuid?: unknown }).uuid) ? -1 : 1));
 }
+
+describe("a patch of nothing", () => {
+  onEveryEngine(engines, "changes nothing, and tells what it would have changed", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const owners = orm.define({ name: "pfb_owners", properties: { name: text() } });
+    await orm.ready();
+    for (const uuid of ["a", "b"]) await owners.create({ uuid, name: uuid });
+    const answers = [
+      await owners.patchWhere(all(), {}),
+      await owners.patchWhere(eq("name", "a"), { name: undefined }),
+      (await owners.patch("a", {}))?.name,
+      (await owners.patch("a", {}, { where: eq("name", "a") }))?.name,
+      await owners.patch("a", {}, { where: eq("name", "b") }),
+      await owners.patch("none", {}, { where: all() })
+    ];
+    expect(answers).toEqual([2, 1, "a", "a", null, null]);
+    return answers;
+  });
+});
 
 describe("the patch fallback stores the whole change", () => {
   onEveryEngine(engines, "directly", (backend) => scenario(backend, readModifyWrite));

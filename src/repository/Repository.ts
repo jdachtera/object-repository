@@ -1073,6 +1073,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** Write one record's patch (see `patch`); resolves whether a record changed. */
   private async writePatch(uuid: Uuid, ops: Record<string, PatchOp>, where: Expression | undefined): Promise<boolean> {
     if (where) return this.patchGuarded(uuid, ops, where);
+    if (Object.keys(ops).length === 0) return (await this.countStored(this.planFor(eq("uuid", uuid)))) > 0; // (as there)
     if (isPatching(this.backend) && this.nativePatchable(ops)) {
       const range = this.rangeGuard(ops);
       if (!range) {
@@ -1090,6 +1091,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Same preprocessing as `patchWhere`, so policy/relation rewrites apply to the guard too.
     const pre = await this.preprocessWhere(and(eq("uuid", uuid), guard).serialize());
     pre.node = substituteNode(pre.node, this.mirrors); // a guard naming a renamed field reads the live one
+    // Nothing to write, which Mongo refuses to be asked: only whether the record is there, and the guard holds.
+    if (Object.keys(ops).length === 0) return (await this.countStored({ model: this.modelName, where: pre.node, order: [], paging: { start: 0 } })) > 0;
     if (isMultiPatching(this.backend) && this.nativePatchable(ops)) {
       const range = this.rangeGuard(ops);
       const where: ExpressionNode = range ? { type: "and", expressions: [pre.node, range] } : pre.node;
@@ -1497,6 +1500,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     pre.node = substituteNode(pre.node, this.mirrors);
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
     if (this.batching()) return (await this.patchInTransaction(pre.node, ops)).length;
+    if (Object.keys(ops).length === 0) return this.countStored(plan); // (as in `patchGuarded`)
 
     let seen = new Map<Uuid, JsonObject | undefined>();
     let changed = 0;
