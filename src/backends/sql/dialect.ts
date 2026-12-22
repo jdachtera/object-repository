@@ -254,7 +254,8 @@ export interface SqlDialect {
   indexesQuery(model: string): { sql: string; params: unknown[] };
   /**
    * Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose
-   * `column_name` and `data_type`. (On Postgres the two are one query: a vector column shows there.)
+   * `column_name` and `data_type`, and `numeric_precision` and `numeric_scale` where the engine tells them. (The
+   * dialects here make one query of the two: what a column is shows a vector, or one too narrow for its field.)
    */
   columnTypesQuery(model: string): { sql: string; params: unknown[] };
   /**
@@ -611,7 +612,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       params: [ident(m)]
     }),
     columnTypesQuery: (m) => ({
-      sql: `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
+      sql: `SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
       params: [ident(m)]
     }),
     addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN IF NOT EXISTS "${ident(name)}" ${type}`,
@@ -686,16 +687,13 @@ export const mysqlDialect: SqlDialect = {
   createIndex: (m, name, keys, unique, columnTypes, where) =>
     `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
-  columnsQuery: (m) => ({
-    sql: `SELECT column_name AS column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
-    params: [ident(m)]
-  }),
+  columnsQuery: (m) => mysqlDialect.columnTypesQuery(m),
   indexesQuery: (m) => ({
     sql: `SELECT DISTINCT index_name AS name FROM information_schema.statistics WHERE table_name = ? AND table_schema = DATABASE()`,
     params: [ident(m)]
   }),
   columnTypesQuery: (m) => ({
-    sql: `SELECT column_name AS column_name, data_type AS data_type FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
+    sql: `SELECT column_name AS column_name, data_type AS data_type, numeric_precision AS numeric_precision, numeric_scale AS numeric_scale FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
     params: [ident(m)]
   }),
   addColumn: (m, name, type) => `ALTER TABLE \`${ident(m)}\` ADD COLUMN \`${ident(name)}\` ${type}`,

@@ -42,8 +42,9 @@ import type {
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
-import type { MigrationOp } from "../../migrations/types.ts";
+import type { MigrationOp, StoredType } from "../../migrations/types.ts";
 import { changesColumns, lowerToSql, retypeThenRewrite, type Statement } from "./lower.ts";
+import { columnKindOf, engineColumns, engineTypeName, narrowerColumn, narrowerColumnNotice, type EngineColumn } from "./engineColumns.ts";
 import { blobConversionStatements } from "../sqlite/blobLayout.ts";
 import { bigintKeyOf } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
@@ -281,6 +282,8 @@ export class SqlBackend
    * or as a vector, that a migration has yet to change can't be indexed or searched as one.
    */
   private readonly otherColumns = new Map<string, ReadonlyMap<string, string>>();
+  /** The columns of each model's table as the catalog last told them (`liveColumns`), where it tells their types. */
+  private readonly engineColumns = new Map<string, ReadonlyMap<string, EngineColumn>>();
   /** The physical names of vector indexes seen in the catalog as they are declared (`vectorIndexState`). */
   private readonly vectorIndexes = new Set<string>();
   /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
@@ -400,7 +403,8 @@ export class SqlBackend
         present.add(op.field);
       }
       const dialect = await this.columnDialect(typesOf(op), true);
-      let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
+      const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
+      let statements = lowerToSql(op, dialect, present, types, await this.keyedPartial(op), "model" in op ? this.engineTypes(op.model) : undefined);
       if (!statements) {
         await this.buildSearchIndexes(op);
         return null;
@@ -474,6 +478,14 @@ export class SqlBackend
     const reads = new RegExp(`"${field}"|\\b${field}\\b`);
     const covering = rows.filter((row) => reads.test(String(row.sql)));
     if (!covering.length) return statements;
+    // An amount is stored as digits of its own, which the number in a predicate doesn't compare with.
+    const over = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find((row) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "")) : undefined;
+    if (over) {
+      throw new Error(
+        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(over.name)}" is over the records where that field compares with a number, ` +
+          `and would be over others once it holds amounts. Drop the index in the migration first (dropIndex), and declare it anew after.`
+      );
+    }
     const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
     const rebuilds = op.kind === "retypeField" ? covering.map((row) => ({ sql: String(row.sql), params: [] })) : [];
     return [...drops, ...statements, ...rebuilds];
@@ -671,7 +683,9 @@ export class SqlBackend
    * otherwise the engine's cast (refusing text → bigint, rounding 1.5, reading 'abc' as 0) or a raw copy
    * between text-backed types that store values differently (`array`/`scalar` hold JSON, `text` doesn't),
    * and the reference converts each value instead. Declared types decide; where the model isn't
-   * registered, the catalog's — which tell text-backed types apart only as far as "text".
+   * registered, the catalog's — which tell text-backed types apart only as far as "text". So they do for a
+   * source nothing declares, where they tell enough: an amount or a 64-bit integer, which is only read as a
+   * rounded number without its type.
    */
   private async copiesAsStored(
     op: Extract<MigrationOp, { kind: "copyField" }>,
@@ -682,13 +696,32 @@ export class SqlBackend
     // A native vector column prints its values in a form of its own: copied as it is only into another one.
     const native = this.vectorColumns.get(op.model);
     if (native?.has(op.from) || native?.has(op.to)) return native.get(op.from) === native.get(op.to);
+    const source = declared.get(op.from) ?? op.fromType;
     if (declared.has(op.from) || declared.has(op.to)) {
       const type = textOfVector(op.type);
-      return textOfVector(declared.get(op.from) ?? op.fromType ?? "") === type && declared.get(op.to) === type;
+      if (declared.get(op.to) !== type) return false;
+      if (source !== undefined) return textOfVector(source) === type;
     }
-    const physical = catalog ?? new Map((await this.liveFieldSpecs(op.model)).map((field) => [field.name, field.type]));
-    const kind = fieldTypeOfColumn(this.dialect.columnType(op.type));
-    return physical.get(op.from) === kind && physical.get(op.to) === kind;
+    const physical = catalog ?? (await this.columnKinds(op.model));
+    const kind = columnKindOf(this.dialect.columnType(op.type));
+    if (physical.get(op.from) !== kind || physical.get(op.to) !== kind) return false;
+    return !declared.has(op.to) || (kind !== "text" && (op.type === "bigint" || decimalSpec(op.type) !== null));
+  }
+
+  /** What each of a table's columns holds, as far as its type there tells. */
+  private async columnKinds(model: string): Promise<Map<string, string>> {
+    const probe = this.dialect.columnTypesQuery(model);
+    const columns = engineColumns(await this.exec.run(probe.sql, probe.params));
+    return new Map([...columns].map(([name, column]) => [name, columnKindOf(engineTypeName(column))]));
+  }
+
+  /**
+   * The stored type of a column of exact numbers, for a migration's copy from a field nothing declares: read as
+   * the plain number `liveFieldSpecs` has it for, an amount of many digits would be copied rounded.
+   */
+  async exactColumnType(model: string, field: string): Promise<StoredType | undefined> {
+    const kind = (await this.columnKinds(model)).get(field);
+    return kind === "integer" ? "bigint" : decimalSpec(kind) ? (kind as StoredType) : undefined;
   }
 
   /**
@@ -791,7 +824,7 @@ export class SqlBackend
     const catalogOf = async (model: string): Promise<Map<string, string>> => {
       let catalog = catalogs.get(model);
       if (!catalog) {
-        catalog = new Map((await this.liveFieldSpecs(model)).map((field) => [field.name, field.type]));
+        catalog = await this.columnKinds(model);
         catalogs.set(model, catalog);
       }
       return catalog;
@@ -800,7 +833,9 @@ export class SqlBackend
       let columns = tables.get(model);
       if (!columns) {
         const probe = this.dialect.columnsQuery(model);
-        columns = new Set((await this.exec.run(probe.sql, probe.params)).map((row) => String(row.column_name)));
+        const rows = await this.exec.run(probe.sql, probe.params);
+        this.engineColumns.set(model, engineColumns(rows));
+        columns = new Set(rows.map((row) => String(row.column_name)));
         tables.set(model, columns);
       }
       return columns;
@@ -811,19 +846,20 @@ export class SqlBackend
       const present = "model" in op ? await columnsOf(op.model) : new Set<string>();
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       const native = op.kind !== "copyField" || (await this.copiesAsStored(op, await catalogOf(op.model)));
-      const statements = native ? (lowerToSql(op, dialect, present, types, await this.keyedPartial(op)) ?? []) : [];
+      const engine = "model" in op ? this.engineTypes(op.model) : undefined;
+      const statements = native ? (lowerToSql(op, dialect, present, types, await this.keyedPartial(op), engine) ?? []) : [];
       previews.push(statements.map((statement) => statement.sql));
       if ("model" in op) {
         followColumns(present, op);
         const catalog = await catalogOf(op.model);
         if (op.kind === "createModel" && catalog.size === 0) {
-          for (const field of op.fields) catalog.set(field.name, fieldTypeOfColumn(this.dialect.columnType(field.type)));
-        } else if (op.kind === "addField") catalog.set(op.field, fieldTypeOfColumn(this.dialect.columnType(op.type)));
+          for (const field of op.fields) catalog.set(field.name, columnKindOf(this.dialect.columnType(field.type)));
+        } else if (op.kind === "addField") catalog.set(op.field, columnKindOf(this.dialect.columnType(op.type)));
         else if (op.kind === "dropField") catalog.delete(op.field);
         else if (op.kind === "renameField" && catalog.has(op.from)) {
           catalog.set(op.to, catalog.get(op.from)!);
           catalog.delete(op.from);
-        } else if (op.kind === "retypeField") catalog.set(op.field, fieldTypeOfColumn(this.dialect.columnType(op.to)));
+        } else if (op.kind === "retypeField") catalog.set(op.field, columnKindOf(this.dialect.columnType(op.to)));
       }
     }
     return previews;
@@ -838,9 +874,15 @@ export class SqlBackend
     const probe = this.dialect.columnsQuery(model);
     const rows = await this.exec.run(probe.sql, probe.params);
     await this.readVectorColumns(model, rows);
-    const others = rows.filter((row) => row.data_type !== undefined && !TEXT_TYPES.has(String(row.data_type)));
+    this.engineColumns.set(model, engineColumns(rows));
+    const others = this.dialect.name !== "postgres" ? [] : rows.filter((row) => row.data_type !== undefined && !TEXT_TYPES.has(String(row.data_type)));
     this.otherColumns.set(model, new Map(others.map((row) => [String(row.column_name), String(row.data_type)])));
     return new Set(rows.map((row) => String(row.column_name)));
+  }
+
+  /** The engine's type of each of `model`'s columns, as last read (`liveColumns`). */
+  private engineTypes(model: string): ReadonlyMap<string, string> {
+    return new Map([...(this.engineColumns.get(model) ?? [])].map(([name, { type }]) => [name, type]));
   }
 
   /** Keep which of `model`'s columns are pgvector's: asked only where the catalog's `columns` have a type that isn't built in. */
@@ -2528,6 +2570,7 @@ export class SqlBackend
     // request (a Worker) would ask the database about every model on each one; such a table is caught when
     // a row of it is read or a write to it fails (`blobLayoutFailure`).
     const fields = this.fields(model);
+    this.notices.delete(model); // what an earlier provisioning found, and nobody was told
     const vectors = fields.filter((field) => vectorDimensions(field.type) !== null).map((field) => field.type);
     if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) {
       // Whether a vector is in a column of its own type is for the table to say, whoever made it.
@@ -2562,6 +2605,11 @@ export class SqlBackend
       const [declared, actual] = [vectorDimensions(type), this.vectorColumns.get(model)?.get(name) ?? -1];
       if (declared === null || actual < 0 || actual === declared) continue;
       this.notice(model, `"${name}" on "${model}" is declared with ${declared} dimensions, and its column holds vectors of ${actual}, so Postgres refuses every new one. Another embedding model needs a field of its own (docs/VECTOR_SEARCH.md).`);
+    }
+    for (const { name, type } of fields) {
+      const column = this.engineColumns.get(model)?.get(name);
+      const holds = column && narrowerColumn(this.dialect.name, column, type);
+      if (holds) this.notice(model, narrowerColumnNotice(this.dialect.name, model, name, column, holds, type));
     }
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];

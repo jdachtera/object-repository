@@ -24,6 +24,8 @@ import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MigrationLockedError } from "./journal.js";
 import { MigrationInterruptedError } from "./errors.js";
 import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey } from "../core/decimal.js";
 import type { Backend, FieldSpec, MultiPatchingBackend } from "../core/Backend.js";
 import { SqlBackend } from "../backends/sql/SqlBackend.js";
 import { eq } from "../expressions/builders.js";
@@ -134,6 +136,8 @@ function operatorAnswer(crasher: Crasher): "reapply" | "skip" {
 
 interface Store {
   name: string;
+  /** Steps left out on this store, whose own tests cover what a crash between their statements leaves. */
+  without?: Intent["kind"];
   /** Answers `MigrationInterruptedError` for a store that can raise it. */
   answer?: (crasher: Crasher) => "reapply" | "skip";
   /** Fresh storage for one case. */
@@ -234,6 +238,30 @@ const STORES: Store[] = [
           const backend = new SQLiteBackend(db);
           backends.push(backend);
           return crashing(backend, crasher);
+        },
+        close: async () => db.close()
+      };
+    }
+  },
+  {
+    // Between any two statements: a retype there is several (`alterColumnTypeSteps`). (Not those that build a
+    // text index: a table of its own, its triggers and what fills it, `provisionFts5`.)
+    name: "SQLite, statement by statement",
+    without: "portable",
+    open: async () => {
+      const db = new DatabaseSync(":memory:");
+      return {
+        backend(crasher) {
+          if (db.isTransaction) db.exec("ROLLBACK"); // the crashed process's, gone with its connection
+          if (!crasher) return new SQLiteBackend(db);
+          return new SQLiteBackend({
+            exec: (sql) => crasher.around(async () => db.exec(sql)),
+            prepare: (sql) => {
+              const statement = db.prepare(sql);
+              const calls = { all: (...params: never[]) => crasher.around(async () => statement.all(...params)), run: (...params: never[]) => crasher.around(async () => statement.run(...params)) };
+              return new Proxy(statement, { get: (_, key) => (key in calls ? calls[key as "all"] : (Reflect.get(statement, key) as () => unknown).bind(statement)) }) as never;
+            }
+          });
         },
         close: async () => db.close()
       };
@@ -434,6 +462,14 @@ const REGRESSIONS: Scenario[] = [
     rows: [{ uuid: "r00", a: "one", b: "uno" }, { uuid: "r01", b: "dos" }, { uuid: "r02", a: "three" }],
     intents: [I("portable", 0), I("copy", 1, 0), I("transform", 0)],
     mode: "plain"
+  },
+  // Retypes that change the column and then its values: on SQLite the new column stayed beside the old one, and
+  // the rerun couldn't add it
+  {
+    initial: [{ name: "a", type: "float" }, { name: "b", type: "decimal(12,2)" }, { name: "c", type: "vector(3)" }, { name: "d", type: "bigint" }],
+    rows: [{ uuid: "r00", a: 1e15, b: decimalKey(-150n, 12, 2), c: "[0.1,0,1e-7]", d: bigintKey(-7n) }, { uuid: "r01", a: 0.1 }, { uuid: "r02", d: bigintKey(5n) }],
+    intents: [I("retype", 0), I("retype", 1), I("retype", 2), { ...I("retype", 3), type: "decimal(30,6)" }],
+    mode: "plain"
   }
 ];
 
@@ -458,7 +494,7 @@ describe("a migration interrupted anywhere, then run again", () => {
         await fc.assert(
           fc.asyncProperty(scenarioArb, async (scenario) => {
             const { initial, rows, intents, mode, crashAt, after } = scenario;
-            const planned = plan(initial, intents);
+            const planned = plan(initial, intents.filter(({ kind }) => kind !== store.without));
             if (!planned.steps.length) return;
             fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...scenario.late])));
             const expected = await reference(scenario, planned);
@@ -481,6 +517,7 @@ describe("a migration interrupted anywhere, then run again", () => {
         if (!probe) return context.skip() as never;
         await probe.close();
         for (const scenario of REGRESSIONS) {
+          if (scenario.intents.some(({ kind }) => kind === store.without)) continue;
           const planned = plan(scenario.initial, scenario.intents);
           const expected = await reference(scenario, planned);
           const count = await writesOf(store, scenario, planned);

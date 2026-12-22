@@ -29,7 +29,7 @@ import {
   type MigrationJournal,
   type SchemaState
 } from "./journal.ts";
-import { downOps, withFills } from "./ops.ts";
+import { downOps, isWidening, withFills } from "./ops.ts";
 import {
   decodeRollback,
   destroysInWholePass,
@@ -316,7 +316,7 @@ async function rollbackAll(backend: Backend, migrations: Migration[], count: num
 
   const blockers: MigrationBlocker[] = [];
   for (const target of targets) {
-    const refusal = rollbackRefusal(target, byName.get(target.name), rows);
+    const refusal = rollbackRefusal(target, byName.get(target.name), rows) ?? (await narrowedByDown(target, byName.get(target.name)!));
     if (refusal) blockers.push({ code: "ROLLBACK_REFUSED", migration: target.name, message: refusal });
   }
   if (blockers.length) throw new MigrationBlockedError(blockers);
@@ -366,6 +366,19 @@ function rollbackRefusal(
     return `${name} destroyed data its \`down\` can't restore.`;
   }
   return null;
+}
+
+/**
+ * Why this `down` can't undo a retype, or `null`: the narrower type may not hold what has been written since, a
+ * retype back from `json` isn't what `text` was, and a SQL column would stay as wide as it is. (One an earlier
+ * release began is left to finish: nothing else could.)
+ */
+async function narrowedByDown(expand: JournalRow, migration: Migration): Promise<string | null> {
+  if (decodeRollback(expand.cursor)) return null;
+  const narrowed = (await downOps(migration)).find((op) => op.kind === "retypeField" && !isWidening(op.from, op.to)) as Extract<MigrationOp, { kind: "retypeField" }> | undefined;
+  return narrowed
+    ? `The \`down\` of ${JSON.stringify(expand.name)} narrows ${narrowed.model}.${narrowed.field} from ${narrowed.from} to ${narrowed.to}, which loses values. Roll forward instead: add a new field of the new type and convert the values with a transform.`
+    : null;
 }
 
 /** The runner's options once resolved, plus the lease it holds. */

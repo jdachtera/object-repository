@@ -710,6 +710,14 @@ export class MongoBackend
   }
 
   /**
+   * The field types the model is registered with. A migration adds those its step names to them, for a model or a
+   * field this process doesn't declare: a bigint() or decimal() is read and written in the driver's own types.
+   */
+  registeredFields(model: string): FieldSpec[] {
+    return [...(this.fieldTypes.get(model) ?? [])].map(([name, type]) => ({ name, type }));
+  }
+
+  /**
    * Register a model and build its indexes. Its writes wait for the build (`ensure`), and an index this
    * backend can't build as declared is refused by name rather than built otherwise: a unique index over
    * an `array()` field (Mongo would enforce it per element), a TTL index over anything but one `date()`

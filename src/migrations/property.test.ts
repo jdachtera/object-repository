@@ -16,7 +16,7 @@ import fc from "fast-check";
 import { newDb } from "pg-mem";
 import pg from "pg";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";
-import { MongoClient, type Db } from "mongodb";
+import { Decimal128, MongoClient, type Db } from "mongodb";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import "fake-indexeddb/auto";
 import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";
@@ -34,6 +34,7 @@ import {
   MODEL,
   MODES,
   exceeds15Digits,
+  foundBy,
   intentArb,
   layoutArb,
   lateRowsOf,
@@ -52,7 +53,7 @@ const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof impor
 const RUNS = Number(process.env.PROPERTY_RUNS ?? 25);
 const SEED = process.env.PROPERTY_SEED === undefined ? undefined : Number(process.env.PROPERTY_SEED);
 
-type Outcome = { refused: string } | { rows: JsonObject[] };
+type Outcome = { refused: string } | { rows: JsonObject[]; found: Record<string, string[]> };
 
 /** Every deploy of the scenario's script in turn; the first refusal ends it. */
 async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[], planned: Plan, mode: Mode, late: JsonObject[]): Promise<Outcome> {
@@ -65,7 +66,8 @@ async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[
       return { refused: refusal(error as Error) };
     }
   }
-  return { rows: await readBack(backend, script.read) };
+  const left = await readBack(backend, script.read);
+  return { rows: left, found: await foundBy(backend, script.read, left) };
 }
 
 /**
@@ -161,7 +163,7 @@ const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
     async () => {
       if (!mongoDb) return null;
       await mongoDb.dropDatabase();
-      return new MongoBackend(mongoDb as never);
+      return new MongoBackend(mongoDb as never, undefined, { decimal128: Decimal128 });
     }
   ]
 ];

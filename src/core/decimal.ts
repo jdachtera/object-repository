@@ -104,10 +104,16 @@ export function decimalKeyOf(value: unknown, precision: number, scale: number): 
   if (isDecimalKey(value)) return value;
   if (typeof value === "string" && KEY.test(`\u0000${value}`)) return `\u0000${value}`;
   const text = typeof value === "object" ? String(value) : typeof value === "number" ? String(value) : String(value);
-  const units = decimalUnits(plainDecimal(text), precision, scale);
+  const plain = plainDecimal(text);
+  let units = decimalUnits(plain, precision, scale);
+  // A column with more fraction digits than the field: a later build has widened it, and this one still reads it.
+  if (typeof units === "string") units = decimalUnits(withoutZeros(plain), precision, scale);
   if (typeof units === "string") throw new TypeError(`Not a decimal(${precision},${scale}): ${text} (${units})`);
   return decimalKey(units, precision, scale);
 }
+
+/** Plain decimal digits without the zeros a fraction ends in. */
+const withoutZeros = (text: string): string => (text.includes(".") ? text.replace(/\.?0+$/, "") : text);
 
 /** Text in exponent form (`1.2E+3`, as Decimal128 or a float prints) as plain decimal digits. */
 export function plainDecimal(text: string): string {

@@ -5,6 +5,7 @@
 import { describe, it, expect } from "vitest";
 import { lowerToSql, changesColumns } from "./lower.js";
 import { postgresDialect, mysqlDialect } from "./dialect.js";
+import { sqliteDialect } from "./sqliteDialect.js";
 import type { MigrationOp } from "../../migrations/types.js";
 
 const present = new Set(["uuid", "name", "fullName", "age"]);
@@ -70,6 +71,15 @@ describe("lowering to Postgres", () => {
     expect(sqlFor({ kind: "retypeField", model: "User", field: "age", from: "integer", to: "float" })).toEqual([
       `ALTER TABLE "User" ALTER COLUMN "age" TYPE double precision`
     ]);
+    // Between numbers, and to text: without it MySQL would round every later amount to the old column.
+    const retype = (from: string, to: string) => sqlFor({ kind: "retypeField", model: "User", field: "age", from, to } as MigrationOp);
+    expect([retype("decimal(12,2)", "decimal(16,4)"), retype("integer", "decimal(20,2)"), retype("bigint", "text"), retype("decimal(12,2)", "text")].flat()).toEqual([
+      `ALTER TABLE "User" ALTER COLUMN "age" TYPE numeric(16,4)`,
+      `ALTER TABLE "User" ALTER COLUMN "age" TYPE numeric(20,2)`,
+      `ALTER TABLE "User" ALTER COLUMN "age" TYPE text COLLATE "C"`,
+      `ALTER TABLE "User" ALTER COLUMN "age" TYPE text COLLATE "C"`
+    ]);
+    expect(retype("integer", "bigint")).toEqual([]); // the same column
     // The physical name provisioning gives it: Postgres index names are schema-global.
     expect(sqlFor({ kind: "dropIndex", model: "User", index: "by_name" })).toEqual([`DROP INDEX IF EXISTS "User_by_name"`]);
     expect(sqlFor({ kind: "dropModel", model: "User" })).toEqual([`DROP TABLE IF EXISTS "User"`]);
@@ -118,6 +128,11 @@ describe("declining", () => {
     expect(
       lowerToSql({ kind: "copyField", model: "User", from: "a", to: "b", type: "text", overwrite: false }, postgresDialect, absent)
     ).toBeNull();
+  });
+
+  it("declines a retype that narrows, which the engine would round", () => {
+    const op: MigrationOp = { kind: "retypeField", model: "User", field: "age", from: "decimal(16,4)", to: "decimal(12,2)" };
+    for (const dialect of [postgresDialect, mysqlDialect, sqliteDialect]) expect(lowerToSql(op, dialect, present)).toBeNull();
   });
 
   it("declines a transform, which has no SQL form", () => {

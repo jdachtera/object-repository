@@ -13,9 +13,12 @@
 import { encodeValue, physicalIndexName, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { partialIndexWhere } from "./indexPredicate.ts";
 import { coerce } from "../../migrations/coerce.ts";
+import { isWidening } from "../../migrations/ops.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { IndexSpec } from "../../core/Backend.ts";
+import { decimalSpec } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
+import { decimalToDecimal, decimalToText, integerToDecimal, type Conversion } from "./sqliteDecimals.ts";
 
 export interface Statement {
   sql: string;
@@ -28,14 +31,15 @@ export interface Statement {
  * `present` is the live column set for `op`'s model; empty means the table doesn't exist. A field
  * operation naming a column that isn't there refers to something held in the JSON overflow (a relation,
  * or a field the model never declared as a scalar), and DDL against a missing column would throw, so
- * those decline.
+ * those decline. `engineTypes`: the columns' types as the catalog names them, where it does.
  */
 export function lowerToSql(
   op: MigrationOp,
   dialect: SqlDialect,
   present: ReadonlySet<string>,
   columnTypes?: ReadonlyMap<string, string>,
-  keyedPartial = false
+  keyedPartial = false,
+  engineTypes?: ReadonlyMap<string, string>
 ): Statement[] | null {
   const ddl = (sql: string): Statement => ({ sql: dialect.finalize(sql), params: [] });
   // CREATE INDEX binds nothing, and a partial index's predicate carries its values as literals, where a
@@ -94,7 +98,7 @@ export function lowerToSql(
       return present.has(op.from) && !present.has(op.to) ? [ddl(dialect.renameColumn(op.model, op.from, op.to))] : null;
 
     case "retypeField":
-      return present.has(op.field) ? lowerRetype(op, dialect) : null;
+      return present.has(op.field) ? lowerRetype(op, dialect, engineTypes?.get(op.field)) : null;
 
     case "copyField": {
       if (!present.has(op.from) || !present.has(op.to)) return null;
@@ -158,6 +162,7 @@ export function changesColumns(op: MigrationOp): boolean {
   );
 }
 
+const INTEGERS = new Set(["integer", "bigint"]);
 const NUMERIC_OR_BOOLEAN = new Set(["integer", "float", "date", "boolean"]);
 const TEXT_FORMS = new Set(["text", "json", "scalar"]);
 
@@ -168,9 +173,11 @@ const TEXT_FORMS = new Set(["text", "json", "scalar"]);
  * only when the two types store a value the same way. So each pair of the widening lattice is spelled
  * out: a number or boolean becomes its own text (the same text is also its JSON); a text value is
  * JSON-quoted for `json`/`scalar`, which store JSON; an array is already stored as JSON. A pair not
- * listed is refused rather than guessed at.
+ * listed declines, and the reference rewrites the values in the column as it is: right only where the column
+ * holds the new type as well as the old. A column of `numeric(12,2)` or `bigint` left in place under a
+ * wider decimal would have every later amount rounded to it (MySQL) or refused (Postgres).
  */
-function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect: SqlDialect): Statement[] | null {
+function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect: SqlDialect, engineType?: string): Statement[] | null {
   const ddl = (sql: string): Statement => ({ sql: dialect.finalize(sql), params: [] });
   // One statement, or the steps an engine that can't change a type in place takes (SQLite).
   const alterSteps = (to: string): Statement[] =>
@@ -181,7 +188,20 @@ function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect:
   const column = dialect.column(op.field);
 
   if (op.from === op.to) return [];
-  if (op.from === "integer" && op.to === "float") return alterSteps("float");
+  if (!isWidening(op.from, op.to)) return null; // the engine would round: the reference converts each value exactly, or fails
+  const decimal = decimalSpec(op.to);
+  const amount = decimalSpec(op.from);
+  if (INTEGERS.has(op.from) || amount) {
+    // The digits an engine prints are the value's own text, and its numbers convert exactly to a wider type.
+    // By the column there is, not by the one `from` would have: a retype before 3.0.0 can have left another.
+    const same = (engineType ?? dialect.columnType(op.from)) === dialect.columnType(op.to);
+    if (dialect.name !== "sqlite") {
+      if (op.to === "bigint" || op.to === "float" || op.to === "text" || decimal) return same ? [] : alterSteps(op.to);
+    } else if (decimal || (amount && op.to === "text")) {
+      const conversion: Conversion = !amount ? integerToDecimal(column, decimal!) : decimal ? decimalToDecimal(column, amount, decimal) : decimalToText(column, amount);
+      return [...(same ? [] : alterSteps(op.to)), ddl(`UPDATE ${table} SET ${column} = ${conversion.value} WHERE ${conversion.where}`)];
+    } else if (op.to === "bigint" || op.to === "float" || op.to === "text") return same ? [] : alterSteps(op.to);
+  }
   // Only a native vector column has a type to change; a text one already holds the text.
   if (vectorDimensions(op.from) !== null && op.to === "text") return dialect.columnType(op.from) === dialect.columnType("text") ? [] : alterSteps("text");
 

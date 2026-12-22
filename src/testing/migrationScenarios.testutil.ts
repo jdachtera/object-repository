@@ -6,10 +6,14 @@
 import fc from "fast-check";
 import { isWidening } from "../migrations/ops.js";
 import { everything } from "../migrations/paging.js";
+import { bigintKey } from "../core/bigint.js";
+import { decimalKey, decimalSpec } from "../core/decimal.js";
+import { formatVector } from "../core/vector.js";
 import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.js";
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.js";
 import { SqlBackend, type SqlExecutor } from "../backends/sql/SqlBackend.js";
 import type { SqlDialect } from "../backends/sql/dialect.js";
+import { MongoBackend, type Decimal128Class, type MongoDatabase, type MongoIdentity } from "../backends/mongo/MongoBackend.js";
 import type { Migration, MigrationBuilder, MigrationOp, RecordTransform, StoredType } from "../migrations/types.js";
 import { rollbackMigrations, runMigrations, type RunnerOptions } from "../migrations/run.js";
 import { derivedFields, derivedFieldNames, withDerivedFields } from "../repository/derived.js";
@@ -19,7 +23,19 @@ export const MODEL = "Prop";
 
 // --- values -------------------------------------------------------------------------------------
 
-export const TYPES: StoredType[] = ["text", "integer", "float", "boolean", "array", "scalar", "json"];
+export const TYPES: StoredType[] = [
+  "text",
+  "integer",
+  "float",
+  "boolean",
+  "array",
+  "scalar",
+  "json",
+  "bigint",
+  "decimal(12,2)",
+  "decimal(30,6)", // holds any of the numbers before it but a float
+  "vector(3)"
+];
 
 const awkwardText = fc.constantFrom("", "42", "-7", "1e15", "0.1", "abc", 'say "hi"', "null", "true", "[1]", "ünïcødé", " padded ");
 // text() refuses U+0000 on every engine (Postgres can't store it: properties/schema.ts NUL_MESSAGE).
@@ -44,8 +60,15 @@ export function valueOf(type: StoredType): fc.Arbitrary<JsonValue> {
     case "json":
       // The json() codec stores JSON text.
       return fc.oneof(fc.integer(), awkwardText, fc.array(fc.integer(), { maxLength: 3 })).map((v) => JSON.stringify(v));
-    default:
-      return fc.constant(null);
+    case "bigint":
+      return fc.oneof(fc.constantFrom(0n, -7n, 9007199254740995n, 2n ** 63n - 1n, -(2n ** 63n)), fc.bigInt({ min: -1000n, max: 1000n })).map((n) => bigintKey(n));
+    case "vector(3)":
+      return fc.array(fc.constantFrom(0, 1, -0.5, 0.1, 1e-7), { minLength: 3, maxLength: 3 }).map((v) => formatVector(v));
+    default: {
+      const { precision, scale } = decimalSpec(type)!;
+      const most = 10n ** BigInt(precision) - 1n;
+      return fc.oneof(fc.constantFrom(0n, 1n, -5n, 150n, most, -most), fc.bigInt({ min: -100_000n, max: 100_000n })).map((units) => decimalKey(units, precision, scale));
+    }
   }
 }
 
@@ -219,7 +242,7 @@ export function plan(initial: FieldSpec[], intents: Intent[]): Plan {
       }
       case "index": {
         // On a field of a type every store can index directly; `overwrite` doubles as "unique".
-        const candidates = present.filter((name) => ["text", "integer", "float", "boolean"].includes(layout.get(name)!));
+        const candidates = present.filter((name) => ["text", "integer", "float", "boolean", "bigint", "decimal(12,2)", "decimal(30,6)"].includes(layout.get(name)!));
         if (!candidates.length) continue;
         const field = candidates[intent.pick % candidates.length]!;
         const name = `i_${field}`;
@@ -384,6 +407,24 @@ export async function readBack(backend: Backend, final: FieldSpec[]): Promise<Js
 }
 
 /**
+ * Which of the records `rows` an equality filter finds by each of their numbers and texts: a value can read right
+ * and still be stored in a form the store doesn't compare with a value of its type.
+ */
+export async function foundBy(backend: Backend, final: FieldSpec[], rows: JsonObject[]): Promise<Record<string, string[]>> {
+  const found: Record<string, string[]> = {};
+  for (const { name, type } of final) {
+    if (!["text", "integer", "bigint"].includes(type) && !decimalSpec(type)) continue;
+    for (const value of new Set(rows.map((row) => row[name]))) {
+      if (value === undefined) continue;
+      const where = { type: "compare" as const, property: name, comparator: "=" as const, value };
+      const matched = await backend.query({ model: MODEL, where, order: [], paging: { start: 0 } }, ctx);
+      found[`${name} = ${JSON.stringify(value)}`] = matched.map((row) => String(row.uuid)).sort();
+    }
+  }
+  return found;
+}
+
+/**
  * MariaDB (a local stand-in; the supported target is MySQL 8) renders a DOUBLE with 15 significant
  * digits in the text protocol, so a float needing more doesn't survive a plain round trip there.
  */
@@ -429,6 +470,13 @@ export function anotherProcess(backend: Backend): Backend {
   if (!(backend instanceof SqlBackend)) return backend;
   const { dialect, exec } = backend as unknown as { dialect: SqlDialect; exec: SqlExecutor };
   return new SqlBackend(dialect, exec, { capabilities: backend.capabilities, interactiveTransactions: dialect.name !== "sqlite" });
+}
+
+/** The same store as a process that starts now has it: `anotherProcess`, and on Mongo a backend told of no model yet. */
+export function restarted(backend: Backend): Backend {
+  if (!(backend instanceof MongoBackend)) return anotherProcess(backend);
+  const { db, identity, decimal128 } = backend as unknown as { db: MongoDatabase; identity: MongoIdentity; decimal128?: Decimal128Class };
+  return new MongoBackend(db, identity, { decimal128 });
 }
 
 /**
