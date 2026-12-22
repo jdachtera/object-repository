@@ -1,5 +1,5 @@
 import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
-import type { JsonObject, Uuid } from "../core/types.ts";
+import type { Context, JsonObject, Uuid } from "../core/types.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HELD } from "./unitOfWork.ts";
@@ -101,7 +101,7 @@ export class PendingWrites {
   private current = new Batch();
   /** That, while another batch is the one that is queued to (`within`). */
   private others: Batch | undefined;
-  /** The batch that is being queued to in its stead, until its flush has begun. */
+  /** The batch `within` queues to, until its flush has begun: what a hook of a layer below writes meanwhile belongs to it. */
   queueing: Batch | undefined;
   /** The batches whose flush is waiting for its turn, set apart from the queue. */
   private readonly waiting = new Set<Batch>();
@@ -258,7 +258,14 @@ export class PendingWrites {
    * its writes in the same turn (the in-memory one) has a change listener queue its own in here.
    */
   within<T>(batch: Batch, backend: Backend, queue: () => T): T {
-    if (batch === this.current) return queue();
+    if (batch === this.current) {
+      this.queueing = batch;
+      try {
+        return queue();
+      } finally {
+        this.queueing = undefined;
+      }
+    }
     const others = this.current;
     const theirs = backend.takePending!()!;
     this.others = others;
@@ -290,6 +297,29 @@ export class PendingWrites {
     if (batch === this.queueing) this.queueing = undefined;
     this.waiting.delete(batch);
     this.flying.add(batch);
+  }
+
+  /**
+   * Store what `queue` queues by itself, begun in this turn. What others have queued stays theirs (it is put back as it is:
+   * nothing runs again, see `Backend.takePending`), and what a hook writes as it is queued goes with it.
+   */
+  async flushAlone(backend: Backend, ctx: Context, queue: () => void): Promise<PersistResult> {
+    const own = this.apart(backend);
+    const begin = async () =>
+      this.within(own, backend, () => {
+        queue();
+        this.launch(own);
+        return backend.persist(ctx);
+      });
+    try {
+      const result = await (own.outcome = begin());
+      this.settle(own, result);
+      return result;
+    } catch (error) {
+      // A layer may have refused one of the writes as it was queued: then what was queued already is dropped.
+      this.discard(own, backend, error);
+      throw error;
+    }
   }
 
   /** Take everything queued so far — in a transaction, everything it wrote — for the flush about to start (`launch`). */
@@ -344,11 +374,12 @@ export class PendingWrites {
 
   /**
    * Run `fn` (a flush of this queue) once every flush started before it has settled, at once if none is under way:
-   * so that writes are stored in the order they were made. `fn` must not wait on another `exclusive` call.
+   * so that writes are stored in the order they were made. `fn` must not wait on another `exclusive` call. (Not at once
+   * for a hook that asks for it as a batch is being queued to: that is to be whole first.)
    */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const start = async () => fn();
-    const run = this.flushes.size === 0 ? start() : this.tail.then(start);
+    const run = this.flushes.size === 0 && !this.queueing ? start() : this.tail.then(start);
     this.flushes.add(run);
     const done = () => void this.flushes.delete(run);
     this.tail = run.then(done, done);

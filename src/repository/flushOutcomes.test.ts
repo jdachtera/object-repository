@@ -540,6 +540,50 @@ describe("a hook that writes and persists of its own accord", () => {
   });
 });
 
+describe("a hook that writes while a transaction is being committed", () => {
+  /** Whether the hook's own writes are queued, or stored at once. */
+  for (const how of ["persist()", "create()"] as const) {
+    const scenario = async (backend: Backend) => {
+      const { items: seeded, stored } = await open(backend);
+      const orm = new RepositoryManager({
+        backend: new HooksBackend(backend, {
+          beforeSave: (model, record) => {
+            if (model !== "fot_item") return;
+            const line = { uuid: String(record.uuid), line: "" };
+            if (how === "create()") void logs.create(line).catch(() => {});
+            else void logs.save(logs.createInstance(line)).persist().catch(() => {});
+          }
+        })
+      });
+      const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+      const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+      await orm.ready();
+      const save = (uuid: string, last: string) => {
+        logs.save(logs.createInstance({ uuid: `queued with ${uuid}`, line: "" })); // another caller's
+        return orm.transaction(async (tx) => {
+          const mine = tx.repository<typeof items>("fot_item");
+          for (const [i, key] of [uuid, `${uuid}2`, last].entries()) mine.save(mine.createInstance({ uuid: `${uuid}${i}`, key, n: 0 }));
+        });
+      };
+      const outcome = await told(save("a", "taken"), save("b", "b3"));
+      await logs.persist();
+      const out = { outcome, stored: await stored(), queued: (await seeded.get("0"))?.key, logs: (await logs.all().sort("uuid").list()).map((log) => log.uuid).filter((uuid) => /^queued|^b/.test(uuid)) };
+      expect(out).toEqual({ outcome: ["refused", "ok"], stored: ["0", "1", "b0", "b1", "b2"], queued: "taken", logs: ["b0", "b1", "b2", "queued with a", "queued with b"] });
+      return out;
+    };
+    onEveryEngine(engines, `(${how}) doesn't take the transaction apart`, scenario);
+    it(`(${how}) nor on a store from before takePending`, async () => {
+      const { orm, items, stored } = await openOver(new HooksBackend(new Old(), { beforeSave: (model) => void (model === "fot_item" && items.persist().catch(() => {})) }));
+      const save = (last: string) =>
+        orm.transaction(async (tx) => {
+          const mine = tx.repository<typeof items>("fot_item");
+          for (const key of ["a", last]) mine.save(mine.createInstance({ uuid: key, key: last === "a" ? "a" : key, n: 0 }));
+        });
+      expect([await told(save("b")), await stored()]).toEqual([["ok"], ["a", "b"]]);
+    });
+  }
+});
+
 describe("a write that a layer refuses as it is queued", () => {
   onEveryEngine(engines, "isn't taken for stored by the next persist(), and is stored when it is made again", async (backend) => {
     const { items: seeded, save: seed } = await open(backend);

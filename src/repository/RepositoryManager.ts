@@ -502,7 +502,8 @@ export class RepositoryManager {
       // without the async context, where the writes the outer repositories made inside `fn` are among them.
       const [repository] = this.registry.values();
       const alone = !repository || (scoped && canSetApart(this.backend));
-      active.pending.settle(taken, await (alone ? this.commit(unit) : repository.persistWith(() => unit.replay())), true);
+      const commit = () => unit.replay();
+      active.pending.settle(taken, await (alone ? this.pending.flushAlone(this.backend, this.ctx, commit) : repository.persistWith(commit)), true);
     } catch (error) {
       forgetFlush(error); // rolled back: nothing of it is left for a later persist
       active.pending.drop(taken, error);
@@ -511,26 +512,6 @@ export class RepositoryManager {
       this.pending.end(active.pending);
     }
     return result;
-  }
-
-  /**
-   * Store a unit of work by itself. What other callers have queued is taken off the queue as it is (nothing runs
-   * again: see `Backend.takePending`), and put back in the same synchronous turn as the flush starts: it takes the
-   * queue in its first step.
-   */
-  private async commit(unit: UnitOfWork): Promise<PersistResult> {
-    const others = this.backend.takePending?.();
-    try {
-      unit.replay();
-      return this.backend.persist(this.ctx);
-    } catch (error) {
-      // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
-      // whole, so drop what was queued already.
-      this.backend.discardPending!();
-      throw error;
-    } finally {
-      if (others !== undefined) this.backend.restorePending?.(others);
-    }
   }
 
   /**
