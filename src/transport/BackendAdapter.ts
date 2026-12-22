@@ -15,6 +15,7 @@ import {
 import type { Context, JsonObject, JsonValue, SchemaVersioning } from "../core/types.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { and, eq, inList } from "../expressions/builders.ts";
+import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
 import { parseValue } from "../expressions/values.ts";
 import { applyPatch } from "../repository/patch.ts";
@@ -30,7 +31,7 @@ import { ValidationError } from "../properties/schema.ts";
 import { ScanLimitError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
-import { PolicyError, joinsAnotherModel, namedPaths } from "../backends/decorators/PolicyBackend.ts";
+import { PolicyError, joinsAnotherModel } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import { compactName, isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";

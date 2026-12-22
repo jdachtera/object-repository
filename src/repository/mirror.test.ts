@@ -9,9 +9,10 @@ import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { text, integer, relationToOne, scalar } from "../properties/factories.js";
-import { switchExpr, cmp } from "../expressions/values.js";
-import { any } from "../expressions/builders.js";
+import { array, embedded, text, integer, relationToOne, scalar } from "../properties/factories.js";
+import { switchExpr, cmp, lit } from "../expressions/values.js";
+import { any, compare, contains, existsIn, inList, not } from "../expressions/builders.js";
+import type { Expression } from "../expressions/Expression.js";
 import { liveQuery } from "./liveQuery.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { eq, neq, and, or, field } from "../expressions/index.js";
@@ -630,6 +631,38 @@ describe("substitution reaches every place a field is named", () => {
       ...node,
       property: "oldAliases"
     });
+  });
+});
+
+describe("a compared value is data, whatever its keys are called", () => {
+  // As a filter node or a field reference looks: a string `type`, and a `path` or `property` naming the renamed field.
+  const nodeLike = { type: "field", path: "fullName", property: "fullName" };
+
+  for (const [label, make] of BACKENDS) {
+    it(`${label}: during a window it is found, stored and patched as it is`, async () => {
+      const users = new RepositoryManager({ backend: make() }).define({
+        name: "User",
+        properties: { fullName: text(), name: text({ deprecatedSince: 7, mirrors: "fullName" }), source: embedded<JsonObject>(), sources: array<JsonObject>(), copy: embedded<JsonObject>() }
+      });
+      await users.save(users.createInstance({ uuid: "u1", fullName: "Ann", source: nodeLike, sources: [nodeLike] })).persist();
+      const found = (filter: Expression) => users.all().filter(and(eq("fullName", "Ann"), filter)).count();
+      expect(await found(eq("source", nodeLike))).toBe(1);
+      expect(await found(inList("source", [nodeLike]))).toBe(1);
+      expect(await found(not(inList("source", [nodeLike])))).toBe(0);
+      expect(await found(contains("sources", nodeLike))).toBe(1);
+      expect(await found(compare(field("source"), "=", lit(nodeLike)))).toBe(1);
+      expect((await users.patch("u1", { copy: lit(nodeLike) as never }))!.copy).toEqual(nodeLike);
+    });
+  }
+
+  it("in a semi-join's filter too", async () => {
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    const notes = orm.define({ name: "Note", properties: { author: text(), meta: embedded<JsonObject>() } });
+    const authors = orm.define({ name: "Author", properties: { name: text() } });
+    await authors.save(authors.createInstance({ uuid: "a1", name: "Ann" })).persist();
+    const outerLike = { type: "outer", path: "name" };
+    await notes.save(notes.createInstance({ uuid: "n1", author: "a1", meta: outerLike })).persist();
+    expect(await authors.all().filter(existsIn("Note", { uuid: "author" }, eq("meta", outerLike))).count()).toBe(1);
   });
 });
 

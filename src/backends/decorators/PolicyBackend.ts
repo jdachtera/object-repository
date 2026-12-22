@@ -32,6 +32,7 @@ import type { Capabilities, Context, JsonObject, SortKey, Uuid } from "../../cor
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, eq, inList } from "../../expressions/builders.ts";
+import { namedPaths } from "../../expressions/names.ts";
 import { parse } from "../../expressions/parse.ts";
 import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -584,38 +585,10 @@ const names = (hidden: ReadonlySet<string> | null, node: unknown): boolean => !!
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
 
-/** Where each node of a filter or patch holds a value: data of the application's, whatever its keys are called. */
-const VALUES = new Map<string, readonly string[]>([
-  ...["compare", "contains", "textmatch", "lit", "set"].map((kind): [string, string[]] => [kind, ["value"]]),
-  ...["in", "nin", "push", "addToSet", "pull"].map((kind): [string, string[]] => [kind, ["values"]]),
-  ["between", ["lowerEnd", "upperEnd"]]
-]);
-
 /** Whether a filter holds a semi-join (`related`), which a store answers by reading another model. */
 export function joinsAnotherModel(node: ExpressionNode): boolean {
   if (node.type === "and" || node.type === "or") return node.expressions.some(joinsAnotherModel);
   if (node.type === "not") return joinsAnotherModel(node.expression);
   if (node.type === "any") return joinsAnotherModel(node.predicate);
   return node.type === "related";
-}
-
-/**
- * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element
- * predicate (whose paths are relative to the element, under the `any`'s own property).
- */
-export function namedPaths(node: unknown): string[] {
-  const paths: string[] = [];
-  const walk = (value: unknown, inElement: boolean): void => {
-    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
-    if (typeof value !== "object" || value === null) return;
-    const source = value as Record<string, unknown>;
-    const data = VALUES.get(String(source.type ?? source.kind));
-    for (const [key, child] of Object.entries(source)) {
-      if (data?.includes(key)) continue;
-      if (!inElement && (key === "property" || key === "path" || key === "field") && typeof child === "string") paths.push(child);
-      else walk(child, inElement || (source.type === "any" && key === "predicate"));
-    }
-  };
-  walk(node, false);
-  return paths;
 }

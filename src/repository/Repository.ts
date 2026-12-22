@@ -19,7 +19,7 @@ import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "..
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
 import { backOff, PatchContentionError, patchReturning } from "./returning.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
-import { namedPaths } from "../backends/decorators/PolicyBackend.ts";
+import { hasNode, namedPaths } from "../expressions/names.ts";
 import { ValidationError, isBuiltinSchema } from "../properties/schema.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalKey, decimalSpec, decimalText, decimalUnits, isDecimalKey } from "../core/decimal.ts";
@@ -2185,9 +2185,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * `null`, and the semi-joins are read here as before.
    */
   private async pushedPlan(plan: QueryPlan, kind: "query" | "count"): Promise<QueryPlan | null> {
-    if (!isRelatedPushdown(this.backend) || !JSON.stringify(plan.where).includes('"type":"related"')) return null;
+    if (!isRelatedPushdown(this.backend) || !hasNode(plan.where, "related")) return null;
     const pre = await this.preprocessWhere(plan.where, true);
-    if (!JSON.stringify(pre.node).includes('"type":"related"')) return null;
+    if (!hasNode(pre.node, "related")) return null;
     const pushed = substitutePlan({ ...plan, where: pre.node }, this.mirrors);
     return (await this.backend.compilesRelated(pushed, kind)) ? pushed : null;
   }
@@ -2228,7 +2228,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         }));
       return branches.length ? { type: "switch", branches, otherwise: { type: "lit", value: none } } : { type: "lit", value: none };
     }
-    if (!JSON.stringify(node).includes('"relatedAggregate"')) return node;
+    if (!hasRelatedAggregate(node)) return node;
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(node)) {
       if (Array.isArray(value)) out[key] = await Promise.all(value.map((item) => (isValueNodeLike(item) ? this.resolveValue(item as ValueNode) : resolveBranch(this, item))));
@@ -3217,12 +3217,12 @@ const RELATED_KEY = "\u0000related";
 
 /** Whether a node (a value or a comparison of values) holds an aggregate of another model. */
 function hasRelatedAggregate(node: ValueNode | ExpressionNode): boolean {
-  return JSON.stringify(node).includes('"type":"relatedAggregate"');
+  return hasNode(node, "relatedAggregate");
 }
 
 /** Whether a filter reads a field of the outer record (`outer(…)`). */
 function readsOuter(node: ExpressionNode): boolean {
-  return JSON.stringify(node).includes('"type":"outer"');
+  return hasNode(node, "outer");
 }
 
 /** The fields of the other model a correlated conjunct reads (`field(…)`, not `outer(…)`). */

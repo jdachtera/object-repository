@@ -21,6 +21,7 @@
  */
 import type { AggregatePlan, ExpressionNode, QueryPlan, ValueNode, WindowPlan } from "../core/QueryPlan.ts";
 import type { SortKey } from "../core/types.ts";
+import { holdsData } from "../expressions/names.ts";
 
 /** canonical field name → the legacy field that actually holds its value. */
 export type Mirrors = ReadonlyMap<string, string>;
@@ -101,8 +102,8 @@ export function substituteValue(value: ValueNode, mirrors: Mirrors): ValueNode {
  * field. So: recurse into anything that looks like a node, and rewrite both reference keys wherever
  * they appear.
  *
- * A node is identified by carrying a string `type`, which is what keeps this out of a comparison's
- * bound *value*: user data would have to carry both a `type` and a `property`/`path` to be touched.
+ * The one thing left alone is what a node holds of the application's data (`holdsData`): a compared object
+ * may look like a node.
  */
 function rewrite(node: unknown, mirrors: Mirrors): unknown {
   if (mirrors.size === 0 || !isNode(node)) return node;
@@ -112,7 +113,9 @@ function rewrite(node: unknown, mirrors: Mirrors): unknown {
   const out: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(source)) {
-    if ((key === "property" || key === "path") && typeof value === "string") {
+    if (holdsData(source, key)) {
+      out[key] = value;
+    } else if ((key === "property" || key === "path") && typeof value === "string") {
       out[key] = storedPath(value, mirrors);
     } else if (source.type === "any" && key === "predicate") {
       // `any(items, pred)`: the predicate names fields of each *element*, not of this model, so the
