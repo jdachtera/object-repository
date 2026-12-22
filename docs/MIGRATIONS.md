@@ -151,8 +151,8 @@ inconsistent journal, an unrecoverable debt, a step on what an earlier contract 
 (`PHASE_REORDER`), the release of a contract that has been overtaken (`CONTRACT_OVERTAKEN`) and a portable
 or vector index over a field nobody declares (`SCHEMA_UNKNOWN`) are all checked before any operation
 touches the store, so a refused run changes nothing. `plan()` runs the same checks and lists them under
-`blockers`. An index that is malformed (no
-fields, a vector index without `dimensions`) throws as early, from `migrate()` and `plan()` alike.
+`blockers`. An index that is malformed (no fields, a vector index without `dimensions`) throws as early,
+from `migrate()` and `plan()` alike.
 
 ## Seeing what a deploy will do
 
