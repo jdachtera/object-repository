@@ -40,10 +40,15 @@ The records that match when they are removed, not those that did when they were 
 filter down to the store, which judges it in one step with the removal.
 
 - Relations declared `onDelete` over the model make the removals depend on each other: what they cascade to is
-  worked out from the records as read. Those flushes go through whole or not at all, and are worked out again
-  when a record has changed.
+  worked out from the records as read (`remove()` and `persist()` too). Those flushes go through whole or not at all,
+  and are worked out again when a record has changed: one that was moved to another parent meanwhile stays, with
+  what hangs on it. A reference is cleared in the record as it stands then, not as it was read (on Mongo, and in a
+  transaction that writes at its end, by a save of that field).
+- What the same persist saves counts: children moved to another parent, and their old parent removed, in one
+  persist, stay.
 - In a write-batching transaction (in memory, IndexedDB, SQLite, Mongo) such a cascade is worked out before the
-  commit, so there the records go as the transaction read them.
+  commit, so there the records matching go as the transaction read them; and one of what they cascade to that has been
+  moved on by then fails the transaction (`REMOVAL_CONDITION`), which stores nothing.
 - On a Mongo without transactions, two callers that remove the same records at the same moment may both count
   them.
 

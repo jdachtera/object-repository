@@ -260,7 +260,8 @@ tags:    relationToMany<Tag>({ model: "Tag", onDelete: "setNull" }),   // drop t
 
 It is resolved when the removal is persisted (`remove()` + `persist()`, `removeWhere()`, or a
 transaction's commit) and written in the same batch, so it is atomic wherever the persist is. A
-`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. Only a hard removal
+`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. A record that another writer, or
+the same persist, has moved to another parent isn't cascaded to. Only a hard removal
 triggers it: soft-deleting keeps the references, since the record can be restored.
 
 ## Backends, decorators, transports

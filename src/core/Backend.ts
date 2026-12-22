@@ -97,7 +97,8 @@ export interface Backend<_T = JsonObject> {
   takePending?(): PendingQueue | undefined;
 
   /**
-   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order.
+   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order. The same ones may
+   * be put back once more, when a flush of them failed for a removal's condition (`RemovalConditionError`).
    */
   restorePending?(taken: PendingQueue): void;
 
@@ -677,6 +678,8 @@ export interface RewritingBackend {
    * written meanwhile (D1): many at once would be a long while in which that can happen. Unset: any number.
    */
   readonly rewritesPerPersist?: number;
+  /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
+  readonly rewritesApart?: boolean;
 }
 
 /** Narrow a backend to the rewriting interface. */

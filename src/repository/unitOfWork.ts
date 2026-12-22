@@ -1,4 +1,4 @@
-import type { Backend, InsertMode, PersistResult, UnmetRemoval } from "../core/Backend.ts";
+import type { Backend, InsertMode, PersistResult, RewritingBackend, UnmetRemoval } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 
@@ -51,6 +51,8 @@ export class UnitOfWork {
       takePending: () => undefined,
       restorePending: () => {}
     };
+    // Not a rewrite, computed only at the commit: the transaction couldn't read what it will make of the record.
+    (overrides as Partial<RewritingBackend>).queueRewrite = undefined;
     this.view = new Proxy(backend, {
       get(target, property) {
         if (Object.prototype.hasOwnProperty.call(overrides, property)) return overrides[property as keyof Backend];

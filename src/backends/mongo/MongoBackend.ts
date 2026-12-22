@@ -1471,6 +1471,8 @@ export class MongoBackend
     this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
+  readonly rewritesApart = true;
+
   /** Flushed ahead of the persist's other writes and apart from them (`flushRewrites`): a persist of both is two steps. */
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
     this.saveQueue.push(queuedRewrite(model, uuid, change));

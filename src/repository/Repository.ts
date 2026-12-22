@@ -1,4 +1,4 @@
-import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
+import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting, isTextSearching, isTransactional, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { IndexSpec, MultiPatchingBackend, PatchOp, RewritingBackend, Rewritten, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
@@ -35,7 +35,7 @@ import { storedPath, substitutePlan, substituteAggregate, substituteWindow, subs
 import type { WindowState } from "./windowState.ts";
 import type { FieldHiding } from "../backends/decorators/passOn.ts";
 import type { MigrationOp } from "../migrations/types.ts";
-import { PendingWrites, writes, type Batch, type InstanceHolder, type QueuedWrite } from "./pendingWrites.ts";
+import { PendingWrites, writes, type Batch, type InstanceHolder, type QueuedWrite, type Removal } from "./pendingWrites.ts";
 import { txContext, type ActiveTransaction } from "./txContext.ts";
 
 /** How many rows `reloadBaselines` asks the store for at once. */
@@ -841,34 +841,47 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * maps if it fails.
    */
   private async flushBatch(batch: Batch, { backend, pending }: WriteTarget, queue?: () => void): Promise<PersistResult> {
-    let flushing: Promise<PersistResult>;
-    try {
-      if (batch.refused) throw batch.refused.reason;
-      if (this.windows && !this.windows.known) await this.windows.settled();
-      if (batch.held.size > 0) pending.within(batch, backend, () => batch.release());
-      const consequences: Array<() => void> = [];
-      while (batch.removals.length > 0) consequences.push(...(await this.consequencesOf(batch.removals.splice(0))));
-      // In one turn: the batch goes back on the backend's queue, and the flush takes it from there.
-      flushing = pending.within(batch, backend, () => {
-        for (const consequence of consequences) consequence();
-        queue?.();
-        pending.launch(batch);
-        return backend.persist(this.ctx);
-      });
-    } catch (error) {
-      // A relation (`restrict`), or a layer below as a consequence was queued, refused it: none of it is stored.
-      pending.discard(batch, backend);
-      throw error;
+    const removals: Removal[] = [];
+    for (let attempt = 1; ; attempt++) {
+      let flushing: Promise<PersistResult>;
+      let consequences: Array<() => void> = [];
+      let own: PendingQueue | undefined;
+      try {
+        if (batch.refused) throw batch.refused.reason;
+        if (this.windows && !this.windows.known) await this.windows.settled(); // (else the flush begins in this turn)
+        if (batch.held.size > 0) pending.within(batch, backend, () => batch.release());
+        do {
+          removals.push(...batch.removals.splice(0));
+          if (removals.length) consequences = await this.consequencesOf(removals, (model, uuid) => pending.saving(model, uuid, batch));
+        } while (batch.removals.length > 0);
+        own = batch.queue;
+        // In one turn: the batch goes back on the backend's queue, and the flush takes it from there.
+        flushing = pending.within(batch, backend, () => {
+          for (const consequence of consequences) consequence();
+          queue?.();
+          pending.launch(batch);
+          return backend.persist(this.ctx);
+        });
+      } catch (error) {
+        // A relation (`restrict`), or a layer below as a consequence was queued, refused it: none of it is stored.
+        pending.discard(batch, backend);
+        throw error;
+      }
+      try {
+        const result = await flushing;
+        pending.settle(batch, result);
+        return result;
+      } catch (error) {
+        // A record a removal cascaded to has been changed since it was read: what the removals come to is worked out again.
+        const again = own !== undefined && !queue && consequences.length > 0 && (error as { code?: unknown } | null)?.code === REMOVAL_CONDITION && attempt < CHECKED_ATTEMPTS;
+        if (!again) {
+          pending.drop(batch);
+          throw error;
+        }
+        batch.queue = own;
+        await backOff(attempt);
+      }
     }
-    let result: PersistResult;
-    try {
-      result = await flushing;
-    } catch (error) {
-      pending.drop(batch);
-      throw error;
-    }
-    pending.settle(batch, result);
-    return result;
   }
 
   /**
@@ -3125,17 +3138,26 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * before its commit.
    */
   async settleRemovals(): Promise<void> {
-    for (const queue of await this.consequencesOf(this.writeTarget().pending.takeRemovals())) queue();
+    const { pending } = this.writeTarget();
+    for (const queue of await this.consequencesOf(pending.takeRemovals(), (model, uuid) => pending.saving(model, uuid))) queue();
   }
 
-  /** What the relations' `onDelete` makes of these removals (`settleRemovals`): each call queues a write. */
-  private async consequencesOf(batch: ReadonlyArray<{ model: string; uuid: Uuid }>): Promise<Array<() => void>> {
+  /**
+   * What the relations' `onDelete` makes of these removals (`settleRemovals`): each call queues a write. A record is
+   * cascaded to only while it still references one of those removed, on which the whole flush depends (one that
+   * has been moved on meanwhile keeps what hangs on it, too); and a reference is cleared in the record as it then
+   * stands. `saving` is the save of a record that goes with the removals: it says what the record references.
+   */
+  private async consequencesOf(
+    batch: readonly Removal[],
+    saving: (model: string, uuid: Uuid) => QueuedWrite | undefined = () => undefined
+  ): Promise<Array<() => void>> {
     if (batch.length === 0 || !this.resolve.all) return [];
     const queue: Array<() => void> = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const repositories = [...this.resolve.all()] as Repository<any>[];
     const removed = new Map<string, Set<Uuid>>();
-    const isRemoved = (model: string, uuid: Uuid) => removed.get(model)?.has(uuid) ?? false;
+    const isRemoved = (model: string, uuid: unknown) => removed.get(model)?.has(uuid as Uuid) ?? false;
     const add = (model: string, uuid: Uuid): boolean => {
       const uuids = removed.get(model) ?? new Set<Uuid>();
       removed.set(model, uuids);
@@ -3146,14 +3168,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     batch = batch.filter(({ model, uuid }) => add(model, uuid));
     // Cascade to a fixed point: each round removes what references the previous round's removals.
     while (batch.length > 0) {
-      const next: Array<{ model: string; uuid: Uuid }> = [];
+      const next: Removal[] = [];
       for (const [model, uuids] of groupUuids(batch)) {
         for (const repository of repositories) {
           for (const [name, relation] of repository.referencesTo(model, "cascade")) {
-            for (const uuid of await repository.referrers(name, relation, uuids)) {
+            const where = referencing(name, relation, uuids);
+            for (const uuid of await repository.referrers(name, where, uuids, saving)) {
               if (!add(repository.modelName, uuid)) continue;
               const { backend } = repository.writeTarget();
-              queue.push(() => backend.remove(repository.modelName, { uuid }, repository.ctx));
+              queue.push(() => backend.remove(repository.modelName, { uuid }, repository.ctx, where, "fail"));
               next.push({ model: repository.modelName, uuid });
             }
           }
@@ -3167,11 +3190,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const [model, uuids] of removed) {
       for (const repository of repositories) {
         for (const [name, relation] of repository.referencesTo(model, "restrict")) {
-          const left = (await repository.referrers(name, relation, [...uuids])).filter((uuid) => !isRemoved(repository.modelName, uuid));
+          const found = await repository.referrers(name, referencing(name, relation, [...uuids]), [...uuids], saving);
+          const left = found.filter((uuid) => !isRemoved(repository.modelName, uuid));
           if (left.length > 0) throw new ReferenceRestrictError(model, repository.modelName, name, left.length);
         }
         for (const [name, relation] of repository.referencesTo(model, "setNull")) {
-          for (const uuid of await repository.referrers(name, relation, [...uuids])) {
+          for (const uuid of await repository.referrers(name, referencing(name, relation, [...uuids]), [...uuids], saving)) {
             if (isRemoved(repository.modelName, uuid)) continue;
             const records = cleared.get(repository) ?? new Map();
             cleared.set(repository, records);
@@ -3183,18 +3207,37 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       }
     }
     for (const [repository, records] of cleared) {
-      const target = repository.writeTarget();
+      const { backend } = repository.writeTarget();
       const plan: QueryPlan = { model: repository.modelName, where: { type: "in", property: "uuid", values: [...records.keys()] }, order: [], paging: { start: 0 } };
-      for (const record of await target.backend.query(plan, repository.ctx)) {
+      for (const record of await backend.query(plan, repository.ctx)) {
         const uuid = record.uuid as Uuid;
         const fields = records.get(uuid);
         if (!fields) continue;
-        const next: JsonObject = { ...record };
-        for (const [name, { model, many }] of fields) {
-          next[name] = many && Array.isArray(record[name]) ? (record[name] as JsonValue[]).filter((id) => !isRemoved(model, id as Uuid)) : many ? [] : null;
-        }
+        const names = [...fields.keys()];
+        /** `from` without its references to what is removed; `null` where it has none. */
+        const without = (from: JsonObject): JsonObject | null => {
+          const next: JsonObject = { ...from };
+          for (const [name, { model, many }] of fields) {
+            const value = from[name];
+            if (many && Array.isArray(value)) next[name] = value.filter((id) => !isRemoved(model, id));
+            else if (isRemoved(model, value)) next[name] = many ? [] : null;
+          }
+          return names.some((name) => !sameValue(next[name], from[name])) ? next : null;
+        };
+        const saved = saving(repository.modelName, uuid);
         queue.push(() => {
-          target.backend.save(repository.modelName, next, repository.ctx, [...fields.keys()]);
+          // One saved along with the removal is saved once more, without the reference: a rewrite would go ahead of that. Nor
+          // may it stay when the flush is refused (`rewritesApart`): there only the fields named are written.
+          const dirty = saved?.dirty ? [...new Set([...saved.dirty, ...names])] : saved ? undefined : names;
+          if (isRewriting(backend) && !backend.rewritesApart && !saved) {
+            backend.queueRewrite(repository.modelName, uuid, (stored) => {
+              const next = without(stored);
+              return next && { save: next, dirty };
+            }, repository.ctx);
+          } else {
+            const from = saved?.record ?? record;
+            backend.save(repository.modelName, without(from) ?? { ...from }, repository.ctx, dirty);
+          }
           // The stored record changed under the identity map: the next read loads it again.
           repository.cache.deleteInstance(uuid);
           repository.cache.invalidateResults();
@@ -3214,14 +3257,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return found;
   }
 
-  /** The uuids of this model's records (soft-deleted ones included) whose `name` references one of `uuids`. */
-  private async referrers(name: string, relation: RelationToOneProperty | RelationToManyProperty, uuids: readonly Uuid[]): Promise<Uuid[]> {
+  /**
+   * The uuids of this model's records (soft-deleted ones included) whose `name` references one of `uuids` (`where`) — but
+   * for those saved along with the removal that no longer do.
+   */
+  private async referrers(name: string, where: ExpressionNode, uuids: readonly Uuid[], saving: (model: string, uuid: Uuid) => QueuedWrite | undefined): Promise<Uuid[]> {
     if (uuids.length === 0) return [];
-    const where: ExpressionNode =
-      relation.kind === "relationToOne"
-        ? { type: "in", property: name, values: [...uuids] }
-        : { type: "or", expressions: uuids.map((uuid) => ({ type: "contains", property: name, value: uuid })) };
-    return this.writeTarget().backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
+    const found = await this.writeTarget().backend.queryUuids({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
+    return found.filter((uuid) => {
+      const write = saving(this.modelName, uuid);
+      const value = write?.record[name];
+      return !write || !writes(write, name) || (Array.isArray(value) ? value : [value]).some((id) => uuids.includes(id as Uuid));
+    });
   }
 
   /**
@@ -3495,8 +3542,14 @@ function isRecord(value: unknown): value is JsonObject {
 /** A scalar property's stored type, read without narrowing the property union. */
 type ScalarLike = { type: string };
 
+/** The records whose relation `name` references one of `uuids`. */
+function referencing(name: string, relation: RelationToOneProperty | RelationToManyProperty, uuids: readonly Uuid[]): ExpressionNode {
+  if (relation.kind === "relationToOne") return { type: "in", property: name, values: [...uuids] };
+  return { type: "or", expressions: uuids.map((uuid) => ({ type: "contains", property: name, value: uuid })) };
+}
+
 /** Removals grouped by model. */
-function groupUuids(batch: ReadonlyArray<{ model: string; uuid: Uuid }>): Map<string, Uuid[]> {
+function groupUuids(batch: readonly Removal[]): Map<string, Uuid[]> {
   const groups = new Map<string, Uuid[]>();
   for (const { model, uuid } of batch) {
     const uuids = groups.get(model) ?? [];

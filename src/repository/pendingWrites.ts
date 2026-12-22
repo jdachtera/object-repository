@@ -145,6 +145,17 @@ export class PendingWrites {
     return [this.uncommitted, ...[...this.flying, ...this.waiting, this.current].map((batch) => batch.writes)];
   }
 
+  /**
+   * The save of `model`'s `uuid` that goes to the store with `batch` (with all that is queued, and in a transaction with
+   * all it wrote, where none is given), if any does.
+   */
+  saving(model: string, uuid: Uuid, batch?: Batch): QueuedWrite | undefined {
+    const carried = batch ? [this.uncommitted, batch.writes] : this.unstored();
+    let last: QueuedWrite | undefined;
+    for (const writes of carried) for (const [holder, queued] of writes) if (holder.model === model) last = queued.get(uuid) ?? last;
+    return last;
+  }
+
   /** Whether `holder` has a write to `uuid` queued and not yet stored. */
   has(holder: InstanceHolder, uuid: Uuid): boolean {
     return this.unstored().some((writes) => writes.get(holder)?.has(uuid));

@@ -52,8 +52,8 @@ const maintenance = Object.fromEntries(
     "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel"
   ].map((name) => [name, UNWRAPPED])
 );
-/** `queueRewrite`, and how many of them a persist takes. */
-const rewrites = (word: string) => ({ queueRewrite: word, rewritesPerPersist: word });
+/** `queueRewrite`, and what is to know of it. */
+const rewrites = (word: string) => ({ queueRewrite: word, rewritesPerPersist: word, rewritesApart: word });
 const queue = { discardPending: OWN, takePending: OWN, restorePending: OWN, registerModel: OWN, migrationTarget: OWN };
 const reads = Object.fromEntries(
   ["count", "aggregate", "window", "compilesRelated", "join", "recurse", "textSearch", "textScoresSpanTable", "vectorSearch", "raw"].map((name) => [name, PASSED])
