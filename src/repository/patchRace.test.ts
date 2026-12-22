@@ -3,13 +3,14 @@
  * between: the write is then a compare-and-set, tried again on the record as it stands, so every `inc`
  * counts and a filter that guards the write (`isNull("owner")`) lets one caller through.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { inc, set } from "./patch.js";
 import { bigint, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
 import { all, and, concat, field, includesText, isNull, lte, type Expression } from "../expressions/index.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { UniqueConstraintError } from "../backends/util/unique.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { RemoteBackend } from "../transport/RemoteBackend.js";
@@ -17,6 +18,8 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("prc_");
+/** It can't show a race: it runs transactions side by side, locks nothing for FOR UPDATE and keeps the rows after a ROLLBACK. */
+const noRaces = { "Postgres (pg-mem)": "pg-mem neither locks rows nor rolls back" };
 
 type Stats = { views?: number; likes?: number; tags?: string[]; more?: { n: number } };
 
@@ -102,7 +105,7 @@ describe("a write between a patch's read and its write", () => {
       expect(rows).toMatchObject([{ uuid: "a", ...want }, { uuid: "b" }]);
       expect(rows[0]!.stats).toEqual((want as { stats?: Stats }).stats ?? rows[0]!.stats);
       return { rows, found: (await them.all().search("new", { fields: ["title", "body"], index: "words" })).length > 0 };
-    });
+    }, undefined, noRaces);
   }
 
   for (const [name, { filter, spec, other, want, refused }] of Object.entries(races)) {
@@ -127,14 +130,31 @@ describe("a write between a patch's read and its write", () => {
     const won = (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
     const rows = await stored(backend);
     return { won, rows: rows.map(({ total, stats }) => ({ total, likes: stats.likes, more: Object.entries(stats.more!).sort() })) };
-  }, undefined, { "Postgres (pg-mem)": "pg-mem runs transactions side by side: FOR UPDATE locks nothing there" });
+  }, undefined, noRaces);
 
   onEveryEngine(engines, "many at once: a claim holds beside a condition the store can't compute", async (backend) => {
     await seed(backend);
     const free = and(isNull("owner"), includesText("title", "OLD", { fold: true }));
     const claims = [0, 1, 2, 3, 4].map((k) => define(backend).jobs.patchWhere(free, { owner: `me${k}` }));
     return (await Promise.all(claims)).reduce((sum, n) => sum + n, 0);
-  }, undefined, { "Postgres (pg-mem)": "pg-mem runs transactions side by side: FOR UPDATE locks nothing there" });
+  }, undefined, noRaces);
+
+  for (const name of ["Postgres", "MySQL"]) {
+    it(`writes several records together, or none: a unique conflict among them [${name}]`, async (context) => {
+      await engines.exclusive(name, async () => {
+        const backend = await engines.list.find((engine) => engine.name === name)!.open();
+        if (!backend) return context.skip();
+        const codes = new RepositoryManager({ backend }).define({ name: "prc_codes", properties: { code: text({ unique: true }), total: decimal({ scale: 2 }) } });
+        for (let i = 0; i < 450; i++) codes.save(codes.createInstance({ uuid: `c${i}`, code: `c${i}`, total: "1.00" }));
+        await codes.persist();
+        const begun = vi.spyOn(backend as unknown as { transaction(...args: unknown[]): Promise<unknown> }, "transaction");
+        expect(await codes.patchWhere(all(), { total: inc("0.50") } as never)).toBe(450);
+        expect(begun).toHaveBeenCalledTimes(1);
+        await expect(codes.patchWhere(all(), { total: inc("1.00"), code: "same" } as never)).rejects.toBeInstanceOf(UniqueConstraintError);
+        expect(new Set((await codes.all().list()).map((row) => row.total))).toEqual(new Set(["1.50"]));
+      });
+    });
+  }
 
   it("writes nothing when one of the records would hold a value its field refuses", async () => {
     const backend = new InMemoryBackend();

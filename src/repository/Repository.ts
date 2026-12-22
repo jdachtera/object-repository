@@ -1,5 +1,5 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isTransactional, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { IndexSpec, PatchOp, TextSearchOptions } from "../core/Backend.ts";
 import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
@@ -7,7 +7,7 @@ import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec,
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
-import { isValueExpr, parseValue } from "../expressions/values.ts";
+import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
@@ -63,6 +63,9 @@ const STORED_KINDS: Readonly<Record<string, ReadonlySet<ValueKind>>> = {
  */
 /** How often a checked patch (`patchChecked`) tries a record that keeps changing under it. */
 const CHECKED_ATTEMPTS = 64;
+/** How often it tries several records together (`patchTogether`) before it goes one by one, and how many a statement holds. */
+const TOGETHER_ATTEMPTS = 3;
+const TOGETHER_CHUNK = 200;
 
 const COMPUTED_RANGE: Readonly<Record<string, number>> = {
   integer: Number.MAX_SAFE_INTEGER,
@@ -811,9 +814,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * nothing — when the record is missing or the guard fails. The guard is part of the write, so
    * concurrent callers can't both pass it (spend caps, revoke).
    *
-   * All of that holds on every built-in store. A backend without `patchMany` (a custom one, a remote one
-   * before its `handshake`), and any backend for a patch of a field the model doesn't declare, takes it as
-   * read-then-write: correct, but what another writer changes in between can be written over.
+   * All of that holds on every built-in store. A backend without `patchMany` (`SyncBackend`, `HooksBackend`, a
+   * remote one before its `handshake`, a custom one), and any backend for a patch of a field the model doesn't
+   * declare, takes it as read-then-write: correct, but what another writer changes in between can be written
+   * over.
    */
   async patch(uuid: Uuid, spec: PatchSpecFor<InferModel<P>>, options?: { where?: Expression; returning?: false }): Promise<InferModel<P> | null>;
   /**
@@ -971,8 +975,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * On a store that patches in place, each record's write is a compare-and-set: the checked values, set only
    * while the record still matches `where` and the fields the ops read hold what was read — else it is
    * read and tried again. So concurrent writers' `inc`s all count and a guard lets only as many through
-   * as it admits, here too. The records are written one by one there: a write that fails (a unique key)
-   * leaves the ones before it patched. Elsewhere (and for a key the model doesn't declare, which only a
+   * as it admits, here too. Several records are written together where the store has transactions
+   * (`patchTogether`), else one by one: then a write that fails (a unique key) leaves the ones before it
+   * patched. Elsewhere (and for a key the model doesn't declare, which only a
    * whole-record write stores as the reference does) they are written back whole, in one flush.
    */
   private async patchChecked(where: ExpressionNode, ops: Record<string, PatchOp>, seen?: Map<Uuid, JsonObject | undefined>): Promise<number> {
@@ -995,7 +1000,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // (Not one an access policy hides: it computes what the index keeps of that itself.)
       ...kept.map((field) => field.source).filter((source) => !hidden?.has(source.split(".")[0]!))
     ];
-    const read = (node: ExpressionNode) => this.backend.query({ model: this.modelName, where: node, order: [], paging: { start: 0 } }, this.ctx);
+    // In uuid order, as every patch locks its records: two over the same ones wait for each other, not both.
+    const read = async (node: ExpressionNode) =>
+      (await this.backend.query({ model: this.modelName, where: node, order: [], paging: { start: 0 } }, this.ctx)).sort((a, b) => (String(a.uuid) < String(b.uuid) ? -1 : 1));
     let changed = 0;
     let rows = await read(where);
     if (seen) for (const [uuid, baseline] of this.baselinesOf(rows.map((row) => String(row.uuid)))) seen.set(uuid, baseline);
@@ -1009,6 +1016,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         for (const row of rows) this.backend.save(this.modelName, row, this.ctx, dirtyHint(written));
         await this.flush();
         return rows.length;
+      }
+      if (rows.length > 1 && attempt <= TOGETHER_ATTEMPTS) {
+        const together = await this.patchTogether(where, rows, before, written, reads);
+        if (together) return rows.length;
+        if (together === false) {
+          await backOff(attempt);
+          rows = await read(where);
+          continue;
+        }
       }
       const moved: Uuid[] = [];
       for (const [i, row] of rows.entries()) {
@@ -1025,6 +1041,43 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       rows = await read(and(parse(where), inList("uuid", moved)).serialize());
     }
     return changed;
+  }
+
+  /**
+   * The writes of `patchChecked` for several records, `rows` as computed from `before`, in one transaction and
+   * a statement or two per few hundred records, not a transaction each. Resolves `false`, nothing written,
+   * when one of them no longer is as read, and `null` where the store has no interactive transactions (or
+   * this is one already, which a miss could not roll back on its own).
+   */
+  private async patchTogether(
+    where: ExpressionNode,
+    rows: readonly JsonObject[],
+    before: readonly JsonObject[],
+    written: readonly string[],
+    reads: readonly string[]
+  ): Promise<boolean | null> {
+    if (this.scoped || !isTransactional(this.backend) || !this.backend.capabilities.transactions) return null;
+    const moved = new Error("a record changed since it was read");
+    try {
+      await this.backend.transaction(async (tx) => {
+        for (let at = 0; at < rows.length; at += TOGETHER_CHUNK) {
+          const chunk = rows.slice(at, at + TOGETHER_CHUNK);
+          // Each record its own value, told apart by the uuid.
+          const writes: Record<string, PatchOp> = {};
+          for (const name of written) {
+            const branches = chunk.map((row): [ValueExpr, ValueExpr] => [cmp(field("uuid"), "=", String(row.uuid)), lit(row[name] ?? null)]);
+            writes[name] = { kind: "setExpr", value: switchExpr(branches, null).serialize() };
+          }
+          const asRead = or(...chunk.map((row, i) => and(eq("uuid", String(row.uuid)), unchanged(before[at + i]!, reads))));
+          const guard = and(parse(where), inList("uuid", chunk.map((row) => String(row.uuid))), asRead);
+          if (!isMultiPatching(tx) || (await tx.patchMany(this.modelName, guard.serialize(), writes, this.ctx)) < chunk.length) throw moved;
+        }
+      }, this.ctx);
+      return true;
+    } catch (error) {
+      if (error === moved) return false;
+      throw error;
+    }
   }
 
   /**

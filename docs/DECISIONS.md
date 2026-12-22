@@ -104,8 +104,9 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
   cost of one round trip more than a compiled `UPDATE`.
 - What only the application can compute or check (a field with its own schema, `decimal()`, a key inside an
   `embedded()` value) is, on every engine, a compare-and-set per record: written only while the record still
-  matches the filter and holds what was read, else read again. `patchWhere` writes such records one by one,
-  so a unique conflict part-way leaves the earlier ones patched. A backend without `patchMany` reads, then
+  matches the filter and holds what was read, else read again. `patchWhere` writes such records in one
+  transaction on Postgres and MySQL, elsewhere one by one: a unique conflict part-way then leaves the
+  earlier ones patched. A backend without `patchMany` reads, then
   writes, and guards nothing in between.
 
 ## 7. What to build next
