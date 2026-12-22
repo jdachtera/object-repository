@@ -130,6 +130,18 @@ describe("on Postgres with pgvector", () => {
     expect(found).toEqual(await everyUse(new InMemoryBackend()));
     const { docs } = await open(backend, [{ name: "near", fields: ["embedding"], vector: {} }]);
     expect((await docs.all().nearest("embedding", [1e-6, 0.5, 0.125], { limit: 1 }))[0]!.score).toBeCloseTo(1, 6);
+
+    // Converted as the documentation says, index and all: read as native by the next process.
+    const before = await rows(backend);
+    await query(`ALTER TABLE ${MODEL} ALTER COLUMN embedding TYPE public.vector(3) USING embedding::public.vector(3)`);
+    const next = new PostgresBackend(new pg.Pool({ connectionString: process.env.PG_URL, max: 1, allowExitOnIdle: true }));
+    const reported: unknown[] = [];
+    const orm = new RepositoryManager({ backend: next, onProvisionError: (_model, error) => reported.push(error) });
+    const converted = orm.define({ name: MODEL, properties: { n: integer(), title: text(), embedding: vector({ dimensions: 3 }) }, indexes: [{ name: "near", fields: ["embedding"], vector: {} }] });
+    await orm.ready();
+    expect(await rows(next)).toEqual(before);
+    expect((await converted.all().nearest("embedding", [1e-6, 0.5, 0.125], { limit: 1 }))[0]!.score).toBeCloseTo(1, 6);
+    expect(reported).toEqual([]);
   });
 
   live("prints every 32-bit value as the stored form does", async (backend) => {
