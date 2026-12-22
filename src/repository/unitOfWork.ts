@@ -1,4 +1,4 @@
-import type { Backend, InsertMode, PersistResult, UnmetRemoval } from "../core/Backend.ts";
+import type { Backend, InsertMode, PersistResult, RewritingBackend, UnmetRemoval } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 
@@ -32,6 +32,8 @@ export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
  */
 export class UnitOfWork {
   private held: HeldWrite[] = [];
+  /** How many of them a `persist()` has asked for: they are only dropped with the transaction. */
+  private persisted = 0;
   readonly view: Backend;
 
   constructor(private readonly backend: Backend) {
@@ -40,9 +42,17 @@ export class UnitOfWork {
       resave: backend.resave && ((model, record, ctx) => void this.held.push({ kind: "resave", model, record, ctx })),
       remove: (model, record, ctx, where, unmet) => void this.held.push({ kind: "remove", model, record, ctx, where, unmet }),
       // Held until the transaction commits: nothing it writes is in the store before then.
-      persist: async (): Promise<PersistResult> => HELD,
-      discardPending: () => void (this.held = [])
+      persist: async (): Promise<PersistResult> => {
+        this.persisted = this.held.length;
+        return HELD;
+      },
+      discardPending: () => void this.held.splice(this.persisted),
+      // (The backend's queue isn't the unit's: nothing of what others queued there may be touched here.)
+      takePending: () => undefined,
+      restorePending: () => {}
     };
+    // Not a rewrite, computed only at the commit: the transaction couldn't read what it will make of the record.
+    (overrides as Partial<RewritingBackend>).queueRewrite = undefined;
     this.view = new Proxy(backend, {
       get(target, property) {
         if (Object.prototype.hasOwnProperty.call(overrides, property)) return overrides[property as keyof Backend];

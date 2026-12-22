@@ -112,7 +112,9 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
     wrapped.registerModel = (model: string, indexes: IndexSpec[], fields) => inner.registerModel(model, indexes, fields);
   }
   // Optional capabilities: each is there exactly while the inner backend has it, so push-down is preserved.
-  passOn(wrapped, backend, ["resave", "compilesRelated", "textScoresSpanTable", "hiddenFields", "migrationApplied"]);
+  passOn(wrapped, backend, [
+    "resave", "queueRewrite", "rewritesPerPersist", "rewritesApart", "compilesRelated", "textScoresSpanTable", "hiddenFields", "migrationApplied"
+  ]);
   passOn(wrapped, backend, Object.keys(TIMED) as (keyof typeof TIMED)[], (name, method) => (...args: unknown[]) => {
     const { operation, model } = TIMED[name];
     const rows = name === "transaction" ? () => undefined : magnitude; // its callback's own result

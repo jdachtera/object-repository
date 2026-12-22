@@ -97,7 +97,8 @@ export interface Backend<_T = JsonObject> {
   takePending?(): PendingQueue | undefined;
 
   /**
-   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order.
+   * Put writes `takePending` took back on the queue, ahead of anything queued since, in their order. The same ones may
+   * be put back once more, when a flush of them failed for a removal's condition (`RemovalConditionError`).
    */
   restorePending?(taken: PendingQueue): void;
 
@@ -639,9 +640,13 @@ export function isPatching(backend: object): backend is PatchingBackend {
  * (Mongo `updateMany`, SQL `UPDATE ... WHERE`). The peer of `PatchingBackend` for the set-based
  * case; backends that can't omit it and the Repository falls back to query-then-write. Returns the
  * number of records the store reports as modified.
+ *
+ * `written`, when given, is for the uuids of those records: a backend that knows them adds each. A repository then
+ * patches several records in one call, each only as it was read and with its own value (an op that branches on
+ * the uuid), and knows which to try again. Without it (a backend may ignore the argument) it patches them one by one.
  */
 export interface MultiPatchingBackend {
-  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number>;
+  patchMany(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: Uuid[]): Promise<number>;
 }
 
 /** Narrow a backend to the multi-patching interface. */
@@ -655,7 +660,8 @@ export type Rewritten = { save: JsonObject; dirty?: readonly string[] } | { remo
 /**
  * Optional capability: queue a write computed from the record as it stands when it is written. The migration
  * runner writes its record passes with it, so the application can go on writing beside one: saved instead, a
- * record would come back after its removal, and take fields back to what they were when the pass read them.
+ * record would come back after its removal, and take fields back to what they were when the pass read them. A
+ * repository writes with it the patches a store can't compute (`Repository.patch`).
  */
 export interface RewritingBackend {
   /**
@@ -667,6 +673,13 @@ export interface RewritingBackend {
    * `takePending` and `restorePending` cover them. Queue no other write of the same record beside one.
    */
   queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, ctx: Context): void;
+  /**
+   * How many rewrites one `persist()` had better hold, where it has to make all of them again once a record of one was
+   * written meanwhile (D1): many at once would be a long while in which that can happen. Unset: any number.
+   */
+  readonly rewritesPerPersist?: number;
+  /** Set where a persist writes its rewrites in a step of their own (Mongo): they stay when the rest of it is refused. */
+  readonly rewritesApart?: boolean;
 }
 
 /** Narrow a backend to the rewriting interface. */

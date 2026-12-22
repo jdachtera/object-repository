@@ -67,8 +67,6 @@ expressible today and what is still missing.
 - **String REPLACE and SUBSTRING.** Moving a category rewrites every descendant's `path` row by row in a
   transaction.
 - **Foreign-key cascades.** Deleting a subtree removes each category and its product links by hand.
-- **Dirty-instance protection.** A naive port of `changeParent`'s two counter updates loses unsaved edits
-  when overlapping queries refresh shared instances. `patchWhere(…, inc(±n))` avoids this.
 - **Portable insert-if-absent.** `create({ onConflict })` (INSERT IGNORE) works on the in-memory and SQL
   backends, not on IndexedDB or Mongo, so the port uses `upsert`.
 - **A single duplicate-key error class.** `UniqueConstraintError` comes only from the reference and SQLite.

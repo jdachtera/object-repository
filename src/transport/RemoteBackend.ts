@@ -129,18 +129,20 @@ export class RemoteBackend implements Backend {
       delete this.patch;
       return;
     }
-    this.patchMany = (model, where, ops, ctx) => this.remotePatch(model, where, ops, ctx);
+    this.patchMany = (model, where, ops, ctx, written) => this.remotePatch(model, where, ops, ctx, written);
     this.patch = async (model, uuid, ops, ctx) => {
       await this.remotePatch(model, { type: "compare", property: "uuid", comparator: "=", value: uuid }, ops, ctx);
     };
   }
 
-  private remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
-    return this.remoteWrite("patchMany", { model, where, ops }, ctx);
+  private remotePatch(model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context, written?: Uuid[]): Promise<number> {
+    return this.remoteWrite("patchMany", { model, where, ops }, ctx, written);
   }
 
   /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
-  private async remoteWrite(method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context): Promise<number> {
+  private async remoteWrite(
+    method: "patchMany" | "upsert", params: Record<string, unknown>, ctx: Context, written?: Uuid[]
+  ): Promise<number> {
     this.persisting++;
     let response: WireResponse;
     try {
@@ -150,6 +152,7 @@ export class RemoteBackend implements Backend {
     }
     const result = expect(response) as { count: number; saved: PersistedChange[] };
     this.report(result.saved, []);
+    written?.push(...result.saved.map((change) => String(change.record.uuid)));
     return result.count;
   }
 

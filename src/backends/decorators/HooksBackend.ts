@@ -22,8 +22,8 @@ import type {
 } from "../../core/Backend.ts";
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
-import { copyStored } from "../../core/copy.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
+import { copyStored } from "../../core/copy.ts";
 import { applyDerived, derivedFields, isDerivedName, withDerivedDirty, withoutDerived, type DerivedField } from "../../repository/derived.ts";
 import { sameValue } from "../../repository/patch.ts";
 import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";

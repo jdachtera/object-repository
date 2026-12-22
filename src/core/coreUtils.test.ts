@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { generateUuid } from "./uuid.ts";
+import { runInNewContext } from "node:vm";
 import { copyStored } from "./copy.ts";
 import { schemaFingerprint, schemaDescriptor } from "../properties/fingerprint.ts";
 import { text, integer, computed, relationToOne } from "../properties/factories.ts";
@@ -183,5 +184,22 @@ describe("copyStored", () => {
     }
     const id = new Id("ab");
     expect(copyStored({ id }).id).toBe(id);
+  });
+
+  it("keeps an object of any class, and copies a plain one from anywhere", () => {
+    class Money {
+      constructor(readonly cents: number) {}
+    }
+    const value = { muted: new Set(["news"]), by: new Map([["a", 1]]), limit: new Money(500), bytes: new Uint8Array(2), list: [new Money(1)] };
+    const copy = copyStored(value);
+    expect(copy).not.toBe(value);
+    expect(copy.list).not.toBe(value.list);
+    for (const name of ["muted", "by", "limit", "bytes"] as const) expect(copy[name]).toBe(value[name]);
+    expect(copy.list[0]).toBe(value.list[0]);
+    const elsewhere = runInNewContext("({ a: { b: [1] } })") as { a: { b: number[] } };
+    const bare = Object.assign(Object.create(null) as { a?: number[] }, { a: [1] });
+    expect(copyStored(elsewhere)).toEqual({ a: { b: [1] } });
+    expect(copyStored(elsewhere).a).not.toBe(elsewhere.a);
+    expect(copyStored(bare).a).not.toBe(bare.a);
   });
 });

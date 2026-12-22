@@ -32,7 +32,10 @@ export interface ScalarPropertyConfig<Runtime, Stored extends JsonValue> {
   index?: boolean;
   /** Reject a write when absent/null (after any `default`). */
   required?: boolean;
-  /** Value or per-instance factory used to fill an absent (`undefined`) field. */
+  /**
+   * Value or per-instance factory used to fill an absent (`undefined`) field. Each record gets a copy of an array or
+   * plain object; an instance of a class (a `Set` too) is shared by all: one edited in place needs a factory.
+   */
   default?: Runtime | (() => Runtime);
   /** Advisory max length for text-like columns; surfaced to DDL generation. */
   length?: number;

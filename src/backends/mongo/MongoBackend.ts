@@ -41,6 +41,7 @@ import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey, ownDecimalKey 
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -1496,6 +1497,8 @@ export class MongoBackend
     this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
+  readonly rewritesApart = true;
+
   /** Flushed ahead of the persist's other writes and apart from them (`flushRewrites`): a persist of both is two steps. */
   queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
     this.saveQueue.push(queuedRewrite(model, uuid, change));
@@ -1652,6 +1655,12 @@ export class MongoBackend
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
       if (!Object.keys(update).length) continue;
+      if (!change.insert) {
+        // The document may have been removed meanwhile: then this inserts the record, whole, as on every engine.
+        const written = [...Object.keys(stored), ...Object.keys(unset)];
+        const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
+        update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
+      }
       push(change.model, id, { updateOne: { filter, update, upsert: true } });
     }
     for (const change of removed) {
@@ -1812,7 +1821,7 @@ export class MongoBackend
         } catch (restoreError) {
           throw new MongoRestoreError(failure, restoreError);
         }
-        if (changed) throw new Error(`"${model}" ${id}: the document changed before each of ${REWRITE_ATTEMPTS} attempts to rewrite it.`);
+        if (changed) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
         throw failure;
       }
       missed = { id, doc: docs.get(id) };

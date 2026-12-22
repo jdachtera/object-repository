@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
-import { integer, text, vector } from "../properties/factories.js";
+import { date, integer, text, vector } from "../properties/factories.js";
 import { gt } from "../expressions/index.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
@@ -46,6 +46,28 @@ describe("index names", () => {
     ] as IndexDecl[][]) {
       expect(() => define(indexes)).toThrow(/Two different indexes are named "\w+"/);
     }
+  });
+
+  it("nor by a `unique: true` property and an index that holds its key for some of the records only", () => {
+    const properties = { email: text({ unique: true }), n: integer(), at: date({ unique: true }) };
+    const both = (index: IndexDecl) => () => new RepositoryManager().define({ name: "ixn_mail", properties, indexes: [index] });
+    expect(both({ name: "email", fields: ["email"], unique: true, where: gt("n", 1) })).toThrow('Two different indexes are named "email"');
+    expect(both({ name: "email", fields: ["email"], where: gt("n", 1) })).toThrow('Two different indexes are named "email"');
+    expect(both({ name: "at", fields: ["at"], ttlSeconds: 60 })).toThrow('Two different indexes are named "at"');
+    expect(both({ name: "email", fields: [{ path: "email", caseInsensitive: true }] })).not.toThrow();
+  });
+
+  onEveryEngine(engines, "so a `unique: true` property holds for every record beside a partial index of another name", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const docs = orm.define({
+      name: "ixn_mail",
+      properties: { email: text({ unique: true }), n: integer() },
+      indexes: [{ name: "email_big", fields: ["email"], unique: true, where: gt("n", 1) }]
+    });
+    await orm.ready();
+    await docs.create({ uuid: "a", email: "same", n: 1 });
+    await expect(docs.create({ uuid: "b", email: "same", n: 2 })).rejects.toBeInstanceOf(UniqueConstraintError);
+    return docs.all().count();
   });
 
   onEveryEngine(engines, "of a property's `index: true` may name the index declared in detail, which is the one built", async (backend) => {

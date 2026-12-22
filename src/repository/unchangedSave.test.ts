@@ -182,6 +182,22 @@ describe("a save of a loaded instance", () => {
     return [out[0], (out[1] as JsonObject).zz, out[2]];
   }, 120_000, { "Postgres (pg-mem)": "pg-mem reads a bigint back rounded" });
 
+  onEveryEngine(engines, "brings a record another process has removed back whole, for a change of its own", async (backend) => {
+    await seed(backend);
+    const mine = open(quiet(backend));
+    const doc = (await mine.docs.get("d"))!;
+    const before = (await row(backend))!;
+    const other = open(backend);
+    await other.docs.remove((await other.docs.get("d"))!).persist();
+    doc.title = "mine";
+    doc.note = undefined as never;
+    await mine.docs.save(doc).persist();
+    const after = (await row(backend))!;
+    const bare = (record: JsonObject) => JSON.parse(JSON.stringify(record, (_name, value: unknown) => (value === null ? undefined : value))) as JsonObject;
+    expect(bare(after)).toEqual(bare({ ...before, title: "mine" }));
+    return [after.title, after.count, after.money, (after.part as JsonObject).zeta];
+  }, 120_000, { "Postgres (pg-mem)": "pg-mem reads a bigint back rounded" });
+
   onEveryEngine(engines, "stamps `updatedAt`, and only that, on a model with timestamps", async (backend) => {
     const mine = open(quiet(backend), true);
     await mine.orm.ready();

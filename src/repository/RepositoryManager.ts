@@ -21,7 +21,7 @@ import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
-import { PendingWrites } from "./pendingWrites.ts";
+import { PendingWrites, canSetApart } from "./pendingWrites.ts";
 import { HELD, UnitOfWork } from "./unitOfWork.ts";
 import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
@@ -419,8 +419,8 @@ export class RepositoryManager {
     if (this.txState.migrating) throw new Error(`transaction() while ${this.txState.migrating} is running on the same store. Wait for it to finish.`);
     // So no write inside `fn` has to wait for the journal to be read, and saves held until it was are
     // committed before the transaction, as their persist() would have.
-    await this.windows.release();
-    await this.windows.ready;
+    await this.windows.settled();
+    this.pending.release();
     // Without AsyncLocalStorage the transaction's own code can't be told from a concurrent caller's: the
     // outer repositories write to the backend's shared queue, and a throw discards that queue.
     const scoped = txContext.available;
@@ -435,6 +435,7 @@ export class RepositoryManager {
           this.enterTransaction("interactive");
           try {
             const answer = await txContext.run(active, () => fn(scope.scope));
+            await pending.finished(); // a persist() `fn` didn't wait for
             await this.settleRemovals(active, scope.scope);
             return answer;
           } finally {
@@ -443,12 +444,12 @@ export class RepositoryManager {
           }
         }, this.ctx);
         // Committed, and the change feed has told what (`TransactionalBackend`).
-        pending.settle(pending.take(), HELD);
+        pending.settle(pending.take(), HELD, true);
         return result;
       } catch (error) {
         // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
         // left alone.
-        pending.drop(pending.take());
+        pending.drop(pending.take(), error);
         throw error;
       } finally {
         this.pending.end(pending);
@@ -472,17 +473,21 @@ export class RepositoryManager {
     let result: T;
     try {
       result = await txContext.run(active, () => fn(scope.scope));
+      await active.pending.finished();
       await this.settleRemovals(active, scope.scope);
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      active.pending.drop(active.pending.take());
+      active.pending.drop(active.pending.take(), error);
       this.pending.end(active.pending);
       if (!scoped) {
         // Without the async context, writes made through the outer repositories inside `fn` are on the
         // backend's queue: discard it, and stop serving the instances it carried.
+        const outer = this.pending.take();
         this.backend.discardPending();
-        this.pending.drop(this.pending.take());
+        this.pending.drop(outer, error);
+        outer.outcome = Promise.reject(error);
+        outer.outcome.catch(() => {});
       }
       throw error;
     } finally {
@@ -490,39 +495,40 @@ export class RepositoryManager {
       scope.dispose();
     }
     const taken = active.pending.take();
-    // Without the async context, the writes the outer repositories made inside `fn` are on the
-    // backend's queue, and commit with the transaction.
-    const outer = scoped ? undefined : this.pending.take();
-    // Commit. Writes other callers queued and haven't persisted are taken off the queue as they are
-    // (nothing runs again: see `Backend.takePending`), so the flush carries the transaction's writes
-    // alone, and put back in the same synchronous turn as the flush starts: it takes the queue in its
-    // first step. A backend that can't do that flushes them with the transaction's.
-    const others = scoped ? this.backend.takePending?.() : undefined;
-    let flushing: Promise<PersistResult>;
     try {
-      try {
-        unit.replay();
-        flushing = this.backend.persist(this.ctx);
-      } catch (error) {
-        // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
-        // whole, so drop what was queued already.
-        this.backend.discardPending();
-        throw error;
-      } finally {
-        if (others !== undefined) this.backend.restorePending?.(others);
-      }
-      const stored = await flushing;
-      active.pending.settle(taken, stored);
-      if (outer) this.pending.settle(outer, stored);
+      // Writes other callers queued and haven't persisted stay theirs. Not so where the backend can't set them apart, nor
+      // without the async context, where the writes the outer repositories made inside `fn` are among them.
+      const [repository] = this.registry.values();
+      const alone = !repository || (scoped && canSetApart(this.backend));
+      active.pending.settle(taken, await (alone ? this.commit(unit) : repository.persistWith(() => unit.replay())), true);
     } catch (error) {
       forgetFlush(error); // rolled back: nothing of it is left for a later persist
-      active.pending.drop(taken);
-      if (outer) this.pending.drop(outer);
+      active.pending.drop(taken, error);
       throw error;
     } finally {
       this.pending.end(active.pending);
     }
     return result;
+  }
+
+  /**
+   * Store a unit of work by itself. What other callers have queued is taken off the queue as it is (nothing runs
+   * again: see `Backend.takePending`), and put back in the same synchronous turn as the flush starts: it takes the
+   * queue in its first step.
+   */
+  private async commit(unit: UnitOfWork): Promise<PersistResult> {
+    const others = this.backend.takePending?.();
+    try {
+      unit.replay();
+      return this.backend.persist(this.ctx);
+    } catch (error) {
+      // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
+      // whole, so drop what was queued already.
+      this.backend.discardPending!();
+      throw error;
+    } finally {
+      if (others !== undefined) this.backend.restorePending?.(others);
+    }
   }
 
   /**
@@ -659,14 +665,9 @@ export class RepositoryManager {
     // Writes the application queued and hasn't persisted yet go out first, as it asked, under the shape
     // it wrote them for. Left queued, the runner's first flush would commit them with its own writes,
     // and a failed run's discard would drop them.
-    await this.windows.release();
-    const taken = this.pending.take();
-    try {
-      this.pending.settle(taken, await this.backend.persist(this.ctx));
-    } catch (error) {
-      this.pending.drop(taken);
-      throw error;
-    }
+    const [repository] = this.registry.values();
+    if (repository) await repository.persist();
+    else await this.backend.persist(this.ctx);
     this.txState.migrating = what;
     try {
       return await body();
@@ -1102,8 +1103,10 @@ function namedIndexes(properties: PropertyMap, declared: IndexDecl[] | undefined
   specs.forEach((spec) => {
     const same = byName.get(spec.name);
     const path = (index: IndexSpec) => index.fields.map((f) => f.path).join(", ");
-    // A property's own `index: true` says less than a declaration of that index, which takes its place.
-    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector;
+    // A property's own `index: true` says less than a declaration of that index, which takes its place. `unique: true`
+    // says more than one that holds the key for some of the records (`where`), or for none (a TTL index).
+    const weaker = same?.unique && (spec.where !== undefined || spec.ttlSeconds !== undefined);
+    const refined = same && specs.indexOf(same) < hinted && path(same) === path(spec) && !spec.text && !spec.vector && !weaker;
     if (same && !refined && definition(same) !== definition(spec)) {
       throw new Error(
         `Two different indexes are named "${spec.name}", over "${path(same)}" and "${path(spec)}": give one of them a \`name\` of its own.`

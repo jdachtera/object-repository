@@ -40,18 +40,42 @@ The records that match when they are removed, not those that did when they were 
 filter down to the store, which judges it in one step with the removal.
 
 - Relations declared `onDelete` over the model make the removals depend on each other: what they cascade to is
-  worked out from the records as read. Those flushes go through whole or not at all, and are worked out again
-  when a record has changed.
+  worked out from the records as read (`remove()` and `persist()` too). Those flushes go through whole or not at all,
+  and are worked out again when a record has changed: one that was moved to another parent meanwhile stays, with
+  what hangs on it. A reference is cleared in the record as it stands then, not as it was read (on Mongo, and in a
+  transaction that writes at its end, by a save of that field).
+- What the same persist saves counts: children moved to another parent, and their old parent removed, in one
+  persist, stay.
 - In a write-batching transaction (in memory, IndexedDB, SQLite, Mongo) such a cascade is worked out before the
-  commit, so there the records go as the transaction read them.
+  commit, so there the records matching go as the transaction read them; and one of what they cascade to that has been
+  moved on by then fails the transaction (`REMOVAL_CONDITION`), which stores nothing.
 - On a Mongo without transactions, two callers that remove the same records at the same moment may both count
   them.
+
+## 2c. Whose writes a flush carries
+
+A manager has one write queue, and each call that flushes it answers for writes of its own. `persist()` stores what
+was queued when it was called: not what is queued while an earlier flush is still running, which waits for the
+`persist()` it was queued for. A write that is stored at once (`create`, `upsert`, `removeWhere`, `restore`, a `patch`
+where the backend has none of its own) goes by itself. What was queued before it goes ahead in a flush of its
+own; if that is refused, the next `persist()` fails with it, as it would have without the other call in between.
+
+- Reason: one flush for all told each caller of the others' conflicts, or of none: a `persist()` resolved though its
+  records had gone down with somebody else's `create()`.
+- For users: a write belongs to the first `persist()` after it. Requests that share a manager and leave writes queued
+  across an `await` share that `persist()` too; `orm.transaction()` keeps each one's apart. `save(a)` and then a
+  `create(b)` that is refused stores `a`: use `queueCreate` for two records that only make sense together. A backend
+  from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
+- In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
+  the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
+  has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
 
 ## 3. Caches over a shared database
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
-object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching. `readThrough` on the
-manager overrides the default either way.
+object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching: what the caches hold is served from
+them, and a query that does go to the store updates the cached instances, keeping unsaved edits there too.
+`readThrough` on the manager overrides the default either way.
 
 - Reason: other processes write to a shared database, so a cache there serves stale reads.
 - For users: a second process's writes are seen. Caching on shared engines may return later as an
@@ -129,11 +153,17 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
 - For users: concurrent increments all count and an optimistic lock lets one writer through, at the
   cost of one round trip more than a compiled `UPDATE`.
 - What only the application can compute or check (a field with its own schema, `decimal()`, a key inside an
-  `embedded()` value) is, on every engine, a compare-and-set per record: written only while the record still
-  matches the filter and holds what was read, else read again. `patchWhere` writes such records in one
-  transaction on Postgres and MySQL, elsewhere one by one: a unique conflict part-way then leaves the
-  earlier ones patched. A backend without `patchMany` reads, then
-  writes, and guards nothing in between.
+  `embedded()` value) is computed in the flush that writes it, from the record as it stands then, on every store
+  of the library (`queueRewrite`). `patchWhere` writes all such records or none, and nothing can come in between: rows
+  are locked, or a write in between has the flush read again. In a MySQL transaction that is the row's
+  present state, not what the transaction's own reads go on showing.
+- D1 can lock nothing, so there a flush holds a hundred records: one that another client keeps writing has only
+  those read again. A conflict part-way leaves the flushes before it stored.
+- A client of a server, and a repository behind a `PolicyBackend`, can only set values: each record is written as a
+  compare-and-set, while it still matches the filter and holds what was read, else read again. A server takes some
+  twenty-five in a request (its store may be a D1, which binds 100 values in a statement), a policy judges them one
+  by one. A failure part-way leaves the earlier ones patched, and the error's message and its `patched` say how many.
+- A backend without `patchMany` reads, then writes, and guards nothing in between.
 
 ## 6d. How a vector is stored
 

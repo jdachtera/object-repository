@@ -20,7 +20,7 @@ export interface BuildContext {
 /** A factory field value: a literal, or a producer called per build with the `BuildContext`. */
 export type FactoryField<T> = T | ((ctx: BuildContext) => T);
 
-/** Per-field overrides/defaults — each field is a literal or a producer. */
+/** Per-field overrides/defaults — each field is a literal or a producer (a `Set` edited in place needs one: a literal is shared). */
 export type FactoryInput<M> = { [K in keyof M]?: FactoryField<M[K]> };
 
 export interface FactoryOptions<M> {
@@ -48,14 +48,19 @@ function isProducer<T>(value: FactoryField<T>): value is (ctx: BuildContext) => 
   return typeof value === "function";
 }
 
-/** The given fields' values for one build. A literal scalar is copied; a related record stays the one it is. */
+/**
+ * The given fields' values for one build. A literal scalar is copied, and the list of a to-many relation, which the
+ * inverse of the relation adds to; a related record stays the one it is.
+ */
 function resolveInput<M>(input: FactoryInput<M> | undefined, ctx: BuildContext, properties: PropertyMap): Partial<M> {
   const out: Partial<M> = {};
   if (!input) return out;
   for (const key of Object.keys(input) as Array<keyof M>) {
     const field = input[key] as FactoryField<M[keyof M]> | undefined;
     if (field === undefined) continue;
-    out[key] = isProducer(field) ? field(ctx) : properties[key as string]?.kind === "scalar" ? copyLiteral(field) : field;
+    if (isProducer(field)) out[key] = field(ctx);
+    else if (properties[key as string]?.kind === "scalar") out[key] = copyLiteral(field);
+    else out[key] = Array.isArray(field) ? ([...field] as M[keyof M]) : field;
   }
   return out;
 }

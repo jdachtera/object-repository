@@ -95,6 +95,10 @@ orm.define({
 });
 ```
 
+A default that is an array or a plain object is copied for each record; one that holds a class instance edited in
+place (a `Set`, say) should be a function. A property's `unique: true` holds for every record: an index over the same
+field for some of them (`where`), or a TTL index, takes another name.
+
 Values follow the same rules on every engine: `integer()` holds a safe integer, text can't contain
 U+0000, and computed writes are validated like literals. `define()` refuses reserved names (`uuid`,
 `_id`, `_extra`, …), names starting with `__` or `$`, and names containing `.`.
@@ -163,8 +167,10 @@ same way. For what the builder can't express, `orm.raw()` runs `{ sql, params }`
 
 A `patch`, with or without `{ where }`, is atomic on every built-in store: one statement on SQLite and
 Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in memory. What the store can't
-compute itself is computed here and written only while the record is still as it was read, else tried
-again. Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
+compute itself is computed here, on the record as it stands in the write. A client of a server, or one behind a
+`PolicyBackend`, writes it only while the record is still as it was read, else tries again; there, and on D1, a
+`patchWhere` that fails part-way leaves the records before patched, and the error says how many (`patched`).
+Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
 and a save.
 
 ### Typed `where`
@@ -254,7 +260,8 @@ tags:    relationToMany<Tag>({ model: "Tag", onDelete: "setNull" }),   // drop t
 
 It is resolved when the removal is persisted (`remove()` + `persist()`, `removeWhere()`, or a
 transaction's commit) and written in the same batch, so it is atomic wherever the persist is. A
-`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. Only a hard removal
+`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. A record that another writer, or
+the same persist, has moved to another parent isn't cascaded to. Only a hard removal
 triggers it: soft-deleting keeps the references, since the record can be restored.
 
 ## Backends, decorators, transports
@@ -328,6 +335,7 @@ const { inserted } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "
 counters.queueCreate({ uuid: "c2" });  // batched with other writes until persist()
 ```
 
+`create` stores its record by itself: another call's writes neither fail with it nor fail it.
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
 `MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
@@ -426,6 +434,9 @@ const people = mongoCollection(repo);
 await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] }).sort({ age: -1 }).limit(20).toArray();
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```
+
+As in Mongo, `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` write a document only while it still matches, so
+of several workers that claim jobs with one filter each gets a job of its own. `replaceOne` finds and then saves.
 
 ## Packaging
 
