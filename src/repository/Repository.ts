@@ -2005,9 +2005,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     });
   }
 
-  /** Encode a scalar's runtime value to its stored, comparable form (uuid/unknown pass through). */
+  /** Encode a field's runtime value to its stored, comparable form (uuid/unknown pass through). */
   encodeKey(property: string, value: unknown): JsonValue {
     const property_ = this.properties[property] as AnyProperty | undefined;
+    if (property_ && "targetModel" in property_ && property_.storage !== "embed") {
+      const uuidOf = (related: unknown) => (isRecord(related) ? String(related.uuid) : related) as JsonValue;
+      return Array.isArray(value) ? value.map(uuidOf) : uuidOf(value);
+    }
     if (property_?.kind === "scalar") return property_.encode(property_.validate(value)) as JsonValue;
     return value as JsonValue;
   }

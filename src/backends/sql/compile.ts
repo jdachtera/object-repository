@@ -855,24 +855,24 @@ export function compileWindow(
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): { columns: string; params: JsonValue[] } | null {
-  const params: JsonValue[] = [];
+  const bound: JsonValue[] = [];
   const partitionParts: string[] = [];
   for (const node of plan.partitionBy) {
     const c = compileValue(node, d, columns);
     if (!c) return null;
-    params.push(...c.params);
+    bound.push(...c.params);
     partitionParts.push(c.sql);
   }
   // Over a real column holding the value, or a computed value of one type (see `compileOrder`).
   const order = compileOrder(plan.order, d, columns);
   if (!order) return null;
-  params.push(...order.params);
+  bound.push(...order.params);
   const orderParts = order.keys;
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${
     partitionParts.length && orderParts.length ? " " : ""
   }${orderParts.length ? `ORDER BY ${orderParts.join(", ")}` : ""})`;
   const cols = plan.functions.map((fn, i) => `${WINDOW_FN[fn.kind]} ${over} AS w${i}`).join(", ");
-  return { columns: cols, params };
+  return { columns: cols, params: plan.functions.flatMap(() => bound) }; // the window is written out for each function
 }
 
 /**
