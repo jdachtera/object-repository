@@ -58,13 +58,15 @@ describe("IndexedDBBackend", () => {
   it("reads by the key where one is named, whichever condition comes first", async () => {
     const backend = makeBackend();
     await seed(backend);
-    const read = vi.spyOn(IDBObjectStore.prototype, "getAll");
+    const read = vi.spyOn(IDBObjectStore.prototype, "get");
+    const more = (["getAll", "openCursor"] as const).map((method) => vi.spyOn(IDBObjectStore.prototype, method));
     for (const where of [and(gt("age", 1), eq("uuid", "u2")), and(eq("uuid", "u2"), gt("age", 1)), and(gt("age", 1), and(eq("name", "John"), eq("uuid", "u2")))]) {
       expect((await backend.query(plan("User", where.serialize()), ctx)).map((user) => user.name)).toEqual(["John"]);
-      expect((read.mock.lastCall![0] as IDBKeyRange).lower).toBe("u2");
+      expect(read.mock.calls.map(([key]) => key)).toEqual(["u2"]);
+      for (const other of more) expect(other).not.toHaveBeenCalled();
       read.mockClear();
     }
-    read.mockRestore();
+    for (const spy of [read, ...more]) spy.mockRestore();
   });
 
   it("falls back to a full scan for non-indexed and non-rangeable filters", async () => {
