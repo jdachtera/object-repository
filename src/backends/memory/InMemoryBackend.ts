@@ -7,12 +7,15 @@ import type {
   LeasingBackend,
   PersistResult,
   PersistedChange,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, JsonValue, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
+import { queuedRewrite, resolveRewrites, splitRewrites } from "../util/rewrites.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
@@ -42,7 +45,7 @@ const CAPABILITIES: Capabilities = {
  * Writes follow the unit-of-work pattern: `save`/`remove` queue, `persist` flushes atomically
  * and emits change events. `remove` deletes the record (no tombstone) and emits a `removed` event.
  */
-export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBackend {
+export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBackend, RewritingBackend {
   readonly capabilities = CAPABILITIES;
 
   private readonly store = new Map<string, Map<Uuid, JsonObject>>();
@@ -103,11 +106,23 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     this.removeQueue.push({ model, record });
   }
 
+  /** The persist runs without yielding, so what `change` gets is what its result replaces. */
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
-    const queued = this.saveQueue;
-    const removed = this.removeQueue;
+    const { rewrites, saves } = splitRewrites(this.saveQueue);
+    const removes = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
+
+    const rewritten = resolveRewrites(rewrites, rewrites.map(({ model, record }) => {
+      const stored = this.modelStore(model).get(String(record.uuid));
+      return stored && clone(stored);
+    }));
+    const queued = [...rewritten.saved, ...saves];
+    const removed = [...rewritten.removed, ...removes];
 
     for (const change of queued) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {

@@ -5,7 +5,8 @@
  * This table is the specification. A backend that can do better implements `lowerMigrationOp` and the
  * runner prefers it, but the result must be the record set this produces — a native lowering changes
  * the cost, never the effect. Because it needs only `query`/`save`/`persist`, it works on every store,
- * including the schemaless ones where a SQL-shaped migration would silently do nothing at all.
+ * including the schemaless ones where a SQL-shaped migration would silently do nothing at all. (With
+ * `queueRewrite` as well, the application can go on writing beside it: `rewrite`.)
  *
  * Three invariants:
  *
@@ -18,16 +19,18 @@
  *     in the JSON overflow while the typed columns keep pre-migration values, so a get-by-uuid reads
  *     correctly and a filtered query does not — a divergence §11 forbids.
  */
-import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp } from "../core/Backend.ts";
-import { isModelProbing, isMultiPatching, isProvisionWarning, isSchemaAware } from "../core/Backend.ts";
+import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp, Rewritten } from "../core/Backend.ts";
+import { isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
+import { sameValue } from "../repository/patch.ts";
 import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import { cloneValue, coerce, fitsStored } from "./coerce.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 import { unchanged, valueAt } from "../backends/util/unchanged.ts";
 import { and, between, eq, inList } from "../expressions/builders.ts";
+import { parse } from "../expressions/parse.ts";
 import { cmp, field as fieldOf, lit, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import {
   applyDerived,
@@ -325,6 +328,11 @@ async function writeCopies(
  * alone (so an already-migrated row costs nothing) or the replacement record; a `transform` op may
  * also return `null` from the user's function to *remove* the record, which is distinguished by
  * `removeOnNull`.
+ *
+ * The application may go on writing. What a page's records become is worked out from the page as read, before
+ * anything of it is written; the store then hands back each record as it stands when it is written
+ * (`RewritingBackend`), and one that has changed since is worked out again (`onRecordAsWritten`). A store without
+ * that gets the records written back as they were read: what another writer changes within a page's turn is lost.
  */
 async function rewrite(
   backend: Backend,
@@ -343,6 +351,63 @@ async function rewrite(
   let rows = 0;
   let after = options.after ?? null;
 
+  const writeOf = (row: JsonObject): Rewritten => {
+    // A transform gets its own copy: one that edits a nested value in place would otherwise edit
+    // `row` too, and the diff against it — what a store that writes only changed fields relies
+    // on — would find nothing to write.
+    const next = change(op.kind === "transform" ? withoutFields(structuredClone(row), kept) : row);
+    if (next === null) {
+      if (!removeOnNull) return null; // unchanged — skip, which is what makes a re-run free
+      if (op.kind === "transform" && op.phase === "expand") {
+        // Declared expand is a promise that nothing pre-existing is disturbed; deleting a record
+        // breaks it, and the gate that should have held it back was bypassed on that promise.
+        throw new Error(
+          `Transform "${op.transform}" on "${op.model}" is declared phase "expand" but deleted record ${JSON.stringify(row.uuid)}. A transform that deletes must be a contract.`
+        );
+      }
+      return { remove: true };
+    }
+    if (op.kind === "transform") {
+      // A record's identity is not the transform's to change: a new uuid would insert a duplicate
+      // that the keyset scan then reaches again, and a missing one a record with a fresh identity.
+      if (next.uuid === undefined) next.uuid = row.uuid!;
+      else if (next.uuid !== row.uuid) {
+        throw new Error(
+          `Transform "${op.transform}" on "${op.model}" changed a record's uuid (${JSON.stringify(row.uuid)} → ${JSON.stringify(next.uuid)}). A transform rewrites records in place; create new records in a separate step.`
+        );
+      }
+      // The library's own fields, which it wasn't shown.
+      for (const { name } of kept) if (name in row) next[name] = row[name]!;
+    }
+    // The fields that actually changed, by diff: a transform's declared list is a hint that may be
+    // incomplete, and a store that writes only dirty fields would drop whatever it left out.
+    const dirty = op.kind === "transform" ? changedFields(row, next) : [...declared];
+    // Nothing converts a transform's output, so a value outside its field's stored form would be
+    // the store's to interpret: MySQL rounds 31.1 into an INT column, Postgres refuses it, the
+    // in-memory store keeps it. Refused here instead, the same everywhere (as coerce() does).
+    if (op.kind === "transform") {
+      for (const field of dirty) {
+        const type = types.get(field);
+        if (type && !fitsStored(next[field], type)) {
+          throw new ObjectRepositoryError(
+            `Transform "${op.transform}" on "${op.model}" wrote ${JSON.stringify(next[field])} to ${type} field "${field}" of record ${JSON.stringify(row.uuid)}, which is not a stored ${type} value. A transform returns stored forms (docs/MIGRATIONS.md); nothing converts its output.`,
+            "TRANSFORM_VALUE_INVALID"
+          );
+        }
+      }
+    }
+    // What a portable index keeps of a field goes with it, as in every other write.
+    for (const field of derivedTouched(kept, dirty)) {
+      applyDerived(next, field);
+      dirty.push(field.name);
+    }
+    return { save: next, dirty };
+  };
+  const matcher = parse(where);
+  /** `write`, which was worked out from `read`, as a rewrite of whatever the record is when it is written. */
+  const onRecordAsWritten = (read: JsonObject, write: Rewritten) => (stored: JsonObject): Rewritten =>
+    changedFields(read, stored).length === 1 ? write : matcher.match(stored) ? writeOf(stored) : null;
+
   for await (const page of pageByUuid(
     backend,
     op.model,
@@ -351,89 +416,33 @@ async function rewrite(
     options.ctx,
     options.after ?? null
   )) {
-    let written = 0;
-    // Every change is worked out before any is queued, so the page can be marked in flight (a write
-    // that persists whatever is queued) before its own writes are.
-    const writes: Array<{ remove: JsonObject } | { save: JsonObject; dirty: string[] }> = [];
     try {
-      for (const row of page.rows) {
-        // A transform gets its own copy: one that edits a nested value in place would otherwise edit
-        // `row` too, and the diff against it — what a store that writes only changed fields relies
-        // on — would find nothing to write.
-        const next = change(op.kind === "transform" ? withoutFields(structuredClone(row), kept) : row);
-        if (next === null) {
-          if (!removeOnNull) continue; // unchanged — skip, which is what makes a re-run free
-          if (op.kind === "transform" && op.phase === "expand") {
-            // Declared expand is a promise that nothing pre-existing is disturbed; deleting a record
-            // breaks it, and the gate that should have held it back was bypassed on that promise.
-            throw new Error(
-              `Transform "${op.transform}" on "${op.model}" is declared phase "expand" but deleted record ${JSON.stringify(row.uuid)}. A transform that deletes must be a contract.`
-            );
-          }
-          writes.push({ remove: row });
-          continue;
-        }
-        if (op.kind === "transform") {
-          // A record's identity is not the transform's to change: a new uuid would insert a duplicate
-          // that the keyset scan then reaches again, and a missing one a record with a fresh identity.
-          if (next.uuid === undefined) next.uuid = row.uuid!;
-          else if (next.uuid !== row.uuid) {
-            throw new Error(
-              `Transform "${op.transform}" on "${op.model}" changed a record's uuid (${JSON.stringify(row.uuid)} → ${JSON.stringify(next.uuid)}). A transform rewrites records in place; create new records in a separate step.`
-            );
-          }
-          // The library's own fields, which it wasn't shown.
-          for (const { name } of kept) if (name in row) next[name] = row[name]!;
-        }
-        // The fields that actually changed, by diff: a transform's declared list is a hint that may be
-        // incomplete, and a store that writes only dirty fields would drop whatever it left out.
-        const dirty = op.kind === "transform" ? changedFields(row, next) : [...declared];
-        // Nothing converts a transform's output, so a value outside its field's stored form would be
-        // the store's to interpret: MySQL rounds 31.1 into an INT column, Postgres refuses it, the
-        // in-memory store keeps it. Refused here instead, the same everywhere (as coerce() does).
-        if (op.kind === "transform") {
-          for (const field of dirty) {
-            const type = types.get(field);
-            if (type && !fitsStored(next[field], type)) {
-              throw new ObjectRepositoryError(
-                `Transform "${op.transform}" on "${op.model}" wrote ${JSON.stringify(next[field])} to ${type} field "${field}" of record ${JSON.stringify(row.uuid)}, which is not a stored ${type} value. A transform returns stored forms (docs/MIGRATIONS.md); nothing converts its output.`,
-                "TRANSFORM_VALUE_INVALID"
-              );
-            }
-          }
-        }
-        // What a portable index keeps of a field goes with it, as in every other write.
-        for (const field of derivedTouched(kept, dirty)) {
-          applyDerived(next, field);
-          dirty.push(field.name);
-        }
-        writes.push({ save: next, dirty });
-      }
+      // Every change is worked out before any is queued, so the page can be marked in flight (a write
+      // that persists whatever is queued) before its own writes are.
+      const writes = page.rows.map((row) => ({ row, write: writeOf(row) })).filter(({ write }) => write !== null);
       if (writes.length) {
         await options.holdLease?.();
         await options.beforePage?.(after, page.cursor);
-      }
-      for (const write of writes) {
-        if ("remove" in write) backend.remove(op.model, write.remove, options.ctx);
-        else backend.save(op.model, write.save, options.ctx, write.dirty);
-        written += 1;
+        for (const { row, write } of writes) {
+          if (isRewriting(backend)) backend.queueRewrite(op.model, String(row.uuid), onRecordAsWritten(row, write), options.ctx);
+          else if ("save" in write!) backend.save(op.model, write.save, options.ctx, write.dirty);
+          else backend.remove(op.model, row, options.ctx);
+        }
+        await flushPage(backend, options, page.cursor);
+        rows += writes.length;
+        report(options, op, rows);
+      } else {
+        // Nothing to write, but the pass is still working: move the resume point past the page and renew
+        // the lease, or a long run of pages that are already migrated lets it lapse and a second runner
+        // starts on what comes next.
+        await options.checkpoint?.(page.cursor);
+        await options.heartbeat?.();
       }
     } catch (error) {
       // A throw mid-page must not leave that page half-queued: the next persist anyone issues — the
       // lease release, or the application's own — would commit it, and the rerun would apply it again.
       backend.discardPending?.();
       throw error;
-    }
-    if (written > 0) {
-      await flushPage(backend, options, page.cursor);
-      rows += written;
-      report(options, op, rows);
-    } else {
-      // Nothing to write, but the pass is still working: move the resume point past the page and renew
-      // the lease, or a long run of pages that are already migrated lets it lapse and a second runner
-      // starts on what comes next.
-      await options.checkpoint?.(page.cursor);
-      await options.heartbeat?.();
     }
     after = page.cursor;
   }
@@ -595,7 +604,7 @@ function report(options: ExecuteOptions, op: MigrationOp, rows: number): void {
 function changedFields(before: Readonly<JsonObject>, after: JsonObject): string[] {
   const changed = ["uuid"];
   for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    if (key !== "uuid" && JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed.push(key);
+    if (key !== "uuid" && !sameValue(before[key], after[key])) changed.push(key);
   }
   return changed;
 }

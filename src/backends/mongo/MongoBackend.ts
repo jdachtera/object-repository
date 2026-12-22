@@ -9,6 +9,8 @@ import type {
   IndexSpec,
   MultiPatchingBackend,
   RawQueryable,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   PatchOp,
   PatchingBackend,
@@ -37,6 +39,7 @@ import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
+import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { conjuncts, scan, scanPage } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
@@ -91,6 +94,7 @@ export interface MongoFindOptions {
   skip?: number;
   limit?: number;
   projection?: Record<string, 0 | 1>;
+  session?: MongoSession;
 }
 export interface MongoCursor {
   toArray(): Promise<Record<string, unknown>[]>;
@@ -435,6 +439,27 @@ function appliedBefore(error: unknown): number | undefined {
 }
 
 /**
+ * A filter for `doc` that fails its write, and with it the rest of an ordered `bulkWrite`, once the document isn't
+ * as it was read: a conversion that can't succeed is the one way a filter raises an error (`CONVERSION_FAILURE`).
+ * One that only didn't match would go unnoticed, since a bulk write tells how many documents matched, not which.
+ * A document removed meanwhile matches nothing, and there is nothing to write to.
+ */
+function unlessChanged(doc: Record<string, unknown>): MongoFilter {
+  const changed = { $toInt: { $concat: ["changed since it was read: ", { $toString: "$_id" }] } };
+  return { _id: doc._id, $expr: { $cond: [{ $eq: ["$$ROOT", { $literal: doc }] }, true, changed] } };
+}
+const CONVERSION_FAILURE = 241;
+
+/** How many times in a row the write of one document may find it changed since it was read (`rewriteInPlace`). */
+const REWRITE_ATTEMPTS = 64;
+
+/** Two documents as the driver returns them, the same. */
+function sameDocument(a: unknown, b: unknown): boolean {
+  const text = (doc: unknown) => JSON.stringify(doc, (_key, value: unknown) => (typeof value === "bigint" ? `${value}n` : value));
+  return text(a) === text(b);
+}
+
+/**
  * A persist failed, and putting back what it had already written failed too, so the store may hold part
  * of it. `cause` is the write's error, `restoreError` the restore's.
  */
@@ -550,6 +575,7 @@ export class MongoBackend
     UpsertingBackend,
     AggregatingBackend,
     RawQueryable<MongoRawQuery>,
+    RewritingBackend,
     LeasingBackend
 {
   readonly capabilities = CAPABILITIES;
@@ -1348,6 +1374,11 @@ export class MongoBackend
     this.removeQueue.push({ model, record });
   }
 
+  /** Flushed ahead of the persist's other writes and apart from them (`flushRewrites`): a persist of both is two steps. */
+  queueRewrite(model: string, uuid: string, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
   /**
    * Pre-write uniqueness check (opt-in): catch same-batch duplicates in memory, then `find` a
    * pre-existing document colliding on any unique key (excluding the batch's own saved/removed ids).
@@ -1445,10 +1476,12 @@ export class MongoBackend
    * Flush the queued writes: one ordered `bulkWrite` per collection, after the models' indexes are built
    * (`ensure`). A persist is all or nothing (README "atomic writes"), so `orm.transaction`'s write-batching
    * holds on Mongo too: when one write fails — a duplicate key, most often — none of the persist's writes
-   * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise.
+   * stay, in every collection it touched. See `flush` for how, and what that does and doesn't promise. (A queued
+   * rewrite is written first, in a flush of its own: `flushRewrites`.)
    */
   async persist(_ctx: Context): Promise<PersistResult> {
-    let saved = this.saveQueue;
+    const { rewrites, saves } = splitRewrites(this.saveQueue);
+    let saved = saves;
     const removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
@@ -1459,7 +1492,8 @@ export class MongoBackend
       }
     }
 
-    await this.ensureAll([...saved, ...removed].map((change) => change.model));
+    await this.ensureAll([...rewrites, ...saved, ...removed].map((change) => change.model));
+    const rewritten = await this.flushRewrites(rewrites);
     if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(saved);
     for (const change of saved) this.refuseArrayKeys(change.model, change.record);
     if (this.uniquePreCheck) await this.precheckUnique(saved, removed);
@@ -1474,25 +1508,7 @@ export class MongoBackend
     for (const change of saved) {
       const id = String(change.record.uuid);
       const filter = keyFilter(id, this.identityFor(change.model));
-      // Without a `dirty` hint the record replaces the document, but for its `_id`: a field it doesn't hold
-      // is gone. With one (§12), $set/$unset only the fields that actually changed instead: `record` always
-      // carries the complete row regardless, but a field absent from `dirty` keeps the value the document
-      // has by now.
-      const fields = change.dirty
-        ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
-        : change.record;
-      const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
-      const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
-      const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
-      // The BSON date copy of each TTL field this write sets (or clears).
-      const whole = !change.dirty && !change.insert;
-      for (const copy of this.copies(change.model)) {
-        if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
-        const value = copyValue(copy, getPath(change.record, copy.path));
-        if (value === null) unset[copyShadow(copy)] = "";
-        else if (whole) setPath(stored, copyShadow(copy), value);
-        else stored[copyShadow(copy)] = value;
-      }
+      const { stored, unset, whole } = this.storedChange(change);
       if (whole) {
         push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
         continue;
@@ -1519,13 +1535,156 @@ export class MongoBackend
       throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
     }
 
+    this.announce({ saved, removed });
+    return { saved: [...rewritten.saved, ...saved], removed: [...rewritten.removed, ...removed] };
+  }
+
+  private announce({ saved, removed }: PersistResult): void {
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
     }
     for (const change of removed) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
-    return { saved, removed };
+  }
+
+  /**
+   * What a save sets and unsets in its document. Without a `dirty` hint the record replaces the document
+   * (`whole`), but for its `_id`: a field it doesn't hold is gone. With one (§12), only the fields that actually
+   * changed are written: `record` always carries the complete row regardless, but a field absent from `dirty`
+   * keeps the value the document has by now.
+   */
+  private storedChange(change: PersistedChange): { stored: Record<string, unknown>; unset: Record<string, string>; whole: boolean } {
+    const fields = change.dirty
+      ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
+      : change.record;
+    const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
+    const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
+    const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
+    // The BSON date copy of each TTL field this write sets (or clears).
+    const whole = !change.dirty && !change.insert;
+    for (const copy of this.copies(change.model)) {
+      if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
+      const value = copyValue(copy, getPath(change.record, copy.path));
+      if (value === null) unset[copyShadow(copy)] = "";
+      else if (whole) setPath(stored, copyShadow(copy), value);
+      else stored[copyShadow(copy)] = value;
+    }
+    return { stored, unset, whole };
+  }
+
+  /**
+   * Write a persist's rewrites (`RewritingBackend`), all or nothing for each model. Where the deployment runs
+   * transactions, one reads the documents and writes them: another client's write in between is a write conflict,
+   * on which the driver runs it again. Elsewhere each write is held to the document as it was read
+   * (`rewriteInPlace`).
+   */
+  private async flushRewrites(rewrites: readonly QueuedRewrite[]): Promise<Resolved> {
+    const done: Resolved = { saved: [], removed: [] };
+    for (const model of new Set(rewrites.map((queued) => queued.model))) {
+      const queued = rewrites.filter((one) => one.model === model);
+      let result: Resolved = { saved: [], removed: [] };
+      const session = await this.transactionSession();
+      try {
+        if (!session) result = await this.rewriteInPlace(model, queued);
+        else {
+          await session.withTransaction(async () => {
+            const { changes, ops } = await this.readRewrites(model, queued, (doc) => ({ _id: doc._id }), session);
+            result = changes;
+            if (ops.length) await this.db.collection(model).bulkWrite(ops, { session });
+          });
+        }
+      } catch (error) {
+        throw this.uniqueViolation(error, [model]) ?? error;
+      } finally {
+        await session?.endSession().catch(() => {});
+      }
+      this.announce(result);
+      done.saved.push(...result.saved);
+      done.removed.push(...result.removed);
+    }
+    return done;
+  }
+
+  /** The documents `rewrites` name, what the rewrites make of them, and the writes for that, each under `filter`. */
+  private async readRewrites(
+    model: string,
+    rewrites: readonly QueuedRewrite[],
+    filter: (doc: Record<string, unknown>, id: string) => MongoFilter,
+    session?: MongoSession
+  ): Promise<{ docs: Map<string, Record<string, unknown>>; changes: Resolved; ops: object[]; ids: string[] }> {
+    const [identity, natives] = [this.identityFor(model), this.natives(model)];
+    const docs = await this.readByKey(model, rewrites.map(({ record }) => String(record.uuid)), session);
+    const changes = resolveRewrites(rewrites, rewrites.map(({ record }) => {
+      const doc = docs.get(String(record.uuid));
+      return doc && fromStored(doc, model, identity, natives);
+    }));
+    for (const { record } of changes.saved) this.refuseArrayKeys(model, record);
+    const ops = changes.saved.map((change): object => {
+      const id = String(change.record.uuid);
+      const doc = docs.get(id)!;
+      const { stored, unset, whole } = this.storedChange(change);
+      if (whole) return { replaceOne: { filter: filter(doc, id), replacement: stored } };
+      // (`_id` as it is: Mongo refuses an empty `$set`.)
+      return { updateOne: { filter: filter(doc, id), update: { $set: { ...stored, _id: doc._id }, ...(Object.keys(unset).length ? { $unset: unset } : {}) } } };
+    });
+    const ids = [...changes.saved, ...changes.removed].map((change) => String(change.record.uuid));
+    for (const id of ids.slice(ops.length)) ops.push({ deleteOne: { filter: filter(docs.get(id)!, id) } });
+    return { docs, changes, ops, ids };
+  }
+
+  /**
+   * Rewrite documents without a transaction: a bulk write in which each write fails once its document isn't as it
+   * was read (`unlessChanged`), and which stops there. What came before it has landed; that document and the ones
+   * after it are read again and written with what their rewrites make of them now. When a write fails for a reason
+   * of its own, what had landed is put back, as in `flush` and with the same limits.
+   */
+  private async rewriteInPlace(model: string, rewrites: readonly QueuedRewrite[]): Promise<Resolved> {
+    const landed: Resolved = { saved: [], removed: [] };
+    const before = new Map<string, Record<string, unknown>>();
+    // A document read back exactly as its write had it isn't equal to itself: its fields come from the driver in
+    // another order than they are stored in (numeric names, set one by one). It is written by its key alone.
+    const untold = new Set<string>();
+    let missed: { id: string; doc: unknown } | undefined;
+    let gone = false;
+    for (let left = rewrites, attempt = 1; ; attempt++) {
+      const { docs, changes, ops, ids } = await this.readRewrites(model, left, (doc, id) => {
+        if (missed?.id === id && sameDocument(missed.doc, doc)) untold.add(id);
+        return untold.has(id) ? { _id: doc._id } : unlessChanged(doc);
+      });
+      let failure: unknown;
+      try {
+        const result = ops.length ? ((await this.db.collection(model).bulkWrite(ops)) as { matchedCount?: number } | null | undefined) : null;
+        gone ||= Number(result?.matchedCount ?? changes.saved.length) < changes.saved.length;
+      } catch (error) {
+        failure = error ?? new Error("bulkWrite failed");
+        gone = true; // or may be: a failed bulk write tells no count to go by
+      }
+      const applied = failure === undefined ? ids.length : (appliedBefore(failure) ?? ids.length);
+      for (const id of ids.slice(0, applied)) before.set(id, docs.get(id)!);
+      landed.saved.push(...changes.saved.slice(0, applied));
+      landed.removed.push(...changes.removed.slice(0, Math.max(0, applied - changes.saved.length)));
+      if (failure === undefined) {
+        // A document removed between its read and its write matched nothing, and wasn't saved.
+        const there = gone ? await this.readByKey(model, landed.saved.map((change) => String(change.record.uuid))) : null;
+        return there ? { ...landed, saved: landed.saved.filter((change) => there.has(String(change.record.uuid))) } : landed;
+      }
+      if (applied > 0) attempt = 0;
+      const id = ids[applied];
+      const changed = (failure as { code?: unknown }).code === CONVERSION_FAILURE && id !== undefined;
+      if (!changed || attempt === REWRITE_ATTEMPTS) {
+        try {
+          await this.restore([[model, [...before.keys()]]], new Map([[model, before]]));
+        } catch (restoreError) {
+          throw new MongoRestoreError(failure, restoreError);
+        }
+        if (changed) throw new Error(`"${model}" ${id}: the document changed before each of ${REWRITE_ATTEMPTS} attempts to rewrite it.`);
+        throw failure;
+      }
+      missed = { id, doc: docs.get(id) };
+      const open = new Set(ids.slice(applied));
+      left = left.filter(({ record }) => open.has(String(record.uuid)));
+    }
   }
 
   /**
@@ -1667,12 +1826,12 @@ export class MongoBackend
   }
 
   /** The stored documents of `ids` in `model`, by id. */
-  private async readByKey(model: string, ids: Iterable<string>): Promise<Map<string, Record<string, unknown>>> {
+  private async readByKey(model: string, ids: Iterable<string>, session?: MongoSession): Promise<Map<string, Record<string, unknown>>> {
     const identity = this.identityFor(model);
     const keys = [...ids].map((id) => identity.encode(id));
     const found = new Map<string, Record<string, unknown>>();
     for (let i = 0; i < keys.length; i += KEY_CHUNK) {
-      const docs = await this.db.collection(model).find({ [identity.field]: { $in: keys.slice(i, i + KEY_CHUNK) } }).toArray();
+      const docs = await this.db.collection(model).find({ [identity.field]: { $in: keys.slice(i, i + KEY_CHUNK) } }, session && { session }).toArray();
       for (const doc of docs) found.set(identity.decode(doc[identity.field]), doc);
     }
     return found;

@@ -627,6 +627,31 @@ export function isMultiPatching(backend: object): backend is MultiPatchingBacken
   return typeof (backend as Partial<MultiPatchingBackend>).patchMany === "function";
 }
 
+/** What a rewrite makes of a stored record: the record to store (`dirty` as `Backend.save` takes it), its removal, or `null` to leave it. */
+export type Rewritten = { save: JsonObject; dirty?: readonly string[] } | { remove: true } | null;
+
+/**
+ * Optional capability: queue a write computed from the record as it stands when it is written. The migration
+ * runner writes its record passes with it, so the application can go on writing beside one: saved instead, a
+ * record would come back after its removal, and take fields back to what they were when the pass read them.
+ */
+export interface RewritingBackend {
+  /**
+   * Queue a rewrite of `uuid` for the next `persist()`, which hands `change` the stored record and writes what it
+   * returns, with no write of another client's in between: the two are one step for every record. A record that
+   * is gone by then stays gone, and `change` isn't called. `change` is synchronous, computes from its argument
+   * alone, and is called again where the store has to start over. The rewrites of a persist are written in the order
+   * they were queued, before its saves, and count towards its result and its events like those; `discardPending`,
+   * `takePending` and `restorePending` cover them. Queue no other write of the same record beside one.
+   */
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, ctx: Context): void;
+}
+
+/** Narrow a backend to the rewriting interface. */
+export function isRewriting(backend: object): backend is RewritingBackend {
+  return typeof (backend as Partial<RewritingBackend>).queueRewrite === "function";
+}
+
 /**
  * Optional capability: an atomic insert-or-update by a key filter (Mongo `updateOne` with
  * `upsert: true`). `set` applies on both insert and update; `setOnInsert` only on insert. A store

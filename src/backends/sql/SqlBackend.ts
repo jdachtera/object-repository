@@ -30,6 +30,8 @@ import type {
   PatchingBackend,
   MultiPatchingBackend,
   RawQueryable,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   TransactionalBackend,
   TextSearchingBackend,
@@ -49,7 +51,8 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { applyPatch } from "../../repository/patch.ts";
+import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf } from "./compile.ts";
 import {
   encodeValue,
@@ -217,6 +220,7 @@ export class SqlBackend
     LeasingBackend,
     PatchingBackend,
     MultiPatchingBackend,
+    RewritingBackend,
     TextSearchingBackend,
     VectorSearchingBackend
 {
@@ -1522,9 +1526,14 @@ export class SqlBackend
     this.removeQueue.push({ model, record });
   }
 
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
-    let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    const { rewrites, saves } = splitRewrites(this.saveQueue);
+    let saved = saves;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
 
@@ -1542,27 +1551,46 @@ export class SqlBackend
     saved = collapseSaves(saved.filter((change) => !change.insert));
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...rewrites, ...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
 
     // An "ignore" insert another writer's row beat is known only from its statement's result, which a
     // batch-only driver (D1) hands back once the batch has run.
     const lost = new Set<PersistedChange>();
     const settled: Array<Promise<unknown>> = [];
+    let rewritten: Resolved = { saved: [], removed: [] };
     const writes = async (exec: SqlExecutor) => {
       inserts = await this.writeInserts(exec, inserts, lost, settled);
+      if (rewrites.length) {
+        rewritten = await this.applyRewrites(exec, rewrites, rewritten);
+        await this.writeChanges(exec, rewritten.saved, rewritten.removed, true);
+      }
       await this.writeChanges(exec, saved, removed);
     };
-    try {
+    const write = async () => {
       if (this.exec.transaction) await this.exec.transaction(writes);
       else await writes(this.exec);
       await Promise.all(settled);
+    };
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await write();
+          break;
+        } catch (error) {
+          // A batch taken back because a row it rewrites was written since it was read (`holdAsRead`) is made again.
+          if (!rewrites.length || inserts.length || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
+          if (attempt === PATCH_ATTEMPTS) throw provisionError(`a row of "${rewrites[0]!.model}" changed before each of ${PATCH_ATTEMPTS} attempts to rewrite it`, error);
+          rewritten = { saved: [], removed: [] };
+        }
+      }
     } catch (error) {
       throw this.uniqueViolation(error) ?? (await this.blobLayoutFailure(error, [...saved, ...inserts].map((c) => c.model))) ?? error;
     }
     inserts = inserts.filter((change) => !lost.has(change));
     // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
     const written = new Set<PersistedChange>([...inserts, ...saved]);
-    saved = queued.filter((change) => written.has(change)).concat(saved.filter((change) => !queued.includes(change)));
+    saved = [...rewritten.saved, ...queued.filter((change) => written.has(change)), ...saved.filter((change) => !queued.includes(change))];
+    removed = [...rewritten.removed, ...removed];
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -1571,6 +1599,60 @@ export class SqlBackend
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "removed" });
     }
     return { saved, removed };
+  }
+
+  /**
+   * The saves and removals a persist's rewrites come to, from the rows as they stand once locked (`lockMany`, on
+   * the write's own transaction). `earlier`: what an attempt before this one wrote. A resilient executor starts a
+   * transaction over whose commit it had no answer to, and a row that is as that attempt left it had its rewrite.
+   *
+   * Without an interactive transaction (D1) the rows are read outside the batch that writes them, which fails if
+   * one of those it writes has changed by then.
+   */
+  private async applyRewrites(exec: SqlExecutor, rewrites: QueuedRewrite[], earlier: Resolved): Promise<Resolved> {
+    const key = (model: string, uuid: unknown) => `${model}\u0000${String(uuid)}`;
+    const stored = new Map<string, JsonObject>();
+    const read: Array<[model: string, rows: Record<string, unknown>[]]> = [];
+    for (const [model, changes] of groupByModel(rewrites)) {
+      for (const chunk of chunked(changes, this.rowsPer(1))) {
+        const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk.map(({ record }) => String(record.uuid)));
+        for (const row of rows) stored.set(key(model, row.uuid), this.decodeRow(model, row));
+        read.push([model, rows]);
+      }
+    }
+    const landed = new Map(earlier.saved.map((change) => [key(change.model, change.record.uuid), change]));
+    const result = resolveRewrites(
+      rewrites.map((queued) => {
+        const done = landed.get(key(queued.model, queued.record.uuid));
+        if (!done) return queued;
+        return { ...queued, rewrite: (row) => (sameRecord(row, done.record) ? { save: done.record, dirty: done.dirty } : queued.rewrite(row)) };
+      }),
+      rewrites.map(({ model, record }) => stored.get(key(model, record.uuid)))
+    );
+    if (exec.batchOnly) {
+      const written = new Set([...result.saved, ...result.removed].map((change) => key(change.model, change.record.uuid)));
+      for (const [model, rows] of read) this.holdAsRead(exec, model, rows.filter((row) => written.has(key(model, row.uuid))));
+    }
+    return result;
+  }
+
+  /**
+   * Have a batch (D1) fail unless each of `rows` still is as it was read: `json()` refuses a text that isn't JSON,
+   * and with one statement's error the whole batch is taken back.
+   */
+  private holdAsRead(exec: SqlExecutor, model: string, rows: Record<string, unknown>[]): void {
+    for (const chunk of chunked(rows, this.rowsPer(Object.keys(rows[0] ?? {}).length))) {
+      const params: unknown[] = [];
+      const asRead = chunk.map(({ uuid, ...row }) => {
+        // An integer past 2^53 is rounded on its way from D1, so the row can't be told by it.
+        const told = Object.entries(row).filter(([, value]) => !Number.isInteger(value) || Number.isSafeInteger(value));
+        params.push(uuid, ...told.map(([, value]) => value));
+        const columns = told.map(([name]) => this.dialect.column(name)).join(", ");
+        return `EXISTS (SELECT 1 FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} = ? AND (${columns}) IS (${told.map(() => "?").join(", ")}))`;
+      });
+      const sql = `SELECT json(CASE WHEN ${asRead.join(" AND ")} THEN 'true' ELSE 'a row changed since it was read' END)`;
+      exec.queue!(sql, params).catch(() => {}); // the batch's failure is the persist's
+    }
   }
 
   /** Patch one record (see `patchMany`). A uuid that names no record patches nothing. */
@@ -1816,8 +1898,8 @@ export class SqlBackend
     return kept;
   }
 
-  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
-  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
+  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). `locked`: the rows saved are there, and locked by it. */
+  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[], locked = false): Promise<void> {
     {
       // Opt-in: raise a friendly UniqueConstraintError before any write, on the same executor (so it
       // sees the tx's own uncommitted rows and rolls back cleanly on a throw). The DB unique index
@@ -1832,7 +1914,8 @@ export class SqlBackend
         for (const { updateColumns, items } of this.bucketByDirtyColumns(model, changes)) {
           for (const chunk of chunked(items, this.rowsPer(columns.length))) {
             if (this.dialect.name === "mysql") {
-              await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
+              if (locked) await this.updateMySqlRun(exec, model, columns, updateColumns, chunk);
+              else await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
             }
             const params = chunk.flatMap((c) => this.encodeRow(model, c.record));
@@ -2930,6 +3013,11 @@ const ARITHMETIC_COLUMNS = new Set(["text", "integer", "float", "date", "boolean
 
 /** How many times a compare-and-set patch of one row is tried (`patchByCompareAndSet`). */
 const PATCH_ATTEMPTS = 64;
+
+/** Whether two records hold the same values, a null one being an absent one: a column can't tell them apart. */
+function sameRecord(a: JsonObject, b: JsonObject): boolean {
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].every((name) => sameValue(a[name] ?? null, b[name] ?? null));
+}
 
 /** Two encoded column values the same (a JSON column compares as its text). */
 function sameEncoded(a: unknown, b: unknown): boolean {

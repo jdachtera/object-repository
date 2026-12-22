@@ -387,3 +387,37 @@ export async function readBack(backend: Backend, final: FieldSpec[]): Promise<Js
  */
 export const exceeds15Digits = (rows: JsonObject[]): boolean =>
   rows.some((row) => Object.values(row).some((value) => typeof value === "number" && Number(value.toPrecision(15)) !== value));
+
+/**
+ * Run `action` right after the migration has read each page of `model`'s records and before it can write what it
+ * made of them: what another process does meanwhile. Inside a transaction too.
+ */
+export function onEachPage(backend: Backend, model: string, action: (page: JsonObject[]) => Promise<void>): void {
+  const watch = (store: Backend) => {
+    const query = store.query.bind(store);
+    store.query = async (plan, ctx) => {
+      const page = await query(plan, ctx);
+      if (plan.model === model && plan.order[0]?.property === "uuid" && plan.paging.end !== undefined && page.length) await action(page);
+      return page;
+    };
+    const transactional = store as Partial<{ transaction(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown> }>;
+    const transaction = transactional.transaction?.bind(store);
+    if (transaction) transactional.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx)), ctx);
+    return store;
+  };
+  watch(backend);
+}
+
+/** `onEachPage`, on one page only. */
+export function betweenReadAndWrite(
+  backend: Backend,
+  model: string,
+  action: (page: JsonObject[]) => Promise<void>,
+  onPage = 1
+): { fired: () => boolean } {
+  let pages = 0;
+  onEachPage(backend, model, async (page) => {
+    if (++pages === onPage) await action(page);
+  });
+  return { fired: () => pages >= onPage };
+}

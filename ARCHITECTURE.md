@@ -280,7 +280,8 @@ Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
 
 **A migration is a list of classified, serializable operations, not DDL.** As in §11, one reference
 executor written against `query`/`save`/`persist` defines what each operation means on every store
-(`src/migrations/execute.ts`). A backend implementing `MigrationLoweringBackend` may realize an
+(`src/migrations/execute.ts`). Where the backend has `queueRewrite`, as every built-in one does, a record is
+written from what the store holds at that moment, so the application can go on writing meanwhile. A backend implementing `MigrationLoweringBackend` may realize an
 operation natively: SQL turns a rename into `ALTER TABLE … RENAME COLUMN` instead of rewriting every
 row. A backend changes a migration's cost, never its effect on the record set;
 `src/migrations/conformance.test.ts` holds every backend to the in-memory reference's records.
