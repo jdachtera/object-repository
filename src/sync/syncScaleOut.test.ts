@@ -263,5 +263,35 @@ describe("sync hubs in several processes, on live servers", () => {
         await engine.end();
       }
     }, 60_000);
+
+    it(`compare and set: a push another process beats to the record many times over is still merged in [${name}]`, async (context) => {
+      const engine = await setup();
+      if (!engine) return context.skip();
+      try {
+        const v = (n: number, node: string): string => `${String(n).padStart(15, "0")}:000000:${node}`;
+        const put = (value: string, version: string, base: string | null): SyncChange => ({ model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", [value]: "1" }, version, base });
+        const options: BackendSyncTargetOptions = {
+          changelogModel: "scale_changes",
+          compareAndSet: true,
+          merge: ({ ours, theirs }) => ({ ...theirs.record, ...ours.record }) as JsonObject
+        };
+        const fast = new BackendSyncTarget(engine.open(), options);
+        // Whenever the slow hub is about to commit, the fast one has just stored another edit of the record.
+        let races = 0;
+        const slow = new BackendSyncTarget(engine.open(), {
+          ...options,
+          beforeCommit: async () => {
+            if (races < 12) await fast.push([put(`fast${++races}`, v(2, `f${races}`), v(1, "s"))], ctx);
+          }
+        });
+        await fast.push([put("first", v(1, "s"), null)], ctx);
+        const answer = await slow.push([put("slow", v(2, "slow"), v(1, "s"))], ctx);
+        expect([races, answer.merged?.length, answer.rejected]).toEqual([12, 1, undefined]);
+        const [last] = await fast.history("Note", "n1", { limit: 1 });
+        expect(Object.keys(last!.record!).filter((name) => /^(slow|fast)/.test(name))).toHaveLength(13); // none lost
+      } finally {
+        await engine.end();
+      }
+    }, 60_000);
   }
 });

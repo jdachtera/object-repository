@@ -41,6 +41,14 @@ export interface SyncTarget<_T = JsonObject> {
   latest?(model: string, uuid: Uuid, ctx: Context): Promise<SyncChange | null>;
 
   /**
+   * The changes these records stand at, in the order they were stored: the latest of each (the highest
+   * version), and for a record synced field by field every change the target still has of it. There the latest
+   * may hold values others have changed since, and what the record comes to is all of them merged. Optional: a
+   * `SyncTargetAdapter` with an access policy judges a record by it, and by `latest()` where it is missing.
+   */
+  standing?(records: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, ctx: Context): Promise<SyncChange[]>;
+
+  /**
    * Be told when the target has changes a `pull` would return, so a client reconciles on demand
    * instead of polling (`SyncBackend.watch`). Optional. `listener` gets the accepted changes when the
    * target knows them (an in-process target) and an empty list when it doesn't (a remote one: the
@@ -73,6 +81,13 @@ export interface SyncPullOptions {
    * removed, and a target that no longer has all of those removals answers `reset`.
    */
   holds?: SyncCursor;
+  /**
+   * Answer a field-level change with what its record comes to by all the target has of it (`standing`), rather
+   * than as it was pushed; a change that a later one on this pull's way follows may be left out. A
+   * `SyncTargetAdapter` with a read rule asks for it, since the rule judges the record. A target that doesn't
+   * know it answers the changes as they are.
+   */
+  merged?: boolean;
 }
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */
@@ -153,7 +168,8 @@ export interface SyncRejection {
   uuid: Uuid;
   /**
    * Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, `STALE_BASE` (the record moved on past the
-   * change's `base`, and the server could not merge the two; `current` is what it stands at now), or
+   * change's `base`, and the server could not merge the two; `current` is what it stands at now),
+   * `UNIQUE_CONSTRAINT` (it doesn't fit a unique key of a table the server keeps from the log), or
    * `NOT_APPLIED` (another change of an all-or-nothing push was refused).
    */
   code: string;

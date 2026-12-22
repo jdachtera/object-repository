@@ -1,4 +1,5 @@
 import type { Context } from "../core/types.ts";
+import { byRecord, recordKey, standingChange } from "./merge.ts";
 import { notifyAll } from "./notify.ts";
 import type {
   SyncChange,
@@ -23,7 +24,18 @@ export class InMemorySyncTarget implements SyncTarget {
     const from = cursor ? Number(cursor) : 0;
     const limit = options?.limit;
     const to = limit !== undefined && limit > 0 ? Math.min(this.log.length, from + limit) : this.log.length;
-    return { changes: this.log.slice(from, to), cursor: String(to), ...(to < this.log.length ? { hasMore: true } : {}) };
+    const changes = options?.merged ? this.merged(from, to) : this.log.slice(from, to);
+    return { changes, cursor: String(to), ...(to < this.log.length ? { hasMore: true } : {}) };
+  }
+
+  /** The log's changes from `from` to `to`, the last field-level one of each record as the record stands (`SyncPullOptions.merged`). */
+  private merged(from: number, to: number): SyncChange[] {
+    const logged = byRecord(this.log);
+    const last = new Map(this.log.filter((change) => change.fieldVersions).map((change) => [recordKey(change), change]));
+    return this.log.slice(from, to).flatMap((change) => {
+      if (!change.fieldVersions) return [change];
+      return last.get(recordKey(change)) === change ? [standingChange(logged.get(recordKey(change))!)!] : [];
+    });
   }
 
   async push(changes: SyncChange[], _ctx: Context): Promise<SyncPushResult> {
@@ -55,6 +67,11 @@ export class InMemorySyncTarget implements SyncTarget {
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
     return this.latestChange(model, uuid) ?? null;
+  }
+
+  async standing(records: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, _ctx: Context): Promise<SyncChange[]> {
+    const named = new Set(records.map(recordKey));
+    return this.log.filter((change) => named.has(recordKey(change)));
   }
 
   /** The most recent logged change for a record, if any. */

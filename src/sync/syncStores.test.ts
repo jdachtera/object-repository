@@ -10,10 +10,11 @@ import { describe, expect, it } from "vitest";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
-import type { Backend } from "../core/Backend.js";
+import type { Backend, SchemaAwareBackend } from "../core/Backend.js";
+import type { SyncChange, SyncPullResult } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
-import { BackendSyncTarget } from "./BackendSyncTarget.js";
+import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
 import { MODES, open, serve, settle } from "./replicas.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -74,6 +75,87 @@ onEveryEngine(engines, "the server's log forgets removals, and tells who missed 
     resets: [await reset(null), await reset(null, ""), await reset("3"), await reset(null, "3"), await reset(cursor), await reset((await target.pull(null, ctx)).cursor)]
   };
 });
+
+onEveryEngine(engines, "the server's log tells what a record synced field by field stands at", async (store) => {
+  const target = new BackendSyncTarget(store, { changelogModel: "sb_changes" });
+  const v = (n: number) => `${String(n).padStart(15, "0")}:000000:A`;
+  const put = (uuid: string, record: JsonObject, versions: Record<string, number>) => {
+    const fieldVersions = Object.fromEntries(Object.entries(versions).map(([field, n]) => [field, v(n)]));
+    return target.push([{ model, uuid, kind: "saved", version: v(Math.max(...Object.values(versions))), record: { uuid, ...record }, fieldVersions }], ctx);
+  };
+  await put("n1", { title: "t1", body: "b1" }, { title: 1, body: 1 });
+  await put("n2", { title: "t1" }, { title: 1 });
+  await put("n1", { title: "t6", body: "b1" }, { title: 6, body: 1 });
+  await target.push([{ model, uuid: "n3", kind: "saved", version: v(3), record: { uuid: "n3", title: "whole" } }], ctx);
+  await target.push([{ model, uuid: "n2", kind: "removed", version: v(4), record: { uuid: "n2", _deleted: true, _version: v(4) } }], ctx);
+  await put("n1", { title: "t1", body: "b5" }, { title: 1, body: 5 }); // made before, stored after
+  const shown = (changes: readonly SyncChange[]) => changes.map(({ uuid, kind, version, record, fieldVersions }) => [uuid, kind, version, record?.title ?? null, record?.body ?? null, fieldVersions ?? null]);
+  const pages: unknown[] = [];
+  for (let cursor: string | null = null; ; ) {
+    const page: SyncPullResult = await target.pull(cursor, ctx, { limit: 2, merged: true });
+    pages.push(shown(page.changes));
+    cursor = page.cursor;
+    if (!page.hasMore) break;
+  }
+  // Its three changes come as one, where the last of them does.
+  const n1 = ["n1", "saved", v(6), "t6", "b5", { title: v(6), body: v(5) }];
+  expect((pages.flat() as unknown[][]).filter(([uuid]) => uuid === "n1")).toEqual([n1]);
+  return {
+    standing: shown(await target.standing(["n1", "n2", "n3", "n4"].map((uuid) => ({ model, uuid })), ctx)).sort(),
+    pages,
+    whole: shown((await target.pull(null, ctx, { merged: true })).changes),
+    asPushed: shown((await target.pull(null, ctx)).changes)
+  };
+});
+
+/** A server that keeps a table of the current records beside its log, in which a title is unique. */
+async function withHeads(store: Backend) {
+  const heads = "sb_head";
+  await (store as Partial<SchemaAwareBackend>).registerModel?.(heads, [{ name: "title", fields: [{ path: "title" }], unique: true }], [{ name: "title", type: "text" }]);
+  const options: BackendSyncTargetOptions = {
+    changelogModel: "sb_changes",
+    beforeCommit: (accepted) => {
+      for (const change of accepted) {
+        if (change.kind === "removed") store.remove(heads, { uuid: change.uuid }, ctx);
+        else store.save(heads, { uuid: change.uuid, title: change.record!.title! }, ctx);
+      }
+    }
+  };
+  const titles = async () => (await store.query({ ...plan(heads), order: [{ property: "uuid", descending: false }] }, ctx)).map((row) => [row.uuid, row.title]);
+  return { options, titles };
+}
+
+for (const mode of MODES) {
+  onEveryEngine(engines, `a record that doesn't fit a unique key of the server's own table is refused, and the rest of the push stored [${mode}]`, async (store) => {
+    const { options, titles } = await withHeads(store);
+    const { remote } = serve(mode, { store, model, target: options });
+    const [a, b] = [open(remote, "A", mode, { model }), open(remote, "B", mode, { model })];
+    await a.notes.create({ uuid: "n1", title: "one" });
+    await a.notes.create({ uuid: "n2", title: "two" });
+    await settle([a, b], 1);
+    for (const [uuid, title] of [["n3", "one"], ["n4", "four"], ["n5", "five"]]) await b.notes.create({ uuid, title });
+    await b.edit("n2", { title: "one", body: "not without the title" });
+    await b.edit("n1", { body: "one more" });
+    await b.sync();
+    const outbox = await b.outbox();
+    await settle([a, b]);
+    expect(await b.rows()).toEqual(await a.rows());
+    return { heard: b.heard.sort(), outbox, rows: await a.rows(), titles: await titles() };
+  });
+}
+
+onEveryEngine(engines, "a push whose changes hand a unique value on is stored whole, whichever comes first", async (store) => {
+  const { options, titles } = await withHeads(store);
+  const target = new BackendSyncTarget(store, options);
+  const put = (uuid: string, title: string, at: number) => ({ model, uuid, kind: "saved" as const, version: `${String(at).padStart(15, "0")}:000000:A`, record: { uuid, title } });
+  await target.push([put("n1", "one", 1), put("n2", "two", 1)], ctx);
+  const answer = await target.push([put("n3", "two", 2), put("n2", "one", 2), put("n1", "uno", 2)], ctx);
+  const refused = await target.push([put("n1", "two", 3)], ctx);
+  // One that is all or nothing isn't taken apart: it fails as before, and stores nothing.
+  const whole = new BackendSyncTarget(store, { ...options, atomic: () => true });
+  const failed = await whole.push([put("n4", "four", 4), put("n5", "two", 4)], ctx).then(() => "stored", (error: Error) => error.name);
+  return { answer: { ...answer, acknowledged: answer.acknowledged.sort() }, refused, failed, titles: await titles() };
+}, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
 
 describe("two server processes over one SQLite file", () => {
   it("each pulls what the other took, asked the same again and again", async () => {

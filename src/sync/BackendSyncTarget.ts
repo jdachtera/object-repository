@@ -20,6 +20,7 @@ import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcMadeAt, hlcPast } from "./hlc.ts";
+import { byRecord, recordKey, standingChange } from "./merge.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
 export interface SyncMergeInput {
@@ -68,7 +69,9 @@ export interface BackendSyncTargetOptions {
   /**
    * Called with the changes a push takes, before they are stored. Writes it queues on the same backend
    * go out in the same commit as the log, so a table kept from the log (the current records, one row
-   * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued.
+   * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued. Where a
+   * write of its own violates a unique key of the application's, the push is taken apart instead: the hook is called
+   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`).
    * A hook that throws after an `await` drops whatever is queued on the backend by then, as a commit that
    * fails does: on a server that writes through the same backend object elsewhere, check before the first
    * `await` or before the first write, or give the target a backend object of its own.
@@ -99,8 +102,13 @@ export interface SyncStampInput {
   ctx: Context;
 }
 
-/** How often a push is tried again when another process took a record's next version first. */
-const MAX_TRIES = 8;
+/**
+ * How long a push is tried again when another process took a record's next version first, and how often at
+ * least. Each such loss is another push stored, so on a record many write at once any count can be reached
+ * by a push that is merely unlucky.
+ */
+const TRY_MS = 10_000;
+const MIN_TRIES = 8;
 
 /** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`): the highest ones. */
 const MAX_GAPS = 1_000;
@@ -276,9 +284,11 @@ export class BackendSyncTarget implements SyncTarget {
     // nothing doesn't know of starting over.)
     const before = cursor ? at : options?.holds === undefined ? null : readCursor(options.holds);
     const reset = before && forgotten > Math.max(before.seq, before.forgotten) ? { reset: true } : {};
+    const answered = async (rows: ChangeRow[], hasMore: boolean, next: Cursor): Promise<SyncChange[]> =>
+      options?.merged ? this.mergedPage(rows, hasMore ? next.seq : null, inScope) : rows.map(toChange);
     if (!at.first) {
       const { rows, hasMore, next } = await this.page(at, limit, inScope, ctx);
-      return { changes: rows.map(toChange), cursor: writeCursor(next), ...(hasMore ? { hasMore } : {}), ...reset };
+      return { changes: await answered(rows, hasMore, next), cursor: writeCursor(next), ...(hasMore ? { hasMore } : {}), ...reset };
     }
     const current: ChangeRow[] = [];
     let span = limit ?? SPAN;
@@ -287,9 +297,9 @@ export class BackendSyncTarget implements SyncTarget {
       const { rows, hasMore, next } = await this.currentIn(at, span, room, inScope, ctx);
       current.push(...rows);
       at = next;
-      if (!hasMore) return { changes: current.map(toChange), cursor: writeCursor({ ...at, first: false }), ...reset };
+      if (!hasMore) return { changes: await answered(current, hasMore, at), cursor: writeCursor({ ...at, first: false }), ...reset };
       if (limit !== undefined && (current.length >= limit || spans === MAX_SPANS)) {
-        return { changes: current.map(toChange), cursor: writeCursor(at), hasMore, ...reset };
+        return { changes: await answered(current, hasMore, at), cursor: writeCursor(at), hasMore, ...reset };
       }
       if (rows.length < span / 2) span = Math.min(span * 4, Math.max(span, MAX_SPAN));
     }
@@ -370,6 +380,46 @@ export class BackendSyncTarget implements SyncTarget {
     return { top, numbers: numbers.map(Number), settled };
   }
 
+  /**
+   * A page's changes, the last field-level one of each record as the record stands by all the log has of it
+   * (`SyncPullOptions.merged`). One that another past the page's end (`end`, where more follows) comes after is left
+   * to that one: a first pull would otherwise read a record's whole history again with each page that has some of it.
+   */
+  private async mergedPage(rows: readonly ChangeRow[], end: number | null, inScope: Scope): Promise<SyncChange[]> {
+    const changes = rows.map(toChange);
+    const last = new Map<string, SyncChange>();
+    for (const change of changes) if (change.fieldVersions) last.set(recordKey(change), change);
+    if (last.size && end !== null) {
+      const log = this.changes as unknown as Repository<{ srcUuid: ReturnType<typeof text> }>;
+      for (const [model, named] of batches([...last.values()], inScope)) {
+        const later = await log.all().filter(and(named, gt("seq", end), neq("fieldVersions", NO_VERSIONS))).groupBy("srcUuid", (a) => ({ changes: a.count() }));
+        for (const { key } of later) last.delete(recordKey({ model, uuid: String(key) }));
+      }
+    }
+    const logged = byRecord((await this.rowsOf([...last.values()])).map(toChange));
+    return changes.flatMap((change) => {
+      if (!change.fieldVersions) return [change];
+      const standing = last.get(recordKey(change)) === change ? standingChange(logged.get(recordKey(change)) ?? []) : null;
+      return standing ? [standing] : [];
+    });
+  }
+
+  async standing(records: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, _ctx: Context): Promise<SyncChange[]> {
+    await this.ensureReady();
+    const whole: SyncChange[] = [];
+    const byField: SyncChange[] = [];
+    // A removal counts as one too: an edit that beats it brings back what the record was before it.
+    for (const row of (await this.latestRows(records)).values()) (row.fieldVersions || row.kind === "removed" ? byField : whole).push(toChange(row));
+    return [...whole, ...(await this.rowsOf(byField)).map(toChange)];
+  }
+
+  /** All the log has of the records `changes` name, in its order. */
+  private async rowsOf(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>): Promise<ChangeRow[]> {
+    const rows: ChangeRow[] = [];
+    for (const [, named] of batches(changes, null)) rows.push(...((await this.changes.all().filter(named).list()) as unknown as ChangeRow[]));
+    return rows.sort((a, b) => a.seq - b.seq);
+  }
+
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
     await this.ensureReady();
     const row = (await this.latestRows([{ model, uuid } as SyncChange])).get(`${model}\u0000${uuid}`);
@@ -378,7 +428,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
-    return this.alone(() => this.applyPushTrying(changes, ctx));
+    return this.alone(() => this.applyPushFitting(changes, ctx));
   }
 
   /** Run `fn` while no push of this process, and nothing else that runs here, goes on. */
@@ -389,15 +439,60 @@ export class BackendSyncTarget implements SyncTarget {
     return run;
   }
 
+  /**
+   * A push whose writes (`beforeCommit`) don't fit a unique key of the application's: what fits is stored, in as many
+   * commits as it takes, and a change that doesn't is refused, as one the model or the policy refuses. Failing the
+   * whole push instead would leave its client pushing the same changes for good.
+   */
+  private async applyPushFitting(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
+    const answers: SyncPushResult[] = [];
+    let refused: Array<{ change: SyncChange; fields: readonly string[] }> = [];
+    const take = async (part: SyncChange[]): Promise<void> => {
+      try {
+        answers.push(await this.applyPushTrying(part, ctx));
+      } catch (error) {
+        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic?.(ctx)) throw error;
+        if (part.length === 1) return void refused.push({ change: part[0]!, fields: error.fields });
+        const half = part.length >> 1;
+        await take(part.slice(0, half));
+        await take(part.slice(half));
+      }
+    };
+    // Again for those refused as long as others go in: one of them may have given up the value another takes.
+    for (let left = changes; ; ) {
+      refused = [];
+      await take(left);
+      if (!refused.length || refused.length === left.length) break;
+      left = refused.map(({ change }) => change);
+    }
+    if (answers.length === 1 && !refused.length) return answers[0]!;
+    const rejected = answers.flatMap((answer) => answer.rejected ?? []);
+    for (const { change, fields } of refused) {
+      const { model, uuid } = change;
+      const message = `Another record has its value of a unique key (${fields.join(", ")}).`;
+      rejected.push({ model, uuid, code: "UNIQUE_CONSTRAINT", message, current: await this.latest(model, uuid, ctx) });
+    }
+    const merged = answers.flatMap((answer) => answer.merged ?? []);
+    return {
+      acknowledged: answers.flatMap((answer) => answer.acknowledged),
+      conflicts: answers.flatMap((answer) => answer.conflicts),
+      ...(rejected.length ? { rejected } : {}),
+      ...(merged.length ? { merged } : {})
+    };
+  }
+
   /** A push, again from a fresh read when another process took a record's next version first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
+    const until = Date.now() + TRY_MS;
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.applyPush(changes, ctx);
       } catch (error) {
-        // Only the log's own guard: a unique key of the application's (beforeCommit) fails as it is.
-        if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel || attempt >= MAX_TRIES) throw error;
-        await new Promise((resolve) => setTimeout(resolve, Math.random() * 15 * attempt));
+        // Only the log's own guard: for a unique key of the application's (beforeCommit) see `applyPushFitting`.
+        if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel) throw error;
+        if (attempt >= MIN_TRIES && Date.now() > until) throw error;
+        // Not longer with each loss: that would leave the race to the others, who don't wait.
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
       }
     }
   }
@@ -798,7 +893,7 @@ export class BackendSyncTarget implements SyncTarget {
    * `model\0uuid`: one read per model and 500 records (the newest row per record, cut in the store where
    * it can).
    */
-  private async latestRows(changes: readonly SyncChange[], inScope: Scope = null): Promise<Map<string, ChangeRow>> {
+  private async latestRows(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, inScope: Scope = null): Promise<Map<string, ChangeRow>> {
     const out = new Map<string, ChangeRow>();
     for (const [model, named] of batches(changes, inScope)) {
       const rows = (await this.changes

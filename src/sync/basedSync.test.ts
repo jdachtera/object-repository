@@ -240,23 +240,29 @@ describe("based sync (compare and set)", () => {
     const db = new DatabaseSync(":memory:");
     const store = new SQLiteBackend(db);
     store.registerModel("Head", [{ name: "title", fields: [{ path: "title" }], unique: true }]);
-    let fail = false;
+    let fail: string | bigint | null = null;
     const target = new BackendSyncTarget(store, {
       compareAndSet: true,
       beforeCommit: (accepted, c) => {
-        if (fail) store.save("Head", { uuid: "other", title: "kept" }, c); // a unique title taken: the commit fails
+        if (fail !== null) store.save("Head", { uuid: "other", title: fail as string }, c);
         for (const change of accepted) store.save("Head", { uuid: change.uuid, title: change.record?.title ?? null }, c);
       },
     });
-    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true });
+    const refused: string[] = [];
+    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true, onRejected: ({ code }) => void refused.push(code) });
     await write(a, { uuid: "n1", title: "kept" });
     await a.reconcile(ctx);
     const heads = () => store.query({ model: "Head", where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
     expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
-    fail = true; // a write that breaks the commit: neither the log nor the head moves
+    fail = 1n; // a write that breaks the commit: neither the log nor the head moves
     await write(a, { uuid: "n1", title: "lost" });
     await expect(a.reconcile(ctx)).rejects.toThrow();
     expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+    fail = "kept"; // a unique title that is taken: nor do they, and the change is refused
+    await a.reconcile(ctx);
+    expect(refused).toEqual(["UNIQUE_CONSTRAINT"]);
+    expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+    expect(await target.history("Note", "n1")).toHaveLength(1);
   });
 
   it("compares and sets across processes: two hubs over one store never both take a change from one version", async () => {

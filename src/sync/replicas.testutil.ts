@@ -8,7 +8,7 @@ import type { Backend } from "../core/Backend.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
 import { text } from "../properties/factories.js";
-import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { SyncTargetAdapter, type SyncTargetAdapterOptions } from "../transport/SyncTargetAdapter.js";
 import { BackendSyncTarget, type BackendSyncTargetOptions } from "./BackendSyncTarget.js";
@@ -29,10 +29,10 @@ export function serve(mode: Mode, options: { store?: Backend; target?: BackendSy
   return { target, adapter, remote: new RemoteSyncTarget(new InProcessTransport(adapter)) as SyncTarget };
 }
 
-export function open(remote: SyncTarget, nodeId: string, mode: Mode, options: { local?: Backend; model?: string; sync?: Partial<SyncBackendOptions> } = {}) {
+export function open(remote: SyncTarget, nodeId: string, mode: Mode, options: { local?: Backend; model?: string; sync?: Partial<SyncBackendOptions>; indexes?: IndexDecl[] } = {}) {
   const local = options.local ?? new InMemoryBackend();
   const model = options.model ?? "Note";
-  /** What the hooks heard: `rejected <code> <uuid>`, `conflict <uuid>`. */
+  /** What the hooks heard: `rejected <code> <uuid>`, `conflict <uuid>`, `<uuid> waits for <holder> (<fields>)`. */
   const heard: string[] = [];
   const backend = new SyncBackend({
     local,
@@ -42,10 +42,11 @@ export function open(remote: SyncTarget, nodeId: string, mode: Mode, options: { 
     based: mode === "based",
     onRejected: ({ code, uuid }) => void heard.push(`rejected ${code} ${uuid}`),
     onConflict: ({ uuid }) => void heard.push(`conflict ${uuid}`),
+    onUniqueConflict: ({ uuid, holder, fields }) => void heard.push(`${uuid} waits for ${holder} (${fields.join(", ")})`),
     ...options.sync
   });
   const orm = new RepositoryManager({ backend });
-  const notes = orm.define({ name: model, properties: NOTE });
+  const notes = orm.define({ name: model, properties: NOTE, ...(options.indexes ? { indexes: options.indexes } : {}) });
   /** The records as the store holds them, without the sync layer's own fields. */
   const rows = async (): Promise<JsonObject[]> =>
     (await backend.query(everything(model), ctx))

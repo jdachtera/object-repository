@@ -141,14 +141,44 @@ A compare-and-set target also offers:
   log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
   that is queued on that backend object, so give the target one of its own if other code writes through it.
+  A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
+  is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. It is no access rule; scope the adapter's policy as well.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
 - `atomic(ctx)`: pushes it answers `true` for are all or nothing (refused others come back `NOT_APPLIED`).
 - `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
-  two changes from the same version commit; the other push is read again and merged or refused. A
+  two changes from the same version commit; the other push is read again and merged or refused, as often as
+  others get there first (for ten seconds at most: it then fails, and the client pushes again). A
   changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
+
+## Unique indexes on a replica
+
+Two devices, both offline, can give one value of a unique index to different records, and a server that keeps
+only the log takes both. The record that then doesn't fit on a replica **waits** there: it isn't in the store, or
+is there as it was before, while everything else is pulled and pushed. The application hears of it:
+
+```ts
+const backend = new SyncBackend({
+  local, remote, nodeId: deviceId,
+  onUniqueConflict: async ({ model, uuid, fields, holder, theirs }) => {
+    // `holder`, a record here, has the value of `fields` that `theirs` (the change of `uuid`) needs.
+    if (holder) await renameOrAsk(model, holder);   // the next reconcile pushes it, and stores `uuid`
+  },
+});
+```
+
+- Each `reconcile()` tries what waits again. It is stored as soon as the holder has another value or is removed, here
+  or on another device, or the server has something newer of the record that fits. All replicas then hold the same.
+- The hook is called at the end of a `reconcile()`, in every mode, once per record and holder, also across sessions:
+  keep what the user has yet to decide. What waits is stored in the replica (`_sync_state`), and later changes of
+  the record are taken into it.
+- An edit of the old copy meanwhile is synced as any other edit made without knowing of the server's version.
+- Values that records hand on to each other are no conflict, whichever order they come in: a swap of two titles, a
+  shift of positions. For a swap the records involved give up the value for a moment, in a flush of its own.
+- To have a value unique everywhere, enforce it on the server, in a table kept by `beforeCommit`: the second device's
+  record is then refused (`onRejected`, `UNIQUE_CONSTRAINT`) and the first one's takes its place.
 
 ## Server-pushed sync
 
@@ -208,14 +238,20 @@ through the same instance by itself. On Cloudflare, see
   hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
   are dropped in both directions. A record that stops matching the read filter (its owner changed) stays
   on the clients that already had it.
+- **Auth, field by field.** A `fieldLevel` change carries its device's values of the fields it didn't set, so the
+  latest change isn't what the record is. The policy judges the record that all the log's changes of it come to:
+  a pull answers with that record, once, rather than with its changes; a push must be allowed to write it as it
+  stands and as the push leaves it (and pass as it was sent); a notice goes to those who may read it. The server
+  reads those changes from its log for each pull and push, so run `compact()` where records are edited often.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
   servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at
   a time, and less once a server answers that it was too much (`TOO_MANY_CHANGES`, `PAYLOAD_TOO_LARGE`, a
   proxy's 413) or connections keep breaking on it. A record too large by itself stays in the outbox while the
   others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.
-- **Refusals are per change.** A change the policy or the model refuses comes back in the push
-  result's `rejected` with the server's current version of the record; the rest of the push goes
+- **Refusals are per change.** A change the policy or the model refuses, or that doesn't fit a unique key of a
+  table the server keeps in `beforeCommit` (`UNIQUE_CONSTRAINT`), comes back in the push result's
+  `rejected` with the server's current version of the record; the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`. Earlier edits of the record still queued
   then go on their own (not in based mode, which pushes one change per record). A change refused only for its
