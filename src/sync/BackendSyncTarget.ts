@@ -900,7 +900,8 @@ export class BackendSyncTarget implements SyncTarget {
     const { model, uuid } = change;
     const rows = await this.listRows(and(eq("srcModel", model), eq("srcUuid", uuid), or(eq("kind", "removed"), eq("version", base))));
     // Or a version its device pushed, and the server stored under another.
-    const from = rows.find((row) => row.version === base)?.seq ?? -((await this.pushedRows(change, eq("version", base)))[0]?.seq ?? -Infinity);
+    const own = rows.find((row) => row.version === base)?.seq;
+    const from = own ?? -((await this.pushedRows(change, eq("version", base)))[0]?.seq ?? -Infinity);
     const since = rows.filter((row) => row.kind === "removed" && row.seq > from).sort((a, b) => b.seq - a.seq);
     return since[0] && toChange(since[0]);
   }

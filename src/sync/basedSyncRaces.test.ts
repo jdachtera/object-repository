@@ -250,7 +250,8 @@ describe("a merge hook", () => {
     for (const refuses of [false, true]) {
       const merge: SyncMerge = (input) => {
         const { base, ours, theirs, removed } = input;
-        told.push([...[base, ours.record, theirs.record].map((record) => data(record).body), removed && [removed.kind, removed.version === removal]]);
+        const bodies = [base, ours.record, theirs.record].map((record) => data(record).body);
+        told.push([...bodies, removed && [removed.kind, removed.version === removal]]);
         return refuses && removed ? null : { ...data(theirs.record), body: data(ours.record).body! };
       };
       let removal = "";

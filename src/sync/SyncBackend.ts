@@ -384,7 +384,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * answer: the server may have it, and what others have done to that record since.
    */
   private readonly sent = new Map<string, string>();
-  /** The versions of all changes a push carried in this session that got no answer. (`sent` outlives it, and costs a write.) */
+  /** Based mode: the versions a push of this session carried that got no answer. (`sent` outlives it, and costs a write.) */
   private readonly unanswered = new Set<string>();
   /** Those among them whose first push is being answered: what the answer doesn't take, the server hasn't got. */
   private answered: ReadonlySet<string> = new Set();
@@ -1421,7 +1421,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           // A connection cut or timed out may be what a large push comes to: the next one carries less.
           const broke = !(error instanceof ObjectRepositoryError) || error.code === "TIMEOUT";
           if (broke && chunk.length > 1) this.pushSize = Math.max(MIN_PUSH_SIZE, Math.floor(size / 2));
-          for (const { version } of chunk) this.unanswered.add(version);
+          if (this.based) for (const { version } of chunk) this.unanswered.add(version);
           throw error;
         }
         if (chunk.length > 1) {

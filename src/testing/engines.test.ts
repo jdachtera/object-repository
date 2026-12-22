@@ -9,7 +9,8 @@ withReplicaSet(engines);
 
 /** A fixture's table, and those the library keeps for itself. */
 const SYNC = ["_outbox", "_sync_state", "_sync_base", "__sync_changes__"];
-const TABLES = ["en_note", ...SYNC, ...["migration_log", "schema_state", "sequences", "anything"].map((name) => RESERVED_MODEL_PREFIX + name)];
+const RESERVED = ["migration_log", "schema_state", "sequences", "anything"].map((name) => RESERVED_MODEL_PREFIX + name);
+const TABLES = ["en_note", ...SYNC, ...RESERVED];
 const rows = async (store: Backend, model: string): Promise<number> => {
   return (await store.query({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).length;
 };

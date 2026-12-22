@@ -346,7 +346,8 @@ onEveryEngine(engines, "a change the server stored under a version of its own is
   // … by one that knew, and edited it before it heard of the answer.
   const since = await target.push([put("n1", "newer", at(now + 90_000_000_000, "A"), at(now + 1, "B"))], ctx);
   // What the log keeps for that stays in the log.
-  const pulled = [await target.pull(null, ctx), await target.pull("0", ctx)].map(({ changes }) => changes.map((change) => change.uuid).sort());
+  const pulls = [await target.pull(null, ctx), await target.pull("0", ctx)];
+  const pulled = pulls.map(({ changes }) => changes.map((change) => change.uuid).sort());
   expect(pulled).toEqual([["n1", "n2"], ["n1", "n1", "n1", "n1", "n2", "n2", "n2"]]);
   const said = (record?: JsonObject) => [record?.title ?? null, record?.body ?? null];
   const history = async (uuid: string) => (await target.history(model, uuid)).map(({ kind, record }) => [kind, ...said(record)]);
