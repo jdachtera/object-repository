@@ -515,8 +515,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
       } else {
         const key = `${change.model}\0${String(change.record.uuid)}`;
+        // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
         removals.set(key, { ctx: change.ctx, row: stored.get(key) });
-        stored.delete(key);
         this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
       }
     }
@@ -573,12 +573,18 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       const filter = this.readFilter(model, ctx);
       const readable = filter ? await this.inner.query({ ...byUuid, where: narrowed(byUuid.where, filter) }, ctx) : stored;
       const visible = new Set(readable.map((row) => String(row.uuid)));
+      const named = new Set(uuids);
       for (const row of stored) {
         const uuid = String(row.uuid);
         if (!visible.has(uuid)) {
           throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not visible to it.`);
         }
         this.authorizeWrite(model, row, ctx); // and the row being replaced must be writable, too
+        // A store may take two spellings for one uuid (an ObjectId in capitals). Under the other one the save would
+        // not be known to replace this row, whose hidden values it is without.
+        if (!named.has(uuid) && this.hidden(model, ctx) && changes.some((change) => change.kind === "save" && !rows.has(`${model}\0${String(change.record.uuid)}`))) {
+          throw new PolicyError(`Write to "${model}" denied for the current context: save record ${JSON.stringify(uuid)} under its uuid as it is stored.`);
+        }
       }
     }
     return rows;
