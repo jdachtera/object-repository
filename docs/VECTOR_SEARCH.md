@@ -158,6 +158,11 @@ alone (`-draft`) has no word to ask for and reads them all. It helps on MySQL, a
 on IndexedDB, where a multi-entry index serves it. Text without spaces between words (Chinese, Japanese,
 Thai) is not split, so leave `portable` out there.
 
+Of what the lists leave, the search reads the uuid and the searched fields, a page at a time, scores them here, and
+then loads whole records for the hits alone, still under the filter: embeddings stay where they are. (IndexedDB and
+the in-memory store read whole records either way.) A query may be of any length: more words than a statement can
+bind are looked for in the texts.
+
 While a field is being renamed (its compatibility window is open), an older build writes only the old name.
 Neither the engine's index nor a copy of the new one is used then: `search` and `nearest` read the field that
 holds the value.
@@ -190,7 +195,9 @@ const best = mergeRanked([byText, byVector], { limit: 10 }); // [{ record, score
 
 `match: "any"` is what a typed question needs: `search` otherwise requires every word, and no text holds all of
 "How do I reset my password?". A record holding any word or phrase matches, an excluded one still
-excludes, and the best come first. In the portable search a word weighs by how rare it is among the matching
+excludes, and the best come first. In the portable search that is the text of every record with a "how" or a "my" in
+it to read, which `maxScan` doesn't bound: some 5 MB for 6,000 chunks of 800 characters, half a second. Narrow a large
+collection by a filter there. In the portable search a word weighs by how rare it is among the matching
 records, so "how" and "my" count for little. Postgres, Mongo and SQLite rank with their own score, of which
 only SQLite's weighs rarity: declare the index's `language` on the other two, so that stop words are left out
 and words are stemmed. On Mongo, a query with a phrase beside other terms runs portably.
@@ -293,7 +300,8 @@ NOT EXISTS vector`; if the server refuses, the model works without it and, unles
   which the database's sums overflow or come to nothing. Embeddings are nowhere near it.
 - **A search through HNSW sets three options** (`enable_seqscan`, `hnsw.ef_search`, `hnsw.iterative_scan`) for
   itself alone. With a pool that takes a short transaction. On a single client, or inside `orm.transaction`,
-  a transaction that is open stays open and has its own values back afterwards.
+  a transaction that is open stays open and has its own values back afterwards; several searches started at once
+  in it run one after the other.
 
 ## Build order
 

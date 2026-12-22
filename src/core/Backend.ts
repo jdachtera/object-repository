@@ -470,10 +470,11 @@ export function isRelatedPushdown(backend: object): backend is RelatedPushdownBa
 
 /**
  * Optional capability: search a declared `text` index with the engine's own full-text search — Postgres
- * `tsvector @@ websearch_to_tsquery`, Mongo `$text` — ranked best first, under the plan's filter.
- * Matching and ranking are the engine's (stemming, stop words, its own score), so results differ between
- * engines; `null` where it can't (no such index, or a filter it can't compile), and `search` falls back
- * to the portable one. A `PolicyBackend` passes it on with its read filter in the plan.
+ * `tsvector @@ tsquery`, Mongo `$text`, SQLite's FTS5 — ranked best first, under the plan's filter. The query
+ * is the library's (`parseTextQuery`): what a person types is never the engine's syntax. Stemming, stop words, what
+ * a stored text's words are and how hits rank are the engine's, so results differ between engines; `null` where it
+ * can't (no such index, or a filter it can't compile), and `search` falls back to the portable one. A
+ * `PolicyBackend` passes it on with its read filter in the plan.
  */
 export interface TextSearchingBackend {
   /**

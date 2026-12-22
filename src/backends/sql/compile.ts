@@ -97,7 +97,8 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "and":
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
-      const parts = node.expressions.map((e) => compileWhere(e, d, columns));
+      const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
+      const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
       const join = node.type === "and" ? " AND " : " OR ";
       return { sql: `(${parts.map((p) => p!.sql).join(join)})`, params: parts.flatMap((p) => p!.params) };
@@ -163,6 +164,30 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     default:
       return null; // any → scan fallback
   }
+}
+
+/**
+ * The branches of an `or` that look for a text each in the same array, as one condition per array with one parameter
+ * (`json.containsAny`), and the other branches. A text search asks for each of its words so: more than D1 binds
+ * parameters, and SQLite would take the list apart again for every one.
+ */
+function textsInOneArray(
+  nodes: ExpressionNode[],
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>
+): { merged: SqlFrag[]; others: ExpressionNode[] } {
+  const containsAny = d.json?.containsAny;
+  if (!containsAny) return { merged: [], others: nodes };
+  const isText = (node: ExpressionNode): node is Extract<ExpressionNode, { type: "contains" }> & { value: string } =>
+    node.type === "contains" && typeof node.value === "string" && TOP.test(node.property) && columns?.get(node.property) === "array";
+  const texts = new Map<string, Set<string>>();
+  for (const node of nodes) if (isText(node)) texts.set(node.property, (texts.get(node.property) ?? new Set()).add(node.value));
+  const several = [...texts].filter(([, values]) => values.size > 1);
+  const names = new Set(several.map(([name]) => name));
+  return {
+    merged: several.map(([name, values]) => containsAny(d.column(name), [...values])),
+    others: nodes.filter((node) => !(isText(node) && names.has(node.property)))
+  };
 }
 
 /**

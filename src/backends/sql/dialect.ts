@@ -14,6 +14,7 @@ import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
+import type { AskedTerm } from "../../expressions/textSearch.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -165,16 +166,28 @@ export interface SqlDialect {
   related?(node: Extract<ExpressionNode, { type: "related" }>): { sql: string; params: JsonValue[] } | null;
   /**
    * Full-text search over text columns (Postgres): the GIN index over their `tsvector`, and the match and
-   * rank of a query: a `websearch_to_tsquery` (one `?` each, the query), or `query`, such as `anyQuery` of
-   * terms any of which may match and others none of which may (a `?` each, in that order). `config` is a text
-   * search configuration name. Absent where the engine has none the library uses (MySQL's FULLTEXT under a
-   * binary collation would match case-sensitively; SQLite's FTS5 needs a table of its own).
+   * rank of a query. `config` is a text search configuration name. Absent where the engine has none the library
+   * uses (MySQL's FULLTEXT under a binary collation would match case-sensitively; SQLite's FTS5 needs a table of
+   * its own).
+   *
+   * `match` and `rank` are given the query as `parsed.query`, an expression with one `?`, whose value is made of
+   * the terms the library parsed. A dialect without `parsed`, or whose own `match` or `rank` doesn't take the
+   * expression up, has one `?` in each for the query as it was typed.
    */
   fullText?: {
     index(model: string, name: string, columns: readonly string[], config: string): string;
     match(columns: readonly string[], config: string, query?: string): string;
     rank(columns: readonly string[], config: string, query?: string): string;
-    anyQuery?(config: string, included: number, excluded: number): string;
+    parsed?: {
+      query(config: string): string;
+      /**
+       * The value of `query`'s `?`: every term of `include` (with `any`, one of them) and none of `exclude`. `null`
+       * for more than the engine takes.
+       */
+      value(include: readonly AskedTerm[], exclude: readonly AskedTerm[], any: boolean): string | null;
+      /** Whether a query has a word left without its language's stop words. */
+      hasWords(query: string): string;
+    };
   };
   /**
    * Nearest-vector search (Postgres with pgvector) over a column of its type, or of text cast to it (a cast of
@@ -194,6 +207,8 @@ export interface SqlDialect {
     has(column: string, path: readonly string[]): string;
     size(column: string, length: number): string;
     contains(column: string, value: JsonValue): { sql: string; params: JsonValue[] };
+    /** `contains` for any of several texts, bound as one parameter. Without it, one `contains` each. */
+    containsAny?(column: string, texts: readonly string[]): { sql: string; params: JsonValue[] };
   };
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
@@ -552,13 +567,9 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     fullText: {
       index: (model, name, columns, config) => `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING GIN (${tsDocument(columns, config)})`,
-      // Each term as a phrase of its own: nothing in it is query syntax, and one of stop words alone is left out.
-      anyQuery: (config, included, excluded) => {
-        const term = `phraseto_tsquery('${tsConfig(config)}', ?)`;
-        return `((${Array<string>(included).fill(term).join(" || ")})${` && !!${term}`.repeat(excluded)})`;
-      },
       match: (columns, config, query = webQuery(config)) => `${tsDocument(columns, config)} @@ ${query}`,
-      rank: (columns, config, query = webQuery(config)) => `ts_rank(${tsDocument(columns, config)}, ${query})`
+      rank: (columns, config, query = webQuery(config)) => `ts_rank(${tsDocument(columns, config)}, ${query})`,
+      parsed: { query: (config) => `to_tsquery('${tsConfig(config)}', ?)`, value: tsQueryText, hasWords: (query) => `numnode(${query}) > 0` }
     },
     vector: {
       columnType: (schema, dimensions) => `${pgSchema(schema)}.vector(${Number(dimensions)})`,
@@ -650,7 +661,7 @@ export const mysqlDialect: SqlDialect = {
   name: "mysql",
   maxIdentifierLength: 64,
   column: (n) => `\`${ident(n)}\``,
-  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '$.${path.map((s) => ident(s)).join(".")}')`,
+  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '${["$", ...path.map((s) => ident(s))].join(".")}')`,
   jsonValue: () => "CAST(? AS JSON)",
   jsonKey: (column, path) => {
     const value = mysqlDialect.jsonExtract(column, path);
@@ -666,7 +677,8 @@ export const mysqlDialect: SqlDialect = {
   json: {
     has: (column, path) => `JSON_CONTAINS_PATH(${column}, 'one', '$.${path.join(".")}')`,
     size: (column, length) => `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_LENGTH(${column}) = ${Number(length)})`,
-    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] })
+    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] }),
+    containsAny: (column, texts) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_OVERLAPS(${column}, CAST(? AS JSON)))`, params: [JSON.stringify(texts)] })
   },
   // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
   stringFn: (fn, operand, args) =>
@@ -790,8 +802,52 @@ function tsConfig(config: string): string {
   return config;
 }
 
-/** A search-box query, bound as the one `?`, as Postgres reads it: every word, `"phrases"`, `-exclusions`. */
+/** A query as it was typed, bound as the one `?`, as Postgres reads it: for a dialect that builds on `match` or `rank`. */
 const webQuery = (config: string): string => `websearch_to_tsquery('${tsConfig(config)}', ?)`;
+
+/** What a query is kept to: a `tsquery` takes 32,767 words and operators, and 1 MB of text. */
+const MAX_TS_WORDS = 5_000;
+const MAX_TS_TEXT = 300_000;
+/** The longest word a `tsvector` holds, in bytes. */
+const MAX_TS_WORD = 2_046;
+
+/** `text` as an operand of `to_tsquery`: within the quotes nothing is an operator, whatever it holds. */
+const tsOperand = (text: string): string => `'${text.replace(/['\\]/g, "$&$&")}'`;
+
+/** A tag or a character reference of HTML by itself: Postgres reads it as one, and leaves it out of the index. */
+const MARKUP = /^[^\p{L}\p{N}\p{M}]*(?:&#?\w+;|<\/?\w[^<>]*>)[^\p{L}\p{N}\p{M}]*$/u;
+/** A sign with a word right behind it: Postgres may take the two, and a word before the sign, for one. */
+const JOINED = /[^\s\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}]/u;
+
+/**
+ * A term as `to_tsquery` reads it: its words in a row, or the term as typed where Postgres may have kept that whole in
+ * the index ("example.com", "/usr/bin", "+5", "ice-cream" beside its parts).
+ */
+function tsTerm({ text, words }: AskedTerm): string {
+  if (MARKUP.test(text)) return tsOperand(text);
+  const row = words.map((word) => tsOperand(indexable(word))).join(" <-> ");
+  if (!JOINED.test(text)) return words.length === 1 ? row : `(${row})`;
+  // "~/notes" is one word at the start of a text, "/notes" one behind a blank.
+  const typed = text.startsWith("~") ? [text, ` ${text}`] : [text];
+  return `(${[row, ...typed.map(tsOperand)].join(" | ")})`;
+}
+
+/**
+ * `word`, or as much of it as the index holds of a word, which none in it is equal to then: Postgres would drop
+ * a longer one from the query, and find the records without it.
+ */
+function indexable(word: string): string {
+  if (word.length * 3 <= MAX_TS_WORD) return word;
+  return new TextDecoder().decode(new TextEncoder().encode(word).subarray(0, MAX_TS_WORD));
+}
+
+function tsQueryText(include: readonly AskedTerm[], exclude: readonly AskedTerm[], any: boolean): string | null {
+  if ([...include, ...exclude].reduce((sum, { words }) => sum + words.length, 0) > MAX_TS_WORDS) return null;
+  const included = include.map(tsTerm).join(any ? " | " : " & ");
+  const excluded = exclude.length ? `!(${exclude.map(tsTerm).join(" | ")})` : "";
+  const query = included && excluded ? `(${included}) & ${excluded}` : included || excluded;
+  return query.length > MAX_TS_TEXT ? null : query;
+}
 
 /** The `tsvector` of text columns (already quoted), the expression the GIN index is built over and matched against. */
 function tsDocument(columns: readonly string[], config: string): string {

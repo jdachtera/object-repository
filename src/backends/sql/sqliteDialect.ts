@@ -48,8 +48,8 @@ const SQLITE_TYPES: Record<string, string> = {
 
 const q = (name: string) => `"${ident(name)}"`;
 
-/** A JSON path into `column` at identifier segments: `$.a.b`. */
-const jsonPath = (path: readonly string[]) => `'$.${path.map((segment) => ident(segment)).join(".")}'`;
+/** A JSON path into `column` at identifier segments: `$.a.b`, or `$`, the whole value, for none. */
+const jsonPath = (path: readonly string[]) => `'${["$", ...path.map((segment) => ident(segment))].join(".")}'`;
 
 /** The JSON key part of an index: the value's JSON text, NULL where it is a JSON `null` or missing. */
 function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
@@ -98,7 +98,11 @@ export const sqliteDialect: SqlDialect = {
               ? { sql: "type IN ('integer', 'real') AND value = ?", params: [value] }
               : { sql: "type = 'text' AND value = ?", params: [value] };
       return { sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE ${match.sql}))`, params: match.params };
-    }
+    },
+    containsAny: (column, texts) => ({
+      sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE type = 'text' AND value IN (SELECT value FROM json_each(?))))`,
+      params: [JSON.stringify(texts)]
+    })
   },
   // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
