@@ -8,6 +8,8 @@ import type {
   IndexSpec,
   PersistResult,
   PersistedChange,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
@@ -18,6 +20,7 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
+import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { scan } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
@@ -79,7 +82,7 @@ export interface IndexedDBBackendOptions {
  * paging via the shared `scan()` helper. Object stores and indexes are provisioned from the
  * `registerModel` calls the RepositoryManager makes during `define`.
  */
-export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend {
+export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend, RewritingBackend {
   readonly capabilities = CAPABILITIES;
 
   private readonly name: string;
@@ -235,6 +238,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.registerModel(model, []);
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
     let removed = this.removeQueue;
@@ -254,13 +262,20 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
+        const { rewrites, saves } = splitRewrites(saved);
+        if (rewrites.length) {
+          const rewritten = await this.applyRewrites(tx, rewrites);
+          saved = [...rewritten.saved, ...saves];
+          removed = [...rewritten.removed, ...removed];
+        }
         // Insert-only writes, decided inside the write transaction (which IndexedDB serializes against every
         // other writer of these stores): against the store and the batch's earlier inserts, before anything
         // is written, so "fail" aborts the lot and "ignore" drops the write.
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
         // Judged inside the write transaction too, so what they are judged on is what is removed.
         if (removed.some((change) => change.where)) removed = await this.metRemovals(tx, removed, saved);
-        // Only a batch a unique index has to be checked for in JS awaits anything before its writes are issued.
+        // Only a batch with a rewrite or a conditional removal, or one a unique index has to be checked for in JS, awaits
+        // anything before its writes are issued.
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);
@@ -337,6 +352,21 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       return models.length === 1 ? blame(models[0]!, []) : error;
     } catch {
       return error;
+    }
+  }
+
+  /**
+   * The saves and removals a persist's rewrites come to, from the records as its own readwrite transaction reads
+   * them: IndexedDB lets no other writer of these stores in until it ends.
+   */
+  private async applyRewrites(tx: IDBTransaction, rewrites: QueuedRewrite[]): Promise<Resolved> {
+    const read = ({ model, record }: QueuedRewrite) => requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+    const stored = await Promise.all(rewrites.map(read));
+    try {
+      return resolveRewrites(rewrites, stored);
+    } catch (error) {
+      tx.abort();
+      throw error;
     }
   }
 

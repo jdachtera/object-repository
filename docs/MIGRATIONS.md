@@ -134,7 +134,7 @@ schema version 7, minSupported 5 (store: 7 / 0)
 
 Will run 2 operation(s):
   0012_fullname [expand] add User.fullName: text  (native)
-      ALTER TABLE "User" ADD COLUMN "fullName" text
+      ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "fullName" text
   0012_fullname [expand] copy User.name → fullName  (native)
       UPDATE "User" SET "fullName" = "name" WHERE "fullName" IS NULL AND "name" IS NOT NULL
 
@@ -269,14 +269,38 @@ not block later deploys; a live runner renews it after every page and before eve
 timer every minute meanwhile, so one statement that outlasts the lease (a native index build, a large
 `UPDATE`) doesn't let it lapse. A runner that finds its lease taken stops with `MigrationLockedError`.
 
+### While the application writes
+
+The application can go on writing beside a migration, on every built-in store. A pass over the records
+(`transform`, and the steps a store has no statement for) works a page out from what it read, then writes each
+record from what the store holds at that moment: a field changed meanwhile keeps the change, a record that was
+changed is transformed again as it now is, and one that was removed stays removed. So a `transform` can be called
+twice for a record: compute from the record alone.
+
+What makes the read and the write one step differs. Postgres and MySQL lock the page's rows, SQLite and IndexedDB
+have one writer at a time, and Mongo uses a transaction on a replica set or a sharded cluster. D1 and a
+standalone Mongo find out in the write that a record was changed, and start over from there; one that changes before
+each of 64 attempts fails the run, with nothing of its page written. Resume that as any
+[interrupted run](#interrupted-runs) (on Mongo, a `transform` takes `interruptedPage: "reapply"`).
+
+Nothing is lost, but a writer may have to wait. On Postgres a phase is one transaction, so a record it has rewritten
+is free again only when it commits. So is the whole table where the phase changes the table itself, or the model
+has a unique index.
+
+A record the pass is past is written as the application writes it: what an older build stores there in the old
+form isn't transformed. A rename's window and `portable` indexes have a second pass for that, in the contract half.
+
+A column or table that a starting application adds at the same moment as the migration counts as added, if it has
+the type the step asks for; one of another type fails whichever came second.
+
 ### Interrupted runs
 
 - **Postgres**: each phase's operations and journal rows commit in one transaction, DDL included.
 - **MySQL** commits implicitly on DDL, so a phase is journalled page by page and its DDL is safe to
   re-run. A native op's data changes commit with the journal marker, so a retry never repeats them.
 - **Other stores**: a record pass keeps a resume marker and continues from its last persisted page, so
-  a non-idempotent `transform` (`price * 100`) is not applied twice. On in-memory and IndexedDB the
-  page and marker persist together and a resume is exact.
+  a non-idempotent `transform` (`price * 100`) is not applied twice. On MySQL, SQLite, D1, IndexedDB and
+  in memory the page and its marker persist together and a resume is exact.
 - **Fills of portable indexes** come after all of this, page by page on every store, Postgres included: one
   long transaction would hold up every writer of a record already filled. The migration counts as applied
   by then, and the next run goes on where an interrupted fill stopped, or leaves it if it drops the index.
@@ -341,10 +365,10 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     a `portable` index kept of the old field stays under the old name: drop it too
     (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`). While the window is open,
     `search(…, { index })` leaves a text index over the renamed field out and reads the records instead.
-14. **Live edits during a record pass.** A `transform`, or another step a store runs record by record, reads a
-    page and writes it back. An edit made between the two can be lost, and a record removed between them
-    comes back. (`fillIndex` and the steps SQL runs as one statement are safe.) Where the application can't
-    pause, prefer expand steps that fill a new field.
+14. **Live edits, through a backend of your own.** What another process writes between a pass's read and its write
+    is safe on the built-in stores ([While the application writes](#while-the-application-writes)). A backend
+    without `queueRewrite` (`RewritingBackend`) gets the records written back as they were read: an edit in
+    between can be lost, and a record removed in between comes back. Implement it, or pause the application.
 
 ## Rollback
 

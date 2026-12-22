@@ -31,6 +31,8 @@ import type {
   PatchingBackend,
   MultiPatchingBackend,
   RawQueryable,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   TransactionalBackend,
   TextSearchingBackend,
@@ -50,7 +52,8 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { applyPatch } from "../../repository/patch.ts";
+import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
@@ -231,6 +234,7 @@ export class SqlBackend
     LeasingBackend,
     PatchingBackend,
     MultiPatchingBackend,
+    RewritingBackend,
     TextSearchingBackend,
     VectorSearchingBackend
 {
@@ -390,6 +394,11 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
+      if (op.kind === "addField" && present.size && !present.has(op.field)) {
+        // Safe to repeat, so it needs no place in the transaction below; what is left of the op is its fill.
+        await this.addColumn(op.model, op.field, op.type);
+        present.add(op.field);
+      }
       const dialect = await this.columnDialect(typesOf(op), true);
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) {
@@ -405,8 +414,10 @@ export class SqlBackend
       }
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
-        // `coerce()`'s text form (safe to repeat, so no journalling needed here).
-        await this.runStatements(op, statements, this.exec);
+        // `coerce()`'s text form (safe to repeat, so no journalling needed here). SQLite rebuilds the column in
+        // several statements: in one transaction, or a write to it in between would go with the old column.
+        const run = (exec: SqlExecutor) => this.runStatements(op, statements, exec);
+        await (this.dialect.name === "sqlite" && this.exec.transaction ? this.exec.transaction(run) : run(this.exec));
         if ("model" in op) this.refreshModel(op);
         return null;
       }
@@ -1562,8 +1573,13 @@ export class SqlBackend
     this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
   }
 
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
-    let saved = this.saveQueue;
+    const { rewrites, saves } = splitRewrites(this.saveQueue);
+    let saved = saves;
     let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
@@ -1582,7 +1598,7 @@ export class SqlBackend
     saved = collapseSaves(saved.filter((change) => !change.insert));
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...rewrites, ...saved, ...inserts, ...removed].map((c) => c.model))) await this.ensure(model);
 
     // An "ignore" insert another writer's row beat is known only from its statement's result, which a
     // batch-only driver (D1) hands back once the batch has run.
@@ -1591,17 +1607,35 @@ export class SqlBackend
     // The same of a removal whose condition isn't met.
     const kept = new Set<PersistedChange>();
     const conditional = await this.conditionalRemovals(removed);
+    let rewritten: Resolved = { saved: [], removed: [] };
     const writes = async (exec: SqlExecutor) => {
       kept.clear(); // (tried again)
       const removals = await this.judgeRemovals(exec, conditional, [...saved, ...inserts], kept);
       inserts = await this.writeInserts(exec, inserts, lost, settled);
+      if (rewrites.length) {
+        rewritten = await this.applyRewrites(exec, rewrites, rewritten);
+        await this.writeChanges(exec, rewritten.saved, rewritten.removed, true);
+      }
       await this.writeChanges(exec, saved, removed.filter((change) => !change.where || removals.certain.has(change)));
       await this.removeConditionally(exec, removals, kept, settled);
     };
-    try {
+    const write = async () => {
       if (this.exec.transaction) await this.exec.transaction(writes);
       else await writes(this.exec);
       await Promise.all(settled);
+    };
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await write();
+          break;
+        } catch (error) {
+          // A batch taken back because a row it rewrites was written since it was read (`holdAsRead`) is made again.
+          if (!rewrites.length || inserts.length || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
+          if (attempt === PATCH_ATTEMPTS) throw provisionError(`a row of "${rewrites[0]!.model}" changed before each of ${PATCH_ATTEMPTS} attempts to rewrite it`, error);
+          rewritten = { saved: [], removed: [] };
+        }
+      }
     } catch (error) {
       throw this.uniqueViolation(error) ?? conditionFailure(error, removed) ?? (await this.blobLayoutFailure(error, [...saved, ...inserts].map((c) => c.model))) ?? error;
     }
@@ -1609,7 +1643,8 @@ export class SqlBackend
     removed = removed.filter((change) => !kept.has(change));
     // Reported in the order queued; an ignored insert wrote nothing and isn't reported.
     const written = new Set<PersistedChange>([...inserts, ...saved]);
-    saved = queued.filter((change) => written.has(change)).concat(saved.filter((change) => !queued.includes(change)));
+    saved = [...rewritten.saved, ...queued.filter((change) => written.has(change)), ...saved.filter((change) => !queued.includes(change))];
+    removed = [...rewritten.removed, ...removed];
 
     for (const change of saved) {
       this.emit({ model: change.model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
@@ -1710,6 +1745,60 @@ export class SqlBackend
       const check = `SELECT json(CASE WHEN EXISTS (SELECT 1 FROM ${this.dialect.ref(change.model)} WHERE ${same}) THEN '1' ELSE '{' END)`;
       if (change.unmet === "fail") await run(check, params, () => {});
       await remove([change], same, params);
+    }
+  }
+
+  /**
+   * The saves and removals a persist's rewrites come to, from the rows as they stand once locked (`lockMany`, on
+   * the write's own transaction). `earlier`: what an attempt before this one wrote. A resilient executor starts a
+   * transaction over whose commit it had no answer to, and a row that is as that attempt left it had its rewrite.
+   *
+   * Without an interactive transaction (D1) the rows are read outside the batch that writes them, which fails if
+   * one of those it writes has changed by then.
+   */
+  private async applyRewrites(exec: SqlExecutor, rewrites: QueuedRewrite[], earlier: Resolved): Promise<Resolved> {
+    const key = (model: string, uuid: unknown) => `${model}\u0000${String(uuid)}`;
+    const stored = new Map<string, JsonObject>();
+    const read: Array<[model: string, rows: Record<string, unknown>[]]> = [];
+    for (const [model, changes] of groupByModel(rewrites)) {
+      for (const chunk of chunked(changes, this.rowsPer(1))) {
+        const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk.map(({ record }) => String(record.uuid)));
+        for (const row of rows) stored.set(key(model, row.uuid), this.decodeRow(model, row));
+        read.push([model, rows]);
+      }
+    }
+    const landed = new Map(earlier.saved.map((change) => [key(change.model, change.record.uuid), change]));
+    const result = resolveRewrites(
+      rewrites.map((queued) => {
+        const done = landed.get(key(queued.model, queued.record.uuid));
+        if (!done) return queued;
+        return { ...queued, rewrite: (row) => (sameRecord(row, done.record) ? { save: done.record, dirty: done.dirty } : queued.rewrite(row)) };
+      }),
+      rewrites.map(({ model, record }) => stored.get(key(model, record.uuid)))
+    );
+    if (exec.batchOnly) {
+      const written = new Set([...result.saved, ...result.removed].map((change) => key(change.model, change.record.uuid)));
+      for (const [model, rows] of read) this.holdAsRead(exec, model, rows.filter((row) => written.has(key(model, row.uuid))));
+    }
+    return result;
+  }
+
+  /**
+   * Have a batch (D1) fail unless each of `rows` still is as it was read: `json()` refuses a text that isn't JSON,
+   * and with one statement's error the whole batch is taken back.
+   */
+  private holdAsRead(exec: SqlExecutor, model: string, rows: Record<string, unknown>[]): void {
+    for (const chunk of chunked(rows, this.rowsPer(Object.keys(rows[0] ?? {}).length))) {
+      const params: unknown[] = [];
+      const asRead = chunk.map(({ uuid, ...row }) => {
+        // An integer past 2^53 is rounded on its way from D1, so the row can't be told by it.
+        const told = Object.entries(row).filter(([, value]) => !Number.isInteger(value) || Number.isSafeInteger(value));
+        params.push(uuid, ...told.map(([, value]) => value));
+        const columns = told.map(([name]) => this.dialect.column(name)).join(", ");
+        return `EXISTS (SELECT 1 FROM ${this.dialect.ref(model)} WHERE ${this.dialect.column("uuid")} = ? AND (${columns}) IS (${told.map(() => "?").join(", ")}))`;
+      });
+      const sql = `SELECT json(CASE WHEN ${asRead.join(" AND ")} THEN 'true' ELSE 'a row changed since it was read' END)`;
+      exec.queue!(sql, params).catch(() => {}); // the batch's failure is the persist's
     }
   }
 
@@ -1956,8 +2045,8 @@ export class SqlBackend
     return kept;
   }
 
-  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). */
-  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[]): Promise<void> {
+  /** Write saves and removes on `exec` (one transaction's worth: the caller holds it). `locked`: the rows saved are there, and locked by it. */
+  private async writeChanges(exec: SqlExecutor, saved: PersistedChange[], removed: PersistedChange[], locked = false): Promise<void> {
     {
       // Opt-in: raise a friendly UniqueConstraintError before any write, on the same executor (so it
       // sees the tx's own uncommitted rows and rolls back cleanly on a throw). The DB unique index
@@ -1972,7 +2061,8 @@ export class SqlBackend
         for (const { updateColumns, items } of this.bucketByDirtyColumns(model, changes)) {
           for (const chunk of chunked(items, this.rowsPer(columns.length))) {
             if (this.dialect.name === "mysql") {
-              await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
+              if (locked) await this.updateMySqlRun(exec, model, columns, updateColumns, chunk);
+              else await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
             }
             const params = chunk.flatMap((c) => this.encodeRow(model, c.record));
@@ -2450,29 +2540,22 @@ export class SqlBackend
     const readColumns = () => this.liveColumns(model);
     let present = await readColumns();
     if (present.size === 0) {
+      let failure: unknown;
       try {
         const dialect = vectors.length ? await this.columnDialect(vectors, true) : this.dialect;
         await this.exec.run(dialect.createTable(model, fields), []);
-        if (vectors.length) await readColumns();
       } catch (error) {
-        // Two processes creating the same table at once: Postgres can fail the second
-        // `CREATE TABLE IF NOT EXISTS` on its own catalog's unique index. If the table is there now,
-        // someone else made it — carry on as for an existing one.
-        present = await readColumns();
-        if (present.size === 0) throw error;
+        failure = error;
       }
+      // Two processes creating the same table at once: the second statement passes over the table (or, on
+      // Postgres, can fail on its own catalog's unique index), and the table there now is the other one's, with
+      // the columns that one declares. Carry on as for any existing table.
+      present = await readColumns();
+      if (present.size === 0 && failure) throw failure;
     }
     if (present.size > 0) {
       const missing = fields.filter((field) => !present.has(field.name));
-      for (const f of missing) {
-        const dialect = await this.columnDialect([f.type], true);
-        try {
-          await this.exec.run(dialect.addColumn(model, f.name, dialect.columnType(f.type)), []);
-        } catch (error) {
-          // Another process adding the same column first is fine; anything else is a failure.
-          if (!(await readColumns()).has(f.name)) throw provisionError(`column "${f.name}" could not be added to "${model}"`, error);
-        }
-      }
+      for (const { name, type } of missing) await this.addColumn(model, name, type);
       if (missing.some((field) => vectors.includes(field.type))) await readColumns();
     }
     for (const { name, type } of fields) {
@@ -2512,6 +2595,32 @@ export class SqlBackend
       const where = partialIndexWhere(model, index, this.dialect, types);
       const keyed = where !== undefined && !(await this.nativePartialIndexes());
       await this.createIndexOnce(model, index.name, name, this.dialect.createIndex(model, name, keys, !!index.unique, types, where, keyed));
+    }
+  }
+
+  /**
+   * Add a column to a table read not to have it. Another process can have added it since (a starting application
+   * and a migration add the same ones): that counts as done if the column is of the type this one would be, and is
+   * an error otherwise. Postgres's statement passes over a column that is there, since one that failed would take
+   * the transaction it runs in with it; elsewhere it fails, and the catalog says why.
+   */
+  private async addColumn(model: string, name: string, type: string): Promise<void> {
+    const dialect = await this.columnDialect([type], true);
+    const columnType = dialect.columnType(type);
+    let failure: unknown;
+    try {
+      await this.exec.run(dialect.finalize(dialect.addColumn(model, name, columnType)), []);
+      if (dialect.name !== "postgres") return;
+    } catch (error) {
+      failure = error;
+    }
+    const probe = this.dialect.columnTypesQuery(model);
+    const columns = await this.exec.run(probe.sql, probe.params).catch(() => []);
+    const there = columns.find((column) => column.column_name === name);
+    if (!there && failure) throw provisionError(`column "${name}" could not be added to "${model}"`, failure);
+    const [wanted, actual] = [columnKind(columnType), columnKind(String(there?.data_type))];
+    if (wanted && actual && wanted !== actual) {
+      throw provisionError(`column "${name}" of "${model}" was added by another process meanwhile, for ${actual} values, not ${type}`, failure);
     }
   }
 
@@ -2842,8 +2951,16 @@ function typesOf(op: MigrationOp): string[] {
   return op.kind === "retypeField" ? [op.from, op.to] : [];
 }
 
-/** A provisioning step's failure: what failed, with the driver's error as the message's end and `cause`. */
+/** What a column of an engine's type holds (`fieldTypeOfColumn`), or `undefined` for a type this library's own dialects don't use. */
+function columnKind(columnType: string): string | undefined {
+  const name = columnType.replace(/\(.*$| COLLATE .*$/i, "");
+  const kind = fieldTypeOfColumn(name);
+  return kind !== "text" || /^(text|longtext|varchar|character varying)$/i.test(name) ? kind : undefined;
+}
+
+/** A provisioning step's failure: what failed, with the driver's error (if there was one) as the message's end and `cause`. */
 function provisionError(what: string, error: unknown): Error {
+  if (error === undefined) return new Error(what);
   const wrapped = new Error(`${what}: ${error instanceof Error ? error.message : String(error)}`);
   (wrapped as { cause?: unknown }).cause = error;
   return wrapped;
@@ -2971,13 +3088,9 @@ function followColumns(columns: Set<string>, op: MigrationOp): void {
   }
 }
 
-/**
- * MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one
- * that doesn't (1091), `ADD COLUMN` of one a starting application provisioned since the op read the table (1060).
- */
+/** MySQL: `CREATE INDEX` (standalone, or a replayed `createModel`'s) on a name that exists (1061), `DROP INDEX` on one that doesn't (1091). */
 function alreadyInTargetState(op: MigrationOp, error: unknown): boolean {
   const errno = (error as { errno?: unknown } | null)?.errno;
-  if (op.kind === "addField") return errno === 1060;
   return ((op.kind === "addIndex" || op.kind === "createModel") && errno === 1061) || (op.kind === "dropIndex" && errno === 1091);
 }
 
@@ -3103,6 +3216,11 @@ const ARITHMETIC_COLUMNS = new Set(["text", "integer", "float", "date", "boolean
 
 /** How many times a compare-and-set patch of one row is tried (`patchByCompareAndSet`). */
 const PATCH_ATTEMPTS = 64;
+
+/** Whether two records hold the same values, a null one being an absent one: a column can't tell them apart. */
+function sameRecord(a: JsonObject, b: JsonObject): boolean {
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].every((name) => sameValue(a[name] ?? null, b[name] ?? null));
+}
 
 /** Two encoded column values the same (a JSON column compares as its text). */
 function sameEncoded(a: unknown, b: unknown): boolean {

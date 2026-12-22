@@ -23,12 +23,17 @@ import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MigrationLockedError } from "./journal.js";
 import { MigrationInterruptedError } from "./errors.js";
-import type { JsonObject } from "../core/types.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { Backend, FieldSpec, MultiPatchingBackend } from "../core/Backend.js";
+import { SqlBackend } from "../backends/sql/SqlBackend.js";
+import { eq } from "../expressions/builders.js";
+import { runMigrations, type RunnerOptions } from "./run.js";
+import type { Migration } from "./types.js";
 import {
   ALL_KINDS,
   MODEL,
   MODES,
+  onEachPage,
   exceeds15Digits,
   intentArb,
   layoutArb,
@@ -486,6 +491,72 @@ describe("a migration interrupted anywhere, then run again", () => {
             }
           }
         }
+      });
+    }, 900_000);
+  }
+});
+
+/**
+ * The same with an application at work: another process writes to each record of a page between the migration's read
+ * of the page and its write, and removes one. Its writes stay, whatever crashes, and the ×10 runs once.
+ */
+describe("a migration interrupted anywhere while the application writes", () => {
+  const layout: FieldSpec[] = [{ name: "n", type: "integer" }, { name: "edits", type: "integer" }];
+  const raise: Migration = { name: "0001_raise", up: (m) => m.transform(MODEL, "raise", ["n"]), transforms: { raise: (row) => ({ ...row, n: Number(row.n) * 10 }) } };
+
+  /** Crash at write `at`, start again, and hold what is left to what the application wrote; how many writes there were. */
+  const run = async (store: Store, at: number, after: boolean): Promise<number> => {
+    const storage = (await store.open())!;
+    const crasher = new Crasher(at, after, storage.inspect);
+    const edits = new Map<string, number>();
+    let started = 0;
+    const start = async (through?: Crasher, options?: RunnerOptions) => {
+      const backend = storage.backend(through);
+      const run = ++started;
+      // The other process writes past the crasher: through a backend of its own where the storage takes several.
+      const other = backend instanceof SqlBackend ? (storage.backend() as SqlBackend) : (backend as InMemoryBackend);
+      const { patchMany, persist } = other instanceof InMemoryBackend ? InMemoryBackend.prototype : (Object.getPrototypeOf(other) as InMemoryBackend);
+      if (other instanceof SqlBackend) await other.registerModel(MODEL, [], layout);
+      onEachPage(backend, MODEL, async (page) => {
+        if (run !== started) return; // an earlier start's, on the one instance an in-memory store has
+        for (const uuid of page.map((row) => String(row.uuid))) {
+          const patched = await patchMany.call(other, MODEL, eq("uuid", uuid).serialize(), { edits: { kind: "inc", by: 1 } }, SYSTEM_CONTEXT);
+          if (patched) edits.set(uuid, (edits.get(uuid) ?? 0) + 1);
+        }
+        if (!page.some((row) => row.uuid === "r2")) return;
+        other.remove(MODEL, { uuid: "r2" }, SYSTEM_CONTEXT);
+        await persist.call(other, SYSTEM_CONTEXT);
+      });
+      await runMigrations(backend, [raise], { models: { [MODEL]: { fields: layout, indexes: [] } }, skipLock: true, batchSize: BATCH, ...options });
+    };
+    try {
+      await seed(storage.backend(), layout, [1, 2, 3, 4, 5].map((n, i) => ({ uuid: `r${i}`, n, edits: 0 })));
+      try {
+        await start(crasher);
+      } catch (error) {
+        if (!(error instanceof Crash || (error as Error).cause instanceof Crash)) throw error;
+        await start().catch((interrupted: unknown) => {
+          if (!(interrupted instanceof MigrationInterruptedError) || !store.answer) throw interrupted;
+          return start(undefined, { interruptedPage: store.answer(crasher) });
+        });
+      }
+      const want = [0, 1, 3, 4].map((i) => ({ uuid: `r${i}`, n: (i + 1) * 10, edits: edits.get(`r${i}`) }));
+      expect({ at, after, rows: await readBack(storage.backend(), layout) }).toEqual({ at, after, rows: want });
+      return crasher.count;
+    } finally {
+      await storage.close();
+    }
+  };
+
+  for (const store of STORES) {
+    it.concurrent(`${store.name} keeps what it wrote, and applies the migration once`, async (context) => {
+      await exclusive(store.name, async () => {
+        const probe = await store.open();
+        if (!probe) return context.skip() as never;
+        await probe.close();
+        const count = await run(store, Number.POSITIVE_INFINITY, false);
+        expect(count).toBeGreaterThan(0);
+        for (let at = 1; at <= count; at++) for (const after of [false, true]) await run(store, at, after);
       });
     }, 900_000);
   }

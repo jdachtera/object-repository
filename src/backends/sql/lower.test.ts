@@ -81,7 +81,7 @@ describe("lowering to Postgres", () => {
       postgresDialect,
       present
     )!;
-    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN "tier" text COLLATE "C"`);
+    expect(statements[0]!.sql).toBe(`ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "tier" text COLLATE "C"`);
     expect(statements[1]!.sql).toBe(`UPDATE "User" SET "tier" = $1 WHERE "tier" IS NULL`);
     expect(statements[1]!.params).toEqual(["free"]);
   });

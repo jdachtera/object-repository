@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
+import { afterColumnsRead, anotherProcess, betweenReadAndWrite } from "../testing/migrationScenarios.testutil.js";
 import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { derivedFieldNames, derivedFields } from "../repository/derived.js";
 import { integer, text, vector } from "../properties/factories.js";
@@ -249,34 +250,12 @@ describe("a migration that rewrites an indexed field leaves its copies right", (
   });
 });
 
-/**
- * Run `action` once, right after the migration has read a page of the model's records and before it can
- * write what it made of them: what another process does meanwhile. Inside a transaction too.
- */
-function betweenReadAndWrite(backend: Backend, action: (page: JsonObject[]) => Promise<void>, onPage = 1): { fired: () => boolean } {
-  let pages = 0;
-  const watch = (store: Backend) => {
-    const query = store.query.bind(store);
-    store.query = async (plan, ctx) => {
-      const page = await query(plan, ctx);
-      if (plan.model === MODEL && plan.order[0]?.property === "uuid" && plan.paging.end !== undefined && page.length && ++pages === onPage) await action(page);
-      return page;
-    };
-    const transactional = store as Partial<{ transaction(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown> }>;
-    const transaction = transactional.transaction?.bind(store);
-    if (transaction) transactional.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx)), ctx);
-    return store;
-  };
-  watch(backend);
-  return { fired: () => pages >= onPage };
-}
-
 describe("the fill of a portable index, while the application writes", () => {
   onEveryEngine(engines, "keeps what another writer stored between its read and its write", async (backend) => {
     await seed(backend, []);
     const migrating = build(backend);
     const live = build(backend).docs; // another process, already on the new build
-    const race = betweenReadAndWrite(backend, async () => {
+    const race = betweenReadAndWrite(backend, MODEL, async () => {
       await live.patch("p1", { body: set("fresh words"), embedding: set([-1, -1, -1]) });
       await live.patch("p2", { n: set(20) }); // another field: the record still needs its copies
       await live.removeWhere(eq("uuid", "p3"));
@@ -295,6 +274,7 @@ describe("the fill of a portable index, while the application writes", () => {
     const first = build(backend);
     betweenReadAndWrite(
       backend,
+      MODEL,
       async () => {
         const patched = live.patch("p1", { title: set("written meanwhile") }).then(() => "written");
         const waited = new Promise((resolve) => setTimeout(resolve, 3000, "held up by the migration"));
@@ -308,7 +288,7 @@ describe("the fill of a portable index, while the application writes", () => {
 
     const second = build(backend);
     const reads: string[] = [];
-    betweenReadAndWrite(backend, async (page) => void reads.push(...page.map((row) => String(row.uuid))));
+    betweenReadAndWrite(backend, MODEL, async (page) => void reads.push(...page.map((row) => String(row.uuid))));
     await second.orm.migrate([{ name: "0001_portable", up: addIndexes }], { batchSize: 2 });
     expect(await outOfStep(backend)).toEqual([]);
     return { resumedAt: reads, found: await found(second.docs, "meanwhile") };
@@ -321,7 +301,7 @@ describe("a fill an earlier run didn't finish", () => {
     (await backend.query({ model: MIGRATION_LOG_MODEL, where: everything(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT)).map((row) => [row.name, row.phase, row.status, row.cursor ?? null]).sort();
   /** Run `migrations` and die where the fill has read its second page. */
   const dieFilling = async (backend: Backend, orm: RepositoryManager, migrations: Migration[], options: MigrateOptions = {}) => {
-    betweenReadAndWrite(backend, () => Promise.reject(new Error("the process dies here")), 2);
+    betweenReadAndWrite(backend, MODEL, () => Promise.reject(new Error("the process dies here")), 2);
     await expect(orm.migrate(migrations, { batchSize: 2, ...options })).rejects.toThrow("the process dies here");
   };
 
@@ -441,17 +421,31 @@ describe("addIndex with portable where migrations own the schema", () => {
   });
 });
 
-onEveryEngine(engines, "a column the starting application adds while the migration does is there for both", async (backend) => {
-  await seed(backend, []);
-  // The table as the step reads it, just before another process provisions the model.
-  const store = backend as Backend & Partial<{ liveColumns(model: string): Promise<Set<string>> }>;
-  const read = store.liveColumns?.bind(backend);
-  if (read) store.liveColumns = async (model) => new Set([...(await read(model))].filter((name) => !name.startsWith("__")));
-  const { orm } = build(backend);
-  await orm.ready();
-  await orm.migrate([{ name: "0001_portable", up: addIndexes }]);
-  return outOfStep(backend);
-}, undefined, Object.fromEntries(["SQLite", "Postgres", "Postgres (pg-mem)"].map((name) => [name, "the statement fails there, and the next run finds the column"])));
+describe("a column the starting application adds while the migration does is there for both", () => {
+  const add: Migration = { name: "0001_portable", up: addIndexes };
+  const starting = (backend: Backend) => build(backend).orm.ready();
+  // A deploy step: it has the models' layouts, and provisions none of them.
+  const layouts = new RepositoryManager({ backend: new InMemoryBackend() });
+  layouts.define({ name: MODEL, properties, indexes: [WORDS, NEAR] });
+  const migrating = (backend: Backend) => runMigrations(backend, [add], { models: layouts.layouts() });
+  for (const [order, reading, first, second] of [
+    ["the application adds it first", "addField", migrating, starting],
+    ["the migration adds it first", "provision", starting, migrating]
+  ] as const) {
+    onEveryEngine(engines, order, async (backend) => {
+      await seed(backend, []);
+      const other = anotherProcess(backend);
+      const race = afterColumnsRead(backend, MODEL, reading, async (columns) => {
+        expect([...columns].filter((name) => name.startsWith("__"))).toEqual([]);
+        await second(other);
+      });
+      await first(backend);
+      expect(race.fired()).toBe(other !== backend);
+      if (!race.fired()) await second(other); // no columns to add
+      return [await outOfStep(backend), await outOfStep(other)];
+    });
+  }
+});
 
 it("addIndex doesn't create the column a later rename is to give its name", async () => {
   const backend = new SQLiteBackend(new DatabaseSync(":memory:"));

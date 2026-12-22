@@ -49,7 +49,7 @@ const NO_COMPILE = "no caller asks a decorator for a compiled query";
 const maintenance = Object.fromEntries(
   [
     "columnar", "registeredIndexes", "lowerMigrationOp", "lowerMigrationOpRecorded", "previewMigrationOps", "applySchemaOps",
-    "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel"
+    "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel", "queueRewrite"
   ].map((name) => [name, UNWRAPPED])
 );
 const queue = { discardPending: OWN, takePending: OWN, restorePending: OWN, registerModel: OWN, migrationTarget: OWN };

@@ -8,7 +8,9 @@ import { isWidening } from "../migrations/ops.js";
 import { everything } from "../migrations/paging.js";
 import { SYSTEM_CONTEXT, type JsonObject, type JsonValue } from "../core/types.js";
 import type { Backend, FieldSpec, IndexSpec } from "../core/Backend.js";
-import type { Migration, MigrationBuilder, RecordTransform, StoredType } from "../migrations/types.js";
+import { SqlBackend, type SqlExecutor } from "../backends/sql/SqlBackend.js";
+import type { SqlDialect } from "../backends/sql/dialect.js";
+import type { Migration, MigrationBuilder, MigrationOp, RecordTransform, StoredType } from "../migrations/types.js";
 import { rollbackMigrations, runMigrations, type RunnerOptions } from "../migrations/run.js";
 import { derivedFields, derivedFieldNames, withDerivedFields } from "../repository/derived.js";
 
@@ -387,3 +389,84 @@ export async function readBack(backend: Backend, final: FieldSpec[]): Promise<Js
  */
 export const exceeds15Digits = (rows: JsonObject[]): boolean =>
   rows.some((row) => Object.values(row).some((value) => typeof value === "number" && Number(value.toPrecision(15)) !== value));
+
+/**
+ * Run `action` right after the migration has read each page of `model`'s records and before it can write what it
+ * made of them: what another process does meanwhile. Inside a transaction too.
+ */
+export function onEachPage(backend: Backend, model: string, action: (page: JsonObject[]) => Promise<void>): void {
+  const watch = (store: Backend) => {
+    const query = store.query.bind(store);
+    store.query = async (plan, ctx) => {
+      const page = await query(plan, ctx);
+      if (plan.model === model && plan.order[0]?.property === "uuid" && plan.paging.end !== undefined && page.length) await action(page);
+      return page;
+    };
+    const transactional = store as Partial<{ transaction(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown> }>;
+    const transaction = transactional.transaction?.bind(store);
+    if (transaction) transactional.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx)), ctx);
+    return store;
+  };
+  watch(backend);
+}
+
+/** `onEachPage`, on one page only. */
+export function betweenReadAndWrite(
+  backend: Backend,
+  model: string,
+  action: (page: JsonObject[]) => Promise<void>,
+  onPage = 1
+): { fired: () => boolean } {
+  let pages = 0;
+  onEachPage(backend, model, async (page) => {
+    if (++pages === onPage) await action(page);
+  });
+  return { fired: () => pages >= onPage };
+}
+
+/** The same store as another process has it: a backend of its own over the same database. (A document store: the same one.) */
+export function anotherProcess(backend: Backend): Backend {
+  if (!(backend instanceof SqlBackend)) return backend;
+  const { dialect, exec } = backend as unknown as { dialect: SqlDialect; exec: SqlExecutor };
+  return new SqlBackend(dialect, exec, { capabilities: backend.capabilities, interactiveTransactions: dialect.name !== "sqlite" });
+}
+
+/**
+ * Run `action` once, right after `backend` has read which columns `model`'s table has and before it acts on what
+ * it read: what another process changes in between. `reading`: for provisioning the model (`registerModel`), or for a
+ * migration's `addField`. `fired`: whether it ran at all; a document store has no columns to read.
+ */
+export function afterColumnsRead(backend: Backend, model: string, reading: "provision" | "addField", action: (columns: Set<string>) => Promise<unknown>): { fired: () => boolean } {
+  let fired = false;
+  type Internals = Backend & {
+    liveColumns?(model: string): Promise<Set<string>>;
+    lowerMigrationOp(op: MigrationOp, ctx: unknown): Promise<unknown>;
+    lowerMigrationOpRecorded(op: MigrationOp, ctx: unknown, record: unknown): Promise<unknown>;
+    transaction?(fn: (tx: Backend) => Promise<unknown>, ctx: unknown): Promise<unknown>;
+  };
+  const watch = (store: Internals): Internals => {
+    const read = store.liveColumns?.bind(store);
+    if (!read) return store;
+    let armed = reading === "provision";
+    for (const lower of ["lowerMigrationOp", "lowerMigrationOpRecorded"] as const) {
+      const run = store[lower].bind(store) as (...args: unknown[]) => Promise<unknown>;
+      store[lower] = async (...args: unknown[]) => {
+        armed ||= (args[0] as MigrationOp).kind === "addField";
+        return run(...args);
+      };
+    }
+    store.liveColumns = async (name) => {
+      const columns = await read(name);
+      if (armed && !fired && name === model) {
+        fired = true;
+        await action(columns);
+      }
+      return columns;
+    };
+    const transaction = store.transaction?.bind(store);
+    if (transaction) store.transaction = (fn, ctx) => transaction((tx) => fn(watch(tx as Internals)), ctx);
+    return store;
+  };
+  watch(backend as Internals);
+  return { fired: () => fired };
+}

@@ -40,7 +40,8 @@ export type StoredType = "text" | "integer" | "bigint" | DecimalType | VectorTyp
 
 /**
  * A portable per-record rewrite. Returning `null` removes the record. Receives the *stored* JSON form
- * (below the Repository's encode/decode), so it sees exactly what the backend holds.
+ * (below the Repository's encode/decode), so it sees exactly what the backend holds. It is called again for a
+ * record the application changed before the result was written, so it computes from the record alone.
  */
 export type RecordTransform = (record: Readonly<JsonObject>, model: string) => JsonObject | null;
 

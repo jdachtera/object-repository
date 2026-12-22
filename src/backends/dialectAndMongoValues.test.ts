@@ -45,7 +45,7 @@ describe("SQL dialect statement builders", () => {
     expect(pg.dropColumn("T", "c")).toBe('ALTER TABLE "T" DROP COLUMN "c"');
     expect(pg.renameColumn("T", "a", "b")).toBe('ALTER TABLE "T" RENAME COLUMN "a" TO "b"');
     expect(pg.alterColumnType("T", "a", "X")).toBe('ALTER TABLE "T" ALTER COLUMN "a" TYPE X');
-    expect(pg.addColumn("T", "c", "X")).toBe('ALTER TABLE "T" ADD COLUMN "c" X');
+    expect(pg.addColumn("T", "c", "X")).toBe('ALTER TABLE "T" ADD COLUMN IF NOT EXISTS "c" X');
     expect(pg.dropTable("T")).toBe('DROP TABLE IF EXISTS "T"');
     expect(pg.dropIndex("T", "i")).toBe('DROP INDEX IF EXISTS "i"');
     expect(my.dropColumn("T", "c")).toBe("ALTER TABLE `T` DROP COLUMN `c`");
