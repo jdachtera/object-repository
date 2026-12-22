@@ -127,6 +127,32 @@ export interface SqlRawQuery {
   params?: unknown[];
 }
 
+/** The savepoint of one write in a transaction on MySQL (`SqlBackend.inScope`). */
+const WRITE_SAVEPOINT = "object_repository_write";
+
+/** ER_LOCK_DEADLOCK: the server has rolled back the whole transaction. */
+const MYSQL_DEADLOCK = 1213;
+
+/** `exec`, telling `failed` of each statement that does. */
+function watched(exec: SqlExecutor, failed: (error: unknown) => void): SqlExecutor {
+  return new Proxy(exec, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== "function") return value;
+      const method = (value as (...args: unknown[]) => unknown).bind(target);
+      if (key !== "run") return method;
+      return async (...args: unknown[]) => {
+        try {
+          return await method(...args);
+        } catch (error) {
+          failed(error);
+          throw error;
+        }
+      };
+    }
+  });
+}
+
 /** Rows per multi-row statement — bounded so `rows × columns` params stay well under driver limits. */
 const MAX_BATCH_ROWS = 500;
 
@@ -288,6 +314,8 @@ export class SqlBackend
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
   private held: ChangeEvent[] | null = null;
+  /** In a transaction: the last write in it (`inScope`). */
+  private scopeTurn: Promise<unknown> = Promise.resolve();
   /** See `nativePartialIndexes`. */
   private nativePartial: Promise<boolean> | undefined;
 
@@ -1625,9 +1653,10 @@ export class SqlBackend
       await this.writeChanges(exec, saved, removed.filter((change) => !change.where || removals.certain.has(change)));
       await this.removeConditionally(exec, removals, kept, settled);
     };
+    const several = rewrites.length + saved.length + inserts.length + removed.length > 1;
     const write = async () => {
       if (this.exec.transaction) await this.exec.transaction(writes);
-      else await writes(this.exec);
+      else await this.inScope(() => writes(this.exec), several);
       await Promise.all(settled);
     };
     try {
@@ -1852,7 +1881,7 @@ export class SqlBackend
     };
     let written: PersistedChange[];
     try {
-      written = this.exec.transaction ? await this.exec.transaction(run) : await run(this.exec);
+      written = this.exec.transaction ? await this.exec.transaction(run) : await this.inScope(() => run(this.exec), true);
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
@@ -2220,6 +2249,30 @@ export class SqlBackend
     return this.inTransaction(fn, ctx);
   }
 
+  /**
+   * Run the statements of one write inside a transaction, all of them or none. On MySQL a statement that fails leaves
+   * those before it standing, for the commit of a caller who has caught the error: so the write (of `several` records)
+   * is a savepoint there, and one at a time, since a savepoint takes back all that has run since. Postgres gives the
+   * whole transaction up (`inTransaction`).
+   */
+  private inScope<T>(write: () => Promise<T>, several: boolean): Promise<T> {
+    if (!this.held || this.dialect.name !== "mysql") return write();
+    const run = this.scopeTurn.then(async () => {
+      if (!several) return write();
+      await this.exec.run(`SAVEPOINT ${WRITE_SAVEPOINT}`, []);
+      try {
+        const result = await write();
+        await this.exec.run(`RELEASE SAVEPOINT ${WRITE_SAVEPOINT}`, []);
+        return result;
+      } catch (error) {
+        await this.exec.run(`ROLLBACK TO SAVEPOINT ${WRITE_SAVEPOINT}`, []).catch(() => {}); // (gone with a deadlock)
+        throw error;
+      }
+    });
+    this.scopeTurn = run.catch(() => {});
+    return run;
+  }
+
   private async inTransaction<T>(fn: (tx: Backend) => Promise<T>, ctx: Context, provision = true): Promise<T> {
     // Provision every known model *before* opening the tx: MySQL implicitly commits on DDL, so any
     // CREATE/ALTER inside the tx would silently break its atomicity. A model whose provisioning failed
@@ -2247,8 +2300,16 @@ export class SqlBackend
     // Writes queued on this (outer) backend, before the transaction or while it runs, are not its: they
     // belong to whoever queued them, and go out with their own persist() whether it commits or not.
     const result = await this.exec.transaction(async (txExec) => {
-      scoped = this.forTransaction(txExec);
+      let failed: { error: unknown } | undefined;
+      scoped = this.forTransaction(watched(txExec, (error) => (failed ??= { error })));
       const result = await fn(scoped);
+      // A statement was refused, and `fn` went on: the transaction may have ended with it. Postgres would answer the COMMIT
+      // with a rollback, and no error; MySQL has rolled back on a deadlock, and would commit what came after it.
+      if (failed) {
+        const { error } = failed;
+        const ended = (error as { errno?: unknown } | null)?.errno === MYSQL_DEADLOCK || (await txExec.run("SELECT 1", []).then(() => false, () => true));
+        if (ended) throw scoped.uniqueViolation(error) ?? error;
+      }
       await scoped.persist(ctx);
       return result;
     }, { interactive: true });

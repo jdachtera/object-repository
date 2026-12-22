@@ -66,6 +66,9 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
   across an `await` share that `persist()` too; `orm.transaction()` keeps each one's apart. `save(a)` and then a
   `create(b)` that is refused stores `a`: use `queueCreate` for two records that only make sense together. A backend
   from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
+- In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
+  the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
+  has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
 
 ## 3. Caches over a shared database
 

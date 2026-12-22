@@ -7,7 +7,7 @@ import { describe, it, expect } from "vitest";
 import { useEngines, onEveryEngine, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { integer, relationToOne, text } from "../properties/factories.js";
-import { eq } from "../expressions/builders.js";
+import { all, eq } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -224,6 +224,45 @@ describe("inside a transaction", () => {
       });
     const outcome = [...(await told(run("a"))), ...(await told(run("taken")))];
     return { outcome, stored: await stored() };
+  }, 120_000, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+
+  // Whether it goes on is the engine's: the reference, which writes at the end, fails then; Postgres has given it up.
+  onEveryEngine(engines, "a refused write that is caught is not said to be stored, nor what was, that isn't", async (backend) => {
+    const { orm, items, logs, stored } = await open(backend);
+    const lines = async () => (await backend.query({ model: "fot_log", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx)).map((row) => row.uuid);
+    const out: Record<string, unknown> = {};
+    const refusals: Record<string, (mine: typeof items) => Promise<unknown>> = {
+      "persist()": (mine) => mine.save(mine.createInstance({ uuid: "x", key: "taken", n: 0 })).persist(),
+      "create()": (mine) => mine.create({ uuid: "x", key: "taken" }),
+      "patch()": (mine) => mine.patch("1", { key: "taken" }),
+      "patchWhere()": (mine) => mine.patchWhere(eq("n", 0), { n: inc(1), key: "same" })
+    };
+    for (const [how, write] of Object.entries(refusals)) {
+      await logs.removeWhere(all());
+      const outcome = await orm
+        .transaction(async (tx) => {
+          const [mine, log] = [tx.repository<typeof items>("fot_item"), tx.repository<typeof logs>("fot_log")];
+          await log.save(log.createInstance({ uuid: "before", line: "" })).persist();
+          log.save(log.createInstance({ uuid: "with", line: "" })); // goes down with a refused persist()
+          await write(mine).catch((error: Error) => expect(error).toBeInstanceOf(UniqueConstraintError));
+          log.save(log.createInstance({ uuid: "after", line: "" }));
+          await log.persist().catch(() => {});
+        })
+        .then(() => "committed", (error: Error) => error.name);
+      const found = await lines();
+      const items_ = (await backend.query({ model: "fot_item", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx)).map((row) => [row.uuid, row.key, row.n]);
+      expect(items_).toEqual([["0", "taken", 0], ["1", "one", 0]]);
+      if (outcome === "committed") expect(found).toEqual(how === "persist()" ? ["after", "before"] : expect.arrayContaining(["after", "before"]));
+      else expect([outcome, found]).toEqual(["UniqueConstraintError", []]);
+      out[how] = true;
+    }
+    // One that is refused before it reaches the database ends nothing.
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      await expect(mine.create({ uuid: "0", key: "new" })).rejects.toBeInstanceOf(UniqueConstraintError);
+      await mine.create({ uuid: "2", key: "two" });
+    });
+    return { out, stored: await stored() };
   }, 120_000, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
 
   onEveryEngine(engines, "a removal refused by a relation takes nothing with it that was persisted before", async (backend) => {
