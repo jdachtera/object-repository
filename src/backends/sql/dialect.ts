@@ -8,7 +8,7 @@
  * table / index / upsert / paging DDL.
  */
 import { fnv1a } from "../../core/hash.ts";
-import type { VectorMetric } from "../../core/vector.ts";
+import { vectorDimensions, type VectorMetric } from "../../core/vector.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
@@ -175,12 +175,14 @@ export interface SqlDialect {
     rank(columns: readonly string[], config: string): string;
   };
   /**
-   * Nearest-vector search (Postgres with pgvector) over vectors kept as text: `distance` from `column` to a
-   * bound vector's text (smaller is nearer; `vectorScore` is made of it), and the statement of an index that
-   * serves it. `type` is the engine's: `halfvec` indexes up to 4,000 dimensions, `vector` 2,000. `schema` is
-   * the extension's, named throughout: it need not be on the connection's search path.
+   * Nearest-vector search (Postgres with pgvector) over a column of its type, or of text cast to it (a cast of
+   * a `vector(n)` column to `vector(n)` is the column itself, for an index too): the column type, the
+   * `distance` from `column` to a bound vector's text (smaller is nearer; `vectorScore` is made of it), and the
+   * statement of an index that serves it. `type` is the engine's: `halfvec` indexes up to 4,000 dimensions,
+   * `vector` 2,000. `schema` is the extension's, named throughout: it need not be on the search path.
    */
   vector?: {
+    columnType(schema: string, dimensions: number): string;
     distance(schema: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
     index(schema: string, model: string, name: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
   };
@@ -208,8 +210,12 @@ export interface SqlDialect {
   finalize(sql: string): string;
   /** Quoted table reference for use in a statement. */
   ref(model: string): string;
-  /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
-  createTable(model: string, fields: FieldSpec[]): string;
+  /**
+   * `CREATE TABLE … (uuid, <col type>, …)` if absent. `columnType` stands in for the dialect's own where the
+   * server has more to offer (a native vector column). Vectors come last, behind `_extra`: SQLite reads a row
+   * from its start, and would read through some 19 KB of each to reach a column behind it.
+   */
+  createTable(model: string, fields: FieldSpec[], columnType?: (type: string) => string): string;
   /**
    * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
    * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
@@ -242,7 +248,10 @@ export interface SqlDialect {
   columnsQuery(model: string): { sql: string; params: unknown[] };
   /** Query the names of a table's existing indexes, in the same schema as `columnsQuery`. Rows expose `name`. */
   indexesQuery(model: string): { sql: string; params: unknown[] };
-  /** Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose `column_name` and `data_type`. */
+  /**
+   * Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose
+   * `column_name` and `data_type`. (On Postgres the two are one query: a vector column shows there.)
+   */
   columnTypesQuery(model: string): { sql: string; params: unknown[] };
   /** `ALTER TABLE <table> ADD COLUMN <col> <type>` — add a newly-declared field to an existing table. */
   addColumn(model: string, name: string, type: string): string;
@@ -401,22 +410,23 @@ export const OVERFLOW_COLUMN = "_extra";
  */
 function typeOf(types: Record<string, string>, type: string, decimal: (spec: { precision: number; scale: number }) => string): string {
   const spec = decimalSpec(type);
+  if (vectorDimensions(type) !== null) return types.text!;
   return spec ? decimal(spec) : (types[type] ?? types.scalar!);
 }
 
 const PG_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `numeric(${precision},${scale})`;
 const MYSQL_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `decimal(${precision},${scale})`;
 
-function columnDefs(
-  fields: FieldSpec[],
-  types: Record<string, string>,
-  quote: (n: string) => string,
-  decimal: (spec: { precision: number; scale: number }) => string
-): string {
-  const cols = [`${quote("uuid")} ${types.uuid} PRIMARY KEY`];
-  for (const f of fields) cols.push(`${quote(ident(f.name))} ${typeOf(types, f.type, decimal)}`);
-  cols.push(`${quote(OVERFLOW_COLUMN)} ${types.json}`);
-  return cols.join(", ");
+/** The columns of a new table, vectors last (`SqlDialect.createTable`). */
+export function columnDefs(fields: readonly FieldSpec[], columnType: (type: string) => string, quote: (name: string) => string): string {
+  const define = (list: readonly FieldSpec[]) => list.map((field) => `${quote(ident(field.name))} ${columnType(field.type)}`);
+  const isVector = (field: FieldSpec) => vectorDimensions(field.type) !== null;
+  return [
+    `${quote("uuid")} ${columnType("uuid")} PRIMARY KEY`,
+    ...define(fields.filter((field) => !isVector(field))),
+    `${quote(OVERFLOW_COLUMN)} ${columnType("json")}`,
+    ...define(fields.filter(isVector))
+  ].join(", ");
 }
 
 /** A functional key part over the SHA-256 of a string expression: 32 bytes, NULL where it is NULL. */
@@ -538,12 +548,13 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       rank: (columns, config) => `ts_rank(${tsDocument(columns, config)}, websearch_to_tsquery('${tsConfig(config)}', ?))`
     },
     vector: {
+      columnType: (schema, dimensions) => `${pgSchema(schema)}.vector(${Number(dimensions)})`,
       distance: (schema, column, type, dimensions, metric) => {
-        const cast = `"${ident(schema)}".${type}(${Number(dimensions)})`;
-        return `(${column}::${cast} OPERATOR("${ident(schema)}".${PG_VECTOR[metric].operator}) ?::${cast})`;
+        const cast = `${pgSchema(schema)}.${type}(${Number(dimensions)})`;
+        return `(${column}::${cast} OPERATOR(${pgSchema(schema)}.${PG_VECTOR[metric].operator}) ?::${cast})`;
       },
       index: (schema, model, name, column, type, dimensions, metric) =>
-        `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::"${ident(schema)}".${type}(${Number(dimensions)})) "${ident(schema)}".${type}_${PG_VECTOR[metric].ops}_ops)`
+        `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::${pgSchema(schema)}.${type}(${Number(dimensions)})) ${pgSchema(schema)}.${type}_${PG_VECTOR[metric].ops}_ops)`
     },
     json: {
       has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,
@@ -565,7 +576,8 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       return sql.replace(/\?/g, () => `$${++i}`);
     },
     ref: (m) => `"${ident(m)}"`,
-    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`, PG_DECIMAL)})`,
+    createTable: (m, fields, columnType = (type) => typeOf(types, type, PG_DECIMAL)) =>
+      `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, columnType, (n) => `"${n}"`)})`,
     createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
       const parts = keys.map((key) => {
         const part =
@@ -580,10 +592,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${parts.join(", ")})${partial}`;
     },
     dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
-    columnsQuery: (m) => ({
-      sql: `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
-      params: [ident(m)]
-    }),
+    columnsQuery: (m) => dialect.columnTypesQuery(m),
     indexesQuery: (m) => ({
       sql: `SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1`,
       params: [ident(m)]
@@ -660,7 +669,7 @@ export const mysqlDialect: SqlDialect = {
   // The table's collation (`MYSQL_COLLATION`) is every string column's, including a column added later.
   // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
-    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``, MYSQL_DECIMAL)}) COLLATE=${MYSQL_COLLATION}`,
+    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, (type) => typeOf(MYSQL_TYPES, type, MYSQL_DECIMAL), (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
   createIndex: (m, name, keys, unique, columnTypes, where) =>
     `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
@@ -716,6 +725,15 @@ export const mysqlDialect: SqlDialect = {
 export function physicalIndexName(model: string, name: string, limit = 63): string {
   const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
   return full.length <= limit ? full : `${full.slice(0, limit - 9)}_${fnv1a(full)}`;
+}
+
+/**
+ * A schema's name as the catalog has it, quoted. Not one of the library's own names, so it can hold anything;
+ * what isn't a letter, digit or underscore goes in by its code point, which no `finalize` takes for a placeholder.
+ */
+function pgSchema(name: string): string {
+  if (IDENT.test(name)) return `"${name}"`;
+  return `U&"${[...name].map((char) => (/\w/.test(char) ? char : `\\+${char.codePointAt(0)!.toString(16).padStart(6, "0")}`)).join("")}"`;
 }
 
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */

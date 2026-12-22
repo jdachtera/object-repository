@@ -79,7 +79,8 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
     - `ensureSchema: false` issues no DDL.
 - **Provisioning:** each model is a table in `current_schema()`. It has one typed column per scalar
   field and a `_extra` JSON column for the rest. Text columns are `COLLATE "C"`, so text sorts by code
-  point, as on every other engine. Indexes are named `<model>_<index>`. A partial unique index's `where`
+  point, as on every other engine. A `vector()` is a `vector(n)` column where pgvector is there when it is
+  added, else text ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)). Indexes are named `<model>_<index>`. A partial unique index's `where`
   becomes the index's `WHERE`.
 - **Queries:** pushed down to SQL:
   - filters, sorts, keyset paging and counts;

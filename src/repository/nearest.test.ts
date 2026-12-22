@@ -233,7 +233,7 @@ describe("pgvector", () => {
         if (available.length === 0) return ctx.skip("the server has no pgvector");
         await run(backend, sql);
       });
-    });
+    }, 120_000);
 
   live("builds one HNSW index per metric and searches through it", async (backend, sql) => {
     const { chunks } = await setup(backend, METRICS.map((metric) => ({ name: `by_${metric}`, fields: ["embedding"], vector: { metric } })), 2000);

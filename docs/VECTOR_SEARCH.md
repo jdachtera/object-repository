@@ -51,9 +51,26 @@ The number of dimensions belongs to the embedding model, so a new model means a 
 from a background job, switch the searches, then drop the old one. Changing `dimensions` in place would
 leave vectors of the old length behind, which Postgres then refuses to compare or index.
 
-The stored form is the text `[0.1,0.2,…]` in a text column. That is pgvector's own text format, so
-Postgres can cast it and index the cast, while every other engine, sync, patches and migrations treat it
-as the text it is. The cost is size: about 12 to 19 KB for 1,536 dimensions, where a binary form takes 6 KB.
+The stored form is the text `[0.1,0.2,…]`, each number the shortest decimal that names its 32-bit value: in
+a text column, in filters, in a sync, a patch, a migration and a copy. The cost is size: about 12 to 19 KB
+for 1,536 dimensions, where the numbers alone take 6 KB.
+
+**On Postgres with pgvector the column is of type `vector(n)`**, if the extension is there when the column is
+added (provisioning tries to create it, in the schema `public` where it may). Postgres then compares the
+numbers instead of parsing text. 10,000 rows of 1,536 dimensions, no index: an exact search takes 0.09 s
+instead of 2.8 s, writing them 3 s instead of 14 s, and the table 80 MB instead of 120 MB. What the
+application, a filter or a migration sees is the same text either way. It means:
+
+- Postgres refuses a vector of another length. A field declared with other `dimensions` than its column has is
+  reported to `onProvisionError`.
+- The column belongs to the extension: `DROP EXTENSION vector CASCADE` drops it with its values, and a dump
+  restores only where pgvector is installed.
+- A text column, from a time without the extension, goes on working, each search casting it. To convert it:
+  `ALTER TABLE chunks ALTER COLUMN embedding TYPE vector(1536) USING embedding::vector(1536)`, then restart the
+  application, which reads the column's type when it provisions the model.
+
+In a migration the field's type is `"vector(1536)"`: `m.addField("chunks", "embedding", "vector(1536)")`.
+`copyField` to it converts embeddings kept as `array()` or `json()` so far, and `retypeField` takes it to `"text"`.
 
 ### `nearest(field, vector, options)`
 
@@ -190,7 +207,7 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
 Provisioning builds the index while it holds the table against writes, as every index it builds; on a large
 table, build it yourself first with `CREATE INDEX CONCURRENTLY` under the same name (`<model>_<index>`).
 
-A vector index on Postgres is HNSW over `embedding::vector(n)`, or `halfvec` for 2,001 to 4,000 dimensions
+A vector index on Postgres is HNSW over the vectors, or over them as `halfvec` for 2,001 to 4,000 dimensions
 (pgvector 0.7+). Above that, comparison is exact in the database. The
 extension may be in any schema the role can use. Provisioning runs `CREATE EXTENSION IF
 NOT EXISTS vector`; if the server refuses, the model works without it and, unless the index is
@@ -211,4 +228,3 @@ NOT EXISTS vector`; if the server refuses, the model works without it and, unles
 - Combined text and vector ranking. Until then: run both and merge by rank.
 - Native search on Mongo (Vector Search), SQLite (sqlite-vec) and D1 (Vectorize).
 - `nearest()` in one request over a remote backend. Today the client pages through the compact copies.
-- A binary stored form.

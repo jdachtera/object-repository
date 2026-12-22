@@ -1,6 +1,6 @@
 /** Vectors as text, their scores, and the compact copy a `portable` vector index keeps. */
 import { describe, expect, it } from "vitest";
-import { compactScorer, compactVector, formatVector, isFlatCopy, parseVector, vectorIssue, vectorScore } from "./vector.js";
+import { canonicalVector, compactScorer, compactVector, formatVector, isFlatCopy, parseVector, vectorIssue, vectorScore } from "./vector.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
 describe("the stored form", () => {
@@ -11,6 +11,17 @@ describe("the stored form", () => {
     const read = parseVector(formatVector(vector))!;
     expect(read.map(Math.fround)).toEqual(vector.map(Math.fround));
     expect(formatVector(read)).toBe(formatVector(vector)); // stable: a re-save writes the same text
+  });
+
+  it("cuts off a half to the even digit, as Postgres does", () => {
+    expect(formatVector([1.00390625, 1.01171875, -100.00390625, 0.5, 4194304.5, 2 ** -24])).toBe("[1.0039062,1.0117188,-100.00391,0.5,4194304.5,5.9604645e-8]");
+  });
+
+  it("is what a native column's print is brought to", () => {
+    expect(canonicalVector("[1e-07,5e-05,1.5e+20,-1.234567e+06,-0,1.0039062]")).toBe("[1e-7,0.00005,150000000000000000000,-1234567,0,1.0039062]");
+    for (const text of ["[1]", "[-0]", "[1e+06]", "[0.1,-0]", "[]", "[-0.5,10,-0.25]"]) expect(canonicalVector(text)).toBe(formatVector(JSON.parse(text) as number[]));
+    const vector = Array.from({ length: 500 }, (_, i) => (i - 250) ** 5 / 2 ** (i % 60));
+    expect(canonicalVector(formatVector(vector))).toBe(formatVector(vector)); // changes nothing that is in the stored form
   });
 
   it("reads anything else as no vector", () => {

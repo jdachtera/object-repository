@@ -71,7 +71,7 @@ import { compileIndexPredicate, partialIndexWhere } from "./indexPredicate.ts";
 import { mapUniqueError, type UniqueIndexInfo } from "../sqlite/uniqueError.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 import { ProvisionWarning, RESERVED_MODEL_PREFIX } from "../../core/Backend.ts";
-import { formatVector, parseVector, vectorScore } from "../../core/vector.ts";
+import { canonicalVector, formatVector, parseVector, vectorDimensions, vectorScore, vectorType } from "../../core/vector.ts";
 
 /**
  * What a concrete backend provides: run a parameterized statement, and (optionally) run a set of
@@ -245,8 +245,13 @@ export class SqlBackend
   private readonly listeners = new Set<ChangeListener>();
   /** The server's answer to `dialect.collation`, once asked — shared with the transaction scopes. */
   private collationAnswer: { dialect?: Promise<SqlDialect> } = {};
-  /** The server's pgvector, `null` without it, once asked — shared with the transaction scopes. */
-  private vectorAnswer: { found?: Promise<PgVector | null> } = {};
+  /** The server's pgvector, `null` without it, once asked; `created`: after trying to create it. */
+  private vectorAnswer: { found?: Promise<PgVector | null>; created?: Promise<PgVector | null> } = {};
+  /**
+   * The columns of each model's table that are of pgvector's own type, with their dimensions (-1 where it names
+   * none): read from the catalog, since a `vector(n)` field is text in a table made without the extension.
+   */
+  private readonly vectorColumns = new Map<string, ReadonlyMap<string, number>>();
   /** What provisioning found for the operator about a model's vector indexes (`ProvisionWarning`). */
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
@@ -354,7 +359,7 @@ export class SqlBackend
       result = await this.dropIndexNamed(op.model, op.index);
     } else {
       if (op.kind === "copyField" && !(await this.copiesAsStored(op))) return null;
-      const dialect = await this.alterDialect();
+      const dialect = await this.columnDialect(typesOf(op), true);
       let statements = lowerToSql(op, dialect, present, "model" in op ? await this.indexColumnTypes(op) : undefined, await this.keyedPartial(op));
       if (!statements) return null;
       if (op.kind === "retypeField" && this.dialect.name === "mysql") statements = await this.keepingIndexes(op, statements);
@@ -614,8 +619,12 @@ export class SqlBackend
   ): Promise<boolean> {
     const declared = this.columnTypes(op.model);
     if (op.fromType && op.fromType !== op.type) return false;
+    // A native vector column prints its values in a form of its own: copied as it is only into another one.
+    const native = this.vectorColumns.get(op.model);
+    if (native?.has(op.from) || native?.has(op.to)) return native.get(op.from) === native.get(op.to);
     if (declared.has(op.from) || declared.has(op.to)) {
-      return (declared.get(op.from) ?? op.fromType) === op.type && declared.get(op.to) === op.type;
+      const type = textOfVector(op.type);
+      return textOfVector(declared.get(op.from) ?? op.fromType ?? "") === type && declared.get(op.to) === type;
     }
     const physical = catalog ?? new Map((await this.liveFieldSpecs(op.model)).map((field) => [field.name, field.type]));
     const kind = fieldTypeOfColumn(this.dialect.columnType(op.type));
@@ -650,8 +659,10 @@ export class SqlBackend
   async liveFieldSpecs(model: string): Promise<FieldSpec[]> {
     const probe = this.dialect.columnTypesQuery(model);
     const rows = await this.exec.run(probe.sql, probe.params);
+    const vectors = await this.readVectorColumns(model, rows);
     return rows
-      .map((row) => ({ name: String(row.column_name), type: fieldTypeOfColumn(String(row.data_type)) }))
+      .map((row) => String(row.column_name))
+      .map((name, i) => ({ name, type: vectors?.has(name) ? vectorType(vectors.get(name)!) : fieldTypeOfColumn(String(rows[i]!.data_type)) }))
       .filter((field) => field.name !== "uuid" && field.name !== OVERFLOW_COLUMN);
   }
 
@@ -735,8 +746,8 @@ export class SqlBackend
       return columns;
     };
     const previews: string[][] = [];
-    const dialect = await this.alterDialect();
     for (const op of ops) {
+      const dialect = await this.columnDialect(typesOf(op), false);
       const present = "model" in op ? await columnsOf(op.model) : new Set<string>();
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       const native = op.kind !== "copyField" || (await this.copiesAsStored(op, await catalogOf(op.model)));
@@ -766,7 +777,24 @@ export class SqlBackend
   private async liveColumns(model: string): Promise<Set<string>> {
     const probe = this.dialect.columnsQuery(model);
     const rows = await this.exec.run(probe.sql, probe.params);
+    await this.readVectorColumns(model, rows);
     return new Set(rows.map((row) => String(row.column_name)));
+  }
+
+  /** Keep which of `model`'s columns are pgvector's: asked only where the catalog's `columns` have a type that isn't built in. */
+  private async readVectorColumns(model: string, columns: Record<string, unknown>[]): Promise<ReadonlyMap<string, number> | undefined> {
+    const asked = this.dialect.name === "postgres" && columns.some((column) => column.data_type === "USER-DEFINED");
+    const rows = !asked
+      ? []
+      : await this.exec.run(
+          `SELECT a.attname AS "name", a.atttypmod AS "dimensions" FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid ` +
+            `JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace ` +
+            `WHERE n.nspname = current_schema() AND c.relname = $1 AND t.typname = 'vector' AND a.attnum > 0`,
+          [model]
+        );
+    if (rows.length) this.vectorColumns.set(model, new Map(rows.map((row) => [String(row.name), Number(row.dimensions)])));
+    else this.vectorColumns.delete(model);
+    return this.vectorColumns.get(model);
   }
 
   /**
@@ -858,25 +886,56 @@ export class SqlBackend
     return ["uuid", ...columns.map((field) => field.name), OVERFLOW_COLUMN].map((name) => this.dialect.column(name)).join(", ");
   }
 
-  /** The server's pgvector, or `null` where it has none this role can use (asked once; `again` after creating it). */
-  private pgVector(again = false): Promise<PgVector | null> {
+  /**
+   * The server's pgvector, or `null` where it has none this role can use, asked once. With `create`, a missing
+   * extension is created first where the server allows it: in `public` if it can be, since vector columns
+   * would go with the extension if the schema of one tenant held it and were dropped.
+   */
+  private async pgVector(create = false): Promise<PgVector | null> {
     const memo = this.vectorAnswer;
-    if (!memo.found || again) {
-      const answer = this.alterDialect().then(async (dialect) => {
-        if (!dialect.vector) return null;
-        const rows = await this.exec.run(
-          `SELECT e.extversion AS "version", n.nspname AS "schema" FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector' AND has_schema_privilege(n.oid, 'USAGE')`,
-          []
-        );
-        const [major = 0, minor = 0] = String(rows[0]?.version ?? "").split(".").map(Number);
-        return rows.length ? { version: major * 1000 + minor, schema: String(rows[0]!.schema) } : null;
-      });
-      memo.found = answer;
-      answer.catch(() => {
-        if (memo.found === answer) delete memo.found;
-      });
-    }
-    return memo.found;
+    const once = (key: "found" | "created", ask: () => Promise<PgVector | null>) => {
+      if (!memo[key]) {
+        const answer = ask();
+        memo[key] = answer;
+        answer.catch(() => {
+          if (memo[key] === answer) delete memo[key];
+        });
+      }
+      return memo[key];
+    };
+    const ask = async () => {
+      const dialect = await this.alterDialect();
+      if (!dialect.vector) return null;
+      const rows = await this.exec.run(
+        `SELECT e.extversion AS "version", n.nspname AS "schema" FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector' AND has_schema_privilege(n.oid, 'USAGE')`,
+        []
+      );
+      const [major = 0, minor = 0] = String(rows[0]?.version ?? "").split(".").map(Number);
+      return rows.length ? { version: major * 1000 + minor, schema: String(rows[0]!.schema) } : null;
+    };
+    const found = await (memo.created ?? once("found", ask));
+    if (found || !create || memo.created || !(await this.alterDialect()).vector) return found;
+    return once("created", async () => {
+      // Each attempt in a block of its own, so a refusal doesn't abort a transaction this runs in.
+      const attempt = (where: string, otherwise: string) => `BEGIN CREATE EXTENSION IF NOT EXISTS vector${where}; EXCEPTION WHEN OTHERS THEN ${otherwise}; END`;
+      await this.exec.run(`DO $$ ${attempt(" SCHEMA public", attempt("", "NULL"))} $$`, []);
+      return ask();
+    });
+  }
+
+  /**
+   * The dialect for statements that create columns of `types`: where pgvector is there (or, with `create`, can
+   * be), a `vector(n)` is a column of its type, which holds and compares numbers instead of parsing text.
+   */
+  private async columnDialect(types: readonly string[], create: boolean): Promise<SqlDialect> {
+    const dialect = await this.alterDialect();
+    const vector = types.some((type) => vectorDimensions(type) !== null) ? await this.pgVector(create) : null;
+    if (!vector) return dialect;
+    const columnType = (type: string) => {
+      const dimensions = vectorDimensions(type);
+      return dimensions === null ? dialect.columnType(type) : dialect.vector!.columnType(vector.schema, dimensions);
+    };
+    return { ...dialect, columnType, createTable: (model, fields) => dialect.createTable(model, fields, columnType) };
   }
 
   /**
@@ -890,15 +949,10 @@ export class SqlBackend
     const { metric, dimensions, portable } = index.vector!;
     const field = index.fields[0]!.path;
     const notice = (message: string) => {
-      if (!portable) this.notices.set(model, [...(this.notices.get(model) ?? []), `The vector index "${index.name}" on "${model}" ${message}`]);
+      if (!portable) this.notice(model, `The vector index "${index.name}" on "${model}" ${message}`);
     };
-    if (types.get(field) !== "text") return;
-    let vector = await this.pgVector();
-    if (!vector && (await this.alterDialect()).vector) {
-      // In a block of its own, so a refusal doesn't abort a transaction this runs in.
-      await this.exec.run("DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS vector; EXCEPTION WHEN OTHERS THEN NULL; END $$", []);
-      vector = await this.pgVector(true);
-    }
+    if (!holdsVectors(types.get(field))) return;
+    const vector = await this.pgVector(true);
     if (!vector) {
       notice(`wasn't built: the server has no pgvector extension this role can create or use. nearest() reads every matching record; install pgvector, or declare the index portable: "compact".`);
       return;
@@ -914,9 +968,15 @@ export class SqlBackend
     const [built] = await this.exec.run("SELECT indexdef AS \"def\" FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1", [name]);
     const ops = { cosine: "cosine", dot: "ip", euclidean: "l2" }[metric];
     const def = String(built?.def ?? "");
-    if (built && !(def.includes(`${type}(${dimensions})`) && def.includes(`${type}_${ops}_ops`))) {
+    // Over a native column the index is on the column, whose type says the dimensions, not on a cast.
+    const sized = def.includes(`${type}(${dimensions})`) || (type === "vector" && this.vectorColumns.get(model)?.get(field) === dimensions);
+    if (built && !(sized && def.includes(`${type}_${ops}_ops`))) {
       notice(`was built with another metric or number of dimensions, so searches don't use it. Drop it and add it again in a migration.`);
     }
+  }
+
+  private notice(model: string, message: string): void {
+    this.notices.set(model, [...(this.notices.get(model) ?? []), message]);
   }
 
   /** The records nearest to a vector, by pgvector (`VectorSearchingBackend`). */
@@ -925,7 +985,7 @@ export class SqlBackend
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
     const cols = this.columnTypes(plan.model);
-    if (cols.get(search.field) !== "text") return null;
+    if (!holdsVectors(cols.get(search.field))) return null;
     const vector = await this.pgVector();
     if (!vector) return null;
     const dialect = this.withRelated(await this.alterDialect(), plan.model);
@@ -1865,7 +1925,11 @@ export class SqlBackend
    * transaction ran (a `define()` meanwhile, or a re-registration with new fields).
    */
   private adoptSchema(scoped: SqlBackend): void {
+    if (scoped.vectorAnswer.created) this.vectorAnswer = scoped.vectorAnswer;
     for (const model of scoped.touched) {
+      const vectors = scoped.vectorColumns.get(model);
+      if (vectors) this.vectorColumns.set(model, vectors);
+      else this.vectorColumns.delete(model);
       const fields = scoped.schemas.get(model);
       if (fields) this.schemas.set(model, fields);
       else this.schemas.delete(model);
@@ -1893,7 +1957,8 @@ export class SqlBackend
       capabilities: this.capabilities
     });
     scoped.collationAnswer = this.collationAnswer;
-    scoped.vectorAnswer = this.vectorAnswer;
+    scoped.vectorAnswer = { ...this.vectorAnswer }; // an extension created in the transaction goes with it, unless it commits
+    this.vectorColumns.forEach((columns, model) => scoped.vectorColumns.set(model, columns));
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
@@ -1926,9 +1991,13 @@ export class SqlBackend
     return ["uuid", ...this.fields(model).map((f) => f.name), OVERFLOW_COLUMN];
   }
 
-  /** Column name → stored type, for schema-aware push-downs (text search, nested-JSON paths). */
+  /**
+   * Column name → stored type, for schema-aware push-downs (text search, nested-JSON paths). A vector field is
+   * `vector(n)` only where its column is, and text like any other where it isn't.
+   */
   private columnTypes(model: string): Map<string, string> {
-    return new Map(this.fields(model).map((f) => [f.name, f.type]));
+    const native = this.vectorColumns.get(model);
+    return new Map(this.fields(model).map(({ name, type }) => [name, native?.has(name) ? vectorType(native.get(name)!) : textOfVector(type)]));
   }
 
   /**
@@ -2114,17 +2183,23 @@ export class SqlBackend
     // looked for then: converting it (`sqliteColumnsSql`) is the schema owner's, and a backend built per
     // request (a Worker) would ask the database about every model on each one; such a table is caught when
     // a row of it is read or a write to it fails (`blobLayoutFailure`).
-    if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) return;
-    if (this.dialect.name === "sqlite") await this.blobLayout(model);
     const fields = this.fields(model);
+    const vectors = fields.filter((field) => vectorDimensions(field.type) !== null).map((field) => field.type);
+    if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) {
+      // Whether a vector is in a column of its own type is for the table to say, whoever made it.
+      if (vectors.length && this.dialect.name === "postgres") await this.liveColumns(model);
+      return;
+    }
+    if (this.dialect.name === "sqlite") await this.blobLayout(model);
     // Introspect first: create the table when absent, otherwise add any declared column the existing
     // table is missing. Only ever adds columns; dropping/renaming is a migration.
-    const columnsQuery = this.dialect.columnsQuery(model);
-    const readColumns = async () => new Set((await this.exec.run(columnsQuery.sql, columnsQuery.params)).map((r) => String(r.column_name)));
+    const readColumns = () => this.liveColumns(model);
     let present = await readColumns();
     if (present.size === 0) {
       try {
-        await this.exec.run(this.dialect.createTable(model, fields), []);
+        const dialect = vectors.length ? await this.columnDialect(vectors, true) : this.dialect;
+        await this.exec.run(dialect.createTable(model, fields), []);
+        if (vectors.length) await readColumns();
       } catch (error) {
         // Two processes creating the same table at once: Postgres can fail the second
         // `CREATE TABLE IF NOT EXISTS` on its own catalog's unique index. If the table is there now,
@@ -2134,9 +2209,9 @@ export class SqlBackend
       }
     }
     if (present.size > 0) {
-      for (const f of fields) {
-        if (present.has(f.name)) continue;
-        const dialect = await this.alterDialect();
+      const missing = fields.filter((field) => !present.has(field.name));
+      for (const f of missing) {
+        const dialect = await this.columnDialect([f.type], true);
         try {
           await this.exec.run(dialect.addColumn(model, f.name, dialect.columnType(f.type)), []);
         } catch (error) {
@@ -2144,6 +2219,12 @@ export class SqlBackend
           if (!(await readColumns()).has(f.name)) throw provisionError(`column "${f.name}" could not be added to "${model}"`, error);
         }
       }
+      if (missing.some((field) => vectors.includes(field.type))) await readColumns();
+    }
+    for (const { name, type } of fields) {
+      const [declared, actual] = [vectorDimensions(type), this.vectorColumns.get(model)?.get(name) ?? -1];
+      if (declared === null || actual < 0 || actual === declared) continue;
+      this.notice(model, `"${name}" on "${model}" is declared with ${declared} dimensions, and its column holds vectors of ${actual}, so Postgres refuses every new one. Another embedding model needs a field of its own (docs/VECTOR_SEARCH.md).`);
     }
     const types = this.columnTypes(model);
     const indexes = this.indexes.get(model) ?? [];
@@ -2224,6 +2305,7 @@ export class SqlBackend
       // type-exactly, as a filter on that path is. The record's value is read along the same path
       // (`uniqueKeyValue`). A dotted path through any other column (opaque to SQL) is left to the DB index.
       const keyColumn = (field: string): string | null => {
+        if (vectorDimensions(cols.get(field)) !== null) return null; // compared by an operator of pgvector's: the DB index's
         if (field === "uuid" || cols.has(field)) return this.dialect.column(field);
         const source = jsonSource(field, cols);
         return source && this.dialect.jsonExtract(source.column, source.path);
@@ -2320,6 +2402,13 @@ export class SqlBackend
     if (!this.ensureSchema && this.dialect.name === "sqlite" && "data" in row && !(OVERFLOW_COLUMN in row)) {
       // A row of a table still in the rc.3 blob layout, which `ensureSchema: false` didn't probe for.
       if (!this.fields(model).some((field) => field.name === "data")) throw new SqliteBlobLayoutError(model);
+    }
+    // A vector column's own way of printing a value (or, with a type parser registered on the driver, the
+    // numbers) as the text every other store holds.
+    for (const name of this.vectorColumns.get(model)?.keys() ?? []) {
+      const value = row[name];
+      if (typeof value === "string") row = { ...row, [name]: canonicalVector(value) };
+      else if (value != null) row = { ...row, [name]: formatVector(value as number[]) };
     }
     if (!this.schemas.has(model)) {
       // A model this backend was never told the fields of (no `registerModel`: read through a bare
@@ -2457,6 +2546,19 @@ function collapseSaves(changes: PersistedChange[]): PersistedChange[] {
     );
   }
   return [...byRecord.values()];
+}
+
+/** The type a column of `type` has where it isn't native: a vector is text. */
+const textOfVector = (type: string): string => (vectorDimensions(type) === null ? type : "text");
+
+/** Whether a column can hold a `vector()` field: one of pgvector's type, or text. */
+const holdsVectors = (type: string | undefined): boolean => type === "text" || vectorDimensions(type) !== null;
+
+/** The stored types of the columns `op` creates or changes. */
+function typesOf(op: MigrationOp): string[] {
+  if (op.kind === "createModel") return op.fields.map((field) => field.type);
+  if (op.kind === "addField") return [op.type];
+  return op.kind === "retypeField" ? [op.from, op.to] : [];
 }
 
 /** A provisioning step's failure: what failed, with the driver's error as the message's end and `cause`. */

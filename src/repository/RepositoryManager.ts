@@ -1,7 +1,7 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
 import { isDerivedName, LIBRARY_PREFIX, withDerivedFields } from "./derived.ts";
-import type { VectorMetric } from "../core/vector.ts";
+import { vectorType, type VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
@@ -944,7 +944,9 @@ function fieldSpecs(properties: PropertyMap, closed: (legacy: string) => boolean
     if (property.kind !== "scalar") continue;
     if (property.mirrors && closed(name)) continue;
     const legacy = heldBy.get(name);
-    fields.push(legacy ? { name, type: property.type, mirroredBy: legacy } : { name, type: property.type });
+    // A vector() is text everywhere but in a store that has a column type of its own for it.
+    const type = property.dimensions === undefined ? property.type : vectorType(property.dimensions);
+    fields.push(legacy ? { name, type, mirroredBy: legacy } : { name, type });
   }
   return fields;
 }

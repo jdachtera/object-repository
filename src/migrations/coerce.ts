@@ -12,13 +12,14 @@
  *
  * Stored forms, per type: `text` a string; `integer`/`float`/`date` a number (dates as epoch ms);
  * `boolean` a boolean; `json` the JSON *text* of the value (the `json()` codec stores a string);
- * `array` a JSON array; `scalar` any JSON value as-is.
+ * `array` a JSON array; `scalar` any JSON value as-is; `vector(n)` text such as `[0.1,0.2]`.
  */
 import type { JsonValue } from "../core/types.ts";
 import type { StoredType } from "./types.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalKey, decimalKeyText, decimalSpec, decimalUnits, isDecimalKey, type DecimalType } from "../core/decimal.ts";
+import { canonicalVector, formatVector, parseVector, vectorDimensions, vectorIssue, type VectorType } from "../core/vector.ts";
 
 /** A value that has no exact representation under the target type. */
 export class CoercionError extends ObjectRepositoryError {
@@ -52,8 +53,16 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
     if (typeof units === "string") throw new CoercionError(value, to);
     return decimalKey(units, decimal.precision, decimal.scale);
   }
-  switch (to as Exclude<StoredType, DecimalType>) {
+  const dimensions = vectorDimensions(to);
+  if (dimensions !== null) {
+    // Numbers in an array, or their JSON text: an embedding kept as `array()` or `json()` so far.
+    const vector = typeof value === "string" ? parseVector(value) : value;
+    if (vectorIssue(vector, dimensions) !== null) throw new CoercionError(value, to);
+    return formatVector(vector as number[]);
+  }
+  switch (to as Exclude<StoredType, DecimalType | VectorType>) {
     case "text":
+      if (typeof value === "string" && vectorDimensions(from) !== null) return canonicalVector(value); // as another engine printed it
       if (isDecimalKey(value as unknown)) return decimalKeyText(value as string); // the amount, not the key
       if (isBigintKey(value as unknown)) return bigintOfKey(value as string).toString(); // its decimal digits, not the key
       if (typeof value !== "string") return stringify(value);
@@ -102,6 +111,8 @@ export function coerce(value: JsonValue, to: StoredType, from?: StoredType): Jso
 export function fitsStored(value: JsonValue | undefined, type: StoredType): boolean {
   if (value === null || value === undefined) return true;
   if (decimalSpec(type)) return isDecimalKey(value as unknown);
+  const dimensions = vectorDimensions(type);
+  if (dimensions !== null) return parseVector(value)?.length === dimensions;
   switch (type) {
     case "text":
     case "json":

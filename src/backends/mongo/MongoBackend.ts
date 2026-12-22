@@ -35,6 +35,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { scan } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -719,7 +720,10 @@ export class MongoBackend
     const types = this.fieldTypes.get(model) ?? new Map<string, string>();
     for (const index of indexes) {
       if (!index.unique || index.text) continue;
-      const canHoldArray = (path: string) => !NEVER_HOLDS_ARRAYS.has(types.get(path.split(".")[0]!) ?? "");
+      const canHoldArray = (path: string) => {
+        const type = types.get(path.split(".")[0]!) ?? "";
+        return !NEVER_HOLDS_ARRAYS.has(type) && vectorDimensions(type) === null;
+      };
       const fields = index.fields.filter((field) => field.path !== "uuid" && canHoldArray(field.path));
       if (fields.length) await this.refuseStoredArrays(model, { ...index, fields }, new Map());
     }

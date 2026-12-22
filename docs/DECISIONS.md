@@ -103,6 +103,27 @@ patches can't deadlock) and apply the ops in JS with the reference's `applyPatch
 - For users: concurrent increments all count and an optimistic lock lets one writer through, at the
   cost of one round trip more than a compiled `UPDATE`.
 
+## 6d. How a vector is stored
+
+A `vector()` is the text `[0.1,0.2]` for everything that reads, compares, copies or sends one, on every
+engine. On Postgres with pgvector the column behind it is a native `vector(n)`.
+
+- Reason for text: every engine, sync, a patch, a migration and a driver without a type for it carry text as
+  it is, and old and new builds exchange it. A second, binary form would need a version of its own on the wire.
+- Reason for the native column: text is parsed for each comparison, 0.25 ms for 1,536 dimensions, which made
+  an exact search some 30 times slower.
+- Reason against a second, generated column beside the text: twice the storage, and every `SELECT *` would
+  have to leave it out.
+- What the column is comes from the catalog, never from the declaration, so a table made without the
+  extension keeps its text column and works. Values are read back through one function that gives Postgres's
+  way of printing a number the stored form; the digits are the same, since both write the shortest decimal,
+  rounding halves to even.
+- For users: an exact search reads numbers, and `DROP EXTENSION vector CASCADE` drops the vectors.
+
+The compact copy of a `portable` index holds signs around the vector's own mean and three numbers that
+describe its spread, not signs around zero: signs alone say nothing for vectors without negative values,
+and nothing about length, which the dot product and the euclidean distance depend on.
+
 ## 7. What to build next
 
 Joins returning both sides, recursive walks and a search box are built, each as reads through the

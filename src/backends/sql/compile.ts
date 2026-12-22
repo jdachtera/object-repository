@@ -23,6 +23,7 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
 import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
@@ -54,7 +55,7 @@ export function sortableColumn(property: string, columns?: ReadonlyMap<string, s
   if (!TOP.test(property)) return false;
   if (!columns) return true;
   const type = columns.get(property);
-  return type !== undefined && !JSON_ENCODED.has(type);
+  return type !== undefined && !JSON_ENCODED.has(type) && vectorDimensions(type) === null; // a vector's text orders by its digits
 }
 
 /**
@@ -310,6 +311,12 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     if (op === "!=") return { sql: `(${col} <> ${d.bigintHole} OR ${col} IS NULL)`, params: [digits] };
     return { sql: `${col} ${OP[op]} ${d.bigintHole}`, params: [digits] };
   }
+  if (vectorDimensions(kind) !== null) {
+    const numbers = vectorNumbers(value);
+    if (numbers === null || (op !== "=" && op !== "!=")) return null;
+    const col = `${d.column(property)}::real[]`;
+    return op === "=" ? { sql: `${col} = ?::real[]`, params: [numbers] } : { sql: `(${col} <> ?::real[] OR ${d.column(property)} IS NULL)`, params: [numbers] };
+  }
   if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
@@ -329,6 +336,16 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     return { sql: `${col} ${OP[op]} ${hole}`, params: [value] };
   }
   return null; // boolean / null → scan fallback (rare; per-dialect boolean binding differs)
+}
+
+/**
+ * A comparand of a native vector column (pgvector's type), whose value elsewhere is the text `[0.1,0.2]`: the
+ * numbers as a Postgres array literal. Arrays have operators of their own on every server, while pgvector's
+ * would have to be named with its schema. `null` for a text no stored vector has.
+ */
+function vectorNumbers(value: JsonValue): string | null {
+  const vector = parseVector(value);
+  return vector && formatVector(vector) === value ? `{${(value as string).slice(1, -1)}}` : null;
 }
 
 /**
@@ -372,6 +389,12 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     const col = d.column(property);
     const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
     return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+  }
+  if (vectorDimensions(columns?.get(property)) !== null) {
+    const params = values.map(vectorNumbers);
+    if (params.includes(null)) return null;
+    const member = `${d.column(property)}::real[] IN (${params.map(() => "?::real[]").join(", ")})`;
+    return { sql: kind === "in" ? member : `(${d.column(property)} IS NULL OR NOT (${member}))`, params };
   }
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
@@ -419,8 +442,9 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (!TOP.test(node.path)) return null;
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
-        // A bigint() column holds the integer, where the expression would compare its stored key.
-        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type)) return null;
+        // A bigint() column holds the integer, where the expression would compare its stored key; so with a
+        // decimal's amount and a native vector's numbers.
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type) || vectorDimensions(type) !== null) return null;
       }
       return { sql: d.column(node.path), params: [] };
     }
