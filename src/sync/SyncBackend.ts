@@ -24,6 +24,7 @@ import { generateUuid } from "../core/uuid.ts";
 import { eq, neq, and, all, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, isDerivedName, type DerivedField } from "../repository/derived.ts";
+import { sameValue } from "../repository/patch.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
 
@@ -60,6 +61,16 @@ const byKey = <T extends { model: string; uuid: string }>(list: readonly T[] | u
 interface OutboxEntry {
   uuid: string;
   change: SyncChange;
+}
+
+/** A field-level save held until `persist` (`SyncBackend.unstamped`). */
+interface UnstampedSave {
+  model: string;
+  record: JsonObject;
+  dirty: readonly string[] | undefined;
+  ctx: Context;
+  /** The record's cached field versions when it was saved: a stored one past them arrived since. */
+  seen: Readonly<Record<string, string>> | undefined;
 }
 
 /** The outbox entries of each record. */
@@ -181,7 +192,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly schema: SchemaAdvertisement | undefined;
   private readonly based: boolean;
   private readonly onConflict: SyncBackendOptions["onConflict"];
-  /** Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode). */
+  /**
+   * Session-scoped cache of the last-known per-field versions, keyed `model\0uuid` (field-level mode).
+   * Without a field's for a record removed (`afterRemoval`) or stored without any: its next save is a new
+   * record, every field versioned.
+   */
   private readonly fieldVersions = new Map<string, Record<string, string>>();
   /** What each model's portable indexes keep: each replica's own, never sent (`enqueue`, `saveReceived`). */
   private readonly derived = new Map<string, DerivedField[]>();
@@ -192,11 +207,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    */
   private unflushed = new Map<string, Record<string, string> | undefined>();
   /**
-   * Field-level saves of records whose versions aren't cached (a record not seen since this session
-   * started): stamped at `persist`, once the versions the local store holds for them are read — so a
-   * save after a restart bumps only the fields it changed, not every field as an insert would.
+   * Field-level saves stamped at `persist`, once what the local store holds for their records is read:
+   * those of a record whose versions aren't cached (not seen since this session started), so a save after
+   * a restart bumps only the fields it changed, not every field as an insert would; and those that don't
+   * say what they changed (no `dirty`), which the stored record then tells.
    */
-  private unstamped: Array<{ model: string; record: JsonObject; dirty: readonly string[] | undefined; version: string; ctx: Context }> = [];
+  private unstamped: UnstampedSave[] = [];
 
   /**
    * Based mode: the version of the latest edit of each record edited since the outbox was last read
@@ -304,17 +320,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       record.uuid = generateUuid();
     }
     const uuid = String(record.uuid);
-    const version = this.hlc.now();
 
     if (this.fieldLevel) {
-      const key = `${model}\0${uuid}`;
-      if (!this.fieldVersions.has(key) || this.unstamped.some((entry) => entry.model === model && entry.record.uuid === uuid)) {
-        this.unstamped.push({ model, record, dirty, version, ctx });
-        return;
-      }
-      this.stamp(model, record, dirty, version, ctx);
+      const seen = this.fieldVersions.get(keyOf(model, uuid));
+      if (!seen || !dirty || this.isWaiting(model, uuid)) this.unstamped.push({ model, record, dirty, ctx, seen });
+      else this.stamp(model, record, dirty, this.hlc.now(), ctx);
       return;
     }
+
+    const version = this.hlc.now();
 
     const stamped: JsonObject = { ...record, [VERSION_FIELD]: version };
     // `_version` isn't a Repository-declared field, so it never appears in `dirty` — but it changes
@@ -324,54 +338,65 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.enqueue({ model, uuid, kind: "saved", record: stamped, version }, ctx);
   }
 
-  /** Stamp a field-level save with its per-field versions (from the cache) and queue it with its outbox entry. */
-  private stamp(model: string, record: JsonObject, dirty: readonly string[] | undefined, version: string, ctx: Context): void {
-    const uuid = String(record.uuid);
-    {
-      const key = `${model}\0${uuid}`;
-      const prior = this.fieldVersions.get(key);
-      if (!this.unflushed.has(key)) this.unflushed.set(key, prior);
-      // No prior versions cached → treat as an insert and version every present field. With a prior,
-      // bump only the changed fields (`dirty`; undefined = a no-op save = nothing changed), carrying
-      // the rest forward — so a stale value never re-clobbers a concurrent edit to another field.
-      const fv: Record<string, string> = prior ? { ...prior } : {};
-      const changed = prior ? (dirty ?? []) : Object.keys(record).filter((k) => !RESERVED.has(k));
-      for (const field of changed) if (!isDerivedName(field)) fv[field] = version;
-      this.fieldVersions.set(key, fv);
-      const maxVersion = maxOf(fv) ?? version;
-      const stamped: JsonObject = { ...record, [VERSION_FIELD]: maxVersion, [FIELD_VERSIONS_FIELD]: fv };
-      this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD, FIELD_VERSIONS_FIELD]);
-      this.enqueue({ model, uuid, kind: "saved", record: stamped, version: maxVersion, fieldVersions: fv }, ctx);
-    }
+  /** Whether a save of the record waits for `persist` to be stamped. */
+  private isWaiting(model: string, uuid: string): boolean {
+    return this.unstamped.some((entry) => entry.model === model && entry.record.uuid === uuid);
   }
 
-  /** Stamp the saves waiting for their records' stored versions (`unstamped`), in the order they were made. */
+  /** Set a record's cached field versions for a write queued now, undone if that write is dropped (`unflushed`). */
+  private cacheVersions(key: string, versions: Record<string, string>): void {
+    if (!this.unflushed.has(key)) this.unflushed.set(key, this.fieldVersions.get(key));
+    this.fieldVersions.set(key, versions);
+  }
+
+  /**
+   * Stamp a field-level save with its per-field versions (from the cache) and queue it with its outbox
+   * entry. Only the `changed` fields are bumped, the rest carried forward — so a stale value never
+   * re-clobbers a concurrent edit to another field. A record without versions is versioned whole.
+   */
+  private stamp(model: string, record: JsonObject, changed: readonly string[], version: string, ctx: Context, dirty: readonly string[] | undefined = changed): void {
+    const key = keyOf(model, String(record.uuid));
+    const prior = this.fieldVersions.get(key) ?? {};
+    const fresh = Object.keys(prior).every((field) => field === TOMBSTONE_FIELD);
+    const versions = { ...prior };
+    for (const field of fresh ? Object.keys(record) : changed) if (!RESERVED.has(field) && !isDerivedName(field)) versions[field] = version;
+    this.cacheVersions(key, versions);
+    // A new record is stored whole: what is there may be a tombstone, which holds none of its fields.
+    this.queueStamped(model, record, versions, ctx, fresh ? undefined : dirty);
+  }
+
+  /** Queue a record under these field versions, with its outbox entry. */
+  private queueStamped(model: string, record: JsonObject, fieldVersions: Record<string, string>, ctx: Context, dirty?: readonly string[]): void {
+    const version = maxOf(fieldVersions) ?? this.hlc.now();
+    const stamped: JsonObject = { ...record, [VERSION_FIELD]: version, [FIELD_VERSIONS_FIELD]: fieldVersions };
+    this.local.save(model, stamped, ctx, dirty && [...dirty, VERSION_FIELD, FIELD_VERSIONS_FIELD]);
+    this.enqueue({ model, uuid: String(record.uuid), kind: "saved", record: stamped, version, fieldVersions }, ctx);
+  }
+
+  /** Stamp the saves waiting for their stored records (`unstamped`), in the order they were made. */
   private async stampWaiting(): Promise<void> {
     const waiting = this.unstamped;
     this.unstamped = [];
     if (!waiting.length) return;
-    const byModel = new Map<string, Set<string>>();
-    for (const entry of waiting) {
-      const key = `${entry.model}\0${String(entry.record.uuid)}`;
-      if (!this.fieldVersions.has(key)) (byModel.get(entry.model) ?? byModel.set(entry.model, new Set()).get(entry.model)!).add(String(entry.record.uuid));
-    }
-    for (const [model, uuids] of byModel) {
-      const rows = await this.local.query({ model, where: inList("uuid", [...uuids]).serialize(), order: [], paging: { start: 0 } }, waiting[0]!.ctx);
-      for (const row of rows) {
-        const stored = row[FIELD_VERSIONS_FIELD];
-        const key = `${model}\0${String(row.uuid)}`;
-        // A tombstone, or a record stored without field versions: its next save versions every field.
-        if (stored && typeof stored === "object" && !Array.isArray(stored) && row[TOMBSTONE_FIELD] !== true) {
-          if (!this.unflushed.has(key)) this.unflushed.set(key, undefined);
-          this.fieldVersions.set(key, { ...(stored as Record<string, string>) });
-          // This replica's own clock may have restarted behind what it stored: move it past.
-          const highest = maxOf(stored as Record<string, string>);
-          if (highest) this.hlc.update(highest);
-        }
-      }
+    const asked = waiting.filter((entry) => !entry.dirty || !this.fieldVersions.has(keyOf(entry.model, String(entry.record.uuid))));
+    const storedByKey = await this.loadLocalRecords(asked.map(({ model, record }) => ({ model, uuid: String(record.uuid) })), waiting[0]!.ctx);
+    for (const [key, row] of storedByKey) {
+      if (this.fieldVersions.has(key)) continue;
+      // None for a tombstone, or a record stored without field versions: its next save versions every field.
+      this.cacheVersions(key, row[TOMBSTONE_FIELD] === true ? afterRemoval(String(row[VERSION_FIELD] ?? "")) : { ...versionsOf(row) });
+      // This replica's own clock may have restarted behind what it stored: move it past.
+      if (typeof row[VERSION_FIELD] === "string") this.hlc.update(row[VERSION_FIELD]);
     }
     // Stamped now, past the versions just read: a clock behind them would lose the edit to its own past.
-    for (const entry of waiting) this.stamp(entry.model, entry.record, entry.dirty, this.hlc.now(), entry.ctx);
+    for (const { model, record, dirty, ctx, seen } of waiting) {
+      if (dirty) {
+        this.stamp(model, record, dirty, this.hlc.now(), ctx);
+        continue;
+      }
+      const key = keyOf(model, String(record.uuid));
+      const told = changesOf(record, storedByKey.get(key), this.fieldVersions.get(key), seen);
+      this.stamp(model, told.record, told.changed, this.hlc.now(), ctx, undefined);
+    }
   }
 
   remove(model: string, record: JsonObject, ctx: Context): void {
@@ -386,6 +411,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const tombstone: JsonObject = { uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true };
     this.saveReceived(model, tombstone, ctx);
     if (this.based) this.edited.set(keyOf(model, uuid), version);
+    // Saved again, it is a new record: under the versions it had, that would lose to this removal.
+    if (this.fieldLevel) {
+      this.cacheVersions(keyOf(model, uuid), afterRemoval(version));
+      this.unstamped = this.unstamped.filter((entry) => !(entry.model === model && entry.record.uuid === uuid));
+    }
     this.enqueue({ model, uuid, kind: "removed", record: tombstone, version }, ctx);
   }
 
@@ -591,21 +621,25 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     // Load every incoming change's current local record up front — a `uuid IN (…)` per model
     // instead of a query per change. Local writes here only queue (they persist after the loop), so
-    // every `applyIncoming` sees the same pre-pull state whether read one-by-one or in a batch.
+    // what one change made of a record is kept here for the next change of the same record.
     const localByKey = await this.loadLocalRecords(changes, ctx);
     let applied = 0;
     for (const incoming of changes) {
       if (isLocalOnly(incoming.model)) continue; // a peer's bookkeeping is never ours to adopt
-      const local = localByKey.get(`${incoming.model}\0${incoming.uuid}`) ?? null;
-      if (await this.applyIncoming(incoming, local, ctx)) applied += 1;
+      const key = keyOfChange(incoming);
+      const outcome = await this.applyIncoming(incoming, localByKey.get(key) ?? null, ctx);
+      if (!outcome) continue;
+      if (outcome.record) localByKey.set(key, outcome.record);
+      else localByKey.delete(key);
+      applied += 1;
     }
     this.cursor = cursor;
     if (applied > 0) await this.local.persist(ctx);
     return hasMore === true;
   }
 
-  /** Batch-load the current local record for every incoming change, keyed by `model\0uuid`. */
-  private async loadLocalRecords(changes: readonly SyncChange[], ctx: Context): Promise<Map<string, JsonObject>> {
+  /** Batch-load the current local record for every change (or record named), keyed by `model\0uuid`. */
+  private async loadLocalRecords(changes: ReadonlyArray<{ model: string; uuid: Uuid }>, ctx: Context): Promise<Map<string, JsonObject>> {
     const byModel = new Map<string, Set<Uuid>>();
     for (const change of changes) {
       const set = byModel.get(change.model) ?? new Set<Uuid>();
@@ -896,16 +930,22 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // This replica's clock ran ahead of the server's. The edit is fine; its stamp isn't. Start the clock
       // from real time again and queue the record as it stands here under a new stamp — refused again
       // only while the device clock is still wrong, and never dropped.
+      const { model, uuid } = rejection;
+      let local = await this.localRecord(model, uuid, ctx);
+      // An edit saved while the push was under way goes to the store first, to be restamped with the rest.
+      while (this.fieldLevel && (this.isWaiting(model, uuid) || this.unflushed.has(keyOf(model, uuid)))) {
+        await this.persist(ctx);
+        local = await this.localRecord(model, uuid, ctx);
+      }
       this.hlc.reset();
-      const local = await this.localRecord(rejection.model, rejection.uuid, ctx);
       if (edited()) {
         // the newer edit is queued under its own stamp
       } else if (local && local[TOMBSTONE_FIELD] === true) this.remove(rejection.model, { uuid: rejection.uuid }, ctx);
       else if (local) {
         const record: JsonObject = {};
         for (const [key, value] of Object.entries(local)) if (!RESERVED.has(key)) record[key] = value;
-        this.fieldVersions.delete(`${rejection.model}\0${rejection.uuid}`);
-        this.save(rejection.model, record, ctx);
+        if (this.fieldLevel) this.restamp(model, record, versionsOf(local), ctx);
+        else this.save(model, record, ctx);
       }
       try {
         this.onRejected?.(rejection);
@@ -919,7 +959,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // the newer edit is judged on its own
     } else if (current?.record) {
       this.saveReceived(rejection.model, current.record, ctx);
-      if (this.fieldLevel && current.fieldVersions) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, { ...current.fieldVersions });
+      if (this.fieldLevel) this.fieldVersions.set(`${rejection.model}\0${rejection.uuid}`, current.kind === "removed" ? afterRemoval(current.version) : { ...current.fieldVersions });
     } else if (current === null && rejection.uuid) {
       // The server has nothing for it this client may see: its copy goes too.
       this.local.remove(rejection.model, { uuid: rejection.uuid }, ctx);
@@ -934,9 +974,21 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
   }
 
-  /** Apply a remote change locally if the conflict policy says it wins. Returns whether it applied.
+  /**
+   * Queue a record again whose field versions the server refused as too far ahead: those ahead of the
+   * clock as it is now are stamped anew, the others stay (they aren't this edit's).
+   */
+  private restamp(model: string, record: JsonObject, stored: Readonly<Record<string, string>>, ctx: Context): void {
+    const now = this.hlc.now();
+    const versions = Object.fromEntries(Object.entries(stored).map(([field, version]) => [field, version > now ? now : version]));
+    this.fieldVersions.set(keyOf(model, String(record.uuid)), versions);
+    this.queueStamped(model, record, versions, ctx);
+  }
+
+  /** Apply a remote change locally if the conflict policy says it wins. Returns the record it leaves
+   *  (`null`: none), or `null` where it didn't apply.
    *  `localRecord` is the current local state (batch-loaded by the caller), or null if absent. */
-  private async applyIncoming(incoming: SyncChange, localRecord: JsonObject | null, ctx: Context): Promise<boolean> {
+  private async applyIncoming(incoming: SyncChange, localRecord: JsonObject | null, ctx: Context): Promise<{ record: JsonObject | null } | null> {
     this.hlc.update(incoming.version);
 
     // Field-level merge: when both sides carry per-field versions and neither is a tombstone, keep the
@@ -945,10 +997,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const localFv = localRecord?.[FIELD_VERSIONS_FIELD] as Record<string, string> | undefined;
     if (this.fieldLevel && incoming.record && incoming.fieldVersions && localRecord && localFv && incoming.kind === "saved" && localRecord[TOMBSTONE_FIELD] !== true) {
       const merged = mergeByField(localRecord, localFv, incoming.record, incoming.fieldVersions);
-      if (merged === null) return false; // merge is identical to local → nothing to apply
+      if (merged === null) return null; // merge is identical to local → nothing to apply
       this.fieldVersions.set(`${incoming.model}\0${incoming.uuid}`, merged[FIELD_VERSIONS_FIELD] as Record<string, string>);
       this.saveReceived(incoming.model, merged, ctx);
-      return true;
+      return { record: merged };
     }
 
     if (localRecord) {
@@ -959,20 +1011,19 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         record: localRecord,
         version: String(localRecord[VERSION_FIELD] ?? "")
       };
-      if (this.conflict(localChange, incoming) !== incoming) return false; // local wins
+      if (this.conflict(localChange, incoming) !== incoming) return null; // local wins
     }
 
     if (incoming.record) {
       // For both saves and tombstoned removes the record carries the version — store it so future
       // conflicts compare correctly. (A versionless legacy remove falls back to a hard delete.)
       this.saveReceived(incoming.model, incoming.record, ctx);
-      if (this.fieldLevel && incoming.fieldVersions) {
-        this.fieldVersions.set(`${incoming.model}\0${incoming.uuid}`, { ...incoming.fieldVersions });
-      }
+      if (this.fieldLevel) this.fieldVersions.set(`${incoming.model}\0${incoming.uuid}`, incoming.kind === "removed" ? afterRemoval(incoming.version) : { ...incoming.fieldVersions });
     } else if (incoming.kind === "removed") {
       this.local.remove(incoming.model, { uuid: incoming.uuid }, ctx);
+      this.fieldVersions.delete(`${incoming.model}\0${incoming.uuid}`);
     }
-    return true;
+    return { record: incoming.record ?? (incoming.kind === "removed" ? null : localRecord) };
   }
 
   private excludeTombstones(plan: QueryPlan): QueryPlan {
@@ -1038,6 +1089,47 @@ function withoutDerived(record: JsonObject): JsonObject {
   return Object.fromEntries(Object.entries(record).filter(([key]) => !isDerivedName(key))) as JsonObject;
 }
 
+/**
+ * The field versions of a removed record: the removal's, under a name no field has. A record made again
+ * under its uuid carries it on, so a merge knows the fields of the one before as gone (`mergeByField`).
+ */
+const afterRemoval = (version: string): Record<string, string> => ({ [TOMBSTONE_FIELD]: version });
+
+/** The field versions a record is stored with; none if it has none. */
+function versionsOf(record: JsonObject): Record<string, string> {
+  const stored = record[FIELD_VERSIONS_FIELD];
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, string>) : {};
+}
+
+/**
+ * What a save that doesn't say it (no `dirty`) changed, and the record to store: each field that differs
+ * from the `stored` record, or that an earlier save of the same batch bumped (`versions`, not stored yet).
+ * A field stored under a version past the one the save was made at (`seen`) arrived since, in a pull: it
+ * is kept as stored.
+ */
+function changesOf(
+  record: JsonObject,
+  stored: JsonObject | undefined,
+  versions: Readonly<Record<string, string>> = {},
+  seen: Readonly<Record<string, string>> | undefined
+): { record: JsonObject; changed: string[] } {
+  const live = stored && stored[TOMBSTONE_FIELD] !== true ? stored : {};
+  const storedVersions = versionsOf(live);
+  const out = { ...record };
+  const changed: string[] = [];
+  for (const field of new Set([...Object.keys(live), ...Object.keys(record)])) {
+    if (field === "uuid" || RESERVED.has(field) || isDerivedName(field)) continue;
+    const at = storedVersions[field] ?? "";
+    if (seen && at > (seen[field] ?? "")) {
+      if (field in live) out[field] = live[field]!;
+      else delete out[field];
+    } else if ((versions[field] ?? "") !== at || !sameValue(live[field] ?? null, record[field] ?? null)) {
+      changed.push(field); // null and absent are one stored state
+    }
+  }
+  return { record: out, changed };
+}
+
 /** The lexicographically-largest HLC string in a per-field version map, or `undefined` when empty. */
 function maxOf(versions: Record<string, string>): string | undefined {
   let max: string | undefined;
@@ -1049,7 +1141,8 @@ function maxOf(versions: Record<string, string>): string | undefined {
  * Merge two versions of a record field-by-field: for every data field on either side, keep the value
  * from whichever side has the higher per-field HLC version (deterministic — HLC strings embed a nodeId,
  * so every replica picks the same winner). Reserved fields are recomputed (`_version` = max, merged
- * `_fieldVersions`). Returns the merged record, or `null` when it is identical to `local` (nothing to
+ * `_fieldVersions`). A field from before the other side's last removal of the record (`afterRemoval`) is
+ * gone, whichever order the changes arrive in. Returns the merged record, or `null` when it is identical to `local` (nothing to
  * apply — avoids a redundant write and re-sync).
  */
 function mergeByField(
@@ -1060,12 +1153,17 @@ function mergeByField(
 ): JsonObject | null {
   const merged: JsonObject = {};
   const mergedFv: Record<string, string> = {};
-  const fields = new Set([...Object.keys(local), ...Object.keys(incoming)].filter((k) => !RESERVED.has(k) && !isDerivedName(k)));
-  let changedFromLocal = false;
+  // A field neither record holds any more counts by its version: older changes must not bring it back.
+  const fields = new Set([local, incoming, localFv, incomingFv].flatMap((side) => Object.keys(side)).filter((k) => !RESERVED.has(k) && !isDerivedName(k)));
+  const localRemoval = localFv[TOMBSTONE_FIELD] ?? "";
+  const incomingRemoval = incomingFv[TOMBSTONE_FIELD] ?? "";
+  let changedFromLocal = incomingRemoval > localRemoval;
+  if (localRemoval || incomingRemoval) mergedFv[TOMBSTONE_FIELD] = changedFromLocal ? incomingRemoval : localRemoval;
   for (const field of fields) {
     const lv = localFv[field] ?? "";
     const iv = incomingFv[field] ?? "";
-    const takeIncoming = iv > lv;
+    if (iv < localRemoval && lv < incomingRemoval) continue; // gone on both sides
+    const takeIncoming = lv < incomingRemoval || (iv > lv && !(iv < localRemoval));
     if (takeIncoming) {
       if (field in incoming) merged[field] = incoming[field]!;
       changedFromLocal = true;
