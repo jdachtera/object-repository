@@ -463,7 +463,90 @@ describe("a flush that failed", () => {
   });
 });
 
+describe("a hook that writes and persists of its own accord", () => {
+  onEveryEngine(engines, "leaves the write it runs for to its caller, whatever that is", async (backend) => {
+    const { items: seeded, parts, save: seed } = await open(backend);
+    for (const uuid of ["a", "b", "c"]) seed(uuid);
+    await parts.save(parts.createInstance({ uuid: "p", item: await seeded.get("a") })).persist();
+    const persisting: Promise<unknown>[] = [];
+    const note = (what: string, model: string, uuid: unknown) => {
+      if (model !== "fot_item") return;
+      logs.save(logs.createInstance({ uuid: `${what} ${String(uuid)}`, line: "" }));
+      const call = logs.persist();
+      call.catch(() => {}); // (asked for below)
+      persisting.push(call);
+    };
+    const orm = new RepositoryManager({
+      backend: new HooksBackend(backend, {
+        beforeSave: (model, record) => note("save", model, record.uuid),
+        beforeRemove: (model, record) => note("remove", model, record.uuid)
+      })
+    });
+    const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+    const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+    await orm.ready();
+    const seen: unknown[] = [];
+    /** What is stored once `call` has resolved, and what it told. */
+    const after = async (call: Promise<unknown>) => {
+      const answer = await call.then((value) => (typeof value === "object" ? (value as { inserted?: boolean } | null)?.inserted : value), (error: Error) => error.name);
+      seen.push([answer ?? "ok", (await seeded.all().sort("uuid").list()).map((item) => `${item.uuid}${item.n}`).join()]);
+    };
+    await after(items.create({ uuid: "d", key: "d", n: 0 }));
+    await after(items.upsert(eq("uuid", "e"), { set: { key: "e", n: 0 } }));
+    await after(items.create({ uuid: "f", key: "taken", n: 0 }));
+    await after(items.patchWhere(eq("uuid", "b"), { n: inc(2) }));
+    await after(items.removeWhere(eq("uuid", "c")));
+    await after(items.save(items.createInstance({ uuid: "g", key: "g", n: 0 })).persist());
+    await after(
+      orm.transaction(async (tx) => {
+        const mine = tx.repository<typeof items>("fot_item");
+        mine.save(mine.createInstance({ uuid: "h", key: "h", n: 0 }));
+      })
+    );
+    const told = (await Promise.allSettled(persisting)).map((call) => call.status);
+    await logs.persist();
+    const lines = (await logs.all().sort("uuid").list()).map((log) => log.uuid);
+    const out = { seen, told, lines };
+    const before = "00,10,a0,";
+    expect(out).toEqual({
+      seen: [
+        [true, `${before}b0,c0,d0`],
+        ["ok", `${before}b0,c0,d0,e0`],
+        ["UniqueConstraintError", `${before}b0,c0,d0,e0`],
+        [1, `${before}b2,c0,d0,e0`],
+        [1, `${before}b2,d0,e0`],
+        ["ok", `${before}b2,d0,e0,g0`],
+        ["ok", `${before}b2,d0,e0,g0,h0`]
+      ],
+      told: ["fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled", "fulfilled"],
+      lines: ["remove c", "save b", "save d", "save e", "save g", "save h"]
+    });
+    return out;
+  });
+});
+
 describe("a write that a layer refuses as it is queued", () => {
+  onEveryEngine(engines, "isn't taken for stored by the next persist(), and is stored when it is made again", async (backend) => {
+    const { items: seeded, save: seed } = await open(backend);
+    seed("a");
+    await seeded.persist();
+    let refusing = true;
+    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave: (_model, record) => { if (refusing && record.n === 7) throw new Error("no"); } }));
+    const item = (await items.get("a"))!;
+    item.n = 7;
+    expect(() => items.save(item)).toThrow("no");
+    expect(() => items.queueCreate({ uuid: "x", key: "x", n: 7 })).toThrow("no");
+    save("b");
+    await items.persist();
+    const between = (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.n]);
+    expect([await items.get("a"), await items.get("x")]).toEqual([item, null]);
+    refusing = false;
+    await items.save(item).persist();
+    const out = [between, (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.n])];
+    expect(out).toEqual([[["0", 0], ["1", 0], ["a", 0], ["b", 0]], [["0", 0], ["1", 0], ["a", 7], ["b", 0]]]);
+    return out;
+  });
+
   onEveryEngine(engines, "leaves nothing of it for the next persist()", async (backend) => {
     const { items: seeded, save: seed, stored } = await open(backend);
     for (const uuid of ["a", "b", "c"]) seed(uuid);

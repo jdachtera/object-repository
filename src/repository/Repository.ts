@@ -816,6 +816,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async persist(): Promise<this> {
     this.assertNotMigrating("persist()");
     const target = this.writeTarget();
+    const { queueing } = target.pending;
+    if (queueing) {
+      // Called by a hook, for a write that is being queued to be stored at once: what the hook has queued goes with that.
+      await null; // (it is underway by then)
+      await queueing.outcome;
+      return this;
+    }
     const batch = target.pending.claim(target.backend);
     batch.refused ??= target.pending.takeRefused();
     await target.pending.exclusive(() => (batch.outcome ??= this.flushQueued(batch, target)));
@@ -851,6 +858,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         queued = pending.within(own, backend, queue);
       } catch (error) {
         pending.discard(own, backend, error); // part of it may be queued
+        own.outcome = Promise.reject(error); // for a hook that waits for it
+        own.outcome.catch(() => {});
         throw error;
       }
       try {
@@ -3224,9 +3233,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
     // An insert is of the whole record: the one the baseline is of is gone.
     const changed = insert ? undefined : (dirty ?? undefined);
+    const write: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline };
+    try {
+      target.backend.save(this.modelName, record, this.ctx, changed, insert);
+    } catch (error) {
+      if (insert) this.cache.deleteInstance(uuid); // refused by a layer: it isn't queued, and there is no such record
+      throw error;
+    }
     // Its instance is dropped from the identity map again if its flush fails.
-    target.pending.add(this.holder, uuid, { record: copyStored(record), dirty: changed, insert, baseline });
-    target.backend.save(this.modelName, record, this.ctx, changed, insert);
+    target.pending.add(this.holder, uuid, write);
   }
 
   /**

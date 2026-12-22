@@ -98,6 +98,8 @@ export class PendingWrites {
   private current = new Batch();
   /** That, while another batch is the one that is queued to (`within`). */
   private others: Batch | undefined;
+  /** The batch that is being queued to in its stead, until its flush has begun. */
+  queueing: Batch | undefined;
   /** The batches whose flush is waiting for its turn, set apart from the queue. */
   private readonly waiting = new Set<Batch>();
   /** What the flushes under way carry. */
@@ -250,7 +252,7 @@ export class PendingWrites {
     const others = this.current;
     const theirs = backend.takePending!()!;
     this.others = others;
-    this.current = batch;
+    this.current = this.queueing = batch;
     if (batch.queue !== undefined) backend.restorePending!(batch.queue);
     let begun = false;
     try {
@@ -260,7 +262,7 @@ export class PendingWrites {
     } finally {
       if (begun) others.join(this.current);
       else batch.queue = backend.takePending!();
-      this.others = undefined;
+      this.others = this.queueing = undefined;
       this.current = others;
       backend.restorePending!(theirs);
     }
@@ -275,6 +277,7 @@ export class PendingWrites {
       batch.retried = this.failures;
       this.current = new Batch();
     }
+    if (batch === this.queueing) this.queueing = undefined;
     this.waiting.delete(batch);
     this.flying.add(batch);
   }
