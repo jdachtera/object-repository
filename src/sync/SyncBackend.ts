@@ -1658,9 +1658,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const rows = await this.localRecords(chunk, ctx);
           const rejected = byKey(answer.rejected);
           const atomic = [...rejected.values()].some(({ code }) => code === "NOT_APPLIED");
+          // With what was done to those records while the push was under way.
+          const queued = answer.conflicts.some((conflict) => conflict.kind === "removed" && this.edited.has(keyOfChange(conflict))) ? grouped(await this.outbox(ctx)) : sending;
           await this.write(() => {
             // The remote rejected some in favour of a newer version: adopt it locally.
-            for (const conflict of answer.conflicts) this.receive(conflict, rows, sending.get(keyOfChange(conflict)), ctx);
+            for (const conflict of answer.conflicts) this.receive(conflict, rows, queued.get(keyOfChange(conflict)), ctx);
             for (const change of chunk) {
               const key = keyOfChange(change);
               let settled = sending.get(key)!;

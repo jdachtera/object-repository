@@ -136,6 +136,33 @@ describe.each(MODES)("create() over a SyncBackend [%s]", (mode) => {
     for (const replica of [a, b, c]) expect([replica.nodeId, await replica.rows()]).toEqual([replica.nodeId, [{ uuid: "day", title: "new" }]]);
   });
 
+  it("what its user does to it while it is pushed counts, though that removal beats the push", async () => {
+    for (const then of ["edit", "remove"] as const) {
+      const { remote } = serve(mode);
+      let between: (() => Promise<void>) | null = null;
+      const slow: SyncTarget = {
+        pull: (cursor, c, options) => remote.pull(cursor, c, options),
+        push: async (changes, c, options) => {
+          await between?.();
+          between = null;
+          return remote.push(changes, c, options);
+        }
+      };
+      const [a, b] = [open(remote, "A", mode), open(slow, "B", mode)];
+      await a.notes.create({ uuid: "day", title: "old", body: "old" });
+      await b.notes.create({ uuid: "day", title: "new" });
+      between = async () => {
+        await (then === "edit" ? b.edit("day", { tag: "since" }) : b.remove("day"));
+        await withClock(5_000, () => a.remove("day")); // later, of the one before
+        await a.sync();
+      };
+      await settle([b, a]);
+      const expected = then === "edit" ? [{ uuid: "day", title: "new", tag: "since" }] : [];
+      for (const replica of [b, a]) expect([then, replica.nodeId, await replica.rows()]).toEqual([then, replica.nodeId, expected]);
+      expect(await b.outbox()).toEqual([]);
+    }
+  });
+
   it("answers what it stored while a reconcile runs", async () => {
     const { remote } = serve(mode);
     const [a, b] = [open(remote, "A", mode), open(remote, "B", mode)];
