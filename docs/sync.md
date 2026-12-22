@@ -144,7 +144,8 @@ A compare-and-set target also offers:
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
   that is queued on that backend object, so give the target one of its own if other code writes through it.
   A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
-  is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
+  is then called again for parts of the push, and what fits is stored. A push that is `atomic` is refused whole, all of
+  its changes with that code, as the store doesn't say which doesn't fit; a server's own `target.push()` rejects then.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. `of` is given the change with the record as the server then has it (for a removal, the record
   it removes). A record that moves to another partition stays on the clients of the one it was in. It is no access

@@ -41,6 +41,7 @@ import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../ba
 import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { applyChange, changeOf, isData, isLive, isTombstone, lastWriteWins, received, revives, versionOf, versionsOf } from "./merge.ts";
+import { answerRefused } from "./refusedPush.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 
 /** Reserved model the durable outbox is stored under, in the local backend. */
@@ -1399,7 +1400,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       let answer: SyncPushResult;
       try {
         const inPart = part || chunk.length < changes.length;
-        answer = await this.ask("push", () => (inPart ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx)), size);
+        const push = () => (inPart ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx));
+        answer = await this.ask("push", () => push().catch(answerRefused), size);
       } catch (error) {
         if (noted.size && (isAtomic(error) || isTooLarge(error))) await this.dropSent(noted, ctx); // answered: it has none of them
         if (isAtomic(error) && !part && !whole) {

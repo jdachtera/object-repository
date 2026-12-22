@@ -6,6 +6,7 @@ import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { hlcPhysicalTime } from "../sync/hlc.ts";
 import { byRecord, recordKey, standingChange } from "../sync/merge.ts";
+import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
@@ -222,7 +223,7 @@ export class SyncTargetAdapter implements TransportAdapter {
           if (atomic && part === true) return fail("ATOMIC_PUSH", "A push is taken as a whole or not at all here: push all there is at once.");
           const checked = await this.checkPush(list, ctx);
           const { accepted, rejected } = atomic && checked.rejected.length ? { accepted: [], rejected: await this.allRefused(checked, ctx) } : checked;
-          const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
+          const result = accepted.length ? await this.target.push(accepted, ctx).catch(answerRefused) : { acknowledged: [], conflicts: [] };
           // A target that reports its own pushes notifies through `targetFeed` instead.
           if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
             const acknowledged = new Set(result.acknowledged);

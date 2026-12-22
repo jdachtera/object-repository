@@ -230,6 +230,40 @@ onEveryEngine(engines, "a push whose changes hand a unique value on is stored wh
   return { answer: { ...answer, acknowledged: answer.acknowledged.sort() }, refused, failed, titles: await titles() };
 }, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
 
+for (const mode of MODES) {
+  onEveryEngine(engines, `a push that is all or nothing and doesn't fit such a key is refused, and its client goes on [${mode}]`, async (store) => {
+    const { options, titles } = await withHeads(store);
+    const { remote, target } = serve(mode, { store, model, target: { ...options, atomic: () => true } });
+    const [a, b, c] = [open(remote, "A", mode, { model }), open(remote, "B", mode, { model }), open(target, "C", mode, { model })]; // C has no wire in between
+    await a.notes.create({ uuid: "n1", title: "one" });
+    await a.notes.create({ uuid: "n2", title: "two" });
+    await a.sync();
+    const seen: unknown[] = [];
+    for (const device of [b, c]) {
+      await device.sync();
+      await device.edit("n1", { body: "with the others" });
+      await device.edit("n2", { title: "with the others" });
+      await device.notes.create({ uuid: "n3", title: "one" });
+      await device.sync();
+      // The user hears of all of it, and can make it again.
+      expect(device.heard.splice(0).sort()).toEqual(["n1", "n2", "n3"].map((uuid) => `rejected UNIQUE_CONSTRAINT ${uuid}`));
+      expect(await titles()).toEqual([["n1", "one"], ["n2", "two"]]);
+      seen.push(await device.outbox(), await device.rows());
+      await device.edit("n1", { body: device.nodeId });
+      await device.sync();
+      expect([device.heard, (await target.latest(model, "n1", ctx))!.record!.body]).toEqual([[], device.nodeId]);
+      await device.edit("n1", { title: "two" }); // by itself
+      await device.sync();
+      expect(device.heard.splice(0)).toEqual(["rejected UNIQUE_CONSTRAINT n1"]);
+      seen.push(await device.outbox(), await device.rows());
+    }
+    await settle([a, b, c]);
+    expect(await b.rows()).toEqual(await a.rows());
+    expect(await titles()).toEqual([["n1", "one"], ["n2", "two"]]);
+    return { seen, rows: await a.rows() };
+  }, 120_000, { "Postgres (pg-mem)": "pg-mem names the primary key for a violation an UPDATE raises on another unique index, and keeps the rows of a ROLLBACK" });
+}
+
 describe("two server processes over one SQLite file", () => {
   it("each pulls what the other took, asked the same again and again", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sync-hubs-"));

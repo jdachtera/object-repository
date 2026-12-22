@@ -22,6 +22,7 @@ import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
 import { byRecord, recordKey, standingChange } from "./merge.ts";
+import { refusing } from "./refusedPush.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
 export interface SyncMergeInput {
@@ -72,7 +73,8 @@ export interface BackendSyncTargetOptions {
    * go out in the same commit as the log, so a table kept from the log (the current records, one row
    * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued. Where a
    * write of its own violates a unique key of the application's, the push is taken apart instead: the hook is called
-   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`).
+   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`). A push that is
+   * `atomic` fails with the `UniqueConstraintError`, and a client is answered that all of it is refused.
    * A hook that throws after an `await` drops whatever is queued on the backend by then, as a commit that
    * fails does: on a server that writes through the same backend object elsewhere, check before the first
    * `await` or before the first write, or give the target a backend object of its own.
@@ -460,7 +462,8 @@ export class BackendSyncTarget implements SyncTarget {
       try {
         answers.push(await this.applyPushTrying(part, ctx));
       } catch (error) {
-        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic(ctx)) throw error;
+        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel) throw error;
+        if (this.atomic(ctx)) throw refusing(error, await this.refusedWhole(part, error.fields));
         if (part.length === 1) return void refused.push({ change: part[0]!, fields: error.fields });
         const half = part.length >> 1;
         await take(part.slice(0, half));
@@ -488,6 +491,17 @@ export class BackendSyncTarget implements SyncTarget {
       ...(rejected.length ? { rejected } : {}),
       ...(merged.length ? { merged } : {})
     };
+  }
+
+  /** What each change of an all-or-nothing push is refused with, some of which don't fit a unique key: the store doesn't say which. */
+  private async refusedWhole(changes: readonly SyncChange[], fields: readonly string[]): Promise<SyncRejection[]> {
+    const stored = await this.latestRows(changes);
+    const which = changes.length === 1 ? "The change" : `One of this push's ${changes.length} changes`;
+    const message = `${which} has another record's value of a unique key (${fields.join(", ")}); none was stored.`;
+    return changes.map((change) => {
+      const row = stored.get(recordKey(change));
+      return { model: change.model, uuid: change.uuid, code: "UNIQUE_CONSTRAINT", message, current: row ? toChange(row) : null };
+    });
   }
 
   /** A push, again from a fresh read when another process took a record's next version first. */
