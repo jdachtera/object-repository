@@ -50,14 +50,13 @@ async function scenario(backend: Backend) {
   // A live query over a semi-join re-runs when the other model changes.
   const live = liveQuery(files.all().filter(existsIn("exi_attachments", { fid: "file_id" })));
   const stop = live.subscribe(() => {});
-  const settled = async () => {
-    for (let i = 0; i < 100 && live.getSnapshot().loading; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  const until = async (there: () => boolean) => {
+    for (let i = 0; i < 1000 && !there(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   };
-  await settled();
+  await until(() => !live.getSnapshot().loading);
   attachments.save(attachments.createInstance({ uuid: "a5", file_id: 5, kind: "inline" }));
   await attachments.persist();
-  await settled();
+  await until(() => (live.getSnapshot().data?.length ?? 0) > 2);
   const after = (live.getSnapshot().data ?? []).map((f) => f.fid).sort((x, y) => x - y);
   stop();
   return { ...result, live: after };
