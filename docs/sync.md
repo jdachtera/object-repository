@@ -258,8 +258,9 @@ through the same instance by itself. On Cloudflare, see
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,
-  so a client can't take over another's record by pushing under its uuid. A pushed record without its
-  hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
+  so a client can't take over another's record by pushing under its uuid. (Pushes of one record that reach a
+  server process at once are judged one after the other; between processes, by what each found in the log.) A
+  pushed record without its hidden fields keeps their stored values; one that sets them is refused. The library's own fields (`__…`)
   are dropped in both directions. A record that stops matching the read filter (its owner changed) stays
   on the clients that already had it.
 - **Auth, field by field.** A `fieldLevel` change carries its device's values of the fields it didn't set, so the

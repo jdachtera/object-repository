@@ -123,6 +123,8 @@ export class SyncTargetAdapter implements TransportAdapter {
   private readonly subscribers = new Set<Subscriber>();
   /** The target's own feed, while anyone subscribes (a target that reports its pushes). */
   private targetFeed: (() => void) | null = null;
+  /** The last push under way that names a record, by its `recordKey` (`inTurn`). */
+  private readonly pushing = new Map<string, Promise<void>>();
   /** The last notice that waited for a look at the records it is of. */
   private noticing: Promise<void> = Promise.resolve();
 
@@ -220,9 +222,12 @@ export class SyncTargetAdapter implements TransportAdapter {
           }
           const atomic = this.target.atomic?.(ctx) ?? false;
           if (atomic && part === true) return fail("ATOMIC_PUSH", "A push is taken as a whole or not at all here: push all there is at once.");
-          const checked = await this.checkPush(list, ctx);
-          const { accepted, rejected } = atomic && checked.rejected.length ? { accepted: [], rejected: await this.allRefused(checked, ctx) } : checked;
-          const result = accepted.length ? await this.target.push(accepted, ctx) : { acknowledged: [], conflicts: [] };
+          const { accepted, rejected, result } = await this.inTurn(list, async () => {
+            const checked = await this.checkPush(list, ctx);
+            const judged = atomic && checked.rejected.length ? { accepted: [], rejected: await this.allRefused(checked, ctx) } : checked;
+            const none: SyncPushResult = { acknowledged: [], conflicts: [] };
+            return { ...judged, result: judged.accepted.length ? await this.target.push(judged.accepted, ctx) : none };
+          });
           // A target that reports its own pushes notifies through `targetFeed` instead.
           if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
             const acknowledged = new Set(result.acknowledged);
@@ -323,6 +328,24 @@ export class SyncTargetAdapter implements TransportAdapter {
       );
     }
     return scoped;
+  }
+
+  /**
+   * Run `push`, which looks at the records `changes` are of and then stores the changes, once the pushes under way that
+   * name one of them are done. What one of those stored in between would be replaced unseen: a record that became
+   * another's, or the new value of a field that is hidden from this client.
+   */
+  private async inTurn<T>(changes: readonly SyncChange[], push: () => Promise<T>): Promise<T> {
+    if (!this.policy) return push();
+    const keys = new Set(changes.map((change) => recordKey(change ?? { model: "", uuid: "" })));
+    const run = Promise.all(new Set([...keys].map((key) => this.pushing.get(key)))).then(push);
+    const done = run.then(() => undefined, () => undefined);
+    for (const key of keys) this.pushing.set(key, done);
+    try {
+      return await run;
+    } finally {
+      for (const key of keys) if (this.pushing.get(key) === done) this.pushing.delete(key);
+    }
   }
 
   /**
