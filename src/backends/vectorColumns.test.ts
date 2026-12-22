@@ -89,6 +89,16 @@ const everyUse = async (backend: Backend) => {
 
 onEveryEngine(engines, "a vector() field reads, filters, sorts and is written as its text", everyUse);
 
+onEveryEngine(engines, "a unique index over a vector() field compares whole vectors", async (backend) => {
+  const { docs } = await open(backend, [{ name: "one", fields: ["embedding"], unique: true }]);
+  await docs.create({ uuid: "a", embedding: [1e-5, 2, 3] });
+  await docs.create({ uuid: "none" });
+  await docs.create({ uuid: "none too" });
+  const failure = await docs.create({ uuid: "b", embedding: [1e-5, 2, 3] }).catch((error: unknown) => error);
+  await docs.create({ uuid: "c", embedding: [1e-5, 3, 2] });
+  return [(failure as Error).name, (await rows(backend)).map((row) => row.uuid)];
+});
+
 const sql = (backend: Backend) => async (text: string) => (backend as unknown as { raw(query: unknown, ctx: unknown): Promise<unknown> }).raw({ sql: text, params: [] }, SYSTEM_CONTEXT) as Promise<Array<Record<string, unknown>>>;
 
 /** A case on Postgres with pgvector, alone on it. */
@@ -218,6 +228,30 @@ describe("in a migration", () => {
     )
   );
 
+  onEveryEngine(engines, "it is renamed over a window in which both builds write", async (backend) => {
+    const rename: Migration = { name: "0001", schemaVersion: 2, up: (m) => m.renameField(MODEL, "embedding", "vec", TYPE) };
+    const older = await open(backend);
+    for (const [n, embedding] of VALUES.entries()) older.docs.save(older.docs.createInstance({ uuid: `v${n}`, n, embedding }));
+    await older.docs.persist();
+    const newer = (minSupportedSchemaVersion: number) => {
+      const orm = new RepositoryManager({ backend, schema: { schemaVersion: 2, minSupportedSchemaVersion } });
+      const properties = { n: integer(), title: text(), vec: vector({ dimensions: 3 }), embedding: vector({ dimensions: 3, deprecatedSince: 2, mirrors: "vec" }) };
+      return { orm, docs: orm.define({ name: MODEL, properties }) };
+    };
+    const during = newer(1);
+    await during.orm.ready();
+    await during.orm.migrate([rename]);
+    await during.docs.patch("v0", { vec: [1e-5, 0, 1] });
+    await older.docs.patch("v1", { embedding: [2e-5, 0, 1] });
+    const near = async (docs: typeof during.docs) => (await docs.all().nearest("vec", [2e-5, 0, 1], { limit: 2 })).map((hit) => hit.record.uuid);
+    const out: unknown[] = [await rows(backend), await near(during.docs)];
+    const after = newer(2);
+    await after.orm.ready();
+    await after.orm.migrate([rename], { applyContracts: true });
+    out.push(await rows(backend), await near(after.docs));
+    return out;
+  });
+
   onEveryEngine(engines, "a model is created with one", async (backend) => {
     const orm = new RepositoryManager({ backend });
     const docs = orm.define({ name: MODEL, properties: { embedding: vector({ dimensions: 3 }) } });
@@ -230,6 +264,11 @@ describe("in a migration", () => {
     await migrate(backend, (m) => (m.addField(MODEL, "added", TYPE), m.retypeField(MODEL, "embedding", TYPE, "text")), {}, { title: text(), embedding: text(), added: vector({ dimensions: 3 }) });
     expect([await typeOf(query, "added"), await typeOf(query, "embedding")]).toEqual([expect.stringMatching(/vector\(3\)$/), "text"]);
   });
+});
+
+it("a field of other dimensions can't stand in for one in a rename", () => {
+  const properties = { vec: vector({ dimensions: 4 }), embedding: vector({ dimensions: 3, deprecatedSince: 2, mirrors: "vec" }) };
+  expect(() => new RepositoryManager({ backend: new InMemoryBackend() }).define({ name: MODEL, properties })).toThrow(/vector\(3\).*mirrors "vec" \(vector\(4\)\)/);
 });
 
 it("a new SQLite table has its vectors last, behind what a search of their copies reads", async () => {
