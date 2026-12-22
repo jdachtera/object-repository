@@ -180,7 +180,7 @@ export interface IndexSpec {
   portable?: boolean;
   /**
    * A vector index over the one `vector()` field: HNSW on Postgres with pgvector. `portable: "compact"` also
-   * stores one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
+   * stores about one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
    * engine has no vector search of its own. Other engines build nothing for it.
    */
   vector?: { metric: VectorMetric; dimensions: number; portable?: "compact" };

@@ -62,7 +62,8 @@ const everyUse = async (backend: Backend) => {
   out.asText = [await uuids(startsWith("embedding", "[1") as never), await uuids(gte("embedding", "[1" as never))];
   out.sorted = (await docs.all().sort("embedding").list()).map((doc) => doc.uuid);
   out.distinct = await docs.all().aggregate((a) => ({ embeddings: a.countDistinct("embedding"), all: a.count() }));
-  out.projected = (await backend.query({ model: MODEL, where: { type: "all" }, order: [{ property: "n", descending: true }], paging: { start: 0, end: 2 }, project: ["embedding"] }, SYSTEM_CONTEXT)) as unknown;
+  const lastTwo = { order: [{ property: "n", descending: true }], paging: { start: 0, end: 2 }, project: ["embedding"] };
+  out.projected = await backend.query({ model: MODEL, where: { type: "all" }, ...lastTwo }, SYSTEM_CONTEXT);
 
   await docs.patch("v0", { embedding: [5e-5, 2, 3] });
   await docs.patch("v1", { title: "patched" });
@@ -99,7 +100,7 @@ onEveryEngine(engines, "a unique index over a vector() field compares whole vect
   return [(failure as Error).name, (await rows(backend)).map((row) => row.uuid)];
 });
 
-const sql = (backend: Backend) => async (text: string) => (backend as unknown as { raw(query: unknown, ctx: unknown): Promise<unknown> }).raw({ sql: text, params: [] }, SYSTEM_CONTEXT) as Promise<Array<Record<string, unknown>>>;
+const sql = (backend: Backend) => (text: string) => (backend as PostgresBackend).raw({ sql: text, params: [] }, SYSTEM_CONTEXT);
 
 /** A case on Postgres with pgvector, alone on it. */
 const live = (title: string, run: (backend: Backend, query: ReturnType<typeof sql>) => Promise<void>, timeout = 60_000) =>
@@ -176,7 +177,8 @@ describe("on Postgres with pgvector", () => {
 
   live("follows a table it doesn't provision", async (backend) => {
     await open(backend);
-    const own = new RepositoryManager({ backend: new PostgresBackend(new pg.Pool({ connectionString: process.env.PG_URL, max: 1, allowExitOnIdle: true }), undefined, { ensureSchema: false }) });
+    const pool = new pg.Pool({ connectionString: process.env.PG_URL, max: 1, allowExitOnIdle: true });
+    const own = new RepositoryManager({ backend: new PostgresBackend(pool, undefined, { ensureSchema: false }) });
     const docs = own.define({ name: MODEL, properties: { embedding: vector({ dimensions: 3 }) } });
     await docs.create({ uuid: "a", embedding: [1e-5, 2, 3] });
     expect((await docs.all().filter(eq("embedding", "[0.00001,2,3]" as never)).list()).map((doc) => doc.uuid)).toEqual(["a"]);
@@ -187,7 +189,10 @@ describe("in a migration", () => {
   const TYPE = vectorType(3);
   const migrate = async (backend: Backend, up: Migration["up"], before = {}, after = {}) => {
     const { docs } = await open(backend, [], before);
-    for (const [n, embedding] of VALUES.entries()) docs.save(docs.createInstance({ uuid: `v${n}`, n, embedding, second: embedding.map((value) => value / 2), listed: embedding.map((value) => value + 0), encoded: embedding, title: "[1,2,3]" } as never));
+    for (const [n, embedding] of VALUES.entries()) {
+      const others = { second: embedding.map((value) => value / 2), listed: embedding.map((value) => value + 0), encoded: embedding, title: "[1,2,3]" };
+      docs.save(docs.createInstance({ uuid: `v${n}`, n, embedding, ...others } as never));
+    }
     await docs.persist();
     const orm = new RepositoryManager({ backend });
     orm.define({ name: MODEL, properties: { n: integer(), ...after } });
@@ -224,7 +229,10 @@ describe("in a migration", () => {
         m.retypeField(MODEL, "embedding", TYPE, "text");
       },
       { listed: array<number>(), encoded: json() },
-      { embedding: text(), title: text(), listed: array<number>(), encoded: json(), titleVector: vector({ dimensions: 3 }), listedVector: vector({ dimensions: 3 }), encodedVector: vector({ dimensions: 3 }) }
+      {
+        ...{ embedding: text(), title: text(), listed: array<number>(), encoded: json() },
+        ...{ titleVector: vector({ dimensions: 3 }), listedVector: vector({ dimensions: 3 }), encodedVector: vector({ dimensions: 3 }) }
+      }
     )
   );
 
@@ -261,7 +269,8 @@ describe("in a migration", () => {
   }, undefined, { "Postgres (pg-mem)": "pg-mem can't run CREATE TABLE IF NOT EXISTS for a table that exists" });
 
   live("a new column is native, and a native one that becomes text is text", async (backend, query) => {
-    await migrate(backend, (m) => (m.addField(MODEL, "added", TYPE), m.retypeField(MODEL, "embedding", TYPE, "text")), {}, { title: text(), embedding: text(), added: vector({ dimensions: 3 }) });
+    const up: Migration["up"] = (m) => (m.addField(MODEL, "added", TYPE), m.retypeField(MODEL, "embedding", TYPE, "text"));
+    await migrate(backend, up, {}, { title: text(), embedding: text(), added: vector({ dimensions: 3 }) });
     expect([await typeOf(query, "added"), await typeOf(query, "embedding")]).toEqual([expect.stringMatching(/vector\(3\)$/), "text"]);
   });
 });

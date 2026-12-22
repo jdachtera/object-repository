@@ -102,6 +102,17 @@ describe("through an index", () => {
     for (const candidates of [50, 700, 5000]) await docs.all().nearest("embedding", vectorOf(16), { candidates });
     expect(plans.map((entry) => entry.candidates)).toEqual([100, 700, 1000]);
   });
+
+  live("reads one of 16-bit numbers for more than 2,000 dimensions", async () => {
+    const { plans, backend } = await planned();
+    const { docs, reported } = await open(backend, 2100);
+    for (let n = 0; n < 30; n++) docs.save(docs.createInstance({ uuid: `d${n}`, n, embedding: vectorOf(2100) }));
+    await docs.persist();
+    const query = vectorOf(2100);
+    const through = await docs.all().nearest("embedding", query, { limit: 10 });
+    expect([reported, plans.map(({ plan }) => /Index Scan using vs_docs_near/.test(plan))]).toEqual([[], [true]]);
+    expect(through.map((hit) => hit.score)).toEqual((await docs.all().nearest("embedding", query, { limit: 10, exact: true })).map((hit) => hit.score));
+  });
 });
 
 describe("on a connection it shares", () => {
@@ -236,25 +247,58 @@ describe("a value the index can't hold", () => {
   });
 });
 
-live("the extension can be in a schema of any name", async () => {
-  // The extension belongs to the whole database, so this needs one of its own.
-  const admin = await connect();
-  const name = `zt_vs_${process.pid}_${Date.now().toString(36)}`;
-  await admin.query(`CREATE DATABASE ${name}`);
-  const url = new URL(process.env.PG_URL!);
-  url.pathname = `/${name}`;
-  url.search = "";
-  const pool = new pg.Pool({ connectionString: url.toString() });
-  try {
-    await pool.query(`CREATE SCHEMA "my-ext's ""?"`);
-    await pool.query(`CREATE EXTENSION vector SCHEMA "my-ext's ""?"`);
-    const { docs, reported } = await open(new PostgresBackend(pool), 4);
-    await docs.create({ uuid: "a", embedding: [1, 2, 3, 4] });
-    expect(await docs.all().nearest("embedding", [1, 2, 3, 4])).toMatchObject([{ record: { uuid: "a" } }]);
-    expect(await docs.all().nearest("embedding", [1, 2, 3, 4], { exact: true })).toHaveLength(1);
-    expect(reported).toEqual([]);
-  } finally {
-    await pool.end();
-    await admin.query(`DROP DATABASE ${name}`);
+describe("the extension", () => {
+  /** A database of its own: the extension belongs to the whole of one. */
+  async function alone(run: (pool: pg.Pool, url: URL) => Promise<void>) {
+    const admin = await connect();
+    const name = `zt_vs_${process.pid}_${Date.now().toString(36)}`;
+    await admin.query(`CREATE DATABASE ${name}`);
+    const url = new URL(process.env.PG_URL!);
+    url.pathname = `/${name}`;
+    url.search = "";
+    const pool = new pg.Pool({ connectionString: url.toString() });
+    try {
+      await run(pool, url);
+    } finally {
+      await pool.end();
+      await admin.query(`DROP DATABASE ${name}`);
+    }
   }
+
+  live("can be in a schema of any name", () =>
+    alone(async (pool) => {
+      await pool.query(`CREATE SCHEMA "my-ext's ""?"`);
+      await pool.query(`CREATE EXTENSION vector SCHEMA "my-ext's ""?"`);
+      const { docs, reported } = await open(new PostgresBackend(pool), 4);
+      await docs.create({ uuid: "a", embedding: [1, 2, 3, 4] });
+      expect(await docs.all().nearest("embedding", [1, 2, 3, 4])).toMatchObject([{ record: { uuid: "a" } }]);
+      expect(await docs.all().nearest("embedding", [1, 2, 3, 4], { exact: true })).toHaveLength(1);
+      expect(reported).toEqual([]);
+    }));
+
+  live("is created with the first vector column, outside the application's own schema", () =>
+    alone(async (pool, url) => {
+      await pool.query("CREATE SCHEMA tenant");
+      url.searchParams.set("options", "-c search_path=tenant");
+      const own = new pg.Pool({ connectionString: url.toString() });
+      try {
+        const backend = new PostgresBackend(own);
+        const orm = new RepositoryManager({ backend });
+        // Created in a migration that fails, it is gone again, and what the backend knows of it with it.
+        const create = (m: { createModel(model: string, fields: Array<{ name: string; type: string }>): void }) => m.createModel(MODEL, [{ name: "embedding", type: "vector(4)" }]);
+        const failure = await orm.migrate([{ name: "0001", up: (m) => (create(m), m.sql("SELECT 1 / 0")) }]).catch((error: Error) => error.message);
+        expect(failure).toMatch(/division by zero/);
+        const where = async () => (await pool.query("SELECT extnamespace::regnamespace::text AS schema FROM pg_extension WHERE extname = 'vector'")).rows;
+        expect(await where()).toEqual([]);
+
+        const { docs } = await open(backend, 4);
+        await docs.create({ uuid: "a", embedding: [1, 2, 3, 4] });
+        expect(await docs.all().nearest("embedding", [1, 2, 3, 4])).toHaveLength(1);
+        expect(await where()).toEqual([{ schema: "public" }]);
+        const column = "SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = 'tenant.vs_docs'::regclass AND attname = 'embedding'";
+        expect((await pool.query(column)).rows).toEqual([{ type: "vector(4)" }]);
+      } finally {
+        await own.end();
+      }
+    }));
 });

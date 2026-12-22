@@ -143,7 +143,10 @@ onEveryEngine(engines, "a page in uuid order under such a filter is the referenc
 onEveryEngine(engines, "a field that isn't declared can be unequal", async (backend) => {
   await open(backend, [], []);
   const values = [true, false, null, undefined, "true", "x", 1, 0, { a: 1 }, { a: "x" }];
-  for (const [i, value] of values.entries()) backend.save(MODEL, { uuid: `u${String(i).padStart(2, "0")}`, n: i, ...(value === undefined ? {} : { flag: value }) } as JsonObject, SYSTEM_CONTEXT);
+  for (const [i, value] of values.entries()) {
+    const record = { uuid: `u${String(i).padStart(2, "0")}`, n: i, ...(value === undefined ? {} : { flag: value }) };
+    backend.save(MODEL, record as JsonObject, SYSTEM_CONTEXT);
+  }
   await backend.persist(SYSTEM_CONTEXT);
   const uuids = async (where: { serialize(): object }) => (await rowsOf(backend, where.serialize(), { start: 0 })).map((row) => row.uuid);
   return [

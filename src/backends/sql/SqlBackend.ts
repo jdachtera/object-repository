@@ -993,8 +993,9 @@ export class SqlBackend
     const state = await this.vectorIndexState(model, index, type);
     if (state === "missing") {
       notice(
-        `wasn't built: a stored vector doesn't fit it, being of another number of dimensions${type === "halfvec" ? ", or holding a value of 65,520 or more, which an index of more than 2,000 dimensions can't" : ""}. ` +
-          `nearest() compares every matching record in the database.`
+        `wasn't built: a stored vector doesn't fit it, being of another number of dimensions` +
+          (type === "halfvec" ? ", or holding a value of 65,520 or more, which an index of more than 2,000 dimensions can't" : "") +
+          `. nearest() compares every matching record in the database.`
       );
     } else if (state === "differs") {
       notice(`was built with another metric or number of dimensions, so searches don't use it. Drop it and add it again in a migration.`);
