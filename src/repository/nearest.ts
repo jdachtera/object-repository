@@ -100,7 +100,7 @@ export async function nearestRows(
   if (compact === null) {
     const max = search.maxScan ?? FULL_SCAN;
     for await (const rows of pages(backend, ctx, model, having.serialize(), [field], PAGE, max)) {
-      count(rows.length, max, `Narrow the collection, give the index portable: "compact", use Postgres with pgvector, or raise maxScan.`);
+      count(rows.length, max, `Narrow the collection, give the index portable: "compact", use Postgres with pgvector (and a filter the database can run), or raise maxScan.`);
       for (const row of rows) best.offer(String(row.uuid), scored(row));
     }
   } else {
@@ -111,7 +111,7 @@ export async function nearestRows(
     // take the places of candidates whose score is an estimate.
     const flat = new Best(limit);
     for await (const rows of pages(backend, ctx, model, having.serialize(), [compact], COMPACT_PAGE, max)) {
-      count(rows.length, max, "Narrow the collection, use Postgres with pgvector, or raise maxScan.");
+      count(rows.length, max, "Narrow the collection, use Postgres with pgvector (and a filter the database can run), or raise maxScan.");
       for (const row of rows) {
         const copy = row[compact];
         const score = typeof copy === "string" ? rank(copy) : null;

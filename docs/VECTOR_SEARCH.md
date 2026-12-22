@@ -103,6 +103,9 @@ cosine, which has no direction. The collection's own order and page don't apply,
 
 Paths 2 and 3 throw `ScanLimitError` (`SCAN_LIMIT`) past `maxScan`.
 
+A condition the store can't run itself, such as `textSearch(…)` or folded matching, is tested here. Path 1 is
+then not available, and paths 2 and 3 read what the other conditions leave: every record once, in pages.
+
 ## `portable`: precomputed fields
 
 `portable` makes the repository store one extra field for each field of the index, computed on every write:

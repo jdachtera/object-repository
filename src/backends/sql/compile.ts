@@ -192,25 +192,19 @@ function hasHugeLiteral(node: unknown): boolean {
 }
 
 /**
- * A `WHERE` that matches at least the rows `node` matches, for a filter `compileWhere` can't compile
+ * A filter that compiles and matches at least the rows `node` matches, for one `compileWhere` can't compile
  * whole: each conjunct that can't be compiled is left out (read as "all"), and the rows it returns are
  * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
  */
-export function compileSuperset(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
-  if (node.type === "and") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns)).filter((p): p is SqlFrag => p !== null);
-    if (parts.length === 0) return null;
-    return { sql: `(${parts.map((p) => p.sql).join(" AND ")})`, params: parts.flatMap((p) => p.params) };
-  }
-  if (node.type === "or") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns));
-    if (parts.length === 0 || parts.some((p) => p === null)) return null;
-    return { sql: `(${parts.map((p) => p!.sql).join(" OR ")})`, params: parts.flatMap((p) => p!.params) };
-  }
-  return compileWhere(node, d, columns);
+export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
+  if (node.type !== "and" && node.type !== "or") return compileWhere(node, d, columns) && node;
+  const parts = node.expressions.map((e) => supersetOf(e, d, columns));
+  const kept = parts.filter((part): part is ExpressionNode => part !== null);
+  if (kept.length === 0 || (node.type === "or" && kept.length < parts.length)) return null;
+  return { type: node.type, expressions: kept };
 }
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
@@ -283,9 +277,11 @@ function compileTextMatch(
 function compileCompare(property: string, op: Comparator, value: JsonValue, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const json = jsonSource(property, columns);
   if (json) {
-    // Only equality of a scalar pushes down type-exactly; other comparators keep the scan fallback.
-    if (op !== "=" || !isJsonScalar(value)) return null;
-    return { sql: `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`, params: [JSON.stringify(value)] };
+    // Only equality of a scalar pushes down type-exactly, and its negation, which a field that is absent
+    // (SQL NULL) or of another type matches; other comparators keep the scan fallback.
+    if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
+    const equal = `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`;
+    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [JSON.stringify(value)] };
   }
   if (!TOP.test(property)) return null;
   // An array or subdocument column holds JSON text; ordering it would order the text, where the

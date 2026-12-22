@@ -37,7 +37,7 @@ import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
 import { collectValues, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
-import { scan } from "../util/scan.ts";
+import { conjuncts, scan, scanPage } from "../util/scan.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
@@ -593,16 +593,17 @@ export class MongoBackend
   }
 
   /**
-   * `where` as the filter Mongo runs and what it leaves to memory: the conditions of a top-level `and`
-   * Mongo can't compute (`NotPushable`) become the `residual`, and the rest still narrows the read.
+   * `where` as the filter Mongo runs (from `pushed`, the part of it Mongo can compute) and what it leaves to
+   * memory: the conditions of an `and` Mongo can't compute (`NotPushable`) become the `residual`, and the rest
+   * still narrows the read.
    */
-  private split(model: string, where: ExpressionNode): { filter: MongoFilter; residual: ExpressionNode | null } {
+  private split(model: string, where: ExpressionNode): { filter: MongoFilter; pushed: ExpressionNode; residual: ExpressionNode | null } {
     try {
-      return { filter: this.filter(model, where), residual: null };
+      return { filter: this.filter(model, where), pushed: where, residual: null };
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
     }
-    const parts = where.type === "and" ? where.expressions : [where];
+    const parts = conjuncts(where);
     const pushed: ExpressionNode[] = [];
     const rest: ExpressionNode[] = [];
     for (const part of parts) {
@@ -614,7 +615,8 @@ export class MongoBackend
         rest.push(part);
       }
     }
-    return { filter: this.filter(model, pushed.length ? { type: "and", expressions: pushed } : ALL_RECORDS), residual: rest.length === 1 ? rest[0]! : { type: "and", expressions: rest } };
+    const run: ExpressionNode = pushed.length ? { type: "and", expressions: pushed } : ALL_RECORDS;
+    return { filter: this.filter(model, run), pushed: run, residual: rest.length === 1 ? rest[0]! : { type: "and", expressions: rest } };
   }
 
   /** The records a plan matches, filtered, sorted and paged in memory over what Mongo can narrow them to. */
@@ -938,8 +940,8 @@ export class MongoBackend
     if (plan.paging.end !== undefined && plan.paging.end <= plan.paging.start) return [];
     const identity = this.identityFor(plan.model);
     const options = findOptions(plan, identity);
-    const { filter, residual } = this.split(plan.model, plan.where);
-    if (residual) return this.inMemory(plan, filter, residual);
+    const { filter, residual, pushed } = this.split(plan.model, plan.where);
+    if (residual) return (await scanPage(plan, pushed, residual, (part) => this.query(part, _ctx))) ?? this.inMemory(plan, filter, residual);
     let pipeline: unknown[] | undefined;
     try {
       pipeline = plan.order.some((key) => key.expr || key.nulls !== undefined) ? computedSortPipeline(plan, filter, options, this.valuesFor(plan.model), identity) : undefined;
