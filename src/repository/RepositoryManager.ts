@@ -467,7 +467,8 @@ export class RepositoryManager {
       mode: "batching",
       backend: unit.view,
       pending: this.pending.begin(),
-      heldRows: (model) => unit.heldRows(model)
+      heldRows: (model) => unit.heldRows(model),
+      atOnce: (queue) => unit.atOnce(queue)
     };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");

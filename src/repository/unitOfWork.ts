@@ -2,10 +2,14 @@ import type { Backend, InsertMode, PersistResult, RewritingBackend, UnmetRemoval
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 
-type HeldWrite =
+type HeldWrite = (
   | { kind: "save"; model: string; record: JsonObject; ctx: Context; dirty?: readonly string[]; insert?: InsertMode }
   | { kind: "resave"; model: string; record: JsonObject; ctx: Context }
-  | { kind: "remove"; model: string; record: JsonObject; ctx: Context; where?: ExpressionNode; unmet?: UnmetRemoval };
+  | { kind: "remove"; model: string; record: JsonObject; ctx: Context; where?: ExpressionNode; unmet?: UnmetRemoval }
+) & {
+  /** Made at once (`UnitOfWork.atOnce`): it has been told to be made, whatever becomes of what is queued beside it. */
+  made?: boolean;
+};
 
 /** What a unit of work's `persist()` answers: nothing is stored yet, all of it is still held. */
 export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
@@ -34,19 +38,24 @@ export class UnitOfWork {
   private held: HeldWrite[] = [];
   /** How many of them a `persist()` has asked for: they are only dropped with the transaction. */
   private persisted = 0;
+  private making = false;
   readonly view: Backend;
 
   constructor(private readonly backend: Backend) {
+    const hold = (write: HeldWrite) => void this.held.push(this.making ? { ...write, made: true } : write);
     const overrides: Partial<Backend> = {
-      save: (model, record, ctx, dirty, insert) => void this.held.push({ kind: "save", model, record, ctx, dirty, insert }),
-      resave: backend.resave && ((model, record, ctx) => void this.held.push({ kind: "resave", model, record, ctx })),
-      remove: (model, record, ctx, where, unmet) => void this.held.push({ kind: "remove", model, record, ctx, where, unmet }),
+      save: (model, record, ctx, dirty, insert) => hold({ kind: "save", model, record, ctx, dirty, insert }),
+      resave: backend.resave && ((model, record, ctx) => hold({ kind: "resave", model, record, ctx })),
+      remove: (model, record, ctx, where, unmet) => hold({ kind: "remove", model, record, ctx, where, unmet }),
       // Held until the transaction commits: nothing it writes is in the store before then.
       persist: async (): Promise<PersistResult> => {
         this.persisted = this.held.length;
         return HELD;
       },
-      discardPending: () => void this.held.splice(this.persisted),
+      discardPending: () => {
+        this.held.push(...this.held.splice(this.persisted).filter((write) => write.made));
+        this.persisted = this.held.length;
+      },
       // (The backend's queue isn't the unit's: nothing of what others queued there may be touched here.)
       takePending: () => undefined,
       restorePending: () => {}
@@ -60,6 +69,16 @@ export class UnitOfWork {
         return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       }
     });
+  }
+
+  /** Hold what `queue` writes as made: for a call that does so at once (`create`, `patch`), not at the next `persist()`. */
+  atOnce(queue: () => void): void {
+    this.making = true;
+    try {
+      queue();
+    } finally {
+      this.making = false;
+    }
   }
 
   /**

@@ -1472,8 +1472,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // What hangs on them goes now, as in a database's transaction: not what is made anew after this call.
       const removals = followed ? uuids.map((uuid) => ({ model: this.modelName, uuid })) : [];
       const consequences = await this.consequencesOf(removals, (model, uuid) => pending.saving(model, uuid));
-      for (const uuid of uuids) backend.remove(this.modelName, { uuid }, this.ctx, followed ? undefined : pre.node);
-      for (const queue of consequences) queue();
+      this.atOnce(() => {
+        for (const uuid of uuids) backend.remove(this.modelName, { uuid }, this.ctx, followed ? undefined : pre.node);
+        for (const queue of consequences) queue();
+      });
       this.cache.invalidateResults();
       return uuids.length;
     }
@@ -1615,7 +1617,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const [row] = await this.rowsInTransaction(plan);
       const instance = row ? (await this.instancesOf([row]))[0]! : this.createInstance(insertData as Partial<InferModel<P>>);
       if (row) this.applyFields(instance as Record_, set);
-      this.enqueueSave(instance as Record_, new Set(), undefined, row && given);
+      this.atOnce(() => this.enqueueSave(instance as Record_, new Set(), undefined, row && given));
       this.cache.invalidateResults();
       return instance as InferModel<P>;
     }
@@ -3365,6 +3367,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return active?.mode === "batching" ? active.heldRows : undefined;
   }
 
+  /** In a write-batching transaction (`batching`): queue writes that are its own from now on, not from the next `persist()`. */
+  private atOnce(queue: () => void): void {
+    txContext.current(this.txState)!.atOnce!(queue);
+  }
+
   /** The stored rows `plan` matches, as the transaction sees them: its held writes over the store's. */
   private async rowsInTransaction(plan: QueryPlan): Promise<JsonObject[]> {
     const rows = await this.backend.query({ ...plan, paging: { start: 0 } }, this.ctx);
@@ -3392,7 +3399,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const was = this.keepBaseline(uuid, target.pending);
       // Dropped from the identity map if the transaction rolls back.
       target.pending.add(this.holder, uuid, { record: copyStored(row), dirty, baseline: was });
-      target.backend.save(this.modelName, row, this.ctx, dirty);
+      this.atOnce(() => target.backend.save(this.modelName, row, this.ctx, dirty));
       // The record's one instance takes the patched values, keeping edits made here and not yet saved.
       const instance = this.cache.getInstance(uuid) as Record_ | undefined;
       if (instance && was) {
@@ -3414,7 +3421,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       throw new UniqueConstraintError(this.modelName, ["uuid"]);
     }
     // Insert-only at commit too: a record a concurrent writer stored meanwhile fails the commit ("fail").
-    this.enqueueSave(instance as Record_, new Set(), onConflict);
+    this.atOnce(() => this.enqueueSave(instance as Record_, new Set(), onConflict));
     return { inserted: true, instance };
   }
 

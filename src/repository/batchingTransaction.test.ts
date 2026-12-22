@@ -127,3 +127,30 @@ describe("a record removed in a transaction and made again in it", () => {
     return out;
   }, undefined, skip);
 });
+
+describe("a write that is made at once in a transaction", () => {
+  onEveryEngine(engines, "stays when a later persist() is refused and the callback goes on", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const users = orm.define({ name: "btx_users", properties: { name: text(), n: integer() } });
+    const orders = orm.define({ name: "btx_orders", properties: { user: relationToOne<{ uuid: string }>({ model: "btx_users", onDelete: "restrict" }) } });
+    await orm.ready();
+    const [ann, bob, cid] = ["ann", "bob", "cid"].map((uuid) => users.createInstance({ uuid, name: uuid, n: 0 }));
+    users.save(ann!).save(bob!).save(cid!);
+    await orders.save(orders.createInstance({ uuid: "o", user: ann })).persist();
+    const outcome: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const repo = tx.repository<typeof users>("btx_users");
+      outcome.push((await repo.create({ uuid: "new", name: "new", n: 0 })).inserted);
+      outcome.push((await repo.patch("bob", { n: inc(1) }))?.n);
+      outcome.push(await repo.removeWhere(eq("name", "cid")));
+      await repo.upsert(eq("uuid", "up"), { set: { name: "up", n: 0 } });
+      repo.save(repo.createInstance({ uuid: "with", name: "goes down with it", n: 0 }));
+      repo.remove((await repo.get("ann"))!);
+      outcome.push(await repo.persist().then(() => "removed", (error: Error) => error.name));
+      outcome.push((await repo.patch("bob", { n: inc(1) }))?.n);
+    });
+    const out = { outcome, users: (await users.all().sort("uuid").list()).map((user) => [user.uuid, user.n]) };
+    expect(out).toEqual({ outcome: [true, 1, 1, "ReferenceRestrictError", 2], users: [["ann", 0], ["bob", 2], ["new", 0], ["up", 0]] });
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});
