@@ -448,7 +448,7 @@ export class RepositoryManager {
       } catch (error) {
         // Rolled back: the instances its writes carried were never stored. Writes queued outside it are
         // left alone.
-        pending.drop(pending.take());
+        pending.drop(pending.take(), error);
         throw error;
       } finally {
         this.pending.end(pending);
@@ -477,14 +477,14 @@ export class RepositoryManager {
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
-      active.pending.drop(active.pending.take());
+      active.pending.drop(active.pending.take(), error);
       this.pending.end(active.pending);
       if (!scoped) {
         // Without the async context, writes made through the outer repositories inside `fn` are on the
         // backend's queue: discard it, and stop serving the instances it carried.
         const outer = this.pending.take();
         this.backend.discardPending();
-        this.pending.drop(outer);
+        this.pending.drop(outer, error);
         outer.outcome = Promise.reject(error);
         outer.outcome.catch(() => {});
       }
@@ -501,7 +501,7 @@ export class RepositoryManager {
       const alone = !repository || (scoped && canSetApart(this.backend));
       active.pending.settle(taken, await (alone ? this.commit(unit) : repository.persistWith(() => unit.replay())), true);
     } catch (error) {
-      active.pending.drop(taken);
+      active.pending.drop(taken, error);
       throw error;
     } finally {
       this.pending.end(active.pending);

@@ -1,5 +1,7 @@
 import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
+import { ReferenceRestrictError } from "../core/errors.ts";
+import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HELD } from "./unitOfWork.ts";
 
 /** A save as a repository queued it. */
@@ -91,7 +93,10 @@ export class PendingWrites {
   private readonly flying = new Set<Batch>();
   /** In a transaction: what it has flushed (or holds, where it only does that at the end) and not committed. */
   private uncommitted: TakenWrites = new Map();
-  /** What failed flushes carried, until one succeeds: a store that wasn't reached may have kept it queued (IndexedDB does). */
+  /**
+   * What failed flushes carried, until one of the whole queue succeeds: a store that wasn't reached may have kept it
+   * queued (IndexedDB does), and one whose answer was lost may have stored it.
+   */
   private failed: TakenWrites[] = [];
   /** The transactions open on the same repositories, which may hold writes of these instances too. */
   private readonly transactions = new Set<PendingWrites>();
@@ -138,6 +143,11 @@ export class PendingWrites {
   /** Whether anything is waiting for a flush to be asked for. */
   get isQueued(): boolean {
     return this.current.writes.size > 0 || this.current.removals.length > 0;
+  }
+
+  /** Whether the backend's queue may hold more than that: what a failed flush left on it. */
+  get hasFailed(): boolean {
+    return this.failed.length > 0;
   }
 
   /** What isn't stored yet, for all this process knows, in the order it was queued. */
@@ -249,10 +259,10 @@ export class PendingWrites {
   }
 
   /** `batch` won't be launched: drop it, off the backend's queue too, as a flush that fails would. */
-  discard(batch: Batch, backend: Backend): void {
+  discard(batch: Batch, backend: Backend, reason: unknown): void {
     if (batch === this.current) backend.discardPending?.();
     this.launch(batch);
-    this.drop(batch);
+    this.drop(batch, reason);
   }
 
   /**
@@ -315,10 +325,11 @@ export class PendingWrites {
     }
   }
 
-  /** The flush (or discard) of `batch` didn't store it: drop all of it from the identity maps. */
-  drop(batch: Batch): void {
+  /** The flush (or discard) of `batch` didn't store it, for `reason`: drop all of it from the identity maps. */
+  drop(batch: Batch, reason: unknown): void {
     this.flying.delete(batch);
-    this.failed.push(batch.writes);
+    const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
+    if (!refused && batch.writes.size > 0) this.failed.push(batch.writes);
     for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);
     for (const undo of this.undo.splice(0).reverse()) undo();
   }

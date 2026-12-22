@@ -822,7 +822,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       try {
         queued = pending.within(own, backend, queue);
       } catch (error) {
-        pending.discard(own, backend); // part of it may be queued
+        pending.discard(own, backend, error); // part of it may be queued
         throw error;
       }
       return { queued, result: await (own.outcome = this.flushBatch(own, target)) };
@@ -833,11 +833,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** Store what is queued and not asked for yet, ahead of a write that is stored at once (`flushOwn`). */
   private async flushEarlier(target: WriteTarget): Promise<void> {
     const { backend, pending } = target;
-    if (!pending.isQueued || pending.isRefused) return;
+    const { isQueued } = pending;
+    if (pending.isRefused || !(isQueued || pending.hasFailed)) return;
     const batch = pending.claim(backend);
     const flushing = (batch.outcome = this.flushBatch(batch, target));
     if (pending.inTransaction) await flushing;
-    else await flushing.catch((error: unknown) => pending.refuse(error));
+    else await flushing.catch((error: unknown) => isQueued && pending.refuse(error)); // (else it has been told of)
   }
 
   /**
@@ -868,7 +869,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         });
       } catch (error) {
         // A relation (`restrict`), or a layer below as a consequence was queued, refused it: none of it is stored.
-        pending.discard(batch, backend);
+        pending.discard(batch, backend, error);
         throw error;
       }
       try {
@@ -879,7 +880,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         // A record a removal cascaded to has been changed since it was read: what the removals come to is worked out again.
         const again = own !== undefined && !queue && consequences.length > 0 && (error as { code?: unknown } | null)?.code === REMOVAL_CONDITION && attempt < CHECKED_ATTEMPTS;
         if (!again) {
-          pending.drop(batch);
+          pending.drop(batch, error);
           throw error;
         }
         batch.queue = own;

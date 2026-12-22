@@ -314,6 +314,32 @@ describe("a store under several callers", () => {
   });
 });
 
+describe("a flush that failed", () => {
+  it("is forgotten once the store has answered again, by a process that only ever creates too", async () => {
+    let down = false;
+    const store = new InMemoryBackend();
+    const persist = store.persist.bind(store);
+    store.persist = async (context) => {
+      if (!down) return persist(context);
+      store.discardPending();
+      throw new Error("down");
+    };
+    const { items, save, stored } = await open(store);
+    const left = () => (items as unknown as { pending: { failed: unknown[] } }).pending.failed.length;
+    for (let i = 0; i < 3; i++) await told(items.create({ uuid: `x${i}`, key: "taken" }));
+    expect(left()).toBe(0); // refused, and so not stored: nothing to remember
+    down = true;
+    expect(await told(items.create({ uuid: "a", key: "a" }))).toEqual(["Error: down"]);
+    save("b");
+    expect(await told(items.create({ uuid: "c", key: "c" }))).toEqual(["Error: down"]);
+    expect(left()).toBe(3);
+    down = false;
+    expect(await told(items.persist())).toEqual(["Error: down"]); // of "b", which nobody has been told of yet
+    expect(await told(items.create({ uuid: "d", key: "d" }), items.create({ uuid: "e", key: "e" }))).toEqual(["ok", "ok"]);
+    expect([left(), await stored()]).toEqual([0, ["0", "1", "d", "e"]]);
+  });
+});
+
 describe("a write that a layer refuses as it is queued", () => {
   onEveryEngine(engines, "leaves nothing of it for the next persist()", async (backend) => {
     const { items: seeded, save: seed, stored } = await open(backend);
