@@ -198,7 +198,8 @@ function canFail(node: unknown): boolean {
  * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
  * stops at the first condition that doesn't hold. A database is free to test them in any order, so a
  * computation beside an access policy's read filter would otherwise fail over a row the filter leaves out, and
- * tell of it. `CASE` is evaluated in order; the others stand beside it, too, for the indexes that serve them.
+ * tell of it. `CASE` is evaluated in order; the others stand beside it, too, for the indexes that serve them,
+ * and a semi-join only there: within, it would be a query for every row.
  */
 function guarded(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const all = (nodes: ExpressionNode[]): SqlFrag | null => {
@@ -207,11 +208,12 @@ function guarded(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<stri
     return { sql: parts.map((part) => part!.sql).join(" AND "), params: parts.flatMap((part) => part!.params) };
   };
   const conditions = conjuncts(node);
-  const safe = all(conditions.filter((child) => !canFail(child)));
-  const failing = all(conditions.filter(canFail));
-  if (!safe || !failing) return null;
-  if (!safe.sql) return { sql: `(${failing.sql})`, params: failing.params };
-  return { sql: `(${safe.sql} AND CASE WHEN ${safe.sql} THEN ${failing.sql} ELSE FALSE END)`, params: [...safe.params, ...safe.params, ...failing.params] };
+  const safe = conditions.filter((child) => !canFail(child));
+  const [beside, first, failing] = [all(safe), all(safe.filter((child) => !hasNode(child, "related"))), all(conditions.filter(canFail))];
+  if (!beside || !first || !failing) return null;
+  const computed = first.sql ? { sql: `CASE WHEN ${first.sql} THEN ${failing.sql} ELSE FALSE END`, params: [...first.params, ...failing.params] } : failing;
+  if (!beside.sql) return { sql: `(${computed.sql})`, params: computed.params };
+  return { sql: `(${beside.sql} AND ${computed.sql})`, params: [...beside.params, ...computed.params] };
 }
 
 /** Whether a value expression holds a numeric literal past 1e300 (see the `expr` case of `compileWhere`). */

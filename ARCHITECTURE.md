@@ -148,6 +148,10 @@ disallowed operations, so the same rules apply over HTTP, WS and in-process.
 - The **adapter** does authentication (who you are, from the token).
 - The **`PolicyBackend`** does authorization (what you may see or do) by AST rewriting.
 
+A plan from outside is rebuilt from the keys its types have before either looks at it
+(`src/expressions/canonical.ts`), and the rebuilt plan is what the store runs. So a check and a store can't
+read one node in two ways, and whatever a node type adds has to be named there first.
+
 ### Context threading
 
 Every backend op takes a `Context` (identity, permissions, request id). The adapter establishes it

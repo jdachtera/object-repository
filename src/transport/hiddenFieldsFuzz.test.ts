@@ -310,7 +310,7 @@ function bend(g: Gen, sent: Request): void {
   const keys = Object.keys(at);
   // `defineProperty`, for a `__proto__` that is a key like any other, as JSON has it. A list takes elements alone.
   const put = (key: string, value: unknown) =>
-    Object.defineProperty(at, Array.isArray(at) && !keys.includes(key) ? String(at.length) : key, { value, enumerable: true, configurable: true, writable: true });
+    Object.defineProperty(at, Array.isArray(at) && !keys.includes(key) ? String(at.length) : key, { value: structuredClone(value), enumerable: true, configurable: true, writable: true });
   const read = (key: string) => (at as Record<string, unknown>)[key];
   const some = keys.length ? pick(g, ...keys) : "type";
   switch (pick(g, "add", "add", "add", "type", "type", "wrap", "move", "swap", "drop", "name")) {
