@@ -51,9 +51,10 @@ interface Place {
   unsafe?: boolean;
 }
 
-/** A number, or text that writes one out, in plain digits. */
+/** A number, a bigint (which a filter holds as its key), or text that writes one out, in plain digits. */
 function plainDigits(value: JsonValue): { negative: boolean; whole: string; fraction: string } | null {
-  const text = typeof value === "number" ? plainDecimal(String(value)) : typeof value === "string" ? value.trim() : "";
+  const given = isBigintKey(value) ? bigintOfKey(value).toString() : value;
+  const text = typeof given === "number" ? plainDecimal(String(given)) : typeof given === "string" ? given.trim() : "";
   const match = /^([+-])?(\d+)(?:\.(\d+))?$/.exec(text);
   return match && { negative: match[1] === "-", whole: match[2]!, fraction: match[3] ?? "" };
 }

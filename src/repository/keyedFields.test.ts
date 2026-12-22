@@ -74,6 +74,8 @@ describe("a comparand the field can't hold", () => {
     [between("price", -1e9, 1e9), "abcd"],
     [between("price", 1e9, 2e9), ""],
     [eq("price", "9.990"), "c"],
+    [gte("price", 10n), "d"],
+    [between("price", 0n, 9n), "b"],
     [inList("price", ["9.99", 9.995, "10"]), "cd"],
     [notInList("price", ["9.99", 9.995, "10"]), "abe"],
     [lte("price", "abc"), ""],
@@ -149,6 +151,7 @@ describe("value expressions over decimal() and bigint() fields", () => {
     [eq(field("price"), field("cost")), "bce"],
     [lt(field("price"), field("cost")), "ad"],
     [gt(field("price"), field("qty")), "cd"],
+    [lt(field("price"), 5n), "ab"],
     [gt(field("cost"), mul(field("price"), 1.5)), "ad"],
     [gt(add(field("qty"), 1), 4n), "d"],
     [compare(field("price"), "!=", "abc"), "abcde"]
