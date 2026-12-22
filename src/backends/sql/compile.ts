@@ -510,6 +510,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (typeof node.value === "number") return { sql: String(node.value), params: [] };
       if (typeof node.value === "boolean") return { sql: node.value ? "TRUE" : "FALSE", params: [] };
       if (node.value === null) return { sql: "NULL", params: [] };
+      if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
       const ps = node.operands.map(value);

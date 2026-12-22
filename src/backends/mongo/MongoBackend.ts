@@ -50,7 +50,7 @@ import { IndexConflictError, MigrationNotSupportedError } from "../../migrations
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
-import { nullability } from "../sql/valueSql.ts";
+import { nullability, numericOperand } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
@@ -270,6 +270,13 @@ class NativeFields {
   /** Whether a stored value at `path` may be an array, or be inside one: unless its field is declared as a single value. */
   maybeArray(path: string): boolean {
     return this.types !== undefined && !isSingleValue(this.types.get(path.split(".")[0]!));
+  }
+  /** Whether the declared types are known. */
+  get declared(): boolean {
+    return this.types !== undefined;
+  }
+  type(path: string): string | undefined {
+    return this.types?.get(path);
   }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
@@ -3031,13 +3038,29 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
-function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
-  const value = operand.compile(values);
+function toMongoDate(value: MongoExpr): MongoExpr {
   // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
   const trimmed = { $trim: { input: value } };
   const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
   const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
+}
+
+/** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
+function givesKey(node: ValueNode, natives: NativeFields): boolean {
+  const gives = (value: ValueNode): boolean => givesKey(value, natives);
+  switch (node.type) {
+    case "field":
+      return natives.bigint(node.path) || natives.decimal(node.path) !== undefined;
+    case "coalesce":
+      return node.operands.some(gives);
+    case "cond":
+      return gives(node.then) || gives(node.otherwise);
+    case "switch":
+      return gives(node.otherwise) || node.branches.some((branch) => gives(branch.then));
+    default:
+      return false;
+  }
 }
 
 /** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
@@ -3070,6 +3093,26 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     }
     return identity.expressions.read(stored);
   };
+  /** An operand that is computed with. A bigint() or decimal() field compiles to its stored key, for a comparison. */
+  const computed = (operand: ValueExpr): MongoExpr => {
+    if (givesKey(operand.serialize(), natives)) throw new NotPushable("Text computed from a bigint() or decimal() field is computed in memory.");
+    return operand.compile(values);
+  };
+  const toDouble = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "double", onError: null, onNull: null } });
+  /** An operand with the number a bigint() or decimal() field holds in the place of its key. */
+  const unkeyed = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    return node.type === "field" && givesKey(node, natives) ? toDouble("$" + node.path) : computed(operand);
+  };
+  /**
+   * An operand as a number, as the reference reads one: text that writes one out too, and a boolean as 1 or 0.
+   * Mongo's operators fail the command over anything but a number.
+   */
+  const numeric = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const known = !natives.declared || givesKey(node, natives) || numericOperand(node, (path) => natives.type(path));
+    return known ? unkeyed(operand) : toDouble(computed(operand));
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
       fieldPath(path);
@@ -3080,22 +3123,27 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     },
     lit: (value) => ({ $literal: value }),
     arith: (op, operands) => {
+      if (op === "&" || op === "|" || op === "^") {
+        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
+        const integer = (operand: ValueExpr): MongoExpr => {
+          const node = operand.serialize();
+          if (node.type === "field" && natives.bigint(node.path)) return { $toLong: { $ifNull: [`$${node.path}`, 0] } };
+          return { $toLong: { $trunc: { $ifNull: [numeric(operand), 0] } } };
+        };
+        return { [ARITH_MONGO[op]]: operands.map(integer) };
+      }
       // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
       // returns null if any operand is null, diverging from in-memory.
-      const parts = operands.map((operand) => ({ $ifNull: [operand.compile(values), 0] }));
+      const parts = operands.map((operand) => ({ $ifNull: [numeric(operand), 0] }));
       if ((op === "/" || op === "%") && parts.length === 2) {
         // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
         // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
         return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
       }
-      if (op === "&" || op === "|" || op === "^") {
-        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
-        return { [ARITH_MONGO[op]]: parts.map((part) => ({ $toLong: { $trunc: part } })) };
-      }
       return { [ARITH_MONGO[op]]: parts };
     },
-    neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(values), 0] }, -1] }),
-    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(values), ""] })) }),
+    neg: (operand) => ({ $multiply: [{ $ifNull: [numeric(operand), 0] }, -1] }),
+    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [computed(operand), ""] })) }),
     coalesce: (operands) => {
       // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
       const compiled = operands.map((operand) => operand.compile(values));
@@ -3105,15 +3153,15 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-      const date = toMongoDate(operand, values);
+      const date = toMongoDate(unkeyed(operand));
       return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
     },
     datestring: (format, operand, timezone) => ({
-      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
+      $dateToString: { format: textArgument(format), date: toMongoDate(unkeyed(operand)), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
-      const value = operand.compile(values);
+      const value = name === "toNumber" || name === "toInt" ? unkeyed(operand) : computed(operand);
       const isString = { $eq: [{ $type: value }, "string"] };
       // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
       if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };

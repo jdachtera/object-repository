@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { bigintComparand, computedNumber, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -1787,7 +1787,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property?.kind !== "scalar" || value === null || value === undefined) continue;
       let decoded: unknown;
       try {
-        decoded = property.decode(value as never);
+        decoded = property.decode((typeof value === "number" ? computedNumber(value, property.type) : value) as never);
       } catch {
         throw new ValidationError([{ message: `Computed value ${JSON.stringify(value)} can't be stored in "${name}".`, path: [name] }]);
       }
@@ -1946,7 +1946,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         Object.entries(values).map(([name, value]) => {
           if (bigints.has(name)) return [name, BigInt(value as string | number)];
           if (decimals.has(name)) return [name, typeof value === "number" && value === 0 ? decimalText(0n, decimals.get(name)!) : String(value)];
-          return [name, value];
+          // `collect`, and the least and greatest text.
+          if (Array.isArray(value)) return [name, value.map(unkeyed) as JsonValue[]];
+          return [name, typeof value === "string" ? String(unkeyed(value)) : value];
         })
       );
     return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: decodeValues(row.values) }));
@@ -2290,7 +2292,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if ("property" in node) this.guardArrayPath(node.property);
     if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
     const nullable = this.nullTest(node);
-    if (nullable) return { node: nullable, rewritten: true };
+    if (nullable) return { node: (await this.preprocessWhere(nullable)).node, rewritten: true };
     switch (node.type) {
       case "nin": {
         const membership = this.arrayMembership(node);

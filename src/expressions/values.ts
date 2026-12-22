@@ -4,7 +4,8 @@ import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/
 import { compareJson, foldText } from "./nodes.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
-import { bigintKey } from "../core/bigint.ts";
+import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalKeyText, isDecimalKey } from "../core/decimal.ts";
 
 /**
  * A scalar-valued expression (ARCHITECTURE.md §11): a field reference, a literal, or a computed
@@ -72,8 +73,10 @@ class Arith implements ValueExpr {
     readonly operands: readonly ValueExpr[]
   ) {}
   evaluate(record: JsonObject): JsonValue {
-    const numbers = this.operands.map((operand) => num(operand.evaluate(record)));
-    return numbers.reduce((acc, value) => applyArith(this.op, acc, value));
+    const values = this.operands.map((operand) => operand.evaluate(record));
+    const { op } = this;
+    if (op === "&" || op === "|" || op === "^") return Number(values.map(bits).reduce((acc, value) => bitwise(op, acc, value)));
+    return values.map(num).reduce((acc, value) => applyArith(op, acc, value));
   }
   serialize(): ValueNode {
     return { type: "arith", op: this.op, operands: this.operands.map((o) => o.serialize()) };
@@ -99,7 +102,12 @@ class Neg implements ValueExpr {
 class Concat implements ValueExpr {
   constructor(readonly operands: readonly ValueExpr[]) {}
   evaluate(record: JsonObject): JsonValue {
-    return this.operands.map((operand) => String(operand.evaluate(record) ?? "")).join("");
+    return this.operands
+      .map((operand) => {
+        const value = operand.evaluate(record);
+        return isBigintKey(value) ? bigintOfKey(value).toString() : String(plain(value) ?? "");
+      })
+      .join("");
   }
   serialize(): ValueNode {
     return { type: "concat", operands: this.operands.map((o) => o.serialize()) };
@@ -117,10 +125,21 @@ export const NUMERIC_TEXT_SOURCE = "^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+
 const NUMERIC_TEXT = new RegExp(NUMERIC_TEXT_SOURCE);
 
 /**
+ * What an expression computes with where the store keeps a sortable key: the text of a `decimal()` ("12.30"), and the
+ * number nearest to a `bigint()`. Any other value is itself.
+ */
+function plain(value: JsonValue | undefined): JsonValue | undefined {
+  if (isBigintKey(value)) return Number(bigintOfKey(value));
+  if (typeof (value as unknown) === "bigint") return Number(value); // `select()` evaluates over instances
+  return isDecimalKey(value) ? decimalKeyText(value) : value;
+}
+
+/**
  * The reference meaning of each `fn`. Text is counted and cut in code points, as every engine's own
  * functions do (`length`, `char_length`, `$strLenCP`): an emoji is one, not two UTF-16 units.
  */
-export function applyFn(name: ValueFn, value: JsonValue | undefined, args: readonly JsonValue[] = []): JsonValue {
+export function applyFn(name: ValueFn, given: JsonValue | undefined, args: readonly JsonValue[] = []): JsonValue {
+  const value = plain(given);
   switch (name) {
     case "length":
       return typeof value === "string" ? [...value].length : null;
@@ -227,7 +246,7 @@ class DatePartExpr implements ValueExpr {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
-    const ms = value instanceof Date ? value.getTime() : Number(value);
+    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
     if (!Number.isFinite(ms)) return null;
     return zonedFields(ms, this.timezone)[this.part];
   }
@@ -332,7 +351,7 @@ class DateToStringExpr implements ValueExpr {
   evaluate(record: JsonObject): JsonValue {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
-    const ms = value instanceof Date ? value.getTime() : Number(value);
+    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
     if (!Number.isFinite(ms)) return null;
     return formatDate(new Date(ms), this.format, this.timezone);
   }
@@ -670,11 +689,11 @@ export function parseValue(node: ValueNode): ValueExpr {
 }
 
 function num(value: JsonValue): number {
-  const n = typeof value === "number" ? value : Number(value);
+  const n = typeof value === "number" ? value : Number(plain(value));
   return Number.isFinite(n) ? n : 0;
 }
 
-function applyArith(op: ArithOp, a: number, b: number): number {
+function applyArith(op: Exclude<ArithOp, "&" | "|" | "^">, a: number, b: number): number {
   switch (op) {
     case "+":
       return a + b;
@@ -686,20 +705,18 @@ function applyArith(op: ArithOp, a: number, b: number): number {
       return b === 0 ? 0 : a / b;
     case "%":
       return b === 0 ? 0 : a % b;
-    case "&":
-    case "|":
-    case "^":
-      return bitwise(op, a, b);
   }
 }
 
+/** An operand of a bitwise operator: a signed 64-bit integer, a number truncated toward zero. */
+function bits(value: JsonValue): bigint {
+  return BigInt.asIntN(64, isBigintKey(value) ? bigintOfKey(value) : typeof (value as unknown) === "bigint" ? BigInt(value as never) : BigInt(Math.trunc(num(value))));
+}
+
 /**
- * A bitwise operator over two numbers as signed 64-bit integers, each truncated toward zero, as SQL's
- * `BIGINT` operators compute it (JS `&` would cut them to 32 bits). A result past ±2^53 loses precision
- * as a number, like any other arithmetic here.
+ * A bitwise operator over two signed 64-bit integers, as SQL's `BIGINT` operators compute it (JS `&` would cut
+ * them to 32 bits). A result past ±2^53 loses precision as a number, like any other arithmetic here.
  */
-function bitwise(op: "&" | "|" | "^", a: number, b: number): number {
-  const x = BigInt.asIntN(64, BigInt(Math.trunc(a)));
-  const y = BigInt.asIntN(64, BigInt(Math.trunc(b)));
-  return Number(BigInt.asIntN(64, op === "&" ? x & y : op === "|" ? x | y : x ^ y));
+function bitwise(op: "&" | "|" | "^", x: bigint, y: bigint): bigint {
+  return BigInt.asIntN(64, op === "&" ? x & y : op === "|" ? x | y : x ^ y);
 }

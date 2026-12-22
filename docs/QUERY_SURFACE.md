@@ -33,6 +33,11 @@ for application-level gaps.
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
   engine but pg-mem; a cast pushes down on SQL over a numeric value and on Mongo over text too.
+- **Amounts and 64-bit integers in value expressions:** a `decimal()` or `bigint()` field is the number it holds in
+  arithmetic, casts and comparisons (`gt(mul(field("price"), field("qty")), 100)`), and its text in `concat`. That is
+  computed in doubles, on SQL in memory; `inc`, `mul` by an integer, and `sum`/`min`/`max` of the field itself are
+  exact. A computed patch into such a field is refused where a double doesn't hold the result exactly. In a plain
+  filter, a comparand with more digits than the field takes is compared as the number it is (`lt("price", "9.995")`).
 - **Folded text:** `fold(value)` and `includesText`/`startsWith`/`endsWith` with `{ fold: true }` drop case,
   accents and compatibility forms across Unicode ("Zoë", "ZOE" and "Ｚｏｅ" all match "zoe"). No engine
   computes that alike, so the folded condition runs in memory over the rows the rest of the filter reads
