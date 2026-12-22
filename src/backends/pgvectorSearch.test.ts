@@ -201,6 +201,51 @@ describe("on a connection it shares", () => {
   });
 });
 
+describe("several at once in one transaction", () => {
+  const SETTINGS = { sql: "SELECT current_setting('enable_seqscan') AS seqscan, current_setting('hnsw.ef_search', true) AS ef, current_setting('hnsw.iterative_scan', true) AS iterative", params: [] };
+
+  for (const [kind, connection] of [
+    ["a pool", async () => new pg.Pool({ connectionString: process.env.PG_URL, max: 2 })],
+    ["one connection", async () => bare(await connect())]
+  ] as const) {
+    live(`run each under its own settings, and leave the transaction its own [${kind}]`, async () => {
+      const client = (await connection()) as PgClient & { end?(): Promise<void> };
+      closing.push(async () => client.end?.());
+      // What each search runs under, as its own connection has it.
+      const under: string[] = [];
+      const noting = (query: PgClient["query"]): PgClient["query"] => async (text, params) => {
+        if (text.includes("__distance")) under.push(String((await query("SELECT current_setting('hnsw.ef_search', true) AS ef", [])).rows[0]!.ef));
+        return query(text, params);
+      };
+      const query = noting((text, params) => client.query(text, params));
+      const connect = client.connect && (async () => {
+        const taken = (await client.connect!())!;
+        return { query: noting((text, params) => taken.query(text, params)), release: () => taken.release?.() };
+      });
+      const backend = new PostgresBackend(connect ? { query, connect } : { query });
+      const { docs } = await open(backend, 4);
+      for (let n = 0; n < 400; n++) docs.save(docs.createInstance({ uuid: `d${n}`, n, embedding: vectorOf(4) }));
+      await docs.persist();
+      await backend.transaction(async (tx) => {
+        const scoped = tx as PostgresBackend;
+        const before = await scoped.raw(SETTINGS, SYSTEM_CONTEXT);
+        const search = (limit: number, via = scoped) =>
+          via.vectorSearch({ model: MODEL, where: { type: "all" }, order: [], paging: { start: 0 } }, { field: "embedding", vector: vectorOf(4), metric: "cosine", limit, exact: false }, SYSTEM_CONTEXT);
+        under.length = 0;
+        // On one connection a search from outside the transaction is in it too.
+        const hits = await Promise.all([search(5), search(200), search(30), ...(connect ? [] : [search(150, backend)])]);
+        expect(hits.map((found) => found!.length)).toEqual(connect ? [5, 200, 30] : [5, 200, 30, 150]);
+        expect(under).toEqual(connect ? ["100", "800", "120"] : ["100", "800", "120", "600"]);
+        expect(await scoped.raw(SETTINGS, SYSTEM_CONTEXT)).toEqual(before);
+        const failing = search(5).then(() => scoped.raw({ sql: "SELECT 1/0", params: [] }, SYSTEM_CONTEXT));
+        await expect(Promise.all([failing, search(5)])).rejects.toThrow(/division by zero/);
+        throw new Error("rolled back");
+      }, SYSTEM_CONTEXT).catch((error: Error) => expect(error.message).toBe("rolled back"));
+      expect(await docs.all().nearest("embedding", vectorOf(4), { limit: 5 })).toHaveLength(5);
+    });
+  }
+});
+
 onEveryEngine(engines, "an exact search is right for lengths whose squares 32 bits can't hold", async (backend) => {
   const out: Record<string, unknown> = {};
   const { docs } = await open(backend, 4, []);

@@ -67,10 +67,27 @@ async function transaction<T>(query: Query, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * The searches on one connection, one after the other: what settings one applies are the transaction's while it runs,
+ * so another beside it would run under them, take them for the transaction's own, and leave them behind.
+ */
+class Searches {
+  private last: Promise<unknown> = Promise.resolve();
+  run<T>(search: () => Promise<T>): Promise<T> {
+    const result = this.last.then(search);
+    this.last = result.catch(() => {});
+    return result;
+  }
+  /** Resolves when those asked for so far are done. */
+  async done(): Promise<void> {
+    await this.last;
+  }
+}
+
 /** What runs statements in the transaction that is open on the connection. */
-const inTransaction = (query: Query): SqlExecutor => ({
+const inTransaction = (query: Query, searches: Searches): SqlExecutor => ({
   run: async (sql, params) => (await query(sql, params)).rows,
-  runWith: async (settings, sql, params) => readInTransaction(query, await set(query, settings), sql, params)
+  runWith: (settings, sql, params) => searches.run(async () => readInTransaction(query, await set(query, settings), sql, params))
 });
 
 /** A read under settings in a transaction of its own. */
@@ -92,7 +109,12 @@ function pooledExecutor(pool: PgClient): SqlExecutor {
   };
   return {
     run: async (sql, params) => (await pool.query(sql, params)).rows,
-    transaction: (fn) => checkedOut((query) => transaction(query, () => fn(inTransaction(query)))),
+    transaction: (fn) =>
+      checkedOut((query) => {
+        const searches = new Searches();
+        // One the transaction didn't wait for mustn't reach the connection when it is another's.
+        return transaction(query, () => fn(inTransaction(query, searches)).finally(() => searches.done()));
+      }),
     runWith: (settings, sql, params) => checkedOut((query) => readAlone(query, settings, sql, params))
   };
 }
@@ -103,9 +125,9 @@ const MARK = "object_repository.transaction";
 /** Over one connection, shared with the application, which may have a transaction of its own open on it. */
 function sharedExecutor(client: PgClient): SqlExecutor {
   const query: Query = (sql, params) => client.query(sql, params);
-  // How many of the library's transactions are open on it or about to be, and its last search.
+  // How many of the library's transactions are open on it or about to be, and its searches, in them or not.
   let open = 0;
-  let search: Promise<unknown> = Promise.resolve();
+  const searches = new Searches();
 
   /** Whether a transaction is open: outside one, a setting made for the transaction is gone by the next statement. */
   const isOpen = async (): Promise<boolean> => {
@@ -126,7 +148,7 @@ function sharedExecutor(client: PgClient): SqlExecutor {
     commit: () => query("COMMIT", []),
     rollback: () => query("ROLLBACK", []),
     join: async (known) => {
-      await search; // it may be in a transaction of its own
+      await searches.done(); // one may be in a transaction of its own
       if (!known && !(await isOpen())) return false;
       await query(`SAVEPOINT ${SAVEPOINT}`, []);
       return true;
@@ -146,17 +168,13 @@ function sharedExecutor(client: PgClient): SqlExecutor {
     transaction: async (fn, options) => {
       open++;
       try {
-        return await inTurn(() => fn(inTransaction(query)), options);
+        return await inTurn(() => fn(inTransaction(query, searches)), options);
       } finally {
         open--;
       }
     },
     transactionOpen: isOpen,
-    runWith: (settings, sql, params) => {
-      const result = search.then(() => readShared(settings, sql, params));
-      search = result.catch(() => {});
-      return result;
-    }
+    runWith: (settings, sql, params) => searches.run(() => readShared(settings, sql, params))
   };
 }
 
