@@ -1252,7 +1252,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const change of chunk) left.delete(keyOfChange(change));
       const stale = await this.exclusive(() => this.settleBased(chunk, answer, entriesOf, ctx));
       for (const { change, rejection } of stale) {
-        heard.push((await this.openConflict(change, rejection, bases.get(keyOfChange(change)), ctx)).hook);
+        const key = keyOfChange(change);
+        heard.push((await this.openConflict(change, rejection, entriesOf.get(key)!, bases.get(key), ctx)).hook);
       }
     });
     // Passed over for an edit that was discarded since, or still ahead of what the push was answered.
@@ -1338,11 +1339,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Hold a record whose push was refused as stale, and call `onConflict` (its call is what this returns).
    * Edits made since the push left didn't know of the conflict either, so they are part of it: all of the
-   * record's queued changes go, and only a save after the hook was called pushes from the server's version.
+   * record's queued changes go, `pushed` and those since, and only a save after the hook was called pushes from the
+   * server's version.
    */
   private async openConflict(
     change: SyncChange,
     rejection: SyncRejection,
+    pushed: readonly OutboxEntry[],
     base: BaseRow | undefined,
     ctx: Context
   ): Promise<{ hook: Promise<void> }> {
@@ -1356,7 +1359,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.waiting = this.waiting.filter((write) => !mine.includes(write));
       if (mine.length) await this.exclusive(() => this.commit(mine, ctx));
       const opened = await this.exclusive(async () => {
-        const entries = (await this.outbox(ctx)).filter((entry) => keyOfChange(entry.change) === key);
+        const entries = this.editedSince(change) ? (await this.outbox(ctx)).filter((entry) => keyOfChange(entry.change) === key) : pushed;
         const local = (await this.localRecords([change], ctx)).get(key);
         if (this.unsettled.has(key)) return null; // edited again meanwhile
         // From the check above to the hook's call nothing else runs.

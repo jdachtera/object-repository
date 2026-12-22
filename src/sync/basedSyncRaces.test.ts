@@ -426,6 +426,33 @@ describe("a migration of the client's store", () => {
   });
 });
 
+describe("many conflicts at once", () => {
+  it("are settled without reading the outbox for each", async () => {
+    const outboxReads = async (count: number): Promise<number> => {
+      const { remote } = hub();
+      let reads = 0;
+      const store = around(new InMemoryBackend(), { query: ({ model }: { model: string }) => void (model === "_outbox" && reads++) } as never);
+      const conflicts: SyncConflict[] = [];
+      const [a, b] = [device(remote, "A", { local: store, conflicts }), device(remote, "B")];
+      for (let i = 0; i < count; i++) edit(a, { uuid: `n${i}`, title: "0" });
+      await a.persist(ctx);
+      await a.reconcile(ctx);
+      await b.reconcile(ctx);
+      for (const d of [a, b]) {
+        for (let i = 0; i < count; i++) edit(d, { uuid: `n${i}`, title: d === a ? "A" : "B" });
+        await d.persist(ctx);
+      }
+      await b.reconcile(ctx);
+      reads = 0;
+      await a.reconcile(ctx);
+      expect(conflicts.length).toBe(count);
+      expect(await a.query(plan("_outbox"), ctx)).toEqual([]);
+      return reads;
+    };
+    expect(await outboxReads(40)).toBe(await outboxReads(4));
+  });
+});
+
 describe("hubs in several processes", () => {
   /** Two hubs over one store; the first's commits can be held up. */
   function twoHubs(options: BackendSyncTargetOptions = {}) {
