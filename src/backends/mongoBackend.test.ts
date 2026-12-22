@@ -418,7 +418,7 @@ describe("MongoBackend (round-trip against an in-memory Mongo evaluator)", () =>
     await expect(users.persist()).rejects.toBeInstanceOf(UniqueConstraintError);
   });
 
-  it("provisions declared indexes via createIndex (compound/unique/TTL/text/partial)", () => {
+  it("provisions declared indexes via createIndex (compound/unique/TTL/text/partial)", async () => {
     const db = new FakeDb();
     const orm = new RepositoryManager({ backend: new MongoBackend(db) });
     orm.define({
@@ -431,6 +431,7 @@ describe("MongoBackend (round-trip against an in-memory Mongo evaluator)", () =>
         { name: "partial", fields: ["a"], where: exists("a") }
       ]
     });
+    await orm.ready(); // the first is built alone, the rest once it is there
     const created = (db.collection("Doc") as FakeCollection).indexes;
     const byName = (n: string) => created.find((i) => (i.options as { name?: string }).name === n)!;
 
