@@ -25,6 +25,28 @@ export class MigrationNotSupportedError extends ObjectRepositoryError {
   }
 }
 
+/**
+ * A migration's `addIndex` found an index of that name which isn't the one it adds. A store builds no second one
+ * under a name, so the step would count as applied with nothing built.
+ */
+export class IndexConflictError extends ObjectRepositoryError {
+  constructor(
+    readonly model: string,
+    readonly index: string,
+    /** In what the one that is there differs, in words that follow "it". */
+    readonly difference: string
+  ) {
+    super(
+      `addIndex can't build "${index}" on "${model}": an index of that name is already there, and it ${difference}. ` +
+        `Drop it first, in a step before this one: m.dropIndex(${JSON.stringify(model)}, ${JSON.stringify(index)}). ` +
+        `(Where this migration has begun, or has run on another database, leave it as it is and write a later one that ` +
+        `drops the index and adds it as it should be: the run then passes over this step.)`,
+      "INDEX_CONFLICT"
+    );
+    this.name = "IndexConflictError";
+  }
+}
+
 /** The run was refused before touching the store. `blockers` says what must be resolved first. */
 export class MigrationBlockedError extends ObjectRepositoryError {
   constructor(readonly blockers: MigrationBlocker[]) {

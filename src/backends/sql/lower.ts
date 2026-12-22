@@ -60,8 +60,8 @@ export function lowerToSql(
       for (const index of op.indexes ?? []) {
         if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
         const paths = index.fields.map((f) => f.path);
-        // No column to index: provisioning keys a unique one on the field's JSON value once the model is
-        // registered (`SqlBackend.provision`), and leaves a non-unique one out.
+        // No column to index: the backend keys a unique one on the field's JSON value
+        // (`SqlBackend.withIndexes`), and leaves a non-unique one out.
         if (!paths.every((path) => path === "uuid" || types.has(path))) continue;
         statements.push(createIndex(op.model, physicalIndexName(op.model, index.name, dialect.maxIdentifierLength), index, paths, types));
       }
@@ -118,9 +118,8 @@ export function lowerToSql(
     case "addIndex": {
       if (op.index.text || op.index.vector || op.index.ttlSeconds !== undefined) return null; // not expressible here
       const paths = op.index.fields.map((field) => field.path);
-      // A nested path or a field held in the JSON overflow has no column to index: decline. The reference
-      // executor then registers the model with the index, and provisioning keys a unique one on the
-      // field's JSON value (a non-unique one is left out).
+      // A nested path or a field held in the JSON overflow has no column to index: decline. The backend keys a
+      // unique one on the field's JSON value (`SqlBackend.withIndexes`); a non-unique one is left out.
       if (!paths.every((path) => path === "uuid" || present.has(path))) return null;
       return [createIndex(op.model, physicalIndexName(op.model, op.index.name, dialect.maxIdentifierLength), op.index, paths, columnTypes)];
     }

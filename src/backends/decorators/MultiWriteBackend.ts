@@ -30,7 +30,7 @@ import type {
   SchemaAwareBackend,
   UpsertingBackend
 } from "../../core/Backend.ts";
-import { isMultiPatching, isPatching, isSchemaAware, isUpserting } from "../../core/Backend.ts";
+import { ProvisionWarning, isMultiPatching, isPatching, isProvisionWarning, isSchemaAware, isUpserting } from "../../core/Backend.ts";
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
@@ -148,7 +148,14 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     wrapped.registerModel = (model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => {
       const pending: Array<void | Promise<void>> = [];
       for (const backend of targets) if (isSchemaAware(backend)) pending.push(backend.registerModel(model, indexes, fields));
-      return Promise.all(pending).then(() => undefined);
+      return Promise.allSettled(pending).then((settled) => {
+        const errors = settled.flatMap((each) => (each.status === "rejected" ? [each.reason as unknown] : []));
+        // One store's warning (its model works) must not hide that another couldn't provision the model at all.
+        const failed = errors.find((error) => !isProvisionWarning(error));
+        if (failed !== undefined) throw failed;
+        if (errors.length === 1) throw errors[0];
+        if (errors.length) throw new ProvisionWarning(model, errors.map((error) => (error as Error).message).join("\n"));
+      });
     };
   }
 

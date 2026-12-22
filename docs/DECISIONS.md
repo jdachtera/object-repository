@@ -105,6 +105,12 @@ For users: a query returns the same rows on every engine.
   is written. Reason: Mongo indexes each element, so uniqueness would mean something else.
 - **Changed index definitions.** Only a unique index that can't be built blocks writes. Other index
   failures go to `onProvisionError`, and a `ttlSeconds` change is applied in place with `collMod`.
+  On every engine a plain index gives way to a unique one declared under its name, and an index that is unique is
+  never replaced at a start. Reason: replacing a plain one adds a constraint that was missing and takes none away,
+  while two builds of an application that run side by side during a deploy, each declaring another unique index,
+  would drop each other's at every start. Where duplicates keep the plain one, a SQL model works on with a
+  warning. Reason: until 3.0 nothing said that the constraint was missing, and an upgrade must not take a model
+  down over records it has worked with.
 
 ## 6. Timestamp names
 

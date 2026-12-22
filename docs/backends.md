@@ -23,6 +23,26 @@ columns, and the declared indexes. A change to a model that already holds data g
 migration ([MIGRATIONS.md](MIGRATIONS.md)). A new unique index is gated the same way: the library
 refuses to build it over rows that would violate it.
 
+### An index declared otherwise than it was built
+
+An index is known by its name. Where the database has one of that name that isn't what the model declares now
+(`index: true` turned `unique: true`, other fields or another order of them, another `where`,
+`caseInsensitive`), a start of the application does this:
+
+| In the database | Declared | At the start |
+|---|---|---|
+| plain | unique | The unique index takes its place. Where records share a value it can't: the plain one stays, `onProvisionError` hears of it, and duplicates go on being stored until they are removed and the application starts again. (On Mongo, which has always refused this, the model's writes fail until then.) |
+| unique | plain, or unique over something else | Nothing is changed, and `onProvisionError` names the index, the difference and the migration to write (`dropIndex`, then `addIndex`). An older build of the application that is still running may rely on the constraint. (On Mongo the model's writes fail where the declared one is unique.) |
+| plain | plain over something else | Reported in the same way. Queries read without it. |
+
+IndexedDB rebuilds any of them when it opens the database: the application there is one build at a time.
+
+The unique index is built before the plain one goes, in one transaction on Postgres, SQLite and D1 and one
+`ALTER TABLE` on MySQL. As with every unique index the library builds, writers of the table wait for it. Processes
+that start together build it once. For a large table, do it yourself beforehand: on Postgres `CREATE UNIQUE INDEX
+CONCURRENTLY` under another name, then drop the plain one and rename the new one to `<model>_<index>`. An index that
+is as declared isn't touched. A database without a catalog the library can read (pg-mem) isn't checked.
+
 ## In memory
 
 ```ts
@@ -151,7 +171,7 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
 - **Options:**
   - `transactions`: a persist of several records runs as one multi-document transaction. It defaults to
     whether the server is a replica set or a sharded cluster; a standalone server has none, and the
-    backend then puts back what it had written when a persist fails.
+    backend then puts back what it had written when a persist fails, the last write first.
   - `uniquePreCheck`: check unique keys before writing, for a friendlier error.
   - `decimal128`: the driver's class, needed for `decimal()` fields.
 - **Provisioning:** one collection per model, keyed by `uuid` under a unique sparse index (`uuid_1`), with an
@@ -166,7 +186,10 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   `$text` (one text index per collection). `nearest()` compares in the process. `$text` can't require several
   words, so each is searched for by itself, in one aggregation, and what all of them find is kept.
   - Words match in any form their `language` gives them, and its stop words are ignored. Without a `language`
-    that is English, Mongo's default; `language: "none"` matches words as they are.
+    that is English, Mongo's default; `language: "none"` matches words as they are. A record's own `language`
+    field changes nothing. (An index that 3.0.0-rc.9 or earlier built takes it for the language of the text, and
+    Mongo refuses one it doesn't know, such as `"de-DE"`. A model with such a field is told so through
+    `onProvisionError`: drop the index and add it again in a migration.)
   - A `"phrase"` is compared with the text as it stands: punctuation between its words counts. An underscore
     is part of a word.
 - **Limits:**

@@ -50,6 +50,7 @@ export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
   return {
     batchOnly: !!db.batchWrite,
     run: (sql, params) => exclusive(() => direct(sql, params)),
+    ...(db.batchWrite ? {} : { transactionOpen: () => exclusive(() => isOpen(db)) }),
     transaction: (fn) =>
       exclusive(async () => {
         if (db.batchWrite) {
@@ -88,11 +89,35 @@ export function sqliteExecutor(db: SqliteDatabase): SqlExecutor {
           await db.exec("COMMIT");
           return result;
         } catch (error) {
-          await Promise.resolve(db.exec("ROLLBACK")).catch(() => {});
+          // Refused where the failure has ended the transaction already; a driver may throw it at once.
+          await Promise.resolve().then(() => db.exec("ROLLBACK")).catch(() => {});
           throw error;
         }
       })
   };
+}
+
+/**
+ * Whether the application has a transaction open on the connection: what the driver says of it (`node:sqlite`'s
+ * `isTransaction`, better-sqlite3's `inTransaction`), or else whether it refuses a BEGIN. One that answers
+ * asynchronously isn't asked that way, for the application's own statements could land inside: `false`.
+ */
+async function isOpen(db: SqliteDatabase): Promise<boolean> {
+  const { isTransaction, inTransaction } = db as { isTransaction?: unknown; inTransaction?: unknown };
+  if (typeof isTransaction === "boolean") return isTransaction;
+  if (typeof inTransaction === "boolean") return inTransaction;
+  const answer: unknown = db.exec("SELECT 1");
+  if (typeof (answer as { then?: unknown } | undefined)?.then === "function") {
+    await answer;
+    return false;
+  }
+  try {
+    void db.exec("BEGIN");
+  } catch (error) {
+    return /within a transaction/i.test(String((error as { message?: unknown } | null)?.message));
+  }
+  void db.exec("COMMIT");
+  return false;
 }
 
 /**

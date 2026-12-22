@@ -27,6 +27,7 @@ export type {
 } from "./types.ts";
 
 export {
+  IndexConflictError,
   MigrationBlockedError,
   MigrationInterruptedError,
   MigrationNotSupportedError,

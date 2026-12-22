@@ -1,5 +1,6 @@
 import { SqlBackend, type ScanEvent } from "../sql/SqlBackend.ts";
 import { sqliteDialect } from "../sql/sqliteDialect.ts";
+import { executorOf } from "../sql/sharedConnection.ts";
 import { sqliteExecutor } from "./sqliteExecutor.ts";
 
 /** A value the driver may return synchronously (embedded SQLite) or as a Promise (D1, Turso, WASM). */
@@ -78,7 +79,7 @@ export interface SqliteBackendOptions {
  */
 export class SQLiteBackend extends SqlBackend {
   constructor(database: SqliteDatabase, options: SqliteBackendOptions = {}) {
-    super(sqliteDialect, sqliteExecutor(database), {
+    super(sqliteDialect, executorOf(database, () => sqliteExecutor(database)), {
       maxParams: 32_766,
       ...options,
       interactiveTransactions: false,

@@ -733,14 +733,17 @@ async function executeOps(
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
     if (op.kind === "addField") await clearForField(backend, op, executing);
-    const lowered = !isMigrationLowering(backend)
-      ? null
-      : recordLowered && backend.lowerMigrationOpRecorded
-        ? await backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered).catch((error: unknown) => {
-            if (error instanceof AlreadyJournalled) return { rows: 0, restore: true };
-            throw error;
-          })
-        : await backend.lowerMigrationOp(op, options.ctx);
+    const lower = async () => {
+      if (!isMigrationLowering(backend)) return null;
+      return recordLowered && backend.lowerMigrationOpRecorded
+        ? backend.lowerMigrationOpRecorded(op, options.ctx, recordLowered)
+        : backend.lowerMigrationOp(op, options.ctx);
+    };
+    const lowered = await lower().catch((error: unknown) => {
+      if (error instanceof AlreadyJournalled) return { rows: 0, restore: true };
+      if ((error as { code?: unknown } | null)?.code === "INDEX_CONFLICT" && isDroppedLater(op, remaining(options, ops, index))) return { rows: 0 };
+      throw error;
+    });
     if (lowered) {
       // The store left out what the application declares under a renamed field's old name: registered again at the end.
       if ("restore" in lowered && lowered.restore && "model" in op) options.registered.add(op.model);
@@ -797,6 +800,16 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
     }
   }
   return types;
+}
+
+/**
+ * Whether a later step drops the index `op` adds. On a new database `define()` has built it as it is in the end by
+ * now, ahead of the migrations that lead there, so one of its name that is in the way isn't left over.
+ */
+function isDroppedLater(op: MigrationOp, later: readonly MigrationOp[]): boolean {
+  return (
+    op.kind === "addIndex" && later.some((step) => step.kind === "dropIndex" && step.model === op.model && step.index === op.index.name)
+  );
 }
 
 /**

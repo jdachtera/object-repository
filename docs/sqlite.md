@@ -20,9 +20,14 @@ SQLite 3.38 or later (for `->` and `json_each`). D1 and Node's `node:sqlite` qua
 
 A `text` index is an FTS5 table, `<model>__fts_<index>`, over the index's text fields, with the model's
 table as its content (`unicode61`, case and accents folded, no stemming). Triggers on the model's table
-keep it in step; it is filled from the table when first built, and built again after each migration step
-on the model. `search(query, { fields, index })` reads through it, best `bm25` first. A build of SQLite
-without FTS5 keeps the portable search.
+keep it in step. It is built with its triggers and filled from the table in one transaction, so a start that is
+cut short leaves none of it; one that 3.0.0-rc.9 or earlier left unfilled is filled at the next start. A
+migration step that drops, renames or retypes a column builds it again in the step's own transaction, over the
+columns as they are then, whether or not the model is defined in that process. An index over a dropped column
+goes with it.
+`search(query, { fields, index })` reads through it, best `bm25` first. A build of SQLite
+without FTS5 keeps the portable search, as does an index declared over other fields than the table has
+(`onProvisionError` names the migration to write).
 
 ## Layout
 
@@ -63,7 +68,8 @@ number in your own SQL.
   own journal and lease tables (`_object_repository_*`). Nothing is asked of the database on first use
   then, so a backend built per request (a Worker) costs no extra queries.
 - `maxParams`: the most parameters one statement may bind. The default is 32,766 on SQLite and 100 on
-  D1. Multi-row writes are split to stay within it, and `IN` lists bind as one JSON parameter.
+  D1. Multi-row writes are split to stay within it and at some 4 million characters, and `IN` lists bind as
+  one JSON parameter.
 - `convertBlobTables` (default `false`): see [Converting a 3.0.0-rc.3 database](#converting-a-300-rc3-database).
 - `uniquePreCheck`, `onScan`: as on `SqlBackend`.
 
@@ -73,7 +79,10 @@ There is one connection. Statements take turns, and a `persist()` is one `BEGIN 
 (one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
 commits them in one `persist()`: `patch`, `patchWhere`, `upsert` and `create` inside it read the record, with
 the transaction's own writes applied, and queue the result. A write while your own `BEGIN` is open on the
-database is refused ("cannot start a transaction within a transaction"); yours stays open.
+database is refused ("cannot start a transaction within a transaction"); yours stays open. A read is part of
+it, and so is a table the read creates: after your `ROLLBACK` the next use creates it again. (Of a driver that is
+asynchronous and has neither `isTransaction` nor `inTransaction` the library can't tell: let `await orm.ready()`
+finish before you open a transaction there.) Several backends over one database handle share its turns.
 
 D1 runs a read and a later write in separate requests, so nothing reads and then writes. A patch of
 `set`, `unset`, `inc` and `mul` on columns is one `UPDATE … RETURNING`, so concurrent increments and

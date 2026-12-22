@@ -247,4 +247,74 @@ describe("on SQLite", () => {
     db.exec("ROLLBACK");
     expect(await stored()).toBe("d1=1 d2=2 d3=3");
   });
+
+  it("an index that can't replace the plain one leaves that in place there too", async () => {
+    const db = new DatabaseSync(":memory:");
+    const define = (index: { unique?: boolean }) => {
+      const reported: string[] = [];
+      const orm = new RepositoryManager({
+        backend: new SQLiteBackend(db),
+        onProvisionError: (_model, error) => reported.push(String(error))
+      });
+      return {
+        reported,
+        docs: orm.define({ name: MODEL, properties: { slug: text() }, indexes: [{ name: "slug", fields: ["slug"], ...index }] })
+      };
+    };
+    const { docs } = define({});
+    for (const uuid of ["d1", "d2"]) await docs.create({ uuid, slug: "same" });
+    db.exec("BEGIN");
+    const now = define({ unique: true });
+    expect(await now.docs.all().count()).toBe(2);
+    db.exec("COMMIT");
+    expect(now.reported).toEqual([expect.stringMatching(/records share a value/)]);
+    expect(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all()).toEqual([
+      { sql: `CREATE INDEX "${MODEL}_slug" ON "${MODEL}" ("slug")` }
+    ]);
+  });
+
+  // A driver that says whether a transaction is open, and one that doesn't.
+  for (const [name, driver] of Object.entries({
+    "node:sqlite": (db: InstanceType<typeof DatabaseSync>) => db,
+    "a driver of exec and prepare alone": (db: InstanceType<typeof DatabaseSync>) => ({
+      exec: (sql: string) => db.exec(sql),
+      prepare: (sql: string) => db.prepare(sql)
+    })
+  })) {
+    it(`what a read makes in one that is rolled back is made again [${name}]`, async () => {
+      for (const ending of ["ROLLBACK", "COMMIT"]) {
+        const db = new DatabaseSync(":memory:");
+        const define = () =>
+          new RepositoryManager({ backend: new SQLiteBackend(driver(db)) }).define({
+            name: MODEL,
+            properties: { slug: text(), n: integer() },
+            indexes: [{ name: "slug", fields: ["slug"], unique: true }, { name: "find", fields: ["slug"], text: true }]
+          });
+        db.exec("BEGIN");
+        const docs = define();
+        expect(await docs.all().count()).toBe(0); // makes the table, its index and its search index
+        expect(db.isTransaction).toBe(true); // which the application's is still open for
+        db.exec(ending);
+        expect(await docs.all().count()).toBe(0);
+        await docs.create({ uuid: "d1", slug: "hello there", n: 1 });
+        await expect(docs.create({ uuid: "d2", slug: "hello there", n: 1 })).rejects.toThrow(UniqueConstraintError);
+        const search = async (repository: typeof docs) =>
+          (await repository.all().search("hello", { fields: ["slug"], index: "find" })).map(({ record }) => record.uuid);
+        expect([await search(docs), await search(define())]).toEqual([["d1"], ["d1"]]);
+        // Made for good now: the next read asks nothing of the catalog.
+        const asked: string[] = [];
+        const { prepare } = DatabaseSync.prototype;
+        const spy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+          this: InstanceType<typeof DatabaseSync>,
+          sql: string
+        ) {
+          asked.push(sql);
+          return prepare.call(this, sql);
+        });
+        await docs.all().count();
+        spy.mockRestore();
+        expect(asked).toHaveLength(1);
+      }
+    });
+  }
 });
