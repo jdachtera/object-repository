@@ -6,6 +6,7 @@
  * Mongo collection and an IndexedDB object store, and lets a plan be printed without executing it.
  */
 import { decimalSpec } from "../core/decimal.ts";
+import { vectorDimensions } from "../core/vector.ts";
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
@@ -138,7 +139,7 @@ export function isWidening(from: StoredType, to: StoredType): boolean {
   const [source, target] = [decimalSpec(from), decimalSpec(to)];
   if (source && target) return target.scale >= source.scale && target.precision - target.scale >= source.precision - source.scale;
   if (target && (from === "integer" || from === "bigint")) return target.precision - target.scale >= (from === "integer" ? 16 : 19);
-  return source !== null && to === "text";
+  return (source !== null || vectorDimensions(from) !== null) && to === "text";
 }
 
 /**

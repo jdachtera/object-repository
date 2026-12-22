@@ -15,6 +15,7 @@ import { partialIndexWhere } from "./indexPredicate.ts";
 import { coerce } from "../../migrations/coerce.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { IndexSpec } from "../../core/Backend.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 
 export interface Statement {
   sql: string;
@@ -51,7 +52,7 @@ export function lowerToSql(
       // Named and typed as provisioning makes them: scoped to the table (Postgres index names are
       // schema-global, so two models' `email` indexes would collide and the second silently not exist),
       // and with the field types, so MySQL can prefix-length a TEXT column instead of refusing it.
-      const types = new Map(op.fields.map((field) => [field.name, field.type as string]));
+      const types = new Map(op.fields.map((field) => [field.name, vectorDimensions(field.type) === null ? field.type : "text"]));
       for (const index of op.indexes ?? []) {
         if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // Mongo-only index kinds
         const paths = index.fields.map((f) => f.path);
@@ -137,12 +138,12 @@ export function lowerToSql(
 
 /**
  * A retype whose DDL converts the column but whose stored values then need the reference pass: a
- * float's text as the engine renders it (`1e+15`, `1e-07`) isn't `coerce()`'s `String(value)`. The
- * backend runs the returned DDL and declines the op, so the reference rewrites each value.
+ * float's text as the engine renders it (`1e+15`, `1e-07`) isn't `coerce()`'s `String(value)`, nor is a vector's.
+ * The backend runs the returned DDL and declines the op, so the reference rewrites each value.
  */
 export function retypeThenRewrite(op: MigrationOp): boolean {
   // `scalar` stores JSON too, but decodes it back to the number, so only these two read the text.
-  return op.kind === "retypeField" && op.from === "float" && (op.to === "text" || op.to === "json");
+  return op.kind === "retypeField" && ((op.from === "float" && (op.to === "text" || op.to === "json")) || (vectorDimensions(op.from) !== null && op.to === "text"));
 }
 
 /** Which ops change a table's column set, so the backend must refresh what it thinks the layout is. */
@@ -181,6 +182,8 @@ function lowerRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, dialect:
 
   if (op.from === op.to) return [];
   if (op.from === "integer" && op.to === "float") return alterSteps("float");
+  // Only a native vector column has a type to change; a text one already holds the text.
+  if (vectorDimensions(op.from) !== null && op.to === "text") return dialect.columnType(op.from) === dialect.columnType("text") ? [] : alterSteps("text");
 
   if (NUMERIC_OR_BOOLEAN.has(op.from) && TEXT_FORMS.has(op.to)) {
     const statements = alterSteps(op.to);

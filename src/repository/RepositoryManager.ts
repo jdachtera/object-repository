@@ -1,7 +1,7 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
 import { isDerivedName, LIBRARY_PREFIX, withDerivedFields } from "./derived.ts";
-import type { VectorMetric } from "../core/vector.ts";
+import { vectorType, type VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
@@ -930,6 +930,11 @@ function withSoftDelete(properties: PropertyMap, field: string): PropertyMap {
   return { ...properties, [field]: softDeleteMarker() };
 }
 
+/** A field's type as a store is told it: a vector() is text, but one a store may have a column type of its own for. */
+function storedType(property: { type: string; dimensions: number | undefined }): string {
+  return property.dimensions === undefined ? property.type : vectorType(property.dimensions);
+}
+
 /**
  * The scalar columns a backend should provision, in declaration order.
  *
@@ -950,7 +955,7 @@ function fieldSpecs(properties: PropertyMap, closed: (legacy: string) => boolean
     if (property.kind !== "scalar") continue;
     if (property.mirrors && closed(name)) continue;
     const legacy = heldBy.get(name);
-    fields.push(legacy ? { name, type: property.type, mirroredBy: legacy } : { name, type: property.type });
+    fields.push(legacy ? { name, type: storedType(property), mirroredBy: legacy } : { name, type: storedType(property) });
   }
   return fields;
 }
@@ -1023,12 +1028,12 @@ function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
       throw new Error(`"${model}.${name}" declares \`mirrors\` without \`deprecatedSince\`, so its window has no gate to close.`);
     }
     const target = properties[canonical] as AnyProperty;
-    if (target.kind === "scalar" && (target.type !== property.type || (target.type === "scalar" && target.codec !== property.codec))) {
+    if (target.kind === "scalar" && (storedType(target) !== storedType(property) || (target.type === "scalar" && target.codec !== property.codec))) {
       // Mirroring copies stored values between the halves as they are. Different types would hand
       // the canonical field values in the legacy field's encoding — strings from an integer field,
       // comparisons that never match — and write them back into a field an older build reads.
       throw new Error(
-        `"${model}.${name}" (${property.type}) mirrors "${canonical}" (${target.type}). Both halves of a window must have the same type; change a type by adding a new field and migrating values with a transform.`
+        `"${model}.${name}" (${storedType(property)}) mirrors "${canonical}" (${storedType(target)}). Both halves of a window must have the same type; change a type by adding a new field and migrating values with a transform.`
       );
     }
     if (target.kind === "scalar" && target.unique) {

@@ -7,7 +7,7 @@ import type { Backend } from "../core/Backend.ts";
 import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 import { ScanLimitError } from "../core/errors.ts";
-import { compactScorer, parseVector, vectorScore, type VectorMetric } from "../core/vector.ts";
+import { compactScorer, isFlatCopy, parseVector, vectorScore, type VectorMetric } from "../core/vector.ts";
 import { and, gt, inList, isNotNull } from "../expressions/builders.ts";
 import { compareText } from "../expressions/nodes.ts";
 import { parse } from "../expressions/parse.ts";
@@ -22,7 +22,11 @@ export interface NearestOptions {
   index?: string;
   /** Compare every matching record's vector in full, instead of going through an approximate index or copy. */
   exact?: boolean;
-  /** How many records the ranking of compact copies hands to the exact scoring (default: 20 × `limit`, at least 200). */
+  /**
+   * How many records an approximate search weighs; more find more of the true nearest. Through compact copies,
+   * how many are scored in full (default: 20 × `limit`, at least 200). Through HNSW on Postgres, its
+   * `hnsw.ef_search` (default: 4 × `limit`; at least 100, at most 1,000).
+   */
   candidates?: number;
   /**
    * How many records the portable search may read before it fails with `ScanLimitError` (default: 20,000
@@ -91,27 +95,32 @@ export async function nearestRows(
     if (read > max) throw new ScanLimitError(model, max, advice);
   };
   const best = new Best(compact === null ? limit : Math.max(limit, search.candidates));
+  const others: Hit[] = [];
 
   if (compact === null) {
     const max = search.maxScan ?? FULL_SCAN;
     for await (const rows of pages(backend, ctx, model, having.serialize(), [field], PAGE, max)) {
-      count(rows.length, max, `Narrow the collection, give the index portable: "compact", use Postgres with pgvector, or raise maxScan.`);
+      count(rows.length, max, `Narrow the collection, give the index portable: "compact", use Postgres with pgvector (and a filter the database can run), or raise maxScan.`);
       for (const row of rows) best.offer(String(row.uuid), scored(row));
     }
   } else {
     const max = search.maxScan ?? COMPACT_SCAN;
-    const rank = compactScorer(vector);
+    const rank = compactScorer(metric, vector);
     const unfilled: string[] = [];
+    // All-zero and constant vectors: each has the score its copy says, so more than `limit` of them would only
+    // take the places of candidates whose score is an estimate.
+    const flat = new Best(limit);
     for await (const rows of pages(backend, ctx, model, having.serialize(), [compact], COMPACT_PAGE, max)) {
-      count(rows.length, max, "Narrow the collection, use Postgres with pgvector, or raise maxScan.");
+      count(rows.length, max, "Narrow the collection, use Postgres with pgvector (and a filter the database can run), or raise maxScan.");
       for (const row of rows) {
-        const score = typeof row[compact] === "string" ? rank(row[compact]) : null;
+        const copy = row[compact];
+        const score = typeof copy === "string" ? rank(copy) : null;
         if (score === null) unfilled.push(String(row.uuid));
-        else best.offer(String(row.uuid), score);
+        else (isFlatCopy(copy as string) ? flat : best).offer(String(row.uuid), score);
       }
     }
-    // No compact copy yet (a migration hasn't reached them): compared in full, and kept among the
-    // candidates on their own scores, which the copies' ranks can't be compared with.
+    // No compact copy yet (a migration hasn't reached them): compared in full, and candidates beside the
+    // others, whose estimates their scores can't be compared with.
     const maxFull = Math.min(max, search.maxScan ?? FULL_SCAN);
     if (unfilled.length > maxFull) {
       throw new ScanLimitError(model, maxFull, "Most records have no compact copy yet: fill them with a migration's addIndex, or raise maxScan.");
@@ -121,11 +130,11 @@ export async function nearestRows(
       const rows = await byUuid(backend, ctx, model, having.serialize(), unfilled.slice(at, at + PAGE), [field]);
       for (const row of rows) full.offer(String(row.uuid), scored(row));
     }
-    for (const hit of full.sorted()) best.offer(hit.uuid, Infinity);
+    others.push(...flat.sorted(), ...full.sorted());
   }
 
   // Whole rows for the candidates, scored on what is stored now and still under the filter.
-  const uuids = best.sorted().map((hit) => hit.uuid);
+  const uuids = [...best.sorted(), ...others].map((hit) => hit.uuid);
   const found = new Map<string, JsonObject>();
   const final = new Best(limit);
   for (let at = 0; at < uuids.length; at += PAGE) {

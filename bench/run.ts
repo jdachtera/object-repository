@@ -4,11 +4,16 @@
  *   pnpm bench                       # in memory and SQLite (in a temp file)
  *   PG_URL=… MYSQL_URL=… MONGO_URL=… pnpm bench
  *   BENCH_ROWS=20000 pnpm bench      # more rows (default 5000)
+ *   BENCH_DIMENSIONS=1536 pnpm bench # longer vectors (default 384)
  *
  * A local MySQL 8 without TLS needs `?allowPublicKeyRetrieval=true` on MYSQL_URL (mysql2 3.27+).
  *
  * Sync is timed with each engine as the server's store (`BackendSyncTarget`): one device pushes its
  * writes, a second pulls them, then a round trip of 100 edits.
+ *
+ * Searches run over up to 2,000 chunks of 40 words and a random vector each, with a text and a vector index
+ * that are both `portable`: through the index an engine has of its own (Postgres with pgvector: HNSW), else
+ * through what the library keeps.
  *
  * It imports the built package, as an application would (`pnpm bench` builds first). Each engine gets
  * fresh tables, prefixed `bench_`, which it drops at the end. Reads go to the store every time
@@ -18,13 +23,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
-import { RepositoryManager, InMemoryBackend, SYSTEM_CONTEXT, text, integer, relationToOne, eq, gt, between, op } from "../dist/index.js";
+import { RepositoryManager, InMemoryBackend, SYSTEM_CONTEXT, text, integer, vector, relationToOne, eq, gt, between, op } from "../dist/index.js";
 import { SQLiteBackend } from "../dist/backends/sqlite/index.js";
 import { SyncBackend, BackendSyncTarget } from "../dist/sync/index.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const ROWS = Number(process.env.BENCH_ROWS ?? 5000);
 const READS = 200;
+const DIMENSIONS = Number(process.env.BENCH_DIMENSIONS ?? 384);
 
 interface Engine {
   name: string;
@@ -82,7 +88,12 @@ if (process.env.MONGO_URL) {
 }
 
 async function dropTables(run: (sql: string) => Promise<unknown>): Promise<void> {
-  for (const table of ["bench_orders", "bench_users", "__sync_changes__", "_object_repository_sequences"]) await run(`DROP TABLE IF EXISTS ${table}`);
+  for (const table of ["bench_chunks", "bench_orders", "bench_users", "__sync_changes__", "_object_repository_sequences"]) await run(`DROP TABLE IF EXISTS ${table}`);
+}
+
+/** The same numbers on every run and engine. */
+function sequence(seed: number): () => number {
+  return () => (seed = (seed * 48271) % 2147483647) / 2147483647;
 }
 
 async function time(fn: () => Promise<unknown>): Promise<number> {
@@ -131,6 +142,36 @@ async function bench(engine: Engine): Promise<Record<string, string>> {
     out["groupBy + sum"] = per(await time(async () => { for (let i = 0; i < 20; i++) await orders.all().groupBy("buyer", (a) => ({ n: a.count(), total: a.sum("total") })); }), 20);
     out["patch inc"] = per(await time(async () => { for (let i = 0; i < READS; i++) await orders.patch(`o${i}`, { total: op.inc(1) }); }), READS);
     out["join 100 users × orders"] = per(await time(async () => { for (let i = 0; i < 10; i++) await users.all().filter(gt("age", -1)).slice(0, 100).join(orders.all(), { uuid: "buyer" }); }), 10);
+
+    const chunks = orm.define({
+      name: "bench_chunks",
+      properties: { doc: integer(), body: text(), embedding: vector({ dimensions: DIMENSIONS }) },
+      indexes: [
+        { name: "body", fields: ["body"], text: true, portable: true },
+        { name: "near", fields: ["embedding"], vector: { portable: "compact" } }
+      ]
+    });
+    await orm.ready();
+    const random = sequence(7);
+    const CHUNKS = Math.min(ROWS, 2000);
+    const embedding = () => Array.from({ length: DIMENSIONS }, () => random() - 0.5);
+    // Some words in every tenth chunk, most in few.
+    const word = () => `word${Math.floor(random() ** 3 * 3000)}`;
+    out["insert chunk (text, vector)"] = rate(
+      await time(async () => {
+        for (let i = 0; i < CHUNKS; i++) {
+          chunks.save(chunks.createInstance({ uuid: `k${i}`, doc: i % 20, body: Array.from({ length: 40 }, word).join(" "), embedding: embedding() }));
+          if (i % 500 === 499) await chunks.persist();
+        }
+        await chunks.persist();
+      }),
+      CHUNKS
+    );
+    const searches = async (n: number, run: (i: number) => Promise<unknown>) => per(await time(async () => { for (let i = 0; i < n; i++) await run(i); }), n);
+    out["nearest 10 (index)"] = await searches(20, () => chunks.all().nearest("embedding", embedding(), { limit: 10 }));
+    out["nearest 10 (exact)"] = await searches(10, () => chunks.all().nearest("embedding", embedding(), { limit: 10, exact: true }));
+    out["nearest 10, 1 doc of 20"] = await searches(20, (i) => chunks.all().filter(eq("doc", i % 20)).nearest("embedding", embedding(), { limit: 10 }));
+    out["search 2 words (index)"] = await searches(20, (i) => chunks.all().search(`word${i} word${i + 1}`, { fields: ["body"], index: "body", limit: 10 }));
 
     // Sync, with this engine as the server's store: one device pushes its writes, another pulls them.
     const target = new BackendSyncTarget(backend as never);

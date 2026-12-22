@@ -36,6 +36,10 @@ without FTS5 keeps the portable search.
 | `boolean`                       | `INTEGER` (1/0)                                         |
 | `json`                          | `TEXT`: the JSON text the `json()` codec produced       |
 | `array`, `embedded`, `scalar`   | `TEXT`: the value JSON-encoded                          |
+| `vector(n)`                     | `TEXT`: `[0.1,0.2]`; a new table has these columns last |
+
+SQLite reads a row from its start, so a column behind a vector costs reading through some 19 KB of it. Keep
+that order in a schema of your own: every other column and `_extra` first, vectors last.
 
 `NULL` means absent: a stored `null` in a non-`nullable()` scalar reads back as missing.
 

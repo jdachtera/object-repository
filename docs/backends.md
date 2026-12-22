@@ -86,7 +86,8 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
     - `ensureSchema: false` issues no DDL.
 - **Provisioning:** each model is a table in `current_schema()`. It has one typed column per scalar
   field and a `_extra` JSON column for the rest. Text columns are `COLLATE "C"`, so text sorts by code
-  point, as on every other engine. Indexes are named `<model>_<index>`. A partial unique index's `where`
+  point, as on every other engine. A `vector()` is a `vector(n)` column where pgvector is there when it is
+  added, else text ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)). Indexes are named `<model>_<index>`. A partial unique index's `where`
   becomes the index's `WHERE`.
 - **Queries:** pushed down to SQL:
   - filters, sorts, keyset paging and counts;
@@ -185,7 +186,7 @@ raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add
 ## Measuring
 
 `pnpm bench` times the common operations on each engine it can reach: inserts, `get`, filtered and
-sorted reads, keyset pages, counts, aggregates, patches, `join` and sync (push, pull and a round
-trip, with the engine as the server's store). It always runs in memory and on
+sorted reads, keyset pages, counts, aggregates, patches, `join`, `nearest()` and `search()` through an index,
+and sync (push, pull and a round trip, with the engine as the server's store). It always runs in memory and on
 SQLite, and adds Postgres, MySQL and Mongo when `PG_URL`, `MYSQL_URL` or `MONGO_URL` is set. Compare
 runs on the same machine; the numbers aren't portable across machines.

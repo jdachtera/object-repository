@@ -14,9 +14,9 @@
  * - A column can't change type in place: `alterColumnTypeSteps` rebuilds it (a new column, the values
  *   copied through its affinity, the old one dropped, the new one renamed).
  */
-import type { FieldSpec } from "../../core/Backend.ts";
-import { OVERFLOW_COLUMN, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
+import { columnDefs, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { decimalSpec } from "../../core/decimal.ts";
+import { vectorDimensions } from "../../core/vector.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -59,14 +59,7 @@ function jsonKeyPart(key: { column: string; path: readonly string[] }): string {
 
 /** A stored type's column type: a `decimal(p,s)` is TEXT holding its key's sortable digits (SQLite has no exact decimal). */
 function sqliteType(type: string): string {
-  return decimalSpec(type) ? "TEXT" : (SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!);
-}
-
-function columnDefs(fields: FieldSpec[]): string {
-  const cols = [`${q("uuid")} ${SQLITE_TYPES.uuid} PRIMARY KEY`];
-  for (const field of fields) cols.push(`${q(field.name)} ${sqliteType(field.type)}`);
-  cols.push(`${q(OVERFLOW_COLUMN)} ${SQLITE_TYPES.json}`);
-  return cols.join(", ");
+  return decimalSpec(type) || vectorDimensions(type) !== null ? "TEXT" : (SQLITE_TYPES[type] ?? SQLITE_TYPES.scalar!);
 }
 
 const placeholders = (count: number) => Array.from({ length: count }, () => "?").join(", ");
@@ -133,7 +126,7 @@ export const sqliteDialect: SqlDialect = {
   },
   finalize: (sql) => sql, // positional `?`
   ref: q,
-  createTable: (model, fields) => `CREATE TABLE IF NOT EXISTS ${q(model)} (${columnDefs(fields)})`,
+  createTable: (model, fields) => `CREATE TABLE IF NOT EXISTS ${q(model)} (${columnDefs(fields, sqliteType, q)})`,
   createIndex: (model, name, keys: IndexKey[], unique, _columnTypes, where, keyed) => {
     const parts = keys.map((key) => {
       const part = typeof key === "string" ? q(key) : isFoldKey(key) ? `lower(${q(key.column)})` : jsonKeyPart(key);

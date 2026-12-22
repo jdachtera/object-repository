@@ -180,7 +180,7 @@ export interface IndexSpec {
   portable?: boolean;
   /**
    * A vector index over the one `vector()` field: HNSW on Postgres with pgvector. `portable: "compact"` also
-   * stores one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
+   * stores about one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
    * engine has no vector search of its own. Other engines build nothing for it.
    */
   vector?: { metric: VectorMetric; dimensions: number; portable?: "compact" };
@@ -200,7 +200,10 @@ export interface IndexSpec {
 /** One scalar field of a model, with its stored type — enough for a backend to build a real column. */
 export interface FieldSpec {
   name: string;
-  /** The stored-type tag (`text` / `integer` / `float` / `boolean` / `date` / `json` / `array` / `scalar`). */
+  /**
+   * The stored-type tag (`text` / `integer` / `float` / `boolean` / `date` / `json` / `array` / `scalar`), also
+   * `decimal(p,s)`, and `vector(n)`: text (`[0.1,0.2]`) that a store may keep in a vector column of its own.
+   */
   type: string;
   /**
    * While a rename's compatibility window is open, the legacy field that actually holds this field's

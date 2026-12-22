@@ -105,6 +105,8 @@ export function resilientExecutor(inner: SqlExecutor, options: ResilienceOptions
       return isRead(sql) ? withRetry(operation) : operation(); // reads retry; writes only time out
     }
   };
+  const { runWith } = inner;
+  if (runWith) wrapped.runWith = (settings, sql, params) => withRetry(() => withTimeout(runWith.call(inner, settings, sql, params), options.timeoutMs));
   // A transaction is atomic — a failure rolls it back, so retrying the whole unit is safe.
   if (inner.transaction) {
     const innerTx = inner.transaction.bind(inner);

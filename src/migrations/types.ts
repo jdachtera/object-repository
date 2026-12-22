@@ -23,6 +23,7 @@
  * deferred contract survives the migration being edited or deleted months later.
  */
 import type { DecimalType } from "../core/decimal.ts";
+import type { VectorType } from "../core/vector.ts";
 import type { FieldSpec, IndexField, IndexSpec } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
@@ -33,9 +34,9 @@ export type Phase = "expand" | "contract";
 
 /**
  * The ORM's stored-type tags — the same vocabulary `define` uses, mapped to native column types per
- * dialect, so a migration never hard-codes engine types.
+ * dialect, so a migration never hard-codes engine types. A `vector()` field is `vector(<dimensions>)`.
  */
-export type StoredType = "text" | "integer" | "bigint" | DecimalType | "float" | "boolean" | "date" | "json" | "array" | "scalar";
+export type StoredType = "text" | "integer" | "bigint" | DecimalType | VectorType | "float" | "boolean" | "date" | "json" | "array" | "scalar";
 
 /**
  * A portable per-record rewrite. Returning `null` removes the record. Receives the *stored* JSON form

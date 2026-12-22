@@ -23,6 +23,7 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
 import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
@@ -54,7 +55,7 @@ export function sortableColumn(property: string, columns?: ReadonlyMap<string, s
   if (!TOP.test(property)) return false;
   if (!columns) return true;
   const type = columns.get(property);
-  return type !== undefined && !JSON_ENCODED.has(type);
+  return type !== undefined && !JSON_ENCODED.has(type) && vectorDimensions(type) === null; // a vector's text orders by its digits
 }
 
 /**
@@ -191,25 +192,19 @@ function hasHugeLiteral(node: unknown): boolean {
 }
 
 /**
- * A `WHERE` that matches at least the rows `node` matches, for a filter `compileWhere` can't compile
+ * A filter that compiles and matches at least the rows `node` matches, for one `compileWhere` can't compile
  * whole: each conjunct that can't be compiled is left out (read as "all"), and the rows it returns are
  * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
  */
-export function compileSuperset(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
-  if (node.type === "and") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns)).filter((p): p is SqlFrag => p !== null);
-    if (parts.length === 0) return null;
-    return { sql: `(${parts.map((p) => p.sql).join(" AND ")})`, params: parts.flatMap((p) => p.params) };
-  }
-  if (node.type === "or") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns));
-    if (parts.length === 0 || parts.some((p) => p === null)) return null;
-    return { sql: `(${parts.map((p) => p!.sql).join(" OR ")})`, params: parts.flatMap((p) => p!.params) };
-  }
-  return compileWhere(node, d, columns);
+export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
+  if (node.type !== "and" && node.type !== "or") return compileWhere(node, d, columns) && node;
+  const parts = node.expressions.map((e) => supersetOf(e, d, columns));
+  const kept = parts.filter((part): part is ExpressionNode => part !== null);
+  if (kept.length === 0 || (node.type === "or" && kept.length < parts.length)) return null;
+  return { type: node.type, expressions: kept };
 }
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
@@ -282,9 +277,11 @@ function compileTextMatch(
 function compileCompare(property: string, op: Comparator, value: JsonValue, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const json = jsonSource(property, columns);
   if (json) {
-    // Only equality of a scalar pushes down type-exactly; other comparators keep the scan fallback.
-    if (op !== "=" || !isJsonScalar(value)) return null;
-    return { sql: `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`, params: [JSON.stringify(value)] };
+    // Only equality of a scalar pushes down type-exactly, and its negation, which a field that is absent
+    // (SQL NULL) or of another type matches; other comparators keep the scan fallback.
+    if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
+    const equal = `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`;
+    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [JSON.stringify(value)] };
   }
   if (!TOP.test(property)) return null;
   // An array or subdocument column holds JSON text; ordering it would order the text, where the
@@ -310,6 +307,12 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     if (op === "!=") return { sql: `(${col} <> ${d.bigintHole} OR ${col} IS NULL)`, params: [digits] };
     return { sql: `${col} ${OP[op]} ${d.bigintHole}`, params: [digits] };
   }
+  if (vectorDimensions(kind) !== null) {
+    const numbers = vectorNumbers(value);
+    if (numbers === null || (op !== "=" && op !== "!=")) return null;
+    const col = `${d.column(property)}::real[]`;
+    return op === "=" ? { sql: `${col} = ?::real[]`, params: [numbers] } : { sql: `(${col} <> ?::real[] OR ${d.column(property)} IS NULL)`, params: [numbers] };
+  }
   if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
@@ -329,6 +332,16 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     return { sql: `${col} ${OP[op]} ${hole}`, params: [value] };
   }
   return null; // boolean / null → scan fallback (rare; per-dialect boolean binding differs)
+}
+
+/**
+ * A comparand of a native vector column (pgvector's type), whose value elsewhere is the text `[0.1,0.2]`: the
+ * numbers as a Postgres array literal. Arrays have operators of their own on every server, while pgvector's
+ * would have to be named with its schema. `null` for a text no stored vector has.
+ */
+function vectorNumbers(value: JsonValue): string | null {
+  const vector = parseVector(value);
+  return vector && formatVector(vector) === value ? `{${(value as string).slice(1, -1)}}` : null;
 }
 
 /**
@@ -372,6 +385,12 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     const col = d.column(property);
     const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
     return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+  }
+  if (vectorDimensions(columns?.get(property)) !== null) {
+    const params = values.map(vectorNumbers);
+    if (params.includes(null)) return null;
+    const member = `${d.column(property)}::real[] IN (${params.map(() => "?::real[]").join(", ")})`;
+    return { sql: kind === "in" ? member : `(${d.column(property)} IS NULL OR NOT (${member}))`, params };
   }
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
@@ -419,8 +438,9 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (!TOP.test(node.path)) return null;
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
-        // A bigint() column holds the integer, where the expression would compare its stored key.
-        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type)) return null;
+        // A bigint() column holds the integer, where the expression would compare its stored key; so with a
+        // decimal's amount and a native vector's numbers.
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type) || vectorDimensions(type) !== null) return null;
       }
       return { sql: d.column(node.path), params: [] };
     }
