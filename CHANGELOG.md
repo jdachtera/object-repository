@@ -255,6 +255,11 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
 
 ### Fixed
 
+- Field-level sync (`fieldLevel: true`): a save over a record that wasn't read replicates the fields it
+  changed; a record removed and created again under its uuid replicates as a new record instead of
+  vanishing, without the old one's fields; an edit refused as `VERSION_AHEAD` is queued again at once,
+  restamped, and survives a restart; a field removed isn't brought back by an older change, and several
+  changes of one record in one pull all count.
 - `patch` and `patchWhere` over a `SyncBackend` with `fieldLevel: true` reach the other replicas: their
   read-modify-write path names the fields it wrote (`dirty`), so those fields' versions move. A
   `BackendAdapter` also keeps a `dirty` name for an undeclared field the save removes.
