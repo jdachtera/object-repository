@@ -1,4 +1,6 @@
 import type {
+  AggregatingBackend,
+  MigrationObservingBackend,
   MigrationTargeting,
   Backend,
   ChangeEvent,
@@ -16,18 +18,21 @@ import type {
   SchemaAwareBackend,
   TextSearchingBackend,
   VectorSearchingBackend,
+  WindowingBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
-import { isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching } from "../../core/Backend.ts";
+import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
+import { passOn } from "./passOn.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, derivedFields, type DerivedField } from "../../repository/derived.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { substituteNode } from "../../repository/mirror.ts";
-import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
+import type { Capabilities, Context, JsonObject, SortKey, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
 import { and, eq, inList } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
+import { reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** Thrown when a write is denied by the access policy. */
@@ -124,6 +129,28 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         await this.policedPatch(inner, model, eq("uuid", uuid).serialize(), ops, ctx);
       };
     }
+    // The store's own aggregates and windows, with the read filter in the plan. One over a hidden field is
+    // reduced from the records as the context reads them, as where the store has none of its own.
+    if (isAggregating(inner)) {
+      this.aggregate = async (plan, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        if (names(hidden, [plan.groupBy, plan.aggregates])) {
+          return reduceAggregatePlan(plan, await this.query({ model: plan.model, where: plan.where, order: [], paging: { start: 0 } }, ctx));
+        }
+        this.refuseHiddenReads(plan, hidden);
+        return inner.aggregate(this.rewrite(plan, ctx), ctx);
+      };
+    }
+    if (isWindowing(inner)) {
+      this.window = async (plan, ctx) => {
+        const hidden = this.hidden(plan.model, ctx);
+        if (names(hidden, plan.partitionBy)) return null;
+        this.refuseHiddenReads(plan, hidden);
+        const rows = await inner.window(this.rewrite(plan, ctx), ctx);
+        return rows && rows.map((row) => this.strip(row, hidden));
+      };
+    }
+    passOn(this, inner, ["textScoresSpanTable", "migrationApplied"]);
     // The store's own searches, with the read filter in the plan: never applied to finished hits, which
     // would leave fewer than asked for, or none.
     if (isTextSearching(inner)) {
@@ -150,8 +177,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
   }
 
-  /** Set when the wrapped store has a text or vector search of its own. */
+  /** Set when the wrapped store has an aggregate, window, text or vector search of its own. */
+  readonly aggregate?: AggregatingBackend["aggregate"];
+  readonly window?: WindowingBackend["window"];
   readonly textSearch?: TextSearchingBackend["textSearch"];
+  readonly textScoresSpanTable?: boolean;
+  readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
 
   /** Set when the wrapped store patches in place (`policedPatch`). */
@@ -250,9 +281,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   /** Refuse a plan that filters or sorts by a hidden field: its result would tell the field's value. */
-  private refuseHiddenReads(plan: QueryPlan, hidden: ReadonlySet<string> | null): void {
+  private refuseHiddenReads(plan: { model: string; where: ExpressionNode; order?: SortKey[] }, hidden: ReadonlySet<string> | null): void {
     if (!hidden) return;
-    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order)]) {
+    for (const path of [...namedPaths(plan.where), ...namedPaths(plan.order ?? [])]) {
       const head = path.split(".")[0]!;
       if (hidden.has(head)) {
         throw new PolicyError(`Reading "${plan.model}" by "${head}" is denied for the current context.`);
@@ -515,7 +546,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
   }
 
-  private rewrite(plan: QueryPlan, ctx: Context): QueryPlan {
+  private rewrite<P extends { model: string; where: ExpressionNode }>(plan: P, ctx: Context): P {
     const extra = this.readFilter(plan.model, ctx);
     if (!extra) return plan;
     const where = plan.where.type === "all" ? extra : and(parse(plan.where), extra);
@@ -528,6 +559,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
   }
 }
+
+/** Whether `node` names a field in `hidden`, or a path into one. */
+const names = (hidden: ReadonlySet<string> | null, node: unknown): boolean => !!hidden && namedPaths(node).some((path) => hidden.has(path.split(".")[0]!));
 
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

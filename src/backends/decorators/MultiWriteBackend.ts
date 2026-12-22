@@ -5,8 +5,8 @@
  * `primary` *and* each secondary. Point your app at it during a cutover so live traffic keeps the new
  * store in lock-step with the old one while `copyBackend` backfills the history; once the secondary is
  * verified, flip `primary` to it (and optionally drop the old one). It's a composable decorator like
- * `observe`/`PolicyBackend`: it mirrors the *primary's* read capabilities (count/aggregate/raw come
- * from primary), and exposes a fan-out write capability (patch/patchMany/upsert) only when *every*
+ * `observe`/`PolicyBackend`: it mirrors the *primary's* read capabilities (its counts, aggregates, joins,
+ * text and vector searches, `raw`), and exposes a fan-out write capability (patch/patchMany/upsert) only when *every*
  * backend supports it, so a fanned write is always consistent across stores.
  *
  * Consistency model: this is not a two-phase commit. `persist` flushes the primary first (the source
@@ -18,10 +18,8 @@
  * served by the primary only; provision each store through its own manager.
  */
 import type {
-  AggregatingBackend,
   MigrationTargeting,
   Backend,
-  CountingBackend,
   FieldSpec,
   IndexSpec,
   MultiPatchingBackend,
@@ -29,14 +27,14 @@ import type {
   PatchingBackend,
   PendingQueue,
   PersistResult,
-  RawQueryable,
   SchemaAwareBackend,
   UpsertingBackend
 } from "../../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isRawQueryable, isSchemaAware, isUpserting } from "../../core/Backend.ts";
+import { isMultiPatching, isPatching, isSchemaAware, isUpserting } from "../../core/Backend.ts";
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
-import type { AggregatePlan, ExpressionNode } from "../../core/QueryPlan.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
+import { OPTIONAL_READS, passOn } from "./passOn.ts";
 
 /** Called for a secondary write that failed, when the policy isn't `"strict"`. */
 export type SecondaryErrorHandler = (error: unknown, backend: Backend) => void;
@@ -77,8 +75,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     }
   };
 
-  const wrapped: Backend &
-    Partial<CountingBackend & AggregatingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & SchemaAwareBackend> = {
+  const wrapped: Backend & Partial<PatchingBackend & MultiPatchingBackend & UpsertingBackend & SchemaAwareBackend> = {
     // Reads mirror the primary; `transactions` is off — cross-store 2PC isn't offered.
     capabilities: { ...primary.capabilities, transactions: false, insertOnly: false }, // fan-out has no single "was it inserted" answer
     query: (plan, ctx) => primary.query(plan, ctx),
@@ -152,20 +149,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     };
   }
 
-  // Read capabilities follow the primary (that's where reads resolve).
-  if (isCounting(primary)) {
-    const p = primary;
-    wrapped.count = (plan, ctx) => p.count(plan, ctx);
-  }
-  if (isAggregating(primary)) {
-    const p = primary;
-    wrapped.aggregate = (plan: AggregatePlan, ctx: Context) => p.aggregate(plan, ctx);
-  }
-  if (isRawQueryable(primary)) {
-    const p = primary;
-    // Opaque, backend-native — can't be fanned to a differently-shaped secondary; primary serves it.
-    wrapped.raw = (query: unknown, ctx: Context) => p.raw(query, ctx);
-  }
+  // Read capabilities follow the primary (that's where reads resolve). `raw` is opaque and
+  // backend-native: it can't be fanned to a differently-shaped secondary, so the primary serves it.
+  passOn(wrapped, primary, OPTIONAL_READS);
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to

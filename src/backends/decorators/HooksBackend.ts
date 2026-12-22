@@ -1,18 +1,28 @@
 import type {
   MigrationTargeting,
+  AggregatingBackend,
   Backend,
   ChangeListener,
   CountingBackend,
   FieldSpec,
   IndexSpec,
   InsertMode,
+  JoiningBackend,
+  MigrationObservingBackend,
   PersistResult,
+  RawQueryable,
+  RecursingBackend,
+  RelatedPushdownBackend,
   SchemaAwareBackend,
-  Unsubscribe, PendingQueue
+  TextSearchingBackend,
+  Unsubscribe, PendingQueue,
+  VectorSearchingBackend,
+  WindowingBackend
 } from "../../core/Backend.ts";
 import { isCounting, isSchemaAware } from "../../core/Backend.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { QueryPlan } from "../../core/QueryPlan.ts";
+import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
 
 /**
  * Lifecycle hooks for the write path. `before*` run when a write is queued (`save`/`remove`) — mutate
@@ -35,12 +45,12 @@ export interface Hooks {
  * store, hooks are arbitrary code that runs wherever this decorator sits in the stack: place it on
  * the server side of a transport and the logic runs server-side, exactly like `PolicyBackend`.
  *
- * Reads pass straight through. Writes get `beforeSave`/`beforeRemove` at queue time and
+ * Reads pass straight through, the store's own aggregates, joins and searches included. Writes get `beforeSave`/`beforeRemove` at queue time and
  * `afterSave`/`afterRemove` after `persist` resolves (driven by the `PersistResult`).
  *
- * Hooks fire on the `save`/`remove` unit-of-work path. A `patch` against an inner store that doesn't
- * expose native patching falls back to read-modify-write through this decorator, so its hooks fire
- * too; a natively-pushed `patch` (when this wraps a patching store directly) bypasses them.
+ * Hooks fire on the `save`/`remove` unit-of-work path. The store's own `patch`, `upsert` and `transaction`
+ * would bypass them, so they aren't offered here: a patch or an upsert reads the record and saves it
+ * through this decorator, and two at once can interleave. `raw()` reaches the store as it is.
  */
 export class HooksBackend implements Backend, SchemaAwareBackend, CountingBackend, MigrationTargeting {
   readonly capabilities: Capabilities;
@@ -50,12 +60,22 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
     private readonly hooks: Hooks
   ) {
     this.capabilities = inner.capabilities;
-    // The fields an access policy beneath hides (`PolicyBackend.hiddenFields`), for a `BackendAdapter` above.
-    const hidden = (inner as { hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null }).hiddenFields;
-    if (typeof hidden === "function") this.hiddenFields = (model, ctx) => hidden.call(inner, model, ctx);
+    passOn(this, inner, OPTIONAL_READS.filter((name) => name !== "count"));
+    passOn(this, inner, ["migrationApplied"]);
   }
 
-  hiddenFields?: (model: string, ctx: Context) => ReadonlySet<string> | null;
+  /** The store's optional reads, each set while the wrapped backend has it. */
+  readonly aggregate?: AggregatingBackend["aggregate"];
+  readonly window?: WindowingBackend["window"];
+  readonly compilesRelated?: RelatedPushdownBackend["compilesRelated"];
+  readonly join?: JoiningBackend["join"];
+  readonly recurse?: RecursingBackend["recurse"];
+  readonly textSearch?: TextSearchingBackend["textSearch"];
+  readonly textScoresSpanTable?: boolean;
+  readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
+  readonly raw?: RawQueryable["raw"];
+  readonly hiddenFields?: FieldHiding["hiddenFields"];
+  readonly migrationApplied?: MigrationObservingBackend["migrationApplied"];
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);

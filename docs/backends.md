@@ -149,11 +149,13 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
 
 - `RemoteBackend` runs the same API over HTTP or a WebSocket against a server's `BackendAdapter`
   ([deployment.md](deployment.md)). `SyncBackend` keeps an offline replica ([sync.md](sync.md)).
-- Decorators wrap any backend and keep its push-down:
-  - `PolicyBackend` for access rules;
+- Decorators wrap any backend and keep its push-down (aggregates, windows, joins, text and vector search):
+  - `PolicyBackend` for access rules. A join, a semi-join or a recursion reads each model under its own
+    rules, so those run as separate reads;
   - `observe()` for timings;
-  - `HooksBackend`;
-  - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill.
+  - `HooksBackend`, whose `beforeSave` may change the record. A patch or an upsert is read and saved, so
+    that the hooks see it;
+  - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill. Reads and searches are the primary's.
 
 ## Measuring
 
