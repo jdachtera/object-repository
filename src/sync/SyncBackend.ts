@@ -226,6 +226,8 @@ const MAX_PATIENCE = 16;
 const MAX_TIMER = 2 ** 31 - 1;
 /** Changes a pull asks for after one that wasn't answered in time: a tenth of this, and of that after the next. */
 const PULL_LIMIT = 1_000;
+/** Whether the server itself answered, if only with an error: not a connection that broke, nor a proxy that got no answer. */
+const isAnswer = (error: unknown): boolean => error instanceof ObjectRepositoryError && !isTimeout(error) && !/^HTTP_5/.test(String((error as { code?: unknown }).code));
 const isTimeout = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === "TIMEOUT";
 
 /** How often one pull starts over before it gives up on a server that keeps asking for it. */
@@ -1562,7 +1564,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       try {
         await push(asked.map(({ sent }) => sent), true);
       } catch (error) {
-        if (!isAtomic(error)) throw error;
+        // An answer that it can't take these, or takes no part of a push, isn't one to the edits made since: they may be
+        // what sets it right, and it has none of these then.
+        if (!isAnswer(error)) throw error;
       }
       entriesOf = await this.unsent(ctx);
       latest = await this.latestQueued(entriesOf, ctx);
