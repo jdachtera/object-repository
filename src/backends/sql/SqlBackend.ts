@@ -2649,7 +2649,7 @@ export class SqlBackend
     if (!pending) {
       if (this.refused?.has(model)) return Promise.reject(this.refused.get(model));
       // In a transaction that is open on the connection it can still be rolled back: not for good yet.
-      const attempt = this.provision(model).then(() => this.exec.transactionOpen?.());
+      const attempt = this.provision(model).then((asked) => asked && this.exec.transactionOpen?.());
       pending = attempt;
       this.provisioned.set(model, attempt);
       attempt.then(
@@ -2745,8 +2745,10 @@ export class SqlBackend
    * is left out: it would serve no lookup, and costs nothing but speed. A partial unique index
    * (`IndexSpec.where`) holds its key only on the rows its predicate matches (`partialIndexWhere`), and
    * one whose predicate has no SQL form is refused rather than built whole.
+   *
+   * Resolves whether the table was made, changed or asked about, which a transaction that is open can undo.
    */
-  private async provision(model: string): Promise<void> {
+  private async provision(model: string): Promise<boolean> {
     // The application's migrations own the schema, except the runner's own journal and lease tables,
     // which no application migration creates. A migration's createModel and addIndex lower to DDL of
     // their own (`lowerToSql`), so `migrate()` still builds what it is asked to. Nor is an rc.3 blob table
@@ -2758,8 +2760,9 @@ export class SqlBackend
     const vectors = fields.filter((field) => vectorDimensions(field.type) !== null).map((field) => field.type);
     if (!this.ensureSchema && !model.startsWith(RESERVED_MODEL_PREFIX)) {
       // Whether a vector is in a column of its own type is for the table to say, whoever made it.
-      if (vectors.length && this.dialect.name === "postgres") await this.liveColumns(model);
-      return;
+      const asks = vectors.length > 0 && this.dialect.name === "postgres";
+      if (asks) await this.liveColumns(model);
+      return asks;
     }
     if (this.dialect.name === "sqlite") await this.blobLayout(model);
     // Introspect first: create the table when absent, otherwise add any declared column the existing
@@ -2808,6 +2811,7 @@ export class SqlBackend
       if (create)
         await this.buildIndex(model, index, physicalIndexName(model, index.name, this.dialect.maxIdentifierLength), create, there);
     }
+    return true;
   }
 
   /**

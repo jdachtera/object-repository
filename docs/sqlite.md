@@ -78,7 +78,10 @@ There is one connection. Statements take turns, and a `persist()` is one `BEGIN 
 (one `batch()` on D1). There is no interactive transaction. `orm.transaction` collects its writes and
 commits them in one `persist()`: `patch`, `patchWhere`, `upsert` and `create` inside it read the record, with
 the transaction's own writes applied, and queue the result. A write while your own `BEGIN` is open on the
-database is refused ("cannot start a transaction within a transaction"); yours stays open.
+database is refused ("cannot start a transaction within a transaction"); yours stays open. A read is part of
+it, and so is a table the read creates: after your `ROLLBACK` the next use creates it again. (Of a driver that is
+asynchronous and has neither `isTransaction` nor `inTransaction` the library can't tell: let `await orm.ready()`
+finish before you open a transaction there.) Several backends over one database handle share its turns.
 
 D1 runs a read and a later write in separate requests, so nothing reads and then writes. A patch of
 `set`, `unset`, `inc` and `mul` on columns is one `UPDATE … RETURNING`, so concurrent increments and
