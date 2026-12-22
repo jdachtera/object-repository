@@ -456,7 +456,14 @@ export interface TextSearchingBackend {
    * scores would tell something about the records the filter leaves out.
    */
   readonly textScoresSpanTable?: boolean;
-  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null>;
+  /** `null` for a `match` it doesn't know, too. */
+  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null>;
+}
+
+/** How a text search reads its query. */
+export interface TextSearchOptions {
+  /** Whether a record has to hold every word and phrase of the query (`"all"`, the default) or any of them (`"any"`). */
+  match?: "all" | "any";
 }
 
 /** Narrow a backend to the native text search interface. */
@@ -472,6 +479,8 @@ export interface VectorSearch {
   metric: VectorMetric;
   /** How many hits to return. */
   limit: number;
+  /** How many records an approximate index should weigh before the best `limit` of them are returned; its own default without it. */
+  candidates?: number;
   /** Compare every matching vector instead of going through an approximate index. */
   exact: boolean;
 }

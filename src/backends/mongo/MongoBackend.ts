@@ -13,6 +13,7 @@ import type {
   PatchOp,
   PatchingBackend,
   PersistResult,
+  TextSearchOptions,
   PersistedChange,
   Unsubscribe,
   UpsertingBackend,
@@ -956,7 +957,8 @@ export class MongoBackend
    * would match any of several words, and a phrase isn't stemmed. A `-` one excludes. `null` where it can't:
    * no such index, a query with nothing to look for, a filter with a condition Mongo can't compute.
    */
-  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    if ((asked.match ?? "all") !== "all") return null;
     const index = this.indexSpecs.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index) return null;
     const parsed = parseTextQuery(query);

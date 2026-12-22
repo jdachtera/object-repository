@@ -33,6 +33,7 @@ import type {
   SchemaAwareBackend,
   TransactionalBackend,
   TextSearchingBackend,
+  TextSearchOptions,
   VectorSearch,
   VectorSearchingBackend,
   Unsubscribe, PendingQueue
@@ -1070,7 +1071,8 @@ export class SqlBackend
    * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
    * compile.
    */
-  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    if ((asked.match ?? "all") !== "all") return null;
     await this.ensure(plan.model);
     const index = this.indexes.get(plan.model)?.find((candidate) => candidate.name === indexName && candidate.text);
     if (!index || !this.schemas.has(plan.model)) return null;

@@ -62,6 +62,7 @@ export type {
   RecursingBackend,
   JoiningBackend,
   TextSearchingBackend,
+  TextSearchOptions,
   VectorSearchingBackend,
   VectorSearch,
   ChangeEvent,

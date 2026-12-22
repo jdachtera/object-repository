@@ -119,7 +119,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // The store's own searches, with the read filter in the plan: never applied to finished hits, which
     // would leave fewer than asked for, or none.
     if (isTextSearching(inner)) {
-      this.textSearch = async (plan, index, query, ctx) => {
+      this.textSearch = async (plan, index, query, ctx, options) => {
         const hidden = this.hidden(plan.model, ctx);
         this.refuseHiddenReads(plan, hidden);
         const spec = this.indexes.get(plan.model)?.find((candidate) => candidate.name === index);
@@ -127,7 +127,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         const readable = this.rewrite(plan, ctx);
         // Its scores would tell how common the words are among the records the filter leaves out.
         if (readable !== plan && inner.textScoresSpanTable) return null;
-        const hits = await inner.textSearch(readable, index, query, ctx);
+        const hits = await inner.textSearch(readable, index, query, ctx, options);
         return hits && hits.map((hit) => ({ ...hit, row: this.strip(hit.row, hidden) }));
       };
     }

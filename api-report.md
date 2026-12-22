@@ -790,9 +790,11 @@ interface TextOptions
 interface TextQuery
   include: string[]
   exclude: string[]
+interface TextSearchOptions
+  match?: "all" | "any" | undefined
 interface TextSearchingBackend
   readonly textScoresSpanTable?: boolean | undefined
-  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>
 type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
@@ -870,6 +872,7 @@ interface VectorSearch
   vector: readonly number[]
   metric: VectorMetric
   limit: number
+  candidates?: number | undefined
   exact: boolean
 interface VectorSearchingBackend
   vectorSearch(plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
@@ -1125,7 +1128,7 @@ class D1Backend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -1170,7 +1173,7 @@ class SQLiteBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -1252,7 +1255,7 @@ class SqlBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -1368,7 +1371,7 @@ class PostgresBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -1407,7 +1410,7 @@ class MySqlBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -1443,7 +1446,7 @@ class MongoBackend
   registeredIndexes(model: string) => IndexSpec[] | undefined
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => Promise<void>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   raw<R extends Record<string, unknown> = Record<string, unknown>>(query: MongoRawQuery, _ctx: Context) => Promise<R[]>
   queryUuids(plan: QueryPlan, ctx: Context) => Promise<string[]>
   count(plan: QueryPlan, _ctx: Context) => Promise<number>
@@ -1580,7 +1583,7 @@ interface OperationEvent
 class PolicyBackend
   new(inner: Backend<JsonObject>, policy: AccessPolicy) => PolicyBackend
   readonly capabilities: Capabilities
-  readonly textSearch?: ((plan: QueryPlan, index: string, query: string, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
+  readonly textSearch?: ((plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly vectorSearch?: ((plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>) | undefined
   readonly patchMany?: ((model: string, where: ExpressionNode, ops: Record<string, PatchOp>, ctx: Context) => Promise<number>) | undefined
   readonly patch?: ((model: string, uuid: string, ops: Record<string, PatchOp>, ctx: Context) => Promise<void>) | undefined
@@ -2914,7 +2917,7 @@ class SQLiteBackend
   previewMigrationOps(ops: MigrationOp[]) => Promise<string[][]>
   query(plan: QueryPlan, _ctx: Context) => Promise<JsonObject[]>
   vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
-  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked?: TextSearchOptions) => Promise<{ row: JsonObject; score: number; }[] | null>
   join(left: QueryPlan, right: QueryPlan, on: { local: string; remote: string; }, kind: "inner" | "left", _ctx: Context) => Promise<{ left: JsonObject; right: JsonObject | null; }[] | null>
   recurse(plan: QueryPlan, step: { local: string; remote: string; where: ExpressionNode; maxDepth?: number | undefined; }, _ctx: Context) => Promise<{ row: JsonObject; depth: number; }[] | null>
   compilesRelated(plan: QueryPlan, kind: "count" | "query") => Promise<boolean>
@@ -3095,9 +3098,11 @@ interface TextOptions
 interface TextQuery
   include: string[]
   exclude: string[]
+interface TextSearchOptions
+  match?: "all" | "any" | undefined
 interface TextSearchingBackend
   readonly textScoresSpanTable?: boolean | undefined
-  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>
+  textSearch(plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions | undefined) => Promise<{ row: JsonObject; score: number; }[] | null>
 type TimestampProperties<C extends string = "createdAt", U extends string = "updatedAt"> = { [K in (string extends C ? never : C) | (string extends U ? never : U)]: ScalarProperty<Date, number>; }
 interface TransactionScope
   repository<R extends Repository<any> = Repository<any>>(model: string) => R
@@ -3159,6 +3164,7 @@ interface VectorSearch
   vector: readonly number[]
   metric: VectorMetric
   limit: number
+  candidates?: number | undefined
   exact: boolean
 interface VectorSearchingBackend
   vectorSearch(plan: QueryPlan, search: VectorSearch, ctx: Context) => Promise<{ row: JsonObject; score: number; }[] | null>

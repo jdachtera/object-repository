@@ -30,6 +30,7 @@ import type {
   JoiningBackend,
   SchemaAwareBackend,
   TextSearchingBackend,
+  TextSearchOptions,
   VectorSearch,
   VectorSearchingBackend,
   TransactionalBackend,
@@ -176,8 +177,8 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
   }
   if (isTextSearching(backend)) {
     const inner = backend;
-    (wrapped as Partial<TextSearchingBackend>).textSearch = (plan: QueryPlan, index: string, query: string, ctx: Context) =>
-      timed("query", plan.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.textSearch(plan, index, query, ctx));
+    (wrapped as Partial<TextSearchingBackend>).textSearch = (plan: QueryPlan, index: string, query: string, ctx: Context, options?: TextSearchOptions) =>
+      timed("query", plan.model, (hits: unknown[] | null) => hits?.length ?? 0, () => inner.textSearch(plan, index, query, ctx, options));
   }
   if (isTextSearching(backend) && backend.textScoresSpanTable) {
     Object.defineProperty(wrapped, "textScoresSpanTable", { value: true, enumerable: true });
