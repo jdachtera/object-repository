@@ -13,7 +13,7 @@
  * change feed. `patchMany` runs natively under row locks; upserts use the repository's
  * read-modify-write fallback.
  */
-import { parseTextQuery } from "../../expressions/textSearch.ts";
+import { holdWords, parseTextQuery } from "../../expressions/textSearch.ts";
 import type {
   AggregatingBackend,
   LeasingBackend,
@@ -1209,11 +1209,13 @@ export class SqlBackend
     if (exists.length === 0) return null;
     const parsed = parseTextQuery(query, asked);
     if (parsed.include.length === 0) return null;
+    const include = parsed.include.filter((term) => holdWords([term])); // punctuation alone is in no index
+    if (include.length === 0) return [];
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, this.dialect, cols);
     if (!where) return null;
     const phrase = (term: string) => `"${term.replace(/"/g, '""')}"`;
-    const match = `(${parsed.include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
+    const match = `(${include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
     const q = (name: string) => this.dialect.column(name);
     const [t, f] = [q("__t"), q(table)];
     const sql = this.dialect.finalize(
@@ -1232,7 +1234,7 @@ export class SqlBackend
    * Search a declared `text` index with the engine's own full-text search (`TextSearchingBackend`):
    * under the plan's filter, best `ts_rank` first, ties by uuid, cut to the plan's page. `null` where it
    * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
-   * compile, a `match` it doesn't know.
+   * compile, a `match` it doesn't know, a query with nothing to look for.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
     if (!["all", "any"].includes(asked.match ?? "all")) return null;
@@ -1249,6 +1251,7 @@ export class SqlBackend
     const columns = index.fields.map((field) => dialect.column(field.path));
     const config = index.language ?? "simple";
     const { include, exclude } = parseTextQuery(query, asked);
+    if (include.length === 0 && !holdWords(exclude)) return null; // an empty `tsquery` matches nothing
     const any = asked.match === "any" && include.length > 0;
     if (any && !fullText.anyQuery) return null;
     const [tsQuery, terms] = any ? [fullText.anyQuery!(config, include.length, exclude.length), [...include, ...exclude]] : [undefined, [query]];

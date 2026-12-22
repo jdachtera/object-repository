@@ -69,7 +69,8 @@ for application-level gaps.
   With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
   (`tsvector @@ websearch_to_tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
-  Postgres and Mongo), under the collection's filter and a `PolicyBackend`'s read rule. Results
+  Postgres and Mongo), whole words only, ties by uuid, under the collection's filter and a `PolicyBackend`'s
+  read rule. An empty query finds every record, and one of punctuation alone none. Results
   then differ by engine; on MySQL, IndexedDB, and SQLite under a read rule, it is the portable search. An
   index declared `portable: true` also stores each record's words, so that search reads only the records
   holding them ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)).

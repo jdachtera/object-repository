@@ -132,3 +132,93 @@ describe("the engine's own full-text search", () => {
     expect(await search(migrated as unknown as Searchable, "cream")).toEqual(["p1", "p3"]);
   });
 });
+
+describe("a search through an index", () => {
+  type Search = { match?: "all" | "any"; limit?: number };
+  /** Records stored in the order given; the answer in the order found. */
+  async function open(backend: Backend, texts: Record<string, string>, index: { portable?: true; language?: string } = {}) {
+    const orm = new RepositoryManager({ backend });
+    const docs = orm.define({ name: "nts_docs", properties: { title: text(), body: text() }, indexes: [{ name: "words", fields: ["title", "body"], text: true, ...index }] });
+    await orm.ready();
+    for (const [uuid, body] of Object.entries(texts)) docs.save(docs.createInstance({ uuid, title: "", body }));
+    await docs.persist();
+    // Sorted: where the search isn't the engine's own, equal scores keep the collection's order.
+    const search = async (query: string, options: Search = {}) =>
+      (await docs.all().sort("uuid").search(query, { fields: ["title", "body"], index: "words", ...options })).map((hit) => hit.record.uuid as string);
+    return { docs, search };
+  }
+  const on = (names: string[], title: string, run: (backend: Backend) => Promise<void>) => {
+    for (const name of names) {
+      it(`${title} [${name}]`, async (ctx) => {
+        await engines.exclusive(name, async () => {
+          const backend = await engines.list.find((engine) => engine.name === name)!.open();
+          if (!backend) return ctx.skip();
+          await run(backend);
+        });
+      });
+    }
+  };
+
+  // No word in them is another's form or a stop word: what an index leaves out or takes for one is up to its language.
+  const DISHES = { both: "cream soup", apart: "soup, then cream", parts: "creamery soupy", half: "creamery soup", third: "cream soup, bread", wide: "ice-cream soup!", one: "cream" };
+
+  onEveryEngine(engines, "for several words finds each as a whole word", async (backend) => {
+    const { docs, search } = await open(backend, DISHES, { portable: true });
+    const out: Record<string, string[]> = {};
+    for (const query of ["soup cream", '"cream soup" bread', "cream bread soup", "cream soup -bread", 'cream soup -"cream soup"', "cream, !! soup?", "cream absent"]) {
+      out[query] = (await search(query)).sort();
+    }
+    await docs.create({ uuid: "split", title: "Cream", body: "SOUP" });
+    out["cream soup"] = (await search("cream soup")).sort();
+    expect(out["cream soup"]).toEqual(["apart", "both", "split", "third", "wide"]);
+    return out;
+  });
+
+  for (const index of [{}, { portable: true } as const]) {
+    onEveryEngine(engines, `gives an empty query every record, and one of punctuation none [${JSON.stringify(index)}]`, async (backend) => {
+      const { docs, search } = await open(backend, { c: "cream", a: "soup !!", b: "bread -", d: "" }, index);
+      const out: Record<string, unknown> = {};
+      for (const match of ["all", "any"] as const) {
+        for (const query of ["", "  ", '""', "-", '-"', '"!!"', '"-"']) {
+          out[`${match} ${query}`] = [await search(query, { match }), await search(query, { match, limit: 2 }), await search(query, { match, limit: 0 })];
+        }
+      }
+      out.punctuation = [await search("!!"), await search("? !!"), await search("!!", { limit: 1 })];
+      const page = docs.all().sort("uuid", true).slice(1, 3);
+      out.page = [];
+      for (const limit of [undefined, 1, 5]) (out.page as unknown[]).push((await page.search("", { fields: ["title", "body"], index: "words", limit })).map((hit) => [hit.record.uuid, hit.score]));
+      return out;
+    });
+  }
+
+  onEveryEngine(engines, "orders equal scores by uuid, under a limit too", async (backend) => {
+    const { search } = await open(backend, Object.fromEntries(["f", "b", "e", "a", "d", "c"].map((uuid) => [uuid, "cream soup"])), { portable: true });
+    const out: Record<string, string[][]> = {};
+    for (const query of ["cream", "cream soup", '"cream soup"', "cream -bread"]) out[query] = [await search(query), await search(query, { limit: 3 })];
+    out.any = [await search("cream soup", { match: "any" }), await search("cream soup", { match: "any", limit: 3 })];
+    expect(out["cream soup"]).toEqual([["a", "b", "c", "d", "e", "f"], ["a", "b", "c"]]);
+    return out;
+  });
+
+  on(["Postgres", "Mongo"], "takes each of several words in any form of the index's language, without its stop words", async (backend) => {
+    const texts = { runner: "running every morning", soups: "the creams and the soups", creamery: "a creamery, and soup", phrase: "the soup of the day", chef: "the chef's table at 5 o'clock" };
+    const { search } = await open(backend, texts, { language: "english" });
+    expect(await search("morning runs")).toEqual(["runner"]);
+    expect(await search("cream soup")).toEqual(["soups"]);
+    expect(await search("the cream")).toEqual(["soups"]);
+    expect((await search("the soup -days")).sort()).toEqual(["creamery", "soups"]);
+    expect(await search("chef's tables")).toEqual(["chef"]);
+    expect(await search("o'clock table")).toEqual(["chef"]);
+    for (const match of ["all", "any"] as const) expect(await search('"soup of the day"', { match })).toEqual(["phrase"]);
+    expect(await search("the of")).toEqual([]);
+    expect(await search("the")).toEqual([]);
+  });
+
+  on(["Mongo"], "asks for the words as phrases where the server doesn't say how it reads a query", async (backend) => {
+    const { search } = await open(backend, DISHES);
+    const store = backend as unknown as { db: { collection(name: string): unknown } };
+    const { db } = store;
+    store.db = { collection: (name) => db.collection(name) }; // as a service would that has no such explain
+    expect((await search("cream soup")).sort()).toEqual(["apart", "both", "half", "third", "wide"]);
+  });
+});

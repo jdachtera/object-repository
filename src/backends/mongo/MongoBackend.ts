@@ -524,6 +524,24 @@ function keyFilter(id: string, identity: MongoIdentity): MongoFilter {
   return { [identity.field]: identity.encode(id) };
 }
 
+/** A `$text` query as the server reads it: the `parsedTextQuery` of its `explain`. */
+type SearchedTerms = Record<"terms" | "negatedTerms" | "phrases" | "negatedPhrases", string[]>;
+
+/** The `parsedTextQuery` in an `explain`, wherever this version and kind of deployment puts it. */
+function parsedTextQuery(explained: unknown): SearchedTerms | null {
+  if (typeof explained !== "object" || explained === null) return null;
+  const parsed = (explained as { parsedTextQuery?: Partial<SearchedTerms> }).parsedTextQuery;
+  if (Array.isArray(parsed?.terms)) {
+    const { terms, negatedTerms = [], phrases = [], negatedPhrases = [] } = parsed;
+    return { terms: [...new Set(terms)], negatedTerms, phrases, negatedPhrases };
+  }
+  for (const value of Object.values(explained)) {
+    const found = parsedTextQuery(value);
+    if (found) return found;
+  }
+  return null;
+}
+
 const CAPABILITIES: Capabilities = {
   indexes: true,
   ranges: true,
@@ -980,10 +998,9 @@ export class MongoBackend
 
   /**
    * Search a declared `text` index with `$text` (`TextSearchingBackend`), under the plan's filter, best
-   * `textScore` first, cut to the plan's page. Every word and phrase of the query is required: a query of
-   * one word sends it as a word (stemmed by the index's language); several go as phrases, since `$text`
-   * would match any of several words, and a phrase isn't stemmed. With `match: "any"` they go as words. A `-`
-   * one excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
+   * `textScore` first, ties by uuid, cut to the plan's page. Every word and phrase of the query is required, a
+   * word in any form the index's language gives it; with `match: "any"` one of the words is enough. A `-` one
+   * excludes. `null` where it can't: no such index, a query with nothing to look for, a phrase among
    * several terms any of which may match (`$text` requires each phrase), a filter with a condition Mongo
    * can't compute.
    */
@@ -996,29 +1013,91 @@ export class MongoBackend
     if (parsed.include.length === 0) return null;
     const { filter, residual } = this.split(plan.model, plan.where);
     if (residual) return null;
-    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
-    let required: string[];
-    if (any && parsed.include.length > 1) {
-      const words = parsed.include.map(textWords);
-      if (words.some((sequence) => sequence.length > 1)) return null;
-      required = words.flat();
-    } else {
-      const single = parsed.include.length === 1 && !/\s/.test(parsed.include[0]!);
-      required = single ? [parsed.include[0]!.replace(/"/g, " ")] : parsed.include.map(phrase);
-    }
-    if (required.length === 0) return null;
+    const include = parsed.include.filter((term) => textWords(term).length > 0); // punctuation alone is in no index
+    const oneWord = (term: string) => textWords(term).length === 1;
+    if (any && include.length > 1 && !include.every(oneWord)) return null;
+    const { start, end } = plan.paging;
+    if (include.length === 0 || (end !== undefined && end <= start)) return []; // Mongo reads a limit of 0 as none
     await this.ensureAll([plan.model]);
+    const phrase = (term: string) => `"${term.replace(/"/g, " ")}"`;
     // One word excludes itself (and its other forms, stemmed); as a phrase it would exclude every word it is part of.
-    const excluded = parsed.exclude.map((term) => (textWords(term).length === 1 ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
-    const search = [...required, ...excluded].join(" ");
+    const excluded = parsed.exclude.map((term) => (oneWord(term) ? `-${textWords(term)[0]!}` : `-${phrase(term)}`));
+    let search: string;
+    if (include.every(oneWord) && (any || include.length === 1)) search = include.flatMap(textWords).join(" ");
+    else {
+      // "chef's" is one word to the English stemmer; "cream-soup" is two in a row.
+      const read = (term: string) => (oneWord(term.replace(/['’]/g, "")) ? term.replace(/^[^\p{L}\p{N}\p{M}]+|"/gu, "") : phrase(term));
+      const terms = await this.searchedTerms(plan.model, [...include.map(read), ...excluded].join(" "));
+      if (terms) return this.searchAll(plan, filter, terms);
+      // Left to `$text` alone, which matches any of several words but requires each phrase, a required word goes
+      // as a phrase: unstemmed, and found inside another word too.
+      search = include.map(phrase).join(" ");
+    }
     const score = { $meta: "textScore" };
-    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score } };
-    if (plan.paging.start) options.skip = plan.paging.start;
-    if (plan.paging.end !== undefined) options.limit = plan.paging.end - plan.paging.start;
-    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: search } }] }, options as never).toArray();
-    const identity = this.identityFor(plan.model);
-    const natives = this.natives(plan.model);
-    return docs.map(({ __score, ...doc }) => ({ row: fromStored(doc, plan.model, identity, natives), score: Number(__score) }));
+    const options: Record<string, unknown> = { projection: { __score: score }, sort: { __score: score, [this.identityFor(plan.model).field]: 1 } };
+    if (start) options.skip = start;
+    if (end !== undefined) options.limit = end - start;
+    const docs = await this.db.collection(plan.model).find({ $and: [filter, { $text: { $search: [search, ...excluded].join(" ") } }] }, options as never).toArray();
+    return docs.map(({ __score, ...doc }) => this.hit(plan.model, doc, __score));
+  }
+
+  private hit(model: string, doc: Record<string, unknown>, score: unknown): { row: JsonObject; score: number } {
+    return { row: fromStored(doc, model, this.identityFor(model), this.natives(model)), score: Number(score) };
+  }
+
+  /**
+   * What the server looks for with the `$text` query `search`: its words as the index of `model` has them, stemmed
+   * and without the language's stop words, those of its phrases among them. `null` where it doesn't say (a
+   * service compatible with Mongo only in part).
+   */
+  private async searchedTerms(model: string, search: string): Promise<SearchedTerms | null> {
+    const explain = { find: model, filter: { $text: { $search: search } } };
+    const answer = await this.db.command?.({ explain, verbosity: "queryPlanner" }).catch(() => null);
+    return parsedTextQuery(answer);
+  }
+
+  /**
+   * The search for the documents holding every one of the terms. `$text` requires no more than one word, and a query
+   * takes one `$text`: so each term is searched for by itself, and a document is a hit that all of these
+   * searches find, with the sum of their scores.
+   */
+  private async searchAll(plan: QueryPlan, filter: MongoFilter, searched: SearchedTerms): Promise<Array<{ row: JsonObject; score: number }>> {
+    const { terms, negatedTerms, phrases, negatedPhrases } = searched;
+    if (terms.length === 0) return []; // stop words alone
+    const quoted = (texts: readonly string[], sign = "") => texts.map((text) => `${sign}"${text}"`).join(" ");
+    // A phrase is compared with the text itself, and may begin and end inside a word there: its words are among
+    // the terms.
+    const searches = phrases.length ? [...terms, quoted(phrases)] : [...terms];
+    searches[0] += ` ${negatedTerms.map((term) => `-${term}`).join(" ")} ${quoted(negatedPhrases, "-")}`;
+    const [first, ...others] = searches.map((search, i) => [
+      // In no language, for the terms are stemmed already, but for "o'clock": one word in English alone.
+      { $match: { $and: [filter, { $text: { $search: search, ...(search.includes("'") ? {} : { $language: "none" }) } }] } },
+      { $project: { key: `$${this.identityFor(plan.model).field}`, score: i < terms.length ? { $meta: "textScore" } : { $literal: 0 } } }
+    ]);
+    const { start, end } = plan.paging;
+    const collection = this.db.collection(plan.model);
+    const hits = await collection
+      .aggregate([
+        ...first!,
+        ...others.map((pipeline) => ({ $unionWith: { coll: plan.model, pipeline } })),
+        { $group: { _id: "$_id", key: { $first: "$key" }, score: { $sum: "$score" }, searches: { $sum: 1 } } },
+        { $match: { searches: searches.length } },
+        { $sort: { score: -1, key: 1 } },
+        ...(start ? [{ $skip: start }] : []),
+        ...(end === undefined ? [] : [{ $limit: end - start }]),
+        { $project: { score: 1 } }
+      ])
+      .toArray();
+    // Read under the filter again: a document may have been changed out of it since.
+    const docs = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < hits.length; i += KEY_CHUNK) {
+      const ids = hits.slice(i, i + KEY_CHUNK).map((hit) => hit._id);
+      for (const doc of await collection.find({ $and: [filter, { _id: { $in: ids } }] }).toArray()) docs.set(String(doc._id), doc);
+    }
+    return hits.flatMap(({ _id, score }) => {
+      const doc = docs.get(String(_id));
+      return doc ? [this.hit(plan.model, doc, score)] : [];
+    });
   }
 
   /**
