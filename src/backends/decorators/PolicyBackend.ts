@@ -502,6 +502,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
 
+/** Where each node of a filter or patch holds a value: data of the application's, whatever its keys are called. */
+const VALUES = new Map<string, readonly string[]>([
+  ...["compare", "contains", "textmatch", "lit", "set"].map((kind): [string, string[]] => [kind, ["value"]]),
+  ...["in", "nin", "push", "addToSet", "pull"].map((kind): [string, string[]] => [kind, ["values"]]),
+  ["between", ["lowerEnd", "upperEnd"]]
+]);
+
 /**
  * The field paths a filter or a sort names: every `property` and `path` key, outside an `any` element
  * predicate (whose paths are relative to the element, under the `any`'s own property).
@@ -512,7 +519,9 @@ export function namedPaths(node: unknown): string[] {
     if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
     if (typeof value !== "object" || value === null) return;
     const source = value as Record<string, unknown>;
+    const data = VALUES.get(String(source.type ?? source.kind));
     for (const [key, child] of Object.entries(source)) {
+      if (data?.includes(key)) continue;
       if (!inElement && (key === "property" || key === "path" || key === "field") && typeof child === "string") paths.push(child);
       else walk(child, inElement || (source.type === "any" && key === "predicate"));
     }
