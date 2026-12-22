@@ -98,7 +98,7 @@ export async function runMigrations(
   // The backend itself (a sync layer over the store) hears about each phase applied to the store.
   const observer = backend !== store && isMigrationObserving(backend) ? backend : undefined;
   return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
-    applyAll(store, migrations, { ...options, models, declared: { ...models }, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations, observer })
+    applyAll(store, migrations, { ...options, models, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations, observer })
   );
 }
 
@@ -141,7 +141,7 @@ async function withLease<T>(
   }
 
   let failed = false;
-  const registrations: Registrations = { registered: new Set(), built: new Set(), withheld: new Set() };
+  const registrations: Registrations = { declared: { ...options.models }, registered: new Set(), built: new Set(), withheld: new Set() };
   // Renewed on a timer as well as between pages: one long statement must not let the lease lapse.
   const stopKeepAlive = lease?.keepAlive() ?? (() => {});
   try {
@@ -320,7 +320,7 @@ export async function rollbackMigrations(
   // a deploy's migrate would otherwise interleave with it.
   const models = { ...(options.models ?? {}) };
   return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
-    rollbackAll(store, migrations, count, { ...options, models, declared: { ...models }, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations })
+    rollbackAll(store, migrations, count, { ...options, models, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations })
   );
 }
 
@@ -411,6 +411,8 @@ function rollbackRefusal(
 
 /** What a run did to the store's registrations, for `restoreRegistrations`. Indexes are named `model\0name`. */
 interface Registrations {
+  /** The layouts as the application declares them (the run's `models` follow the ops as they run). */
+  declared: Readonly<NonNullable<RunnerOptions["models"]>>;
   /** The models a pass registered with a reduced index set. */
   registered: Set<string>;
   /** Unique indexes an op of this run has built: see `ExecuteOptions.built`. */
@@ -442,8 +444,6 @@ type Running = RunnerOptions & Registrations & {
   now: () => number;
   journal: MigrationJournal;
   lease: Lease | null;
-  /** The layouts as the application declares them (`models` follows the ops as they run). */
-  declared: Readonly<NonNullable<RunnerOptions["models"]>>;
   /** Whether an index goes and is renamed with its column (`isColumnar`). */
   columnar: boolean;
   /** The ops of the phases still to run after this one (`MigrationDecision.later`). */
@@ -471,15 +471,21 @@ async function restoreRegistrations(backend: Backend, registrations: Registratio
     const schema = options.models?.[model];
     if (!schema) continue;
     try {
-      let fields = schema.fields;
+      let { fields, indexes } = schema;
       if (failed && backend.columnar) {
         const live = await liveFields(backend, model);
         if (!live) continue; // can't tell what exists: leave the registration as the run left it
         const present = new Set(live.map((field) => field.name));
+        const declared = registrations.declared[model];
+        const missing = [...fields, ...(declared?.fields ?? [])].filter((field) => !present.has(field.name));
         fields = fields.filter((field) => present.has(field.name));
+        // Nor an index over a field without a column: a unique one would be built over the overflow, and be in the
+        // way of the one that is meant. (The application's own may be over what is kept there, a relation.)
+        const onColumns = (index: IndexSpec) => index.fields.every(({ path }) => path === "uuid" || present.has(path.split(".")[0]!));
+        indexes = indexes.filter((index) => (declared?.indexes.includes(index) ? !missing.some(({ name }) => isOver(index, name)) : onColumns(index)));
       }
       const waits = ({ name }: IndexSpec) => withheld.has(`${model}\0${name}`) && !built.has(`${model}\0${name}`);
-      await backend.registerModel(model, schema.indexes.filter((index) => !(index.unique && waits(index))), fields);
+      await backend.registerModel(model, indexes.filter((index) => !(index.unique && waits(index))), fields);
     } catch {
       // see above
     }
@@ -738,6 +744,9 @@ async function executeOps(
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
     if (op.kind === "addField") await clearForField(backend, op, executing);
+    // Ahead of the step: were it to fail with the index gone already, the model would be registered with it again, and
+    // a run that goes on from here find it built.
+    if (op.kind === "dropIndex") followLayout(options, op);
     const lower = async () => {
       if (!isMigrationLowering(backend)) return null;
       return recordLowered && backend.lowerMigrationOpRecorded
@@ -896,7 +905,7 @@ function followLayout(options: Running, op: MigrationOp): void {
       const fields = layout.fields.flatMap((field) => (field.name === op.from ? (reused ?? []) : field.name === op.to ? [] : [field]));
       fields.splice(at < 0 ? fields.length : Math.min(at, fields.length), 0, renamed);
       const indexes = !options.columnar ? layout.indexes : layout.indexes.map((index) => (own.includes(index) ? index : renameInIndex(index, op.from, op.to)));
-      options.models[op.model] = { fields, indexes };
+      options.models[op.model] = { fields: withDerivedFields(fields, indexes), indexes };
     }
   }
 }

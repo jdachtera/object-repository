@@ -489,6 +489,65 @@ describe("an interrupted record pass", () => {
   });
 });
 
+describe("a run that fails part-way on a table", () => {
+  const login = { name: "login", unique: true };
+  const layout = { fields: [{ name: "address", type: "text" }, { name: "n", type: "integer" }], indexes: [{ ...login, fields: [{ path: "address" }] }] };
+  const indexes = (db: InstanceType<typeof DatabaseSync>) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'Doc_login'").all().map((row) => row.sql);
+  const started = async (fields = [{ name: "email", type: "text" }, { name: "n", type: "integer" }]) => {
+    const db = new DatabaseSync(":memory:");
+    const backend = new SQLiteBackend(db);
+    await backend.registerModel("Doc", [], fields);
+    backend.save("Doc", { uuid: "a", email: "x", n: 1 }, ctx);
+    await backend.persist(ctx);
+    return db;
+  };
+
+  it("builds no index over a field whose column comes with a later step", async () => {
+    const db = await started();
+    let broken = true;
+    const migrations: Migration[] = [
+      {
+        name: "0001",
+        transforms: {
+          double: (row) => {
+            if (broken) throw new Error("broken");
+            return { ...row, n: Number(row.n) * 2 };
+          }
+        },
+        up: (m) => (m.transform("Doc", "double", ["n"]), m.renameField("Doc", "email", "address", "text"))
+      }
+    ];
+    await expect(runMigrations(new SQLiteBackend(db), migrations, { models: { Doc: layout } })).rejects.toThrow("broken");
+    expect(indexes(db)).toEqual([]);
+    broken = false;
+    const backend = new SQLiteBackend(db);
+    await runMigrations(backend, migrations, { models: { Doc: layout } });
+    await backend.registerModel("Doc", layout.indexes, layout.fields);
+    expect(indexes(db)).toEqual([`CREATE UNIQUE INDEX "Doc_login" ON "Doc" ("address")`]);
+  });
+
+  it("doesn't build an index again that the step which failed had dropped", async () => {
+    const db = await started();
+    const backend = new SQLiteBackend(db);
+    const fields = [{ name: "email", type: "text" }, { name: "n", type: "integer" }];
+    const up: Migration["up"] = (m) => (m.addIndex("Doc", { ...login, fields: ["email"] }), m.dropIndex("Doc", "login"), m.addIndex("Doc", { name: "login", fields: ["email"] }));
+    const options = { models: { Doc: { fields, indexes: [{ name: "login", fields: [{ path: "email" }] }] } } };
+    // The index is gone, and the answer is lost.
+    const { exec } = backend as unknown as { exec: { run(sql: string, params: unknown[]): Promise<unknown> } };
+    const run = exec.run.bind(exec);
+    exec.run = async (sql, params) => {
+      const rows = await run(sql, params);
+      if (!/^DROP INDEX/.test(sql)) return rows;
+      exec.run = run;
+      throw new Error("connection lost");
+    };
+    await expect(runMigrations(backend, [{ name: "0001", up }], options)).rejects.toThrow("connection lost");
+    expect(indexes(db)).toEqual([]);
+    await runMigrations(new SQLiteBackend(db), [{ name: "0001", up }], options);
+    expect(indexes(db)).toEqual([`CREATE INDEX "Doc_login" ON "Doc" ("email")`]);
+  });
+});
+
 describe("the runner's lease", () => {
   it("stops a runner whose lease was taken before it reaches a contract", async () => {
     const backend = new InMemoryBackend();
