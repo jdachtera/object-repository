@@ -249,6 +249,7 @@ describe("a window closes when its contract runs — not when the floor rises", 
     // 4. Release it, deliberately.
     const report = await step3.orm.migrate([rename], { applyContracts: true });
     expect(report.contracted).toEqual(["0012_fullname"]);
+    expect(ann!.fullName).toBe("Ann Lee"); // an instance held meanwhile, whose value has only moved
 
     // The same process now treats the window as closed: canonical reads, no resurrection.
     expect((await step3.users.all().filter(eq("fullName", "Ann Lee")).list()).map((u) => u.fullName)).toEqual(["Ann Lee"]);

@@ -70,8 +70,9 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
 ## 3. Caches over a shared database
 
 On Postgres, MySQL and Mongo, `list()` and `get()` read through to the database by default, keeping
-object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching. `readThrough` on the
-manager overrides the default either way.
+object identity and unsaved edits. IndexedDB, SQLite and in-memory keep caching: what the caches hold is served from
+them, and a query that does go to the store updates the cached instances, keeping unsaved edits there too.
+`readThrough` on the manager overrides the default either way.
 
 - Reason: other processes write to a shared database, so a cache there serves stale reads.
 - For users: a second process's writes are seen. Caching on shared engines may return later as an

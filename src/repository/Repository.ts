@@ -175,7 +175,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private readonly readThrough: boolean;
   /**
-   * During a read through, each cached instance being read again → the stored record it was last read
+   * During a read, each cached instance being read again → the stored record it was last read
    * from (its baseline before this read), so the relation loading after `materialize` can tell an edit
    * made here from a change in the store. Cleared once the read has loaded the relations.
    */
@@ -330,6 +330,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "computed") continue;
+      // A contract drops the old field of a window, which is only known to have closed once it is through: the value has
+      // moved, not gone. The instances follow this manager's own migration at its end (`adoptMigratedValues`).
+      if (this.txState.migrating && this.mirrors.has(name)) continue;
       // null and absent are the same stored state (a NULL column decodes as absent); so is an absent
       // to-many reference list and an empty one.
       const empty: JsonValue = property.kind === "relationToMany" ? [] : null;
@@ -2128,7 +2131,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async hydrate(rows: JsonObject[]): Promise<InferModel<P>[]> {
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
-    const instances = rows.map((row) => this.materialize(row, this.readThrough));
+    const instances = rows.map((row) => this.materialize(row, true));
     try {
       await this.loadRelationsForBatch(instances, rows);
     } finally {
@@ -2656,7 +2659,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (this.mirrors.size > 0) await this.windows?.ready;
       const where = this.liveWhere(inList("uuid", missing).serialize(), options?.includeDeleted);
       const rows = await this.backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
-      const created = rows.map((row) => this.materialize(row, options?.refresh));
+      const created = rows.map((row) => this.materialize(row, true));
       try {
         await this.loadRelationsForBatch(created, rows);
       } finally {
@@ -2680,10 +2683,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * Build (or refresh) an instance's scalar fields and cache it, without loading relations.
    *
-   * `merge` (a read through, see `readThrough`): read again into a cached instance, a field edited here
+   * `merge` (a record of a query or a `get`): read again into a cached instance, a field edited here
    * and not yet saved keeps the edit, as for a write committed elsewhere (`adoptCommitted`): it no
    * longer holds what the store held when last read (the baseline). Every other field takes the stored
-   * value. Without it, every field takes the stored value.
+   * value. Without it (a record embedded in one that is read), every field takes the stored value.
    */
   private materialize(row: JsonObject, merge = false): Record_ {
     const uuid = String(row.uuid);
@@ -2704,6 +2707,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property.kind === "scalar") {
         // A nullable field reads absent as null: the SQL stores keep null and absent both as NULL.
         const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
+        // Stored as it was last read: the instance holds that, or an edit of it.
+        if (was && sameValue(value ?? null, this.storedValue(was, name) ?? null)) continue;
         // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
         // stores null as absent.)
         if (before && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, before, name, property)) {
@@ -3017,7 +3022,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * A read through into a cached instance (see `materialize`'s `merge`) leaves a relation edited here and
+   * A read into a cached instance (see `materialize`'s `merge`) leaves a relation edited here and
    * not yet saved as it is, as it leaves such a scalar field.
    */
   private keepsEdit(instance: Record_, name: string, property: AnyProperty): boolean {
