@@ -150,6 +150,9 @@ const NO_VERSIONS = "null";
 /** How many records one read of the stored latest changes covers (`latestRows`). */
 const LATEST_BATCH = 500;
 
+/** A record of the log, by the version of the change it stands at. */
+type Standing = Pick<SyncChange, "model" | "uuid" | "version">;
+
 /** The filter for the partition a pull is scoped to (`null`: the whole log). */
 type Scope = ReturnType<typeof eq> | null;
 
@@ -375,8 +378,13 @@ export class BackendSyncTarget implements SyncTarget {
 
   async push(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     // Serialize pushes: seq assignment + the read-then-append conflict check must not interleave.
-    const run = this.pushChain.then(() => this.applyPushTrying(changes, ctx));
-    // Keep the chain alive even if this batch throws, so a later push isn't blocked forever.
+    return this.alone(() => this.applyPushTrying(changes, ctx));
+  }
+
+  /** Run `fn` while no push of this process, and nothing else that runs here, goes on. */
+  private alone<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.pushChain.then(fn);
+    // Keep the chain alive even if this one throws, so a later push isn't blocked forever.
     this.pushChain = run.catch(() => undefined);
     return run;
   }
@@ -410,9 +418,12 @@ export class BackendSyncTarget implements SyncTarget {
     const latest = new Map<string, string>();
     // The change each record stands at after this batch's accepted changes (compare and set).
     const standing = new Map<string, SyncChange>();
+    // The stored latest change of every record named, read in one query per model.
+    const stored = await this.latestRows(changes);
+    // Read after those: a removal another process dropped before they were read is told of here.
     let { version: forgotten } = await this.forgotten();
-    // The stored latest change of every record a whole-record change names, read in one query per model.
-    const stored = await this.latestRows(changes.filter((change) => !change.fieldVersions || forgotten));
+    // Field-level changes a stored removal beats.
+    const beaten: SyncChange[] = [];
     for (const sent of changes) {
       const key = `${sent.model}\u0000${sent.uuid}`;
       const unknown = sent.version <= forgotten && !stored.has(key) && !standing.has(key);
@@ -456,6 +467,7 @@ export class BackendSyncTarget implements SyncTarget {
         acknowledged.push(change.uuid);
         accepted.push(change);
         if (!change.fieldVersions) standing.set(key, change);
+        else if (stored.get(key)?.kind === "removed" && change.version <= stored.get(key)!.version) beaten.push(change);
       } else {
         // Beaten by the stored change, or by one earlier in this batch.
         const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
@@ -480,14 +492,24 @@ export class BackendSyncTarget implements SyncTarget {
         ...(this.stamp && known.length ? { merged: merged.filter((change) => before.has(`${change.model}\u0000${change.uuid}`)) } : {})
       };
     }
-    if (accepted.length) {
-      // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
-      // Taken before the hook runs, so that nothing is waited for between its last write and the commit.
-      const numbers = await this.sequence!.reserve(accepted.length);
-      await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null)), ctx);
-      notifyAll(this.listeners, accepted);
+    if (accepted.length) await this.append(accepted, parents, ctx);
+    if (beaten.length) {
+      // Another process may have dropped the removal while they were stored, and not them with it. It says so before
+      // it reads what to drop: said by now, they are taken as of a record the log doesn't know; if not, it finds them.
+      const { upTo, version } = await this.forgotten();
+      const late = beaten.filter((change) => stored.get(`${change.model}\u0000${change.uuid}`)!.seq <= upTo);
+      if (late.length) await this.append(late.map((change) => this.pastForgotten(change, version)), new Map(), ctx);
     }
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
+  }
+
+  /** Log the changes, each with the version it replaced where `parents` has one for its place, and tell the listeners. */
+  private async append(accepted: readonly SyncChange[], parents: ReadonlyMap<number, string>, ctx: Context): Promise<void> {
+    // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
+    // Taken before the hook runs, so that nothing is waited for between its last write and the commit.
+    const numbers = await this.sequence!.reserve(accepted.length);
+    await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null)), ctx);
+    notifyAll(this.listeners, accepted);
   }
 
   /**
@@ -630,12 +652,12 @@ export class BackendSyncTarget implements SyncTarget {
   async compact(options: CompactOptions = {}): Promise<number> {
     await this.ensureReady();
     // Newest first, one page at a time. Per record: the highest version of the whole-record changes seen, the
-    // field versions of the field-level ones kept, their highest version, and those obsolete if it is a removal's.
+    // field versions of the field-level ones kept, their highest version, and whether some are obsolete if it is lower.
     interface Seen {
       whole?: string;
       fields?: Record<string, string>;
       highest?: string;
-      covered?: string[];
+      covered?: boolean;
     }
     const seen = new Map<string, Seen>();
     const obsolete: string[] = [];
@@ -658,7 +680,7 @@ export class BackendSyncTarget implements SyncTarget {
         const held = record.fields;
         const has = (field: string): string => held?.[field] ?? held?.[TOMBSTONE_FIELD] ?? "";
         if (held && Object.entries(row.fieldVersions).every(([field, version]) => version <= has(field))) obsolete.push(row.uuid);
-        else if (superseded) (record.covered ??= []).push(row.uuid);
+        else if (superseded) record.covered = true;
         else {
           const fields = { ...held };
           for (const [field, version] of Object.entries(row.fieldVersions)) if (version > (fields[field] ?? "")) fields[field] = version;
@@ -667,9 +689,14 @@ export class BackendSyncTarget implements SyncTarget {
       }
       before = page[page.length - 1]!.seq;
     }
-    for (const { whole, highest, covered } of seen.values()) if (covered && whole! >= highest!) obsolete.push(...covered);
     await this.removeRows(obsolete);
-    return obsolete.length + (options.keepRemovalsMs === undefined ? 0 : await this.forgetRemovals(Date.now() - options.keepRemovalsMs));
+    const covered: Standing[] = [];
+    for (const [key, { whole, highest, covered: some }] of seen) {
+      const [model, uuid] = key.split("\u0000") as [string, string];
+      if (some && whole! >= highest!) covered.push({ model, uuid, version: whole! });
+    }
+    const dropped = obsolete.length + (await this.drop(covered, (row, standing) => row.seq < standing.seq));
+    return options.keepRemovalsMs === undefined ? dropped : dropped + (await this.forgetRemovals(Date.now() - options.keepRemovalsMs));
   }
 
   /**
@@ -679,7 +706,7 @@ export class BackendSyncTarget implements SyncTarget {
    */
   private async forgetRemovals(until: number): Promise<number> {
     const now = Date.now();
-    const obsolete: string[] = [];
+    const old: Standing[] = [];
     let upTo = 0;
     let version = "";
     for (let after = -1, ended = false; !ended; ) {
@@ -694,26 +721,45 @@ export class BackendSyncTarget implements SyncTarget {
       ended = recent >= 0;
       // One without a time of its own can't be told to be old.
       const removals = (ended ? page.slice(0, recent) : page).filter((row) => row.kind === "removed" && hlcMadeAt(row.version) !== null);
-      for (const [model, named] of batches(removals.map(toChange), null)) {
+      const standing = await this.latestRows(removals.map(toChange));
+      for (const removal of removals) {
+        if (standing.get(`${removal.srcModel}\u0000${removal.srcUuid}`)?.version !== removal.version) continue; // made again since
+        old.push({ model: removal.srcModel, uuid: removal.srcUuid, version: removal.version });
+        upTo = Math.max(upTo, removal.seq);
+        if (removal.version > version) version = removal.version;
+      }
+    }
+    if (!old.length) return 0;
+    // Told first: a client that finds the removal gone must find this, whenever it asks, and so must a push. The
+    // version before the number, which says that both are there.
+    const note = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
+    await this.changes.create(note as never, { onConflict: "ignore" });
+    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), lt("version", version)), { version } as never);
+    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - upTo)), { seq: -1 - upTo } as never);
+    return this.drop(old, () => true);
+  }
+
+  /**
+   * Remove those rows `which` names of the records whose change of the given version still stands: the log is
+   * read again, since pushes went on when it was first, and none of this process does until they are gone.
+   */
+  private async drop(records: readonly Standing[], which: (row: ChangeRow, standing: ChangeRow) => boolean): Promise<number> {
+    const versions = new Map(records.map(({ model, uuid, version }) => [`${model}\u0000${uuid}`, version]));
+    let dropped = 0;
+    for (const [model, named] of batches(records, null)) {
+      dropped += await this.alone(async () => {
         const rows = (await this.changes.all().filter(named).list()) as unknown as ChangeRow[];
         const standing = new Map<string, ChangeRow>();
         for (const row of rows) if (row.version > (standing.get(row.srcUuid)?.version ?? "")) standing.set(row.srcUuid, row);
-        for (const removal of removals) {
-          if (removal.srcModel !== model || standing.get(removal.srcUuid)?.version !== removal.version) continue; // made again since
-          obsolete.push(...rows.filter((row) => row.srcUuid === removal.srcUuid).map((row) => row.uuid));
-          upTo = Math.max(upTo, removal.seq);
-          if (removal.version > version) version = removal.version;
-        }
-      }
+        const obsolete = rows.filter((row) => {
+          const top = standing.get(row.srcUuid)!;
+          return top.version === versions.get(`${model}\u0000${row.srcUuid}`) && which(row, top);
+        });
+        await this.removeRows(obsolete.map((row) => row.uuid));
+        return obsolete.length;
+      });
     }
-    if (!obsolete.length) return 0;
-    // Told first: a client that finds the removal gone must find this, whenever it asks.
-    const note = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
-    await this.changes.create(note as never, { onConflict: "ignore" });
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - upTo)), { seq: -1 - upTo } as never);
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), lt("version", version)), { version } as never);
-    await this.removeRows(obsolete);
-    return obsolete.length;
+    return dropped;
   }
 
   /** The number and the version up to which removals may be gone from the log (`forgetRemovals`); 0 and `""` for none. */
@@ -778,7 +824,7 @@ export class BackendSyncTarget implements SyncTarget {
 }
 
 /** Filters for the logged changes of the records `changes` name: per model, and `LATEST_BATCH` records at a time. */
-function* batches(changes: readonly SyncChange[], inScope: Scope): Generator<[model: string, named: ReturnType<typeof and>]> {
+function* batches(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, inScope: Scope): Generator<[model: string, named: ReturnType<typeof and>]> {
   const byModel = new Map<string, Set<string>>();
   for (const change of changes) {
     const uuids = byModel.get(change.model) ?? new Set<string>();

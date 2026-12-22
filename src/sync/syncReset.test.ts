@@ -75,6 +75,24 @@ async function forgotten(mode: Mode, options: { local?: Backend; maxChanges?: nu
   const removed = await server.target.compact({ keepRemovalsMs: 30 * DAY });
   return { ...server, a, away, pulls, how, watched: target, removed };
 }
+/** The store as one process reaches it: before its `at`-th read or write from now, `work` of another goes in between. */
+function interrupted(store: Backend) {
+  const how = { at: 0, work: async (): Promise<void> => undefined };
+  const waits = new Set(["query", "queryUuids", "count", "aggregate", "window", "persist", "patch", "patchMany", "removeMany"]);
+  const seen = new Proxy(store, {
+    get(target, name) {
+      const own = Reflect.get(target, name) as unknown;
+      if (typeof own !== "function") return own;
+      const call = own.bind(target) as (...args: unknown[]) => unknown;
+      if (!waits.has(String(name))) return call;
+      return async (...args: unknown[]) => {
+        if (how.at > 0 && --how.at === 0) await how.work();
+        return call(...args);
+      };
+    }
+  });
+  return { how, store: seen };
+}
 const uuids = async (replica: Replica) => (await replica.rows()).map((row) => row.uuid);
 
 describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
@@ -212,6 +230,41 @@ describe.each(MODES)("a log that forgets old removals [%s]", (mode) => {
     const fresh = open(remote, "F", mode);
     await fresh.sync();
     for (const replica of [a, b, c, fresh]) expect([replica.nodeId, await uuids(replica)]).toEqual([replica.nodeId, ["n2"]]);
+  });
+
+  it("a push going on in another process while the log forgets counts everywhere or nowhere, wherever the two meet", async () => {
+    for (const between of ["compact", "push"] as const) {
+      for (let at = 1, met = true; met; at++) {
+        const store = new InMemoryBackend();
+        const meeting = interrupted(store);
+        const compacting = serve(mode, { store: between === "compact" ? meeting.store : store });
+        const pushed = serve(mode, { store: between === "push" ? meeting.store : store });
+        const [a, b] = [open(compacting.remote, "A", mode), open(pushed.remote, "B", mode)];
+        for (const uuid of ["n1", "n2"]) await a.notes.create({ uuid, title: "t0", body: "b0" });
+        await settle([a, b], 1);
+        await b.edit("n1", { title: "B's" });
+        later(1);
+        await a.remove("n1");
+        await a.sync();
+        later(100);
+        await a.edit("n2", { title: "t1" });
+        await a.sync();
+        const forget = async (): Promise<void> => void (await compacting.target.compact({ keepRemovalsMs: 30 * DAY }));
+        const [first, second] = between === "compact" ? [forget, b.sync] : [b.sync, forget];
+        meeting.how.at = at;
+        meeting.how.work = async () => void (await second());
+        await first();
+        met = meeting.how.at === 0;
+        if (at === 1) expect(met).toBe(true);
+        await settle([b, a], 2);
+        const fresh = open(compacting.remote, "F", mode);
+        await fresh.sync();
+        const held = await a.rows();
+        expect(held.length).toBeGreaterThan(0);
+        // Based, B's edit was refused and is B's to settle.
+        for (const replica of b.heard.length ? [fresh] : [b, fresh]) expect([between, at, replica.nodeId, await replica.rows()]).toEqual([between, at, replica.nodeId, held]);
+      }
+    }
   });
 
   it("starting over goes on after a pull that failed midway, also in another session", async () => {
