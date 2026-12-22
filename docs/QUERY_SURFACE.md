@@ -64,14 +64,19 @@ for application-level gaps.
 - **Search:** `search(query, { fields, limit })` and the filter `textSearch(fields, query)`: words,
   `"phrases"` and `-exclusions`, folded, ranked by `textScore`; matched in memory over the narrowed rows.
   Every word is required; `match: "any"` takes a record holding any of them, the rarest words counting most,
-  for a question typed in full. A remote client's search runs in the server's store where that has one
-  (after the handshake).
+  for a question typed in full. Nothing else in a query is an operator: a title is typed as it is written
+  (`Dune - Frank Herbert`, `trick or treat`, `rock & roll`). A remote client's search runs in the server's store
+  where that has one (after the handshake).
   With `index` naming a declared `text` index (`{ fields, text: true, language }`), Postgres
-  (`tsvector @@ websearch_to_tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
+  (`tsvector @@ tsquery`, a GIN index), Mongo (`$text`) and SQLite (FTS5, whole words, case
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
   Postgres and Mongo), whole words only, ties by uuid, under the collection's filter and a `PolicyBackend`'s
-  read rule. An empty query finds every record, and one of punctuation alone none. Results
-  then differ by engine; on MySQL, IndexedDB, and SQLite under a read rule, it is the portable search. An
+  read rule. Each is asked for the words, phrases and exclusions of the query, in its own syntax, never for the
+  text as typed. An excluded word takes no part in the ranking. An empty query finds every record, and one of
+  punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
+  (Postgres compares them), and in what a stored text's words are, so that Postgres has `-19` for a word of
+  "covid-19" and Mongo `5€` for one. On MySQL, IndexedDB, and SQLite under a read rule, it is the portable
+  search, as for a query of more than 5,000 words. An
   index declared `portable: true` also stores each record's words, so that search reads only the records
   holding them ([VECTOR_SEARCH.md](VECTOR_SEARCH.md)).
 - **Nearest vectors:** `nearest(field, vector, { limit, metric })` over a `vector({ dimensions })` field, best

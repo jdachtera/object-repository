@@ -3,7 +3,7 @@ import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types
 import type { Expression } from "../expressions/Expression.ts";
 import { all, and, contains, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
 import type { IndexSpec, TextSearchOptions } from "../core/Backend.ts";
-import { holdWords, parseTextQuery, scoreRecords, textSearch, textWords, type TextFields, type TextQuery } from "../expressions/textSearch.ts";
+import { holdWords, parseTextQuery, scoreRecords, textSearch, textWords, typedTextQuery, type TextFields, type TextQuery } from "../expressions/textSearch.ts";
 import { wordListName } from "./derived.ts";
 import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
@@ -600,21 +600,24 @@ export class QueryCollection<T> {
    *
    * An empty query matches every record, in this collection's order. One of punctuation alone matches none through
    * an index, which holds words.
+   *
+   * The query is parsed here (`parseTextQuery`), whatever searches: `or`, `&`, `*` or a hyphen by itself are no
+   * operators on any engine, and a word reaches the engine as it was typed, accents and all.
    */
   async search(query: string, options: { fields: TextFields; index?: string; limit?: number; match?: "all" | "any" }): Promise<Array<{ record: T; score: number }>> {
     const { fields, limit, match } = options;
     const names: readonly string[] = Array.isArray(fields) ? fields : Object.keys(fields);
-    const parsed = parseTextQuery(query, { match });
+    const [parsed, typed] = [parseTextQuery(query, { match }), typedTextQuery(query)];
     const indexName = options.index !== undefined && !(await this.source.renaming?.(names)) ? options.index : undefined;
     const index = indexName === undefined ? undefined : this.source.indexes?.find((spec) => spec.name === indexName && spec.text);
-    if (index && parsed.include.length > 0 && !holdWords(parsed.include)) return [];
-    const askable = parsed.include.length > 0 || holdWords(parsed.exclude);
+    if (index && typed.include.length > 0 && !holdWords(typed.include)) return [];
+    const askable = typed.include.length > 0 || holdWords(typed.exclude);
     if (indexName !== undefined && askable && this.source.runTextSearch && (index?.fields.every((field) => names.includes(field.path)) ?? true)) {
       const paging: Paging = limit === undefined ? { start: 0 } : { start: 0, end: limit };
       const native = await this.source.runTextSearch({ ...this.toPlan(), order: [], paging }, indexName, query, this.opts(), { match });
       if (native) return native;
     }
-    const holding = index?.portable ? this.holdingWords(parsed, names, index, match) : null;
+    const holding = index?.portable ? this.holdingWords(typed, names, index, match) : null;
     let matching = this.filter(holding ?? textSearch(fields, query, { match }));
     if (parsed.include.length === 0 && !holding && limit !== undefined && Number.isInteger(limit) && limit >= 0) {
       // Nothing to rank them by: the first ones are the best, which the store can cut to.
@@ -622,7 +625,7 @@ export class QueryCollection<T> {
       matching = matching.slice(start, Math.min(end, start + limit));
     }
     const records = await matching.list();
-    const scores = scoreRecords(records as object[], fields, parsed, { match, matching: holding ? "words" : "parts" });
+    const scores = scoreRecords(records as object[], fields, holding ? typed : parsed, { match, matching: holding ? "words" : "parts" });
     // The word lists only narrow what is read; the filter without them has decided what matches.
     const hits = records.flatMap((record, at) => (holding && scores[at] === null ? [] : [{ record, score: scores[at] ?? 0, at }]));
     hits.sort((a, b) => b.score - a.score || a.at - b.at);

@@ -166,8 +166,9 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   words, so each is searched for by itself, in one aggregation, and what all of them find is kept.
   - Words match in any form their `language` gives them, and its stop words are ignored. Without a `language`
     that is English, Mongo's default; `language: "none"` matches words as they are.
-  - A `"phrase"` is compared with the text as it stands: punctuation between its words counts. An underscore
-    is part of a word.
+  - A `"phrase"` is its words in a row, whatever stands between them: Mongo looks for the words, and the records it
+    finds are read in turn and compared here, until the `limit` is reached.
+  - An underscore, or a sign such as `€` or an emoji right at a word, is part of the word.
 - **Limits:**
   - A unique index over an `array()` field is refused, because Mongo would enforce it per element.
   - TTL expiry (`expiresAt`) is the server's background job, which runs about once a minute.

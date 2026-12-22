@@ -13,7 +13,7 @@
  * change feed. `patchMany` runs natively under row locks; upserts use the repository's
  * read-modify-write fallback.
  */
-import { holdWords, parseTextQuery } from "../../expressions/textSearch.ts";
+import { askedTerms, type AskedTerm } from "../../expressions/textSearch.ts";
 import type {
   AggregatingBackend,
   LeasingBackend,
@@ -1238,21 +1238,21 @@ export class SqlBackend
 
   /**
    * An FTS5 search (SQLite): every word and phrase required (or any of them), `-` ones excluded, case- and
-   * accent-folded, best `bm25` first (its score negated, so higher is better), under the plan's filter.
+   * accent-folded, best `bm25` first (its score negated, so higher is better), under the plan's filter. Each term
+   * is a string of its words in FTS5's syntax, where nothing in it is an operator.
    */
   private async searchFts5(plan: QueryPlan, index: IndexSpec, query: string, asked: TextSearchOptions): Promise<Array<{ row: JsonObject; score: number }> | null> {
     const table = `${plan.model}__fts_${index.name}`;
     const exists = await this.exec.run(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]);
     if (exists.length === 0) return null;
-    const parsed = parseTextQuery(query, asked);
-    if (parsed.include.length === 0) return null;
-    const include = parsed.include.filter((term) => holdWords([term])); // punctuation alone is in no index
-    if (include.length === 0) return [];
+    const { include, exclude, matchesNone } = askedTerms(query);
+    if (matchesNone) return [];
+    if (include.length === 0 || include.length + exclude.length > MAX_FTS5_TERMS) return null;
     const cols = this.columnTypes(plan.model);
     const where = compileWhere(plan.where, this.dialect, cols);
     if (!where) return null;
-    const phrase = (term: string) => `"${term.replace(/"/g, '""')}"`;
-    const match = `(${include.map(phrase).join(asked.match === "any" ? " OR " : " AND ")})${parsed.exclude.map((term) => ` NOT ${phrase(term)}`).join("")}`;
+    const phrases = (terms: readonly AskedTerm[], between: string) => `(${terms.map(({ words }) => `"${words.join(" ")}"`).join(between)})`;
+    const match = phrases(include, asked.match === "any" ? " OR " : " AND ") + (exclude.length ? ` NOT ${phrases(exclude, " OR ")}` : "");
     const q = (name: string) => this.dialect.column(name);
     const [t, f] = [q("__t"), q(table)];
     const sql = this.dialect.finalize(
@@ -1271,7 +1271,7 @@ export class SqlBackend
    * Search a declared `text` index with the engine's own full-text search (`TextSearchingBackend`):
    * under the plan's filter, best `ts_rank` first, ties by uuid, cut to the plan's page. `null` where it
    * can't: no such index, an engine without one, a field that isn't a text column, a filter that doesn't
-   * compile, a `match` it doesn't know, a query with nothing to look for.
+   * compile, a `match` it doesn't know, a query with nothing to look for or of too many words.
    */
   async textSearch(plan: QueryPlan, indexName: string, query: string, _ctx: Context, asked: TextSearchOptions = {}): Promise<Array<{ row: JsonObject; score: number }> | null> {
     if (!["all", "any"].includes(asked.match ?? "all")) return null;
@@ -1287,17 +1287,17 @@ export class SqlBackend
     if (!where) return null;
     const columns = index.fields.map((field) => dialect.column(field.path));
     const config = index.language ?? "simple";
-    const { include, exclude } = parseTextQuery(query, asked);
-    if (include.length === 0 && !holdWords(exclude)) return null; // an empty `tsquery` matches nothing
-    const any = asked.match === "any" && include.length > 0;
-    if (any && !fullText.anyQuery) return null;
-    const [tsQuery, terms] = any ? [fullText.anyQuery!(config, include.length, exclude.length), [...include, ...exclude]] : [undefined, [query]];
+    const { include, exclude, matchesNone } = askedTerms(query);
+    if (matchesNone) return [];
+    if (include.length + exclude.length === 0) return null;
+    const { condition, score } = fullTextSearch(fullText, columns, config, query, include, exclude, asked.match === "any") ?? {};
+    if (!condition || !score) return null;
     const sql = dialect.finalize(
-      `SELECT *, ${fullText.rank(columns, config, tsQuery)} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${fullText.match(columns, config, tsQuery)}` +
+      `SELECT *, ${score.sql} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${condition.sql}` +
         ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
         this.pagingClause(plan)
     );
-    const rows = await this.exec.run(sql, coerce([...terms, ...where.params, ...terms]));
+    const rows = await this.exec.run(sql, coerce([...score.params, ...where.params, ...condition.params]));
     return rows.map((raw) => {
       const { __score: score, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };
@@ -3116,6 +3116,50 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     bitwise: false,
     collation: undefined
   };
+}
+
+/** The most terms FTS5 is asked for at once: a longer query is searched for portably. */
+const MAX_FTS5_TERMS = 5_000;
+
+type Bound = { sql: string; params: string[] };
+
+/** The condition and the score of a search for a parsed query. `null` where the dialect can't take it. */
+function fullTextSearch(
+  fullText: NonNullable<SqlDialect["fullText"]>,
+  columns: readonly string[],
+  config: string,
+  typed: string,
+  include: readonly AskedTerm[],
+  exclude: readonly AskedTerm[],
+  any: boolean
+): { condition: Bound; score: Bound } | null {
+  const parsed = fullText.parsed;
+  const query = parsed?.query(config);
+  const match = fullText.match(columns, config, query);
+  const rank = fullText.rank(columns, config, query);
+  if (!parsed || !match.includes(query!) || !rank.includes(query!)) {
+    // A dialect with a match or rank of its own, from before there was `parsed`: it reads the query itself.
+    if (any) return null;
+    const params = [typed.replace(/\0/g, " ")];
+    return { condition: { sql: fullText.match(columns, config), params }, score: { sql: fullText.rank(columns, config), params } };
+  }
+  if (include.length === 0) {
+    // Nothing to look up or to rank by: each record is read. A stop word is in no index of its language, so the
+    // excluded words are looked for in no language as well.
+    const excluded = parsed.value(exclude, [], true);
+    if (excluded === null) return null;
+    const configs = [...new Set([config, "simple"])];
+    const sql = configs.map((name) => `NOT (${fullText.match(columns, name, parsed.query(name))})`).join(" AND ");
+    return { condition: { sql, params: configs.map(() => excluded) }, score: { sql: "0", params: [] } };
+  }
+  // Ranked by the included terms alone: `ts_rank` counts how near an excluded word is to them as well.
+  const [included, all] = [parsed.value(include, [], any), parsed.value(include, exclude, any)];
+  if (included === null || all === null) return null;
+  const condition = exclude.length
+    ? // With stop words alone to look for, the exclusions would be all that is left of it.
+      { sql: `${match} AND ${parsed.hasWords(query!)}`, params: [all, included] }
+    : { sql: match, params: [all] };
+  return { condition, score: { sql: rank, params: [included] } };
 }
 
 /** How many vectors of a length pgvector can't compute with an exact search reads beside its own. */
