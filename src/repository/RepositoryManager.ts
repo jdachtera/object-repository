@@ -142,7 +142,10 @@ export interface TransactionScope {
 
 /** A model-level index declaration — `{ fields: ["a", { path: "b", descending: true }], unique: true }`. */
 export interface IndexDecl {
-  /** Index name; derived from the field paths when omitted. */
+  /**
+   * Index name; derived from the field paths (and a vector index's metric) when omitted. No two different
+   * indexes of a model may share one.
+   */
   name?: string;
   fields: Array<string | IndexField>;
   unique?: boolean;
@@ -305,6 +308,7 @@ export class RepositoryManager {
     const typed = properties as P;
     assertNoReservedNames(config.name, typed);
     assertMirrorsAreSound(config.name, typed);
+    indexSpecs(typed, config.indexes); // refuses a declaration it can't build, here rather than when it registers
     const repository = new Repository<P>(
       config.name,
       typed,
@@ -1040,7 +1044,10 @@ function assertMirrorsAreSound(model: string, properties: PropertyMap): void {
   }
 }
 
-/** Index specs from per-scalar `index`/`unique` hints plus the model-level `indexes` declarations. */
+/**
+ * Index specs from per-scalar `index`/`unique` hints plus the model-level `indexes` declarations. Two that
+ * share a name are one index declared twice, or refused: a store would build the first and skip the other.
+ */
 function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined): IndexSpec[] {
   const specs: IndexSpec[] = [];
   for (const name of Object.keys(properties)) {
@@ -1061,7 +1068,7 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
     const vector = vectorIndex(properties, decl, fields);
     if (decl.portable && !decl.text) throw new Error(`Index over "${fields.map((f) => f.path).join(", ")}": portable belongs to a text index (a vector index takes vector: { portable: "compact" }).`);
     specs.push({
-      name: decl.name ?? `${fields.map((f) => f.path).join("_")}_idx`,
+      name: decl.name ?? `${fields.map((f) => f.path).join("_")}${vector ? `_${vector.metric}` : ""}_idx`,
       fields,
       unique: decl.unique,
       sparse: decl.sparse,
@@ -1074,7 +1081,16 @@ function indexSpecs(properties: PropertyMap, declared: IndexDecl[] | undefined):
       where: decl.where ? foldMistypedFilter(decl.where.serialize(), properties) : undefined
     });
   }
-  return specs;
+  const byName = new Map<string, IndexSpec>();
+  const definition = (spec: IndexSpec) => JSON.stringify(spec, (_key, value: unknown) => (value === false ? undefined : value));
+  for (const spec of specs) {
+    const same = byName.get(spec.name);
+    if (same && definition(same) !== definition(spec)) {
+      throw new Error(`Two different indexes are named "${spec.name}", over "${same.fields.map((f) => f.path).join(", ")}" and "${spec.fields.map((f) => f.path).join(", ")}": give one of them a \`name\` of its own.`);
+    }
+    if (!same) byName.set(spec.name, spec);
+  }
+  return [...byName.values()];
 }
 
 /** The indexes a repository itself acts on: what `search` and `nearest` go through, and what they keep. */

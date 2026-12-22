@@ -61,7 +61,7 @@ as the text it is. The cost is size: about 12 to 19 KB for 1,536 dimensions, whe
 | --- | --- | --- |
 | `limit` | 10 | how many records to return |
 | `metric` | the index's, else `"cosine"` | `"cosine"`, `"dot"` or `"euclidean"` |
-| `index` | the field's index for that metric | a declared vector index, by name |
+| `index` | the field's index for that metric | a declared vector index, by name (`<field>_<metric>_idx` for one declared without) |
 | `exact` | `false` | compare every matching vector in full |
 | `candidates` | `max(20 × limit, 200)` | how many records the approximate step hands to the exact one |
 | `maxScan` | 20,000 full, 200,000 compact | how many records the portable paths may read |
