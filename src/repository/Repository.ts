@@ -734,8 +734,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const [row] = await this.loadMany([uuid], { includeDeleted: true, refresh: true });
     if (!row) return null;
     this.assertNotMigrating("restore()");
-    (row as Record_)[this.softDelete.field] = null;
-    await this.flushOwn(() => this.enqueueSave(row as Record_, new Set()));
+    const { field } = this.softDelete;
+    (row as Record_)[field] = null;
+    await this.flushOwn(() => this.enqueueSave(row as Record_, new Set(), undefined, new Set([field])));
     return row as InferModel<P>;
   }
 
@@ -1587,7 +1588,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    *
    * Property defaults fill the fields none of these names, `createdAt` is stamped when `timestamps` is
    * on and not given, and a `required` field still missing is refused — on insert only, as are invalid
-   * `setOnInsert` values. Returns the resulting instance (re-read by `match`).
+   * `setOnInsert` values. Returns the resulting instance (re-read by `match`); an edit made on it and not saved yet stays
+   * one, and isn't stored.
    *
    * On a backend with an atomic upsert (Mongo; a server, after the `handshake`) this is one store operation, for scalar fields;
    * elsewhere — or when the record it might insert would be refused, which only an insert can tell —
@@ -1606,11 +1608,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0, end: 1 } };
     // What a new record is built from, on either path below.
     const insertData = { ...this.upsertSeed(match.serialize()), ...(setOnInsert as Record_), ...(set as Record_) };
+    /** What a record that is there takes: not an edit made on its instance and not saved yet. */
+    const given = new Set(Object.keys(set));
     if (this.batching()) {
       const [row] = await this.rowsInTransaction(plan);
       const instance = row ? (await this.instancesOf([row]))[0]! : this.createInstance(insertData as Partial<InferModel<P>>);
       if (row) this.applyFields(instance as Record_, set);
-      this.save(instance as InferModel<P>);
+      this.enqueueSave(instance as Record_, new Set(), undefined, row && given);
       this.cache.invalidateResults();
       return instance as InferModel<P>;
     }
@@ -1626,7 +1630,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const [existing] = await this.execute(plan);
       const instance = existing ?? this.createInstance(insertData as Partial<InferModel<P>>);
       if (existing) this.applyFields(existing as Record_, set);
-      await this.flushOwn(() => this.save(instance));
+      await this.flushOwn(() => this.enqueueSave(instance as Record_, new Set(), undefined, existing && given));
     }
 
     // Return the freshly persisted instance (re-read so relations/decoding are consistent).
@@ -3102,8 +3106,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * *seen* — loaded, persisted, or observed on the change feed. A blind `createInstance()` + `save()`
    * against a uuid it has never seen (a fresh process writing an existing record without reading it)
    * still replaces the stored record wholesale.
+   *
+   * With `only`, the other fields are as the baseline has them, whatever the instance holds.
    */
-  private serialize(instance: Record_): JsonObject {
+  private serialize(instance: Record_, only?: ReadonlySet<string>): JsonObject {
     const json: JsonObject = { uuid: instance.uuid as JsonValue };
     const baseline = this.cache.getBaseline(instance.uuid as Uuid);
     if (baseline) {
@@ -3117,6 +3123,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "computed") {
         continue; // virtual — never stored (the hinge that keeps it off every backend + out of _extra)
+      } else if (only && baseline && !only.has(name)) {
+        const value = this.storedValue(baseline, name);
+        if (value !== undefined) json[name] = value;
       } else if (property.kind === "scalar") {
         if (property.mirrors && !this.mirrors.has(property.mirrors)) continue; // retired: its window closed
         const value = instance[name];
@@ -3133,39 +3142,43 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /** `serialize` as a record of this model is written: with the fields its portable indexes keep. */
-  private storedRecord(instance: Record_): JsonObject {
-    const record = this.serialize(instance);
+  private storedRecord(instance: Record_, only?: ReadonlySet<string>): JsonObject {
+    const record = this.serialize(instance, only);
     for (const field of this.derived) applyDerived(record, field);
     return record;
   }
 
   // --- writes (with inverse maintenance) -----------------------------------------------------
 
-  /** Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. */
-  private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode): void {
+  /**
+   * Queue `instance`, keeping declared inverse relations in sync, guarded against cycles. With `only`, the change of those
+   * fields alone: another one edited on the instance is for the application to save.
+   */
+  private enqueueSave(instance: Record_, visited: Set<object>, insert?: InsertMode, only?: ReadonlySet<string>): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
     refuseNulUuid(instance.uuid);
     visited.add(instance);
 
     this.applyTimestamps(instance);
+    if (only && this.timestamps) only = new Set([...only, this.timestamps.createdAt, this.timestamps.updatedAt]);
     if (this.mirrors.size > 0) this.syncMirrors(instance);
-    this.enforceScalars(instance);
+    this.enforceScalars(instance, only);
     const uuid = instance.uuid as Uuid;
     const target = this.writeTarget();
     this.cache.setInstance(uuid, instance as InferModel<P>);
-    this.maintainInverse(instance, visited);
+    this.maintainInverse(instance, visited, only);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
       target.pending.add(this.holder, uuid);
       target.pending.hold(instance, () => {
         if (this.mirrors.size > 0) this.syncMirrors(instance);
-        this.write(instance, target, insert);
+        this.write(instance, target, insert, only);
       });
       return;
     }
-    this.write(instance, target, insert);
+    this.write(instance, target, insert, only);
   }
 
   /**
@@ -3173,11 +3186,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * then there is nothing to store, and writing what was read would undo what others have written since, or
    * bring back a record they removed. Without a baseline (never loaded nor persisted here) it is written whole.
    */
-  private write(instance: Record_, target: WriteTarget, insert?: InsertMode): void {
+  private write(instance: Record_, target: WriteTarget, insert?: InsertMode, only?: ReadonlySet<string>): void {
     const uuid = instance.uuid as Uuid;
-    const record = this.storedRecord(instance);
+    const record = this.storedRecord(instance, only);
     const baseline = this.cache.getBaseline(uuid);
-    const dirty = baseline && this.changedFields(uuid, baseline, record);
+    const dirty = baseline && this.changedFields(uuid, baseline, record, only);
     if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
     // An insert is of the whole record: the one the baseline is of is gone.
     const changed = insert ? undefined : (dirty ?? undefined);
@@ -3435,16 +3448,18 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * The top-level fields in which `record`, an instance about to be saved, differs from the write baseline
    * (§12), or from a save of it the store may still take (`PendingWrites.outstanding`): going back to the
-   * stored value after another save is a change too. `null` when the application has changed nothing.
+   * stored value after another save is a change too. `null` when the application has changed nothing. (`only`: see
+   * `enqueueSave`; what others have saved of another field stands.)
    */
-  private changedFields(uuid: Uuid, baseline: JsonObject, record: JsonObject): string[] | null {
+  private changedFields(uuid: Uuid, baseline: JsonObject, record: JsonObject, only?: ReadonlySet<string>): string[] | null {
     const outstanding = this.pending.outstanding(this.holder, uuid, baseline);
     const hidden = this.derived.length ? (this.backend as Partial<FieldHiding>).hiddenFields?.(this.modelName, this.ctx) : null;
     const dirty: string[] = [];
     let changed = false;
     for (const key of new Set([baseline, record, ...outstanding.map((write) => write.record)].flatMap(Object.keys))) {
       const same = (other: JsonObject) => this.sameStored(key, other[key], record[key]);
-      if (key === "uuid" || (same(baseline) && outstanding.every((write) => !writes(write, key) || same(write.record)))) continue;
+      const known = only && !only.has(key);
+      if (key === "uuid" || (same(baseline) && (known || outstanding.every((write) => !writes(write, key) || same(write.record))))) continue;
       dirty.push(key);
       // Written along with a change, but none of the application's: what a layer below keeps for itself; what an
       // index keeps of a field hidden here; a renamed field's copy, whose old field decides while its window is
@@ -3459,10 +3474,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * On write, fill any absent field that declares a `default`, then reject a still-absent/null
    * `required` field — so validation is enforced even for instances not built via `createInstance`.
    */
-  private enforceScalars(instance: Record_): void {
+  private enforceScalars(instance: Record_, only?: ReadonlySet<string>): void {
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
-      if (property.kind !== "scalar") continue;
+      if (property.kind !== "scalar" || (only && !only.has(name))) continue;
       // A legacy field whose window has closed is retired: nothing mirrors into it any more, so holding
       // it to `required` would refuse every save until the property is deleted from the code.
       if (property.mirrors && !this.mirrors.has(property.mirrors)) continue;
@@ -3488,10 +3503,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  private maintainInverse(instance: Record_, visited: Set<object>): void {
+  private maintainInverse(instance: Record_, visited: Set<object>, only?: ReadonlySet<string>): void {
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
-      if (property.kind === "scalar" || property.kind === "computed") continue;
+      if (property.kind === "scalar" || property.kind === "computed" || (only && !only.has(name))) continue;
       // Embedded children are owned and saved inline with the parent — no inverse, no cascade.
       if (property.storage === "embed" || !property.remoteProperty) continue;
 

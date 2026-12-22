@@ -8,11 +8,12 @@
  */
 import { describe, it, expect, vi } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { text, integer, date, array } from "../properties/factories.js";
+import { text, integer, date, array, relationToOne } from "../properties/factories.js";
 import { and, eq, gt, inList, isNull } from "../expressions/builders.js";
 import { ValidationError } from "../properties/schema.js";
-import { useEngines, type Engine } from "../testing/engines.testutil.js";
+import { onEveryEngine, useEngines, type Engine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 
 const engines = useEngines("ups_");
 const every: Engine[] = [{ name: "reference", open: async () => engines.reference() }, ...engines.list];
@@ -151,4 +152,68 @@ describe("upsert() inserts the same record on every engine", () => {
       });
     });
   }
+});
+
+describe("a write of some fields of a record that is held with edits not saved yet", () => {
+  async function held(backend: Backend) {
+    const orm = new RepositoryManager({ backend });
+    const authors = orm.define({ name: "ups_authors", properties: { name: text() } });
+    const books = orm.define({
+      name: "ups_books",
+      properties: { title: text({ required: true }), stock: integer(), on: date(), author: relationToOne<{ uuid: string; name?: string }>({ model: "ups_authors" }) },
+      softDelete: true
+    });
+    await orm.ready();
+    const [ann, bob] = ["ann", "bob"].map((uuid) => authors.createInstance({ uuid, name: uuid }));
+    authors.save(ann!).save(bob!);
+    const book = books.createInstance({ uuid: "b", title: "First", stock: 1, author: ann });
+    await books.save(book).persist();
+    const edit = () => Object.assign(book, { title: "Draft", author: bob, on: new Date(0) });
+    const stored = async () => {
+      const [row] = await backend.query({ model: "ups_books", where: eq("uuid", "b").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      return [row!.title, row!.stock, row!.author, row!.on ?? null, row!.deletedAt ?? null];
+    };
+    return { orm, books, book, edit, stored };
+  }
+
+  onEveryEngine(engines, "upsert() stores what it was given, and leaves the edits on the instance", async (backend) => {
+    const { books, book, edit, stored } = await held(backend);
+    edit();
+    const result = await books.upsert(eq("uuid", "b"), { set: { stock: 2 } });
+    const after = await stored();
+    expect([result === book, book.title, book.stock, book.author?.uuid]).toEqual([true, "Draft", 2, "bob"]);
+    await books.save(book).persist();
+    const out = { after, saved: await stored() };
+    expect(out).toEqual({ after: ["First", 2, "ann", null, null], saved: ["Draft", 2, "bob", 0, null] });
+    return out;
+  });
+
+  onEveryEngine(engines, "so it does in a transaction, and with an edit that couldn't be stored", async (backend) => {
+    const { orm, books, book, edit, stored } = await held(backend);
+    edit();
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof books>("ups_books");
+      const own = (await mine.get("b"))!;
+      own.title = "Draft there";
+      await mine.upsert(eq("uuid", "b"), { set: { stock: 2 } });
+    });
+    const committed = await stored();
+    book.title = undefined as never; // it is required
+    await books.upsert(eq("uuid", "b"), { set: { stock: 3 } });
+    const out = [committed, await stored()];
+    expect(out).toEqual([["First", 2, "ann", null, null], ["First", 3, "ann", null, null]]);
+    return out;
+  });
+
+  onEveryEngine(engines, "restore() brings the record back as it was removed", async (backend) => {
+    const { books, book, edit, stored } = await held(backend);
+    await books.remove(book).persist();
+    const [removed] = await books.getMany(["b"], { includeDeleted: true });
+    removed!.title = "Draft";
+    void edit;
+    const back = await books.restore("b");
+    expect([back === removed, back?.title]).toEqual([true, "Draft"]);
+    expect(await stored()).toEqual(["First", 1, "ann", null, null]);
+    return stored();
+  });
 });

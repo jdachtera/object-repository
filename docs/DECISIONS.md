@@ -20,7 +20,9 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
 instead of evicting it.
 
 - Reason: every other committed write updates cached instances in place.
-- For users: an instance held before a `patch()` shows the patched values afterwards.
+- For users: an instance held before a `patch()` shows the patched values afterwards. An `upsert()` of a record that is
+  there, and `restore()`, are held to the same: they store the fields they were given, and an edit made on the instance
+  stays one until it is saved.
 
 ## 2a. What a `save()` writes
 
