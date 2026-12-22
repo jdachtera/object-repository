@@ -402,6 +402,7 @@ export class SqlBackend
         await this.addColumn(op.model, op.field, op.type);
         present.add(op.field);
       }
+      if (op.kind === "retypeField" && this.dialect.name === "sqlite") await this.resumeRetype(op, present);
       const dialect = await this.columnDialect(typesOf(op), true);
       const types = "model" in op ? await this.indexColumnTypes(op) : undefined;
       let statements = lowerToSql(op, dialect, present, types, await this.keyedPartial(op), "model" in op ? this.engineTypes(op.model) : undefined);
@@ -489,6 +490,31 @@ export class SqlBackend
     const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
     const rebuilds = op.kind === "retypeField" ? covering.map((row) => ({ sql: String(row.sql), params: [] })) : [];
     return [...drops, ...statements, ...rebuilds];
+  }
+
+  /**
+   * A retype on SQLite that a release before 3.0.0 left half done, brought to where it can start over. Its steps
+   * (`alterColumnTypeSteps`) could run one by one there, so the converted column may still be beside the old one,
+   * or in its place under the name it was built with. An old column behind it in the table was added since, by an
+   * application that found none: what it doesn't hold is only in the converted one.
+   */
+  private async resumeRetype(op: Extract<MigrationOp, { kind: "retypeField" }>, present: Set<string>): Promise<void> {
+    const built = `__retype_${op.field}`;
+    if (!present.has(built)) return;
+    const [table, from, to] = [this.dialect.ref(op.model), this.dialect.column(built), this.dialect.column(op.field)];
+    const names = [...present];
+    const statements = !present.has(op.field)
+      ? [this.dialect.renameColumn(op.model, built, op.field)]
+      : [
+          ...(names.indexOf(built) < names.indexOf(op.field) ? [`UPDATE ${table} SET ${to} = ${from} WHERE ${to} IS NULL`] : []),
+          this.dialect.dropColumn(op.model, built)
+        ];
+    const run = async (exec: SqlExecutor) => {
+      for (const sql of statements) await exec.run(sql, []);
+    };
+    await (this.exec.transaction ? this.exec.transaction(run) : run(this.exec));
+    present.delete(built);
+    present.add(op.field);
   }
 
   /**
