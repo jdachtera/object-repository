@@ -2,8 +2,9 @@
  * Three devices under random histories, in every mode: edits, patches, cleared fields, removals, records made
  * again and removals undone, `create()`s, reloads, clocks that are off and get set, reconciles that overlap
  * the edits, answers that get lost, edits the server refuses, and its log compacted meanwhile. Once everyone has synced, the
- * devices, a new one, and the server's log agree, on what the log's changes say by themselves (`expected`),
- * and an edit made knowing all of it is what everyone then has.
+ * devices, a new one, and the server's log agree, on what the log's changes say by themselves (`expected`) and on
+ * what the users did (`WhatUsersDid`): what someone removed doesn't come back by itself, and nothing else goes. And an
+ * edit made knowing all of it is what everyone then has.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -22,6 +23,7 @@ import { byRecord, standingChange } from "./merge.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncBackend } from "./SyncBackend.js";
 import { MODES, type Mode } from "./replicas.testutil.js";
+import { WhatUsersDid } from "./whatUsersDid.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -88,15 +90,22 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
   let time = START + seed * 10_000_000;
   const at = (offset: number) => vi.setSystemTime(time + offset);
   const trace: string[] = [];
+  /** Devices that sync after most of what they do, over a connection that breaks: what others do meanwhile comes in between a push and its answer. */
+  const eager = seed % 2 === 0;
+  const lossy = eager ? 40 : 10; // of a hundred answers to a push
 
   let calm = false;
+  const users = new WhatUsersDid();
   const store = new InMemoryBackend();
   const target = new BackendSyncTarget(store, { compareAndSet: mode === "based", ...(mode === "based" && seed % 2 ? { merge } : {}) });
   // Under a read rule, here one that lets everything through, a pull answers the records as they stand.
   const wire = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, maxChanges: 1 + random(6), policy: { ...(seed % 2 ? { read: () => null } : {}), write: (_model, record) => record.tag !== "refused" } })));
   /** Every change the server ever stored. */
   const log: SyncChange[] = [];
-  target.subscribe((changes) => void log.push(...changes), ctx);
+  target.subscribe((changes) => {
+    log.push(...changes);
+    users.accepted(changes);
+  }, ctx);
   const remote: SyncTarget = {
     handshake: (client, c) => wire.handshake(client, c),
     pull: async (cursor, c, how) => {
@@ -108,15 +117,15 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     },
     push: async (changes, c) => {
       await lag();
-      const answer = await wire.push(changes, c);
+      const answer = await users.push(changes, () => wire.push(changes, c));
       await lag();
-      if (!calm && chance(10)) throw new Error("answer lost");
+      if (!calm && chance(lossy)) throw new Error("answer lost");
       return answer;
     }
   };
 
   const device = (nodeId: string) => {
-    const local: Backend = options.sqlite ? new SQLiteBackend(new DatabaseSync(":memory:")) : new InMemoryBackend();
+    const local: Backend = users.watch(options.sqlite ? new SQLiteBackend(new DatabaseSync(":memory:")) : new InMemoryBackend());
     const own = { nodeId, local, skew: (random(5) - 2) * 40_000, syncing: [] as Array<Promise<void>>, kept: new Map<string, unknown>() };
     const start = () => {
       const backend: SyncBackend = new SyncBackend({
@@ -127,10 +136,13 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
         based: mode === "based",
         onConflict: async ({ uuid, local: mine, theirs }) => {
           // Settled in the call: this device's, or the server's.
-          if (mine && random(2)) backend.save("Note", { uuid, ...data(mine) }, ctx);
-          else if (theirs?.record && theirs.kind === "saved") backend.save("Note", { uuid, ...data(theirs.record) }, ctx);
-          else backend.remove("Note", { uuid }, ctx);
-          await backend.persist(ctx);
+          const settle = () => {
+            if (mine && random(2)) backend.save("Note", { uuid, ...data(mine) }, ctx);
+            else if (theirs?.record && theirs.kind === "saved") backend.save("Note", { uuid, ...data(theirs.record) }, ctx);
+            else backend.remove("Note", { uuid }, ctx);
+            return backend.persist(ctx);
+          };
+          await users.acts(settle, theirs ? [theirs.version] : []);
         }
       });
       return { backend, notes: new RepositoryManager({ backend }).define({ name: "Note", properties: PROPERTIES, indexes: INDEXES }) };
@@ -152,8 +164,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
 
   const step = async (d: Device): Promise<void> => {
     const uuid = pick(UUIDS);
-    const op = random(12);
-    if (op < 2) {
+    const op = random(eager ? 22 : 12);
+    if (op < 2 || op > 11) {
       trace.push(`${d.nodeId} sync`);
       if (random(2)) await reconcile(d);
       else d.syncing.push(reconcile(d));
@@ -184,7 +196,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     const note = await d.notes.get(uuid);
     if (random(2)) await lag();
     const field = pick(FIELDS);
-    await on(d, async () => {
+    await on(d, () => users.acts(async () => {
       if (!note) {
         const values = Object.fromEntries(FIELDS.filter(() => chance(70)).map((name) => [name, value(name)]));
         const kept = d.kept.get(uuid);
@@ -229,7 +241,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
         d.notes.remove(note);
         await d.notes.persist();
       }
-    });
+    }));
   };
 
   const held = async (d: Device) => {
@@ -263,11 +275,13 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     const logged = byRecord(await target.standing(UUIDS.map((uuid) => ({ model: "Note", uuid })), ctx));
     const standing = [...logged.values()].map((changes) => standingChange(changes)!).filter(({ kind }) => kind === "saved");
     expect(Object.fromEntries(standing.map(({ uuid, record }) => [uuid, data(record)])), `the server, ${where}`).toEqual(want);
+    const has = new Set((await store.query(plan("__sync_changes__"), ctx)).map((row) => String(row.version)));
+    for (const uuid of UUIDS) expect(users.verdict(uuid, want[uuid], (version) => options.forget && !has.has(version)), where).toBeNull();
     return want;
   };
 
   for (let phase = 0; phase < 2; phase++) {
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < (eager ? 24 : 12); i++) {
       time += 1 + random(30_000);
       await step(pick(devices));
     }
@@ -282,7 +296,7 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
       if (!(await on(d, () => d.notes.get(uuid)))) continue;
       last[uuid] = `last${word++}`;
       trace.push(`${d.nodeId} last ${uuid}.tag=${last[uuid]}`);
-      await on(d, () => d.notes.patch(uuid, { tag: last[uuid]! }));
+      await on(d, () => users.acts(() => d.notes.patch(uuid, { tag: last[uuid]! })));
     }
     await settle();
     const now = await agree(`the last edits of phase ${phase}`);

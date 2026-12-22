@@ -93,7 +93,9 @@ second device hears of it through `onConflict`, except for an `onConflict: "igno
 which gives way.
 
 **A removal and an edit made at the same time**: the later one counts. An edit that is later than a removal it
-didn't know of brings the record back, on every device, with all the fields it had.
+didn't know of brings the record back, on every device, with all the fields it had. A record created on a device
+that no push has carried to the server yet isn't what another device removed: that was an earlier record of the
+same uuid, and the new one stays. Once a push has, the removal counts, also where its answer was lost.
 
 ## No overwritten edits (based mode)
 

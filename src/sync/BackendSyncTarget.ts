@@ -686,17 +686,19 @@ export class BackendSyncTarget implements SyncTarget {
   ): Promise<{ kind: "as-is" | "restamped" | "merged" | "known"; change: SyncChange } | { kind: "refused"; message: string }> {
     if (current?.version === change.version) return { kind: "known", change: current };
     const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
-    if ((current?.version ?? null) === change.base || (change.base === null && gone)) {
+    const follows = (current?.version ?? null) === change.base;
+    const versions = change.base === null ? [change.version] : [change.version, change.base as string];
+    const logged = follows ? [] : ((await this.changes
+      .all()
+      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), inList("version", versions)))
+      .list()) as unknown as ChangeRow[]);
+    const known = logged.find((row) => row.version === change.version);
+    if (known) return { kind: "known", change: toChange(known) };
+    // It creates a record of a uuid whose last one was removed. (Not the one that was removed: that is known.)
+    if (follows || (change.base === null && gone)) {
       if (!current || change.version > current.version) return { kind: "as-is", change };
       return { kind: "restamped", change: this.stamped(change, change.record, current) };
     }
-    const versions = change.base === null ? [change.version] : [change.version, change.base as string];
-    const logged = (await this.changes
-      .all()
-      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), inList("version", versions)))
-      .list()) as unknown as ChangeRow[];
-    const known = logged.find((row) => row.version === change.version);
-    if (known) return { kind: "known", change: toChange(known) };
     const missed = `${change.model} ${JSON.stringify(change.uuid)} changed since version ${JSON.stringify(change.base)}`;
     if (!this.merge || !current) return { kind: "refused", message: `${missed}; push again from ${JSON.stringify(current?.version ?? null)}.` };
     let base: JsonObject | null = null;

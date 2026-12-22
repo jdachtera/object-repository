@@ -47,7 +47,7 @@ import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 const OUTBOX_MODEL = "_outbox";
 /** Reserved model of the bases in based mode: per record, the server version the local copy was made from. */
 const BASE_MODEL = "_sync_base";
-/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `BASE_KEYS`, `KEPT`, `ASIDE`). */
+/** Reserved model of what this replica remembers of its syncing between sessions (`PULLED`, `BASE_KEYS`, `KEPT`, `ASIDE`, `SENT`). */
 const STATE_MODEL = "_sync_state";
 
 /** The state row holding the cursor of the last pull that went to its end (`SyncPullOptions.holds`). */
@@ -58,6 +58,8 @@ const BASE_KEYS = "base-keys";
 const KEPT = "kept:";
 /** Leads the state row of a change that waits, as a unique index here refuses it (`Aside`). */
 const ASIDE = "aside:";
+/** Leads the state row naming records made here that a push carried, stored before it goes: the server may have them. */
+const SENT = "sent:";
 
 /**
  * What the server has of a record and this replica can't store: another record here holds its value of a unique
@@ -329,6 +331,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly asideChanged = new Set<string>();
   /** While those that wait are tried again. */
   private retrying = false;
+  /**
+   * The versions of records made here that a push carried, each with its row (`SENT`). One still in the outbox got no
+   * answer: the server may have it, and what others have done to that record since.
+   */
+  private readonly sent = new Map<string, string>();
+  /** Those among them whose first push is being answered: what the answer doesn't take, the server hasn't got. */
+  private answered: ReadonlySet<string> = new Set();
   /** What the `write` under way is to store. */
   private queue: Queued[] = [];
   /** Whether the bases are known to be under the keys used now (`BASE_KEYS`). */
@@ -927,6 +936,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.pulledTo === undefined) {
       const state = await this.readLocal(STATE_MODEL, all(), ctx);
       this.readAside(state);
+      for (const { uuid, versions } of state) if (String(uuid).startsWith(SENT)) for (const version of versions as string[]) this.sent.set(version, String(uuid));
       this.pulledTo = String(state.find(({ uuid }) => uuid === PULLED)?.cursor ?? "");
     }
     if (this.startOver) this.cursor = null;
@@ -1189,11 +1199,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * Push these changes in chunks a server takes, `settled` storing each answer before the next goes. One the
    * server finds too large is cut in half and goes again, and so do the later ones. A record too large by
    * itself is passed over and stays in the outbox: resolves the error to report once the others are through. A
-   * server that takes a push as a whole or not at all gets everything in one. `part`: these aren't all there is.
+   * server that takes a push as a whole or not at all gets everything in one. `isNew`: whether the record was made here
+   * and the server isn't known to have it. `part`: these aren't all there is.
    */
   private async send(
     changes: readonly SyncChange[],
     ctx: Context,
+    isNew: (change: SyncChange) => boolean,
     settled: (chunk: readonly SyncChange[], answer: SyncPushResult) => Promise<void>,
     part = false
   ): Promise<Error | null> {
@@ -1210,10 +1222,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         chunk.push(change);
         size += more;
       }
+      const noted = await this.noteSent(chunk.filter(isNew), ctx);
       let answer: SyncPushResult;
       try {
         answer = await (part || chunk.length < changes.length ? this.remote.push(chunk, ctx, { part: true }) : this.remote.push(chunk, ctx));
       } catch (error) {
+        if (noted.size && (isAtomic(error) || isTooLarge(error))) await this.dropSent(noted, ctx); // answered: it has none of them
         if (isAtomic(error) && !part && !whole) {
           whole = true;
           continue;
@@ -1238,7 +1252,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         at += 1;
         continue;
       }
-      await settled(chunk, answer);
+      this.answered = noted;
+      try {
+        await settled(chunk, answer);
+      } finally {
+        this.answered = new Set();
+      }
       at += chunk.length;
     }
     if (!refusal) return null;
@@ -1248,28 +1267,99 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /**
+   * Note these as sent (`SENT`), before they are: neither a lost answer nor the end of the process leaves a record
+   * the server may have to pass for one it can't. Those not noted before are returned.
+   */
+  private async noteSent(changes: readonly SyncChange[], ctx: Context): Promise<Set<string>> {
+    const first = new Set(changes.map((change) => change.version).filter((version) => !this.sent.has(version)));
+    if (!first.size) return first;
+    const row = SENT + generateUuid();
+    await this.exclusive(() => this.write(() => this.put(STATE_MODEL, { uuid: row, versions: [...first] }, ctx), ctx));
+    for (const version of first) this.sent.set(version, row);
+    return first;
+  }
+
+  /** Forget what was noted of changes that aren't in the outbox any more: they were answered. */
+  private async forgetSent(unsent: Unsent, ctx: Context): Promise<void> {
+    if (!this.sent.size) return;
+    const queued = new Set([...unsent.values()].flat().map((entry) => entry.change.version));
+    await this.dropSent([...this.sent.keys()].filter((version) => !queued.has(version)), ctx);
+  }
+
+  private async dropSent(versions: Iterable<string>, ctx: Context): Promise<void> {
+    const rows = new Set<string>();
+    for (const version of versions) {
+      rows.add(this.sent.get(version)!);
+      this.sent.delete(version);
+    }
+    for (const row of this.sent.values()) rows.delete(row);
+    if (rows.size) await this.exclusive(() => this.write(() => rows.forEach((row) => this.drop(STATE_MODEL, row, ctx)), ctx));
+  }
+
+  /** Whether the server may have this change, or one the record's later ones were made from: a push of it wasn't answered. */
+  private inDoubt = (change: SyncChange): boolean => this.sent.has(change.version) && !this.answered.has(change.version);
+
+  /**
+   * The latest change of a record that was made here (`create()`) and that no push has carried to the server: a
+   * removal from there is of an earlier record of its uuid, and says nothing about this one.
+   */
+  private unknownThere(entries: readonly OutboxEntry[] | undefined): SyncChange | undefined {
+    const inOrder = [...(entries ?? [])].sort((a, b) => (a.change.version < b.change.version ? -1 : 1));
+    const made = inOrder.map((entry) => entry.insert !== undefined).lastIndexOf(true);
+    const since = made < 0 ? [] : inOrder.slice(made).map((entry) => entry.change);
+    const latest = since[since.length - 1];
+    return latest?.kind === "saved" && !since.some(this.inDoubt) ? latest : undefined;
+  }
+
+  /**
    * Based mode: one change per record (its latest), each naming its base. Taken: the base moves to it.
    * Merged or restamped: the server's record replaces the local one. Refused as stale: the local copy
    * stays, held, with the server's version as its base, and `onConflict` hears of it. A record edited again
    * while the push was under way keeps that edit, to be pushed next from what it was made from.
    */
   private async pushBased(ctx: Context, heard: Array<Promise<void>>): Promise<void> {
-    const entriesOf = await this.unsent(ctx);
-    const latest = await this.latestQueued(entriesOf, ctx);
-    const bases = await this.bases(latest.map(keyOfChange), ctx);
-    const changes = latest.map((change): SyncChange => {
-      const base = bases.get(keyOfChange(change));
-      return { ...change, base: base?.version ?? null, ...(base?.record !== undefined ? { baseRecord: base.record } : {}) };
-    });
+    let entriesOf = await this.unsent(ctx);
+    let latest = await this.latestQueued(entriesOf, ctx);
+    let bases = await this.bases(latest.map(keyOfChange), ctx);
     const left: Unsent = new Map(entriesOf);
-    const tooLarge = await this.send(changes, ctx, async (chunk, answer) => {
-      for (const change of chunk) left.delete(keyOfChange(change));
-      const stale = await this.exclusive(() => this.settleBased(chunk, answer, entriesOf, ctx));
-      for (const { change, rejection } of stale) {
-        const key = keyOfChange(change);
-        heard.push((await this.openConflict(change, rejection, entriesOf.get(key)!, bases.get(key), ctx)).hook);
-      }
+    const push = (changes: readonly SyncChange[], part: boolean): Promise<Error | null> => {
+      const based = changes.map((change): SyncChange => {
+        const base = bases.get(keyOfChange(change));
+        return { ...change, base: base?.version ?? null, ...(base?.record !== undefined ? { baseRecord: base.record } : {}) };
+      });
+      return this.send(based, ctx, (change) => change.base === null, async (chunk, answer) => {
+        for (const change of chunk) left.delete(keyOfChange(change));
+        const stale = await this.exclusive(() => this.settleBased(chunk, answer, entriesOf, ctx));
+        for (const { change, rejection } of stale) {
+          const key = keyOfChange(change);
+          heard.push((await this.openConflict(change, rejection, entriesOf.get(key)!, bases.get(key), ctx)).hook);
+        }
+      }, part);
+    };
+    // A record made here whose push got no answer, and that was edited since: the server is asked for the change it may
+    // have first. Were it only told of the edit, which has no base, it would take it for a new record, though
+    // another device had removed this one meanwhile.
+    const asked = latest.flatMap((change) => {
+      const entries = entriesOf.get(keyOfChange(change))!;
+      const sent = (bases.get(keyOfChange(change))?.version ?? null) === null && entries.find((entry) => entry.change !== change && this.inDoubt(entry.change));
+      return sent ? [{ change, sent }] : [];
     });
+    if (asked.length) {
+      entriesOf = new Map(asked.map(({ change, sent }) => [keyOfChange(change), entriesOf.get(keyOfChange(change))!.filter((entry) => entry.change.version <= sent.change.version)]));
+      for (const { change } of asked) this.edited.set(keyOfChange(change), change.version);
+      try {
+        await push(asked.map(({ sent }) => sent.change), true);
+      } catch (error) {
+        if (!isAtomic(error)) throw error;
+      }
+      entriesOf = await this.unsent(ctx);
+      latest = await this.latestQueued(entriesOf, ctx);
+      bases = await this.bases(latest.map(keyOfChange), ctx);
+    }
+    left.clear();
+    for (const [key, entries] of entriesOf) left.set(key, entries);
+    await this.forgetSent(entriesOf, ctx);
+    const tooLarge = await push(latest, false);
     // Passed over for an edit that was discarded since, or still ahead of what the push was answered.
     await this.exclusive(() => this.takeTheirs([...this.deferred.values()], left, ctx));
     if (tooLarge) throw tooLarge;
@@ -1401,6 +1491,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /** Plain and field-level mode: push the latest queued change of each record. */
   private async push(ctx: Context): Promise<void> {
     let entriesOf = await this.unsent(ctx);
+    await this.forgetSent(entriesOf, ctx);
     let tooLarge: Error | null = null;
     for (let first = true; entriesOf.size; first = false) {
       // An edit the server refuses doesn't stand for the ones before it: those then go on their own. Not where a push
@@ -1435,7 +1526,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       let atomic = !first && (this.remote.atomic?.(ctx) ?? false);
       if (!atomic) {
         try {
-          const failed = await this.send(await this.latestQueued(sending, ctx), ctx, settle, !first);
+          const isNew = (change: SyncChange) => sending.get(keyOfChange(change))!.some((entry) => entry.insert);
+          const failed = await this.send(await this.latestQueued(sending, ctx), ctx, isNew, settle, !first);
           tooLarge ??= failed;
         } catch (error) {
           if (first || !isAtomic(error)) throw error;
@@ -1522,7 +1614,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const local = rows.get(key);
 
     if (this.takenAside(incoming)) return false;
-    const next = applyChange(local, incoming, this.fieldLevel, this.conflict);
+    let next = applyChange(local, incoming, this.fieldLevel, this.conflict);
+    const own = incoming.kind === "removed" ? this.unknownThere(entries) : undefined;
+    // Field by field, an edit since would else bring back what that record had, among what this one has.
+    if (own && next === undefined && this.fieldLevel && (own.fieldVersions?.[TOMBSTONE_FIELD] ?? "") < incoming.version) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
       if (this.retrying) {
         this.setAside(key, null); // what is here has overtaken it
@@ -1533,8 +1628,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     }
     this.replace(model, uuid, next, rows, ctx, incoming);
 
-    const own = entries?.some((entry) => entry.insert) ? latestOf(entries) : undefined;
-    if (next && incoming.kind === "removed" && own?.kind === "saved") {
+    if (next && own) {
       // The removal of an earlier record of this uuid, unknown when the one here was created: that one stays.
       const record = Object.fromEntries(Object.entries(own.record!).filter(([name]) => !RESERVED.has(name)));
       this.apply({ kind: "save", model, record: this.withDerived(model, record), ctx }, rows, true);
