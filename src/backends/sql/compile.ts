@@ -99,7 +99,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "and":
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
-      if (node.type === "and" && d.name !== "sqlite" && canFail(node)) return guarded(node, d, columns);
+      if (node.type === "and" && mayFail(node, d)) return guarded(node, d, columns);
       const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
       const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
@@ -211,7 +211,7 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
 }
 
 /** Whether a condition computes a number, which Postgres and MySQL refuse, with the whole statement, where it is out of range. */
-export function canFail(node: unknown): boolean {
+function canFail(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(canFail);
   if (typeof node !== "object" || node === null) return false;
   const { type, fn } = node as { type?: unknown; fn?: unknown };
@@ -257,14 +257,31 @@ function hasHugeLiteral(node: unknown): boolean {
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
+ *
+ * A condition that can fail is left out with it: the database would compute it on rows the uncompilable one
+ * leaves out, an access policy's read filter say, and its failure tell of them (see `guarded`).
  */
 export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
-  if (node.type !== "and" && node.type !== "or") return compileWhere(node, d, columns) && node;
+  if (node.type === "and") {
+    const left = new Set(leftToMemory(node, d, columns));
+    const kept = conjuncts(node).flatMap((part) => (left.has(part) ? (mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? [])) : part));
+    return kept.length ? { type: "and", expressions: kept } : null;
+  }
+  if (node.type !== "or") return compileWhere(node, d, columns) && node;
   const parts = node.expressions.map((e) => supersetOf(e, d, columns));
-  const kept = parts.filter((part): part is ExpressionNode => part !== null);
-  if (kept.length === 0 || (node.type === "or" && kept.length < parts.length)) return null;
-  return { type: node.type, expressions: kept };
+  if (!parts.length || parts.some((part) => part === null)) return null;
+  return { type: "or", expressions: parts as ExpressionNode[] };
 }
+
+/** The conditions of `node` that rows read by `supersetOf(node)` have yet to be held to. */
+export function leftToMemory(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode[] {
+  const parts = conjuncts(node);
+  const whole = new Set(parts.filter((part) => compileWhere(part, d, columns)));
+  return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
+}
+
+/** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
+export const mayFail = (node: ExpressionNode, d: SqlDialect): boolean => d.name !== "sqlite" && canFail(node);
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
 function isJsonScalar(value: JsonValue): value is string | number | boolean {

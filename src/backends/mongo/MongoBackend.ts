@@ -49,6 +49,7 @@ import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameB
 import { IndexConflictError, MigrationNotSupportedError } from "../../migrations/errors.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
+import { hasNode } from "../../expressions/names.ts";
 import { getPath } from "../../expressions/path.ts";
 import { nullability } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -716,8 +717,8 @@ export class MongoBackend
 
   /**
    * `where` as the filter Mongo runs (from `pushed`, the part of it Mongo can compute) and what it leaves to
-   * memory: the conditions of an `and` Mongo can't compute (`NotPushable`) become the `residual`, and the rest
-   * still narrows the read.
+   * memory: the conditions of an `and` Mongo can't compute (`NotPushable`) become the `residual`, with the computed
+   * ones, and the rest still narrows the read.
    */
   private split(model: string, where: ExpressionNode): { filter: MongoFilter; pushed: ExpressionNode; residual: ExpressionNode | null } {
     try {
@@ -725,13 +726,14 @@ export class MongoBackend
     } catch (error) {
       if (!(error instanceof NotPushable)) throw error;
     }
-    const parts = conjuncts(where);
     const pushed: ExpressionNode[] = [];
     const rest: ExpressionNode[] = [];
-    for (const part of parts) {
+    for (const part of conjuncts(where)) {
       try {
         this.filter(model, part);
-        pushed.push(part);
+        // A computation fails the whole query over a value it can't take. Mongo would come to it on the documents that
+        // what is left to memory leaves out, an access policy's rule say, and the failure tell of them.
+        (hasNode(part, "expr") ? rest : pushed).push(part);
       } catch (error) {
         if (!(error instanceof NotPushable)) throw error;
         rest.push(part);

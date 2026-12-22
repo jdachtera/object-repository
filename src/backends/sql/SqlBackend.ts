@@ -57,7 +57,7 @@ import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type
 import { batches, lengthOf } from "../util/batches.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
-import { canFail, compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
+import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
   fieldTypeOfColumn,
@@ -1265,7 +1265,7 @@ export class SqlBackend
     const narrowed = cols ? supersetOf(plan.where, dialect, cols) : null;
     if (cols && order) {
       let read = 0;
-      const residual: ExpressionNode = { type: "and", expressions: conjuncts(plan.where).filter((node) => !compileWhere(node, dialect, cols)) };
+      const residual: ExpressionNode = { type: "and", expressions: leftToMemory(plan.where, dialect, cols) };
       const page = await scanPage(plan, narrowed ?? { type: "all" }, residual, async (part) => {
         const rows = await this.query(part, ctx);
         read += rows.length;
@@ -2148,7 +2148,7 @@ export class SqlBackend
 
   /** Whether a condition is one to compute only on the rows it is of (`meeting`), which takes their uuids twice. */
   private failsApart({ where }: Pick<RemovalGroup, "where">): boolean {
-    return this.dialect.name !== "sqlite" && canFail(where);
+    return mayFail(where, this.dialect);
   }
 
   /**

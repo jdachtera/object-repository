@@ -15,7 +15,7 @@ import { BackendAdapter } from "./BackendAdapter.js";
 import { RemoteBackend } from "./RemoteBackend.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { date, embedded, integer, text } from "../properties/factories.js";
-import { and, eq, gt, or } from "../expressions/index.js";
+import { and, endsWith, eq, gt, or, startsWith } from "../expressions/index.js";
 import { SYSTEM_CONTEXT, type Context, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.js";
@@ -147,6 +147,26 @@ describe("a guest is told nothing of a hidden field", () => {
       await send("queryUuids", query(ada)),
       byGroup(await send("aggregate", aggregate({ op: "count" }, byUser, large)))
     ];
+  });
+
+  // A rule the store can't test leaves what else there is to the store: it then goes by records the rule keeps out.
+  onEveryEngine(engines, "nor by one beside a rule that is judged in memory", async (store) => {
+    const replies: unknown[] = [];
+    for (const rule of [startsWith("team", "A", { caseInsensitive: true }), startsWith("team", "Á", { fold: true }), or(eq("team", "a"), endsWith("name", "%_"))]) {
+      const { send } = await serve(store, [], { ...policy, read: (_model, ctx) => (ctx.identity ? rule : null) });
+      const large = { type: "arith", op: "*", operands: [field("n"), lit(1e15)] };
+      for (const computed of [large, { type: "arith", op: "&", operands: [large, lit(1)] }]) {
+        const where = { type: "expr", left: computed, comparator: ">=", right: lit(0) };
+        replies.push(
+          await send("count", query(where)),
+          await send("queryUuids", query({ type: "and", expressions: [compare("name", "Ada"), where] })),
+          await send("query", { plan: { ...query(where).plan, paging: { start: 0, end: 10 }, project: undefined } }),
+          byGroup(await send("aggregate", aggregate({ op: "count" }, byUser, where)))
+        );
+      }
+    }
+    expect(replies.slice(0, 2)).toEqual([2, ["u1"]]);
+    return replies;
   });
 
   // The value of a statement's every place is bound by its position: one too many before them, and the rule's own
