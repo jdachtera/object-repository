@@ -50,8 +50,9 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
 - **Errors:** every library error extends `ObjectRepositoryError` and has a `code`. Match on the code or
   the class, not the message: errors rebuilt by `RemoteBackend` no longer start with
   `VALIDATION_FAILED:` / `FORBIDDEN:`, and a `PolicyBackend` refusal arrives as `FORBIDDEN`.
-- **`define()` refuses reserved property names**, case-insensitively: `uuid`, `_extra`, `_id`, `__ttl`,
-  `_version`, `_deleted`, `_fieldVersions`, and names containing `.` or starting with `$`.
+- **`define()` refuses reserved property names**, case-insensitively: `uuid`, `_extra`, `_id`,
+  `_version`, `_deleted`, `_fieldVersions`, every name starting with `__` (the library's own fields), and
+  names containing `.` or starting with `$`.
 
 ## Behaviour changes
 

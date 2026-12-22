@@ -227,7 +227,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       }
     }
     for (const field of this.derived.get(model) ?? []) {
-      if (field.sources.some((source) => hidden.has(source.split(".")[0]!))) hidden.add(field.name);
+      if (hidden.has(field.source.split(".")[0]!)) hidden.add(field.name);
     }
     hidden.delete("uuid");
     return hidden;

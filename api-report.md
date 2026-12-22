@@ -936,7 +936,7 @@ const dayOfMonth: (operand: ValueInput, timezone?: string | undefined) => ValueE
 const dayOfWeek: (operand: ValueInput, timezone?: string | undefined) => ValueExpr
 function decimal(options: DecimalOptions) => ScalarProperty<Decimal, string>
 function defineFactory<P extends PropertyMap>(repository: Repository<P>, options?: FactoryOptions<InferModel<P>>) => Factory<InferModel<P>>
-function derivedFieldName(index: Pick<IndexSpec, "name" | "text" | "portable" | "vector">) => string | null
+function derivedFieldNames(index: PortableIndex) => string[]
 const div: (a: ValueInput, b: ValueInput) => ValueExpr
 function embedded<S extends StandardSchemaV1>(schema: S, options?: Omit<EmbeddedOptions<InferOutput<S>>, "schema"> | undefined) => ScalarProperty<InferOutput<S>, JsonValue>
 function embedded<T = JsonObject>(options?: EmbeddedOptions<T> | undefined) => ScalarProperty<T, JsonValue>
@@ -3223,7 +3223,7 @@ const dayOfMonth: (operand: ValueInput, timezone?: string | undefined) => ValueE
 const dayOfWeek: (operand: ValueInput, timezone?: string | undefined) => ValueExpr
 function decimal(options: DecimalOptions) => ScalarProperty<Decimal, string>
 function defineFactory<P extends PropertyMap>(repository: Repository<P>, options?: FactoryOptions<InferModel<P>>) => Factory<InferModel<P>>
-function derivedFieldName(index: Pick<IndexSpec, "name" | "text" | "portable" | "vector">) => string | null
+function derivedFieldNames(index: PortableIndex) => string[]
 const div: (a: ValueInput, b: ValueInput) => ValueExpr
 function embedded<S extends StandardSchemaV1>(schema: S, options?: Omit<EmbeddedOptions<InferOutput<S>>, "schema"> | undefined) => ScalarProperty<InferOutput<S>, JsonValue>
 function embedded<T = JsonObject>(options?: EmbeddedOptions<T> | undefined) => ScalarProperty<T, JsonValue>

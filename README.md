@@ -97,7 +97,7 @@ orm.define({
 
 Values follow the same rules on every engine: `integer()` holds a safe integer, text can't contain
 U+0000, and computed writes are validated like literals. `define()` refuses reserved names (`uuid`,
-`_id`, `_extra`, …) and names containing `.` or starting with `$`.
+`_id`, `_extra`, …), names starting with `__` or `$`, and names containing `.`.
 
 Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `includeDeleted()`,
 `get(uuid, { includeDeleted: true })`, a relation's `includeDeleted: true`, `restore()`), `computed()` fields, and `defineFactory` / `sequence` for seed data.

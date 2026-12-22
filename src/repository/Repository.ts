@@ -1,7 +1,7 @@
 import type { Backend, InsertMode, PersistResult } from "../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isTextSearching, isUpserting, isVectorSearching, isWindowing } from "../core/Backend.ts";
 import type { IndexSpec, PatchOp } from "../core/Backend.ts";
-import { applyDerived, derivedFieldName, derivedFields, derivedTouched, deriveOps, type DerivedField } from "./derived.ts";
+import { applyDerived, compactName, derivedFields, derivedTouched, deriveOps, withDerivedDirty, type DerivedField } from "./derived.ts";
 import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
@@ -981,7 +981,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const reads = [
       ...Object.entries(ops).flatMap(([name, op]) => (op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name])),
       // (Not one an access policy hides: it computes what the index keeps of that itself.)
-      ...kept.flatMap((field) => field.sources.filter((source) => !hidden?.has(source.split(".")[0]!)))
+      ...kept.map((field) => field.source).filter((source) => !hidden?.has(source.split(".")[0]!))
     ];
     for (let attempt = 0; attempt < CHECKED_ATTEMPTS; attempt++) {
       const [row] = await this.backend.query(plan, this.ctx);
@@ -1327,7 +1327,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (error instanceof ValidationError) return null;
       throw error;
     }
-    // A portable index over several fields, not all of them set: what it keeps needs the whole record.
+    // What a portable index keeps of a field set inside an embedded value needs the whole record.
     const setOps = Object.fromEntries(Object.entries(encodedSet).map(([name, value]): [string, PatchOp] => [name, { kind: "set", value: value as JsonValue }]));
     const derivedOps = deriveOps(this.derived, setOps);
     for (const field of derivedTouched(this.derived, Object.keys(encodedSet))) {
@@ -1717,7 +1717,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       (await nearestRows(this.backend, this.ctx, this.modelName, effective.where, {
         field,
         // During a rename's window an older build writes only the old field: the copy can't be trusted.
-        compact: exact || !index || field !== property ? null : derivedFieldName(index),
+        compact: exact || !index?.vector?.portable || field !== property ? null : compactName(property),
         vector,
         metric,
         limit,
@@ -2999,7 +2999,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // nullable field read as absent and held as null hasn't changed.
       if (key !== "uuid" && !sameValue(baseline[key] ?? null, record[key] ?? null)) dirty.push(key);
     }
-    return dirtyHint(dirty);
+    return dirtyHint(withDerivedDirty(this.derived, dirty));
   }
 
   /**

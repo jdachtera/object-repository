@@ -1,6 +1,6 @@
 import { Sequence, type SequenceOptions } from "./sequence.ts";
 import type { Backend, IndexSpec, IndexField, FieldSpec } from "../core/Backend.ts";
-import { DERIVED_PREFIXES, withDerivedFields } from "./derived.ts";
+import { isDerivedName, LIBRARY_PREFIX, withDerivedFields } from "./derived.ts";
 import type { VectorMetric } from "../core/vector.ts";
 import { isJournalSource, isProvisionWarning, isRawQueryable, isSchemaAware, isTransactional, migrationTarget } from "../core/Backend.ts";
 import { runMigrations, rollbackMigrations, type RunnerOptions } from "../migrations/run.ts";
@@ -988,8 +988,8 @@ function assertNoReservedNames(model: string, properties: PropertyMap): void {
         ? `a "." in a property name reads as a path into a subdocument`
         : name.startsWith("$")
           ? `a property name can't start with "$" (Mongo reads it as an operator)`
-          : DERIVED_PREFIXES.some((prefix) => name.toLowerCase().startsWith(prefix))
-            ? `names starting with ${DERIVED_PREFIXES.join(" or ")} are reserved for the fields a portable index keeps`
+          : isDerivedName(name)
+            ? `names starting with "${LIBRARY_PREFIX}" are reserved for the fields the library keeps on a record, such as a portable index's`
             : null;
     if (why) throw new Error(`"${model}.${name}": ${why}. Declare the field under another name.`);
   }

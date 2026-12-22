@@ -27,7 +27,7 @@ import { ValidationError } from "../properties/schema.ts";
 import { PolicyError, namedPaths } from "../backends/decorators/PolicyBackend.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { PropertyMap } from "../properties/infer.ts";
-import { isDerivedName as isDerived, derivedTouched, type DerivedField } from "../repository/derived.ts";
+import { isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
 import { isFieldName, validateWireRecord, type ModelLookup } from "./validateWrite.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
@@ -367,7 +367,7 @@ export class BackendAdapter implements TransportAdapter {
     const reads = Object.entries(ops).flatMap(([name, op]) =>
       op.kind === "set" || op.kind === "unset" ? [] : op.kind === "setExpr" ? namedPaths(op.value) : [name]
     );
-    reads.push(...derived.flatMap((field) => field.sources.filter((source) => !hidden?.has(source.split(".")[0]!))));
+    reads.push(...derived.map((field) => field.source));
     const filter = parse(where);
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
@@ -479,10 +479,10 @@ export class BackendAdapter implements TransportAdapter {
     const sent = change.record as Record<string, unknown>;
     const filled = Object.keys(record).filter((name) => !(name in sent));
     const declared = this.lookup(change.model) ?? {};
-    // What a portable index keeps is written with every save: the client may not know to list it.
-    const kept = new Set(derived.map((field) => field.name));
-    const dirty = [...new Set([...change.dirty, ...filled, ...kept])].filter((name) => kept.has(name) || Object.prototype.hasOwnProperty.call(declared, name) || (name !== "uuid" && isFieldName(name)));
-    return { ...change, record, dirty };
+    const dirty = [...new Set([...change.dirty, ...filled])].filter((name) => Object.prototype.hasOwnProperty.call(declared, name) || (name !== "uuid" && isFieldName(name)));
+    // What a portable index keeps is written with its source, and only then (`withDerivedDirty`): the client
+    // may not know to list it, or may hold an outdated record.
+    return { ...change, record, dirty: withDerivedDirty(derived, dirty) };
   }
 
   /**

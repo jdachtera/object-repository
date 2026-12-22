@@ -7,8 +7,8 @@ Every entry was reproduced by a second, independent probe on the engines it name
 | --- | --- | --- |
 | critical | 2 | 0 |
 | high | 8 | 1 |
-| medium | 16 | 6 |
-| low | 12 | 6 |
+| medium | 15 | 6 |
+| low | 12 | 5 |
 
 critical: data loss, wrong results without a warning, or a read-rule leak. high: a documented feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
@@ -105,14 +105,6 @@ Policy as documented: `write: (model, record, ctx) => record.tenant === ctx.iden
 **Fix:** Add `SET LOCAL enable_seqscan = off` to the approximate transaction; the exact fallback for too few hits stays. Add a test that EXPLAINs limit 100 or 200. Effort S.
 
 ## Medium
-
-### Index names that are otherwise legal break the model once `portable` is set; on IndexedDB they break the whole database
-
-`search-derived-field-name` (also `writes-7`), bug. src/repository/derived.ts:29-31 (derivedFieldName); src/backends/indexeddb/IndexedDBBackend.ts:697 (createIndex); RepositoryManager.indexSpecs has no check
-
-physicalIndexName folds a developer-supplied name such as `songId-userId` to a valid identifier, so kebab-case index names work today. The precomputed field is `__words_` or `__vec_` plus the raw name, with no folding, length limit or check at define(). With { name: 'content-text', fields: ['title'], text: true } everything works. Adding portable: true makes every read and write of the model fail on SQLite, Postgres and MySQL. On IndexedDB the version upgrade aborts, and other models in the same database, which worked before, then fail too, with an opaque AbortError. Memory and Mongo accept the name, so tests against the reference pass. Further cases: MySQL refuses index names over about 57 characters, including the default name over seven text fields. Postgres truncates two long names to the same column. Names that differ only in case collide on MySQL and SQLite.
-
-**Fix:** In derivedFieldName, fold characters outside [A-Za-z0-9_] and shorten with the hash physicalIndexName already uses (names that are valid today stay unchanged). In indexSpecs, refuse two portable indexes whose derived names are equal ignoring case. S
 
 ### All-zero vectors can fill the compact search's candidate list, so it returns few or no hits although many records match
 
@@ -389,14 +381,6 @@ Editing only the title of a record with a 1,536-dimension vector pushes 19 kB ea
 With 100,000 chunks and the question's own document excluded, HNSW found 78% of the true top 10 over six questions. `candidates: 1000` is accepted and gives the same result. The only lever left is a larger `limit`, which then triggers the full scan described in gaps-pg-hnsw-skipped-for-larger-limits. The compact path does respond to `candidates`: 0.925 to 1.000 in a comparable test.
 
 **Fix:** Pass `candidates` through VectorSearch and use min(1000, max(100, 4 × limit, candidates)) as ef_search. Say in the table what it means on each path. Effort S.
-
-### Only `__vec_` and `__words_` are reserved, so the planned cluster numbers would take a name applications may already use
-
-`gaps-reserve-derived-names`, gap. src/repository/derived.ts:27; src/repository/RepositoryManager.ts:974-992
-
-An application on 3.0.0 defines a property named `__cluster_x` or `__ivf`. The next kind of precomputed field needs a new prefix, and refusing that prefix in a 3.x minor would break the application at define().
-
-**Fix:** Refuse every property name that starts with `__` from 3.0.0 on, and add it to the reserved names in README and UPGRADING. Effort S, before 3.0.0.
 
 ### README and MIGRATIONS.md call migrations experimental, while STABILITY.md puts them under semver
 

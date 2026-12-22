@@ -7,6 +7,7 @@
  * differ between engines: column types, identifier quoting, placeholder style, and the
  * table / index / upsert / paging DDL.
  */
+import { fnv1a } from "../../core/hash.ts";
 import type { VectorMetric } from "../../core/vector.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
@@ -715,16 +716,6 @@ export const mysqlDialect: SqlDialect = {
 export function physicalIndexName(model: string, name: string, limit = 63): string {
   const full = `${model}_${name}`.replace(/[^A-Za-z0-9_]/g, "_");
   return full.length <= limit ? full : `${full.slice(0, limit - 9)}_${fnv1a(full)}`;
-}
-
-/** 32-bit FNV-1a, as 8 hex digits. */
-function fnv1a(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */

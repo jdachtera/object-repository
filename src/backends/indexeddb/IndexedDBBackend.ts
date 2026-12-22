@@ -1,4 +1,4 @@
-import { derivedFieldName, WORDS_RECORDED } from "../../repository/derived.ts";
+import { derivedFieldNames, WORDS_RECORDED } from "../../repository/derived.ts";
 import type {
   Backend,
   LeasingBackend,
@@ -89,6 +89,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   private db: IDBDatabase | null = null;
   /** Indexes a migration dropped (`model\0name`): deleted at the next upgrade, never re-created. */
   private readonly droppedIndexes = new Set<string>();
+  /** Models a `dropIndex` ran on: their word-list indexes that no declared index asks for are deleted too. */
+  private readonly staleWords = new Set<string>();
   /**
    * Unique indexes an upgrade failed to build (`model\0name\0signature`) — most often because the data
    * already holds duplicates. Demanding them again would re-run the same failing upgrade on every
@@ -162,20 +164,25 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
 
   /**
    * The records a `portable` text search has to look at (`QueryCollection.search`: no word list yet, or every
-   * word of the query in it), through the multi-entry index over the lists. An index holds no entry for a
-   * record without a list, so it answers only once every record has one, which counting tells: each list
-   * holds `WORDS_RECORDED`. `null` for any other filter, or before then.
+   * word of the query in one of its lists), through the multi-entry indexes over the lists. An index holds no
+   * entry for a record without a list, so they answer only once every record has all of them, which counting
+   * tells: each list holds `WORDS_RECORDED`. `null` for any other filter, or before then.
    */
   private async byWord(store: IDBObjectStore, where: ExpressionNode): Promise<JsonObject[] | null> {
     const search = wordSearch(where);
-    if (!search || !store.indexNames.contains(search.field) || !store.index(search.field).multiEntry) return null;
-    const index = store.index(search.field);
-    const [all, listed, ...counts] = await Promise.all(
-      [store.count(), index.count(this.keyRange.only(WORDS_RECORDED)), ...search.words.map((word) => index.count(this.keyRange.only(word)))].map((request) => requestResult<number>(request))
-    );
-    if (all !== listed) return null;
+    if (!search?.fields.every((field) => store.indexNames.contains(field) && store.index(field).multiEntry)) return null;
+    const lists = search.fields.map((field) => store.index(field));
+    const count = (list: IDBIndex, word: string) => requestResult<number>(list.count(this.keyRange.only(word)));
+    const total = async (word: string) => (await Promise.all(lists.map((list) => count(list, word)))).reduce((sum, n) => sum + n, 0);
+    const [all, listed, ...counts] = await Promise.all([
+      requestResult<number>(store.count()),
+      Promise.all(lists.map((list) => count(list, WORDS_RECORDED))),
+      ...search.words.map(total)
+    ] as [Promise<number>, Promise<number[]>, ...Array<Promise<number>>]);
+    if (listed.some((records) => records !== all)) return null;
     const rarest = search.words[counts.indexOf(Math.min(...counts))]!;
-    return requestResult<JsonObject[]>(index.getAll(this.keyRange.only(rarest)));
+    const holding = await Promise.all(lists.map((list) => requestResult<JsonObject[]>(list.getAll(this.keyRange.only(rarest)))));
+    return [...new Map(holding.flat().map((record) => [record.uuid, record])).values()];
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -461,7 +468,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     if (op.kind !== "dropIndex") return null;
     this.models.set(op.model, (this.models.get(op.model) ?? []).filter((index) => index.name !== op.index));
     this.droppedIndexes.add(`${op.model}\0${op.index}`);
-    this.droppedIndexes.add(`${op.model}\0${derivedFieldName({ name: op.index, text: true, portable: true })}`);
+    this.staleWords.add(op.model); // the ones no index left asks for go with it
     await this.ensureOpen(op.model);
     return { rows: 0 };
   }
@@ -691,7 +698,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           const created = !db.objectStoreNames.contains(model);
           const store = created ? db.createObjectStore(model, { keyPath: "uuid" }) : tx!.objectStore(model);
           for (const name of nameList(store.indexNames)) {
-            if (this.droppedIndexes.has(`${model}\0${name}`)) store.deleteIndex(name);
+            const unused = this.staleWords.has(model) && isWordList(name) && !wordIndexes(indexes).some((list) => list.name === name);
+            if (unused || this.droppedIndexes.has(`${model}\0${name}`)) store.deleteIndex(name);
           }
           for (const { name } of wordIndexes(indexes)) {
             if (!store.indexNames.contains(name)) store.createIndex(name, name, { multiEntry: true });
@@ -981,15 +989,20 @@ function nativeUnique(index: IndexSpec): boolean {
   return !!index.unique && uniqueScope(index) === undefined && !index.fields.some((field) => field.caseInsensitive);
 }
 
-/** The multi-entry indexes over the word lists of `portable` text indexes, each named as its field. */
+/** The multi-entry indexes over the word lists of `portable` text indexes, each named as its list. */
 function wordIndexes(indexes: readonly IndexSpec[]): Array<{ name: string }> {
-  return indexes.flatMap((index) => (index.text && index.portable ? [{ name: derivedFieldName(index)! }] : []));
+  return [...new Set(indexes.flatMap((index) => (index.text ? derivedFieldNames(index) : [])))].map((name) => ({ name }));
 }
+
+const isWordList = (name: string): boolean => name.startsWith("__words_");
 
 const WORD_SIGNATURE = "words";
 
-/** The word list and words an `or(isNull(list), contains(list, word)…)` among a filter's conjuncts asks for. */
-function wordSearch(node: ExpressionNode): { field: string; words: string[] } | null {
+/**
+ * The word lists and words that an `or(isNull(list)…, and(or(contains(list, word)…)…))` among a filter's
+ * conjuncts asks for: every word in one of the lists.
+ */
+function wordSearch(node: ExpressionNode): { fields: string[]; words: string[] } | null {
   if (node.type === "and") {
     for (const child of node.expressions) {
       const found = wordSearch(child);
@@ -997,15 +1010,19 @@ function wordSearch(node: ExpressionNode): { field: string; words: string[] } | 
     }
     return null;
   }
-  if (node.type !== "or" || node.expressions.length !== 2) return null;
-  const [missing, holds] = node.expressions as [ExpressionNode, ExpressionNode];
-  if (missing.type !== "isNull" || missing.negated) return null;
+  if (node.type !== "or" || node.expressions.length < 2) return null;
+  const missing = node.expressions.slice(0, -1);
+  const holds = node.expressions[node.expressions.length - 1]!;
+  const fields = missing.flatMap((child) => (child.type === "isNull" && !child.negated ? [child.property] : []));
+  if (fields.length !== missing.length || !fields.every(isWordList)) return null;
   const words: string[] = [];
   for (const child of holds.type === "and" ? holds.expressions : [holds]) {
-    if (child.type !== "contains" || child.property !== missing.property || typeof child.value !== "string") return null;
-    words.push(child.value);
+    const parts = child.type === "or" ? child.expressions : [child];
+    const word = parts[0]?.type === "contains" ? parts[0].value : undefined;
+    if (typeof word !== "string" || !parts.every((part) => part.type === "contains" && part.value === word && fields.includes(part.property))) return null;
+    words.push(word);
   }
-  return words.length ? { field: missing.property, words } : null;
+  return words.length ? { fields, words } : null;
 }
 
 /** What makes two index definitions the same index: the key path and uniqueness. */

@@ -6,8 +6,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
-import { derivedField, derivedFieldName } from "./derived.js";
-import { integer, text, vector } from "../properties/factories.js";
+import { derivedFieldNames, derivedFields, wordListName } from "./derived.js";
+import { embedded, integer, text, vector } from "../properties/factories.js";
 import { concat, eq, field, gte } from "../expressions/index.js";
 import { PolicyBackend, PolicyError } from "../backends/decorators/PolicyBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -21,7 +21,7 @@ import type { Backend, IndexSpec } from "../core/Backend.js";
 import type { Migration } from "../migrations/types.js";
 import { everything } from "../migrations/paging.js";
 import { runMigrations } from "../migrations/run.js";
-import { set } from "./patch.js";
+import { inc, set } from "./patch.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
@@ -60,8 +60,7 @@ const rows = (backend: Backend): Promise<JsonObject[]> =>
 /** Every stored record holds exactly what its index would keep of it. */
 async function expectInStep(backend: Backend): Promise<void> {
   for (const row of await rows(backend)) {
-    for (const spec of KEPT) {
-      const kept = derivedField(spec)!;
+    for (const kept of derivedFields(KEPT)) {
       expect([row.uuid, kept.name, row[kept.name] ?? null]).toEqual([row.uuid, kept.name, kept.compute(row)]);
     }
   }
@@ -116,12 +115,12 @@ describe("a portable text index", () => {
     const { docs } = await open(backend);
     const getAll = vi.spyOn(IDBIndex.prototype, "getAll");
     expect(await found(docs, "cream soup")).toEqual(["p1"]);
-    expect(getAll).toHaveBeenCalledTimes(1);
+    expect(getAll).toHaveBeenCalledTimes(2); // once per list
     // A record written without its words (an older build): found all the same, by reading them all.
     backend.save(MODEL, { uuid: "old", title: "cream soup" }, SYSTEM_CONTEXT);
     await backend.persist(SYSTEM_CONTEXT);
     expect(await found(docs, "cream soup")).toEqual(["old", "p1"]);
-    expect(getAll).toHaveBeenCalledTimes(1);
+    expect(getAll).toHaveBeenCalledTimes(2);
     getAll.mockRestore();
     backend.close();
   });
@@ -209,9 +208,9 @@ describe("a remote client", () => {
 
   it("can't store words of its own making", async () => {
     const { store, remote } = await serve([WORDS]);
-    remote.save(MODEL, { uuid: "x", title: "plain", __words_words: ["forged"], __vec_near: "////" }, SYSTEM_CONTEXT);
+    remote.save(MODEL, { uuid: "x", title: "plain", __words_title: ["forged"], __vec_embedding: "////" }, SYSTEM_CONTEXT);
     await remote.persist(SYSTEM_CONTEXT);
-    await remote.patchMany?.(MODEL, eq("uuid", "p1").serialize(), { title: { kind: "set", value: "t" }, __words_words: { kind: "set", value: ["forged"] } }, SYSTEM_CONTEXT);
+    await remote.patchMany?.(MODEL, eq("uuid", "p1").serialize(), { title: { kind: "set", value: "t" }, __words_title: { kind: "set", value: ["forged"] } }, SYSTEM_CONTEXT);
     await expectInStep(store);
   });
 
@@ -252,7 +251,7 @@ describe("replicas", () => {
       expect((await docs.all().nearest("embedding", [0, 1, 0], { limit: 1 }))[0]!.score).toBe(1);
       local.close();
     }
-    expect(getAll).toHaveBeenCalledTimes(2); // tombstones have a word list too, so the index still answers
+    expect(getAll).toHaveBeenCalledTimes(4); // tombstones have word lists too, so the index still answers
     getAll.mockRestore();
     const pushed = await server.pull(null, SYSTEM_CONTEXT);
     expect(JSON.stringify(pushed)).not.toMatch(/__words_|__vec_/);
@@ -349,8 +348,43 @@ describe("a migration adding a portable index", () => {
     const orm = new RepositoryManager({ backend });
     await orm.migrate([
       { name: "0001_create", up: (m) => m.createModel(MODEL, fields, KEPT) },
-      { name: "0002_drop", up: (m) => (m.dropIndex(MODEL, "words"), m.dropField(MODEL, derivedFieldName(KEPT[0]!)!)) }
+      { name: "0002_drop", up: (m) => { m.dropIndex(MODEL, "words"); for (const name of derivedFieldNames(KEPT[0]!)) m.dropField(MODEL, name); } }
     ]);
-    expect(Object.keys((await rows(backend))[0]!)).not.toContain("__words_words");
+    expect(Object.keys((await rows(backend))[0]!)).toEqual(expect.not.arrayContaining(["__words_title", "__words_body"]));
   });
+});
+
+onEveryEngine(engines, "two writers of different fields leave every copy as its field, whoever read what before", async (backend) => {
+  const { docs } = await open(backend);
+  const other = (await open(backend, undefined, false)).docs;
+  // Both hold p1 as it is; each then writes one of the index's fields, the second from an outdated record.
+  const [mine, theirs] = [(await docs.get("p1"))!, (await other.get("p1"))!];
+  Object.assign(theirs, { title: "omega", embedding: [-1, -1, 0] });
+  other.save(theirs);
+  await other.persist();
+  await docs.patch("p1", { year: 2030 });
+  Object.assign(mine, { body: "alpha" });
+  docs.save(mine);
+  await docs.persist();
+  await docs.patchWhere(eq("uuid", "p2"), { title: set("sourdough"), year: inc(1) });
+  await expectInStep(backend);
+  return [await found(other, "alpha"), await found(other, "sourdough"), await found(other, "bread")];
+});
+
+onEveryEngine(engines, "an index name no store takes as a column, and long or nested fields, keep a portable index working", async (backend) => {
+  const long = "a_very_long_property_name_that_leaves_no_room_for_a_prefix";
+  const notes = new RepositoryManager({ backend }).define({
+    name: "ps_names",
+    properties: { [long]: text(), [`${long}_too`]: text(), meta: embedded<{ note: string }>(), embedding: vector({ dimensions: 2 }) },
+    indexes: [
+      { name: "all-of-them", fields: [long, `${long}_too`, "meta.note"], text: true, portable: true },
+      { fields: ["embedding"], vector: { metric: "cosine", portable: "compact" } },
+      { fields: ["embedding"], vector: { metric: "dot", portable: "compact" } }
+    ]
+  } as never) as unknown as Docs;
+  notes.save(notes.createInstance({ uuid: "n1", [long]: "one", [`${long}_too`]: "two", meta: { note: "three" }, embedding: [1, 0] } as never));
+  await notes.persist();
+  const hits = async (word: string, field: string) => (await notes.all().search(word, { fields: [field], index: "all-of-them" })).length;
+  expect(new Set([long, `${long}_too`, "meta.note"].map(wordListName)).size).toBe(3);
+  return [await hits("one", long), await hits("two", `${long}_too`), await hits("three", "meta.note"), await hits("one", `${long}_too`), (await notes.all().nearest("embedding" as never, [1, 0], { metric: "dot" })).length];
 });

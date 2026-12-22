@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { seededRandom } from "../testing/random.testutil.js";
 import { RepositoryManager, type IndexDecl } from "./RepositoryManager.js";
-import { derivedFieldName } from "./derived.js";
+import { compactName } from "./derived.js";
 import { integer, text, vector } from "../properties/factories.js";
 import { unset } from "./patch.js";
 import { eq, gte } from "../expressions/index.js";
@@ -89,7 +89,7 @@ describe("nearest()", () => {
     const backend = new InMemoryBackend();
     const { chunks } = await setup(backend, [portable("cosine")]);
     const query = vectors(60)[41]!;
-    const field = derivedFieldName({ name: "by_cosine", vector: { metric: "cosine", dimensions: DIMENSIONS, portable: "compact" } })!;
+    const field = compactName("embedding");
     const [row] = await stored(backend, "c0041");
     delete row![field];
     backend.save("nv_chunks", row!, SYSTEM_CONTEXT);
@@ -148,8 +148,8 @@ describe("nearest()", () => {
     expect(await first(c)).toBe("c0005");
     const before = await stored(backend, "c0005");
     await chunks.patch("c0005", { embedding: unset() });
-    expect(before[0]).toHaveProperty("__vec_by_cosine");
-    expect((await stored(backend, "c0005"))[0]).not.toHaveProperty("__vec_by_cosine");
+    expect(before[0]).toHaveProperty("__vec_embedding");
+    expect((await stored(backend, "c0005"))[0]).not.toHaveProperty("__vec_embedding");
     for (const embedding of [a, b]) {
       const { uuid } = await chunks.upsert(eq("tenant", "upserted"), { set: { embedding } }); // inserts, then updates
       expect(await first(embedding)).toBe(uuid);

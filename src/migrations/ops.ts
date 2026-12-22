@@ -9,7 +9,7 @@ import { decimalSpec } from "../core/decimal.ts";
 import type { FieldSpec, IndexSpec } from "../core/Backend.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { derivedFieldName, withDerivedFields } from "../repository/derived.ts";
+import { derivedFieldNames, withDerivedFields } from "../repository/derived.ts";
 import { MigrationBlockedError } from "./errors.ts";
 import type { Migration, MigrationBlocker, MigrationBuilder, MigrationOp, PhasedOps, Phase, StoredType } from "./types.ts";
 
@@ -48,7 +48,7 @@ export class OpRecorder implements MigrationBuilder {
   }
   addIndex(model: string, index: IndexSpec): void {
     this.ops.push({ kind: "addIndex", model, index });
-    if (derivedFieldName(index)) this.ops.push({ kind: "fillIndex", model, index, phase: "expand" });
+    if (derivedFieldNames(index).length) this.ops.push({ kind: "fillIndex", model, index, phase: "expand" });
   }
   dropIndex(model: string, name: string): void {
     this.ops.push({ kind: "dropIndex", model, index: name });

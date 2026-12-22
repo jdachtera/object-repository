@@ -81,14 +81,16 @@ Paths 2 and 3 throw `ScanLimitError` (`SCAN_LIMIT`) past `maxScan`.
 
 ## `portable`: precomputed fields
 
-`portable` makes the repository store one extra field per index, computed on every write:
+`portable` makes the repository store one extra field for each field of the index, computed on every write:
 
 | Index | Field | Holds |
 | --- | --- | --- |
-| `vector: { portable: "compact" }` | `__vec_<index>` | one bit per dimension (its sign), base64: 256 characters for 1,536 dimensions |
-| `text: true, portable: true` | `__words_<index>` | the distinct words of the fields, folded (case and accents) |
+| `vector: { portable: "compact" }` | `__vec_<field>` | one bit per dimension (its sign), base64: 256 characters for 1,536 dimensions |
+| `text: true, portable: true` | `__words_<field>` | the distinct words of that field, folded (case and accents) |
 
-The field never appears on an instance. Property names starting with `__vec_` or `__words_` are refused.
+The field never appears on an instance. Property names starting with `__` are refused. Two indexes over one
+field share its copy. A path (`meta.note`) or a long name is folded and gets a hash, so that every engine
+takes it as a column: `derivedFieldNames(index)` gives the names.
 It is written on every engine, Postgres included: a replica synced to IndexedDB or a Postgres without
 pgvector can then use it. Leave `portable` out where only pgvector will ever search.
 
@@ -106,9 +108,9 @@ Thai) is not split, so leave `portable` out there.
 
 ### Writes
 
-Every path that writes a source field writes the copy with it: `save`, `patch`, `patchWhere`, `upsert`. A
-patch that computes the source in the store (`setExpr`), or sets only some of a text index's fields, needs
-the whole record, so it takes the checked read-and-compare path.
+Every path that writes a source field writes the copy with it, and only then: `save`, `patch`, `patchWhere`,
+`upsert`. A patch that computes the source in the store (`setExpr`), or writes inside it (`"meta.note"` as
+part of `meta`), needs the stored value, so it takes the checked read-and-compare path.
 
 A writer that doesn't know the index leaves the copy as it was: an older build during a rolling deploy, a
 client without the declaration, raw SQL. A stale compact copy can cost a hit, never give a wrong score. A
@@ -134,7 +136,8 @@ In a migration with a `schemaVersion`, the fill runs in the expand phase and aga
 once older builds are gone, to correct what they left stale. Until the first has reached a record, it is
 compared in full (vectors) or read and checked (text). On IndexedDB each device runs its own migration.
 
-To remove a portable index: `dropIndex`, then `dropField(model, derivedFieldName(index))`.
+To remove a portable index: `dropIndex`, then `dropField(model, name)` for each of `derivedFieldNames(index)`
+that no other index of the model keeps.
 
 Creating embeddings is not a migration: it calls a paid, rate-limited service. Use a background job:
 `chunks.all().filter(isNull("embedding"))`, in batches.

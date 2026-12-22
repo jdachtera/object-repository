@@ -173,14 +173,14 @@ export interface IndexSpec {
   /** A text index's language: Postgres's text search configuration, Mongo's `default_language`. Default: none (no stemming, no stop words). */
   language?: string;
   /**
-   * On a `text` index: the repository also stores the distinct words of the fields with every record
-   * (`__words_<name>`), which `search(query, { index })` reads through where the engine has no text search
+   * On a `text` index: the repository also stores the distinct words of each field with every record
+   * (`__words_<field>`), which `search(query, { index })` reads through where the engine has no text search
    * of its own (docs/VECTOR_SEARCH.md).
    */
   portable?: boolean;
   /**
    * A vector index over the one `vector()` field: HNSW on Postgres with pgvector. `portable: "compact"` also
-   * stores one bit per dimension with every record (`__vec_<name>`), which `nearest` ranks by where the
+   * stores one bit per dimension with every record (`__vec_<field>`), which `nearest` ranks by where the
    * engine has no vector search of its own. Other engines build nothing for it.
    */
   vector?: { metric: VectorMetric; dimensions: number; portable?: "compact" };

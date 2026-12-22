@@ -26,7 +26,7 @@ import { MigrationNotSupportedError, SchemaUnknownError } from "./errors.ts";
 import { everything, pageByUuid } from "./paging.ts";
 import { cloneValue, coerce, fitsStored } from "./coerce.ts";
 import { ObjectRepositoryError } from "../core/errors.ts";
-import { applyDerived, derivedField, withDerivedFields } from "../repository/derived.ts";
+import { applyDerived, derivedFieldsOf, withDerivedFields } from "../repository/derived.ts";
 import type { MigrationOp, MigrationProgress, Phase, RecordTransform, StoredType } from "./types.ts";
 
 export interface ExecuteOptions {
@@ -215,12 +215,13 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
     }
 
     case "fillIndex": {
-      const field = derivedField(op.index);
-      if (!field) return { rows: 0 };
-      return rewrite(backend, op, options, [field.name], (record) => {
+      const kept = derivedFieldsOf(op.index);
+      if (!kept.length) return { rows: 0 };
+      return rewrite(backend, op, options, kept.map((field) => field.name), (record) => {
         const next = { ...record };
-        applyDerived(next, field);
-        return JSON.stringify(next[field.name] ?? null) === JSON.stringify(record[field.name] ?? null) ? null : next;
+        for (const field of kept) applyDerived(next, field);
+        const same = kept.every(({ name }) => JSON.stringify(next[name] ?? null) === JSON.stringify(record[name] ?? null));
+        return same ? null : next;
       });
     }
 

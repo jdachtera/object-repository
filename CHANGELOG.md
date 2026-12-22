@@ -15,7 +15,7 @@ over. What an application changes is in [docs/UPGRADING.md](docs/UPGRADING.md); 
   (`ScanLimitError`). See [docs/VECTOR_SEARCH.md](docs/VECTOR_SEARCH.md).
 - `portable` indexes, opt-in: a `vector` index with `portable: "compact"` stores a small copy of each
   vector, and a `text` index with `portable: true` each record's words, which `nearest` and `search` go
-  through on engines without a search of their own. Written with every save, patch and upsert; a
+  through on engines without a search of their own. Written with the field they are taken from; a
   migration's `addIndex` fills them for stored records (`fillIndex`).
 - `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the

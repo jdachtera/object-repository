@@ -36,7 +36,7 @@ function define(backend: Backend) {
   const notes = orm.define({
     name: "pfb_notes",
     timestamps: true,
-    // Keeps the words of both fields in one of its own: a patch of either has to store that too.
+    // Keeps the words of each field in a list of its own: a patch of the field has to store that too.
     indexes: [{ name: "words", fields: ["title", "body"], text: true, portable: true }],
     properties: { title: text(), body: text(), n: integer(), meta: embedded<{ a?: number; b?: number }>(), owner: relationToOne({ model: "pfb_owners" }) }
   });
@@ -49,7 +49,7 @@ async function scenario(store: Backend, open: (store: Backend) => Backend) {
   await server.orm.ready();
   for (const uuid of ["a", "b", "c"]) {
     // `extra` and `gone` are fields the model doesn't declare, as another build may have stored.
-    store.save("pfb_notes", { uuid, title: "t", body: "keep", n: 1, meta: { a: 1 }, owner: null, extra: "keep", gone: "x", createdAt: 1, updatedAt: 1 }, SYSTEM_CONTEXT);
+    store.save("pfb_notes", { uuid, title: "t", __words_title: ["", "t"], body: "keep", __words_body: ["", "keep"], n: 1, meta: { a: 1 }, owner: null, extra: "keep", gone: "x", createdAt: 1, updatedAt: 1 }, SYSTEM_CONTEXT);
   }
   await store.persist(SYSTEM_CONTEXT);
   const { orm, notes } = define(open(store));
