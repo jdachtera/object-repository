@@ -2229,6 +2229,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async hydrate(rows: JsonObject[]): Promise<InferModel<P>[]> {
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
+    rows = this.asWritten(rows);
     const instances = rows.map((row) => this.materialize(row, true));
     try {
       await this.loadRelationsForBatch(instances, rows);
@@ -2756,7 +2757,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (missing.length > 0) {
       if (this.mirrors.size > 0) await this.windows?.ready;
       const where = this.liveWhere(inList("uuid", missing).serialize(), options?.includeDeleted);
-      const rows = await this.backend.query({ model: this.modelName, where, order: [], paging: { start: 0 } }, this.ctx);
+      const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
+      const rows = this.asWritten(await (this.batching() ? this.rowsInTransaction(plan) : this.backend.query(plan, this.ctx)));
       const created = rows.map((row) => this.materialize(row, true));
       try {
         await this.loadRelationsForBatch(created, rows);
@@ -3427,6 +3429,24 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       for (const record of held.values()) if (record && where.match(record)) matched.push(copyStored(record));
     }
     return plan.paging.end !== undefined ? matched.slice(0, plan.paging.end) : matched;
+  }
+
+  /**
+   * Stored rows as the write-batching transaction this call runs in, if any, has left those it has written: an instance read
+   * from what was there before would put a field that is patched in it back, once it is saved.
+   */
+  private asWritten(rows: JsonObject[]): JsonObject[] {
+    const held = this.batching()?.(this.modelName);
+    if (!held?.size) return rows;
+    const { pending } = this.writeTarget();
+    return rows.map((row) => {
+      const uuid = String(row.uuid);
+      const own = held.get(uuid);
+      if (!own) return row;
+      this.keepBaseline(uuid, pending);
+      pending.add(this.holder, uuid); // dropped from the identity map if the transaction rolls back
+      return copyStored(own);
+    });
   }
 
   /**

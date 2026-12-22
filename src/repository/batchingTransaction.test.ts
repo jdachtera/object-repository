@@ -154,3 +154,50 @@ describe("a write that is made at once in a transaction", () => {
     return out;
   }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
 });
+
+describe("a record read in a transaction after a patch of it", () => {
+  onEveryEngine(engines, "is read as patched, and saving it keeps that", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const stocks = orm.define({ name: "btx_stocks", properties: { label: text(), n: integer(), m: integer() } });
+    await orm.ready();
+    for (const uuid of ["a", "b", "c", "d"]) stocks.save(stocks.createInstance({ uuid, label: "", n: 1, m: 1 }));
+    await stocks.persist();
+    const change = async (repo: typeof stocks) => {
+      const seen: unknown[] = [];
+      await repo.patchWhere(eq("uuid", "a"), { n: inc(1) });
+      const a = (await repo.get("a"))!;
+      a.label = "read by its uuid";
+      await repo.save(a).persist();
+      await repo.patch("b", { n: inc(1) }, { returning: true });
+      const [b] = await repo.all().filter(eq("uuid", "b")).list();
+      b!.label = "found by a query";
+      repo.save(b!);
+      await repo.patchWhere(eq("uuid", "c"), { n: inc(1) });
+      await repo.patch("c", { m: inc(1) }, { returning: true });
+      seen.push([a.n, b!.n, (await repo.getMany(["c"])).map((c) => [c.n, c.m])]);
+      await repo.removeWhere(eq("uuid", "d"));
+      seen.push(await repo.get("d"));
+      return seen;
+    };
+    const stored = async () => (await new RepositoryManager({ backend }).define({ name: "btx_stocks", properties: { label: text(), n: integer(), m: integer() } })
+      .all().sort("uuid").list()).map((stock) => [stock.uuid, stock.label, stock.n, stock.m]);
+    // Rolled back, nothing of it is left on what the manager holds.
+    const held = (await stocks.get("a"))!;
+    await orm.transaction(async (tx) => {
+      await change(tx.repository("btx_stocks"));
+      throw new Error("back");
+    }).catch(() => {});
+    held.label = "mine";
+    await stocks.save(held).persist();
+    const before = await stored();
+    const seen = await orm.transaction((tx) => change(tx.repository("btx_stocks")));
+    const out = { before, seen, after: await stored(), held: [(await stocks.get("a"))?.n, (await stocks.get("c"))?.m] };
+    expect(out).toEqual({
+      before: [["a", "mine", 1, 1], ["b", "", 1, 1], ["c", "", 1, 1], ["d", "", 1, 1]],
+      seen: [[2, 2, [[2, 2]]], null],
+      after: [["a", "read by its uuid", 2, 1], ["b", "found by a query", 2, 1], ["c", "", 2, 2]],
+      held: [2, 2]
+    });
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});

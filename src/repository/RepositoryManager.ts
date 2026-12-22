@@ -380,9 +380,9 @@ export class RepositoryManager {
    *
    * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
    * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
-   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query doesn't see the
-   * transaction's own writes; `patch`/`patchWhere`/`upsert`/`create` read, with those writes applied, and
-   * queue what they change.
+   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query finds the records that
+   * matched before the transaction's own writes, though each as those have left it; `get`, `patch`/`patchWhere`/`upsert`/
+   * `create` read with those writes applied, and the latter queue what they change.
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
