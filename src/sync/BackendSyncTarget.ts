@@ -16,6 +16,7 @@ import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
 import { all, and, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
+import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
@@ -659,7 +660,12 @@ export class BackendSyncTarget implements SyncTarget {
     } finally {
       if (others !== undefined) backend.restorePending?.(others);
     }
-    await flushing;
+    try {
+      await flushing;
+    } catch (error) {
+      forgetFlush(error); // refused as a whole: its client pushes it again
+      throw error;
+    }
   }
 
   /**

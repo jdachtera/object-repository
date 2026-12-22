@@ -47,9 +47,10 @@ const orm = new RepositoryManager({ backend: new IndexedDBBackend({ name: "app" 
 - **Options:** `name` (the database name), `factory` and `keyRange` (inject `fake-indexeddb` in Node tests).
 - **Provisioning:** one object store per model, with an IDB index per declared index. A new model or
   index bumps the database version, so an `upgradeneeded` runs. Another open tab blocks it until that
-  tab closes its connection.
-- **Queries:** a filter on an indexed field becomes a key range; the rest of the filter, the sort and
-  the paging run in memory over the range.
+  tab closes its connection. A `persist()` that fails for that reason (`SchemaUpgradeBlockedError`) is written
+  by the next one; a transaction that does is rolled back.
+- **Queries:** records named by uuid are read by their keys, and a filter on an indexed field becomes a key
+  range; the rest of the filter, the sort and the paging run in memory over what was read.
 - **Search:** a `portable` text index is a multi-entry index over each record's words, so `search(query, {
   index })` reads only the records holding them. `nearest()` compares in the browser.
 - **Limits:** the browser's storage quota. A tab cannot see another tab's writes until it reads again,

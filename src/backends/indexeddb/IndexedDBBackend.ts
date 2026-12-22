@@ -26,6 +26,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
+import { keepingFlush, notBegun } from "../util/keptFlush.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -303,8 +304,13 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (!writing) {
           this.saveQueue = [...saved, ...this.saveQueue];
           this.removeQueue = [...removed, ...this.removeQueue];
+          const batch = new Set([...saved, ...removed]);
+          throw keepingFlush(error, () => {
+            this.saveQueue = this.saveQueue.filter((change) => !batch.has(change));
+            this.removeQueue = this.removeQueue.filter((change) => !batch.has(change));
+          });
         }
-        if (writing && (error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
+        if ((error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
         throw error;
       }
     }
@@ -619,9 +625,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       return Promise.resolve(this.db);
     }
     if (!this.openingPromise) {
-      this.openingPromise = this.reopen().finally(() => {
-        this.openingPromise = null;
-      });
+      this.openingPromise = this.reopen()
+        .catch((error: unknown) => Promise.reject(notBegun(error)))
+        .finally(() => {
+          this.openingPromise = null;
+        });
     }
     return this.openingPromise;
   }

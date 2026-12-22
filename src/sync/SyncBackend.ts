@@ -35,6 +35,7 @@ import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/bui
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
+import { forgetFlush, keepingFlush, notBegun } from "../backends/util/keptFlush.ts";
 import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
 import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
@@ -654,7 +655,13 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.local.discardPending?.();
       throw error;
     }
-    return flushing;
+    try {
+      return await flushing;
+    } catch (error) {
+      // What a store that can't be opened keeps for its next flush is of a step that has failed here, and is done
+      // again as a whole, from what the store then holds.
+      throw forgetFlush(error) ? notBegun(error) : error;
+    }
   }
 
   /** In a `write`: save `record`. */
@@ -669,6 +676,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** Store these writes, each stamped past what the store holds of its record, with their outbox entries. */
   private async commit(given: readonly Write[], ctx: Context): Promise<PersistResult> {
+    let written = false;
+    let kept = false;
     try {
       const synced = given.filter((write) => !isLocalOnly(write.model)).map(({ model, record }) => ({ model, uuid: String(record.uuid) }));
       // Whole-record modes need only the stamp; a field-level write is merged into the record, and a removal's
@@ -683,6 +692,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           if (queued) made.push({ write, ...queued });
         }
       }, ctx);
+      written = true;
       // An insert left out because another connection to the store took the uuid since it was read: that record
       // stands, and nothing is to be pushed.
       const inserts = made.filter(({ write }) => write.insert === "ignore");
@@ -696,8 +706,18 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         saved: stored.filter(({ record }) => !isTombstone(record)),
         removed: [...stored.filter(({ record }) => isTombstone(record)).map(({ model, record }) => ({ model, record: { uuid: record.uuid! } })), ...result.removed]
       };
+    } catch (error) {
+      if (written || !forgetFlush(error)) throw error;
+      // The local store couldn't be opened. The next persist writes them, as it would without a sync in between.
+      kept = true;
+      this.waiting = [...given, ...this.waiting];
+      const batch = new Set(given);
+      throw keepingFlush(error, () => {
+        this.waiting = this.waiting.filter((write) => !batch.has(write));
+        this.settle(given);
+      });
     } finally {
-      this.settle(given);
+      if (!kept) this.settle(given);
     }
   }
 

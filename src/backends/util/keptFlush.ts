@@ -1,0 +1,28 @@
+/**
+ * A flush that a store couldn't even begin (IndexedDB, while another tab keeps the database from opening) goes back on
+ * the store's queue, for the next `persist()` to write: the error says so, and invites that. A caller for whom the
+ * failure is final, a transaction that has rolled back, forgets it by that error, which reaches it through whatever
+ * layers are in between.
+ */
+const kept = new WeakMap<object, () => void>();
+
+/** The error to fail with, for a flush that is back on the queue until `forget` takes it off. */
+export function keepingFlush(error: unknown, forget: () => void): unknown {
+  if (typeof error !== "object" || error === null) return error;
+  // Flushes that waited for one open fail with one error, and each is forgotten by its own.
+  const own: object = kept.has(error) ? (Object.create(error) as object) : error;
+  kept.set(own, forget);
+  return own;
+}
+
+/** The error of a store that couldn't be opened, whatever was asked of it: a flush that ran into it hadn't begun. */
+export const notBegun = (error: unknown): unknown => keepingFlush(error, () => undefined);
+
+/** Take the flush that failed with `error` off the queue it went back on; whether it hadn't begun. */
+export function forgetFlush(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const forget = kept.get(error);
+  kept.delete(error);
+  forget?.();
+  return forget !== undefined;
+}
