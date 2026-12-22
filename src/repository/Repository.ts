@@ -1467,14 +1467,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
     const followed = this.isFollowed();
     if (this.batching()) {
-      const rows = await this.rowsInTransaction(plan);
-      const target = this.writeTarget();
-      for (const row of rows) {
-        target.backend.remove(this.modelName, { uuid: row.uuid as Uuid }, this.ctx, followed ? undefined : pre.node);
-        target.pending.noteRemoval(this.modelName, row.uuid as Uuid);
-      }
+      const uuids = (await this.rowsInTransaction(plan)).map((row) => row.uuid as Uuid);
+      const { backend, pending } = this.writeTarget();
+      // What hangs on them goes now, as in a database's transaction: not what is made anew after this call.
+      const removals = followed ? uuids.map((uuid) => ({ model: this.modelName, uuid })) : [];
+      const consequences = await this.consequencesOf(removals, (model, uuid) => pending.saving(model, uuid));
+      for (const uuid of uuids) backend.remove(this.modelName, { uuid }, this.ctx, followed ? undefined : pre.node);
+      for (const queue of consequences) queue();
       this.cache.invalidateResults();
-      return rows.length;
+      return uuids.length;
     }
     if (followed) return this.removeFollowed(plan);
     const uuids = await this.backend.queryUuids(plan, this.ctx);

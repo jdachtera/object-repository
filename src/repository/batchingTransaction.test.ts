@@ -6,7 +6,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { RepositoryManager } from "./RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
+import { integer, relationToOne, text } from "../properties/factories.js";
 import { eq, inList } from "../expressions/builders.js";
 import { inc } from "./patch.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -69,4 +69,61 @@ describe("native writes inside orm.transaction", () => {
       ]
     });
   });
+});
+
+describe("a record removed in a transaction and made again in it", () => {
+  const skip = { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" };
+
+  onEveryEngine(engines, "is stored as it was made last", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const tags = orm.define({ name: "btx_tags", properties: { post: text(), label: text(), n: integer() } });
+    await orm.ready();
+    const stored = async () => (await new RepositoryManager({ backend }).define({ name: "btx_tags", properties: { post: text(), label: text(), n: integer() } })
+      .all().sort("uuid").list()).map((tag) => [tag.uuid, tag.post, tag.label ?? null, tag.n]);
+    /** A post's tags replaced by others, each with a uuid of its own that is made from the two. */
+    const replace = (labels: string[], make: (repo: typeof tags, row: { uuid: string; post: string; label?: string; n: number }) => unknown, after?: (repo: typeof tags) => unknown) =>
+      orm.transaction(async (tx) => {
+        const repo = tx.repository<typeof tags>("btx_tags");
+        const removed = await repo.removeWhere(eq("post", "p"));
+        for (const [n, label] of labels.entries()) await make(repo, { uuid: `p:${label}`, post: "p", n, ...(label === "b" ? {} : { label }) });
+        await after?.(repo);
+        return removed;
+      });
+    const out: unknown[] = [];
+    out.push(await replace(["a", "b"], (repo, row) => repo.create(row)), await stored());
+    out.push(await replace(["b", "c"], async (repo, row) => (await repo.create(row)).inserted), await stored());
+    out.push(await replace(["c", "a"], async (repo, row) => (await repo.create(row, { onConflict: "ignore" })).inserted), await stored());
+    out.push(await replace(["a", "c"], (repo, row) => repo.save(repo.createInstance(row))), await stored());
+    out.push(await replace(["b", "a"], (repo, row) => repo.upsert(eq("uuid", row.uuid), { set: row }), (repo) => repo.patch("p:a", { n: inc(5) })), await stored());
+    // Removed once more, it is gone; and nothing of it is left to turn up later.
+    out.push(await replace(["a", "b"], (repo, row) => repo.create(row), (repo) => repo.removeWhere(eq("uuid", "p:a"))), await stored());
+    await tags.persist();
+    out.push(await stored(), (await tags.get("p:b"))?.n);
+    return out;
+  }, undefined, skip);
+
+  onEveryEngine(engines, "so is what hung on it, and one that can't be removed refuses the call", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const albums = orm.define({ name: "btx_albums", properties: { title: text() } });
+    const songs = orm.define({ name: "btx_songs", properties: { title: text(), album: relationToOne<{ uuid: string }>({ model: "btx_albums", onDelete: "cascade" }) } });
+    const loans = orm.define({ name: "btx_loans", properties: { album: relationToOne<{ uuid: string }>({ model: "btx_albums", onDelete: "restrict" }) } });
+    await orm.ready();
+    const [first, lent] = ["first", "lent"].map((uuid) => albums.createInstance({ uuid, title: "one" }));
+    albums.save(first!).save(lent!);
+    for (const uuid of ["s1", "s2"]) songs.save(songs.createInstance({ uuid, title: "one", album: first }));
+    loans.save(loans.createInstance({ uuid: "l", album: lent }));
+    await albums.persist();
+    const outcome: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const [mine, its] = [tx.repository<typeof albums>("btx_albums"), tx.repository<typeof songs>("btx_songs")];
+      outcome.push(await mine.removeWhere(eq("uuid", "first")));
+      const { instance } = await mine.create({ uuid: "first", title: "two" });
+      await its.create({ uuid: "s2", title: "two", album: instance });
+      outcome.push(await mine.removeWhere(eq("uuid", "lent")).catch((error: Error) => error.name));
+    });
+    const list = async (repo: { all(): { sort(by: "uuid"): { list(): Promise<Array<{ uuid: string; title?: string }>> } } }) => (await repo.all().sort("uuid").list()).map((one) => [one.uuid, one.title]);
+    const out = { outcome, albums: await list(albums), songs: await list(songs) };
+    expect(out).toEqual({ outcome: [1, "ReferenceRestrictError"], albums: [["first", "two"], ["lent", "one"]], songs: [["s2", "two"]] });
+    return out;
+  }, undefined, skip);
 });

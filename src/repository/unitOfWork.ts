@@ -75,14 +75,25 @@ export class UnitOfWork {
     return rows;
   }
 
-  /** Queue the held writes on the backend, in the order they were made. Flush it in the same turn. */
+  /**
+   * Queue the held writes on the backend, in the order they were made. Flush it in the same turn. A flush makes its
+   * removals after all of its saves, though: a record that was removed in the transaction and made again after that is only
+   * saved, whole, over the one that is there.
+   */
   replay(): void {
     const held = this.held;
     this.held = [];
-    for (const write of held) {
-      if (write.kind === "save") this.backend.save(write.model, write.record, write.ctx, write.dirty, write.insert);
-      else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
+    const keyOf = ({ model, record }: HeldWrite) => `${model}\0${String(record.uuid)}`;
+    const lastSave = new Map(held.flatMap((write, i) => (write.kind === "save" ? [[keyOf(write), i] as const] : [])));
+    const madeAgain = new Set<string>();
+    held.forEach((write, i) => {
+      const key = keyOf(write);
+      if (write.kind === "save") {
+        const { dirty, insert } = madeAgain.has(key) ? {} : (write as Partial<typeof write>);
+        this.backend.save(write.model, write.record, write.ctx, dirty, insert);
+      } else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
+      else if (lastSave.get(key)! > i) madeAgain.add(key);
       else this.backend.remove(write.model, write.record, write.ctx, write.where, write.unmet);
-    }
+    });
   }
 }
