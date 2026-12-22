@@ -95,6 +95,34 @@ async function scenario(backend: Backend) {
 describe("onDelete", () => {
   onEveryEngine(engines, "cascades, clears and restricts on removal", scenario);
 
+  onEveryEngine(engines, "in a transaction that leaves the persist to its end", async (backend) => {
+    const { orm, users, posts, comments, accounts } = models(backend);
+    await orm.ready();
+    const [u1, u2] = ["u1", "u2"].map((uuid) => users.createInstance({ uuid, name: uuid }));
+    users.save(u1!).save(u2!);
+    posts.save(posts.createInstance({ uuid: "p1", title: "p1", author: u1 }));
+    comments.save(comments.createInstance({ uuid: "c1", body: "c1", editor: u1 }));
+    accounts.save(accounts.createInstance({ uuid: "a2", owner: u2 }));
+    await users.persist();
+    const remove = (uuid: string) =>
+      orm
+        .transaction(async (tx) => {
+          const scoped = tx.repository<typeof users>("od_users");
+          scoped.remove((await scoped.get(uuid))!);
+        })
+        .then(() => "committed", (error: Error) => error.name);
+    const outcomes = [await remove("u1"), await remove("u2")];
+    // Read by an application that has seen none of it.
+    const now = models(backend);
+    const left = {
+      users: (await now.users.all().list()).map((user) => user.uuid),
+      posts: await now.posts.all().count(),
+      editor: (await now.comments.get("c1"))!.editor
+    };
+    expect([outcomes, left]).toEqual([["committed", "ReferenceRestrictError"], { users: ["u2"], posts: 0, editor: null }]);
+    return [outcomes, left];
+  });
+
   it("the reference's answers", async () => {
     const result = await scenario(engines.reference());
     expect(result.afterUser).toEqual({

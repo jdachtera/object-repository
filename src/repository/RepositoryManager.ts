@@ -433,7 +433,9 @@ export class RepositoryManager {
           const scope = this.scopeOver(closedAfter(txBackend, active), pending);
           this.enterTransaction("interactive");
           try {
-            return await txContext.run(active, () => fn(scope.scope));
+            const answer = await txContext.run(active, () => fn(scope.scope));
+            await this.settleRemovals(active, scope.scope);
+            return answer;
           } finally {
             this.close(active);
             scope.dispose();
@@ -469,10 +471,7 @@ export class RepositoryManager {
     let result: T;
     try {
       result = await txContext.run(active, () => fn(scope.scope));
-      // The relations' `onDelete` for the removals it queued and didn't persist itself, into the same
-      // commit (a refusal rolls the transaction back).
-      const [model] = this.defs.keys();
-      if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.scope.repository(model).settleRemovals());
+      await this.settleRemovals(active, scope.scope);
     } catch (error) {
       // The unit's writes, the outer repositories' made inside `fn` among them, are just dropped, with
       // the instances they carried.
@@ -522,6 +521,15 @@ export class RepositoryManager {
       this.pending.end(active.pending);
     }
     return result;
+  }
+
+  /**
+   * The relations' `onDelete` for the removals a transaction queued and didn't persist itself, into its commit (a
+   * refusal rolls it back).
+   */
+  private async settleRemovals(active: ActiveTransaction, scope: TransactionScope): Promise<void> {
+    const [model] = this.defs.keys();
+    if (active.pending.hasRemovals() && model !== undefined) await txContext.run(active, () => scope.repository(model).settleRemovals());
   }
 
   /**
