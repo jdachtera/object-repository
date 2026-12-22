@@ -3,7 +3,7 @@
  * under its new name, whatever type it is of, and a new field under its old name is of its own type.
  */
 import { describe, expect, it } from "vitest";
-import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { bigint, boolean, decimal, float, integer, text, vector } from "../properties/factories.js";
 import { eq } from "../expressions/builders.js";
 import type { Backend } from "../core/Backend.js";
@@ -18,10 +18,18 @@ const PG_MEM = { "Postgres (pg-mem)": "pg-mem reads an integer past 2^53 as a ro
 const plain = (value: unknown): unknown => (typeof value === "bigint" ? `${value}n` : (value ?? null));
 
 /** A manager as a process that starts now has it, its model defined; `version`: of its schema and the oldest it supports. */
-async function start(backend: Backend, name: string, properties: Record<string, unknown>, version?: [number, number]) {
+async function start(
+  backend: Backend,
+  name: string,
+  properties: Record<string, unknown>,
+  version?: [number, number],
+  indexes: IndexDecl[] = [],
+  reported?: string[]
+) {
   const schema = version && { schemaVersion: version[0], minSupportedSchemaVersion: version[1] };
-  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}) });
-  const docs = orm.define({ name, properties } as never) as any;
+  const onProvisionError = (_model: string, error: unknown) => void reported?.push((error as Error).message);
+  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}), ...(reported ? { onProvisionError } : {}) });
+  const docs = orm.define({ name, properties, indexes } as never) as any;
   await orm.ready();
   return { orm, docs };
 }
@@ -175,6 +183,39 @@ describe("a field renamed aside, and a new one under its name", () => {
     const seen = await start(backend, "rnm_history", next);
     return (await seen.docs.all().sort("uuid").list()).map(({ priceCents, price, size }: any) => [plain(priceCents), plain(price), size]);
   }, 120_000, { "Postgres (pg-mem)": "pg-mem can't plan CREATE TABLE IF NOT EXISTS over an existing table" });
+});
+
+describe("an index over several fields, one of which goes", () => {
+  const seat = { name: "seat", fields: ["row", "nr"], unique: true };
+  const seated = async (backend: Backend, name: string) => {
+    const old = await start(backend, name, { row: integer(), nr: integer() }, undefined, [seat, { name: "line", fields: ["row", "nr"] }]);
+    for (const nr of [1, 2]) await old.docs.create({ uuid: `s${nr}`, row: 7, nr });
+  };
+  const outcome = (write: Promise<unknown>) => write.then(() => "stored", (error: Error) => error.name);
+
+  onEveryEngine(engines, "a dropped field takes it along, rather than leave it over the others", async (backend) => {
+    await seated(backend, "rnm_drop");
+    const { orm, docs } = await start(backend, "rnm_drop", { row: integer() });
+    await orm.migrate([{ name: "drop", up: (m) => m.dropField("rnm_drop", "nr") }]);
+    return [await outcome(docs.create({ uuid: "s3", row: 7 })), (await docs.all().sort("uuid").list()).map(({ row }: any) => row)];
+  });
+
+  onEveryEngine(engines, "a field renamed onto the column that is there is in it under its new name", async (backend) => {
+    await seated(backend, "rnm_seat");
+    const indexes = [{ ...seat, fields: ["row", "number"] }, { name: "line", fields: ["row", "number"] }];
+    const { orm } = await start(backend, "rnm_seat", { row: integer(), number: integer() });
+    const steps = (m: MigrationBuilder) => {
+      for (const { name } of indexes) m.dropIndex("rnm_seat", name); // a document store's index stays on the old field
+      m.renameField("rnm_seat", "nr", "number", "integer");
+      for (const index of indexes) m.addIndex("rnm_seat", index);
+    };
+    const follows = "columnar" in backend && backend.columnar === true;
+    await orm.migrate([{ name: "rename", up: (m) => (follows ? m.renameField("rnm_seat", "nr", "number", "integer") : steps(m)) }]);
+    const reported: string[] = [];
+    const { docs } = await start(backend, "rnm_seat", { row: integer(), number: integer() }, undefined, indexes, reported);
+    const writes = [await outcome(docs.create({ uuid: "s3", row: 7, number: 3 })), await outcome(docs.create({ uuid: "s4", row: 7, number: 2 }))];
+    return [writes, reported, (await docs.all().sort("uuid").list()).map(({ row, number }: any) => [row, number])];
+  });
 });
 
 describe("a new field whose column another one left", () => {
