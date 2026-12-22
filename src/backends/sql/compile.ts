@@ -256,14 +256,16 @@ function hasHugeLiteral(node: unknown): boolean {
  * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
- * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
+ * uncompilable branch, or a `not` around one, can't be widened safely except to "all". `node` itself when nothing
+ * of it was left out: only then do its rows need no filtering.
  */
 export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
-  if (node.type !== "and" && node.type !== "or") return compileWhere(node, d, columns) && node;
+  // An `and()` or an `or()` of none says something too: that every record matches, or none does.
+  if ((node.type !== "and" && node.type !== "or") || node.expressions.length === 0) return compileWhere(node, d, columns) && node;
   const parts = node.expressions.map((e) => supersetOf(e, d, columns));
   const kept = parts.filter((part): part is ExpressionNode => part !== null);
   if (kept.length === 0 || (node.type === "or" && kept.length < parts.length)) return null;
-  return { type: node.type, expressions: kept };
+  return parts.every((part, i) => part === node.expressions[i]) ? node : { type: node.type, expressions: kept };
 }
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */

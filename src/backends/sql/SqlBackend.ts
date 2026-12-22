@@ -1265,7 +1265,7 @@ export class SqlBackend
     const narrowed = cols ? supersetOf(plan.where, dialect, cols) : null;
     if (cols && order) {
       let read = 0;
-      const residual: ExpressionNode = { type: "and", expressions: conjuncts(plan.where).filter((node) => !compileWhere(node, dialect, cols)) };
+      const residual: ExpressionNode = { type: "and", expressions: conjuncts(plan.where).filter((node) => supersetOf(node, dialect, cols) !== node) };
       const page = await scanPage(plan, narrowed ?? { type: "all" }, residual, async (part) => {
         const rows = await this.query(part, ctx);
         read += rows.length;
