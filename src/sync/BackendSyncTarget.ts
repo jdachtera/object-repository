@@ -34,6 +34,11 @@ export interface SyncMergeInput {
   ours: SyncChange;
   /** The change the record stands at now, made since `base` by someone else. */
   theirs: SyncChange;
+  /**
+   * The removal between `base` and `theirs`, where there was one: `theirs` is then of a record made anew under the uuid
+   * (or of the same one, brought back), not a later state of the one `ours` is an edit of. `null` leaves it to that user.
+   */
+  removed?: SyncChange;
 }
 
 /**
@@ -804,7 +809,7 @@ export class BackendSyncTarget implements SyncTarget {
     // Its device made it from an earlier one of its own, stored in the meantime in place of what that was made from, under a
     // version it hasn't been told.
     const before = logged.find((row) => row.pushed && row.parent === change.base && row.pushed < change.version);
-    const from = before?.version ?? change.base;
+    const from = before?.version ?? change.base ?? null;
     const later = logged.find((row) => row.version > change.version && row !== before && row.version !== change.base);
     if (later) return { kind: "known", change: toChange(later) };
     // It creates a record of a uuid whose last one was removed. (Not the one that was removed: that is known.)
@@ -815,16 +820,27 @@ export class BackendSyncTarget implements SyncTarget {
     const missed = `${change.model} ${JSON.stringify(change.uuid)} changed since version ${JSON.stringify(change.base)}`;
     if (!this.merge || !current) return { kind: "refused", message: `${missed}; push again from ${JSON.stringify(current?.version ?? null)}.` };
     let base: JsonObject | null = null;
+    let removed: SyncChange | undefined;
     if (from !== null) {
       const row = logged.find((candidate) => candidate.version === from);
       // A version the log doesn't hold: one this client pushed that was merged, and edited on meanwhile.
       const record = row ? (row.kind === "saved" ? row.record : null) : change.baseRecord;
       if (record === undefined) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
       base = record && record[TOMBSTONE_FIELD] !== true ? record : null;
+      if (base && !gone) removed = await this.removalSince(change, from);
     }
-    const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current });
+    const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current, ...(removed ? { removed } : {}) });
     if (!record) return { kind: "refused", message: `${missed}, and the two don't merge.` };
     return { kind: "merged", change: this.stamped(change, record, current) };
+  }
+
+  /** The latest removal of a record since the version `base`, if there was one. */
+  private async removalSince({ model, uuid }: SyncChange, base: string): Promise<SyncChange | undefined> {
+    // (A version its device pushed and the server stored under another is that one.)
+    const wanted = or(eq("kind", "removed"), eq("version", base), eq("pushed", base));
+    const rows = (await this.changes.all().filter(and(eq("srcModel", model), eq("srcUuid", uuid), wanted)).sort("seq", true).list()) as unknown as ChangeRow[];
+    const at = rows.findIndex((row) => row.version === base || row.pushed === base);
+    return at > 0 ? toChange(rows[0]!) : undefined;
   }
 
   /**

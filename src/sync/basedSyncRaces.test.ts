@@ -242,6 +242,33 @@ describe("an edit made while a push is under way, and discarded", () => {
   });
 });
 
+describe("a merge hook", () => {
+  it("is told where the record was removed and made anew since the edit's base", async () => {
+    const told: unknown[] = [];
+    for (const refuses of [false, true]) {
+      const merge: SyncMerge = (input) => {
+        told.push([data(input.base).body, data(input.ours.record).body, data(input.theirs.record).body, input.removed && [input.removed.kind, input.removed.version === removal]]);
+        return refuses && input.removed ? null : { ...data(input.theirs.record), body: data(input.ours.record).body! };
+      };
+      let removal = "";
+      const { target, a, b, conflicts } = await aheadOfB({ merge });
+      await write(b, { uuid: "n1", title: "t", body: "B's" });
+      await b.reconcile(ctx); // merged with A's title: no removal so far
+      await write(b, { uuid: "n1", title: "A's title", body: "B's, continued" });
+      await a.reconcile(ctx);
+      a.remove("Note", { uuid: "n1" }, ctx);
+      await a.persist(ctx);
+      await a.reconcile(ctx);
+      removal = (await target.latest("Note", "n1", ctx))!.version;
+      await write(a, { uuid: "n1", title: "another", body: "a" });
+      await a.reconcile(ctx);
+      await b.reconcile(ctx);
+      expect(told.splice(0)).toEqual([["b", "B's", "b", undefined], ["B's", "B's, continued", "a", ["removed", true]]]);
+      expect([await note(b), conflicts.length]).toEqual(refuses ? [{ uuid: "n1", title: "A's title", body: "B's, continued" }, 1] : [{ uuid: "n1", title: "another", body: "B's, continued" }, 0]);
+    }
+  });
+});
+
 describe("an edit made while a pull is under way", () => {
   it("keeps its base, whether made before the pulled change is stored or while it is", async () => {
     for (const when of ["before", "while"] as const) {

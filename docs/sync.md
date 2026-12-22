@@ -105,7 +105,8 @@ Last-write-wins keeps the later edit of a record and drops the other. Where an e
 ```ts
 const target = new BackendSyncTarget(store, {
   compareAndSet: true,
-  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE).
+  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE). Where the record was removed
+  // and made anew in between, `removed` has that removal: the two are then edits of different records.
   merge: ({ base, ours, theirs }) => mergeThreeWay(base, ours.record, theirs.record),
 });
 
