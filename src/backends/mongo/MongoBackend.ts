@@ -490,6 +490,14 @@ interface CollectionWrites {
   ids: string[];
   /** Set for removals the flush depends on (`Backend.remove`, `unmet: "fail"`): these, one per op. */
   depended?: PersistedChange[];
+  /** The inserts that give way to a document of their key (`InsertMode`), each with the place of its op. */
+  yielding?: Array<[number, PersistedChange]>;
+}
+
+/** Which of these writes' inserts gave way, by the driver's `BulkWriteResult`: those of which it names no document they made. */
+function gaveWay({ yielding = [] }: CollectionWrites, result: unknown): PersistedChange[] {
+  const made = (result as { upsertedIds?: Record<number, unknown> } | null | undefined)?.upsertedIds;
+  return made ? yielding.filter(([place]) => !(place in made)).map(([, change]) => change) : [];
 }
 
 /**
@@ -1832,6 +1840,11 @@ export class MongoBackend
     for (const change of saved) {
       const id = String(change.record.uuid);
       const filter = keyFilter(id, this.identityFor(change.model));
+      if (change.insert === "fail") {
+        // The key's unique index refuses it where another writer has inserted one since `applyInsertModes` looked.
+        push(change.model, id, { insertOne: { document: this.storedChange({ ...change, insert: undefined, dirty: undefined }).stored } });
+        continue;
+      }
       const { stored, unset, whole } = this.storedChange(change);
       if (whole) {
         push(change.model, id, { replaceOne: { filter, replacement: stored, upsert: true } });
@@ -1842,7 +1855,7 @@ export class MongoBackend
       // deleted fields produces exactly that shape, so include each operator only when it has work,
       // and skip the op entirely when neither does.
       const update: Record<string, object> = {};
-      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document.
+      // An insert-only write never overwrites: one a concurrent writer beat to the key leaves its document (`gaveWay`).
       if (change.insert) update.$setOnInsert = stored;
       else if (Object.keys(stored).length) update.$set = stored;
       if (!change.insert && Object.keys(unset).length) update.$unset = unset;
@@ -1853,7 +1866,8 @@ export class MongoBackend
         const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
         update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
       }
-      push(change.model, id, { updateOne: { filter, update, upsert: true } });
+      const collection = push(change.model, id, { updateOne: { filter, update, upsert: true } });
+      if (change.insert) (collection.yielding ??= []).push([collection.ops.length - 1, change]);
     }
     for (const change of removed) {
       const id = String(change.record.uuid);
@@ -1864,8 +1878,9 @@ export class MongoBackend
       else push(change.model, id, op);
     }
     try {
-      const kept = await this.flush([...depended, ...writes], conditional);
-      removed = removed.filter((change) => !kept.has(change));
+      const undone = await this.flush([...depended, ...writes], conditional);
+      saved = saved.filter((change) => !undone.has(change));
+      removed = removed.filter((change) => !undone.has(change));
     } catch (error) {
       throw this.uniqueViolation(error, [...writes.keys()]) ?? error;
     }
@@ -2085,7 +2100,7 @@ export class MongoBackend
    * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier insert
    * in the batch, already holds: "ignore" drops such a write, "fail" refuses the whole persist before
    * anything is written. Read before the write, so a concurrent insert of the same key in between is not
-   * seen here; the write itself (`$setOnInsert`) still never overwrites it.
+   * seen here: the write tells of it, a plain insert for "fail", a `$setOnInsert` for "ignore" (`gaveWay`).
    */
   private async applyInsertModes(queued: PersistedChange[]): Promise<PersistedChange[]> {
     const existing = new Map<string, Set<string>>();
@@ -2130,7 +2145,8 @@ export class MongoBackend
    *   the store may hold part of the persist.
    * The documents are read and the undo sent only for a persist of more than one write.
    *
-   * Resolves which of the `conditional` deletes found nothing to delete. A bulk write tells only how many did:
+   * Resolves the writes that weren't made: the inserts that gave way to another's (`gaveWay`), and which of the
+   * `conditional` deletes found nothing to delete. A bulk write tells only how many did:
    * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
    * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
    * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
@@ -2141,8 +2157,10 @@ export class MongoBackend
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
     if (count === 0) return kept;
     if (count === 1) {
-      const result = (await this.db.collection(batches[0]![0]).bulkWrite(batches[0]![1].ops)) as { deletedCount?: number } | undefined;
+      const [model, collection] = batches[0]!;
+      const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
+      for (const change of gaveWay(collection, result)) kept.add(change);
       return kept;
     }
     const session = await this.transactionSession();
@@ -2151,7 +2169,10 @@ export class MongoBackend
         await session.withTransaction(async () => {
           kept.clear(); // (tried again)
           for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
-          for (const [model, collection] of batches) await this.db.collection(model).bulkWrite(collection.ops, { session });
+          for (const [model, collection] of batches) {
+            const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
+            for (const change of gaveWay(collection, result)) kept.add(change);
+          }
         });
       } finally {
         await session.endSession().catch(() => {});
@@ -2173,7 +2194,8 @@ export class MongoBackend
       for (const [model, collection] of batches) {
         written.push([model, collection.ids]);
         try {
-          await this.db.collection(model).bulkWrite(collection.ops);
+          const result = await this.db.collection(model).bulkWrite(collection.ops);
+          for (const change of gaveWay(collection, result)) kept.add(change);
         } catch (error) {
           // Ordered: the writes before the failed one were applied, the rest weren't.
           const applied = appliedBefore(error);

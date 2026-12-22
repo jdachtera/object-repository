@@ -9,10 +9,11 @@ import { RepositoryManager } from "./RepositoryManager.js";
 import { text } from "../properties/factories.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
-import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
+import { useEngines, onEveryEngine, withReplicaSet } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("ccr_");
+withReplicaSet(engines);
 
 const outcome = (settled: PromiseSettledResult<{ inserted: boolean }>) =>
   settled.status === "fulfilled" ? settled.value.inserted : settled.reason instanceof UniqueConstraintError ? "unique" : String(settled.reason);
@@ -70,4 +71,38 @@ describe("concurrent create() and persist() on one manager", () => {
     });
   });
   onEveryEngine(engines, "the same on every engine", scenario);
+});
+
+/** Two managers create a record of the same uuid at once, as two processes do: who is told that it was stored, and what is. */
+async function race(backend: Backend, onConflict: "fail" | "ignore") {
+  const properties = { label: text() };
+  const [one, two] = [0, 1].map(() => new RepositoryManager({ backend }).define({ name: "ccr_race", properties }));
+  await one!.all().list();
+  const seen = new Set<string>();
+  for (let i = 0; i < 20; i++) {
+    const uuid = `r${i}`;
+    // Each has another write beside it, which stands or falls with it.
+    const create = async (items: NonNullable<typeof one>, label: string) => {
+      const beside = i % 2 ? [items.queueCreate({ uuid: `${uuid}-${label}`, label })] : [];
+      if (!beside.length) return items.create({ uuid, label }, { onConflict });
+      items.queueCreate({ uuid, label }, { onConflict });
+      await items.persist();
+      return { inserted: (await items.get(uuid))?.label === label };
+    };
+    const told = (await Promise.allSettled([create(one!, "one"), create(two!, "two")])).map(outcome);
+    const rows = await new RepositoryManager({ backend }).define({ name: "ccr_race", properties }).all().list();
+    const winner = rows.find((row) => row.uuid === uuid)?.label;
+    const besides = rows.filter((row) => row.uuid.startsWith(`${uuid}-`)).length;
+    const right = winner === "one" ? told[0] === true && told[1] !== true : told[1] === true && told[0] !== true;
+    const loser = told.find((answer) => answer !== true);
+    seen.add(`${right ? "the one stored" : `${winner} of ${told.join()}`}, the other ${loser}, ${i % 2 ? besides : "-"} beside`);
+  }
+  return [...seen].sort();
+}
+
+describe("create() of one uuid by two managers at once", () => {
+  onEveryEngine(engines, "stores one and refuses the other", (backend) => race(backend, "fail"));
+  onEveryEngine(engines, "stores one and tells the other it gave way", (backend) => race(backend, "ignore"), 120_000, {
+    "Postgres (pg-mem)": "pg-mem's RETURNING answers for a row that ON CONFLICT DO NOTHING left out"
+  });
 });
