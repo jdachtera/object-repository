@@ -57,8 +57,9 @@ export class HybridLogicalClock {
     const parsed = parse(remote);
     // A malformed remote stamp (non-numeric physical/counter — e.g. a hostile or buggy peer over the
     // sync API) must not poison the clock: `Math.max(x, NaN)` is `NaN`, which would pin `lastPhysical`
-    // to NaN permanently and corrupt every future timestamp. Ignore it and keep our own time.
-    if (!Number.isFinite(parsed.physical) || !Number.isFinite(parsed.counter)) return;
+    // to NaN permanently and corrupt every future timestamp. Neither must one no clock shows: past the
+    // digits a stamp has for it, our own would sort below everybody else's. Ignore it and keep our own time.
+    if (!(parsed.physical + parsed.counter / 10 ** COUNTER_WIDTH < LAST)) return;
     const physical = Date.now();
     const maxPhysical = Math.max(physical, this.lastPhysical, parsed.physical);
 
@@ -80,6 +81,8 @@ const COUNTER_WIDTH = 6;
 
 /** The time (ms) every creation's stamp is below (`created`) and every edit's above: September 2001. */
 const CREATED = 10 ** 12;
+/** A time (ms) after any that a clock shows: in the year 5138. */
+const LAST = 10 ** 14;
 
 function format(physical: number, counter: number, nodeId: string): string {
   // A counter of more digits would sort below the shorter ones: it carries over into the time.
