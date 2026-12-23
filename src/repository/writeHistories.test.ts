@@ -263,7 +263,8 @@ async function history(store: Backend, setup: string, seed: number, callers: num
               const write = await op(tx.repository<Items>("whi_items"), one, false, returns);
               if (write.name.includes("taken")) continue; // where the transaction goes on after that is the engine's
               names.push(`${one} ${write.name}`);
-              inside.set(one, apply(inside.get(one)!, write, await outcome(write.run)));
+              const how = await outcome(write.run);
+              inside.set(one, apply(withLeft(one, inside.get(one)!), write, how)); // (what waits may have been stored by then)
             }
             if (pick(3) === 0) throw new UniqueConstraintError("given up", []);
           })
