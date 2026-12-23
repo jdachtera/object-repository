@@ -579,6 +579,24 @@ export class SqlBackend
   }
 
   /**
+   * Before a migration renames a field whose name the application declares another one under: `define()` has found the
+   * old column in the place of that later field's, and built these indexes over it or left them there. They would be
+   * renamed with it, so they go, as they do with a column whose values move (`renameOnto`), and are built again once the later
+   * field is there. (Not where the schema is left to migrations: what they built over the old field is that field's.)
+   * Whether there was one.
+   */
+  async clearForRename(model: string, field: string, indexes: readonly IndexSpec[]): Promise<boolean> {
+    if (!this.ensureSchema) return false;
+    const [stored, fts5] = [await this.storedIndexes(model), this.dialect.name === "sqlite" ? await this.storedFts5(model) : []];
+    const over = indexes.filter(({ name }) => {
+      const found = stored?.get(physicalIndexName(model, name, this.dialect.maxIdentifierLength));
+      return (found && readsColumn(found.sql, field)) || fts5.some((index) => index.name === name && index.fields.includes(field));
+    });
+    for (const { name } of over) await this.dropIndexNamed(model, name);
+    return over.length > 0;
+  }
+
+  /**
    * Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. `ahead`:
    * what to run before it, in the same transaction.
    */
@@ -611,15 +629,10 @@ export class SqlBackend
   private async sqliteKeepingIndexes(op: Extract<MigrationOp, { kind: "retypeField" | "dropField" }>, statements: Statement[]): Promise<Statement[]> {
     if (!statements.some((statement) => /\bDROP COLUMN\b/i.test(statement.sql))) return statements;
     const rows = await this.exec.run(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`, [op.model]);
-    const field = op.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Quoted as this backend writes it, or bare (a schema written by hand, or by a migration file).
-    const reads = new RegExp(`"${field}"|\\b${field}\\b`);
-    // What the index is over: neither its own name and its table's nor a value in its predicate.
-    const over = (sql: string) => sql.replace(/^.*?\bON\s+(?:"(?:[^"]|"")*"|\S+)/is, "").replace(/'(?:[^']|'')*'/g, "''");
-    const covering = rows.filter((row) => reads.test(over(String(row.sql))));
+    const covering = rows.filter((row) => readsColumn(String(row.sql), op.field));
     if (!covering.length) return statements;
     // An amount is stored as digits of its own, which the number in a predicate doesn't compare with.
-    const inPredicate = (row: Record<string, unknown>) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "");
+    const inPredicate = (row: Record<string, unknown>) => columnPattern(op.field).test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "");
     const compares = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find(inPredicate) : undefined;
     if (compares) {
       throw new Error(
@@ -3571,6 +3584,16 @@ function columnKind(columnType: string): string | undefined {
   const kind = fieldTypeOfColumn(name);
   return kind !== "text" || /^(text|longtext|varchar|character varying)$/i.test(name) ? kind : undefined;
 }
+
+/** `field` in the SQL of an index: quoted as this backend and the catalogs write it, or bare. */
+const columnPattern = (field: string): RegExp => {
+  const name = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`["\`]${name}["\`]|\\b${name}\\b`);
+};
+
+/** Whether the index `sql` (`StoredIndex`) defines is over a column: not its own name, its table's, or a value in its predicate. */
+const readsColumn = (sql: string, field: string): boolean =>
+  columnPattern(field).test(sql.replace(/^.*?\bON\s+(?:(?:"(?:[^"]|"")*"|[^\s("]+)){0,3}/is, "").replace(/'(?:[^']|'')*'/g, "''"));
 
 /** Whether an index guards nothing: a plain one, or a unique one that was never finished. */
 const isPlain = (index: StoredIndex): boolean => !index.unique || !index.valid;

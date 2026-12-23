@@ -636,6 +636,13 @@ export async function clearForField(backend: Backend, op: MigrationOp & { kind: 
   if (typeof clear === "function") await clear.call(backend, op, declared, options.ctx);
 }
 
+/** Before a rename on a store with columns: take off what is built there for another field (`SqlBackend.clearForRename`). */
+export async function clearForRename(backend: Backend, model: string, field: string, indexes: IndexSpec[]): Promise<boolean> {
+  type Clear = (model: string, field: string, indexes: IndexSpec[]) => Promise<boolean>;
+  const { clearForRename: clear } = backend as Partial<{ clearForRename: Clear }>;
+  return indexes.length > 0 && typeof clear === "function" && (await clear.call(backend, model, field, indexes));
+}
+
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {
   if (!isSchemaAware(backend)) return;
   try {

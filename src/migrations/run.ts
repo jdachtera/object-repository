@@ -16,7 +16,16 @@ import { isMigrationLowering, isMigrationObserving, isModelProbing, isSchemaAwar
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { applyOp, assertUniqueBuildable, clearForField, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
+import {
+  applyOp,
+  assertUniqueBuildable,
+  clearForField,
+  clearForRename,
+  isColumnar,
+  liveFields,
+  reappliesSafely,
+  type ExecuteOptions
+} from "./execute.ts";
 import { MigrationBlockedError, MigrationInterruptedError, SchemaVersionError } from "./errors.ts";
 import {
   acquireLock,
@@ -746,6 +755,10 @@ async function executeOps(
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
     if (op.kind === "addField") await clearForField(backend, op, executing);
+    if (op.kind === "renameField") {
+      const others = ofLaterField(options, op, remaining(options, ops, index));
+      if (await clearForRename(backend, op.model, op.from, others)) options.registered.add(op.model);
+    }
     // Ahead of the step: were it to fail with the index gone already, the model would be registered with it again, and
     // a run that goes on from here find it built.
     if (op.kind === "dropIndex") followLayout(options, op);
@@ -836,6 +849,17 @@ function isChangedLater(op: MigrationOp, later: readonly MigrationOp[], columnar
     const moved = step.kind === "dropField" ? step.field : step.kind === "renameField" ? step.from : undefined;
     return columnar && moved !== undefined && isOver(op.index, moved);
   });
+}
+
+/** The indexes the application declares over the name a rename frees, where a later step gives it to another field: that one's. */
+function ofLaterField(options: Running, op: Extract<MigrationOp, { kind: "renameField" }>, later: readonly MigrationOp[]): IndexSpec[] {
+  const taken = later.some((step) => {
+    if (!("model" in step) || step.model !== op.model) return false;
+    if (step.kind === "addField") return step.field === op.from;
+    return (step.kind === "renameField" || step.kind === "copyField") && step.to === op.from;
+  });
+  const own = options.declared[op.model]?.indexes ?? [];
+  return taken ? (options.models?.[op.model]?.indexes ?? []).filter((index) => own.includes(index) && isOver(index, op.from)) : [];
 }
 
 /**

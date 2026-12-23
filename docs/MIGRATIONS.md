@@ -431,7 +431,9 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
 13. **Renaming or dropping an indexed field.** On IndexedDB and Mongo an index stays on the old field path
     (on SQL it follows the column, SQLite's text index too, and a dropped column takes every index over it along, one
     over several fields included; an index over a relation's stays, and is for a `dropIndex`). Drop the index before
-    the rename and add it on the new name after. What
+    the rename and add it on the new name after. An index the model declares over a name that the run gives to another
+    field once the old one is renamed is taken for that field's: on SQL the rename drops it, and it is built over the
+    new field by the end of the run (not with `ensureSchema: false`). What
     a `portable` index kept of the old field stays under the old name: drop it too
     (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`). While the window is open,
     `search(…, { index })` leaves a text index over the renamed field out and reads the records instead.

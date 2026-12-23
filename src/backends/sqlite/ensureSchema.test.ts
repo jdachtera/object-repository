@@ -9,7 +9,7 @@ import { RepositoryManager } from "../../repository/RepositoryManager.ts";
 import { eq } from "../../expressions/index.ts";
 import { text } from "../../properties/factories.ts";
 import { UniqueConstraintError } from "../util/unique.js";
-import type { MigrationBuilder } from "../../migrations/types.ts";
+import type { Migration, MigrationBuilder } from "../../migrations/types.ts";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -67,13 +67,13 @@ describe("ensureSchema: false", () => {
     const orm = new RepositoryManager({ backend: new SQLiteBackend(nodeDb(raw), { ensureSchema: false }) });
     const contacts = orm.define({ name: "email", properties: { kind: text(), value: text() }, indexes: [kinds] });
     const fields = ["kind", "value", "email"].map((name) => ({ name, type: "text" }));
-    await orm.migrate([
-      {
-        name: "1",
-        up: (m) => m.createModel("email", fields, [{ ...kinds, where: kinds.where.serialize() }, { name: "mail", fields: ["email"] }])
-      },
-      { name: "2", up: (m) => m.dropField("email", "email") }
-    ]);
+    const create: Migration = {
+      name: "1",
+      up: (m) => m.createModel("email", fields, [{ ...kinds, where: kinds.where.serialize() }, { name: "mail", fields: ["email"] }])
+    };
+    await orm.migrate([create]);
+    raw.exec("CREATE INDEX by_hand ON email(email)");
+    await orm.migrate([create, { name: "2", up: (m) => m.dropField("email", "email") }]);
     expect(raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all()).toEqual([{ name: "email_kind" }]);
     await contacts.create({ kind: "email", value: "x" });
     await contacts.create({ kind: "phone", value: "x" });
