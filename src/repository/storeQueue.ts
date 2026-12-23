@@ -399,8 +399,9 @@ export async function flushAlone(
 ): Promise<PersistResult> {
   const store = StoreQueue.of(backend);
   const flush = (queue: () => void) => store.within(own, backend, () => {
+    const asked = store.queueing!;
     queue();
-    return store.flush(own, backend, ctx);
+    return (asked.outcome = store.flush(own, backend, ctx)); // of this one: what a hook has written goes with it alone
   });
   try {
     own.outcome = repeatedly(own, queue, flush, again, own.carried.length);
@@ -426,8 +427,16 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
   const waiting = StoreQueue.of(store);
   const own = new Batch();
   own.isShared = true;
+  /** What a hook is told of what it wrote as this was queued: what became of the flush it was queued for, and not of the next. */
+  let tell: (stored: Promise<PersistResult>) => void = () => {};
+  const queued = (now: () => void) => waiting.within(own, store, () => {
+    const outcome = new Promise<PersistResult>((resolve) => (tell = resolve));
+    outcome.catch(() => {}); // (none may ask)
+    waiting.queueing!.outcome = outcome;
+    now();
+  });
   try {
-    waiting.within(own, store, queue);
+    queued(queue);
   } catch (error) {
     waiting.discard(own, store, error); // a layer beneath refused one of them as it was queued: that is nobody else's affair
     throw error;
@@ -444,19 +453,22 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
       const flush = (now: () => void) => {
         if (now !== queue) {
           own.queue = undefined;
-          waiting.within(own, store, now);
+          queued(now);
         }
-        return waiting.within(own, store, () => {
+        const stored = waiting.within(own, store, () => {
           store.restorePending!(along.queue!);
           waiting.launch(along);
           return waiting.flush(own, store, ctx);
         });
+        tell(stored);
+        return stored;
       };
       const result = await repeatedly(own, queue, flush, again);
       along.settle(result);
       own.settle(result);
       return result;
     } catch (error) {
+      tell(rejected(error)); // (where that flush was never begun)
       const isKept = forgetFlush(error);
       if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
       else along.drop(error);

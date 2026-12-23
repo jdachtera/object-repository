@@ -128,10 +128,11 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
 
 /**
  * A flush that is judged again because someone wrote in between is one flush to everybody else. The hook beneath runs once
- * more, and its first line goes with what it was for.
+ * more, and its first line goes with what it was for: where it asks what became of that (`asks`), it is told so.
  */
-for (const alone of [true, false]) {
-  const how = alone ? "a client's, alone" : "the application's, with what is queued beneath";
+for (const [alone, asks] of [[true, false], [false, false], [true, true], [false, true]] as const) {
+  const whose = alone ? "a client's, alone" : "the application's, with what is queued beneath";
+  const how = whose + (asks ? ", and a hook that persists" : "");
   onEveryEngine(engines, `a flush that has to be judged again is told of as one: ${how}`, async (store) => {
     const define = (backend: Backend, context: Context) => {
       const orm = new RepositoryManager({ backend, context });
@@ -142,8 +143,12 @@ for (const alone of [true, false]) {
     await job.posts.create({ uuid: "p", tenant: "b", title: "first", note: "0" });
     let lines = 0;
     const log = define(store, system);
+    const told: Array<Promise<string>> = [];
     const beforeSave = (_model: string, record: JsonObject) => {
-      if (record.uuid === "p") log.posts.save(log.posts.createInstance({ uuid: `line ${++lines}`, tenant: "a", title: "" }));
+      if (record.uuid !== "p") return;
+      const line = `line ${++lines}`;
+      log.posts.save(log.posts.createInstance({ uuid: line, tenant: "a", title: "" }));
+      if (asks) told.push(log.posts.persist().then(() => `${line} is stored`, () => `${line} isn't`));
     };
     // (A hidden value that has changed has a save of the whole record made again: it is to be kept.)
     const hide = (_model: string, ctx: Context) => (ctx === system ? null : ["note"]);
@@ -175,6 +180,7 @@ for (const alone of [true, false]) {
     const uuids = async () => (await job.posts.all().listUuids()).sort();
     const before = await uuids();
     expect([lines, before.filter((uuid) => uuid.startsWith("line"))]).toEqual([3, ["line 3"]]);
+    expect(await Promise.all(told)).toEqual(asks ? ["line 1 isn't", "line 2 isn't", "line 3 is stored"] : []);
     expect(before.includes("report")).toBe(!alone);
     await job.posts.persist();
     await log.posts.persist(); // has nothing left
