@@ -8,7 +8,7 @@ import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncReject
 import type { SyncJudge, SyncLogged } from "../core/SyncTarget.ts";
 import { fnv1a } from "../core/hash.ts";
 import { hlcInPlace, hlcPhysicalTime } from "../sync/hlc.ts";
-import { hasField, LoggedRecord, loggedRecords, recordKey, restamped } from "../sync/merge.ts";
+import { fieldOf, hasField, LoggedRecord, loggedRecords, putField, recordKey, restamped } from "../sync/merge.ts";
 import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -19,7 +19,7 @@ import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { validateWireRecord } from "./validateWrite.ts";
 import type { AnyProperty } from "../properties/infer.ts";
 import { parse } from "../expressions/parse.ts";
-import { authoritative, substituteNode } from "../repository/mirror.ts";
+import { substituteNode } from "../repository/mirror.ts";
 import { isDerivedName } from "../repository/derived.ts";
 
 /**
@@ -326,7 +326,18 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** Whether `ctx` may write `record` of `model` under the write policy. */
   private writable(model: string, record: JsonObject, ctx: Context): boolean {
-    return !this.policy || mayWrite(this.policy, model, authoritative(record, this.mirrors(model)), ctx);
+    if (!this.policy) return true;
+    const mirrors = this.mirrors(model);
+    if (!mirrors.size) return mayWrite(this.policy, model, record, ctx);
+    // `authoritative`, without a copy of the record: a push may have a thousand small changes of a large one.
+    const before = [...mirrors.keys()].map((name) => [name, fieldOf(record, name)] as const);
+    const held = [...mirrors].map(([canonical, legacy]) => [canonical, fieldOf(record, legacy)] as const);
+    try {
+      for (const [canonical, value] of held) putField(record, canonical, value);
+      return mayWrite(this.policy, model, record, ctx);
+    } finally {
+      for (const [name, value] of before) putField(record, name, value);
+    }
   }
 
   /** A change as `ctx` may see it, or `null` when it may not see it at all. */
@@ -506,9 +517,12 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** The policy as a target asks it about each change it is to store under `ctx`. */
   private judge(ctx: Context): SyncJudge {
-    return (change, logged, merged) => {
+    return (change, logged, as) => {
       try {
-        return this.authorize(change, logged, merged ?? false, ctx);
+        if (as !== "base") return this.authorize(change, logged, as === "merged", ctx);
+        // A merge is told what its base was: of a record that was another's then, it would tell that on.
+        if (this.visible(change.model, change.record, ctx)) return change;
+        throw new PolicyError(`"${change.model}" can't be merged from there.`);
       } catch (error) {
         return refusal(error);
       }

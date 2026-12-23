@@ -133,13 +133,14 @@ export interface SyncLogged {
  * Says what may become of a pushed change, given what the log has of its record: the target reads that where nothing else
  * can be stored before this change is, and takes the changes of the push before it into it. Answers the change to
  * store, why it is refused, or `null` where it comes to nothing: the client is then answered what stands, as for a
- * change that is beaten. `merged`: this is what the target's `merge` made of a change that was judged before.
+ * change that is beaten. `as`: `"merged"` for what the target's `merge` made of a change that was judged before, and
+ * `"base"` for the logged change it would start that from, which is given to no merge where the answer refuses it.
  * A refusal comes back without what the record stands at (`SyncRejection.current`): whoever judges looks it up.
  */
 export type SyncJudge = (
   change: SyncChange,
   logged: SyncLogged,
-  merged?: boolean
+  as?: "merged" | "base"
 ) => SyncChange | Pick<SyncRejection, "code" | "message"> | null;
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */

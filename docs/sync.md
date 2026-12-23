@@ -129,7 +129,8 @@ const backend = new SyncBackend({
 
 Each pushed change names its base, the server version its client last had. The server takes it while
 the record still stands there, merges it with what it missed (the merged record comes back in the push
-result and every client pulls it), or refuses it. A refused edit is not dropped: it stays on its client,
+result and every client pulls it), or refuses it (also where one push has it merge a large record again and again: each merge is
+stored as the whole record). A refused edit is not dropped: it stays on its client,
 held, and pulls leave it alone; `onConflict` hears what the server has instead. The client's next save of
 the record, changed or as it is, pushes from that version and settles it. A pull never replaces a record with local changes
 still to push. Queued changes of one record are pushed as one, the latest. Merging reads the base from
@@ -316,7 +317,9 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   reads those changes from its log for each pull and push, so run `compact()` where records are edited often.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
-  servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at
+  servers take at most `maxBodyBytes` (default 1 MiB). Of one record it carries one change; more of them are taken until
+  what the server has to store or look at with each (a merge, `stamp`, hidden fields) comes to 16 MiB more than was sent, and
+  the rest refused (`TOO_MANY_CHANGES`). `SyncBackend` pushes up to 500 changes or about 512 kB at
   a time, and less once a server answers that it was too much (`TOO_MANY_CHANGES`, `PAYLOAD_TOO_LARGE`, a
   proxy's 413) or connections keep breaking on it. A record too large by itself stays in the outbox while the
   others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.

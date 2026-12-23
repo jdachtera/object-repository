@@ -270,6 +270,27 @@ describe("SyncTargetAdapter options form: pushes", () => {
       expect((await target.latest("Note", "n1", admin))!.record).toMatchObject({ owner: "bob", text: "published", n: 7 });
     });
 
+    it("and that starts from no version of it its user couldn't see", async () => {
+      const bases: unknown[] = [];
+      const merge: SyncMerge = ({ base, ours, theirs }) => {
+        bases.push(base?.text);
+        return ours.record!.text === base!.text ? { ...theirs.record } : null; // (so the answer says whether it is that)
+      };
+      const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true, merge });
+      const { adapter } = serve(target);
+      const of = (owner: string, version: string, base: string | null, text: string) => ({ ...change("n1", { owner, text }, version), base: base && hlc(base) });
+      await push(adapter, [of("alice", "v1", null, "pin 1234")], alice);
+      await push(adapter, [{ ...of("alice", "v2", "v1", ""), kind: "removed" }], alice);
+      await push(adapter, [of("bob", "v3", "v2", "bob's"), of("bob", "v4", "v3", "bob's own")], bob);
+      const answers = [];
+      for (const guess of ["pin 0000", "pin 1234"]) answers.push(await push(adapter, [of("bob", "v5", "v1", guess)], bob));
+      expect(answers[1]).toEqual(answers[0]);
+      expect(refusals(answers[0]!)).toEqual(["STALE_BASE"]);
+      expect(bases).toEqual([]);
+      expect(refusals(await push(adapter, [of("bob", "v6", "v3", "bob's")], bob))).toEqual([]); // his own he can
+      expect(bases).toEqual(["bob's"]);
+    });
+
     it("and stores nothing of a push while judging which a rule fails", async () => {
       const failing: AccessPolicy = {
         write: (_model, { text }) => {
@@ -631,6 +652,24 @@ describe.each([
     await closed.target.push([change("n1", { ...written, user: "bob" }, "v2")], alice);
     expect(await closed.pulled(bob)).toEqual([]);
     expect((await closed.pulled(alice)).at(-1)).not.toHaveProperty("hash");
+  });
+
+  it("asks who may write a large record without a copy of it for each small change, and leaves it as it is", async () => {
+    const { target, adapter } = await setup();
+    const names = Array.from({ length: 20_000 }, (_, i) => `f${i}`);
+    const by = (version: string, record: JsonObject): SyncChange => {
+      const change_ = change("n2", record, version);
+      return { ...change_, fieldVersions: Object.fromEntries(Object.keys(record).map((name) => [name, change_.version])) };
+    };
+    // (The new name has what a build that doesn't write the old one put there.)
+    const large = { owner: "stale", user: "alice", ...Object.fromEntries(names.map((name) => [name, 1])) };
+    expect(refusals(await push(adapter, [by("v1", large)], alice))).toEqual([]);
+    const from = performance.now();
+    const small = Array.from({ length: 300 }, (_, i) => ({ ...by(`v${i + 2}`, { text: `t${i}` }), record: { uuid: "n2", user: "alice", text: `t${i}` } }));
+    expect(refusals(await push(adapter, small, alice))).toEqual([]);
+    expect(performance.now() - from).toBeLessThan(1_500); // (five seconds)
+    const logged = await target.standing!([{ model: "Note", uuid: "n2" }], alice);
+    expect(logged[0]!.record).toMatchObject({ owner: "stale", user: "alice", text: "t299", f19999: 1 });
   });
 });
 

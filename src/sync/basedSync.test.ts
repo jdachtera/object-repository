@@ -4,7 +4,7 @@
  * overwrites an edit it never saw; a refused edit stays on its client, held, until it saves again.
  */
 import { describe, it, expect } from "vitest";
-import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { InMemoryBackend, UniqueConstraintError } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
 import type { JsonObject } from "../core/types.js";
@@ -346,6 +346,85 @@ describe("based sync (compare and set)", () => {
     expect(refused).toEqual(["UNIQUE_CONSTRAINT"]);
     expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
     expect(await target.history("Note", "n1")).toHaveLength(1);
+  });
+
+  it("a small push doesn't become a large one by what it is merged with", async () => {
+    const { target } = server({ merge: byField, wire: false });
+    const v = (at: number) => `${String(1_700_000_000_000 + at).padStart(15, "0")}:000000:d${at}`;
+    const change = (at: number, base: number | null, record: JsonObject): SyncChange => ({
+      model: "Note", uuid: "n1", kind: "saved", version: v(at), base: base === null ? null : v(base), record: { uuid: "n1", ...record }
+    });
+    await target.push([change(1, null, {})], ctx);
+    await target.push([change(2, 1, { body: "x".repeat(8 * 1024 * 1024) })], ctx);
+    // Each is the whole record once it is merged: forty of them, of a hundred bytes, came to 320 MB, stored and in memory.
+    const pushed = await target.push(Array.from({ length: 40 }, (_, i) => change(10 + i, 1, { [`f${i}`]: i })), ctx);
+    expect(pushed.merged!.length).toBeLessThan(10);
+    expect(new Set(pushed.rejected!.map(({ code }) => code))).toEqual(new Set(["TOO_MANY_CHANGES"]));
+    expect(pushed.merged!.length + pushed.rejected!.length).toBe(40);
+    // What wasn't merged is pushed again.
+    const again = await target.push([change(49, 1, { f39: 39 })], ctx);
+    expect(again.merged![0]!.record).toMatchObject({ f0: 0, f39: 39 });
+  });
+
+  it("nor one a stamp hook looks at a large record for with each change", async () => {
+    let calls = 0;
+    const target = new BackendSyncTarget(new InMemoryBackend(), { stamp: ({ record }) => (calls++, { ...record, who: "server" }) });
+    const v = (at: number) => `${String(1_700_000_000_000 + at).padStart(15, "0")}:000000:d`;
+    const change = (at: number, record: JsonObject): SyncChange => ({
+      model: "Note", uuid: "n1", kind: "saved", version: v(at), record: { uuid: "n1", ...record },
+      fieldVersions: Object.fromEntries(Object.keys(record).map((name) => [name, v(at)]))
+    });
+    await target.push([change(1, { body: "x".repeat(8 * 1024 * 1024) })], ctx);
+    const pushed = await target.push(Array.from({ length: 40 }, (_, i) => change(10 + i, { [`f${i}`]: i, who: "me" })), ctx);
+    expect(calls).toBeLessThan(10);
+    expect(pushed.acknowledged.length + pushed.rejected!.length).toBe(40);
+    expect(new Set(pushed.rejected!.map(({ code }) => code))).toEqual(new Set(["TOO_MANY_CHANGES"]));
+    const [stands] = await target.standing([{ model: "Note", uuid: "n1" }], ctx);
+    expect(stands!.record).toMatchObject({ f0: 0, who: "server" });
+    // One of each record is looked at whatever it holds.
+    const each = Array.from({ length: 5 }, (_, i) => ({ ...change(60, { body: "x".repeat(4 * 1024 * 1024) }), uuid: `m${i}` }));
+    expect((await target.push(each, ctx)).rejected).toBeUndefined();
+  });
+
+  it("a push of records that hand a unique value on to each other takes no commit for each pair of them", async () => {
+    const store = new InMemoryBackend();
+    store.registerModel("Current", [{ name: "name", fields: [{ path: "name" }], unique: true }]);
+    let commits = 0;
+    const beforeCommit = (accepted: readonly SyncChange[]): void => {
+      commits++;
+      for (const { uuid, record } of accepted) store.save("Current", { uuid, name: record!.name! }, ctx);
+    };
+    const target = new BackendSyncTarget(store, { beforeCommit });
+    const names = async () => (await store.query({ ...allNotes, model: "Current" }, ctx)).map(({ name }) => Number(name)).sort((a, b) => a - b);
+    const all = Array.from({ length: 80 }, (_, i) => i);
+    const push = (order: readonly number[], by: number) =>
+      target.push(order.map((i) => ({ model: "Note", uuid: `n${i}`, kind: "saved", version: `v${by}`, record: { uuid: `n${i}`, name: i + by } })), ctx);
+    await push(all, 0);
+    for (const [by, order] of [[1, all], [2, [...all].reverse()]] as const) {
+      commits = 0;
+      const { acknowledged, rejected } = await push(order, by);
+      expect([acknowledged.length, rejected, await names()]).toEqual([80, undefined, all.map((i) => i + by)]);
+      expect(commits).toBeLessThan(400); // (6,400: with the last of them first, one more fits each time round)
+    }
+    // In an order made for it that still goes on for long: it ends all the same, and says what isn't stored.
+    const from = Date.now();
+    const zigzag = all.map((i) => (i % 2 ? (79 - i) / 2 : 79 - (79 - 1 - i) / 2));
+    const { acknowledged, rejected } = await push(zigzag, 3);
+    expect(acknowledged.length + (rejected?.length ?? 0)).toBe(80);
+    expect(Date.now() - from).toBeLessThan(15_000);
+  });
+
+  it("a push that fails for good fails at once, and holds up no other", async () => {
+    const store = new InMemoryBackend();
+    const persist = store.persist.bind(store);
+    store.persist = (context) => (blocked ? Promise.reject(new UniqueConstraintError("__sync_changes__", ["parent"])) : persist(context));
+    let blocked = false;
+    const { target } = server({ store, wire: false });
+    await target.push([{ model: "Note", uuid: "n1", kind: "saved", version: "1", record: { uuid: "n1" } }], ctx);
+    blocked = true;
+    const began = Date.now();
+    await expect(target.push([{ model: "Note", uuid: "n1", kind: "saved", version: "2", record: { uuid: "n1" } }], ctx)).rejects.toThrow("Unique constraint");
+    expect(Date.now() - began).toBeLessThan(5_000); // (it was tried for ten seconds)
   });
 
   it("compares and sets across processes: two hubs over one store never both take a change from one version", async () => {
