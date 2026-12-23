@@ -3075,7 +3075,9 @@ function compareValues(
   const compared = { [MONGO_CMP[op]]: [l, r] };
   const ordered = present.length ? { $and: [...present, compared] } : compared;
   if (op === "<" || op === ">" || !bothNullable) return ordered;
-  return { $or: [{ $eq: [orNull(l), orNull(r)] }, ordered] };
+  // Two arrays or objects have no order, equal ones included: where both may be one, only null is as good as itself.
+  const composite = [left, right].every((side) => [undefined, "mixed"].includes(natives.kind(side.serialize(), "null")));
+  return { $or: [composite ? { $and: [l, r].map((value) => ({ $eq: [orNull(value), null] })) } : { $eq: [orNull(l), orNull(r)] }, ordered] };
 }
 
 /** Whether `value` is of a kind that has an order: an array or an object has none. */
@@ -3102,10 +3104,15 @@ function sameKind(natives: NativeFields, ...sides: ReadonlyArray<[ValueExpr, Mon
 }
 
 /**
- * Whether a value expression reads no field. Mongo works such a one out while it plans the query, down to branches
- * that would never be taken, and fails the command over `$trim` of a number: these are worked out here.
+ * Whether a value expression reads no field: such a one is worked out here. Mongo works out what it finds to be
+ * constant while it plans the query, down to branches that would never be taken, and fails the command over `$trim`
+ * of a number there. It finds more than these (`$or` of true and a field), so what is tested for its type is also
+ * converted to it (`asText`, `asNumber`).
  */
 const isConstant = (expr: ValueExpr): boolean => valueFields(expr.serialize()).length === 0;
+
+const asText = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "string", onError: "", onNull: "" } });
+const asNumber = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "double", onError: 0, onNull: 0 } });
 
 /** The white space `Number()` takes off a text. `$trim` alone takes U+0000 too, by which a stored key begins (`core/bigint.ts`). */
 const BLANKS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
@@ -3116,7 +3123,7 @@ const BLANKS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u200
  * in hexadecimal, octal or binary, and an array of one number, are 0 here and that number there.)
  */
 function numberFrom(value: MongoExpr): MongoExpr {
-  const trimmed = { $trim: { input: "$$v", chars: BLANKS } };
+  const trimmed = { $trim: { input: asText("$$v"), chars: BLANKS } };
   const spelled = { $and: [isKind("$$v", "text"), { $regexMatch: { input: trimmed, regex: NUMERIC_TEXT_SOURCE } }] };
   return {
     $let: {
@@ -3141,10 +3148,11 @@ function numberFrom(value: MongoExpr): MongoExpr {
  * commas between them (`nested`: not of one inside it).
  */
 function textFrom(value: MongoExpr, nested = false): MongoExpr {
-  const whole = { $and: [{ $eq: ["$$v", { $trunc: "$$v" }] }, { $lte: [{ $abs: "$$v" }, Number.MAX_SAFE_INTEGER] }] };
+  const whole = { $and: [{ $eq: ["$$v", { $trunc: asNumber("$$v") }] }, { $lte: [{ $abs: asNumber("$$v") }, Number.MAX_SAFE_INTEGER] }] };
   const join = () => {
     const element = { $concat: [{ $cond: [{ $eq: ["$$this", 0] }, "", ","] }, textFrom({ $arrayElemAt: ["$$v", "$$this"] }, true)] };
-    return { $reduce: { input: { $range: [0, { $size: "$$v" }] }, initialValue: "", in: { $concat: ["$$value", element] } } };
+    const size = { $size: { $cond: [{ $isArray: "$$v" }, "$$v", []] } };
+    return { $reduce: { input: { $range: [0, size] }, initialValue: "", in: { $concat: ["$$value", element] } } };
   };
   return {
     $let: {
@@ -3158,7 +3166,7 @@ function textFrom(value: MongoExpr, nested = false): MongoExpr {
             { case: { $eq: [{ $type: "$$v" }, "object"] }, then: "[object Object]" },
             ...(nested ? [] : [{ case: { $isArray: "$$v" }, then: join() }])
           ],
-          default: { $convert: { input: "$$v", to: "string", onError: "", onNull: "" } }
+          default: asText("$$v")
         }
       }
     }
@@ -3176,17 +3184,19 @@ function textFrom(value: MongoExpr, nested = false): MongoExpr {
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
-function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
+function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>, natives: NativeFields): MongoExpr {
   if (isConstant(operand)) {
     const constant = operand.evaluate({});
     const date = new Date(constant === null ? NaN : Number(constant));
     return { $literal: Number.isNaN(date.getTime()) ? null : date };
   }
   const value = operand.compile(values);
+  const kind = natives.kind(operand.serialize(), "text");
   // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
-  const trimmed = { $trim: { input: value } };
+  const trimmed = { $trim: { input: kind === "text" ? value : asText(value) } };
   const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
-  const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
+  const spelled = kind === undefined || kind === "text" || kind === "mixed";
+  const double = { $convert: { input: spelled ? read : value, to: "double", onError: null, onNull: null } };
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
@@ -3281,38 +3291,39 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-      const date = toMongoDate(operand, values);
+      const date = toMongoDate(operand, values, natives);
       return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: mongoTimezone(timezone) } : date };
     },
     datestring: (format, operand, timezone) => ({
-      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) }
+      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values, natives), ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
       if (isConstant(operand)) return { $literal: applyFn(name, operand.evaluate({}), args) };
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
       const value = operand.compile(values);
+      const text = natives.kind(operand.serialize(), "text") === "text" ? value : asText(value);
       const isString = { $eq: [{ $type: value }, "string"] };
       // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
-      if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };
+      if (name === "length") return { $cond: [isString, { $strLenCP: text }, null] };
       if (name === "substr") {
         const start = Number(args[0]);
-        const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: value }, start] }, 0] } : Number(args[1]);
-        return { $cond: [isString, { $substrCP: [value, start, count] }, null] };
+        const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: text }, start] }, 0] } : Number(args[1]);
+        return { $cond: [isString, { $substrCP: [text, start, count] }, null] };
       }
-      if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: value, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
+      if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
       if (name === "lower" || name === "upper") {
         // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
-        return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: value }, null] };
+        return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: text }, null] };
       }
-      // Numbers as they are; text only where it reads strictly as a number (`NUMERIC_TEXT`), so `$toDouble`
+      // Numbers as they are; text only where it reads strictly as a number (`NUMERIC_TEXT`), so `$convert`
       // never sees what it would read differently from the reference (" 12", "0x1f", "Infinity").
       const number = {
         $switch: {
           branches: [
-            { case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] }, then: { $toDouble: value } },
+            { case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] }, then: { $convert: { input: value, to: "double", onError: null } } },
             // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
             {
-              case: { $and: [isString, { $regexMatch: { input: value, regex: NUMERIC_TEXT_SOURCE } }] },
+              case: { $and: [isString, { $regexMatch: { input: text, regex: NUMERIC_TEXT_SOURCE } }] },
               then: { $convert: { input: value, to: "double", onError: null } }
             }
           ],

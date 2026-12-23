@@ -228,7 +228,7 @@ class DatePartExpr implements ValueExpr {
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
     const ms = value instanceof Date ? value.getTime() : Number(value);
-    if (!Number.isFinite(ms)) return null;
+    if (Number.isNaN(new Date(ms).getTime())) return null; // no number, or one past the last date there is
     return zonedFields(ms, this.timezone)[this.part];
   }
   serialize(): ValueNode {
@@ -361,9 +361,8 @@ class DateToStringExpr implements ValueExpr {
   evaluate(record: JsonObject): JsonValue {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
-    const ms = value instanceof Date ? value.getTime() : Number(value);
-    if (!Number.isFinite(ms)) return null;
-    return formatDate(new Date(ms), this.format, this.timezone);
+    const date = new Date(value instanceof Date ? value.getTime() : Number(value));
+    return Number.isNaN(date.getTime()) ? null : formatDate(date, this.format, this.timezone);
   }
   serialize(): ValueNode {
     return { type: "datestring", format: this.format, operand: this.operand.serialize(), timezone: this.timezone };

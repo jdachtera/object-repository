@@ -24,6 +24,7 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { applyFn } from "../../expressions/values.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
@@ -576,6 +577,10 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
     }
     case "fn": {
+      if (node.operand.type === "lit") {
+        const constant = workedOut(node);
+        return constant.type === "lit" && constant.value === null ? null : value(constant); // Postgres sums no bare NULL
+      }
       const operand = value(node.operand);
       if (!operand) return null;
       if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
@@ -605,6 +610,10 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return null; // datepart / datestring → scan fallback
   }
 }
+
+/** A function of a literal as the literal it gives: its parameter can't be told from those of the function's arguments. */
+const workedOut = (node: ValueNode): ValueNode =>
+  node.type === "fn" && node.operand.type === "lit" ? { type: "lit", value: applyFn(node.fn, node.operand.value, node.args) } : node;
 
 /**
  * An operand of arithmetic. The reference reads each with `Number()`: true is 1, and text is the number it
@@ -683,6 +692,7 @@ function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d:
   // Values of two kinds are never equal and have no order, where an engine reads one as the other: in memory.
   const [leftKind, rightKind] = [left, right].map((node) => valueKind(node, (path) => columns?.get(path)));
   if (leftKind && rightKind && leftKind !== rightKind && leftKind !== "null" && rightKind !== "null") return null;
+  [left, right] = [workedOut(left), workedOut(right)];
   const l = compileValue(left, d, columns);
   const r = compileValue(right, d, columns);
   return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;

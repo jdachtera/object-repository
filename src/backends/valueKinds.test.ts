@@ -9,7 +9,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { array, bigint, boolean, date, decimal, embedded, float, integer, json, text } from "../properties/factories.js";
 import { any, and, compare, eq, gt, neq, not, or } from "../expressions/builders.js";
 import {
-  add, anyOf, bitAnd, cmp, coalesce, concat, cond, datePart, dateToString, div, field, lit, lower, mod, month, mul, neg, strLen, sub, substr, toInt, year,
+  add, anyOf, bitAnd, cmp, coalesce, concat, cond, datePart, dateToString, div, field, lit, lower, mod, month, mul, neg, replaceAll, strLen, sub, substr, toInt, year,
   type ValueExpr
 } from "../expressions/values.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
@@ -157,7 +157,20 @@ describe("an operator over operands of another kind than it takes", () => {
       length: strLen(5),
       cut: substr(5, 1),
       whole: toInt("5.7"),
-      folded: lower("AB")
+      folded: lower("AB"),
+      replaced: replaceAll("a b c", " ", "-"),
+      far: year(1e16), // past the last date there is
+      farZoned: dateToString(-1e16, "%Y", "Europe/Berlin")
+    }));
+
+  onEveryEngine(engines, "what an engine finds to be constant while it plans the query is no trap either", (backend) =>
+    answers(backend, {
+      date: year(anyOf("", field("n"))),
+      number: neg(cmp(null, "<", field("profile.score"))),
+      text: concat(anyOf(true, field("n")), "x"),
+      length: strLen(cond(anyOf(true, field("n")), 5, field("profile.name"))),
+      list: cmp(field("profile"), "<=", field("profile")),
+      replaced: cmp(field("label"), "=", replaceAll("1-2", "-", ""))
     }));
 
   onEveryEngine(engines, "any() takes a condition that computes, by itself and beside others", async (backend) => {
