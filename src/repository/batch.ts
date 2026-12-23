@@ -58,12 +58,12 @@ export class Batch {
   size = 0;
   readonly removals: Removal[] = [];
   /** The models of both. */
-  readonly models = new Set<string>();
+  readonly models: Set<string> = new Set();
   /**
    * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
    * has been. Of every repository of the manager: a save cascades across models, and one `persist` writes them all.
    */
-  readonly held = new Map<object, () => void>();
+  readonly held: Map<object, () => void> = new Map();
   /**
    * Whether it is set apart from what others queue: then its part of the backend's queue is in `queue` while it isn't being
    * queued to. Else it is what is on the queue, all of it, and grows until it is flushed.

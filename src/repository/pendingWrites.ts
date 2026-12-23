@@ -231,7 +231,7 @@ export class PendingWrites {
   }
 
   /** Something else is queued to now: `batch`, or what goes with another's (`StoreQueue.within`). */
-  setAside(batch = new Batch(this)): void {
+  setAside(batch: Batch = new Batch(this)): void {
     this.asides.push(this.current);
     this.current = batch;
   }

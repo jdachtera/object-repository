@@ -66,15 +66,15 @@ export function queueHolder(backend: Backend): Backend {
  */
 export class StoreQueue {
   /** The managers with writes on it. */
-  readonly writers = new Set<PendingWrites>();
+  readonly writers: Set<PendingWrites> = new Set();
   /** What is being queued to, until its flush has begun. */
   queueing: Queueing | undefined;
   /** The batch whose flush begins, in the turn it does. */
   private launching: Batch | undefined;
   /** The batches taken off it for a flush that waits for its turn, in the order they were taken. */
-  readonly waiting = new Set<Batch>();
+  readonly waiting: Set<Batch> = new Set();
   /** What the flushes under way carry, each manager's part by itself. */
-  readonly flying = new Set<Batch>();
+  readonly flying: Set<Batch> = new Set();
   /** See `keepsQueue`: a flush needn't wait for those under way, then. */
   isInOrder = false;
 
