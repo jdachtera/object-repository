@@ -136,7 +136,9 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   be built: `onProvisionError` hears of it, and searches read the matching records until a migration has
   changed the column.
 - **Limits:** a value in `_extra` or in an `array()`/`embedded()` column is JSON text, so a range or a
-  sort over it runs in memory. Declare a column for a field you sort or range over.
+  sort over it runs in memory. Declare a column for a field you sort or range over. A text in such a value that was
+  cut inside an emoji is stored with U+FFFD for the half character, as the driver writes it in a text column (on
+  MySQL and SQLite too).
 
 ## MySQL
 
@@ -164,7 +166,8 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
   through the word lists of a `portable` text index. `nearest()` compares in the process.
 - **Limits:** the backend reads `DOUBLE` and `BIGINT` exactly, working around mysql2's rounding.
   MySQL has no partial indexes: a partial unique index is emulated with key parts that are `NULL`
-  where its predicate doesn't hold, and a `NULL` key is never a duplicate.
+  where its predicate doesn't hold, and a `NULL` key is never a duplicate. A value nested deeper than 100 levels
+  in an `array()`, `embedded()` or undeclared field is refused, since MySQL couldn't read the column after.
 
 ## Mongo
 

@@ -46,7 +46,8 @@ without FTS5 keeps the portable search, as does an index declared over other fie
 SQLite reads a row from its start, so a column behind a vector costs reading through some 19 KB of it. Keep
 that order in a schema of your own: every other column and `_extra` first, vectors last.
 
-`NULL` means absent: a stored `null` in a non-`nullable()` scalar reads back as missing.
+`NULL` means absent: a stored `null` in a non-`nullable()` scalar reads back as missing. A value nested deeper than
+1,000 levels in an `array()`, `embedded()` or undeclared field is refused: SQLite couldn't read the column after.
 
 Indexes are column indexes named `<model>_<index>`. A unique index over a path into an `embedded()`
 field is built on the JSON value at that path. A partial unique index's predicate becomes the index's
@@ -97,7 +98,8 @@ Everything compiles to SQL except:
 - A date part or `dateToString` with an IANA timezone. SQLite's `strftime` has no zones, so the rows are
   filtered or grouped in memory, with the same results as elsewhere.
 - A value expression over operands of another kind than its operator takes: arithmetic over a `text()` field, a
-  `float()` or `boolean()` in a `concat`, values of two kinds compared or side by side in a `coalesce` or `cond`.
+  `float()` or `boolean()` in a `concat`, values of two kinds compared or side by side in a `coalesce` or `cond`. So
+  does arithmetic over a `decimal()` or `bigint()` field.
 - Filters that can't be compiled whole. Their compilable part narrows the read, and the rest runs over
   those rows. `onScan` reports these.
 

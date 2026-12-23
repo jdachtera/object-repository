@@ -53,6 +53,9 @@ MySQL the callback can read its own uncommitted writes through `tx.repository("U
 transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
 writes, and all of them commit or roll back together (a concurrent writer outside the transaction can
 still change a record between the read and the commit; use a unique key to catch a racing insert).
+An `orm.transaction()` inside another is a transaction of its own: it commits even if the outer one rolls back, and with
+a connection pool it waits for rows the outer one has written, which never ends if the outer one waits for it. (On a
+single Postgres or MySQL connection it is a savepoint of the outer one.)
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.

@@ -117,7 +117,7 @@ aggregates push down to SQL.
 |---|---|---|
 | Turso / libSQL | An adapter onto `@libsql/client`: map `rowsAffected` to `changes` (otherwise `insert: 'ignore'` reports nothing saved and `patchMany` returns 0), and supply `batchWrite` via `client.batch(stmts, 'write')` (otherwise BEGIN and COMMIT are separate calls). `upsert()` stays non-atomic, as on D1. | about 1 day |
 | DocumentDB, Firestore with MongoDB compatibility, Azure DocumentDB, Cosmos DB for MongoDB | A `MongoBackend` option to turn off the automatic partial filter on unique indexes | about 1 day |
-| the same services | A suite that checks each service's error codes (11000, 85, 86, `IndexNotFound`) and the aggregation operators the backend uses (`$expr`, `$toDate`, `$dateToString` with a time zone, `$switch`, pipeline updates). An unsupported operator throws; it doesn't fall back. | 1–2 days per service |
+| the same services | A suite that checks each service's error codes (11000, 85, 86, `IndexNotFound`) and the aggregation operators the backend uses (`$expr`, `$toDate`, `$dateToString` with a time zone, `$switch`, `$split` and `$replaceAll` for a number in a `concat`, pipeline updates). An unsupported operator throws; it doesn't fall back. | 1–2 days per service |
 | CockroachDB | Let callers override `capabilities.transactionalDdl` | under 1 day |
 | PlanetScale serverless driver | A `SqlExecutor` around `@planetscale/database` that maps its errors to mysql2 `errno` values | 1–2 days |
 
