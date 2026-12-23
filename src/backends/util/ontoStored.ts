@@ -20,15 +20,22 @@ export function ontoStored(saves: PersistedChange[], stored: (change: PersistedC
 }
 
 /**
- * Two saves of one record queued one after the other, as one. The later one needn't know what the earlier one writes: it may be
- * of another caller, who has read the record before that.
+ * Several saves of one record queued one after the other, as one. A later one needn't know what an earlier one writes: it may be
+ * of another caller, who has read the record before that. (All at once: a client may send thousands of one record.)
  */
-export function asOne<Save extends { record: JsonObject; dirty?: readonly string[] }>(first: Save, then: Save): Save {
-  const { dirty } = then;
-  if (!dirty) return then;
-  if (!first.dirty) return { ...then, dirty: undefined, record: withFields(first.record, then.record, dirty) };
-  const before = first.dirty.filter((field) => !dirty.includes(field));
-  return { ...then, record: withFields(then.record, first.record, before), dirty: [...before, ...dirty] };
+export function asOne<Save extends { record: JsonObject; dirty?: readonly string[] }>(saves: readonly Save[]): Save {
+  const last = saves[saves.length - 1]!;
+  const whole = saves.map((save) => !save.dirty).lastIndexOf(true);
+  const named = new Map<string, Save>(); // by field, the last save that writes it
+  for (const save of saves.slice(whole + 1)) {
+    for (const field of save.dirty!) {
+      named.delete(field);
+      named.set(field, save);
+    }
+  }
+  const record = { ...(saves[whole] ?? last).record };
+  for (const [field, save] of named) setField(record, field, save.record);
+  return { ...last, record, dirty: whole < 0 ? [...named.keys()] : undefined };
 }
 
 const exact = new WeakSet<JsonObject>();
@@ -49,9 +56,12 @@ export const namesFields = (change: PersistedChange): boolean => change.dirty !=
 
 function withFields(record: JsonObject, from: JsonObject, fields: readonly string[]): JsonObject {
   const next = { ...record };
-  for (const field of fields) {
-    if (from[field] === undefined) delete next[field];
-    else next[field] = from[field];
-  }
+  for (const field of fields) setField(next, field, from);
   return next;
+}
+
+function setField(record: JsonObject, field: string, from: JsonObject): void {
+  const value = Object.prototype.hasOwnProperty.call(from, field) ? from[field] : undefined; // (one may be called `constructor`)
+  if (value === undefined) delete record[field];
+  else record[field] = value;
 }

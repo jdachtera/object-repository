@@ -21,6 +21,7 @@ import { canonicalAggregate, canonicalFilter, canonicalOp, canonicalQuery, Malfo
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyPatch } from "../repository/patch.ts";
+import { declaredModel } from "../backends/util/declaredModels.ts";
 import { registeredAs, registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
@@ -43,6 +44,7 @@ import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import { compactName, isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
 import { isFieldName, validateWireRecord, type ModelLookup } from "./validateWrite.ts";
+import { fewSavesEach } from "./repeatedSaves.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
@@ -363,7 +365,7 @@ export class BackendAdapter implements TransportAdapter {
             conditions?: unknown;
           };
           if (!Array.isArray(saves) || !Array.isArray(removes)) return err("INVALID_RECORD", "persist takes arrays of saves and removes.");
-          for (const change of [...saves, ...removes]) {
+          for (const [at, change] of [...saves, ...removes].entries()) {
             if (typeof change !== "object" || change === null) return err("INVALID_RECORD", "A change must be an object.");
             if (change.insert !== undefined && change.insert !== "fail" && change.insert !== "ignore") {
               return err("INVALID_RECORD", 'insert must be "fail" or "ignore".');
@@ -372,7 +374,7 @@ export class BackendAdapter implements TransportAdapter {
             // Every store stringifies a uuid it deletes or updates by, so `["<uuid>"]` would name a real
             // row while slipping past checks that look for a string. A save may omit it (a fresh insert).
             const uuid = (change.record as { uuid?: unknown } | null)?.uuid;
-            const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
+            const fresh = at < saves.length && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
           const conditionOf = this.removalConditions(removes, conditions);
@@ -383,8 +385,11 @@ export class BackendAdapter implements TransportAdapter {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
           }
+          const indexesOf = (model: string) => declaredModel(this.backend, model)?.indexes ?? registeredIndexes(this.backend, model);
+          const written = fewSavesEach(checked, indexesOf);
+          if (!written) return err("INVALID_REQUEST", "A record is saved too often in one request: save it once, as it is to be.");
           const queue = () => {
-            for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
+            for (const change of written) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
             for (const change of removes) {
               const { where, unmet } = conditionOf(change) ?? {};
               this.backend.remove(change.model, change.record, ctx, where, unmet);

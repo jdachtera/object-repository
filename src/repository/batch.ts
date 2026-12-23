@@ -157,7 +157,8 @@ export function together(first: QueuedWrite | undefined, then: QueuedWrite | und
   if (!first || !then) return then ?? first;
   const saves = first.saves ?? [first];
   for (const save of then.saves ?? [then]) saves.push(save);
-  return { ...asOne(first, then), baseline: first.baseline, instance: first.instance === then.instance ? then.instance : undefined, saves };
+  const instance = first.instance === then.instance ? then.instance : undefined;
+  return { ...asOne([first, then]), baseline: first.baseline, instance, saves };
 }
 
 /** What `write` says of `instance`: another instance of the record needn't know what is saved of this one. */

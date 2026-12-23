@@ -729,7 +729,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         judged.removals.set(key, { ctx, row: before });
         continue;
       }
-      const record = this.merged(change, before);
+      const record = this.merged(change, gives(change) ? undefined : before);
       note(record);
       if (before && !gives(change)) this.authorizeWrite(model, record, ctx);
       let { insert } = change;
