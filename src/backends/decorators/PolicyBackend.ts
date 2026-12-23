@@ -32,6 +32,7 @@ import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, 
 import { flushAlone, keepsQueue } from "../util/flushAlone.ts";
 import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
+import { hiddenNames, mayWrite, readRule } from "../util/ruleAnswers.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { UniqueConstraintError } from "../util/unique.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
@@ -102,7 +103,8 @@ class RecordMoved extends Error {
 }
 
 /**
- * Per-context access rules (ARCHITECTURE.md §8).
+ * Per-context access rules (ARCHITECTURE.md §8). A rule answers at once: a promise from one, a `read` that answers
+ * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string is an error, not a rule.
  *
  * `read` returns an expression AND-ed into every query for a model (row-level security via query
  * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
@@ -339,8 +341,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
     requireName(model);
-    const names = this.policy.hide?.(model, ctx);
-    if (!names || names.length === 0) return null;
+    const names = hiddenNames(this.policy, model, ctx);
+    if (!names) return null;
     const hidden = new Set(names);
     for (const [canonical, legacy] of this.mirrors.get(model) ?? []) {
       if (hidden.has(canonical) || hidden.has(legacy)) {
@@ -428,7 +430,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * the new one couldn't.
    */
   private readFilter(model: string, ctx: Context): Expression | null {
-    const filter = this.policy.read?.(model, ctx) ?? null;
+    const filter = readRule(this.policy, model, ctx);
     const mirrors = this.mirrors.get(model);
     if (!filter || !mirrors) return filter;
     return parse(substituteNode(filter.serialize(), mirrors));
@@ -854,7 +856,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // During an open window the legacy field is the authoritative copy (an older build may have handed the record to
     // someone else through it alone), for this rule as for the read filter.
     const mirrors = this.mirrors.get(model);
-    if (this.policy.write && !this.policy.write(model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
+    if (!mayWrite(this.policy, model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
     }
   }
