@@ -308,6 +308,28 @@ describe("transport review regressions", () => {
     expect(asked.slice(0, 2)).toEqual([undefined, last]);
   });
 
+  it("a feed reads a large event that comes in many pieces, without going over what it has again for each", async () => {
+    const note = `${"\u00e9".repeat(20_001)}${"x".repeat(12_000_000)}`; // of the first, two bytes each, some piece ends within one
+    const events = [{ model: "U", uuid: "big", kind: "saved", record: { note } }, { model: "U", uuid: "next", kind: "removed" }];
+    const bytes = new TextEncoder().encode(`:ok\n\n${events.map((event, n) => `id: s.${n}\ndata: ${JSON.stringify(event)}\n\n`).join("")}`);
+    let at = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (at >= bytes.length) controller.close();
+        else controller.enqueue(bytes.subarray(at, (at += 8_000)));
+      }
+    });
+    const { impl } = fakeFetch(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const seen: unknown[] = [];
+    const start = performance.now();
+    await new Promise<void>((resolve) => {
+      const transport = new HttpTransport("http://x", { fetch: impl, reconnect: false });
+      transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx, resolve);
+    });
+    expect(performance.now() - start).toBeLessThan(2_500); // some 0.1 s; over 5 s where each piece has all of it searched
+    expect(JSON.stringify(seen) === JSON.stringify(events)).toBe(true);
+  });
+
   it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed", async (id) => {
     let asked = 0;
     const server: Server = createServer((_request, response) => {
