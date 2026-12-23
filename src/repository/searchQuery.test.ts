@@ -271,6 +271,28 @@ describe("the engine's text index", () => {
     return found;
   });
 
+  on(["Postgres"], "takes each field's words apart no more often for many phrases than for a few", async (backend) => {
+    const words = Array.from({ length: 200 }, (_, i) => `w${i}`);
+    const { search } = await open(backend, { forth: words.join(" "), other: `${words[0]} ${words[2]}` });
+    const { exec } = backend as unknown as { exec: SqlExecutor };
+    const run = exec.run.bind(exec);
+    let apart = 0; // how often the searches' statements do so for each record
+    exec.run = async (sql, params) => {
+      if (sql.includes('AS "__score"')) apart += sql.split("to_tsvector(").length - 1;
+      return run(sql, params);
+    };
+    const phrases = (count: number, sign = "") => words.slice(1, count + 1).map((word, i) => `${sign}"${word} ${words[i + 2]}"`).join(" ");
+    const times = async (query: string, match?: Match) => {
+      apart = 0;
+      await search(query, match);
+      return apart;
+    };
+    expect(await times(`w0 ${phrases(1, "-")}`)).toBeGreaterThan(0);
+    expect(await times(`w0 ${phrases(190, "-")}`)).toBe(await times(`w0 ${phrases(1, "-")}`));
+    expect(await times(phrases(190), "any")).toBe(await times(phrases(1), "any"));
+    expect(await times(phrases(190))).toBeLessThanOrEqual(await times(phrases(20))); // (as a search without an index)
+  });
+
   on(["Postgres"], "of a dialect with a rank of its own is asked as it always was", async (backend) => {
     await open(backend, TITLES);
     const { fullText } = postgresDialect;
