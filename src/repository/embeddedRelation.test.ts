@@ -122,6 +122,41 @@ function runEmbedSuite(name: string, makeBackend: () => Backend) {
       });
     }
 
+    for (const readThrough of [false, true]) {
+      it(`saves an edit of a child the application has made, though its parent was read again in between${readThrough ? ", read through" : ""}`, async () => {
+        const backend = makeBackend();
+        const orm = new RepositoryManager({ backend, readThrough });
+        const { orders, lineItems, addresses } = defineOrders(orm);
+        const shipTo = addresses.createInstance({ city: "Berlin" });
+        const items = [lineItems.createInstance({ sku: "X", price: 1 }), lineItems.createInstance({ uuid: "y", sku: "Y", price: 2 })];
+        const plain = { uuid: "z", sku: "Z", price: 3 };
+        const { instance } = await orders.create({ uuid: "o", ref: "A", shipTo, items: [...items, plain] });
+        const order = instance as unknown as Order;
+        await orders.all().list();
+        expect([order.shipTo, ...order.items]).toEqual([shipTo, ...items, plain]);
+        [shipTo.city, items[0]!.price, items[1]!.price, plain.price] = ["Bonn", 11, 12, 13];
+        await orders.save(instance).persist();
+        const shown = (await defineOrders(new RepositoryManager({ backend })).orders.get("o")) as unknown as Order;
+        expect([shown.shipTo!.city, ...shown.items.map(({ price }) => price)]).toEqual(["Bonn", 11, 12, 13]);
+        // It is the order's own from then on: there is no such record.
+        expect(await addresses.get(shipTo.uuid)).toBeNull();
+        expect(await lineItems.get("y")).toBeNull();
+      });
+    }
+
+    it("a record of its own that was embedded stays that record's as what embeds it is read again", async () => {
+      const backend = makeBackend();
+      const { orders, addresses } = defineOrders(new RepositoryManager({ backend }));
+      const home = addresses.createInstance({ uuid: "home", city: "Berlin" });
+      await addresses.save(home).persist();
+      const { instance } = await orders.create({ uuid: "o", ref: "A", shipTo: home });
+      backend.save("Order", { uuid: "o", ref: "A", shipTo: { uuid: "home", city: "Nowhere" }, items: [] }, SYSTEM_CONTEXT);
+      await backend.persist(SYSTEM_CONTEXT);
+      await orders.all().list();
+      expect([(instance as unknown as Order).shipTo!.city, home.city]).toEqual(["Nowhere", "Berlin"]);
+      expect(await addresses.get("home")).toBe(home);
+    });
+
     it("removing the parent removes the embedded children with it", async () => {
       const backend = makeBackend();
       const orm = new RepositoryManager({ backend });

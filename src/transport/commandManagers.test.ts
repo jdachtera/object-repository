@@ -12,6 +12,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import type { CommandMap } from "./command.js";
 import { text } from "../properties/factories.js";
+import { eq } from "../expressions/builders.js";
 import type { Context } from "../core/types.js";
 import type { WireResponse } from "../core/Transport.js";
 
@@ -37,6 +38,7 @@ function serve() {
     return orm.define({ name: "Note", properties: { title: text() } });
   };
   const kept = new Map<string, ReturnType<typeof define>>();
+  const notes: Array<{ title: string }> = [];
   const commands: CommandMap = {
     note: {
       handler: async ({ title }: { title: string }, ctx) => {
@@ -55,6 +57,18 @@ function serve() {
           });
         })
     },
+    /** The application keeps the record it has read, and nothing else of the manager. */
+    keep: {
+      handler: async ({ title }: { title: string }, ctx) => {
+        const [note] = await define(ctx).all().filter(eq("title", title)).list();
+        notes.push(note!);
+      }
+    },
+    retitle: {
+      handler: async ({ title, to }: { title: string; to: string }, ctx) => {
+        await define(ctx).patchWhere(eq("title", title), { title: to });
+      }
+    },
     // With a manager for each user, which the application keeps.
     first: {
       handler: async (_input: unknown, ctx) => {
@@ -71,7 +85,7 @@ function serve() {
     const { result, error }: WireResponse = await adapter.handle({ method: "command", params: { name, input } } as never, ann);
     return (result as { value?: unknown } | undefined)?.value ?? error;
   };
-  return { call, listeners: () => listeners };
+  return { call, notes, listeners: () => listeners };
 }
 
 describe("a manager made for a command", () => {
@@ -101,4 +115,33 @@ describe("a manager made for a command", () => {
     expect(await waiting).toEqual(["a", "b"]);
     expect(await call("first")).toEqual(["a", "b"]);
   });
+
+  it("goes on bringing a record up to date that is all the application keeps of it", async () => {
+    const { call, notes } = serve();
+    await call("note", { title: "a" });
+    await call("keep", { title: "a" });
+    for (let i = 0; i < 5; i++) {
+      await turn(2);
+      collect();
+    }
+    await call("retitle", { title: "a", to: "b" });
+    expect(notes.map((note) => note.title)).toEqual(["b"]);
+  });
+});
+
+it("a manager that isn't of a command is let go with its store, though nobody has ended its live query", async () => {
+  const managers: Array<WeakRef<RepositoryManager>> = [];
+  const session = async () => {
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    liveQuery(orm.define({ name: "Note", properties: { title: text() } }).all()).subscribe(() => {});
+    managers.push(new WeakRef(orm));
+    await turn();
+  };
+  for (let i = 0; i < 10; i++) await session();
+  const left = () => managers.filter((manager) => manager.deref()).length;
+  for (let i = 0; i < 20 && left() > 2; i++) {
+    await turn(2);
+    collect();
+  }
+  expect(left()).toBeLessThanOrEqual(2);
 });

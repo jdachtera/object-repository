@@ -26,7 +26,9 @@ instead of evicting it.
   stays one until it is saved. So it is with one made while they wait for their turn, and with what another `upsert()` of the
   record is to store.
 - A record inside another one (a relation with `storage: "embed"`) isn't in the identity map: it says what whoever wrote the
-  outer record says, whatever uuid it carries. `children.get(uuid)` reads the child's own table, not the copy.
+  outer record says, whatever uuid it carries. `children.get(uuid)` reads the child's own table, not the copy. An object made
+  to be put inside (`createInstance()`, or a plain one) stays the one there as the outer record is read again. For a record
+  read or saved by itself that was put there, a copy takes its place then: edit that one, `order.customer`.
 
 ## 2a. What a `save()` writes
 
