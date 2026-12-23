@@ -64,7 +64,8 @@ for application-level gaps.
   is one left to it whose SQL would double with every level (a remainder by a remainder by …): it is computed in
   memory over the rows the rest of the filter reads. `onScan` reports both.
 - **Arithmetic is in doubles** on every engine, as in JavaScript: `mul(field("n"), field("m"))` past 2^63 is a large
-  number, not an error of the database. (Of `float()` fields a result past 1.8e308 is still one on Postgres and MySQL.)
+  number, not an error of the database. Where Postgres or MySQL refuses a result over `float()` fields, past 1.8e308 say,
+  the rows are read and it is computed in memory. (Not inside `orm.transaction` on Postgres, which a failed statement ends.)
 - **Ranking window functions:** `windowed({ partitionBy }, w => ({ r: w.rank() }))` with
   `rowNumber`/`rank`/`denseRank`, pushed down as `ROW_NUMBER()/RANK()/DENSE_RANK() OVER (…)` on SQL.
 - **Top-N per group:** `sort("createdAt", true).topPerGroup(3, { partitionBy: "author" })`, the first

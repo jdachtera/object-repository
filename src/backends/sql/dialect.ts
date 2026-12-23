@@ -219,6 +219,8 @@ export interface SqlDialect {
   };
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
+  /** `false` for a read that is to leave to the memory what can be out of a number's range (`mayFail`). */
+  arithmetic?: boolean;
   /**
    * A **case-sensitive** `LIKE` predicate over `column` with a single bound pattern placeholder. The
    * caller guarantees the pattern's metacharacters are intentional (literal `%`/`_`/`\` searches

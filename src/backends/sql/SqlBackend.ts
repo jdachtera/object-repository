@@ -1331,19 +1331,20 @@ export class SqlBackend
 
   async query(plan: QueryPlan, ctx: Context): Promise<JsonObject[]> {
     await this.ensure(plan.model);
-    const dialect = this.withRelated(await this.readDialect(plan), plan.model);
+    let dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     const order = cols ? compileOrder(plan.order, dialect, cols) : plan.order.length ? null : { sql: "", params: [] };
     if (where && order) {
       const sql = `SELECT ${this.selected(plan)} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}` + order.sql + this.pagingClause(plan);
-      const rows = await this.exec.run(...statement(dialect, sql, [...where.params, ...order.params]));
-      return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
+      const rows = await this.attempt(statement(dialect, sql, [...where.params, ...order.params]));
+      if (rows) return this.project(rows.map((r) => this.decodeRow(plan.model, r)), plan.project);
+      dialect = withoutArithmetic(dialect);
     }
     // Scan fallback: read what the compilable part of the filter narrows to, and evaluate the whole
     // plan in memory over it (filter + order + paging). A page in uuid order is read only as far as it goes.
     const narrowed = cols ? supersetOf(plan.where, dialect, cols) : null;
-    if (cols && order) {
+    if (cols && order && !where) { // (with both, the database has refused)
       let read = 0;
       const residual: ExpressionNode = { type: "and", expressions: leftToMemory(plan.where, dialect, cols) };
       const page = await scanPage(plan, narrowed ?? { type: "all" }, residual, async (part) => {
@@ -1357,7 +1358,30 @@ export class SqlBackend
       }
     }
     const needed = plan.project && [...plan.project, ...fieldsNamed([plan.where, plan.order])];
-    return this.project(scan(await this.scanRows(plan, needed, dialect, cols), plan), plan.project);
+    const rows = await this.scanRows(plan, needed, dialect, cols);
+    // (A semi-join is one only the database can tell, which has: see `compilesRelated`.)
+    const isHeld = where && compileWhere(plan.where, dialect, cols) !== null;
+    return this.project(scan(rows, isHeld ? { ...plan, where: { type: "all" } } : plan), plan.project);
+  }
+
+  /**
+   * The rows of a read, or `null` where the database refuses it over what one stored record holds, and it is to be worked out
+   * in memory: MySQL sorts by no text longer than its `sort_buffer_size` (256 KB unless set), and Postgres and MySQL compute
+   * no number that is past a double's range, or on Postgres too close to zero for one. Any user can store such a value, and
+   * would end everybody's list. Not in a transaction of Postgres's, which is over with the first statement that fails.
+   */
+  private async attempt([sql, params]: [sql: string, params: unknown[]]): Promise<Record<string, unknown>[] | null> {
+    try {
+      return await this.exec.run(sql, params);
+    } catch (error) {
+      const { errno, code } = (error ?? {}) as { errno?: unknown; code?: unknown };
+      if (this.dialect.name === "mysql" && (REFUSED_ERRNOS.has(errno) || REFUSED_CODES.has(code))) return null;
+      if (this.dialect.name === "postgres" && code === "22003") {
+        const isInside = this.isScoped || (await this.exec.transactionOpen?.().catch(() => true));
+        if (!isInside) return null;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -1788,6 +1812,8 @@ export class SqlBackend
     if (!fullText || !index.fields.every((field) => cols.get(field.path) === "text" && !this.otherColumns.get(plan.model)?.has(field.path))) return null;
     const where = compileWhere(plan.where, dialect, cols);
     if (!where) return null;
+    // Without the index, Postgres would make the words of each record as it searches, and fail over the one that has too many.
+    if (this.unbuilt.has(physicalIndexName(plan.model, index.name, this.dialect.maxIdentifierLength))) return null;
     const columns = index.fields.map((field) => dialect.column(field.path));
     const config = index.language ?? "simple";
     const { include, exclude, matchesNone } = askedTerms(query);
@@ -1846,7 +1872,8 @@ export class SqlBackend
       `SELECT ${select} FROM ${numbered(left.model, lo.keys, lw.sql, ln)} ${l} ` +
         `${kind === "left" ? "LEFT JOIN" : "JOIN"} ${numbered(right.model, ro.keys, rw.sql, rn)} ${r} ON ${r}.${q(on.remote)} = ${l}.${q(on.local)} ` +
         `WHERE ${page} ORDER BY ${l}.${ln} ASC, ${r}.${rn} ASC`;
-    const rows = await this.exec.run(...statement(dialect, sql, [...lo.params, ...lw.params, ...ro.params, ...rw.params]));
+    const rows = await this.attempt(statement(dialect, sql, [...lo.params, ...lw.params, ...ro.params, ...rw.params]));
+    if (!rows) return null;
     const side = (row: Record<string, unknown>, names: string[], prefix: string) => Object.fromEntries(names.map((c, i) => [c, row[`${prefix}${i}`]]));
     return rows.map((row) => {
       const rightRow = side(row, rnames, "r");
@@ -1897,8 +1924,8 @@ export class SqlBackend
         `SELECT ${t}.*, ${m}.${depth} AS ${depth} FROM ${t} ` +
         `JOIN (SELECT ${id}, MIN(${depth}) AS ${depth} FROM ${walk} GROUP BY ${id}) ${m} ON ${t}.${q("uuid")} = ${m}.${id} ` +
         `ORDER BY ${[`${m}.${depth} ASC`, ...order.keys, `${t}.${q("uuid")} ASC`].join(", ")}`;
-    const rows = await this.exec.run(...statement(dialect, sql, [...start.params, ...next.params, bound, ...order.params]));
-    return rows.map((raw) => {
+    const rows = await this.attempt(statement(dialect, sql, [...start.params, ...next.params, bound, ...order.params]));
+    return rows && rows.map((raw) => {
       const { __depth, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), depth: Number(__depth) };
     });
@@ -1920,6 +1947,8 @@ export class SqlBackend
     const dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const cols = this.columnTypes(plan.model);
     if (!compileWhere(plan.where, dialect, cols)) return false;
+    // What the database may refuse to compute is worked out in memory then (`attempt`), where there is no semi-join.
+    if (mayFail(plan.where, dialect)) return false;
     return kind === "count" || compileOrder(plan.order, dialect, cols) !== null;
   }
 
@@ -1987,12 +2016,13 @@ export class SqlBackend
 
   async count(plan: QueryPlan, _ctx: Context): Promise<number> {
     await this.ensure(plan.model);
-    const dialect = this.withRelated(await this.readDialect(plan), plan.model);
+    let dialect = this.withRelated(await this.readDialect(plan), plan.model);
     const where = this.schemas.has(plan.model) ? compileWhere(plan.where, dialect, this.columnTypes(plan.model)) : null;
     if (where) {
       const sql = `SELECT COUNT(*) AS n FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}`;
-      const row = (await this.exec.run(...statement(dialect, sql, where.params)))[0] as { n: unknown } | undefined;
-      return row ? Number(row.n) : 0;
+      const rows = await this.attempt(statement(dialect, sql, where.params));
+      if (rows) return rows[0] ? Number(rows[0].n) : 0;
+      dialect = withoutArithmetic(dialect);
     }
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     return scan(await this.scanRows(plan, [...fieldsNamed(plan.where)], dialect, cols), { ...plan, order: [], paging: { start: 0 } }).length;
@@ -2000,7 +2030,7 @@ export class SqlBackend
 
   async aggregate(plan: AggregatePlan, _ctx: Context): Promise<AggregateResultRow[]> {
     await this.ensure(plan.model);
-    const dialect = await this.readDialect(plan);
+    let dialect = await this.readDialect(plan);
     const cols = this.schemas.has(plan.model) ? this.columnTypes(plan.model) : undefined;
     const where = cols ? compileWhere(plan.where, dialect, cols) : null;
     // pg-mem (the Postgres engine without collations) can't GROUP BY the position of a key with a bound
@@ -2009,15 +2039,19 @@ export class SqlBackend
     const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
       const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`;
-      const rows = await this.exec.run(...statement(dialect, sql, [...agg.params, ...where.params, ...agg.groupParams]));
-      return rows.map((row) => ({
+      const rows = await this.attempt(statement(dialect, sql, [...agg.params, ...where.params, ...agg.groupParams]));
+      if (rows) return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => {
           const value = row[`g${i}`] as JsonValue;
+          // A computed whole number past 2^53, which no answer to a client could be written with. (SQLite's driver: the
+          // others hand back a number. A column of 64-bit integers isn't grouped by here: `compileValue`.)
+          if (typeof (value as unknown) === "bigint") return Number(value);
           // SQLite hands a JSON key back as its JSON text: `"o1"`, `true`.
           return agg.jsonKeys?.[i] && typeof value === "string" ? (JSON.parse(value) as JsonValue) : value;
         }),
         values: Object.fromEntries(plan.aggregates.map((a, i) => [a.name, finishAggregate(a.op, agg.finish?.[i], row, i)]))
       }));
+      dialect = withoutArithmetic(dialect);
     }
     const needed = [...fieldsNamed([plan.where, plan.groupBy, plan.aggregates])];
     const filtered = scan(await this.scanRows(plan, needed, dialect, cols), { model: plan.model, where: plan.where, order: [], paging: { start: 0 } });
@@ -2044,8 +2078,8 @@ export class SqlBackend
     // `topPerGroup`: the rows past the cut never leave the store.
     const kept = plan.keep ? plan.functions.findIndex((fn) => fn.name === plan.keep!.name) : -1;
     const sql = kept >= 0 ? `SELECT * FROM (${ranked}) ranked WHERE w${kept} <= ${Number(plan.keep!.max)}` : ranked;
-    const rows = await this.exec.run(...statement(dialect, sql, [...win.params, ...where.params]));
-    return rows.map((r) => {
+    const rows = await this.attempt(statement(dialect, sql, [...win.params, ...where.params]));
+    return rows && rows.map((r) => {
       const decoded = this.decodeRow(plan.model, r);
       plan.functions.forEach((fn, i) => (decoded[fn.name] = Number(r[`w${i}`] ?? 0)));
       return decoded;
@@ -2232,7 +2266,8 @@ export class SqlBackend
       const { model, where, unmet } = change;
       let group = groups.find((other) => other.where === where && other.model === model && other.unmet === unmet);
       if (!group) {
-        const filter = compileWhere(where, await this.readDialect({ where }), this.columnTypes(model));
+        // What the database may refuse to compute (`attempt`) is judged here, over the rows alone that are to go.
+        const filter = compileWhere(where, withoutArithmetic(await this.readDialect({ where })), this.columnTypes(model));
         groups.push((group = { model, where, unmet, filter: filter && filter.params.length + 2 <= this.maxParams ? filter : null, changes: [] }));
       }
       group.changes.push(change);
@@ -2267,7 +2302,7 @@ export class SqlBackend
       for (const chunk of chunked(stored, this.rowsPer(1))) {
         const uuids = chunk.map(uuidOf);
         if (filter && !exec.batchOnly && uuids.length * 2 + filter.params.length <= this.maxParams) {
-          const { sql, params } = this.meeting(group, uuids);
+          const { sql, params } = this.meeting(filter, uuids);
           const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${sql} ORDER BY ${key}`;
           const rows = await exec.run(
             ...statement(this.dialect, this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`, params)
@@ -2289,20 +2324,9 @@ export class SqlBackend
     return judged;
   }
 
-  /** Whether a condition is one to compute only on the rows it is of (`meeting`), which takes their uuids twice. */
-  private failsApart({ where }: Pick<RemovalGroup, "where">): boolean {
-    return mayFail(where, this.dialect);
-  }
-
-  /**
-   * The rows of `uuids` that meet the condition of `group`'s removals. One that can fail is computed on those rows
-   * alone: a database is free to compute it on others first, and a failure over one would tell of a record that
-   * whoever removes these may not be able to read.
-   */
-  private meeting({ where, filter }: RemovalGroup, uuids: readonly string[]): SqlFrag {
-    const named = `${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`;
-    if (!this.failsApart({ where })) return { sql: `${named} AND (${filter!.sql})`, params: [...uuids, ...filter!.params] };
-    return { sql: `${named} AND CASE WHEN ${named} THEN (${filter!.sql}) ELSE FALSE END`, params: [...uuids, ...uuids, ...filter!.params] };
+  /** The rows of `uuids` that meet the condition of removals. */
+  private meeting(filter: SqlFrag, uuids: readonly string[]): SqlFrag {
+    return { sql: `${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")}) AND (${filter.sql})`, params: [...uuids, ...filter.params] };
   }
 
   /** Make the removals their own statements decide (`judgeRemovals`); those that remove nothing go into `kept`. */
@@ -2322,9 +2346,9 @@ export class SqlBackend
         for (const change of changes) if (!gone.has(String(change.record.uuid))) kept.add(change);
       });
     for (const group of byStatement) {
-      const room = Math.floor((this.maxParams - group.filter!.params.length) / (this.failsApart(group) ? 2 : 1));
+      const room = this.maxParams - group.filter!.params.length;
       for (const chunk of chunked(group.changes, Math.min(MAX_BATCH_ROWS, room))) {
-        const { sql, params } = this.meeting(group, chunk.map((change) => String(change.record.uuid)));
+        const { sql, params } = this.meeting(group.filter!, chunk.map((change) => String(change.record.uuid)));
         await remove(chunk, sql, params);
       }
     }
@@ -3335,7 +3359,23 @@ export class SqlBackend
     there: ReadonlyMap<string, StoredIndex> | null
   ): Promise<void> {
     const found = there?.get(name);
-    if (!found) return this.createIndexOnce(model, index.name, name, create(name));
+    this.unbuilt.delete(name);
+    if (!found) {
+      if (index.unique || this.dialect.name !== "postgres" || !(await this.nativePartialIndexes()))
+        return this.createIndexOnce(model, index.name, name, create(name));
+      // Any user can have stored a value that is too long for it, while the field had no index. That must not stop every
+      // query of the model, nor abort a transaction this runs in.
+      const orNone = `DO $index$ BEGIN ${create(name)}; EXCEPTION WHEN program_limit_exceeded THEN NULL; END $index$`;
+      await this.createIndexOnce(model, index.name, name, orNone);
+      if ((await this.indexNames(model))?.has(name) !== false) return;
+      this.unbuilt.add(name);
+      this.notice(
+        model,
+        `The index "${index.name}" on "${model}" wasn't built: a stored value is too long for it (Postgres indexes a text of up to 2,704 bytes, ` +
+          `compressed, and a document of up to 1 MB of words). Queries read without it. Shorten or remove the record; the next start builds it then.`
+      );
+      return;
+    }
     const differences = indexDifferences(
       found,
       { unique: !!index.unique, sql: create(name) },
@@ -3676,6 +3716,13 @@ function finishAggregate(op: string, finish: "values" | "ratio" | "text" | undef
  * mysql2 writes the values into the text itself and drops those left over, so one too many early in a statement would
  * put every later one in the place of another without a word, an access policy's with it.
  */
+/** MySQL's `ER_OUT_OF_SORTMEMORY` and `ER_DATA_OUT_OF_RANGE` (`attempt`). */
+const REFUSED_ERRNOS: ReadonlySet<unknown> = new Set([1038, 1690]);
+const REFUSED_CODES: ReadonlySet<unknown> = new Set(["ER_OUT_OF_SORTMEMORY", "ER_DATA_OUT_OF_RANGE"]);
+
+/** `dialect`, leaving what the database can refuse to compute to the memory (SQLite refuses nothing). */
+const withoutArithmetic = (dialect: SqlDialect): SqlDialect => (dialect.name === "sqlite" ? dialect : { ...dialect, arithmetic: false });
+
 function statement(dialect: SqlDialect, sql: string, params: JsonValue[]): [sql: string, params: unknown[]] {
   checkPaired(sql, params);
   return [dialect.finalize(sql), coerce(params)];

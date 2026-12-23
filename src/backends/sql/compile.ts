@@ -616,6 +616,7 @@ function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<strin
       if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
+      if (d.arithmetic === false) return null;
       const ps = compileAll(node.operands, (operand) => numberValue(operand, d, columns));
       if (!ps?.length) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
@@ -671,6 +672,7 @@ function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<strin
       };
     }
     case "fn": {
+      if (node.fn === "toInt" && d.arithmetic === false) return null;
       if (node.operand.type === "lit") {
         const constant = workedOut(node);
         return constant.type === "lit" && constant.value === null ? null : value(constant); // Postgres sums no bare NULL
