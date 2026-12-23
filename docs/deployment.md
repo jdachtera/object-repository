@@ -106,7 +106,9 @@ is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
-`maxBodyBytes` bounds a request body. A request nested deeper than 1,000 levels is refused by every host
+`maxBodyBytes` bounds a request body, which is read before `context` runs, and `attachStreamServer`'s
+`maxFrameBytes` a frame. What a WebSocket client may send at once is for its server to say:
+`new WebSocketServer({ maxPayload: 1 << 20 })`, where `ws` takes 100 MiB unless told. A request nested deeper than 1,000 levels is refused by every host
 (`INVALID_REQUEST`), since a value nested that deep can't be stored, compared and sent back everywhere. Of a
 filter that is some five hundred conditions chained one by one with `or(or(a, b), c)`; `or(a, b, c)` takes two
 levels however many there are.

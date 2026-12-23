@@ -4,6 +4,7 @@ import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter, type WireError } from "../../core/Transport.ts";
 import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
+import { TextGatherer } from "../bytes.ts";
 
 export interface HttpServerOptions {
   /**
@@ -34,20 +35,17 @@ export function createRequestListener(
 
   return (req, res) => {
     if (req.method === "POST" && req.url === rpcPath) {
-      const chunks: Buffer[] = [];
-      let size = 0;
+      const body = new TextGatherer(maxBodyBytes);
       let aborted = false;
+      // Stop buffering and reject before the process runs out of memory.
+      const tooLarge = () => {
+        aborted = true;
+        body.clear();
+        refuse(res, 413, { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` });
+        req.destroy();
+      };
       req.on("data", (chunk: Buffer) => {
-        if (aborted) return;
-        size += chunk.length;
-        if (size > maxBodyBytes) {
-          // Stop buffering and reject before the process runs out of memory.
-          aborted = true;
-          refuse(res, 413, { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` });
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
+        if (!aborted && !body.add(chunk)) tooLarge();
       });
       req.on("end", () => {
         if (aborted) return;
@@ -57,7 +55,7 @@ export function createRequestListener(
         void Promise.resolve()
           .then(() => contextFor(req))
           .then(
-            (ctx) => handleRpc(adapter, Buffer.concat(chunks).toString("utf8"), ctx, res),
+            (ctx) => handleRpc(adapter, body.take(), ctx, res),
             () => unauthorized(res)
           )
           .catch((error) => failed(adapter, error, res));
@@ -66,6 +64,7 @@ export function createRequestListener(
       req.on("error", () => {
         aborted = true;
       });
+      if (Number(req.headers["content-length"]) > maxBodyBytes) tooLarge();
       return;
     }
 

@@ -3,6 +3,7 @@ import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
 import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
+import { TextGatherer } from "../bytes.ts";
 
 export interface FetchHandlerOptions {
   /**
@@ -160,25 +161,15 @@ async function readBody(request: Request, limit: number): Promise<string | null>
   if (Number.isFinite(declared) && declared > limit) return null;
   if (!request.body) return "";
   const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
+  const body = new TextGatherer(limit);
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
+    if (done) return body.take();
+    if (!body.add(value)) {
       await reader.cancel().catch(() => {});
       return null;
     }
-    chunks.push(value);
   }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
 }
 
 /** The subscriber's schema advertisement, from its header; absent or unreadable counts as none. */
