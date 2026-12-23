@@ -72,7 +72,7 @@ interface Op {
   run(): Promise<unknown>;
   makes(state: State): State | "refused";
   /** A save, not flushed yet: any later flush may store it. */
-  left?: (state: State) => State;
+  left?: (state: State) => State[];
 }
 
 async function history(store: Backend, seed: number, callers: number, fails: boolean): Promise<string | undefined> {
@@ -92,8 +92,8 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
     item && { key: item.key!, tag: item.tag!, n: item.n!, price: String(item.price) };
   const log: string[] = [];
   const possible = new Map<string, State[]>();
-  const left = new Map<string, Array<(state: State) => State>>();
-  /** Those of them that are of a record not stored before: they write all of it. */
+  const left = new Map<string, Array<NonNullable<Op["left"]>>>();
+  /** Those of them that may be of a record not stored before: they write all of it then. */
   const leftNew = new Set<string>();
   let tags = 0;
 
@@ -153,15 +153,19 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
           name: `leave ${tag}`,
           run: async () => void repo.save(Object.assign(item, { tag })),
           makes: (state) => state,
-          left: (state) => (state && !isNew ? { ...state, tag } : whole)
+          left: (state) => [...(state ? [{ ...state, tag }] : []), ...(isNew || !state ? [whole] : [])]
         };
       }
     }
   };
   /** What there may be once a save that waits has been stored too. */
-  const withLeft = (uuid: string, states: State[]) => distinct([...states, ...(left.get(uuid) ?? []).flatMap((save) => states.map(save))]);
-  const failure = (error: Error) =>
-    error instanceof UniqueConstraintError ? "refused" : error.message.startsWith("the ") ? "lost" : Promise.reject(error);
+  const withLeft = (uuid: string, states: State[]) => distinct([...states, ...(left.get(uuid) ?? []).flatMap((save) => states.flatMap(save))]);
+  // (A database gives a transaction up that meets another caller's flush of the same record: MySQL in a deadlock, Postgres
+  // when the callback goes on after a write that was refused for it.)
+  const failure = (error: Error) => {
+    if (error instanceof UniqueConstraintError) return "refused";
+    return /^the |^Deadlock|transaction is aborted/.test(error.message) ? "lost" : Promise.reject(error);
+  };
   const outcome = (call: Promise<unknown>) => call.then(() => "ok" as const, failure);
   const apply = (states: State[], { makes }: Op, how: "ok" | "refused" | "lost"): State[] => {
     const made = states.map(makes).filter((state): state is State => state !== "refused");
@@ -183,7 +187,7 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
               const write = await op(tx.repository<Items>("whi_items"), one, false);
               if (write.name.includes("taken")) continue; // where the transaction goes on after that is the engine's
               names.push(`${one} ${write.name}`);
-              inside.set(one, apply(inside.get(one)!, write, (await outcome(write.run())) as "ok" | "refused"));
+              inside.set(one, apply(inside.get(one)!, write, await outcome(write.run())));
             }
             if (pick(3) === 0) throw new UniqueConstraintError("given up", []);
           })
