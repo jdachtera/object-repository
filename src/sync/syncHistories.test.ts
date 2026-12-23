@@ -306,10 +306,8 @@ describe.each(MODES)("a record removed elsewhere before its device heard that it
       await b.sync();
       if (restarted) a = open(remote, "A", mode, { local: a.local });
       await settle([a, b]);
-      // Based, A is asked where the server had to give its change another stamp: it can't tell it is the same.
-      if (mode === "based") expect(a.heard).toEqual(["conflict n1"]);
-      else expect([restarted, await a.rows()]).toEqual([restarted, []]);
-      expect([restarted, await b.rows()]).toEqual([restarted, []]);
+      // Also based, where the server had to give A's change another stamp.
+      expect([restarted, a.heard, await a.rows(), await b.rows()]).toEqual([restarted, [], [], []]);
     }
   });
 

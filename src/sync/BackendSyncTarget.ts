@@ -14,7 +14,7 @@ import { notifyAll } from "./notify.ts";
 import { RepositoryManager } from "../repository/RepositoryManager.ts";
 import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
-import { all, and, endsWith, eq, gt, inList, isNotNull, lt, lte, neq, or } from "../expressions/builders.ts";
+import { all, and, endsWith, eq, gt, inList, isNotNull, isNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
@@ -22,6 +22,7 @@ import type { SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { HybridLogicalClock, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
 import { byRecord, recordKey, standingChange } from "./merge.ts";
+import { refusing } from "./refusedPush.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
 export interface SyncMergeInput {
@@ -33,6 +34,11 @@ export interface SyncMergeInput {
   ours: SyncChange;
   /** The change the record stands at now, made since `base` by someone else. */
   theirs: SyncChange;
+  /**
+   * The removal between `base` and `theirs`, where there was one: `theirs` is then of a record made anew under the uuid
+   * (or of the same one, brought back), not a later state of the one `ours` is an edit of. `null` leaves it to that user.
+   */
+  removed?: SyncChange;
 }
 
 /**
@@ -72,7 +78,8 @@ export interface BackendSyncTargetOptions {
    * go out in the same commit as the log, so a table kept from the log (the current records, one row
    * per push) never disagrees with it. Throwing refuses the whole push, and drops the writes it queued. Where a
    * write of its own violates a unique key of the application's, the push is taken apart instead: the hook is called
-   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`).
+   * for parts of it, down to a single change, and those that don't fit are refused (`UNIQUE_CONSTRAINT`). A push that is
+   * `atomic` fails with the `UniqueConstraintError`, and a client is answered that all of it is refused.
    * A hook that throws after an `await` drops whatever is queued on the backend by then, as a commit that
    * fails does: on a server that writes through the same backend object elsewhere, check before the first
    * `await` or before the first write, or give the target a backend object of its own.
@@ -141,9 +148,21 @@ interface Cursor {
 /**
  * The uuid of the log's own row, which is no change: it says which removals may be gone from the log
  * (`forgetRemovals`), those numbered up to `n` as a `seq` of `-1 - n` and those up to a version as its
- * `version`. The number is below zero, so no pull and no build of before it takes the row for a change.
+ * `version`, and up to which number removals have their partition (`placeRemovals`) as its `record`. The number is
+ * below zero, so no pull and no build of before it takes the row for a change.
  */
 const FORGOTTEN = "-1";
+/** That row, before anything is noted. */
+const OWN_ROW = {
+  uuid: FORGOTTEN,
+  seq: -1,
+  srcModel: "",
+  srcUuid: "",
+  kind: "removed" as const,
+  record: null,
+  version: "",
+  fieldVersions: null
+};
 
 /** What `BackendSyncTarget.compact` takes. */
 export interface CompactOptions {
@@ -184,6 +203,26 @@ interface ChangeRow {
   /** Its partition (`partition`). */
   part?: string | null;
 }
+
+/** What the log keeps of a change taken by compare and set besides the change. */
+interface Taken {
+  /** The version it replaced (`ChangeRow.parent`). */
+  parent: string;
+  /** The version its client pushed it under, where it is stored under another: merged, or restamped (`pushedRow`). */
+  pushed?: string;
+}
+
+/** A row of the log, with the version it was pushed under where that was asked for and is another. */
+type Logged = ChangeRow & { pushed?: string };
+
+/**
+ * The uuid of the row that says under which version the change numbered `seq` was pushed. It is a row of its own, with a
+ * number below zero as the log's own has (`FORGOTTEN`): a build of before it passes over that, and a database whose schema
+ * the application keeps needs no other column.
+ */
+const pushedRow = (seq: number): string => `-${seq}.5`;
+/** What such a row has as its record, under the model `""`. */
+const pushedKey = ({ model, uuid }: Pick<SyncChange, "model" | "uuid">): string => `${encodeURIComponent(model)}/${uuid}`;
 
 /**
  * A **durable** `SyncTarget` server: the same append-only-changelog / last-write-wins protocol as
@@ -271,10 +310,62 @@ export class BackendSyncTarget implements SyncTarget {
         const top = await this.changes.all().sort("seq", true).page({ limit: 1 });
         const row = top.items[0] as ChangeRow | undefined;
         this.sequence = this.orm.sequence(this.sequenceName, { start: Math.max(0, row?.seq ?? 0, (await this.forgotten()).upTo) + 1 });
+        if (this.partition && row && row.seq > 0) await this.placeRemovals(row.seq);
       })();
       this.ready.catch(() => (this.ready = null));
     }
     return this.ready;
+  }
+
+  /**
+   * Up to 3.0.0-rc.9 `partition.of` was given a removal without the record it removes, and had no partition to name, or
+   * one that nobody pulls: those who hold the record never heard of it. Each such removal gets the partition its record was
+   * last saved in, which is how they got that. (Letting them through to every partition instead would tell each of all the
+   * others' removed uuids, and again with every session.) A client hears of them when it next pulls from the beginning.
+   *
+   * The log's own row says up to which number (at most `top`) they were looked at. From there on only those without a
+   * partition are: a server of that build may still run beside this one.
+   */
+  private async placeRemovals(top: number): Promise<void> {
+    const [own] = (await this.changes.all().filter(eq("uuid", FORGOTTEN)).list()) as unknown as ChangeRow[];
+    const placed = own?.record?.placed as number | undefined;
+    const read = async (where: ReturnType<typeof and>, end?: number): Promise<ChangeRow[]> => {
+      const project = ["uuid", "seq", "srcModel", "srcUuid", "part"];
+      const paging = { start: 0, ...(end === undefined ? {} : { end }) };
+      const order = [{ property: "seq", descending: false }];
+      const plan = { model: this.changelogModel, where: where.serialize(), order, paging, project };
+      return (await this.backend.query(plan, SYSTEM_CONTEXT)) as unknown as ChangeRow[];
+    };
+    for (let after = placed ?? 0; ; ) {
+      const later = and(eq("kind", "removed"), gt("seq", after));
+      const removals = await read(placed === undefined ? later : and(later, isNull("part")), LATEST_BATCH);
+      const saves = new Map<string, ChangeRow[]>();
+      for (const [model, named] of batches(removals.map(({ srcModel, srcUuid }) => ({ model: srcModel, uuid: srcUuid })), null)) {
+        for (const save of await read(and(named, eq("kind", "saved")))) {
+          const key = recordKey({ model, uuid: save.srcUuid });
+          saves.set(key, [...(saves.get(key) ?? []), save]);
+        }
+      }
+      const byPart = new Map<string, string[]>();
+      for (const { uuid, seq, srcModel, srcUuid, part } of removals) {
+        const before = saves.get(recordKey({ model: srcModel, uuid: srcUuid }))?.filter((save) => save.seq < seq);
+        const was = before?.pop()?.part ?? null;
+        if (was !== null && was !== (part ?? null)) byPart.set(was, [...(byPart.get(was) ?? []), uuid]);
+      }
+      for (const [part, uuids] of byPart) await this.changes.patchWhere(inList("uuid", uuids), { part } as never);
+      const done = removals.length < LATEST_BATCH;
+      if (removals.length) after = removals[removals.length - 1]!.seq;
+      if (done && placed === undefined) after = Math.max(after, top);
+      if (after > (placed ?? 0)) await this.noteOwn({ record: { placed: after } });
+      if (done) return;
+    }
+  }
+
+  /** Set fields of the log's own row (`FORGOTTEN`), where `where` holds of it. */
+  private async noteOwn(values: Partial<ChangeRow>, where?: ReturnType<typeof lt>): Promise<void> {
+    await this.changes.create({ ...OWN_ROW } as never, { onConflict: "ignore" });
+    const own = eq("uuid", FORGOTTEN);
+    await this.changes.patchWhere(where ? and(own, where) : own, values as never);
   }
 
   async pull(cursor: SyncCursor | null, ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
@@ -460,7 +551,8 @@ export class BackendSyncTarget implements SyncTarget {
       try {
         answers.push(await this.applyPushTrying(part, ctx));
       } catch (error) {
-        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel || this.atomic(ctx)) throw error;
+        if (!(error instanceof UniqueConstraintError) || error.model === this.changelogModel) throw error;
+        if (this.atomic(ctx)) throw refusing(error, await this.refusedWhole(part, error.fields));
         if (part.length === 1) return void refused.push({ change: part[0]!, fields: error.fields });
         const half = part.length >> 1;
         await take(part.slice(0, half));
@@ -490,6 +582,17 @@ export class BackendSyncTarget implements SyncTarget {
     };
   }
 
+  /** What each change of an all-or-nothing push is refused with, some of which don't fit a unique key: the store doesn't say which. */
+  private async refusedWhole(changes: readonly SyncChange[], fields: readonly string[]): Promise<SyncRejection[]> {
+    const stored = await this.latestRows(changes);
+    const which = changes.length === 1 ? "The change" : `One of this push's ${changes.length} changes`;
+    const message = `${which} has another record's value of a unique key (${fields.join(", ")}); none was stored.`;
+    return changes.map((change) => {
+      const row = stored.get(recordKey(change));
+      return { model: change.model, uuid: change.uuid, code: "UNIQUE_CONSTRAINT", message, current: row ? toChange(row) : null };
+    });
+  }
+
   /** A push, again from a fresh read when another process took a record's next version first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context): Promise<SyncPushResult> {
     const until = Date.now() + TRY_MS;
@@ -515,8 +618,8 @@ export class BackendSyncTarget implements SyncTarget {
     const accepted: SyncChange[] = [];
     // Changes of an earlier push of this client whose answer it didn't get.
     const known: SyncChange[] = [];
-    // The version each compare-and-set change replaced, by its place in `accepted`.
-    const parents = new Map<number, string>();
+    // What is noted of each compare-and-set change, by its place in `accepted`.
+    const notes = new Map<number, Taken>();
 
     // The latest version per record so far, including this batch's own accepted changes.
     const latest = new Map<string, string>();
@@ -542,8 +645,8 @@ export class BackendSyncTarget implements SyncTarget {
           continue;
         }
         if (outcome.kind === "known") {
-          // Pushed before, and the answer was lost: answered again as it was taken (and stamped) then.
-          if (this.stamp) merged.push({ ...outcome.change, base: change.base });
+          // Pushed before, and the answer was lost: answered again as it was taken (and stamped, or merged) then.
+          if (this.stamp || outcome.base !== undefined) merged.push({ ...outcome.change, base: outcome.base ?? change.base });
           else acknowledged.push(change.uuid);
           known.push(change);
           continue;
@@ -554,7 +657,7 @@ export class BackendSyncTarget implements SyncTarget {
           const record = await this.stamp({ ours: change, record: entry.record, current, ctx });
           entry = { ...entry, record: { ...record, uuid: entry.uuid, [VERSION_FIELD]: entry.version } };
         }
-        parents.set(accepted.length, current?.version ?? "");
+        notes.set(accepted.length, { parent: current?.version ?? "", ...(entry.version === sent.version ? {} : { pushed: sent.version }) });
         accepted.push(entry);
         standing.set(key, entry);
         latest.set(key, entry.version);
@@ -596,7 +699,7 @@ export class BackendSyncTarget implements SyncTarget {
         ...(this.stamp && known.length ? { merged: merged.filter((change) => before.has(`${change.model}\u0000${change.uuid}`)) } : {})
       };
     }
-    if (accepted.length) await this.append(accepted, parents, ctx);
+    if (accepted.length) await this.append(accepted, notes, ctx);
     if (beaten.length) {
       // Told as well: a record its device made anew has to be made past the removal, or it is gone for everyone.
       const told = new Map(beaten.map((change) => [recordKey(change), toChange(stored.get(recordKey(change))!)]));
@@ -611,13 +714,18 @@ export class BackendSyncTarget implements SyncTarget {
     return { acknowledged, conflicts, ...(rejected.length ? { rejected } : {}), ...(merged.length ? { merged } : {}) };
   }
 
-  /** Log the changes, each with the version it replaced where `parents` has one for its place, and tell the listeners. */
-  private async append(accepted: readonly SyncChange[], parents: ReadonlyMap<number, string>, ctx: Context): Promise<void> {
+  /** Log the changes, each with what `notes` has for its place, and tell the listeners. */
+  private async append(accepted: readonly SyncChange[], notes: ReadonlyMap<number, Taken>, ctx: Context): Promise<void> {
     // One block of numbers for the batch, from the store's sequence: no other process gets any of them.
     // Taken before the hook runs, so that nothing is waited for between its last write and the commit.
     const numbers = await this.sequence!.reserve(accepted.length);
     const parts = this.partition ? await this.partitionsOf(accepted, this.partition.of, ctx) : [];
-    await this.commit(accepted, accepted.map((change, i) => this.toRow(change, numbers[i]!, parents.get(i) ?? null, parts[i] ?? null)), ctx);
+    const rows = accepted.flatMap((change, i) => {
+      const [seq, taken] = [numbers[i]!, notes.get(i)];
+      const row = this.toRow(change, seq, taken?.parent ?? null, parts[i] ?? null);
+      return taken?.pushed === undefined ? [row] : [row, this.toPushedRow(change, seq, taken.pushed)];
+    });
+    await this.commit(accepted, rows, ctx);
     notifyAll(this.listeners, accepted);
   }
 
@@ -709,44 +817,104 @@ export class BackendSyncTarget implements SyncTarget {
    * the current version, or it creates a record that isn't there), restamped (it is, but its clock is
    * behind the stored version, which would otherwise keep standing), merged with what it missed, refused,
    * or known: the log has it already, from a push whose answer the client didn't get, or a later one of its device.
+   * `base`: what a known one was made from there, if it was stored under another version than it was pushed with.
    */
   private async compareAndSetOne(
     change: SyncChange,
     current: SyncChange | null
-  ): Promise<{ kind: "as-is" | "restamped" | "merged" | "known"; change: SyncChange } | { kind: "refused"; message: string }> {
+  ): Promise<
+    | { kind: "as-is" | "restamped" | "merged"; change: SyncChange }
+    | { kind: "known"; change: SyncChange; base?: string | null }
+    | { kind: "refused"; message: string }
+  > {
     if (current?.version === change.version) return { kind: "known", change: current };
     const gone = !current || current.kind === "removed" || current.record?.[TOMBSTONE_FIELD] === true;
     const follows = (current?.version ?? null) === change.base;
-    const own = inList("version", change.base === null ? [change.version] : [change.version, change.base as string]);
-    // … and what the same device has stored since: this is then a push it had given up on that arrives only now, and
-    // what it changed is in the later one. Merged, it would undo that.
-    const later = and(gt("version", change.version), endsWith("version", hlcNode(change.version)));
-    const since = change.base !== null && hlcIsEdit(change.version) ? later : null;
-    const logged = follows ? [] : ((await this.changes
-      .all()
-      .filter(and(eq("srcModel", change.model), eq("srcUuid", change.uuid), since ? or(own, since) : own))
-      .list()) as unknown as ChangeRow[]);
-    const known =
-      logged.find((row) => row.version === change.version) ?? logged.find((row) => row.version > change.version && row.version !== change.base);
-    if (known) return { kind: "known", change: toChange(known) };
+    const logged = follows ? [] : await this.loggedOf(change);
+    const stored = logged.find((row) => row.version === change.version || row.pushed === change.version);
+    if (stored?.version === change.version) return { kind: "known", change: toChange(stored) };
+    if (stored) return { kind: "known", change: toChange(stored), base: await this.madeFrom(stored, change.base ?? null) };
+    const node = hlcNode(change.version);
+    /** The version its device gave a change it made; `""` for another's. */
+    const madeAs = (row: Logged): string => [row.version, row.pushed ?? ""].find((version) => version && hlcNode(version) === node) ?? "";
+    // Its device made it from an earlier one of its own, stored in the meantime in place of what that was made from, under a
+    // version it hasn't been told.
+    const inPlace = logged.find((row) => row.pushed !== undefined && row.parent === change.base);
+    const before = inPlace && madeAs(inPlace) && madeAs(inPlace) < change.version ? inPlace : undefined;
+    const from = before?.version ?? change.base ?? null;
+    // What the same device has stored since: this is then a push it had given up on that arrives only now, and what it
+    // changed is in the later one. Merged, it would undo that. (A creation's stamp tells nothing of when it was made.)
+    const later = hlcIsEdit(change.version) && logged.find((row) => madeAs(row) > change.version && row.version !== change.base);
+    if (later) return { kind: "known", change: toChange(later) };
     // It creates a record of a uuid whose last one was removed. (Not the one that was removed: that is known.)
-    if (follows || (change.base === null && gone)) {
+    if (follows || from === current?.version || (from === null && gone)) {
       if (!current || change.version > current.version) return { kind: "as-is", change };
       return { kind: "restamped", change: this.stamped(change, change.record, current) };
     }
     const missed = `${change.model} ${JSON.stringify(change.uuid)} changed since version ${JSON.stringify(change.base)}`;
     if (!this.merge || !current) return { kind: "refused", message: `${missed}; push again from ${JSON.stringify(current?.version ?? null)}.` };
     let base: JsonObject | null = null;
-    if (change.base !== null) {
-      const row = logged.find((candidate) => candidate.version === change.base);
+    let removed: SyncChange | undefined;
+    if (from !== null) {
+      const row = logged.find((candidate) => candidate.version === from);
       // A version the log doesn't hold: one this client pushed that was merged, and edited on meanwhile.
       const record = row ? (row.kind === "saved" ? row.record : null) : change.baseRecord;
       if (record === undefined) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
       base = record && record[TOMBSTONE_FIELD] !== true ? record : null;
+      if (base && !gone) removed = await this.removalSince(change, from);
     }
-    const record = await this.merge({ model: change.model, uuid: change.uuid, base, ours: change, theirs: current });
+    const { model, uuid } = change;
+    const record = await this.merge({ model, uuid, base, ours: change, theirs: current, ...(removed ? { removed } : {}) });
     if (!record) return { kind: "refused", message: `${missed}, and the two don't merge.` };
     return { kind: "merged", change: this.stamped(change, record, current) };
+  }
+
+  /**
+   * What the log has of a change that doesn't follow the current one: the change itself, the ones at its base and in place
+   * of that, and what its device has stored since.
+   */
+  private async loggedOf(change: SyncChange): Promise<Logged[]> {
+    const { model, uuid, version, base } = change;
+    const based = typeof base === "string" ? [eq("version", base), eq("parent", base)] : [];
+    const since = based.length && hlcIsEdit(version) ? [and(gt("version", version), endsWith("version", hlcNode(version)))] : [];
+    const rows = await this.listRows(and(eq("srcModel", model), eq("srcUuid", uuid), or(eq("version", version), ...based, ...since)));
+    const inPlace = rows.filter((row) => row.parent && row.parent === base).map((row) => eq("uuid", pushedRow(row.seq)));
+    const pushed = await this.pushedRows(change, or(eq("version", version), ...inPlace, ...since));
+    const under = new Map(pushed.map((note) => [-note.seq, note.version]));
+    const others = [...under.keys()].filter((seq) => !rows.some((row) => row.seq === seq));
+    if (others.length) rows.push(...(await this.listRows(inList("uuid", others.map(String)))));
+    return rows.map((row) => (under.has(row.seq) ? { ...row, pushed: under.get(row.seq)! } : row));
+  }
+
+  /** The rows that say under which versions changes of a record were pushed (`pushedRow`), those `where` holds of. */
+  private pushedRows(change: SyncChange, where: ReturnType<typeof or>): Promise<ChangeRow[]> {
+    return this.listRows(and(eq("srcModel", ""), eq("srcUuid", pushedKey(change)), where));
+  }
+
+  private async listRows(where: ReturnType<typeof and>): Promise<ChangeRow[]> {
+    return (await this.changes.all().filter(where).list()) as unknown as ChangeRow[];
+  }
+
+  /** The latest removal of a record since the version `base`, if there was one. */
+  private async removalSince(change: SyncChange, base: string): Promise<SyncChange | undefined> {
+    const { model, uuid } = change;
+    const rows = await this.listRows(and(eq("srcModel", model), eq("srcUuid", uuid), or(eq("kind", "removed"), eq("version", base))));
+    // Or a version its device pushed, and the server stored under another.
+    const own = rows.find((row) => row.version === base)?.seq;
+    const from = own ?? -((await this.pushedRows(change, eq("version", base)))[0]?.seq ?? -Infinity);
+    const since = rows.filter((row) => row.kind === "removed" && row.seq > from).sort((a, b) => b.seq - a.seq);
+    return since[0] && toChange(since[0]);
+  }
+
+  /**
+   * What a change stored under another version than it was pushed with was made from: the `base` it named, unless it was
+   * merged with the change it replaced. One made in place of a removed record wasn't.
+   */
+  private async madeFrom({ srcModel, srcUuid, parent }: ChangeRow, base: string | null): Promise<string | null> {
+    if (!parent || parent === base) return base;
+    if (base !== null) return parent;
+    const of = and(eq("srcModel", srcModel), eq("srcUuid", srcUuid), eq("version", parent), eq("kind", "removed"));
+    return (await this.changes.all().filter(of).count()) ? null : parent;
   }
 
   /** `change` with `record` (a removal's tombstone when `undefined`), under a version past it and `current`. */
@@ -876,10 +1044,8 @@ export class BackendSyncTarget implements SyncTarget {
     if (!old.length) return 0;
     // Told first: a client that finds the removal gone must find this, whenever it asks, and so must a push. The
     // version before the number, which says that both are there.
-    const note = { uuid: FORGOTTEN, seq: -1, srcModel: "", srcUuid: "", kind: "removed", record: null, version: "", fieldVersions: null };
-    await this.changes.create(note as never, { onConflict: "ignore" });
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), lt("version", version)), { version } as never);
-    await this.changes.patchWhere(and(eq("uuid", FORGOTTEN), gt("seq", -1 - upTo)), { seq: -1 - upTo } as never);
+    await this.noteOwn({ version }, lt("version", version));
+    await this.noteOwn({ seq: -1 - upTo }, gt("seq", -1 - upTo));
     return this.drop(old, () => true);
   }
 
@@ -918,7 +1084,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   /** The log's row for a change, under its sequence number, as its repository stores it. */
   private toRow(change: SyncChange, seq: number, parent: string | null, part: string | null): JsonObject {
-    const row: ChangeRow = {
+    return this.encoded({
       uuid: `${seq}`,
       seq,
       srcModel: change.model,
@@ -931,7 +1097,16 @@ export class BackendSyncTarget implements SyncTarget {
       fieldVersions: change.fieldVersions ?? null,
       parent,
       part
-    };
+    });
+  }
+
+  /** The row that goes with a change stored under another version than it was `pushed` under. */
+  private toPushedRow(change: SyncChange, seq: number, pushed: string): JsonObject {
+    const own = { uuid: pushedRow(seq), seq: -seq, srcUuid: pushedKey(change), version: pushed };
+    return this.encoded({ ...OWN_ROW, ...own, parent: null, part: null });
+  }
+
+  private encoded(row: ChangeRow): JsonObject {
     const stored: JsonObject = { uuid: row.uuid };
     for (const [name, property] of Object.entries(this.changes.properties) as Array<[keyof ChangeRow, { encode(value: unknown): JsonValue }]>) stored[name] = property.encode(row[name]);
     return stored;

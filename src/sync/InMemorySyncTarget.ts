@@ -18,6 +18,8 @@ import type {
  */
 export class InMemorySyncTarget implements SyncTarget {
   private readonly log: SyncChange[] = [];
+  /** The logged change of each record with the highest version (`recordKey`). */
+  private readonly newest = new Map<string, SyncChange>();
   private readonly listeners = new Set<SyncChangesListener>();
 
   async pull(cursor: SyncCursor | null, _ctx: Context, options?: SyncPullOptions): Promise<SyncPullResult> {
@@ -46,9 +48,10 @@ export class InMemorySyncTarget implements SyncTarget {
     for (const change of changes) {
       // Field-level changes are never a whole-record conflict — a concurrent edit to a *different*
       // field must not be dropped. Append + acknowledge; clients merge per-field on pull.
-      const current = this.latestChange(change.model, change.uuid);
+      const current = this.newest.get(recordKey(change));
       if (!current || change.fieldVersions || change.version > current.version) {
         this.log.push(change);
+        if (!current || change.version > current.version) this.newest.set(recordKey(change), change);
         acknowledged.push(change.uuid);
         accepted.push(change);
         // … but a removal counts for all of them: a record its device made anew has to be made past it.
@@ -68,22 +71,11 @@ export class InMemorySyncTarget implements SyncTarget {
   }
 
   async latest(model: string, uuid: string, _ctx: Context): Promise<SyncChange | null> {
-    return this.latestChange(model, uuid) ?? null;
+    return this.newest.get(recordKey({ model, uuid })) ?? null;
   }
 
   async standing(records: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, _ctx: Context): Promise<SyncChange[]> {
     const named = new Set(records.map(recordKey));
     return this.log.filter((change) => named.has(recordKey(change)));
-  }
-
-  /** The most recent logged change for a record, if any. */
-  private latestChange(model: string, uuid: string): SyncChange | undefined {
-    let result: SyncChange | undefined;
-    for (const change of this.log) {
-      if (change.model === model && change.uuid === uuid) {
-        if (!result || change.version > result.version) result = change;
-      }
-    }
-    return result;
   }
 }

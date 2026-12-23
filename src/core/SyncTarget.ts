@@ -187,8 +187,8 @@ export interface SyncRejection {
   /**
    * Why: `FORBIDDEN`, `VALIDATION_FAILED`, `VERSION_AHEAD`, `STALE_BASE` (the record moved on past the
    * change's `base`, and the server could not merge the two; `current` is what it stands at now),
-   * `UNIQUE_CONSTRAINT` (it doesn't fit a unique key of a table the server keeps from the log), or
-   * `NOT_APPLIED` (another change of an all-or-nothing push was refused).
+   * `UNIQUE_CONSTRAINT` (it doesn't fit a unique key of a table the server keeps from the log; of an all-or-nothing
+   * push, it or another of its changes), or `NOT_APPLIED` (another change of an all-or-nothing push was refused).
    */
   code: string;
   message: string;

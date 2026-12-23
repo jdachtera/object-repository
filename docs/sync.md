@@ -105,7 +105,8 @@ Last-write-wins keeps the later edit of a record and drops the other. Where an e
 ```ts
 const target = new BackendSyncTarget(store, {
   compareAndSet: true,
-  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE).
+  // Optional: merge an edit with the one it missed. `null` refuses the push (STALE_BASE). Where the record was removed
+  // and made anew in between, `removed` has that removal: the two are then edits of different records.
   merge: ({ base, ours, theirs }) => mergeThreeWay(base, ours.record, theirs.record),
 });
 
@@ -132,7 +133,9 @@ People keep editing while a sync runs:
   nothing. A save in the hook, or after it was called, does.
 - An edit made while a pull is stored keeps the version it was made from.
 - A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
-  never gets a conflict with its own edit for that.
+  never gets a conflict with its own edit for that, also where the server stored it merged with another or under a
+  stamp of its own. One case is left: where the server merged it, and the app was restarted and the record edited again
+  before the next sync, that edit is merged from the version before both, or asked about.
 - `onConflict` may call `reconcile()`.
 
 A compare-and-set target also offers:
@@ -144,11 +147,14 @@ A compare-and-set target also offers:
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
   that is queued on that backend object, so give the target one of its own if other code writes through it.
   A record that doesn't fit a unique key of such a table is refused by itself (`UNIQUE_CONSTRAINT`): the hook
-  is then called again for parts of the push, and what fits is stored. A push that is `atomic` fails instead.
+  is then called again for parts of the push, and what fits is stored. A push that is `atomic` is refused whole, all of
+  its changes with that code, as the store doesn't say which doesn't fit; a server's own `target.push()` rejects then.
 - `partition: { of, scope }`: each change's partition is stored with it, and a pull reads only the one
   its context names. `of` is given the change with the record as the server then has it (for a removal, the record
   it removes). A record that moves to another partition stays on the clients of the one it was in. It is no access
-  rule; scope the adapter's policy as well.
+  rule; scope the adapter's policy as well. Up to 3.0.0-rc.9 `of` was given only the tombstone of a removal, so those in
+  a log from then mostly have no partition. The first start gives each the one its record was last saved in, and a
+  client hears of them with its next session. Where `compact()` left nothing but the removal, it stays without one.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
 - `atomic(ctx)`: pushes it answers `true` for are all or nothing: where one change is refused or beaten, or the
   adapter's policy or model refuses it, none is stored and the others come back `NOT_APPLIED`. It is meant for a

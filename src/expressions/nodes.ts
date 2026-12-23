@@ -194,6 +194,18 @@ function isRecord(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The members of each list a record was held to, to look a value up in. */
+const members = new WeakMap<In | Nin, ReadonlySet<JsonValue | undefined>>();
+
+/** Whether a list has a member equal to `value`. A scan asks for each of its records, and a list may be long (a push's uuids). */
+function isListed(value: JsonValue | undefined, list: In | Nin): boolean {
+  // An array or object is compared with each; a scalar is equal to the same scalar alone (and NaN not even to that).
+  if (typeof value === "object" || Number.isNaN(value)) return list.values.some((member) => jsonEqual(value, member));
+  let known = members.get(list);
+  if (!known) members.set(list, (known = new Set(list.values)));
+  return known.has(value);
+}
+
 export class In implements Expression {
   constructor(
     readonly property: string,
@@ -201,8 +213,7 @@ export class In implements Expression {
   ) {}
 
   match(record: JsonObject): boolean {
-    const value = getPath(record, this.property);
-    return this.values.some((member) => jsonEqual(value, member));
+    return isListed(getPath(record, this.property), this);
   }
   serialize(): ExpressionNode {
     return { type: "in", property: this.property, values: this.values };
@@ -222,8 +233,7 @@ export class Nin implements Expression {
   ) {}
 
   match(record: JsonObject): boolean {
-    const value = getPath(record, this.property);
-    return !this.values.some((member) => jsonEqual(value, member));
+    return !isListed(getPath(record, this.property), this);
   }
   serialize(): ExpressionNode {
     return { type: "nin", property: this.property, values: this.values };
