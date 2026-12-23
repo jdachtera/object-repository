@@ -392,7 +392,7 @@ export class BackendAdapter implements TransportAdapter {
             for (const change of written) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
             for (const change of removes) {
               const { where, unmet } = conditionOf(change) ?? {};
-              this.backend.remove(change.model, change.record, ctx, where, unmet);
+              this.backend.remove(change.model, { uuid: change.record.uuid! }, ctx, where, unmet); // (a hook reads what it is given)
             }
           };
           const { saved, removed } = await flushAlone(this.backend, queue, ctx);

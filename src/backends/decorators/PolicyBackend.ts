@@ -109,7 +109,8 @@ class RecordMoved extends Error {
 
 /**
  * Per-context access rules (ARCHITECTURE.md §8). A rule answers at once: a promise from one, a `read` that answers
- * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string is an error, not a rule.
+ * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string or a path into a field is an error, not
+ * a rule.
  *
  * `read` returns an expression AND-ed into every query for a model (row-level security via query
  * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
