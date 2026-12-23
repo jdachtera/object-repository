@@ -511,12 +511,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     } finally {
       for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
     }
-    // The saves were written with their hidden values put back: hand the caller what it may see.
-    const strip = (change: PersistedChange): PersistedChange => {
+    // The saves were written with their hidden values put back: hand the caller what it may see. What a hook has written
+    // along with its writes may be of a record it can't read.
+    const own = new Set(pending.filter((change) => change.ctx === ctx).map(keyOfWrite));
+    const seen = (kind: ChangeEvent["kind"]) => (change: PersistedChange): PersistedChange[] => {
+      if (!own.has(keyOfWrite(change)) && !this.mayHear({ kind, model: change.model, uuid: String(change.record.uuid), record: change.record }, ctx)) return [];
       const hidden = this.hidden(change.model, ctx);
-      return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
+      return [hidden ? { ...change, record: this.strip(change.record, hidden) } : change];
     };
-    return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
+    return { saved: result.saved.flatMap(seen("saved")), removed: result.removed.flatMap(seen("removed")) };
   }
 
   /** Queue these writes, authorized against the `stored` rows, on the store. */
@@ -625,14 +628,18 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     return this.inner.changes((event) => {
-      let visible: ChangeEvent | null;
-      try {
-        visible = this.visible(event, ctx);
-      } catch {
-        return; // the rule denies this listener by throwing: no reason to fail the write it would hear of
-      }
+      const visible = this.mayHear(event, ctx);
       if (visible) listener(visible);
     }, ctx);
+  }
+
+  /** `visible`, where a rule that denies `ctx` by throwing is no reason to fail the write it would hear of. */
+  private mayHear(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    try {
+      return this.visible(event, ctx);
+    } catch {
+      return null;
+    }
   }
 
   /** `event` as `ctx` may see it, or `null`. */
@@ -682,6 +689,9 @@ const narrowed = (where: ExpressionNode, filter: Expression): ExpressionNode => 
 function requireName(name: unknown): void {
   if (typeof name !== "string") throw new PolicyError(`${JSON.stringify(name)} isn't the name of a model or a field.`);
 }
+
+/** The record a write is of. */
+const keyOfWrite = ({ model, record }: { model: string; record: JsonObject }): string => `${model}\0${String(record.uuid)}`;
 
 /** How often a policed patch tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

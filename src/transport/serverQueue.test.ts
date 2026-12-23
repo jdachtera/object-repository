@@ -4,13 +4,14 @@
  */
 import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { integer, text } from "../properties/factories.js";
+import { boolean, integer, text } from "../properties/factories.js";
 import { eq } from "../expressions/builders.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { observe } from "../backends/decorators/ObservabilityBackend.js";
+import { HooksBackend, type Hooks } from "../backends/decorators/HooksBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
-import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
+import { SYSTEM_CONTEXT as ctx, type Context } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { InProcessTransport } from "./InProcessTransport.js";
@@ -95,3 +96,46 @@ for (const [name, { over, beneath }] of Object.entries(layers)) {
     });
   });
 }
+
+describe("what a hook writes along with a client's request", () => {
+  const policed = (store: Backend) => {
+    const read = (model: string, { identity }: Context) => (model === "Log" && identity?.id === "client" ? eq("open", true) : null);
+    return new PolicyBackend(store, { read });
+  };
+  const stacks: Record<string, (store: Backend, hooks: Hooks) => { served: Backend; own: Backend }> = {
+    "a hook over the policy": (store, hooks) => {
+      const served = new HooksBackend(policed(store), hooks);
+      return { served, own: served };
+    },
+    "a hook beneath it": (store, hooks) => ({ served: policed(new HooksBackend(store, hooks)), own: store })
+  };
+  for (const [name, stack] of Object.entries(stacks)) {
+    it(`is stored with it, and told of only where the client may read it (${name})`, async () => {
+      const store = new InMemoryBackend();
+      const line = (uuid: string, open: boolean) => logs.save(logs.createInstance({ uuid, open }));
+      const hooks: Hooks = {
+        beforeSave: (model, record) => {
+          if (model === "Item") line(`open ${String(record.uuid)}`, true), line(`secret ${String(record.uuid)}`, false);
+        },
+        beforeRemove: (model, record) => void (model === "Item" && line(`secret end of ${String(record.uuid)}`, false))
+      };
+      const { served, own } = stack(store, hooks);
+      const orm = new RepositoryManager({ backend: own });
+      orm.define({ name: "Item", properties: { n: integer() } });
+      const logs = orm.define({ name: "Log", properties: { open: boolean() } });
+      const adapter = new BackendAdapter({ backend: served, models: orm });
+      const answers: string[] = [];
+      const client = { request: async (method: string, params: unknown) => {
+        const answer = await adapter.handle({ v: 1, id: "1", method, params } as never, { identity: { id: "client" } });
+        answers.push(JSON.stringify(answer));
+      } };
+      await client.request("persist", { saves: [{ model: "Item", record: { uuid: "a", n: 1 } }], removes: [] });
+      await client.request("persist", { saves: [], removes: [{ model: "Item", record: { uuid: "a" } }] });
+      expect(answers.join()).toContain('"uuid":"a"');
+      expect(answers.join()).toContain("open a");
+      expect(answers.join()).not.toContain("secret");
+      const all = { model: "Log", where: { type: "all" as const }, order: [], paging: { start: 0 } };
+      expect((await store.query(all, ctx)).map((row) => row.uuid).sort()).toEqual(["open a", "secret a", "secret end of a"]);
+    });
+  }
+});
