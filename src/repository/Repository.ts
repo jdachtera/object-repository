@@ -1904,6 +1904,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property?.kind === "scalar" && property.dimensions !== undefined && op.kind !== "set" && op.kind !== "unset" && op.kind !== "setExpr") {
         throw new ValidationError([{ message: `${op.kind} on a vector() field: set it whole`, path: [name] }]);
       }
+      // A json() field is one text in the store, and the others hold one value: a list there would be none that they can hold.
+      if ((op.kind === "push" || op.kind === "addToSet" || op.kind === "pull") && storedJsonType(this.properties, name) !== undefined) {
+        const type = (property as { type: string }).type;
+        throw new ValidationError([{ message: `${op.kind} on a ${type} field, which holds no list: set it whole, or declare an array()`, path: [name] }]);
+      }
       if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
       } else if (op.kind === "inc" && property?.kind === "scalar" && decimalSpec(property.type) && !isDecimalKey(op.by as unknown)) {
