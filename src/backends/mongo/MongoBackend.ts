@@ -33,7 +33,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
+import { NUMERIC_TEXT_SOURCE, parseValue, timezoneName } from "../../expressions/values.ts";
 import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
@@ -3040,6 +3040,9 @@ function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): Mongo
   return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
 }
 
+/** A timezone by the name Mongo knows it by: it tells `europe/berlin` from `Europe/Berlin`, the reference doesn't. */
+const mongoTimezone = (timezone: string): MongoExpr => textArgument(timezoneName(timezone) ?? timezone);
+
 /** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
 const textArgument = (text: string): MongoExpr => (text.startsWith("$") ? { $literal: text } : text);
 
@@ -3106,10 +3109,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
       const date = toMongoDate(operand, values);
-      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
+      return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: mongoTimezone(timezone) } : date };
     },
     datestring: (format, operand, timezone) => ({
-      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
+      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);

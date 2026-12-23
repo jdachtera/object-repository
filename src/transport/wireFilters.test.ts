@@ -95,4 +95,22 @@ describe.each(STORES)("a filter from the wire [%s]", (_name, makeStore) => {
     }
     expect(errors).toEqual([]);
   });
+
+  it("in a timezone there is none of is the client's mistake, with a date to read or without", async () => {
+    const errors: unknown[] = [];
+    const store = makeStore();
+    const { orm } = await serve(store);
+    const adapter = new BackendAdapter({ backend: store, models: orm, onError: (error) => errors.push(error) });
+    const where: ExpressionNode = {
+      type: "expr",
+      left: { type: "datepart", part: "year", operand: { type: "field", path: "note" }, timezone: "Mars/Olympus" },
+      comparator: "=",
+      right: { type: "lit", value: 2026 }
+    };
+    for (const request of requests(where)) {
+      const answer = await adapter.handle(request as never, ann);
+      expect([request.method, answer]).toMatchObject([request.method, { ok: false, error: { code: "INVALID_REQUEST", message: expect.stringContaining('Unknown timezone "Mars/Olympus"') } }]);
+    }
+    expect(errors).toEqual([]);
+  });
 });

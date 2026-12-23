@@ -28,7 +28,8 @@ for application-level gaps.
 - **Distinct counts:** `countDistinct`, pushed down as `COUNT(DISTINCT)` on SQL and `$addToSet` + size
   on Mongo.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")`, DST-aware on the
-  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo.
+  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo. A timezone
+  there is none of is refused with a `TypeError` before a record is read (over the wire, as `INVALID_REQUEST`).
 - **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every

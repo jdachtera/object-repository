@@ -9,6 +9,7 @@ import { bigintKeyOf, isBigintKey } from "../core/bigint.ts";
 import type { ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
+import { checkTimezone } from "../expressions/values.ts";
 
 /** The JSON type of a stored value, where it is fixed. */
 export type StoredJsonType = "number" | "string" | "boolean";
@@ -372,9 +373,19 @@ function mapChildren(node: ValueNode, fold: (child: ValueNode) => ValueNode): Va
  * when nothing folds.
  */
 export function foldMistypedValue(node: ValueNode, properties: PropertyMap): ValueNode {
+  checkTimezones(node);
   const folded = foldValue(node, properties);
   refuseNulLiterals(folded);
   return folded;
+}
+
+/** Refuse a value expression with a timezone there is none of (`checkTimezone`), before a record is read. */
+export function checkTimezones(node: ValueNode): void {
+  if (node.type === "datepart" || node.type === "datestring") checkTimezone(node.timezone);
+  mapChildren(node, (child) => {
+    checkTimezones(child);
+    return child;
+  });
 }
 
 function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {

@@ -27,7 +27,7 @@ import type {
 } from "../core/QueryPlan.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import type { JsonValue, Paging, SortKey } from "../core/types.ts";
-import { checkFnArgs } from "./values.ts";
+import { checkFnArgs, checkTimezone } from "./values.ts";
 
 /** Not a plan, a node or a patch op: the mistake of whoever sent it. */
 export class MalformedNode extends TypeError {}
@@ -148,12 +148,26 @@ export function canonicalFilter(node: unknown, names: Names = []): ExpressionNod
   }
 }
 
+/** What the builders of value expressions refuse, as the mistake of whoever sent the node. */
+function refusing(check: () => void): void {
+  try {
+    check();
+  } catch (error) {
+    throw new MalformedNode((error as Error).message);
+  }
+}
+
 export function canonicalValue(node: unknown, names: Names = []): ValueNode {
   const source = object(node, "A value expression");
   const type = source.type as ValueNode["type"];
   const operand = () => canonicalValue(source.operand, names);
   const operands = () => list(source.operands, `The operands of "${type}"`, (child) => canonicalValue(child, names));
-  const timezone = () => (absent(source.timezone) ? {} : { timezone: text(source.timezone, "A timezone") });
+  const timezone = () => {
+    if (absent(source.timezone)) return {};
+    const zone = text(source.timezone, "A timezone");
+    refusing(() => checkTimezone(zone));
+    return { timezone: zone };
+  };
   switch (type) {
     case "field":
       return { type, path: name(source.path, names) };
@@ -189,11 +203,7 @@ export function canonicalValue(node: unknown, names: Names = []): ValueNode {
     case "fn": {
       const fn = valueFn(source.fn);
       const args = absent(source.args) ? [] : list(source.args, `The arguments of ${fn}()`, (arg) => arg as JsonValue);
-      try {
-        checkFnArgs(fn, args);
-      } catch (error) {
-        throw new MalformedNode((error as Error).message);
-      }
+      refusing(() => checkFnArgs(fn, args));
       return { type, fn, operand: operand(), ...(args.length ? { args } : {}) };
     }
     case "outer":
