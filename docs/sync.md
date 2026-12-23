@@ -40,7 +40,8 @@ const adapter = new SyncTargetAdapter({
   models,
   policy: {                                             // the same rules as PolicyBackend's
     read: (model, ctx) => eq("owner", ctx.identity!.id),               // pull only your own records
-    write: (model, record, ctx) => record.owner === ctx.identity?.id,  // checked on what's replaced, too
+    // checked on what's replaced, too; and `undefined === undefined` must not let in a caller without an identity
+    write: (model, record, ctx) => ctx.identity !== null && record.owner === ctx.identity.id,
     hide: (model, ctx) => (isAdmin(ctx) ? null : ["internalNotes"])
   },
   maxChanges: 1_000                                     // per pull; the client pulls again for the rest
