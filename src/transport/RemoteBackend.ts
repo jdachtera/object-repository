@@ -35,6 +35,10 @@ import { sameValue } from "../repository/patch.ts";
  *
  * Writes are buffered locally and flushed in one `persist` request (unit of work over the wire);
  * the change feed rides the transport's subscribe channel so cache invalidation still works.
+ *
+ * It is one caller's: the feed is opened once, in the context of whoever listens first, and everybody who listens
+ * hears all of it, and of every write made through here. A process that serves several users gives each their own, or
+ * has the access rules above it (a `PolicyBackend` over the `RemoteBackend`), where every listener is judged.
  */
 export class RemoteBackend implements Backend {
   readonly capabilities: Capabilities;

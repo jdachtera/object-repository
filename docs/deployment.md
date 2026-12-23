@@ -184,8 +184,10 @@ sends before it is let in, can't fill the server's memory:
 - `attachWebSocketServer`, `attachStreamServer` and `DurableObjectSocketHost` run up to
   `maxConcurrentRequests` (32) of a connection's requests at a time, and start none while more than 1 MiB of
   what it was sent is unread. The others wait their turn; none is refused, and while more than 1 MiB of them
-  waits, the socket isn't read. Raise it where commands of one client wait for each other (a long poll). A
-  paused socket doesn't answer a ping of your own either, so a client that has stopped reading looks dead to it.
+  waits, the socket isn't read. Raise it where commands of one client wait for each other (a long poll). Those that
+  run at once can each come to `maxResultBytes` (32 answers of 64 MiB are 2 GiB): lower one of the two where a client
+  can read that much. A paused socket doesn't answer a ping of your own either, so a client that has stopped reading
+  looks dead to it.
 - A change feed whose client is more than `maxFeedBacklogBytes` (16 MiB) behind is ended with its
   connection, on these and on `createRequestListener` and `createFetchHandler`. The client reconnects, and
   resumes or reads again (a `StreamTransport` tells through `onClose`). A single write that emits more than
