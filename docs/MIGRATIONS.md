@@ -380,6 +380,14 @@ the type the step asks for; one of another type fails whichever came second.
 
 Pass `skipLock: true` only if you already guarantee a single runner.
 
+### Who may write the journal
+
+What a migration still owes is run from the journal, a deleted one's included, so whoever can write
+`_object_repository_migration_log` decides what the next run does. Where migrations run under a login of their
+own, with more rights than the application's, let the application's only read that table and
+`_object_repository_schema_state`. (An applied migration leaves nothing but the filling of indexes for later:
+anything else in its row is refused, `JOURNAL_INCONSISTENT`.)
+
 ## Decorated and synced stacks
 
 A migration runs on the store beneath every decorator (`migrationTarget()`):
