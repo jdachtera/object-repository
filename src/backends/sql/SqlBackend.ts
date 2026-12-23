@@ -1851,9 +1851,10 @@ export class SqlBackend
    * A tree or thread walked in one statement (`RecursingBackend`): `WITH RECURSIVE` from the plan's rows,
    * each step joining the rows whose `remote` equals a reached row's `local` and that match the step's
    * filter, then each row once at its least depth, by depth, the plan's order and uuid. The walk stops
-   * at `maxDepth` or, without one, at as many steps as the table has rows (no record is further away),
-   * so a cycle ends. `null` where it can't: keys that aren't columns of one type, a filter or order that
-   * doesn't compile, a page on the start, pg-mem, and on MySQL a walk past its recursion limit.
+   * at `maxDepth` or, without one, at as many steps as there are rows to be reached (none is further away),
+   * so a cycle ends. Whoever writes a comment can make it its own parent: that mustn't cost a step for every row of
+   * the table, each with all of its answers. `null` where it can't: keys that aren't columns of one type, a filter or
+   * order that doesn't compile, a page on the start, pg-mem, and on MySQL a walk past its recursion limit.
    */
   async recurse(
     plan: QueryPlan,
@@ -1870,27 +1871,34 @@ export class SqlBackend
     const next = compileWhere(step.where, dialect, cols);
     const order = compileOrder(plan.order, dialect, cols);
     if (!start || !next || !order) return null;
+    const t = dialect.ref(plan.model);
+    const q = (name: string) => dialect.column(name);
+    const [walk, id, depth, w, p, n, m] = ["__walk", "__id", "__depth", "__w", "__p", "__n", "__m"].map(q) as [string, string, string, string, string, string, string];
+    const from = `SELECT ${q("uuid")} FROM ${t} WHERE ${start.sql}`;
+    const nextOf =
+      `JOIN ${t} ${p} ON ${p}.${q("uuid")} = ${w}.${id} ` +
+      `JOIN (SELECT * FROM ${t} WHERE ${next.sql}) ${n} ON ${n}.${q(step.remote)} = ${p}.${q(step.local)}`;
     let bound = step.maxDepth ?? Infinity;
     if (!Number.isFinite(bound)) {
-      const [row] = await this.exec.run(`SELECT COUNT(*) AS n FROM ${dialect.ref(plan.model)}`, []);
+      const reached = `WITH RECURSIVE ${walk}(${id}) AS (${from} UNION SELECT ${n}.${q("uuid")} FROM ${walk} ${w} ${nextOf}) SELECT COUNT(*) AS n FROM ${walk}`;
+      const [row] = await this.exec.run(...statement(dialect, reached, [...start.params, ...next.params])).catch((error: unknown) => {
+        if ((error as { errno?: unknown } | null)?.errno === MYSQL_RECURSION_LIMIT) return [{ n: Infinity }];
+        throw error;
+      });
       bound = Number((row as { n: unknown } | undefined)?.n ?? 0);
     }
     bound = Math.max(0, Math.floor(bound));
     if (dialect.name === "mysql" && bound >= 1000) return null; // cte_max_recursion_depth
-    const t = dialect.ref(plan.model);
-    const q = (name: string) => dialect.column(name);
-    const [walk, id, depth, w, p, n, m] = ["__walk", "__id", "__depth", "__w", "__p", "__n", "__m"].map(q) as [string, string, string, string, string, string, string];
+    // (Where the start is met again, everything has been reached from it at a lesser depth: a cycle that leads back is left.)
     const sql =
       `WITH RECURSIVE ${walk}(${id}, ${depth}) AS (` +
         `SELECT ${q("uuid")}, 0 FROM ${t} WHERE ${start.sql} ` +
-        `UNION SELECT ${n}.${q("uuid")}, ${w}.${depth} + 1 FROM ${walk} ${w} ` +
-        `JOIN ${t} ${p} ON ${p}.${q("uuid")} = ${w}.${id} ` +
-        `JOIN (SELECT * FROM ${t} WHERE ${next.sql}) ${n} ON ${n}.${q(step.remote)} = ${p}.${q(step.local)} ` +
-        `WHERE ${w}.${depth} < ?) ` +
+        `UNION SELECT ${n}.${q("uuid")}, ${w}.${depth} + 1 FROM ${walk} ${w} ${nextOf} ` +
+        `WHERE ${w}.${depth} < ? AND ${n}.${q("uuid")} NOT IN (${from})) ` +
         `SELECT ${t}.*, ${m}.${depth} AS ${depth} FROM ${t} ` +
         `JOIN (SELECT ${id}, MIN(${depth}) AS ${depth} FROM ${walk} GROUP BY ${id}) ${m} ON ${t}.${q("uuid")} = ${m}.${id} ` +
         `ORDER BY ${[`${m}.${depth} ASC`, ...order.keys, `${t}.${q("uuid")} ASC`].join(", ")}`;
-    const rows = await this.exec.run(...statement(dialect, sql, [...start.params, ...next.params, bound, ...order.params]));
+    const rows = await this.exec.run(...statement(dialect, sql, [...start.params, ...next.params, bound, ...start.params, ...order.params]));
     return rows.map((raw) => {
       const { __depth, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), depth: Number(__depth) };
@@ -3740,6 +3748,9 @@ function typesOf(op: MigrationOp): string[] {
   if (op.kind === "addField") return [op.type];
   return op.kind === "retypeField" ? [op.from, op.to] : [];
 }
+
+/** MySQL's error for a `WITH RECURSIVE` that goes on past `cte_max_recursion_depth` (1,000 steps). */
+const MYSQL_RECURSION_LIMIT = 3636;
 
 /** What a column of an engine's type holds (`fieldTypeOfColumn`), or `undefined` for a type this library's own dialects don't use. */
 function columnKind(columnType: string): string | undefined {
