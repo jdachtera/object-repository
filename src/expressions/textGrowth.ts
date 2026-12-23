@@ -21,8 +21,11 @@ type Held = Map<string, number>;
 export function textGrowth(node: ValueNode): number {
   let most = 1;
   const times = (held: Held, factor: number): Held => {
-    const grown = new Map([...held].map(([source, count]): [string, number] => [source, count * factor]));
-    most = Math.max(most, ...grown.values());
+    const grown: Held = new Map();
+    for (const [source, count] of held) {
+      grown.set(source, count * factor);
+      most = Math.max(most, count * factor);
+    }
     return grown;
   };
   const either = (texts: Held[], join: (a: number, b: number) => number = Math.max): Held => {
