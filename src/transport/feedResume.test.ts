@@ -397,6 +397,27 @@ describe("what a feed leaves behind", () => {
     expect(listeners.size).toBe(0);
   });
 
+  it("looks once at what a record holds, though each of many readers has a copy of it without the fields hidden from them", () => {
+    const { feeds, listeners, feed } = counted({ maxBytes: 10_000 });
+    let written = 0;
+    const list = { toJSON: () => (written++, "x".repeat(5_500)) };
+    const tell = () => {
+      for (const { listener } of [...listeners.values()]) listener({ model: "M", uuid: "a", kind: "saved", record: { uuid: "a", list } as never });
+    };
+    const all = Array.from({ length: 100 }, (_, i) => feed(user(`u${i}`)));
+    tell();
+    expect(written).toBe(1);
+    // It counts for each copy all the same: two are more than a feed keeps.
+    for (const { drop } of all.slice(1)) drop();
+    for (const { again } of all.slice(1)) again();
+    all[0]!.drop();
+    tell();
+    tell();
+    expect(all[0]!.again()).toBe(false);
+    expect(written).toBe(1);
+    feeds.close();
+  });
+
   it("lets a write go through that a dropped feed can't keep", () => {
     const { feeds, listeners, feed } = counted();
     const dropped = feed(ann);

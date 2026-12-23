@@ -218,12 +218,25 @@ export class FeedSessions {
 }
 
 /** What an event comes to; more than is ever kept for one that can't be written, which is no failure of the write it tells of. */
-function sizeOf(event: ChangeEvent): number {
+function sizeOf({ record, ...told }: ChangeEvent): number {
   try {
-    return JSON.stringify(event).length;
+    let size = JSON.stringify(told).length;
+    for (const name in record) size += name.length + 4 + sizeOfValue(record[name]);
+    return size;
   } catch {
     return 2 ** 50;
   }
+}
+
+/** What the lists and objects in records come to. A reader some fields are hidden from gets a copy of the record, of the same values. */
+const sizes = new WeakMap<object, number>();
+
+function sizeOfValue(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (typeof value !== "object" || value === null) return JSON.stringify(value)?.length ?? 0;
+  let size = sizes.get(value);
+  if (size === undefined) sizes.set(value, (size = JSON.stringify(value)?.length ?? 0));
+  return size;
 }
 
 /**
