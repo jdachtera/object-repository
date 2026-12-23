@@ -80,6 +80,17 @@ export class RemovalConditionError extends ObjectRepositoryError {
 /** The `code` of a `RemovalConditionError`. */
 export const REMOVAL_CONDITION = "REMOVAL_CONDITION";
 
+/** `VALIDATION_FAILED` and so on: see `isRefusal`. */
+const REFUSALS: ReadonlySet<string> = new Set(["VALIDATION_FAILED", "UNIQUE_CONSTRAINT", "FORBIDDEN", "SCAN_LIMIT", REMOVAL_CONDITION]);
+
+/**
+ * Whether a client is told of `error` in full: its input or its write refused, a rule it is under. What else the
+ * library or a driver throws may name what is the server's own business, as may what another server answered it.
+ */
+export function isRefusal(error: unknown): error is ObjectRepositoryError {
+  return error instanceof ObjectRepositoryError && !(error instanceof RemoteError) && REFUSALS.has(error.code);
+}
+
 /** Whether `error` is one the library threw on purpose (see `ObjectRepositoryError`). */
 export function isObjectRepositoryError(error: unknown): error is ObjectRepositoryError {
   return error instanceof ObjectRepositoryError;

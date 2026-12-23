@@ -11,6 +11,7 @@ import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
+import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { validateWireRecord } from "./validateWrite.ts";
 import type { AnyProperty } from "../properties/infer.ts";
 import { parse } from "../expressions/parse.ts";
@@ -48,7 +49,10 @@ export interface SyncTargetAdapterOptions {
    * have them).
    */
   policy?: AccessPolicy;
-  /** The most changes one pull returns (default 1,000); the client pulls again for the rest. */
+  /**
+   * The most changes one pull returns (default 1,000), and fewer where they are large (more than 64 MiB together);
+   * the client pulls again for the rest.
+   */
   maxChanges?: number;
   /** The most changes one push may carry (default 1,000). */
   maxPush?: number;
@@ -212,7 +216,12 @@ export class SyncTargetAdapter implements TransportAdapter {
           const asked = typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : undefined;
           const cap = this.maxChanges === undefined ? asked : Math.min(asked ?? this.maxChanges, this.maxChanges);
           const options = { ...(cap === undefined ? {} : { limit: cap }), ...(typeof holds === "string" ? { holds } : {}), ...(this.policy?.read ? { merged: true } : {}) };
-          const result = await this.target.pull(cursor ?? null, ctx, options);
+          let result = await this.target.pull(cursor ?? null, ctx, options);
+          // Large changes: fewer at a time, and the client pulls the rest as it does after any page.
+          for (let most = result.changes.length; most > 1 && fitting(result.changes, DEFAULT_MAX_RESULT_BYTES) < result.changes.length; ) {
+            most = Math.floor(most / 2);
+            result = await this.target.pull(cursor ?? null, ctx, { ...options, limit: most });
+          }
           return { ok: true, result: this.scopePull(result, ctx) };
         }
         case "push": {
@@ -250,15 +259,19 @@ export class SyncTargetAdapter implements TransportAdapter {
     } catch (error) {
       if (error instanceof ValidationError || error instanceof PolicyError) return errorResponse(error);
       // Anything else (a store or driver error) can name tables, columns or hosts: keep it server-side.
-      try {
-        this.onError?.(error, request, ctx);
-      } catch {
-        // a logging hook must not change the answer
-      }
+      this.report(error, request, ctx);
       return fail("SYNC_ERROR", "An internal error occurred.");
     }
   }
 
+  /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
+  report(error: unknown, request: WireRequest, ctx: Context): void {
+    try {
+      this.onError?.(error, request, ctx);
+    } catch {
+      // a logging hook must not change the answer
+    }
+  }
 
   /** The fields hidden from `ctx`, both halves of one being renamed, whose copy stays in the log once that is done. */
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {

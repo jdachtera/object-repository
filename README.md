@@ -291,13 +291,15 @@ new RepositoryManager({ backend: new PostgresBackend(pool, { timeoutMs: 5000, re
 // row- and field-level access control around any backend
 const secured = new PolicyBackend(new InMemoryBackend(), {
   read:  (model, ctx) => eq("owner", ctx.identity!.id),
-  write: (model, record, ctx) => record.owner === ctx.identity?.id,
+  write: (model, record, ctx) => ctx.identity !== null && record.owner === ctx.identity.id,
   hide:  (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["email", "passwordHash"] : null)
 });
 
-// server: define the same models, then serve the store
+// server: define the same models, then serve the store. `context` says who a request is from, and throws
+// for one it can't tell (401); without it every request runs without an identity
 const serverOrm = new RepositoryManager({ backend: secured });
-createServer(createRequestListener(new BackendAdapter({ backend: secured, models: serverOrm })));
+const adapter = new BackendAdapter({ backend: secured, models: serverOrm });
+createServer(createRequestListener(adapter, { context: async (req) => ({ identity: await userOf(req.headers.authorization) }) }));
 
 // client: the same ORM over HTTP
 const transport = new HttpTransport("http://localhost:3000", {
@@ -316,8 +318,8 @@ ObjectId-keyed collections with `objectIdIdentity`. `observe()` from `object-rep
 wraps any backend to time each operation (`onOperation`, `onSlowQuery`) without losing push-down.
 
 `BackendAdapter` validates every write a client sends against the server's models, exposes only
-those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) so
-clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
+those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) or
+`maxResultBytes` (64 MiB) so clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
 server runs atomically, checked against its models and policy, and a `nearest()` or an indexed `search()`
 one that it answers with the hits. Authorization lives in `PolicyBackend`:
 `read` is part of every query, and `write` judges a save by the record sent and the stored one it

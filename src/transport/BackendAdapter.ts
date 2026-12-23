@@ -30,8 +30,9 @@ import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
+import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { RemovalConditionError, ScanLimitError } from "../core/errors.ts";
+import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -84,6 +85,12 @@ export interface BackendAdapterOptions {
    */
   maxRows?: number;
   /**
+   * How large the result of one read may be, in characters of its JSON, about (default 64 MiB): each row may hold
+   * a lot, and an aggregate may repeat a long text of the request in every one. A larger one is refused with
+   * `TOO_MANY_ROWS`, as is, before it writes anything, a patch that would answer with as much. `Infinity` lifts it.
+   */
+  maxResultBytes?: number;
+  /**
    * How many records a client's `nearest()` may read here, on a store without a vector search of its own,
    * before it fails with `ScanLimitError` (default, as in process: 20,000 full vectors, 200,000 compact
    * copies). A client's own `maxScan` doesn't apply: the search runs here, and only its hits are sent.
@@ -98,7 +105,8 @@ export interface BackendAdapterOptions {
   schema?: SchemaVersioning;
   /**
    * Called with every error a request fails with that the client is told only "An internal error
-   * occurred" about (a store or driver error, a bug), so the server can log it. Refusals the client is
+   * occurred" about (a store or driver error, a bug), and with what the host can't send (an answer or a change
+   * event with a bigint in it), so the server can log it. Refusals the client is
    * told about in full (validation, unique keys, the access policy, schema checks) don't come here.
    */
   onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
@@ -111,6 +119,7 @@ export interface BackendAdapterOptions {
 }
 
 const DEFAULT_MAX_ROWS = 10_000;
+const MIB = 1024 * 1024;
 
 /**
  * Server side of the transport boundary (ARCHITECTURE.md §10): wraps a real `Backend`, decodes a
@@ -129,6 +138,7 @@ export class BackendAdapter implements TransportAdapter {
   private readonly schema?: SchemaVersioning;
   /** Refuse a result over this many rows (undefined: no cap). */
   private readonly maxRows?: number;
+  private readonly maxResultBytes: number;
   private readonly maxScan?: number;
   /** The server's models, when writes are validated against them. */
   private readonly models?: ModelSource;
@@ -155,6 +165,8 @@ export class BackendAdapter implements TransportAdapter {
     const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
     if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
     this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
+    this.maxResultBytes = options.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
+    if (!(this.maxResultBytes >= 1)) throw new Error("BackendAdapter: maxResultBytes must be at least 1 (or Infinity).");
     if (options.maxScan !== undefined && !(options.maxScan >= 1)) throw new Error("BackendAdapter: maxScan must be at least 1.");
     this.maxScan = options.maxScan;
     if (options.models === undefined) {
@@ -191,12 +203,22 @@ export class BackendAdapter implements TransportAdapter {
     return plan;
   }
 
-  /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
+  /** Refuse a result over `maxRows` or `maxResultBytes`: a client must not take a cut-short result for the whole one. */
   private capped<T>(rows: T[]): WireResponse {
     if (this.maxRows !== undefined && rows.length > this.maxRows) {
       return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`, { maxRows: this.maxRows });
     }
+    this.bounded(rows);
     return ok(rows);
+  }
+
+  /** Refuse to answer with more than `maxResultBytes`. */
+  private bounded(rows: readonly unknown[]): void {
+    const maxRows = this.maxResultBytes === Infinity ? rows.length : fitting(rows, this.maxResultBytes);
+    if (maxRows === rows.length) return;
+    const size = this.maxResultBytes >= MIB ? `${Math.round(this.maxResultBytes / MIB)} MiB` : `${this.maxResultBytes} bytes`;
+    const message = `The result is larger than ${size} (\`maxResultBytes\`); page through it (limit / page()).`;
+    throw new InvalidRequest(message, "TOO_MANY_ROWS", { maxRows });
   }
 
   /**
@@ -286,9 +308,11 @@ export class BackendAdapter implements TransportAdapter {
         }
         case "queryUuids": {
           const plan = this.planOf(request.params, canonicalQuery);
+          this.clamp(plan); // validates the paging
           // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
-          if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
-          return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
+          const uuids = await this.backend.queryUuids(plan, ctx);
+          this.bounded(uuids);
+          return ok(uuids);
         }
         case "count": {
           const plan = this.planOf(request.params, canonicalQuery);
@@ -391,7 +415,7 @@ export class BackendAdapter implements TransportAdapter {
           return err("UNSUPPORTED_METHOD", `Adapter cannot handle "${request.method}"`);
       }
     } catch (error) {
-      if (error instanceof InvalidRequest) return err(error.code, error.message);
+      if (error instanceof InvalidRequest) return err(error.code, error.message, error.details);
       return this.failure("BACKEND_ERROR", error, request, ctx);
     }
   }
@@ -488,6 +512,7 @@ export class BackendAdapter implements TransportAdapter {
     const filter = parse(where);
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
+    this.bounded(rows.map((row) => [row, ops])); // the answer: each record, with what is set in it
     for (let attempt = 0; rows.length > 0; attempt++) {
       if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it.`);
       const moved: string[] = [];
@@ -552,18 +577,13 @@ export class BackendAdapter implements TransportAdapter {
     throw new Error(`upsert on "${model}": the records kept changing under it.`);
   }
 
-  /** A uuid query's window under `maxRows`: as asked, and well-formed. */
-  private clampedUuids(plan: QueryPlan): QueryPlan {
-    this.clamp(plan); // validates the paging
-    return plan;
-  }
-
   /** A failed request's answer (see `safeError`), reporting an internal error to `onError`. */
   private failure(code: string, error: unknown, request: WireRequest, ctx: Context): WireResponse {
     return safeError(code, error, (internal) => this.report(internal, request, ctx));
   }
 
-  private report(error: unknown, request: WireRequest, ctx: Context): void {
+  /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
+  report(error: unknown, request: WireRequest, ctx: Context): void {
     try {
       this.onError?.(error, request, ctx);
     } catch {
@@ -610,6 +630,7 @@ export class BackendAdapter implements TransportAdapter {
   private async command(params: unknown, ctx: Context): Promise<WireResponse> {
     if (!this.commands) return err("UNSUPPORTED_METHOD", "This adapter has no commands registered.");
     const { name, input } = (params ?? {}) as { name?: unknown; input?: unknown };
+    const report = (internal: unknown) => this.report(internal, { method: "command", params }, ctx);
     const changes: ChangeEvent[] = [];
     // Only models the client may see — the change feed's rule: a command that writes the journal, or a
     // concurrent write to a model this adapter doesn't expose, must not hand the client those rows.
@@ -617,11 +638,11 @@ export class BackendAdapter implements TransportAdapter {
       if (this.modelAllowed(event.model)) changes.push(event);
     }, ctx);
     try {
-      const value = await executeCommand(this.commands, name, input, ctx);
+      const value = await executeCommand(this.commands, name, input, ctx, report);
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
       if (error instanceof CommandError) return err(error.code, error.message, error.details);
-      return safeError("COMMAND_ERROR", error, (internal) => this.report(internal, { method: "command", params: params as never }, ctx));
+      return safeError("COMMAND_ERROR", error, report);
     } finally {
       unsubscribe();
     }
@@ -678,7 +699,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 class InvalidRequest extends Error {
   constructor(
     message: string,
-    readonly code = "INVALID_REQUEST"
+    readonly code = "INVALID_REQUEST",
+    readonly details?: Record<string, unknown>
   ) {
     super(message);
   }
@@ -715,15 +737,13 @@ function err(code: string, message: string, details?: Record<string, unknown>): 
 function safeError(code: string, error: unknown, report?: (error: unknown) => void): WireResponse {
   // The client's own answers — its input refused, a unique key taken, the access policy, a search too
   // large — go back in full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
-  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError || error instanceof ScanLimitError || error instanceof RemovalConditionError) {
-    return errorResponse(error);
-  }
+  if (isRefusal(error)) return errorResponse(error);
   report?.(error);
   return err(code, "An internal error occurred.");
 }
 
 /** A refusal the client is told about in full: its code, message, and what rebuilds the typed error. */
-export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError | ScanLimitError | RemovalConditionError): WireResponse {
+export function errorResponse(error: ObjectRepositoryError): WireResponse {
   if (error instanceof ValidationError) {
     const issues = error.issues.map((issue) => ({
       message: issue.message,

@@ -15,6 +15,7 @@ export class Room {
     // change-feed subscriptions are rebuilt from `state.getWebSockets()`.
     this.host = new DurableObjectSocketHost(state, new BackendAdapter({ backend: backendFor(env), models: modelsFor(env) }), {
       context: (request) => authenticate(request, env), // throw -> 401, no socket accepted
+      allowedOrigins: ["https://app.example.com"],       // other origins whose pages may connect with a cookie, else 403
       visible: (event, ctx) => canSee(event, ctx)         // gate for publish() only
     });
   }

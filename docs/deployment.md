@@ -67,6 +67,22 @@ as the system context**, which a `PolicyBackend` typically lets do anything. A f
 refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
 resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
 
+**Cookies.** A browser sends a cookie with every request to its server, whichever page made the request, so a
+session cookie alone doesn't say that your own page did. Set it `HttpOnly; Secure; SameSite=Lax` (or
+`Strict`), which keeps other sites' pages from using it, though not those of another subdomain. The hosts do the
+rest: `POST /rpc` takes `content-type: application/json` alone (415 otherwise), which a page of another origin can
+send only once your server has allowed it (CORS: name your own front ends there, never every origin with
+credentials), and a WebSocket is refused when it brings a cookie from a page whose origin isn't the server's own.
+That is told by `Host`, or by the `X-Forwarded-Host` of a proxy. A front end on another origin (another
+subdomain or port included) that connects to `attachWebSocketServer` or `DurableObjectSocketHost` has to be
+named, even where the cookie is not the one you sign users in by:
+
+```ts
+attachWebSocketServer(wss, adapter, { context: authenticate, allowedOrigins: ["https://app.example.com"] });
+```
+
+A bearer token, or a ticket in the WebSocket's URL, is only sent by a page that has it, and needs none of this.
+
 On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
 `headers: async () => ({ authorization: `Bearer ${await token()}` })`.
 
@@ -106,9 +122,15 @@ has, and one with an unknown type or operator, or a name that isn't text, is `IN
 `PolicyBackend` does the same for itself wherever one of its rules applies, so an application's own node type
 is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
-`page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
+`page()` or `limit`. `maxResultBytes` (64 MiB unless set) does so for a result whose rows are large, and a page of
+a sync pull holds fewer changes where they are. A read that says how many records it takes, in no order of its own (a `slice`,
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
-`maxBodyBytes` bounds a request body.
+`maxBodyBytes` bounds a request body, which is read before `context` runs, and `attachStreamServer`'s
+`maxFrameBytes` a frame. What a WebSocket client may send at once is for its server to say:
+`new WebSocketServer({ maxPayload: 1 << 20 })`, where `ws` takes 100 MiB unless told. A request nested deeper
+than 1,000 levels is refused by every host (`INVALID_REQUEST`), since a value nested that deep can't be stored,
+compared and sent back everywhere. Of a filter that is some five hundred conditions chained one by one with
+`or(or(a, b), c)`; `or(a, b, c)` takes two levels however many there are.
 
 ## Patches
 
@@ -151,7 +173,12 @@ A refusal reaches the client with its code and details, as a typed error (`Valid
 `UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
-log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike.
+log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. A command's guard refuses with
+`FORBIDDEN` and its input check with `INVALID_INPUT` whatever they throw, with the text of a `CommandError`, a
+validator's error or a plain `new Error("Only team leads may do this.")`; anything else (their query failed) goes
+to `onError`, and the client is told no more than the code says. An answer that can't be written as
+JSON (a command that returns a bigint) is `INTERNAL: The request could not be handled.` to the client, and goes
+to `onError` too, as does a change event that can't: the subscriber goes without it.
 
 ## Schema changes
 

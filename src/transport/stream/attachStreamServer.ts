@@ -1,6 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
+import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { errorFrame, eventFrame, replyToFrame } from "../ws/frames.ts";
 import { attachLineReader, DEFAULT_MAX_FRAME_BYTES, type DuplexLike } from "./ndjson.ts";
 
@@ -61,11 +62,19 @@ export function attachStreamServer(
         unsubscribe = null;
         return refusal;
       }
-      unsubscribe ??=
-        adapter.subscribe?.((event: unknown) => {
-          if (!closed) sendFrame(socket, eventFrame(event));
-        }, resolved) ?? null;
+      unsubscribe ??= subscribeSafely(adapter, (event: unknown) => {
+        if (!closed) sendFrame(socket, eventFrame(event));
+      }, resolved);
       return null;
+    };
+    /** `admit`, whatever goes wrong in it answered as an error: thrown here, it would end the process. */
+    const tryAdmit: typeof admit = (schema, resolved) => {
+      try {
+        return admit(schema, resolved);
+      } catch (error) {
+        tell(adapter, error, CHANGES, resolved);
+        return INTERNAL;
+      }
     };
 
     const handleAuthedLine = (line: string, resolved: Context): void => {
@@ -81,7 +90,7 @@ export function attachStreamServer(
         return;
       }
       if (msg.type === "subscribe") {
-        const error = admit(msg.schema, resolved);
+        const error = tryAdmit(msg.schema, resolved);
         if (error) sendFrame(socket, errorFrame(error));
         return;
       }
@@ -109,7 +118,7 @@ export function attachStreamServer(
             if (!closed) sendFrame(socket, JSON.stringify({ ...payload, type: "hello" }));
           }
           if (closed) return;
-          admit(undefined, resolved);
+          if (tryAdmit(undefined, resolved) === INTERNAL) return closeWithError(socket, INTERNAL);
           for (const buffered of early.splice(0)) handleAuthedLine(buffered, resolved);
         })
         .catch(() => {
@@ -122,6 +131,13 @@ export function attachStreamServer(
     attachLineReader(socket, {
       maxFrameBytes,
       onLine: (line) => {
+        if (closed) return;
+        // A page in any browser can send a POST to a TCP port it can reach, and each line of its body would be a frame.
+        if (/^[A-Z]+ \S+ HTTP\/\d/.test(line)) {
+          closeWithError(socket, { code: "BAD_FRAME", message: "This is no HTTP server." });
+          closed = true;
+          return;
+        }
         if (ctx) {
           handleAuthedLine(line, ctx);
           return;
