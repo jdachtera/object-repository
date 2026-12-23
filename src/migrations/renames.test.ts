@@ -185,6 +185,37 @@ describe("a field renamed aside, and a new one under its name", () => {
   }, 120_000, { "Postgres (pg-mem)": "pg-mem can't plan CREATE TABLE IF NOT EXISTS over an existing table" });
 });
 
+describe("a rename onto the column that is there, while a build before it still writes the old field", () => {
+  for (const name of ["SQLite", "Postgres"]) {
+    it(`doesn't lose what that one is told is stored [${name}]`, async (context) => {
+      const backend = await engines.list.find((engine) => engine.name === name)!.open();
+      if (!backend) return context.skip();
+      const old = await start(backend, "rnm_live", { email: text() });
+      await old.docs.create({ uuid: "a", email: "before" });
+      const { orm } = await start(backend, "rnm_live", { address: text() });
+      // Right after the statement that moves the values, or in vain where the table is locked until the rename is through.
+      let written: Promise<unknown> | undefined;
+      type Exec = { run(sql: string, params: unknown[]): Promise<unknown>; transaction?(fn: (tx: Exec) => Promise<unknown>, options?: unknown): Promise<unknown> };
+      const watch = (exec: Exec): Exec => {
+        const run = exec.run.bind(exec);
+        return Object.assign(exec, {
+          run: async (sql: string, params: unknown[]) => {
+            const rows = await run(sql, params);
+            if (/^UPDATE "rnm_live" SET "address" = "email"/.test(sql)) written ??= old.docs.patch("a", { email: "during" }).then(() => "stored", () => "refused");
+            await new Promise((resolve) => setTimeout(resolve, written ? 20 : 0));
+            return rows;
+          }
+        });
+      };
+      const { exec } = (orm as unknown as { backend: { exec: Exec } }).backend;
+      const transaction = exec.transaction!.bind(exec);
+      watch(exec).transaction = (fn, options) => transaction((tx) => fn(watch(tx)), options);
+      await orm.migrate([{ name: "rename", up: (m) => m.renameField("rnm_live", "email", "address", "text") }]);
+      expect([await written, (await (await start(backend, "rnm_live", { address: text() })).docs.get("a")).address]).toEqual(["refused", "before"]);
+    });
+  }
+});
+
 describe("an index over several fields, one of which goes", () => {
   const seat = { name: "seat", fields: ["row", "nr"], unique: true };
   const seated = async (backend: Backend, name: string) => {

@@ -422,7 +422,8 @@ export class SqlBackend
   private async lowerRecorded(
     op: MigrationOp,
     ctx: Context,
-    record: ((tx: Backend) => Promise<void>) | null
+    record: ((tx: Backend) => Promise<void>) | null,
+    ahead: Statement[] = []
   ): Promise<Lowered | null> {
     const present = "model" in op ? await this.liveColumns(op.model) : new Set<string>();
     let result: Lowered | null;
@@ -465,6 +466,7 @@ export class SqlBackend
       if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
         statements = await this.withoutFunctionalDependents(op, statements);
       }
+      if (ahead.length) statements = [...ahead, ...statements];
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
         // `coerce()`'s text form (safe to repeat, so no journalling needed here). SQLite rebuilds the column in
@@ -536,8 +538,11 @@ export class SqlBackend
       present.delete(op.to);
       return "clear";
     }
-    await this.exec.run(this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`), []);
-    await this.dropColumnOnly(op.model, op.from, ctx);
+    const move = this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`);
+    // (One transaction on SQLite, or what another process writes to the old column in between goes with it.)
+    const together = this.dialect.name === "sqlite";
+    if (!together) await this.exec.run(move, []);
+    await this.dropColumnOnly(op.model, op.from, ctx, together ? [{ sql: move, params: [] }] : []);
     const restore = this.refreshModel(op);
     if (record) await (this.dialect.name === "sqlite" ? this.inTransaction(record, ctx, false) : this.transaction(record, ctx));
     return { rows: 0, restore };
@@ -572,10 +577,13 @@ export class SqlBackend
     await this.dropColumnOnly(op.model, op.field, ctx);
   }
 
-  /** Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. */
-  private async dropColumnOnly(model: string, field: string, ctx: Context): Promise<void> {
+  /**
+   * Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. `ahead`:
+   * what to run before it, in the same transaction.
+   */
+  private async dropColumnOnly(model: string, field: string, ctx: Context, ahead: Statement[] = []): Promise<void> {
     const [fields, indexes] = [this.schemas.get(model), this.indexes.get(model)];
-    await this.lowerRecorded({ kind: "dropField", model, field }, ctx, null);
+    await this.lowerRecorded({ kind: "dropField", model, field }, ctx, null, ahead);
     if (fields) this.schemas.set(model, fields);
     if (indexes) this.indexes.set(model, indexes);
   }
