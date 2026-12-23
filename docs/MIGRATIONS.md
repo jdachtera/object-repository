@@ -101,6 +101,10 @@ The process that ran the contract stops mirroring at once; other running process
 `orm.refreshSchemaState()` or on restart (a `RemoteBackend` client asks the server via
 `migrationState`). Then delete the deprecated property from the model.
 
+A client is told of the fields and models that were renamed or dropped, with the name of the migration and when it
+ran: of the models the server exposes to it, and not of a field hidden from it. So don't put into the name of a
+migration that touches such a model what clients shouldn't read.
+
 A migration whose gate is open *and* whose contracts are applied in the same run is not split: it runs
 whole, in order (so SQL keeps its `RENAME COLUMN`), and is reported under both `expanded` and
 `contracted`.

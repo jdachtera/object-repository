@@ -259,6 +259,11 @@ export interface SchemaAwareBackend {
    * store it has no model layout for can register the rest unchanged rather than lose them.
    */
   registeredIndexes?(model: string): IndexSpec[] | undefined;
+  /**
+   * The registered model that a read of `model` would read: `model` itself, or, where the store compares the names of its
+   * tables without case (SQLite, MySQL on some systems), the one that differs from it in that alone. `undefined` for none.
+   */
+  registeredAs?(model: string): string | undefined;
 }
 
 /**

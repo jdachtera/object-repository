@@ -48,7 +48,7 @@ const NO_COMPILE = "no caller asks a decorator for a compiled query";
 
 const maintenance = Object.fromEntries(
   [
-    "columnar", "registeredIndexes", "lowerMigrationOp", "lowerMigrationOpRecorded", "previewMigrationOps", "applySchemaOps",
+    "columnar", "registeredIndexes", "registeredAs", "lowerMigrationOp", "lowerMigrationOpRecorded", "previewMigrationOps", "applySchemaOps",
     "acquireLease", "releaseLease", "readMigrationJournal", "onSchemaAdvertised", "hasModel"
   ].map((name) => [name, UNWRAPPED])
 );

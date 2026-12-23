@@ -138,7 +138,11 @@ With `models`, the adapter checks every record a client persists against the ser
 rest with `VALIDATION_FAILED`. A field the model doesn't declare is kept, but for U+0000 in it, and no value
 may be nested deeper than 500 levels: a store that can't read one record fails every query that comes to
 it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
-`expose` keeps internal models off the wire, and a filter that names another
+`expose` keeps internal models off the wire, in requests, the change feed and what a client is told of your
+migrations. With `models: null` (a backend that validates on its own), it is the only thing that says which models
+there are, so set it: without, a client may name any table, and one that SQLite or MySQL reads under another spelling,
+past a policy that goes by the model's name. (What can be told is refused all the same: a registered model's name in
+another case, and the database's own catalog.) A filter that names another
 model (a semi-join sent as such, which no client of this library does) is refused. Of a filter, a sort, a
 plan or a patch, the adapter passes on what it knows and nothing else: each is rebuilt from the keys its type
 has, and one with an unknown type or operator, or a name that isn't text, is `INVALID_REQUEST`. A

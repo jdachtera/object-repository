@@ -380,6 +380,12 @@ export class SqlBackend
     return this.indexes.get(model);
   }
 
+  registeredAs(model: string): string | undefined {
+    if (this.indexes.has(model)) return model;
+    if (this.dialect.name === "postgres") return undefined; // quoted, a name is as it is written
+    return [...this.indexes.keys()].find((name) => name.toLowerCase() === model.toLowerCase());
+  }
+
   async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {
     this.touched.add(model);
     // Provisioning is memoized per model, so a *re-registration* that widens the declared field set

@@ -21,12 +21,13 @@ import { canonicalAggregate, canonicalFilter, canonicalOp, canonicalQuery, Malfo
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyPatch } from "../repository/patch.ts";
-import { registeredIndexes } from "../backends/util/registeredIndexes.ts";
+import { registeredAs, registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
 import { flushAlone } from "../backends/util/flushAlone.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
+import type { MigrationOp } from "../migrations/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
@@ -70,12 +71,15 @@ export interface BackendAdapterOptions {
    * The server's model definitions, usually its `RepositoryManager`. Every record a client persists is
    * checked against its model as a local `save` would build it (types, `required`, defaults, relation
    * shapes, no computed or reserved fields) and refused with `VALIDATION_FAILED` otherwise, and only
-   * these models are reachable. Omit it only for a backend that validates on its own.
+   * these models are reachable. `null` only for a backend that validates on its own, and then with `expose`: without
+   * it a client may name any table of the database.
    */
   models: ModelSource | null;
   /**
-   * Narrows which of the defined models a client may reach (default: all of them). Without `models`,
-   * the only list of what is exposed. Reserved models (names starting with `_`) are never reachable.
+   * Narrows which of the defined models a client may reach (default: all of them). With `models: null`,
+   * the only list of what is exposed: a server that has neither refuses what it can tell isn't a model (a database's
+   * catalog, a registered model's name in another case), and nothing else. Reserved models (names starting with `_`) are
+   * never reachable.
    */
   expose?: Iterable<string>;
   /** Task-based RPC handlers dispatched on the `command` message (the command plane). */
@@ -231,7 +235,11 @@ export class BackendAdapter implements TransportAdapter {
   private modelAllowed(model: string): boolean {
     if (typeof model !== "string" || model.startsWith("_")) return false;
     if (this.models && !this.models.repository(model)) return false;
-    return this.allowedModels ? this.allowedModels.has(model) : true;
+    if (this.allowedModels) return this.allowedModels.has(model);
+    if (this.models) return true;
+    // Nothing says which models there are. A policy goes by a model's name, which a database may take for another one.
+    const registered = registeredAs(this.backend, model);
+    return registered === undefined ? !NO_MODEL.test(model) : registered === model;
   }
 
   /** The model a request, or its plan, names: one this adapter exposes. */
@@ -654,17 +662,22 @@ export class BackendAdapter implements TransportAdapter {
   /**
    * The applied journal rows a client needs to follow closed compatibility windows, stripped to their
    * structural ops. The journal itself is a reserved model no client may query: its other ops (a
-   * transform's name, a raw SQL statement) are the server's business.
+   * transform's name, a raw SQL statement) are the server's business, and so are those of a model that isn't
+   * exposed or of a field hidden from the client, and a migration of nothing else.
    */
   private async migrationState(ctx: Context): Promise<JournalRow[]> {
     const rows = await new BackendJournal(migrationTarget(this.backend), ctx).load();
+    const told = (op: MigrationOp): boolean => {
+      if (op.kind !== "dropField" && op.kind !== "renameField" && op.kind !== "dropModel") return false;
+      if (!this.modelAllowed(op.model)) return false;
+      const hidden = this.hiddenFrom(op.model, ctx);
+      const fields = op.kind === "dropField" ? [op.field, op.closes?.renamedTo] : op.kind === "renameField" ? [op.from, op.to] : [];
+      return !fields.some((name) => name !== undefined && hidden?.has(name));
+    };
     return rows
       .filter((row) => row.status === "applied")
-      .map((row) => ({
-        ...row,
-        cursor: null,
-        ops: row.ops.filter((op) => op.kind === "dropField" || op.kind === "renameField" || op.kind === "dropModel")
-      }));
+      .map((row) => ({ ...row, cursor: null, ops: row.ops.filter(told) }))
+      .filter((row) => row.ops.length > 0);
   }
 
   admitSubscriber(schema: SchemaAdvertisement | undefined): { code: string; message: string } | null {
@@ -692,6 +705,12 @@ export class BackendAdapter implements TransportAdapter {
     this.feeds?.close();
   }
 }
+
+/**
+ * What a name alone would reach in a database besides models: its catalog (SQLite's, with the pragmas it reads as tables,
+ * Postgres's, Mongo's), and the table SQLite keeps for a text index, which has the texts of every record.
+ */
+const NO_MODEL = /^(sqlite_|pragma_|pg_|system\.)|__fts_/i;
 
 /** How often a patch tries a record that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;
