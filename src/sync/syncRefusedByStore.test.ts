@@ -1,7 +1,7 @@
 /**
- * What the server has and this device's store can't take: a value another user sent for a field only this build
- * declares, a model whose name is no table's. It is one record, or one model, that is missing here. The device goes on
- * pulling the others and pushing its own edits, and the application is told what isn't stored.
+ * What the server has and this device's store can't take: a value of a kind it has no place for, a model whose name is
+ * no table's. It is one record, or one model, that is missing here. The device goes on pulling the others and pushing
+ * its own edits, and the application is told what isn't stored.
  */
 import { describe, expect, it } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -17,8 +17,26 @@ import { SyncBackend } from "./SyncBackend.js";
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const plan = (model: string) => ({ model, where: { type: "all" as const }, order: [], paging: { start: 0 } });
 
+/** A store that takes no object in `n`, as one with a column of numbers for it. (The library's own keep such a value beside theirs.) */
+class Picky extends SQLiteBackend {
+  private refuses = false;
+
+  override save(...args: Parameters<SQLiteBackend["save"]>): void {
+    super.save(...args);
+    const [model, { n }] = args;
+    if (model === "Note" && typeof n === "object" && n !== null) this.refuses = true;
+  }
+
+  override async persist(context: Context) {
+    if (!this.refuses) return super.persist(context);
+    this.refuses = false;
+    this.discardPending();
+    throw new Error("datatype mismatch");
+  }
+}
+
 /** A device whose build declares `n`, which the server's doesn't yet. */
-function device(remote: SyncTarget, mode: Mode, local: Backend = new SQLiteBackend(new DatabaseSync(":memory:"))) {
+function device(remote: SyncTarget, mode: Mode, local: Backend = new Picky(new DatabaseSync(":memory:"))) {
   const backend = new SyncBackend({ local, remote, nodeId: "B", fieldLevel: mode === "field", based: mode === "based" });
   const notes = new RepositoryManager({ backend }).define({ name: "Note", properties: { title: text(), n: integer() } });
   const rows = async () => Object.fromEntries((await backend.query(plan("Note"), ctx)).map(({ uuid, title, n }) => [uuid, n == null ? title : [title, n]]));
@@ -88,6 +106,28 @@ describe.each(MODES)("a record this device's store refuses [%s]", (mode) => {
     full = false;
     expect(await b.sync()).toBe("synced");
     expect(await b.rows()).toEqual({ n1: "one", n2: "two" });
+  });
+
+  it("isn't taken for one where the store has room for little: all of it comes once there is more", async () => {
+    const { target, remote } = serve(mode);
+    await target.push([other(mode, "n1", { title: "one" }), other(mode, "n2", { title: "x".repeat(5_000) }), other(mode, "n3", { title: "three" })], ctx);
+    const local = new InMemoryBackend();
+    const [save, persist] = [local.save.bind(local), local.persist.bind(local)];
+    let [room, size] = [4_000, 0];
+    local.save = (...args) => ((size += JSON.stringify(args[1]).length), save(...args));
+    local.persist = (context: Context) => {
+      const fits = size <= room;
+      size = 0;
+      if (fits) return persist(context);
+      local.discardPending!();
+      return Promise.reject(new Error("the disk is full"));
+    };
+    const b = device(remote, mode, local);
+    expect([await b.sync(), await b.sync()]).toEqual(["undefined: the disk is full", "undefined: the disk is full"]);
+    room = Infinity;
+    expect(await b.sync()).toBe("synced");
+    expect(Object.keys(await b.rows()).sort()).toEqual(["n1", "n2", "n3"]);
+    expect((await local.query(plan("_sync_state"), ctx)).map(({ uuid }) => uuid)).not.toContain("tried");
   });
 });
 
