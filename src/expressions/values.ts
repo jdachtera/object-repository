@@ -275,6 +275,8 @@ export function timezoneName(timezone: string): string | null {
  */
 export function checkTimezone(timezone: string | null | undefined): void {
   if (!timezone || OFFSET.test(timezone) || timezoneName(timezone) !== null) return;
+  // A runtime that knows of none (some phones' JavaScript) can still ask a server.
+  if (timezoneName("Europe/Berlin") === null) return;
   throw new TypeError(`Unknown timezone ${JSON.stringify(String(timezone).slice(0, 60))}: name one of the IANA database ("Europe/Berlin", "UTC").`);
 }
 
