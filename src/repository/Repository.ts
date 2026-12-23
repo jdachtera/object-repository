@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { bigintComparand, computedNumber, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { bigintComparand, computedNumber, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -2005,6 +2005,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       for (const fn of plan.functions) instance[fn.name] = row[fn.name];
       return instance as InferModel<P>;
     });
+  }
+
+  foldSortValue(value: ValueNode): ValueNode {
+    return foldSortValue(value, this.properties);
   }
 
   /** Encode a field's runtime value to its stored, comparable form (uuid/unknown pass through). */

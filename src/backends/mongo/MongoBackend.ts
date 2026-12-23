@@ -3023,6 +3023,10 @@ function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExp
   if (bigintReduction(agg, natives) || (agg.op === "avg" && agg.value?.type === "field" && natives.bigint(agg.value.path))) {
     return { [AGG_ACCUMULATOR[agg.op as "sum" | "avg" | "min" | "max"]]: `$${(agg.value as { path: string }).path}` };
   }
+  // The key of a bigint() field, as one of several values: `$sum` leaves it out, for no number.
+  if (agg.op !== "countDistinct" && agg.op !== "minText" && agg.op !== "maxText" && agg.op !== "collect" && givesKey(agg.value!, natives)) {
+    throw new NotPushable("A reduction of bigint() fields among other values is computed in memory.");
+  }
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
   if (agg.op === "countDistinct") return { $addToSet: value };

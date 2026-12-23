@@ -103,6 +103,8 @@ export interface Queryable<T> {
   runNearest?(plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
   /** The model's indexes, for what a `portable` one keeps. */
   readonly indexes?: readonly IndexSpec[];
+  /** A sort key's value as every engine and the reference compute it alike. */
+  foldSortValue?(value: ValueNode): ValueNode;
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
   encodeKey(property: string, value: unknown): JsonValue;
   /**
@@ -191,10 +193,11 @@ export class QueryCollection<T> {
   sort(expr: ValueExpr, options?: boolean | SortOptions): QueryCollection<T>;
   sort(key: (keyof T & string) | ValueExpr, options: boolean | SortOptions = false): QueryCollection<T> {
     const { descending = false, nulls } = typeof options === "boolean" ? { descending: options } : options;
+    const folded = (expr: ValueNode): ValueNode => this.source.foldSortValue?.(expr) ?? expr;
     const sortKey: SortKey =
       typeof key === "string"
         ? { property: key, descending, ...(nulls ? { nulls } : {}) }
-        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: key.serialize() };
+        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: folded(key.serialize()) };
     return new QueryCollection(this.source, this.expression, [...this.order, sortKey], this.paging, this.includeDeletedFlag);
   }
 

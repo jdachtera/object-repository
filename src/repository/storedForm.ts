@@ -450,7 +450,7 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
     }
     return branches.length ? { ...folded, branches } : folded.otherwise;
   }
-  if (folded.type !== "vcompare") return folded;
+  if (folded.type !== "vcompare") return keyedChoice(folded, properties) ?? folded;
   const keyed = keyedValues(folded, properties);
   if (keyed) return keyed;
   // An ordering against an array or object literal never holds: they have no order.
@@ -496,11 +496,7 @@ const FLIPPED: Readonly<Record<Comparator, Comparator>> = { "<": ">", "<=": ">="
  * number too. `null` for any other comparison.
  */
 function keyedValues(node: Extract<ValueNode, { type: "vcompare" }>, properties: PropertyMap): ValueNode | null {
-  const kind = (side: ValueNode): string | undefined => {
-    const property = side.type === "field" ? (properties[side.path] as AnyProperty | undefined) : undefined;
-    return property?.kind === "scalar" && (property.type === "bigint" || decimalSpec(property.type)) ? property.type : undefined;
-  };
-  const [left, right] = [kind(node.left), kind(node.right)];
+  const [left, right] = [keyedType(node.left, properties), keyedType(node.right, properties)];
   if (left === right) {
     // Two fields of one kind, or none. A bigint beside a number is one: `gt(add(field("n"), 1), 5n)`.
     const number = (side: ValueNode, beside: ValueNode): ValueNode =>
@@ -511,15 +507,74 @@ function keyedValues(node: Extract<ValueNode, { type: "vcompare" }>, properties:
   const [field, type, other, op] = left ? [node.left, left, node.right, node.op] : [node.right, right!, node.left, FLIPPED[node.op]];
   if (other.type === "lit") {
     if (other.value === null) return null;
-    const spec = decimalSpec(type);
-    const compare: ComparandNode = { type: "compare", property: (field as { path: string }).path, comparator: op, value: other.value };
-    const keyed = spec ? decimalComparand(compare, spec.precision, spec.scale) : bigintComparand(compare);
+    const keyed = keyedLiteral(op, other.value, type);
     if (keyed?.type === "compare") return { type: "vcompare", op: keyed.comparator, left: field, right: { type: "lit", value: keyed.value } };
     return keyed && { type: "lit", value: keyed.type === "nin" };
   }
   if (!(left && right) && keyType(other, properties) !== "number") return null;
-  const number = (side: ValueNode): ValueNode => (kind(side) ? { type: "fn", fn: "toNumber", operand: side } : side);
-  return { ...node, left: number(node.left), right: number(node.right) };
+  return { ...node, left: asNumber(node.left, properties), right: asNumber(node.right, properties) };
+}
+
+/** The stored type of the `bigint()` or `decimal()` field that `node` gives the key of, itself or as whichever value it chooses. */
+function keyedType(node: ValueNode, properties: PropertyMap): string | undefined {
+  if (node.type === "field") {
+    const property = properties[node.path] as AnyProperty | undefined;
+    return property?.kind === "scalar" && (property.type === "bigint" || decimalSpec(property.type)) ? property.type : undefined;
+  }
+  // A literal among them that is a number is a key of that type already (`keyedChoice`).
+  const isKey = (choice: ValueNode) => choice.type === "lit" && (choice.value === null || isBigintKey(choice.value) || isDecimalKey(choice.value));
+  const types = new Set((choicesOf(node) ?? []).filter((choice) => !isKey(choice)).map((choice) => keyedType(choice, properties)));
+  return types.size === 1 ? [...types][0] : undefined;
+}
+
+/** `value` compared with a field of the stored type `type`, as a filter compares it. */
+function keyedLiteral(comparator: Comparator, value: JsonValue, type: string): ComparandNode | null {
+  const compare: ComparandNode = { type: "compare", property: "", comparator, value };
+  const spec = decimalSpec(type);
+  return spec ? decimalComparand(compare, spec.precision, spec.scale) : bigintComparand(compare);
+}
+
+/** `node` as a number, where it gives a stored key. */
+function asNumber(node: ValueNode, properties: PropertyMap): ValueNode {
+  if (keyedType(node, properties)) return { type: "fn", fn: "toNumber", operand: node };
+  return node.type === "lit" && isBigintKey(node.value) ? { type: "lit", value: Number(bigintOfKey(node.value)) } : node;
+}
+
+/** The values one of which `node` gives. */
+function choicesOf(node: ValueNode): ValueNode[] | null {
+  if (node.type === "coalesce") return node.operands;
+  if (node.type === "cond") return [node.then, node.otherwise];
+  return node.type === "switch" ? [...node.branches.map((branch) => branch.then), node.otherwise] : null;
+}
+
+/**
+ * A `coalesce`, `cond` or `switch` that gives a `bigint()` or `decimal()` field or something else: its values are of
+ * one kind, for it to be compared, sorted and summed as one. The literals become keys of the field
+ * (`coalesce(field("price"), 0)`), or, where one can't or another number is among them, the field is read as a number.
+ * `null` where nothing changes, as beside a value that isn't a number.
+ */
+function keyedChoice(node: ValueNode, properties: PropertyMap): ValueNode | null {
+  const choices = choicesOf(node);
+  const type = choices?.map((choice) => keyedType(choice, properties)).find(Boolean);
+  if (!choices || !type) return null;
+  const isNull = (choice: ValueNode) => choice.type === "lit" && choice.value === null;
+  const each = (change: (choice: ValueNode) => ValueNode): ValueNode => {
+    if (node.type === "coalesce") return { ...node, operands: node.operands.map(change) };
+    if (node.type === "cond") return { ...node, then: change(node.then), otherwise: change(node.otherwise) };
+    const { branches, otherwise } = node as Extract<ValueNode, { type: "switch" }>;
+    return { type: "switch", branches: branches.map((branch) => ({ ...branch, then: change(branch.then) })), otherwise: change(otherwise) };
+  };
+  const keys = new Map<ValueNode, ValueNode>();
+  for (const choice of choices) {
+    if (choice.type !== "lit" || choice.value === null) continue;
+    const keyed = keyedLiteral("=", choice.value, type);
+    if (keyed?.type === "compare") keys.set(choice, { type: "lit", value: keyed.value });
+  }
+  if (choices.every((choice) => isNull(choice) || keys.has(choice) || keyedType(choice, properties) === type)) {
+    return keys.size ? each((choice) => keys.get(choice) ?? choice) : null;
+  }
+  const isNumber = (choice: ValueNode) => isNull(choice) || keyedType(choice, properties) !== undefined || keyType(asNumber(choice, properties), properties) === "number";
+  return choices.every(isNumber) ? each((choice) => asNumber(choice, properties)) : null;
 }
 
 /**
@@ -563,6 +618,11 @@ function containsNul(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(containsNul);
   if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => key.includes("\u0000") || containsNul(inner));
   return false;
+}
+
+/** A sort key's value, folded as a filter's is (`foldMistypedValue`): the comparisons in it, and amounts among numbers. */
+export function foldSortValue(node: ValueNode, properties: PropertyMap): ValueNode {
+  return foldValue(node, properties);
 }
 
 /** The reference's `truthy` for a literal: false, null and 0 are false. */

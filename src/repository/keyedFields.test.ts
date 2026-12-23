@@ -9,7 +9,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { bigint, decimal, float, integer, nullable, text, array, boolean } from "../properties/factories.js";
 import {
   add, all, between, bitAnd, cmp, coalesce, compare, concat, cond, eq, field, gt, gte, hasFlags, inList, lit, lt, lte, mul, neg, neq, notInList, strLen, sub,
-  toInt, toNumber, year, type Expression
+  switchExpr, toInt, toNumber, year, type Expression, type ValueExpr
 } from "../expressions/index.js";
 import { set } from "./patch.js";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
@@ -173,6 +173,58 @@ describe("value expressions over decimal() and bigint() fields", () => {
       sums: { revenue: 68.97, dear: 2, prices: ["-1.00", "0.00", "9.99", "10.00"], least: "-1.00" },
       sorted: ["d", "c", "b", "e", "a"],
       groups: ["-1.00", "0.00", "10.00", "9.99", "none"]
+    });
+    return result;
+  }, undefined, PG_MEM);
+});
+
+describe("a decimal() or bigint() field or else another number", () => {
+  finds("is compared as one", [
+    [gt(coalesce(field("price"), 0), 5), "cd"],
+    [gte(coalesce(field("price"), "0.00"), 0), "bcde"],
+    [eq(coalesce(field("big"), 0), 0), "e"],
+    [gt(coalesce(field("big"), 0n), field("qty")), "d"],
+    [gte(coalesce(field("price"), field("cost")), 9.99), "cd"],
+    [gte(cond(cmp(field("qty"), ">", 2), field("qty"), field("price")), 3), "cd"],
+    [gt(switchExpr([[cmp(field("qty"), "=", 1), 9.999]], field("price")), 9.995), "ad"], // no amount of the field
+    [eq(coalesce(field("price"), "none"), "none"), "e"]
+  ]);
+
+  onEveryEngine(engines, "is sorted, paged, reduced, grouped by and stored as one", async (backend) => {
+    const items = await open(backend);
+    const sorted = async (value: ValueExpr) => {
+      const query = items.all().sort(value).sort("uuid");
+      const listed = await query.listUuids();
+      const paged: string[] = [];
+      for (let after: string | null | undefined; after !== null; ) {
+        const page = await query.page({ limit: 1, after });
+        paged.push(...page.items.map((item) => item.uuid));
+        after = page.nextCursor;
+      }
+      expect(paged).toEqual(listed);
+      return listed.join("");
+    };
+    const result = {
+      price: await sorted(coalesce(field("price"), 0)),
+      big: await sorted(coalesce(field("big"), 0)),
+      either: await sorted(cond(cmp(field("qty"), ">", 3), 1, field("price"))),
+      dear: await sorted(cond(cmp(field("price"), ">", 5), 0, 1)), // what a sort compares is compared as in a filter
+      text: await sorted(cond(cmp(field("qty"), "=", "3"), 0, 1)),
+      totals: Object.values(
+        await items.all().aggregate((a) => ({ sum: a.sum(coalesce(field("price"), 0)), big: a.sum(coalesce(field("big"), 0)), most: a.max(coalesce(field("price"), field("qty"))) }))
+      ).map(String),
+      groups: (await items.all().groupByExpr(coalesce(field("price"), 0), (a) => ({ n: a.count() }))).map((group) => `${group.key}: ${group.n}`).sort(),
+      stored: await items.patchWhere(all(), { total: set(coalesce(field("price"), 0)) }).then(async () => (await items.all().sort("uuid").list()).map((item) => item.total))
+    };
+    expect(result).toEqual({
+      price: "abecd",
+      big: "aebcd",
+      either: "eabdc",
+      dear: "cdabe",
+      text: "abcde",
+      totals: ["18.99", "9007199254740991", "10"],
+      groups: ["-1.00: 1", "0.00: 2", "10.00: 1", "9.99: 1"],
+      stored: ["-1.00", "0.00", "9.99", "10.00", "0.00"]
     });
     return result;
   }, undefined, PG_MEM);
