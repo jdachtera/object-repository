@@ -10,30 +10,32 @@ import type { JsonValue } from "../../core/types.ts";
 /** The SQL engines whose literal syntax `sqlLiteral` writes. */
 export type LiteralDialect = "sqlite" | "postgres" | "mysql";
 
+/** Where the placeholders of `sql` are: each `?` outside a quoted string or identifier (a doubled quote closes and reopens one). */
+export function placeholders(sql: string): number[] {
+  return [...sql.matchAll(/'[^']*'|"[^"]*"|`[^`]*`|\?/g)].flatMap((match) => (match[0] === "?" ? match.index : []));
+}
+
+/** Throws where `sql` has another number of placeholders than of values. */
+export function checkPaired(sql: string, params: readonly unknown[]): void {
+  const { length } = placeholders(sql);
+  if (length === params.length) return;
+  const count = length > params.length ? `more placeholders than its ${params.length} value(s)` : `${length} placeholder(s) for ${params.length} value(s)`;
+  throw new Error(`SQL has ${count}: ${sql.slice(0, 2000)}`);
+}
+
 /**
- * Replace each `?` placeholder in `sql` — outside a quoted string or identifier — with `literal` of the
- * matching param. Throws if the placeholders and params don't pair up.
+ * Replace each `?` placeholder in `sql` with `literal` of the matching param. Throws if the placeholders and
+ * params don't pair up.
  */
 export function inlineParams(sql: string, params: readonly JsonValue[], literal: (value: JsonValue) => string): string {
+  checkPaired(sql, params);
   let out = "";
-  let next = 0;
-  let quote: string | null = null; // the quote character of the string or identifier we're inside
-  for (const char of sql) {
-    if (quote !== null) {
-      if (char === quote) quote = null; // a doubled quote ('') closes and reopens: same result
-      out += char;
-    } else if (char === "'" || char === '"' || char === "`") {
-      quote = char;
-      out += char;
-    } else if (char === "?") {
-      if (next >= params.length) throw new Error(`SQL has more placeholders than its ${params.length} value(s): ${sql}`);
-      out += literal(params[next++]!);
-    } else {
-      out += char;
-    }
-  }
-  if (next !== params.length) throw new Error(`SQL has ${next} placeholder(s) for ${params.length} value(s): ${sql}`);
-  return out;
+  let from = 0;
+  placeholders(sql).forEach((at, i) => {
+    out += sql.slice(from, at) + literal(params[i]!);
+    from = at + 1;
+  });
+  return out + sql.slice(from);
 }
 
 /**
