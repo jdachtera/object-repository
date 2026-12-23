@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { multiWriteBackend } from "../backends/decorators/MultiWriteBackend.js";
+import { observe } from "../backends/decorators/ObservabilityBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { WebSocketTransport } from "./ws/WebSocketTransport.js";
@@ -15,7 +18,7 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 import { generateUuid } from "../core/uuid.js";
 import type { TransportAdapter } from "../core/Transport.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
-import { SyncTargetAdapter } from "./SyncTargetAdapter.js";
+import { SyncTargetAdapter, SYNC_NOTICE } from "./SyncTargetAdapter.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
@@ -43,6 +46,8 @@ class FakeServerSocket implements HibernatableSocket {
   closedWith: { code?: number; reason?: string } | null = null;
   sent: string[] = [];
   failSends = false;
+  /** As a runtime that tells how much a client has yet to read. */
+  bufferedAmount?: number;
 
   constructor(readonly link: Link) {}
 
@@ -384,6 +389,160 @@ describe("DurableObjectSocketHost", () => {
     expect(stranger.sent).toEqual([]);
   });
 
+  /** A room whose user belongs to `tenant.of`, a socket of theirs, and what the server sends it. */
+  async function tenantRoom() {
+    const inner = new InMemoryBackend();
+    const secured = new PolicyBackend(inner, { read: (_model, ctx) => eq("tenant", String(ctx.scope?.tenant)) });
+    const tenant = { of: "a" };
+    const room = roomOver(secured, { context: () => ({ identity: { id: "u1" }, scope: { tenant: tenant.of } }) });
+    const dial = async () => {
+      await opened(connect(room, "u1"));
+      const socket = room.state.sockets.at(-1)!;
+      const frames = () => socket.sent.map((frame) => JSON.parse(frame) as { type: string; id?: string; resumed?: boolean; event?: ChangeEvent });
+      return { socket, frames, events: () => frames().flatMap((frame) => (frame.event ? [frame.event.uuid] : [])) };
+    };
+    return { inner, room, tenant, dial, feeds: () => (inner as unknown as { listeners: Set<unknown> }).listeners.size };
+  }
+  const subscribe = (resume?: string) => JSON.stringify({ type: "subscribe", resume });
+
+  it("does not resume the feed of a user who has moved to another tenant", async () => {
+    const { inner, room, tenant, dial } = await tenantRoom();
+    const first = await dial();
+    await write(inner, "Post", { uuid: "one", tenant: "a" });
+    const { id } = first.frames().at(-1)!;
+    room.host.webSocketClose(first.socket, 1006, "");
+    tenant.of = "b";
+    const second = await dial();
+    await room.host.webSocketMessage(second.socket, subscribe(id));
+    expect(second.frames().at(-1)).toEqual({ type: "subscribed", resumed: false });
+    await write(inner, "Post", { uuid: "theirs", tenant: "a" });
+    await write(inner, "Post", { uuid: "ours", tenant: "b" });
+    expect(second.events()).toEqual(["ours"]);
+
+    // Back in the first tenant, the feed that was dropped there goes on.
+    tenant.of = "a";
+    const third = await dial();
+    await room.host.webSocketMessage(third.socket, subscribe(id));
+    expect(third.frames().at(-1)).toEqual({ type: "subscribed", resumed: true });
+    expect(third.events()).toEqual(["theirs"]);
+  });
+
+  it("keeps one feed for a socket, however often it asks to resume one nobody knows, and none for a frame that waited until it was gone", async () => {
+    const { inner, room, dial, feeds } = await tenantRoom();
+    const { socket, events } = await dial();
+    for (let i = 0; i < 50; i++) await room.host.webSocketMessage(socket, subscribe(`x.${i}`));
+    expect(feeds()).toBe(1);
+    await write(inner, "Post", { uuid: "one", tenant: "a" });
+    expect(events()).toEqual(["one"]);
+
+    // Every place is taken, so the next frame waits; when its turn comes the socket is gone.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const query = inner.query.bind(inner);
+    inner.query = (plan, ctx) => released.then(() => query(plan, ctx));
+    const frame = JSON.stringify({ type: "request", id: 1, op: { method: "query", params: { plan: { model: "Post", where: { type: "all" }, order: [], paging: { start: 0 } } } } });
+    const waiting = Array.from({ length: 40 }, () => room.host.webSocketMessage(socket, frame));
+    waiting.push(room.host.webSocketMessage(socket, subscribe("x.0")));
+    room.host.webSocketClose(socket, 1000, "");
+    release();
+    await Promise.all(waiting);
+    expect(feeds()).toBe(1); // the one it dropped, kept for it to come back
+    await write(inner, "Post", { uuid: "two", tenant: "a" });
+    expect(events()).toEqual(["one"]);
+  });
+
+  it("runs a bounded number of a socket's requests at a time, answers a thousand sent at once, and cuts one that sends without end", async () => {
+    let running = 0;
+    let peak = 0;
+    let hang = false;
+    const room = new FakeRoom({
+      handle: async () => {
+        peak = Math.max(peak, ++running);
+        await new Promise((resolve) => (hang ? undefined : setTimeout(resolve, 1)));
+        running--;
+        return { ok: true };
+      }
+    });
+    await opened(new WebSocketTransport("http://room.test/", { WebSocket: room.dialer() as never }));
+    const [socket] = room.state.sockets as [FakeServerSocket];
+    const request = (id: number, params?: string) => room.host.webSocketMessage(socket, JSON.stringify({ type: "request", id, op: { method: "query", params } }));
+    socket.sent.length = 0;
+    await Promise.all(Array.from({ length: 1_000 }, (_, id) => request(id)));
+    expect(socket.sent).toHaveLength(1_000);
+    expect(peak).toBe(32);
+
+    hang = true;
+    const body = "x".repeat(1_000_000);
+    for (let i = 0; i < 60; i++) void request(i, body); // 28 MB of it waits
+    expect(socket.closedWith).toBeNull();
+    for (let i = 0; i < 10; i++) void request(i, body);
+    expect(socket.closedWith?.code).toBe(1008);
+  });
+
+  it("ends the feed of a client that doesn't read, where the runtime tells", async () => {
+    const { inner, dial, room } = await tenantRoom();
+    const { socket, events } = await dial();
+    socket.bufferedAmount = 100_000_000;
+    for (let i = 0; i < 20; i++) await write(inner, "Post", { uuid: `p${i}`, tenant: "a", body: "x".repeat(1_000_000) });
+    expect(events()).toHaveLength(17); // 16 MiB, and the one that passed them
+    expect(socket.closedWith?.code).toBe(1008);
+    room.host.dispose();
+  });
+
+  it("publishes nothing the feed would keep back: a field hidden from the reader, a model that isn't exposed or is the library's own", async () => {
+    const inner = new InMemoryBackend();
+    const secured = new PolicyBackend(inner, { hide: (model, ctx) => (model === "User" && ctx.identity?.id !== "admin" ? ["passwordHash"] : null) });
+    const judged: unknown[] = [];
+    const room = new FakeRoom(new BackendAdapter({ backend: secured, models: null, commands, expose: ["User"] }), {
+      context: identityFromUrl,
+      visible: (event, ctx) => (judged.push([ctx.identity?.id, event.record?.passwordHash]), true)
+    });
+    const [admin, ann] = [connect(room, "admin"), connect(room, "ann")];
+    const seen = [listen(admin), listen(ann)];
+    await Promise.all([opened(admin), opened(ann)]);
+    const stored: ChangeEvent = { model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1", name: "Bob", passwordHash: "HASH" } };
+    room.host.publish([
+      stored,
+      { model: "Audit", uuid: "a1", kind: "saved", record: { uuid: "a1" } },
+      { model: "_migrations", uuid: "m1", kind: "saved", record: { uuid: "m1" } },
+      { model: "User", uuid: "u2", kind: "removed" },
+      { model: "User", uuid: "u3", kind: "saved" }
+    ]);
+    const rest = [
+      { model: "User", uuid: "u2", kind: "removed" },
+      { model: "User", uuid: "u3", kind: "saved" }
+    ];
+    expect(seen[0]).toEqual([stored, ...rest]);
+    expect(seen[1]).toEqual([{ ...stored, record: { uuid: "u1", name: "Bob" } }, ...rest]);
+    expect(judged).toContainEqual(["ann", "HASH"]); // the gate judges the record as it is stored
+    expect(stored.record).toHaveProperty("passwordHash");
+  });
+
+  it.each<[string, (inner: Backend) => Backend]>([
+    ["a store observed", (inner) => observe(inner, {})],
+    ["one with hooks", (inner) => new HooksBackend(inner, {})],
+    ["one with replicas", (primary) => multiWriteBackend({ primary, secondaries: [new InMemoryBackend()] })],
+    ["one with a policy of its own", (inner) => new PolicyBackend(inner, { hide: () => ["salt"] })],
+    ["one that syncs", (local) => new SyncBackend({ local, remote: new InMemorySyncTarget(), nodeId: "n" })]
+  ])("publishes no field that a policy beneath hides: %s", async (_name, over) => {
+    const secured = new PolicyBackend(new InMemoryBackend(), { hide: () => ["passwordHash"] });
+    const room = roomOver(over(secured));
+    const transport = connect(room, "ann");
+    const events = listen(transport);
+    await opened(transport);
+    room.host.publish([{ model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1", passwordHash: "HASH" } }]);
+    expect(events).toEqual([{ model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1" } }]);
+  });
+
+  it("publishes nothing about the library's own models over an adapter that doesn't say what it would keep back", async () => {
+    const room = new FakeRoom({ handle: async () => ({ ok: true }), subscribe: () => () => {} });
+    const transport = new WebSocketTransport("http://room.test/", { WebSocket: room.dialer() as never });
+    const events = listen(transport);
+    await opened(transport);
+    room.host.publish([{ model: "_outbox", uuid: "o1", kind: "saved" }, { model: "Note", uuid: "n1", kind: "saved" }]);
+    expect(events.map((event) => event.uuid)).toEqual(["n1"]);
+  });
+
   it("stops feeding a socket once it closes, and completes the close with a legal code", async () => {
     const inner = new InMemoryBackend();
     const room = roomOver(inner);
@@ -484,6 +643,27 @@ describe("DurableObjectSocketHost serving a SyncTargetAdapter", () => {
     }
     return false;
   }
+
+  it("publishes to a replica that there is something to pull, never the record", async () => {
+    const adapter = new SyncTargetAdapter({
+      target: new InMemorySyncTarget(),
+      models: null,
+      expose: ["Note"],
+      policy: { read: (_model, ctx) => eq("owner", ctx.identity?.id ?? "-") }
+    });
+    const room = new FakeRoom(adapter, { context: identityFromUrl });
+    const transport = connect(room, "ann");
+    const events = listen(transport) as unknown[];
+    await opened(transport);
+    await settle();
+    events.length = 0;
+    room.host.publish([
+      { model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", owner: "bob" } },
+      { model: "Audit", uuid: "a1", kind: "saved", record: { uuid: "a1", owner: "ann" } },
+      { model: "Note", uuid: "n2", kind: "saved", record: { uuid: "n2", owner: "ann" } }
+    ]);
+    expect(events).toEqual([SYNC_NOTICE]);
+  });
 
   it("tells a watching replica about a push, and about a write another Worker reports with notify()", async () => {
     const shared = new InMemorySyncTarget();

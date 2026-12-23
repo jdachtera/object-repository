@@ -3,19 +3,23 @@
  * reads, turns a gateway's error page into an error, and reopens a dropped change feed;
  * `WebSocketTransport` reconnects its feed after a drop and pings to find a dead connection.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createServer, type Server } from "node:http";
+import { connect, createServer as createStreamServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket as WsClient } from "ws";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { HttpTransport } from "./http/HttpTransport.js";
+import { RemoteBackend } from "./RemoteBackend.js";
+import { StreamTransport } from "./stream/StreamTransport.js";
 import { WebSocketTransport } from "./ws/WebSocketTransport.js";
 import { attachWebSocketServer } from "./ws/attachWebSocketServer.js";
 import { RemoteError } from "../core/errors.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/builders.js";
-import type { WireRequest } from "../core/Transport.js";
+import type { ChangeEvent } from "../core/Backend.js";
+import type { Transport, WireRequest } from "../core/Transport.js";
 
 const ctx = SYSTEM_CONTEXT;
 const query: WireRequest = { method: "query", params: { plan: { model: "U", where: all().serialize(), order: [], paging: { start: 0 } } } as never };
@@ -247,6 +251,77 @@ describe("transport review regressions", () => {
     } finally {
       transport.close();
       wss.close();
+    }
+  });
+});
+
+describe("a client survives whatever JSON its server sends", () => {
+  const NONSENSE = [
+    null, 7, "text", true, [], [null], {}, { type: null }, { type: "event" }, { type: "event", event: null, id: 5 }, { type: "event", event: "text" },
+    { type: "event", event: {} }, { type: "event", event: { model: 1, uuid: null, kind: "saved", record: null } }, { type: "event", event: { model: "U", uuid: "x", kind: "saved", record: 5 } },
+    { type: "response" }, { type: "response", id: null }, { type: "error" }, { type: "error", error: null }, { type: "error", error: { message: { toString: 1, valueOf: 1 } } }, { type: "subscribed" }, { type: "hello" }
+  ];
+  const good = { model: "U", uuid: "good", kind: "saved", record: { uuid: "good" } };
+
+  /** A server that sends `frames` to whoever connects, and a transport connected to it. */
+  const servers: Record<string, (frames: unknown[]) => Promise<{ transport: Transport; close(): void }>> = {
+    WebSocketTransport: async (frames) => {
+      const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      wss.on("connection", (socket) => {
+        for (const frame of frames) socket.send(JSON.stringify(frame));
+      });
+      await new Promise<void>((resolve) => wss.on("listening", resolve));
+      const transport = new WebSocketTransport(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`, { WebSocket: WsClient as unknown as never });
+      return { transport, close: () => (transport.close(), wss.close()) };
+    },
+    StreamTransport: async (frames) => {
+      const server = createStreamServer((socket) => socket.write(frames.map((frame) => `${JSON.stringify(frame)}\n`).join("")));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const transport = new StreamTransport(() => connect((server.address() as AddressInfo).port, "127.0.0.1"));
+      return { transport, close: () => (transport.close(), server.close()) };
+    },
+    HttpTransport: async (frames) => {
+      // Over SSE a frame is the event alone.
+      const events = (frames as Array<{ event?: unknown } | null>).map((frame, index) => `id: ${index}\ndata: ${JSON.stringify(frame?.event ?? null)}\n\n`);
+      const { impl } = fakeFetch((_url, _init, call) => (call > 1 ? new Promise<Response>(() => {}) : new Response(events.join(""), { headers: { "content-type": "text/event-stream" } })));
+      return { transport: new HttpTransport("http://x", { fetch: impl }), close: () => {} };
+    }
+  };
+
+  it.each(Object.keys(servers))("%s: it goes on to deliver the events that are ones", async (name) => {
+    const uncaught: unknown[] = [];
+    const caught = (error: unknown) => uncaught.push(error);
+    process.on("uncaughtException", caught);
+    const { transport, close } = await servers[name]!([...NONSENSE, { type: "event", event: good }]);
+    const seen: ChangeEvent[] = [];
+    const stop = new RemoteBackend(transport, new InMemoryBackend().capabilities).changes((event) => seen.push(event), ctx);
+    try {
+      for (let i = 0; i < 100 && seen.at(-1)?.uuid !== "good"; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen.map((event) => event.uuid)).toEqual(["x", "good"]);
+      expect(uncaught).toEqual([]);
+    } finally {
+      stop();
+      close();
+      process.off("uncaughtException", caught);
+    }
+  });
+
+  it.each(Object.keys(servers))("%s: a listener that throws is reported, and the feed goes on", async (name) => {
+    const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { transport, close } = await servers[name]!([{ type: "event", event: good }, { type: "event", event: { ...good, uuid: "next" } }]);
+    const seen: string[] = [];
+    const stop = transport.subscribe!({ method: "changes", params: {} }, (event) => {
+      seen.push((event as ChangeEvent).uuid);
+      throw new Error("the application's own");
+    }, ctx);
+    try {
+      for (let i = 0; i < 100 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen).toEqual(["good", "next"]);
+      expect(reported).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      close();
+      reported.mockRestore();
     }
   });
 });

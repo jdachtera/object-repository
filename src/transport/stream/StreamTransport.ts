@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { Transport, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
+import { deliverEvent } from "../deliverEvent.ts";
 import { attachLineReader, type DuplexLike } from "./ndjson.ts";
 
 export type { DuplexLike } from "./ndjson.ts";
@@ -13,7 +14,7 @@ export interface StreamTransportOptions {
   onHello?: (hello: Record<string, unknown>) => void;
   /** Called when the underlying stream closes. */
   onClose?: () => void;
-  /** Called when the server sends an `{ type: "error", error }` frame or the stream errors. */
+  /** Called when the server sends an `{ type: "error", error }` frame, the stream errors, or a listener of the change feed throws. */
   onError?: (error: WireError | Error) => void;
 }
 
@@ -183,13 +184,15 @@ export class StreamTransport implements Transport {
         entry.resolve(message.response);
       }
     } else if (message.type === "event") {
-      for (const listener of this.listeners) listener(message.event);
+      deliverEvent(message.event, this.listeners, this.options.onError);
     } else if (message.type === "hello") {
       this.serverHello = message;
       this.options.onHello?.(message);
     } else if (message.type === "error") {
-      this.options.onError?.(message.error);
-      this.failAllPending(message.error?.message ?? "Stream protocol error");
+      const text: unknown = message.error?.message;
+      const reason = typeof text === "string" ? text : "Stream protocol error";
+      this.options.onError?.(message.error ?? new Error(reason));
+      this.failAllPending(reason);
     }
   }
 }

@@ -1,3 +1,4 @@
+import type { ChangeEvent } from "./Backend.ts";
 import type { SchemaAdvertisement } from "./schema.ts";
 import type { Context } from "./types.ts";
 
@@ -99,8 +100,17 @@ export interface TransportAdapter {
    * and, after a dropped connection, passes the last one it delivered as `resume`. The subscription it
    * returns tells, as `resumed`, whether it took up from there (the events after `resume` are delivered
    * first) or starts over — when the client has to refetch, as after any reconnect.
+   *
+   * A transport calls the subscription when the connection is lost, and `end`, where there is one, when the
+   * subscriber won't come back for it: another one takes its place, or it is refused. One that has no way to
+   * resume passes `false` as `resume`, and nothing is kept for it. `session` is what the ids of the
+   * subscription's events begin with (`<session>.<number>`): a client that asks to resume the one it has, has it.
    */
-  subscribe?(onEvent: (event: unknown, id?: string) => void, ctx: Context, resume?: string): WireUnsubscribe & { resumed?: boolean };
+  subscribe?(
+    onEvent: (event: unknown, id?: string) => void,
+    ctx: Context,
+    resume?: string | false
+  ): WireUnsubscribe & { resumed?: boolean; session?: string; end?: () => void };
   /**
    * Judge a change-feed subscriber's schema advertisement as a request would be judged: the refusal
    * to send it, or `null` to admit it. A feed carries the same records a query returns, so a client
@@ -112,6 +122,12 @@ export interface TransportAdapter {
    * JSON, say. The client gets an answer without the error's text; the adapters here pass it to their `onError`.
    */
   report?(error: unknown, request: WireRequest, ctx: Context): void;
+  /**
+   * What a subscriber with `ctx` gets of a change this adapter's own feed doesn't carry, one an application
+   * tells a host about (`DurableObjectSocketHost.publish`): the event without what the feed would keep from
+   * it, or `null` for nothing. Whether `ctx` may see the record is for the application to say.
+   */
+  published?(event: ChangeEvent, ctx: Context): unknown;
 }
 
 /** The header an HTTP change-feed request carries the client's schema advertisement in (JSON). */

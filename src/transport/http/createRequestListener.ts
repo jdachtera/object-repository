@@ -6,8 +6,10 @@ import { SCHEMA_HEADER, type TransportAdapter, type WireError } from "../../core
 import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { TextGatherer } from "../bytes.ts";
 import { isJson, NOT_JSON } from "../crossSite.ts";
+import { Connection, type FeedLimits } from "../connection.ts";
+import { inTurn } from "./inTurn.ts";
 
-export interface HttpServerOptions {
+export interface HttpServerOptions extends FeedLimits {
   /**
    * Build the request context (identity) from the HTTP request — this is the authentication seam
    * (ARCHITECTURE.md §8). Defaults to the system context.
@@ -36,7 +38,7 @@ export function createRequestListener(
   const changesPath = options.changesPath ?? "/changes";
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
 
-  return (req, res) => {
+  return inTurn((req, res, stays) => {
     if (req.method === "POST" && req.url === rpcPath) {
       if (!isJson(req.headers["content-type"])) return refuse(res, 415, NOT_JSON);
       const body = new TextGatherer(maxBodyBytes);
@@ -88,18 +90,23 @@ export function createRequestListener(
             const lastId = req.headers["last-event-id"];
             const frames: string[] = [];
             let open = false;
+            const connection = new Connection(
+              { write: (frame, sent) => void res.write(frame, sent), unsent: () => res.writableLength, end: () => void res.destroy() },
+              options
+            );
+            stays();
             // Before the head: a feed that fails to open is answered as any failure is.
             const unsubscribe = subscribeSafely(
               adapter,
               (event, id) => {
                 const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
-                if (open) res.write(frame);
+                if (open) connection.event(frame);
                 else frames.push(frame); // a resume replays before `subscribe` returns
               },
               ctx,
               typeof lastId === "string" && lastId ? lastId : undefined
             )!;
-            req.on("close", unsubscribe);
+            req.on("close", () => unsubscribe());
             res.writeHead(200, {
               "content-type": "text/event-stream",
               "cache-control": "no-cache",
@@ -108,7 +115,7 @@ export function createRequestListener(
             // Comment frame so the client knows the stream is open: `:resumed` when it continues the
             // subscription whose last event the client names (`Last-Event-ID`), with nothing missed.
             res.write(unsubscribe.resumed ? ":resumed\n\n" : ":ok\n\n");
-            for (const frame of frames) res.write(frame);
+            for (const frame of frames) connection.event(frame);
             open = true;
           },
           () => unauthorized(res)
@@ -119,7 +126,7 @@ export function createRequestListener(
 
     res.writeHead(404);
     res.end();
-  };
+  });
 }
 
 /** The subscriber's schema advertisement, from its header; absent or unreadable counts as none. */

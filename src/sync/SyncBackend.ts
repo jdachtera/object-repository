@@ -35,6 +35,7 @@ import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/bui
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
+import { passOn, type FieldHiding } from "../backends/decorators/passOn.ts";
 import { forgetFlush, keepingFlush, notBegun } from "../backends/util/keptFlush.ts";
 import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
@@ -331,6 +332,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   readonly textScoresSpanTable?: boolean;
   readonly textMatchesAny?: boolean;
   readonly vectorSearch?: VectorSearchingBackend["vectorSearch"];
+  /** Of an access policy the local store is under. */
+  readonly hiddenFields?: FieldHiding["hiddenFields"];
   private readonly local: Backend;
   private readonly remote: SyncTarget;
   private readonly onRejected: SyncBackendOptions["onRejected"];
@@ -445,6 +448,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       this.textScoresSpanTable = local.textScoresSpanTable;
       this.textMatchesAny = local.textMatchesAny;
     }
+    passOn(this, local, ["hiddenFields"]);
     if (isVectorSearching(local)) this.vectorSearch = (plan, search, ctx) => local.vectorSearch(this.excludeTombstones(plan), search, ctx);
     const own = [OUTBOX_MODEL, STATE_MODEL, ...(this.based ? [BASE_MODEL] : [])];
     if (isSchemaAware(local)) for (const model of own) local.registerModel(model, []);

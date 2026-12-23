@@ -36,6 +36,11 @@ export function subscribeMessage(data: string): { schema: WireRequest["schema"];
   }
 }
 
+/** Whether a frame is the client's heartbeat, which has to be answered however busy the connection is. */
+export function isPing(data: string): boolean {
+  return /^\s*\{\s*"type"\s*:\s*"ping"\s*\}\s*$/.test(data);
+}
+
 /**
  * Decode one client frame and, for a `request`, dispatch it to the adapter and return the encoded
  * `response` frame to send back. Returns `null` for anything that needs no reply (garbage, unknown

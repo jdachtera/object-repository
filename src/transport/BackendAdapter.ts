@@ -112,8 +112,9 @@ export interface BackendAdapterOptions {
   onError?: (error: unknown, request: WireRequest, ctx: Context) => void;
   /**
    * Let a client whose change feed dropped resume it without a gap (default: on, for 30 s and the last
-   * 500 events of each subscriber; `false` turns it off). The events a dropped subscriber misses are
-   * kept for it as its own context sees them, so the read policy applies to the replay too.
+   * 500 events, or 4 MiB of them, of each subscriber; `false` turns it off). The events a dropped subscriber
+   * misses are kept for it as its own context sees them, so the read policy applies to the replay too. It
+   * resumes only in an equal context: one whose identity or scope has changed starts over.
    */
   feedResume?: FeedResumeOptions | false;
 }
@@ -675,11 +676,19 @@ export class BackendAdapter implements TransportAdapter {
     return refusal && !refusal.compatible ? { code: refusal.code, message: refusal.message } : null;
   }
 
-  subscribe(onEvent: (event: ChangeEvent, id?: string) => void, ctx: Context, resume?: string): FeedSubscription {
-    if (this.feeds) return this.feeds.subscribe(onEvent, ctx, resume);
+  subscribe(onEvent: (event: ChangeEvent, id?: string) => void, ctx: Context, resume?: string | false): FeedSubscription {
+    if (this.feeds && resume !== false) return this.feeds.subscribe(onEvent, ctx, resume);
     return this.backend.changes((event) => {
       if (this.modelAllowed(event.model)) onEvent(event);
     }, ctx);
+  }
+
+  /** A change told of from outside, as the feed would deliver it to `ctx`: no other models, no hidden fields. */
+  published(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    if (!this.modelAllowed(event.model)) return null;
+    const hidden = event.record && this.hiddenFrom(event.model, ctx);
+    if (!hidden) return event;
+    return { ...event, record: Object.fromEntries(Object.entries(event.record!).filter(([name]) => !hidden.has(name))) };
   }
 
   /** Stop the change-feed sessions kept for subscribers to resume. */

@@ -1,3 +1,4 @@
+import type { ChangeEvent } from "../core/Backend.ts";
 import type { Context, JsonObject, SchemaVersioning } from "../core/types.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
@@ -179,6 +180,11 @@ export class SyncTargetAdapter implements TransportAdapter {
       .then((logged) => [...byRecord(logged).values()].map((each) => standingChange(each)!), () => undefined)
       .then((standing) => void (standing?.length === 0 || this.tell(standing)))
       .catch(() => undefined); // a rule that throws: the push went through all the same
+  }
+
+  /** Of a change told of from outside, a subscriber gets what it gets of any: a notice, if it may pull the record. */
+  published(event: ChangeEvent, ctx: Context): unknown {
+    return this.modelAllowed(event.model) && (!event.record || this.visible(event.model, event.record, ctx)) ? SYNC_NOTICE : null;
   }
 
   private tell(changes?: readonly SyncChange[]): void {

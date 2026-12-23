@@ -76,7 +76,7 @@ export function subscribeSafely(
   adapter: TransportAdapter,
   onEvent: (event: unknown, id?: string) => void,
   ctx: Context,
-  resume?: string
+  resume?: string | false
 ): ReturnType<NonNullable<TransportAdapter["subscribe"]>> | null {
   const deliver = (event: unknown, id?: string) => {
     try {
