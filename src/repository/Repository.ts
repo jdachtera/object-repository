@@ -243,7 +243,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.cache.deleteInstance(uuid);
         this.cache.invalidateResults();
       },
-      settle: (uuid, write, stored) => this.settleWrite(uuid, write, stored)
+      settle: (uuid, write, stored) => this.settleWrite(uuid, write, stored),
+      asStored: (uuid, write, record, known) => this.asStored(uuid, write, record, known)
     };
     this.resolve = resolve;
     this.timestamps = timestamps;
@@ -269,7 +270,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // The record's stored form before this change (for the relevance test below) — captured before
       // we overwrite the baseline. `next` is the post-change form (absent on a delete).
       const previous = this.cache.getBaseline(event.uuid);
-      const next = event.kind === "removed" ? undefined : event.record && this.asStored(event.uuid, event.record, previous);
+      const told = event.kind === "removed" ? undefined : event.record;
+      const next = told && this.pending.store.told(event.model, event.uuid, told, previous);
       // Only the cached results this write can change: the record matches their filter before or after
       // it, or is one of their records (which also covers a record whose prior state isn't known here).
       this.cache.invalidateResults((matcher, uuids) => {
@@ -320,17 +322,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * The record a change event tells of, as far as that is known better here. That of a save made here has the fields the save
-   * didn't write as they were known when it was made: where the baseline (`previous`) has moved since (a `patch()` before
-   * the flush), the store holds what that says.
+   * didn't write as they were known when it was made: where the baseline has moved since (a `patch()` before the flush), the
+   * store holds what that says. (Of no field the event leaves out and the one who hears it doesn't know: it may be hidden.)
    */
-  private asStored(uuid: Uuid, record: JsonObject, previous: JsonObject | undefined): JsonObject {
-    const write = this.pending.sent(this.holder, uuid);
-    if (!previous || !write?.dirty || previous === write.baseline) return record;
+  private asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject = {}): JsonObject {
+    const baseline = this.cache.getBaseline(uuid);
+    if (!baseline || !write.dirty || baseline === write.baseline) return record;
     const now = { ...record };
-    for (const name of new Set([...Object.keys(record), ...Object.keys(previous)])) {
+    for (const name of new Set([...Object.keys(record), ...Object.keys(known)])) {
       if (writes(write, name) || !this.sameStored(name, record[name], write.record[name])) continue; // written, or news
-      if (previous[name] === undefined) delete now[name];
-      else now[name] = previous[name];
+      if (baseline[name] === undefined) delete now[name];
+      else now[name] = baseline[name];
     }
     return now;
   }

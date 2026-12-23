@@ -150,12 +150,6 @@ export class PendingWrites {
     return [...this.transactions].some((tx) => tx.carries(holder, uuid));
   }
 
-  /** The save of `uuid` that a flush under way carries. */
-  sent(holder: InstanceHolder, uuid: Uuid): QueuedWrite | undefined {
-    for (const batch of this.flying) if (batch.writes.get(holder)?.has(uuid)) return batch.writes.get(holder)!.get(uuid);
-    return undefined;
-  }
-
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
   outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []);
@@ -227,8 +221,7 @@ export class PendingWrites {
 
   /** What another's flush was to carry (or one asked for here) is queued again, ahead of what has been since: see `StoreQueue.requeue`. */
   takeBack(part: Batch, reason: unknown): void {
-    this.flying.delete(part);
-    this.waiting.delete(part);
+    this.landed(part);
     const again = new Batch(this);
     again.join(part);
     again.join(this.current);
@@ -294,6 +287,14 @@ export class PendingWrites {
     }
     this.waiting.delete(batch);
     this.flying.add(batch);
+    this.store.flying.add(batch);
+  }
+
+  /** Neither waiting nor under way any more. */
+  private landed(batch: Batch): void {
+    this.waiting.delete(batch);
+    this.flying.delete(batch);
+    this.store.flying.delete(batch);
   }
 
   /** Take everything queued so far — in a transaction, everything it wrote — for the flush about to start (`launch`). */
@@ -351,7 +352,7 @@ export class PendingWrites {
    * repositories outside of it.
    */
   settle(batch: Batch, result: PersistResult, committed = !this.inTransaction): void {
-    this.flying.delete(batch);
+    this.landed(batch);
     if (committed) {
       this.undo = [];
       this.forgetFailed(batch.retried);
@@ -369,8 +370,7 @@ export class PendingWrites {
 
   /** The flush (or discard) of `batch` didn't store it, for `reason`: drop all of it from the identity maps. */
   drop(batch: Batch, reason: unknown): void {
-    this.flying.delete(batch);
-    this.waiting.delete(batch);
+    this.landed(batch);
     const refused = reason instanceof UniqueConstraintError || reason instanceof ReferenceRestrictError;
     if (!refused && batch.writes.size > 0) this.rememberFailed(batch.writes);
     for (const [holder, queued] of batch.writes) for (const uuid of queued.keys()) holder.forget(uuid);

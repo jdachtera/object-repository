@@ -10,10 +10,14 @@ import { decimal, embedded, integer, text } from "../properties/factories.js";
 import { eq, gt } from "../expressions/builders.js";
 import { inc, set } from "./patch.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
-import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
-import type { Backend } from "../core/Backend.js";
+import { SYSTEM_CONTEXT as ctx, type Context, type JsonObject } from "../core/types.js";
+import { isTransactional, type Backend } from "../core/Backend.js";
+
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
 const engines = useEngines("sfi_");
 withD1(engines);
@@ -72,6 +76,57 @@ describe("a patch() between a save() and the flush of it", () => {
     await items.save(item).persist();
     return { seen, stored: await stored(backend) };
   });
+});
+
+describe("a patch() while a save of the record is on its way", () => {
+  onEveryEngine(engines, "stays for everybody who holds the record, whoever saves it, in a transaction too", async (backend) => {
+    const { orm, items } = await open(backend);
+    const others = (await open(backend)).items;
+    const item = items.createInstance({ uuid: "a", tag: "one", n: 1, place: "p", shelf: 1 });
+    await items.save(item).persist();
+    const theirs = (await others.get("a"))!;
+    const seen: unknown[] = [];
+    const see = async () => seen.push([item.tag, item.n, theirs.tag, theirs.n, (await others.get("a"))?.n, (await stored(backend))![1]]);
+    item.tag = "two";
+    items.save(item);
+    await others.patch("a", { n: inc(1) });
+    await items.persist();
+    await see();
+    // The other way round: whoever hears of it needn't have made either.
+    theirs.tag = "three";
+    others.save(theirs);
+    await others.patch("a", { n: inc(1) });
+    await others.persist();
+    await see();
+    if (!isTransactional(backend) || !backend.capabilities.transactions) {
+      await orm.transaction(async (tx) => {
+        const own = (await tx.repository<typeof items>("sfi_item").get("a"))!;
+        own.tag = "four";
+        tx.repository<typeof items>("sfi_item").save(own);
+        await others.patch("a", { n: inc(1) }); // (another manager's: no part of this transaction)
+      });
+      await see();
+    }
+    const all = [["two", 2, "two", 2, 2, 2], ["three", 3, "three", 3, 3, 3], ["four", 4, "four", 4, 4, 4]];
+    expect(seen).toEqual(all.slice(0, seen.length));
+    return null;
+  });
+});
+
+it("nobody hears of a field that is hidden from them, though the one who saves the record knows of it", async () => {
+  const hide = (_model: string, { identity }: Context) => (identity ? ["n"] : []);
+  const policed = new PolicyBackend(new SQLiteBackend(new DatabaseSync(":memory:")), { hide });
+  const { items } = await open(policed);
+  const theirs = new RepositoryManager({ backend: policed, context: { identity: { id: "user" } } });
+  const seen = theirs.define({ name: "sfi_item", properties: { tag: text(), n: integer() } });
+  const item = items.createInstance({ uuid: "a", tag: "one", place: "p", shelf: 1 });
+  await items.save(item).persist();
+  const held = (await seen.get("a"))!;
+  item.tag = "two";
+  items.save(item);
+  await items.patch("a", { n: set(5) });
+  await items.persist();
+  expect([item.tag, item.n, held.tag, held.n, (await seen.get("a"))?.n]).toEqual(["two", 5, "two", undefined, undefined]);
 });
 
 describe("a patch() through a layer that reads the record and saves it", () => {

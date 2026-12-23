@@ -22,6 +22,8 @@ export interface InstanceHolder {
   forget(uuid: Uuid): void;
   /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
   settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
+  /** What a change event tells of its save `write` (`record`), as far as it is known better here; `known`: by who hears it. */
+  asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject | undefined): JsonObject;
 }
 
 /** What one flush carried: per identity map, the uuids it held a queued write for. */

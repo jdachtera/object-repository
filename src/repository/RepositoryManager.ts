@@ -497,6 +497,8 @@ export class RepositoryManager {
       scope.dispose();
     }
     const taken = active.pending.take();
+    const { flying } = this.pending.store;
+    flying.add(taken); // for those who hear of its writes (`StoreQueue.told`)
     try {
       // Writes other callers queued and haven't persisted stay theirs. Not so where the backend can't set them apart, nor
       // without the async context, where the writes the outer repositories made inside `fn` are among them.
@@ -509,6 +511,7 @@ export class RepositoryManager {
       active.pending.drop(taken, error);
       throw error;
     } finally {
+      flying.delete(taken);
       this.pending.end(active.pending);
     }
     return result;

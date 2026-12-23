@@ -1,5 +1,5 @@
 import type { Backend, MigrationTargeting, PersistResult } from "../core/Backend.ts";
-import type { Context } from "../core/types.ts";
+import type { Context, JsonObject, Uuid } from "../core/types.ts";
 import { forgetFlush, notBegun } from "../backends/util/keptFlush.ts";
 import { Batch } from "./batch.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
@@ -65,6 +65,8 @@ export class StoreQueue {
   private launching: Batch | undefined;
   /** The batches taken off it for a flush that waits for its turn, in the order they were taken. */
   readonly waiting = new Set<Batch>();
+  /** What the flushes under way carry, each manager's part by itself. */
+  readonly flying = new Set<Batch>();
 
   static of(backend: Backend): StoreQueue {
     const holder = holderOf(backend);
@@ -76,6 +78,20 @@ export class StoreQueue {
   /** For a layer that keeps its queue, as `persist()` is called: whether it is to store one caller's writes alone (`passOn`). */
   get isAlone(): boolean {
     return this.launching !== undefined && this.launching.isApart && !this.launching.isShared;
+  }
+
+  /**
+   * The record a change event tells of. That of a save has the fields the save didn't write as the manager knew them that made
+   * it, so that is asked: they may have been written since. `known` is what the one who hears it holds of the record.
+   */
+  told(model: string, uuid: Uuid, record: JsonObject, known: JsonObject | undefined): JsonObject {
+    for (const { writes } of this.flying) {
+      for (const [holder, queued] of writes) {
+        const write = holder.model === model ? queued.get(uuid) : undefined;
+        if (write) return holder.asStored(uuid, write, record, known);
+      }
+    }
+    return record;
   }
 
   /**
