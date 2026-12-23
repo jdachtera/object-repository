@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { multiWriteBackend } from "../backends/decorators/MultiWriteBackend.js";
+import { observe } from "../backends/decorators/ObservabilityBackend.js";
 import { PolicyBackend } from "../backends/decorators/PolicyBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { WebSocketTransport } from "./ws/WebSocketTransport.js";
@@ -479,6 +482,22 @@ describe("DurableObjectSocketHost", () => {
     expect(seen[1]).toEqual([{ ...stored, record: { uuid: "u1", name: "Bob" } }, ...rest]);
     expect(judged).toContainEqual(["ann", "HASH"]); // the gate judges the record as it is stored
     expect(stored.record).toHaveProperty("passwordHash");
+  });
+
+  it.each<[string, (inner: Backend) => Backend]>([
+    ["a store observed", (inner) => observe(inner, {})],
+    ["one with hooks", (inner) => new HooksBackend(inner, {})],
+    ["one with replicas", (primary) => multiWriteBackend({ primary, secondaries: [new InMemoryBackend()] })],
+    ["one with a policy of its own", (inner) => new PolicyBackend(inner, { hide: () => ["salt"] })],
+    ["one that syncs", (local) => new SyncBackend({ local, remote: new InMemorySyncTarget(), nodeId: "n" })]
+  ])("publishes no field that a policy beneath hides: %s", async (_name, over) => {
+    const secured = new PolicyBackend(new InMemoryBackend(), { hide: () => ["passwordHash"] });
+    const room = roomOver(over(secured));
+    const transport = connect(room, "ann");
+    const events = listen(transport);
+    await opened(transport);
+    room.host.publish([{ model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1", passwordHash: "HASH" } }]);
+    expect(events).toEqual([{ model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1" } }]);
   });
 
   it("publishes nothing about the library's own models over an adapter that doesn't say what it would keep back", async () => {

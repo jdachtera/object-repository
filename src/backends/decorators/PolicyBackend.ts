@@ -23,7 +23,7 @@ import type {
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
 import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAware, isTextSearching, isVectorSearching, isWindowing } from "../../core/Backend.ts";
-import { passOn } from "./passOn.ts";
+import { passOn, type FieldHiding } from "./passOn.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
@@ -277,10 +277,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   /**
    * The fields `ctx` may not see on `model`, as the store names them: a hidden field's legacy copy in
-   * an open compatibility window is hidden with it.
+   * an open compatibility window is hidden with it, and so is what a policy beneath this one hides.
    */
   hiddenFields(model: string, ctx: Context): ReadonlySet<string> | null {
-    return this.hidden(model, ctx);
+    const own = this.hidden(model, ctx);
+    const beneath = (this.inner as Partial<FieldHiding>).hiddenFields?.(model, ctx);
+    return own && beneath ? new Set([...own, ...beneath]) : (own ?? beneath ?? null);
   }
 
   private hidden(model: string, ctx: Context): ReadonlySet<string> | null {
