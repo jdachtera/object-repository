@@ -92,6 +92,16 @@ attachWebSocketServer(wss, adapter, { context: authenticate, allowedOrigins: ["h
 ```
 
 A bearer token, or a ticket in the WebSocket's URL, is only sent by a page that has it, and needs none of this.
+A function in place of the list is asked about whatever the client calls its origin, `null` and nonsense included; it
+allows by returning `true`, and one that throws doesn't.
+
+**A server that asks nobody who they are** (no `context`) is safe only where nobody else can reach it: on your own
+machine, in an office. A browser there reaches it for every page it has open. So `attachWebSocketServer` without a
+`context` refuses the pages of every other host (`localhost` on another port, as in development, is no other) unless
+`allowedOrigins` names them, as the content type keeps them from `POST /rpc`. That is no protection from a page whose
+host name its owner points at your machine (DNS rebinding), or from other programs: give it a `context` that asks for a
+token. If your `context` goes by something else that a browser brings for any page, a client certificate or the caller's
+address, compare `Origin` in it yourself.
 
 On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
 `headers: async () => ({ authorization: `Bearer ${await token()}` })`.
@@ -175,8 +185,10 @@ sends before it is let in, can't fill the server's memory:
 - `attachWebSocketServer`, `attachStreamServer` and `DurableObjectSocketHost` run up to
   `maxConcurrentRequests` (32) of a connection's requests at a time, and start none while more than 1 MiB of
   what it was sent is unread. The others wait their turn; none is refused, and while more than 1 MiB of them
-  waits, the socket isn't read. Raise it where commands of one client wait for each other (a long poll). A
-  paused socket doesn't answer a ping of your own either, so a client that has stopped reading looks dead to it.
+  waits, the socket isn't read. Raise it where commands of one client wait for each other (a long poll). Those that
+  run at once can each come to `maxResultBytes` (32 answers of 64 MiB are 2 GiB): lower one of the two where a client
+  can read that much. A paused socket doesn't answer a ping of your own either, so a client that has stopped reading
+  looks dead to it.
 - A change feed whose client is more than `maxFeedBacklogBytes` (16 MiB) behind is ended with its
   connection, on these and on `createRequestListener` and `createFetchHandler`. The client reconnects, and
   resumes or reads again (a `StreamTransport` tells through `onClose`). A single write that emits more than
@@ -236,7 +248,8 @@ log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. A
 validator's error or a plain `new Error("Only team leads may do this.")`; anything else (their query failed) goes
 to `onError`, and the client is told no more than the code says. An answer that can't be written as
 JSON (a command that returns a bigint) is `INTERNAL: The request could not be handled.` to the client, and goes
-to `onError` too, as does a change event that can't: the subscriber goes without it.
+to `onError` too, as does a change event that can't: the subscriber goes without it. An `onError` that fails itself,
+at once or by a promise that is rejected, changes no answer, and nobody hears of it.
 
 ## Schema changes
 

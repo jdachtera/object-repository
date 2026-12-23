@@ -35,6 +35,7 @@ import { executeCommand, CommandError, type CommandMap, type CommandReply } from
 import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
+import { notify } from "../core/notify.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -377,7 +378,7 @@ export class BackendAdapter implements TransportAdapter {
             conditions?: unknown;
           };
           if (!Array.isArray(saves) || !Array.isArray(removes)) return err("INVALID_RECORD", "persist takes arrays of saves and removes.");
-          for (const change of [...saves, ...removes]) {
+          for (const [at, change] of [...saves, ...removes].entries()) {
             if (typeof change !== "object" || change === null) return err("INVALID_RECORD", "A change must be an object.");
             if (change.insert !== undefined && change.insert !== "fail" && change.insert !== "ignore") {
               return err("INVALID_RECORD", 'insert must be "fail" or "ignore".');
@@ -386,7 +387,7 @@ export class BackendAdapter implements TransportAdapter {
             // Every store stringifies a uuid it deletes or updates by, so `["<uuid>"]` would name a real
             // row while slipping past checks that look for a string. A save may omit it (a fresh insert).
             const uuid = (change.record as { uuid?: unknown } | null)?.uuid;
-            const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
+            const fresh = at < saves.length && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
           const conditionOf = this.removalConditions(removes, conditions);
@@ -608,11 +609,7 @@ export class BackendAdapter implements TransportAdapter {
 
   /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
   report(error: unknown, request: WireRequest, ctx: Context): void {
-    try {
-      this.onError?.(error, request, ctx);
-    } catch {
-      // a logging hook must not change the answer
-    }
+    notify(() => this.onError?.(error, request, ctx));
   }
 
   /**

@@ -45,6 +45,44 @@ const FRAME_OVERHEAD = 64;
 const LINGER_MS = 1_000;
 
 /**
+ * What waits for its turn. Taking the first from an array moves all the others up: of very many tiny frames that
+ * arrive at once, each would cost as much as all of them. So the front of the line is held the other way around.
+ */
+class Line<T> {
+  private front: T[] = [];
+  private back: T[] = [];
+
+  get length(): number {
+    return this.front.length + this.back.length;
+  }
+
+  put(item: T): void {
+    this.back.push(item);
+  }
+
+  putFirst(item: T): void {
+    this.front.push(item);
+  }
+
+  /** The first in the line, which mustn't be empty. */
+  take(): T {
+    if (!this.front.length) {
+      this.front = this.back.reverse();
+      this.back = [];
+    }
+    return this.front.pop()!;
+  }
+
+  /** All of it, in turn, leaving nothing. */
+  empty(): T[] {
+    const all = [...this.front.reverse(), ...this.back];
+    this.front = [];
+    this.back = [];
+    return all;
+  }
+}
+
+/**
  * One client's connection to a host of sockets, and what it may take of the server: how many of its requests
  * run at once, how much of what it was sent may wait to be read, how much of what it sent may wait for its
  * turn. A request costs its sender a few bytes, and its answer may be megabytes; so a client that doesn't
@@ -53,7 +91,7 @@ const LINGER_MS = 1_000;
  */
 export class Connection {
   private serve: ((frame: string) => Promise<unknown> | void) | null = null;
-  private waiting: Array<{ frame: string; done?: () => void }> = [];
+  private waiting = new Line<{ frame: string; done?: () => void }>();
   private held = 0;
   private running = 0;
   private paused = false;
@@ -83,7 +121,7 @@ export class Connection {
   hold(frame?: string): void {
     this.serve = null;
     if (frame === undefined) return;
-    this.waiting.unshift({ frame });
+    this.waiting.putFirst({ frame });
     this.held += frame.length + FRAME_OVERHEAD;
   }
 
@@ -91,7 +129,7 @@ export class Connection {
   receive(frame: string, urgent = false, done?: () => void): void {
     if (this.over) return done?.();
     if (urgent && this.serve && this.unsent() <= MAX_UNSENT) return void this.run(frame).then(done);
-    this.waiting.push({ frame, done });
+    this.waiting.put({ frame, done });
     this.held += frame.length + FRAME_OVERHEAD;
     this.next();
     if (this.wire.pause) {
@@ -143,7 +181,7 @@ export class Connection {
   drop(): void {
     this.over = true;
     this.serve = null;
-    for (const { done } of this.waiting.splice(0)) done?.();
+    for (const { done } of this.waiting.empty()) done?.();
     this.held = 0;
     this.next(); // reads on, or it would never hear of the client closing its end
   }
@@ -163,7 +201,7 @@ export class Connection {
   private next(): void {
     while (this.serve && this.waiting.length && this.running < (this.left ? 1 : this.most)) {
       if (this.unsent() > MAX_UNSENT) return this.lookAgain();
-      const { frame, done } = this.waiting.shift()!;
+      const { frame, done } = this.waiting.take();
       this.held -= frame.length + FRAME_OVERHEAD;
       this.running++;
       void this.run(frame).then(() => {

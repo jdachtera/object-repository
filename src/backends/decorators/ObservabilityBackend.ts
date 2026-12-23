@@ -15,6 +15,7 @@
  */
 import type { Backend, IndexSpec, MigrationTargeting, PersistResult, SchemaAwareBackend } from "../../core/Backend.ts";
 import { isSchemaAware } from "../../core/Backend.ts";
+import { notify } from "../../core/notify.ts";
 import { passOn } from "./passOn.ts";
 
 /** The backend operation an `OperationEvent` describes. */
@@ -67,9 +68,9 @@ export function observe(backend: Backend, options: ObservabilityOptions = {}): B
 
   const report = (operation: Operation, model: string | undefined, start: number, ok: boolean, rows?: number, error?: unknown): void => {
     const event: OperationEvent = { operation, model, durationMs: now() - start, ok, rows, error };
-    options.onOperation?.(event);
+    notify(() => options.onOperation?.(event));
     if (options.slowThresholdMs !== undefined && event.durationMs >= options.slowThresholdMs) {
-      options.onSlowQuery?.(event);
+      notify(() => options.onSlowQuery?.(event));
     }
   };
 

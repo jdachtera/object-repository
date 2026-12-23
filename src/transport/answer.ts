@@ -1,3 +1,4 @@
+import { notify } from "../core/notify.ts";
 import type { Context } from "../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest, WireResponse } from "../core/Transport.ts";
 
@@ -37,11 +38,7 @@ export const INTERNAL: WireError = { code: "INTERNAL", message: "The request cou
 
 /** Pass a failure of the host on to `TransportAdapter.report`, which must not add one of its own. */
 export function tell(adapter: TransportAdapter, error: unknown, request: WireRequest, ctx: Context): void {
-  try {
-    adapter.report?.(error, request, ctx);
-  } catch {
-    // it was told
-  }
+  notify(() => adapter.report?.(error, request, ctx));
 }
 
 /**

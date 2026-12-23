@@ -7,6 +7,7 @@ import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import type { SyncJudge, SyncLogged } from "../core/SyncTarget.ts";
 import { fnv1a } from "../core/hash.ts";
+import { notify } from "../core/notify.ts";
 import { hlcInPlace, hlcPhysicalTime } from "../sync/hlc.ts";
 import { hasField, LoggedRecord, loggedRecords, recordKey, restamped } from "../sync/merge.ts";
 import { answerRefused } from "../sync/refusedPush.ts";
@@ -274,11 +275,7 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
   report(error: unknown, request: WireRequest, ctx: Context): void {
-    try {
-      this.onError?.(error, request, ctx);
-    } catch {
-      // a logging hook must not change the answer
-    }
+    notify(() => this.onError?.(error, request, ctx));
   }
 
   /** The fields hidden from `ctx`, both halves of one being renamed, whose copy stays in the log once that is done. */

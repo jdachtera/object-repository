@@ -84,7 +84,7 @@ export function createRequestListener(
         .then(() => contextFor(req))
         .then(
           (ctx) => {
-            if (req.destroyed) return; // the client left while being authenticated: nothing to stream
+            if (res.destroyed || !res.socket) return; // the client left while being authenticated: nothing to stream
             const refusal = adapter.admitSubscriber?.(schemaHeader(req)) ?? null;
             if (refusal) return refuse(res, 409, refusal);
             const lastId = req.headers["last-event-id"];
@@ -106,7 +106,8 @@ export function createRequestListener(
               ctx,
               typeof lastId === "string" && lastId ? lastId : undefined
             )!;
-            req.on("close", () => unsubscribe());
+            res.on("close", () => unsubscribe());
+            req.resume(); // a body, which nobody asked for: left unread, it would keep the client's leaving from being heard of
             res.writeHead(200, {
               "content-type": "text/event-stream",
               "cache-control": "no-cache",

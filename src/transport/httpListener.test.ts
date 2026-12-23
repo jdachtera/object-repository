@@ -1,6 +1,7 @@
 /** The node:http listener's refusal paths: auth, size cap, missing change feed, schema admission, routing. */
 import { describe, it, expect } from "vitest";
 import { createServer, type Server } from "node:http";
+import http2 from "node:http2";
 import { connect, type AddressInfo } from "node:net";
 import { createRequestListener, type HttpServerOptions } from "./http/createRequestListener.js";
 import { BackendAdapter } from "./BackendAdapter.js";
@@ -223,5 +224,57 @@ describe("createRequestListener, sent requests ahead of their answers", () => {
         expect([seen.gone, feeds, opened]).toEqual([true, 0, 1]);
       }
     });
+  });
+
+  it.each([1, 2])("opens no change feed for a client that left while it was being authenticated, over HTTP/%i", async (version) => {
+    let opened = 0;
+    let known = 0;
+    const adapter: TransportAdapter = { handle: async () => ({ ok: true }), subscribe: () => (opened++, () => {}) };
+    const context = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      known++;
+      return { identity: null };
+    };
+    const listener = createRequestListener(adapter, { context });
+    const server = version === 1 ? createServer(listener) : http2.createServer(listener as never);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const session = version === 2 ? http2.connect(url) : null;
+    try {
+      if (session) {
+        const stream = session.request({ ":path": "/changes" });
+        stream.on("error", () => {});
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        stream.close();
+      } else await fetch(`${url}/changes`, { signal: AbortSignal.timeout(20) }).catch(() => {});
+      await until(() => known === 1);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect([known, opened]).toEqual([1, 0]);
+    } finally {
+      session?.destroy();
+      server.close();
+    }
+  });
+
+  it("hears of a change feed's client leaving, though its request came with a body, which nobody reads", async () => {
+    let feeds = 0;
+    const adapter: TransportAdapter = { handle: async () => ({ ok: true }), subscribe: () => (feeds++, () => void feeds--) };
+    const { server, url } = await listen(adapter);
+    const connections = () => new Promise<number>((resolve) => server.getConnections((_error, count) => resolve(count)));
+    try {
+      for (const [length, sent] of [[3, 3], [150_000, 150_000], [150_000, 149_000]]) {
+        const { socket, seen } = await open(url);
+        socket.write(`GET /changes HTTP/1.1\r\nHost: x\r\nContent-Length: ${length}\r\n\r\n${"x".repeat(sent!)}`);
+        await until(() => seen.text.includes(":ok"));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(feeds).toBe(1); // that the body is over doesn't end it
+        socket.destroy();
+        for (let i = 0; i < 100 && (feeds || (await connections())); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+        expect([length, sent, feeds, await connections()]).toEqual([length, sent, 0, 0]);
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });

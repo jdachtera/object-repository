@@ -74,7 +74,8 @@ events to the object and call `publish(events)`. Published events bypass the bac
 without it every socket receives every published event. The rest of what the feed keeps back is kept back
 here too: events of models the adapter doesn't expose, and of the library's own, are not sent, and the
 fields the policy hides from a reader are taken out of the record it gets. (`visible` is asked about the
-event as you published it.) An adapter of your own says so in `published(event, ctx)`.
+event as you published it. A reader it throws for goes without the event, and `onError` hears of it.) An adapter
+of your own says so in `published(event, ctx)`.
 
 ## What one socket may take
 

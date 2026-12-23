@@ -858,8 +858,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     if (event.kind === "saved") {
       if (!event.record) return filter ? null : event;
       if (filter && !filter.match(event.record)) return null;
-      const record = this.strip(event.record, this.hidden(event.model, ctx));
-      return record === event.record ? event : { ...event, record };
+      return this.without(event, event.record, this.hidden(event.model, ctx));
     }
     if (!filter) return event; // model fully readable → every event passes
     // A `removed` event carries only model+uuid. Of a removal made through here the record is known: it
@@ -867,6 +866,26 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // the record was visible to this context, so drop it rather than leak the uuid of another's record.
     const removal = this.removing.get(`${event.model}\0${event.uuid}`);
     return removal && (removal.ctx === ctx || (removal.row && filter.match(removal.row))) ? event : null;
+  }
+
+  /** The events of saves without what is hidden from a reader (`without`), by the names of that. */
+  private readonly stripped = new WeakMap<ChangeEvent, Map<string, ChangeEvent>>();
+
+  /**
+   * The event of a save without the hidden fields, one for all from whom the same are hidden: a save is told to everybody
+   * who listens at once, there may be thousands of them, and to copy a record of very many fields for each takes seconds.
+   */
+  private without(event: ChangeEvent, record: JsonObject, hidden: ReadonlySet<string> | null): ChangeEvent {
+    if (!hidden) return event;
+    let copies = this.stripped.get(event);
+    if (!copies) this.stripped.set(event, (copies = new Map()));
+    const names = JSON.stringify([...hidden].sort());
+    let copy = copies.get(names);
+    if (!copy) {
+      const stripped = this.strip(record, hidden);
+      copies.set(names, (copy = stripped === record ? event : { ...event, record: stripped }));
+    }
+    return copy;
   }
 
   private authorizeWrite(model: string, record: JsonObject, ctx: Context): void {

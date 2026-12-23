@@ -230,6 +230,32 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
     });
   });
 
+  // A log that is down, say, or one that refuses what the client sent.
+  it("answers all the same where what is told of an error fails itself, at once or later", async () => {
+    const failing: Array<(error: unknown) => void> = [
+      () => {
+        throw new Error("no log");
+      },
+      async () => {
+        await null;
+        throw new Error("no log");
+      }
+    ];
+    for (const report of failing) {
+      const adapters: TransportAdapter[] = [
+        serving({ onError: report }),
+        new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, onError: report }),
+        { handle: async ({ method }) => (method === "handshake" ? { ok: true } : Promise.reject(new Error("down"))), report }
+      ];
+      for (const adapter of adapters) {
+        await withClient(adapter, async (client) => {
+          expect(await client.request(`{"method":{"toString":1}}`)).toMatchObject({ ok: false }); // an error to all of them
+          expect(await client.request(`{"method":"command","params":{"name":"big"}}`)).toMatchObject({ ok: false });
+        });
+      }
+    }
+  });
+
   it("answers INTERNAL where the adapter throws, without its error's text, and tells the adapter", async () => {
     const adapter: TransportAdapter = {
       handle: async ({ method }) => {

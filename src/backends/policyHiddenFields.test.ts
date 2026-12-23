@@ -97,6 +97,29 @@ describe.each(STORES)("AccessPolicy.hide on %s", (_name, makeStore) => {
     expect(saved.length).toBeGreaterThan(0);
     for (const event of saved) expect(Object.keys(event.record as JsonObject).sort()).toEqual(["name", "uuid"]);
   });
+
+  it("copies a changed record once for all from whom the same fields are hidden, however many listen", async () => {
+    const hide = (_model: string, { identity }: Context) =>
+      identity === null ? ["email", "passwordHash"] : identity.id === "root" ? null : ["passwordHash"];
+    const backend = new PolicyBackend(new InMemoryBackend(), { hide });
+    const seen: ChangeEvent[][] = [];
+    const listen = (ctx: Context) => {
+      const events: ChangeEvent[] = [];
+      seen.push(events);
+      backend.changes((event) => events.push(event), ctx);
+    };
+    for (const id of [null, null, "ann", "bob", "root"]) listen({ identity: id === null ? null : { id } });
+    const record = { uuid: "u2", name: "Bob", email: "bob@y", passwordHash: "h9" };
+    backend.save("User", record, { identity: { id: "root" } });
+    await backend.persist({ identity: { id: "root" } });
+    const [visitor, another, ann, bob, root] = seen.map(([event]) => event!);
+    expect(visitor!.record).toEqual({ uuid: "u2", name: "Bob" });
+    expect(ann!.record).toEqual({ uuid: "u2", name: "Bob", email: "bob@y" });
+    expect(root!.record).toEqual(record);
+    // 500 listeners and a record of 50,000 fields took a minute with a copy for each.
+    expect(another).toBe(visitor);
+    expect(bob).toBe(ann);
+  });
 });
 
 describe("AccessPolicy.hide through a repository and over the wire", () => {

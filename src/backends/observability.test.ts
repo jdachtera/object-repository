@@ -69,6 +69,28 @@ describe("observe: operation events", () => {
     expect(events).toEqual([{ operation: "query", model: "M", durationMs: 7, ok: true, rows: 1, error: undefined }]);
   });
 
+  it.each([
+    ["at once", () => { throw new Error("no log"); }],
+    ["later", () => Promise.reject(new Error("no log"))]
+  ])("a hook that fails %s fails no operation, nor the process: what is stored is not reported as refused", async (_when, hook) => {
+    const unhandled: unknown[] = [];
+    const noted = (error: unknown) => unhandled.push(error);
+    process.on("unhandledRejection", noted);
+    try {
+      let heard = 0;
+      const told = (event: OperationEvent) => (heard++, expect(event.ok).toBe(true), hook());
+      const obs = observe(new InMemoryBackend(), { now: clock(7), slowThresholdMs: 1, onOperation: told, onSlowQuery: told });
+      obs.save("M", { uuid: "a" }, ctx);
+      expect((await obs.persist(ctx)).saved).toHaveLength(1);
+      expect(await obs.query(allOf("M"), ctx)).toHaveLength(1);
+      expect(heard).toBe(4);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", noted);
+    }
+  });
+
   it("reports persist with the changed-record count", async () => {
     const events: OperationEvent[] = [];
     const obs = observe(new InMemoryBackend(), { now: clock(3), onOperation: (e) => events.push(e) });

@@ -50,6 +50,7 @@ import { blobConversionStatements } from "../sqlite/blobLayout.ts";
 import { bigintKeyOf } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalSpec } from "../../core/decimal.ts";
 import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, WindowPlan } from "../../core/QueryPlan.ts";
+import { notify } from "../../core/notify.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
@@ -1967,11 +1968,7 @@ export class SqlBackend
   }
 
   private scanned(event: ScanEvent): void {
-    try {
-      this.onScan?.(event);
-    } catch {
-      // a diagnostics hook must not fail the query
-    }
+    notify(() => this.onScan?.(event));
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
