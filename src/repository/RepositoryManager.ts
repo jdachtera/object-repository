@@ -19,6 +19,7 @@ import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
+import { declareModel } from "../backends/util/declaredModels.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
 import { PendingWrites } from "./pendingWrites.ts";
 import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
@@ -356,6 +357,7 @@ export class RepositoryManager {
     // before the contract that adds it is released.
     if (!waits) this.register(config.name);
     else if (this.windows.known) this.registerGated(config.name);
+    else this.declare(config.name); // (a policy knows of the window from now on)
 
     return repository;
   }
@@ -766,19 +768,20 @@ export class RepositoryManager {
 
   /** (Re-)register a model's layout under the current window state; `holdUnique` leaves out its unique indexes. */
   private register(model: string, holdUnique = false): void {
-    const def = this.defs.get(model);
-    if (!def || !isSchemaAware(this.backend)) return;
+    this.declare(model);
+    if (!this.defs.has(model) || !isSchemaAware(this.backend)) return;
     // define() stays synchronous, so a rejected async provision must not become an unhandled rejection
     // (fatal on Workers/Node). Report it via onProvisionError and keep it observable through ready().
     // Whether the backend retries lazily is its own (see `onProvisionError`).
     let provisioned: Promise<void>;
     try {
+      const layout = this.layout(model);
       provisioned = Promise.resolve(
         this.backend.registerModel(
           model,
           // A unique index a pending contract still owes is the contract's to build (`isWithheld`).
-          indexSpecs(def.properties, def.indexes).filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
-          withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(model, legacy)), indexSpecs(def.properties, def.indexes))
+          layout.indexes.filter((index) => !(index.unique && (holdUnique || this.windows.isWithheld(model, index.name)))),
+          layout.fields
         )
       );
     } catch (error) {
@@ -840,13 +843,23 @@ export class RepositoryManager {
    */
   layouts(): Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> {
     const models: Record<string, { fields: FieldSpec[]; indexes: IndexSpec[] }> = {};
-    for (const [name, def] of this.defs) {
-      models[name] = {
-        fields: withDerivedFields(fieldSpecs(def.properties, (legacy) => this.windows.isClosed(name, legacy)), indexSpecs(def.properties, def.indexes)),
-        indexes: indexSpecs(def.properties, def.indexes)
-      };
-    }
+    for (const name of this.defs.keys()) models[name] = this.layout(name);
     return models;
+  }
+
+  /** Let the layers over the store that this manager doesn't write through know of `model` as well (`declareModel`). */
+  private declare(model: string): void {
+    try {
+      declareModel(this.backend, model, this.layout(model));
+    } catch {
+      // an index it can't have: that is for `register` to tell
+    }
+  }
+
+  private layout(model: string): { fields: FieldSpec[]; indexes: IndexSpec[] } {
+    const { properties, indexes: declared } = this.defs.get(model)!;
+    const indexes = indexSpecs(properties, declared);
+    return { fields: withDerivedFields(fieldSpecs(properties, (legacy) => this.windows.isClosed(model, legacy)), indexes), indexes };
   }
 
   /**
