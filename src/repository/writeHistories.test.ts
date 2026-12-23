@@ -91,6 +91,8 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
   const log: string[] = [];
   const possible = new Map<string, State[]>();
   const left = new Map<string, Array<(state: State) => State>>();
+  /** Those of them that are of a record not stored before: they write all of it. */
+  const leftNew = new Set<string>();
   let tags = 0;
 
   const op = async (repo: Items, uuid: string, alone: boolean): Promise<Op> => {
@@ -127,7 +129,9 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
         const known = await repo.get(uuid);
         const item = known ?? repo.createInstance({ uuid, ...fresh, key: uuid });
         const whole = { ...shown(item)!, tag };
-        return { name: `leave ${tag}`, run: async () => void repo.save(Object.assign(item, { tag })), makes: (state) => state, left: (state) => (known && state ? { ...state, tag } : whole) };
+        if (!known) leftNew.add(uuid);
+        const isNew = leftNew.has(uuid);
+        return { name: `leave ${tag}`, run: async () => void repo.save(Object.assign(item, { tag })), makes: (state) => state, left: (state) => (state && !isNew ? { ...state, tag } : whole) };
       }
     }
   };
@@ -167,7 +171,10 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
         const how = await outcome(write.run());
         log.push(`${uuid} ${write.name} ${how}`);
         if (write.left) left.set(uuid, [...(left.get(uuid) ?? []), write.left]);
-        else if (how === "ok" && !write.name.startsWith("patch") && write.name !== "nothing") left.delete(uuid); // it went ahead
+        else if (how === "ok" && !write.name.startsWith("patch") && write.name !== "nothing") {
+          left.delete(uuid); // it went ahead
+          leftNew.delete(uuid);
+        }
         possible.set(uuid, withLeft(uuid, apply(possible.get(uuid)!, write, how)));
       }
       if (pick(4) === 0) await new Promise((resolve) => setTimeout(resolve, pick(2)));

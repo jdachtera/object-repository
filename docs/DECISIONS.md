@@ -63,6 +63,7 @@ was queued when it was called: not what is queued while an earlier flush is stil
 `persist()` it was queued for. A write that is stored at once (`create`, `upsert`, `removeWhere`, `restore`, a `patch`
 where the backend has none of its own) goes by itself. What was queued before it goes ahead in a flush of its
 own; if that is refused, the next `persist()` fails with it, as it would have without the other call in between.
+An `upsert()` and a `removeWhere()` read the records only after that, so they find what was saved before them.
 
 - Reason: one flush for all told each caller of the others' conflicts, or of none: a `persist()` resolved though its
   records had gone down with somebody else's `create()`.
