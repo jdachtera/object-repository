@@ -110,6 +110,18 @@ function refuseUuid(uuid: unknown): void {
   throw new ValidationError([{ message, path: ["uuid"] }]);
 }
 
+/**
+ * `source` without what it has from a plain object it was given for a prototype. `Object.assign({}, body)` makes one of a
+ * key `__proto__` in a request's JSON, and its fields would be the record's, past whoever has gone through those of `body`.
+ * (An instance of a class has a prototype that says of which.)
+ */
+function ownFields(source: Record_): Record_ {
+  const prototype = Object.getPrototypeOf(source) as { constructor?: unknown } | null;
+  if (prototype === null || prototype === Object.prototype) return source;
+  const isClass = Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function";
+  return isClass ? source : { ...source };
+}
+
 /** Resolves a model name to its repository (the RepositoryManager registry). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type RelationResolver = ((model: string) => Repository<any> | undefined) & {
@@ -700,6 +712,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * validates each given scalar, fills a default for each absent one, and starts relations empty.
    */
   private buildInstance(source: Record_): Record_ {
+    source = ownFields(source);
     const uuid =
       typeof source.uuid === "string" && source.uuid.length > 0 ? source.uuid : this.generateId();
     refuseUuid(uuid);
@@ -1892,6 +1905,24 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * An op on a relation with the records it names as a save stores them (`storedRelation`): by their uuids, or inside
+   * this one where the relation embeds them. Never as they were given: a user set as a post's author would be in the post
+   * with all of its fields, for whoever may read that.
+   */
+  private relationOp(op: PatchOp, name: string, property: RelationToOneProperty | RelationToManyProperty): PatchOp {
+    const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
+    const stored = (value: JsonValue): JsonValue => {
+      if (value === null) return null;
+      if (isRecord(value) && embed) return embed.serialize(value);
+      const uuid = uuidOf(isRecord(value) && value.uuid !== undefined ? value.uuid : value);
+      if (uuid !== undefined) return uuid;
+      throw new ValidationError([{ message: `${name}: a patch of a relation takes the related record, or its uuid`, path: [name] }]);
+    };
+    if (op.kind === "set") return { kind: "set", value: Array.isArray(op.value) && property.kind === "relationToMany" ? op.value.map(stored) : stored(op.value) };
+    return op.kind === "push" || op.kind === "addToSet" || op.kind === "pull" ? { ...op, values: op.values.map(stored) } : op;
+  }
+
+  /**
    * Validate + encode the value of each `set` op on a scalar field to its stored form, exactly as
    * `encodeFields` does for `create`/`save`/`upsert` — so `patch({ meta: { a: 1 } })` on a `json()`
    * field stores the string, and a `date()` stores epoch ms. Every other op (`setExpr`, `inc`, array
@@ -1908,7 +1939,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property?.kind === "scalar" && property.dimensions !== undefined && op.kind !== "set" && op.kind !== "unset" && op.kind !== "setExpr") {
         throw new ValidationError([{ message: `${op.kind} on a vector() field: set it whole`, path: [name] }]);
       }
-      if (op.kind === "set" && property?.kind === "scalar") {
+      if (property?.kind === "relationToOne" || property?.kind === "relationToMany") {
+        ops[name] = this.relationOp(op, name, property);
+      } else if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
       } else if (op.kind === "inc" && property?.kind === "scalar" && decimalSpec(property.type) && !isDecimalKey(op.by as unknown)) {
         // An exact amount, at the field's precision and scale: the increment as a stored key.
@@ -3818,6 +3851,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             : [];
 
       for (const y of related) {
+        // A record is saved as it stands: of this one nothing would be left but its uuid.
+        if (Object.keys(y).every((key) => key === "uuid") && target.cache.getInstance(y.uuid as Uuid) !== y) {
+          const message = `${name}: { uuid } is no ${property.targetModel} to save along with this record: give the record itself, as get() answers it`;
+          throw new ValidationError([{ message, path: [name] }]);
+        }
         if (remote?.kind === "relationToMany") {
           let arr = y[remoteName] as Record_[] | undefined;
           if (!Array.isArray(arr)) {

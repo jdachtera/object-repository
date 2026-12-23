@@ -157,6 +157,78 @@ describe("a record given under somebody else's uuid", () => {
   });
 });
 
+describe("a record from a request", () => {
+  onEveryEngine(engines, "given for a relation in a patch is stored as the reference it is", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const users = orm.define({ name: "rqv_author", properties: { name: text(), secret: text() } });
+    const posts = orm.define({
+      name: "rqv_post",
+      properties: { title: text(), author: relationToOne<{ uuid: string }>({ model: "rqv_author" }), readers: relationToMany<{ uuid: string }>({ model: "rqv_author" }) }
+    });
+    await orm.ready();
+    for (const uuid of ["ann", "bob"]) await users.create({ uuid, name: uuid, secret: "s3cret" });
+    await posts.create({ uuid: "p", title: "one" });
+    const stored = async () => {
+      const [row] = await backend.query({ model: "rqv_post", where: eq("uuid", "p").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      return [row!.author, row!.readers];
+    };
+    const [ann, bob] = [(await users.get("ann"))!, (await users.get("bob"))!];
+    const seen: unknown[] = [];
+    expect((await posts.patch("p", { author: ann, readers: [ann, bob] }))!.author).toBe(ann);
+    seen.push(await stored());
+    await posts.patch("p", { author: body('{"uuid":"bob","role":"admin"}'), readers: pull(ann as never) });
+    seen.push(await stored());
+    await posts.patchWhere(eq("title", "one"), { author: "ann" as never, readers: push(ann as never) });
+    seen.push(await stored());
+    for (const odd of ['{"$ne":""}', "5", "true", '{"uuid":["ann"]}', '[["ann"]]']) {
+      await expect(posts.patch("p", { author: body(odd) }), odd).rejects.toThrow("author: a patch of a relation takes the related record, or its uuid");
+    }
+    await posts.patch("p", { author: null as never, readers: [] });
+    seen.push(await stored());
+    expect(seen).toEqual([["ann", ["ann", "bob"]], ["bob", ["bob"]], ["ann", ["bob", "ann"]], [null, []]]);
+    return seen;
+  });
+
+  onEveryEngine(engines, "given as no more than a uuid, for a relation that is kept on both sides, doesn't empty the record of that uuid", async (backend) => {
+    const define = async () => {
+      const orm = new RepositoryManager({ backend });
+      const users = orm.define({ name: "rqv_member", properties: { name: text(), posts: relationToMany<{ uuid: string }>({ model: "rqv_entry", remoteProperty: "member" }) } });
+      const posts = orm.define({ name: "rqv_entry", properties: { title: text(), member: relationToOne<{ uuid: string }>({ model: "rqv_member", remoteProperty: "posts" }) } });
+      await orm.ready();
+      return { users, posts };
+    };
+    await (await define()).users.create({ uuid: "ann", name: "Ann" });
+    for (const readFirst of [false, true]) {
+      const { users, posts } = await define();
+      if (readFirst) await users.all().list();
+      await expect(posts.create({ title: "x", member: body('{"uuid":"ann"}') })).rejects.toThrow("member: { uuid } is no rqv_member to save along");
+      expect((await (await define()).users.all().list()).map(({ uuid, name }) => [uuid, name])).toEqual([["ann", "Ann"]]);
+      expect(await posts.all().count()).toBe(0);
+    }
+    const { users, posts } = await define();
+    await posts.create({ uuid: "p", title: "x", member: (await users.get("ann"))! });
+    const ann = (await (await define()).users.get("ann"))!;
+    expect([ann.name, ann.posts.map(({ uuid }) => uuid)]).toEqual(["Ann", ["p"]]);
+    return ann.name;
+  });
+
+  it("has no field from a key __proto__", async () => {
+    const users = new RepositoryManager({ backend: new InMemoryBackend() }).define({ name: "rqv_proto", properties: { name: text(), role: text({ default: "user" }) } });
+    const { role: _refused, ...rest } = JSON.parse('{"name":"eve","role":"admin","__proto__":{"role":"admin","constructor":1}}');
+    await users.create(Object.assign({ uuid: "a" }, rest));
+    users.save(users.createInstance(Object.assign({ uuid: "b" }, rest)));
+    await users.persist();
+    expect((await users.all().list()).map(({ name, role }) => [name, role])).toEqual([["eve", "user"], ["eve", "user"]]);
+    // What a class gives its instances is theirs.
+    class Draft {
+      get name(): string {
+        return "from a getter";
+      }
+    }
+    expect((await users.create(new Draft())).instance.name).toBe("from a getter");
+  });
+});
+
 describe("a number from a request", () => {
   const define = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
