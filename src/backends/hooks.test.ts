@@ -45,6 +45,61 @@ describe("HooksBackend", () => {
     expect(await orders.all().count()).toBe(0); // nothing was queued
   });
 
+  it("takes no write past a before hook that is async: what it refuses would be stored, and its error end the process", async () => {
+    const heard: unknown[] = [];
+    const listen = (error: unknown) => heard.push(error);
+    process.on("unhandledRejection", listen);
+    try {
+      const store = new InMemoryBackend();
+      const guard = async (_model: string, record: Record<string, unknown>) => {
+        if (Number(record.qty) <= 0 || record.qty === undefined) throw new Error("qty must be positive");
+      };
+      const orders = (hooks: Hooks) => new RepositoryManager({ backend: new HooksBackend(store, hooks) }).define({ name: "Order", properties: { qty: integer() } });
+      const plain = orders({});
+      await plain.create({ uuid: "a", qty: 1 });
+
+      const guarded = orders({ beforeSave: guard, beforeRemove: guard });
+      const refused = /^Hooks\.before(Save|Remove) answered a promise for "Order"\. It has to be done when it returns/;
+      expect(() => guarded.save(guarded.createInstance({ uuid: "b", qty: 0 }))).toThrow(refused);
+      await expect(guarded.create({ uuid: "c", qty: 0 })).rejects.toThrow(refused);
+      await expect(guarded.patch("a", { qty: 0 })).rejects.toThrow(refused);
+      expect(() => guarded.remove({ uuid: "a", qty: 1 })).toThrow(refused);
+      await guarded.persist();
+      expect((await plain.all().list()).map(({ uuid, qty }) => [uuid, qty])).toEqual([["a", 1]]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(heard).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", listen);
+    }
+  });
+
+  it("logs what an async after hook fails with: the write is stored, and the process goes on", async () => {
+    const heard: unknown[] = [];
+    const listen = (error: unknown) => heard.push(error);
+    process.on("unhandledRejection", listen);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const failing = async () => {
+        await Promise.resolve();
+        throw new Error("no mail server");
+      };
+      const orm = new RepositoryManager({ backend: new HooksBackend(new InMemoryBackend(), { afterSave: failing, afterRemove: failing }) });
+      const orders = orm.define({ name: "Order", properties: { qty: integer() } });
+      await orders.create({ uuid: "a", qty: 1 });
+      await orders.remove((await orders.get("a"))!).persist();
+      expect(await orders.all().count()).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(heard).toEqual([]);
+      expect(logged.mock.calls.map(([text, error]) => [text, (error as Error).message])).toEqual([
+        ['[object-repository] afterSave of "Order" failed', "no mail server"],
+        ['[object-repository] afterRemove of "Order" failed', "no mail server"]
+      ]);
+    } finally {
+      logged.mockRestore();
+      process.off("unhandledRejection", listen);
+    }
+  });
+
   it("fires beforeRemove / afterRemove around deletes and leaves reads untouched", async () => {
     const beforeRemove = vi.fn();
     const afterRemove = vi.fn();

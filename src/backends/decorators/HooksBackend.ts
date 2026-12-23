@@ -31,8 +31,10 @@ import { OPTIONAL_READS, passOn, type FieldHiding } from "./passOn.ts";
 
 /**
  * Lifecycle hooks for the write path. `before*` run when a write is queued (`save`/`remove`) — mutate
- * the record in place to derive fields, or throw to enforce an invariant. `after*` run once the write
- * is durable (after `persist`), for side effects (emit an event, cascade, write an audit row). A repository
+ * the record in place to derive fields, or throw to enforce an invariant. They have to be done when they return: one
+ * that answers a promise is an error, as what it refuses or sets after that would come too late. `after*` run once the
+ * write is durable (after `persist`), for side effects (emit an event, cascade, write an audit row); nobody waits for
+ * the promise of one, and if it is rejected, that is logged. A repository
  * queues no write for an instance in which nothing changed, and the saved instance takes what was stored.
  * `beforeRemove` runs for each record `removeWhere()` found; one that no longer matches by the time it would be
  * removed stays, and `afterRemove` doesn't run for it.
@@ -123,7 +125,7 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
       const derived = this.derived.get(model) ?? [];
       for (const { name } of derived) delete record[name];
       const before = dirty && copyStored(record);
-      this.hooks.beforeSave(model, record, ctx);
+      doneAtOnce("beforeSave", model, this.hooks.beforeSave(model, record, ctx));
       for (const field of derived) applyDerived(record, field);
       // What the hook changed is written too, by a store that writes only the fields named.
       if (dirty && before) {
@@ -135,14 +137,14 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   }
 
   remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
-    this.hooks.beforeRemove?.(model, record, ctx);
+    if (this.hooks.beforeRemove) doneAtOnce("beforeRemove", model, this.hooks.beforeRemove(model, record, ctx));
     this.inner.remove(model, record, ctx, where, unmet);
   }
 
   async persist(ctx: Context): Promise<PersistResult> {
     const result = await this.inner.persist(ctx);
-    if (this.hooks.afterSave) for (const change of result.saved) this.hooks.afterSave(change.model, withoutDerived(change.record), ctx);
-    if (this.hooks.afterRemove) for (const change of result.removed) this.hooks.afterRemove(change.model, change.record, ctx);
+    if (this.hooks.afterSave) for (const change of result.saved) goesOn("afterSave", change.model, this.hooks.afterSave(change.model, withoutDerived(change.record), ctx));
+    if (this.hooks.afterRemove) for (const change of result.removed) goesOn("afterRemove", change.model, this.hooks.afterRemove(change.model, change.record, ctx));
     return result;
   }
 
@@ -163,4 +165,21 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     return this.inner.changes(listener, ctx);
   }
+}
+
+const isPromise = (answer: unknown): boolean => typeof (answer as { then?: unknown } | null | undefined)?.then === "function";
+
+/**
+ * Refuse a hook that isn't done when it returns, an `async` one: the write it runs before would be made whatever it
+ * comes to, and its refusal, which nobody hears, ends a Node process.
+ */
+function doneAtOnce(hook: string, model: string, answer: unknown): void {
+  if (!isPromise(answer)) return;
+  Promise.resolve(answer).catch(() => {}); // it has nobody else to tell
+  throw new Error(`Hooks.${hook} answered a promise for "${model}". It has to be done when it returns: look up what it needs before the write is made.`);
+}
+
+/** The write is stored, and its caller waits for no hook: what becomes of one that goes on is logged, not the end of the process. */
+function goesOn(hook: string, model: string, answer: unknown): void {
+  if (isPromise(answer)) Promise.resolve(answer).catch((error: unknown) => console.error(`[object-repository] ${hook} of "${model}" failed`, error));
 }

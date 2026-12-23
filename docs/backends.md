@@ -240,7 +240,9 @@ raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add
   - `observe()` for timings;
   - `HooksBackend`, whose `beforeSave` may change the record; the saved instance takes what was stored. A
     patch or an upsert is read and saved, so that the hooks see it. A save that changes nothing runs none. What a hook
-    saves itself (an audit line) goes with the write it runs for: stored with it, or not at all;
+    saves itself (an audit line) goes with the write it runs for: stored with it, or not at all. A `before…` hook has to be
+    done when it returns: an `async` one, whose refusal would come too late, is an error. What an `async` `after…` hook
+    fails with is logged;
   - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill. Reads and searches are the primary's.
 
 ## Measuring
