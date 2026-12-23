@@ -286,11 +286,11 @@ class NativeFields {
     return ["integer", "date"].includes(this.types?.get(path) ?? "");
   }
   /**
-   * Whether a test for null at `path` can see to arrays: it is, or is in, a declared field, and no index would be read
-   * for it otherwise. With `$type` beside it Mongo reads none.
+   * Whether a test for null at `path` can see to arrays: Mongo reads no index for one with `$type` beside it, so not
+   * where a declared index names the path, nor on an undeclared field, which may be a to-one relation.
    */
   nullsApartFromArrays(path: string): boolean {
-    return this.array(path) || (!this.indexed.has(path) && this.types?.has(path.split(".")[0]!) === true);
+    return this.array(path) || (!this.indexed.has(path) && (path.includes(".") || this.types?.has(path) === true));
   }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
@@ -2655,8 +2655,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // Mongo `{field: null}` matches a null value OR a missing field (exactly null-or-absent); `$ne: null`
     // matches present-and-not-null (it excludes both null and missing), mirroring the reference. Both take an
     // array holding a null for one, and look for one in each element of an array on the way: kept from it where
-    // that costs no index (`nullsApartFromArrays`). Elsewhere, on an undeclared field which may be a to-one
-    // relation, say, they are left the form that reads one.
+    // that costs no index (`nullsApartFromArrays`), and elsewhere left the form that reads one.
     if (this.maybeArray(property) && this.natives.nullsApartFromArrays(property)) {
       const absent = this.orBelowArrays(property, { [this.prop(property)]: { $eq: null, $not: { $type: "array" } } });
       return negated ? { $nor: [absent] } : absent;

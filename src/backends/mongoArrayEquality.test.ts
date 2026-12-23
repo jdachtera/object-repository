@@ -117,7 +117,8 @@ describe("a comparison with a stored array", () => {
       for (const [uuid, x] of Object.entries(STORED)) backend.save("mae_undeclared", { uuid, name: uuid, x }, SYSTEM_CONTEXT);
       backend.save("mae_undeclared", { uuid: "absent", name: "absent" }, SYSTEM_CONTEXT);
       await backend.persist(SYSTEM_CONTEXT);
-      return answers(backend, "mae_undeclared", comparisons(path));
+      const nulls = { isNull: isNull(path), isNotNull: isNotNull(path), exists: exists(path), "exists not": exists(path, false) };
+      return answers(backend, "mae_undeclared", { ...comparisons(path), ...(path === "x" ? {} : nulls) }); // see `nullsApartFromArrays`
     });
   }
 
