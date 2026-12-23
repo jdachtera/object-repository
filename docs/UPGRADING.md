@@ -154,7 +154,7 @@ What an application on 3.0.0-rc.9 meets:
 - **Hooks of `observe()`**, `onScan` and `onError` that throw or reject are ignored. If a throwing one stopped an operation,
   use a policy or a `HooksBackend` for it.
 - **Patch operations come from their builders.** If your code writes them as plain objects (`{ kind: "inc", by: 1 }`),
-  `patch()` refuses them: use `inc(1)`, `push(...)` and so on, or `set(value)` to store a value that looks like one.
+  `patch()` refuses them: use `op.inc(1)`, `op.push(...)` and so on, or `op.set(value)` to store a value that looks like one.
 - **A uuid is text.** `get()`, `getMany()` and `patch()` find nothing by a number, an array or an object, and `save()` and
   `remove()` refuse one; `remove({ uuid: 1 })` removed the record `"1"`. (An id object of a driver's still works.) A patch may
   not change the uuid, and an `upsert()` that finds no match and would insert under a taken one is a
