@@ -3136,12 +3136,13 @@ function doubleText(value: MongoExpr): MongoExpr {
   const digits = { $replaceAll: { input: part(0), find: ".", replacement: "" } };
   const exponent = { $abs: { $toInt: part(1) } };
   const zeros = (count: MongoExpr): MongoExpr => ({ $substrCP: ["0".repeat(21), 0, count] });
+  const from = (low: number, high: number): MongoExpr => ({ $and: [{ $gte: [size, low] }, { $lt: [size, high] }] });
   const text = {
     $switch: {
       branches: [
         { case: { $eq: [size, 0] }, then: "0" },
-        { case: { $and: [{ $gte: [size, 1e16] }, { $lt: [size, 1e21] }] }, then: { $concat: [digits, zeros({ $subtract: [{ $add: [exponent, 1] }, { $strLenCP: digits }] })] } },
-        { case: { $and: [{ $gte: [size, 1e-6] }, { $lt: [size, 1e-4] }] }, then: { $concat: ["0.", zeros({ $subtract: [exponent, 1] }), digits] } }
+        { case: from(1e16, 1e21), then: { $concat: [digits, zeros({ $subtract: [{ $add: [exponent, 1] }, { $strLenCP: digits }] })] } },
+        { case: from(1e-6, 1e-4), then: { $concat: ["0.", zeros({ $subtract: [exponent, 1] }), digits] } }
       ],
       default: { $replaceAll: { input: "$$written", find: "e-0", replacement: "e-" } }
     }
@@ -3187,7 +3188,8 @@ const WRITABLE_DATES = [new Date(-62_135_596_800_000), new Date(253_402_214_400_
  */
 function dateText(format: string, date: MongoExpr, timezone: string | undefined): MongoExpr {
   const at = { date: "$$date", ...(timezone ? { timezone: textArgument(timezone) } : {}) };
-  const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", WRITABLE_DATES[0]] }, { $lt: ["$$date", WRITABLE_DATES[1]] }] }] };
+  const [first, last] = WRITABLE_DATES;
+  const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", first] }, { $lt: ["$$date", last] }] }] };
   const parts = format.split(/(%[%YmdHMS])/).filter(Boolean).map((piece): MongoExpr => {
     const token = DATE_TOKENS[piece];
     if (!token) return { $literal: piece === "%%" ? "%" : piece };
@@ -3195,7 +3197,8 @@ function dateText(format: string, date: MongoExpr, timezone: string | undefined)
     const digits = { $toString: { [operator]: at } };
     return { $concat: [{ $substrCP: ["0".repeat(width), 0, { $max: [0, { $subtract: [width, { $strLenCP: digits }] }] }] }, digits] };
   });
-  return { $let: { vars: { date }, in: { $cond: [writable, { $dateToString: { format: textArgument(format), ...at } }, { $concat: parts }] } } };
+  const native = { $dateToString: { format: textArgument(format), ...at } };
+  return { $let: { vars: { date }, in: { $cond: [writable, native, { $concat: parts }] } } };
 }
 
 /** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
@@ -3280,7 +3283,8 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     const node = operand.serialize();
     const date = toMongoDate(unkeyed(operand));
     if (!natives.declared || (node.type === "field" && natives.type(node.path) === "date")) return date;
-    return { $let: { vars: { date }, in: { $cond: [{ $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] }, "$$date", null] } } };
+    const reached = { $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] };
+    return { $let: { vars: { date }, in: { $cond: [reached, "$$date", null] } } };
   };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
@@ -3327,7 +3331,8 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     },
     datestring: (format, operand, timezone) => {
       const date = dateOf(operand);
-      return natives.declared ? dateText(format, date, timezone) : { $dateToString: { format: textArgument(format), date, ...(timezone ? { timezone: textArgument(timezone) } : {}) } };
+      if (natives.declared) return dateText(format, date, timezone);
+      return { $dateToString: { format: textArgument(format), date, ...(timezone ? { timezone: textArgument(timezone) } : {}) } };
     },
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
