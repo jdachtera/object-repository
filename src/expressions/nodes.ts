@@ -105,7 +105,7 @@ const ALIKE = 64;
 
 /**
  * Relational comparison over JSON scalars for ordering (`<`, `<=`, `>`, `>=`). Returns `NaN` when the
- * operands are *unordered* — either is absent (null/undefined) or they are different types — so every
+ * operands are *unordered* — either is absent (null/undefined) or NaN, or they are different types — so every
  * ordering comparison against it is false. This matches what the compiled backends do (SQL three-valued
  * logic excludes NULL; Mongo `$lt`/`$gt` type-bracket) and keeps the in-memory reference in exact
  * parity with them. Equality (`=`/`!=`) is handled separately by `jsonEqual`, so an absent field can
@@ -117,7 +117,7 @@ function relate(left: JsonValue | undefined, right: JsonValue): number {
   if (typeof left !== typeof right) return NaN; // no cross-type coercion — different types are unordered
   if (left === right) return 0;
   if (typeof left === "string") return compareText(left, right as string); // by code point, as the stores order
-  return left < right ? -1 : 1;
+  return left < right ? -1 : left > right ? 1 : NaN;
 }
 
 export class All implements Expression {

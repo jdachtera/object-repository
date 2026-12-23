@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { checkTimezones, computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { checkTimezones, computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNoValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { TextKeys } from "../expressions/textKeys.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
@@ -1846,6 +1846,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private encodePatchOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     for (const [name, op] of Object.entries(ops)) {
       const property = this.properties[name] as AnyProperty | undefined;
+      // By what `Number()` makes of a text that is none, an amount would be NaN for good, and on SQLite back at nothing.
+      if ((op.kind === "inc" || op.kind === "mul") && typeof op.by !== "string" && !Number.isFinite(op.by)) {
+        throw new ValidationError([{ message: `${op.kind}(${String(op.by)}): expected a finite number`, path: [name] }]);
+      }
       if (property?.kind === "scalar" && property.dimensions !== undefined && op.kind !== "set" && op.kind !== "unset" && op.kind !== "setExpr") {
         throw new ValidationError([{ message: `${op.kind} on a vector() field: set it whole`, path: [name] }]);
       }
@@ -2016,6 +2020,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return read.filter((instance) => (instance as Record_)[this.softDelete!.field] == null);
     }
     const hash = planHash(plan);
+    if (hash === null) return this.execute(substitutePlan(plan, this.mirrors));
     const cached = this.cache.getResult(hash);
     if (cached) return cached;
 
@@ -2459,6 +2464,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // which windows are still open.
     if (this.mirrors.size > 0) await this.windows?.ready;
     if ("property" in node) this.guardArrayPath(node.property);
+    const plain = foldNoValue(node);
+    if (plain) return { node: (await this.preprocessWhere(plain)).node, rewritten: true };
     if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
     const nullable = this.nullTest(node);
     if (nullable) return { node: (await this.preprocessWhere(nullable)).node, rewritten: true };
@@ -3830,8 +3837,17 @@ function partlyPatched(error: unknown, patched: number, total: number): unknown 
   return error;
 }
 
-function planHash(plan: QueryPlan): string {
-  return JSON.stringify({ where: plan.where, order: plan.order, paging: plan.paging });
+/**
+ * What a plan's result is kept under, or `null` where the text doesn't tell it from another plan's: JSON has null for each
+ * number that isn't finite, and what is below Infinity isn't below -Infinity.
+ */
+function planHash(plan: QueryPlan): string | null {
+  let isExact = true;
+  const hash = JSON.stringify({ where: plan.where, order: plan.order, paging: plan.paging }, (_key, value: unknown) => {
+    if (typeof value === "number" && !Number.isFinite(value)) isExact = false;
+    return value;
+  });
+  return isExact ? hash : null;
 }
 
 /** Index loaded records by uuid, for distributing a batched relation load back to each parent. */
