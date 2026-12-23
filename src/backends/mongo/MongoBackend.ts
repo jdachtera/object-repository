@@ -1697,7 +1697,7 @@ export class MongoBackend
           if (agg.op === "collect") return [agg.name, collectValues(((result as unknown[] | undefined) ?? []).map((v) => (typeof v === "object" && v !== null && typeof (v as { toNumber?: unknown }).toNumber === "function" ? (v as { toNumber(): number }).toNumber() : v)))];
           if (agg.op === "minText" || agg.op === "maxText") return [agg.name, typeof result === "string" ? result : null];
           // A sum/min/max over a bigint() field is the exact integer, as decimal digits (`AggregateResultRow`).
-          if (bigintReduction(agg, natives)) return [agg.name, result === null || result === undefined ? "0" : bigintOfKey(bigintKeyOf(result)!).toString()];
+          if (bigintReduction(agg, natives)) return [agg.name, reducedBigint(result)];
           // A null/absent accumulator (empty group via $min/$max/$avg) coalesces to 0, matching the reference.
           return [agg.name, Number(result ?? 0)];
         })
@@ -3410,6 +3410,18 @@ function valueFields(node: ValueNode): string[] {
 /** Whether an aggregate reduces a bigint() field itself (`sum`/`min`/`max`), as a NumberLong. */
 function bigintReduction(agg: AggregateStage, natives: NativeFields): boolean {
   return (agg.op === "sum" || agg.op === "min" || agg.op === "max") && agg.value?.type === "field" && natives.bigint(agg.value.path);
+}
+
+/**
+ * The digits of what such a reduction came to. Mongo goes on in doubles where a sum is past 64 bits, and takes any value for
+ * the least or greatest, one that is none of the field's (`heldKey`) as well: then it is worked out in memory, exactly.
+ */
+function reducedBigint(result: unknown): string {
+  if (result === null || result === undefined) return "0";
+  const isDouble = typeof result === "number" && !Number.isSafeInteger(result);
+  const key = isDouble ? null : heldKey(result, bigintKeyOf);
+  if (!isBigintKey(key)) throw new NotPushable("A reduction of bigint() values that Mongo gives no exact answer for.");
+  return bigintOfKey(key).toString();
 }
 
 function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExpr>, natives: NativeFields = NO_NATIVES): Record<string, unknown> {

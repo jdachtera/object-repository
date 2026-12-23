@@ -1372,9 +1372,14 @@ export class SqlBackend
    * no number that is past a double's range, or on Postgres too close to zero for one. Any user can store such a value, and
    * would end everybody's list. Not in a transaction of Postgres's, which is over with the first statement that fails.
    */
-  private async attempt([sql, params]: [sql: string, params: unknown[]]): Promise<Record<string, unknown>[] | null> {
+  private attempt([sql, params]: [sql: string, params: unknown[]]): Promise<Record<string, unknown>[] | null> {
+    return this.orInMemory(() => this.exec.run(sql, params));
+  }
+
+  /** `attempt` for a read of several statements. */
+  private async orInMemory<T>(read: () => Promise<T>): Promise<T | null> {
     try {
-      return await this.exec.run(sql, params);
+      return await read();
     } catch (error) {
       const { errno, code } = (error ?? {}) as { errno?: unknown; code?: unknown };
       if (this.dialect.name === "mysql" && (REFUSED_ERRNOS.has(errno) || REFUSED_CODES.has(code))) return null;
@@ -1539,7 +1544,11 @@ export class SqlBackend
   }
 
   /** The records nearest to a vector, by pgvector (`VectorSearchingBackend`). */
-  async vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+  vectorSearch(plan: QueryPlan, search: VectorSearch, _ctx: Context): Promise<Array<{ row: JsonObject; score: number }> | null> {
+    return this.orInMemory(() => this.searchVectors(plan, search));
+  }
+
+  private async searchVectors(plan: QueryPlan, search: VectorSearch): Promise<Array<{ row: JsonObject; score: number }> | null> {
     if (this.dialect.name !== "postgres") return null;
     await this.ensure(plan.model);
     if (!this.schemas.has(plan.model)) return null;
@@ -1827,8 +1836,8 @@ export class SqlBackend
       `SELECT *, ${score.sql} AS "__score" FROM ${dialect.ref(plan.model)} WHERE ${where.sql} AND ${condition.sql}` +
         ` ORDER BY "__score" DESC, ${dialect.column("uuid")} ASC` +
         this.pagingClause(plan);
-    const rows = await this.exec.run(...statement(dialect, sql, [...score.params, ...where.params, ...condition.params]));
-    return rows.map((raw) => {
+    const rows = await this.attempt(statement(dialect, sql, [...score.params, ...where.params, ...condition.params]));
+    return rows && rows.map((raw) => {
       const { __score: score, ...row } = raw;
       return { row: this.decodeRow(plan.model, row), score: Number(score) };
     });
@@ -1917,11 +1926,12 @@ export class SqlBackend
     let bound = step.maxDepth ?? Infinity;
     if (!Number.isFinite(bound)) {
       const reached = `WITH RECURSIVE ${walk}(${id}) AS (${from} UNION SELECT ${n}.${q("uuid")} FROM ${walk} ${w} ${nextOf}) SELECT COUNT(*) AS n FROM ${walk}`;
-      const [row] = await this.exec.run(...statement(dialect, reached, [...start.params, ...next.params])).catch((error: unknown) => {
+      const counted = await this.attempt(statement(dialect, reached, [...start.params, ...next.params])).catch((error: unknown) => {
         if ((error as { errno?: unknown } | null)?.errno === MYSQL_RECURSION_LIMIT) return [{ n: Infinity }];
         throw error;
       });
-      bound = Number((row as { n: unknown } | undefined)?.n ?? 0);
+      if (!counted) return null;
+      bound = Number(counted[0]?.n ?? 0);
     }
     bound = Math.max(0, Math.floor(bound));
     if (dialect.name === "mysql" && bound >= 1000) return null; // cte_max_recursion_depth
@@ -2004,10 +2014,13 @@ export class SqlBackend
     const narrowed = superset && compileWhere(superset, dialect, cols);
     const columns = this.selected({ model, project: cols && needed });
     const rows = narrowed
-      ? await this.exec.run(
-        ...statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params)
-      )
+      ? await this.attempt(statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params))
       : await this.exec.run(`SELECT ${columns} FROM ${this.dialect.ref(model)}`, []);
+    if (!rows) {
+      const narrower: ExpressionNode = dialect.arithmetic === false ? { type: "all" } : where;
+      const read = await this.scanRows({ model, where: narrower }, needed, withoutArithmetic(dialect), cols);
+      return scan(read, { model, where, order: [], paging: { start: 0 } }); // a caller that has compiled the filter whole goes by it
+    }
     this.scanned({ model, where, narrowed: !!narrowed, rows: rows.length });
     return rows.map((r) => this.decodeRow(model, r));
   }
