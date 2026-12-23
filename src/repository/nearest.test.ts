@@ -237,7 +237,7 @@ describe("pgvector", () => {
 
   live("builds one HNSW index per metric and searches through it", async (backend, sql) => {
     const { chunks } = await setup(backend, METRICS.map((metric) => ({ name: `by_${metric}`, fields: ["embedding"], vector: { metric } })), 2000);
-    const defs = (await sql("SELECT indexdef FROM pg_indexes WHERE tablename = 'nv_chunks' AND indexdef LIKE '%hnsw%'")).map((row) => String(row.indexdef));
+    const defs = (await sql("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'nv_chunks' AND indexdef LIKE '%hnsw%'")).map((row) => String(row.indexdef));
     expect(defs).toHaveLength(3);
     let found = 0;
     for (const query of vectors(10, 5)) {
