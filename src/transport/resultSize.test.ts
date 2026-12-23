@@ -60,6 +60,13 @@ describe("an answer's size", () => {
     expect((await query(127)).ok).toBe(true);
   });
 
+  it("is bounded for a list of uuids, which `maxRows` leaves alone", async () => {
+    const { request } = await served(300, "x", { maxRows: 10, maxResultBytes: 2_000 });
+    const uuids = (end: number) => request("queryUuids", { plan: { ...all, order: [], paging: { start: 0, end } } });
+    expect((await uuids(200)).result).toHaveLength(200);
+    expect(await uuids(300)).toMatchObject({ error: { code: "TOO_MANY_ROWS" } });
+  });
+
   it("is a number the server chooses, or none", async () => {
     const plan = { ...all, order: [], paging: { start: 0 } };
     expect((await (await served(10, "x".repeat(100), { maxResultBytes: 500 })).request("query", { plan })).error?.code).toBe("TOO_MANY_ROWS");

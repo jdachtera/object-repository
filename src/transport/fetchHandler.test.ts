@@ -136,6 +136,14 @@ describe("createFetchHandler", () => {
     expect(pulled).toBeLessThan(10);
   });
 
+  it("answers 400 for a body that breaks off, which is the client's doing and nothing for onError", async () => {
+    const heard: unknown[] = [];
+    const handler = createFetchHandler(new BackendAdapter({ backend: new InMemoryBackend(), models: null, onError: (error) => heard.push(error) }));
+    const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(new Error("connection lost")) });
+    const res = await handler(new Request(`${BASE}/rpc`, { method: "POST", headers: JSON_TYPE, body, duplex: "half" } as RequestInit));
+    expect([res.status, await code(res), heard]).toEqual([400, "BAD_REQUEST", []]);
+  });
+
   it("answers 400 for a malformed body, 501 without a change feed, 404 off its routes", async () => {
     const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     const handler = createFetchHandler({ handle: adapter.handle.bind(adapter) });

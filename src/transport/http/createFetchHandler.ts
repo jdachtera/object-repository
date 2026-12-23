@@ -45,7 +45,12 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
 
     if (request.method === "POST" && path === rpcPath) {
       if (!isJson(request.headers.get("content-type"))) return json(415, { ok: false, error: NOT_JSON });
-      const body = await readBody(request, maxBodyBytes);
+      let body: string | null;
+      try {
+        body = await readBody(request, maxBodyBytes);
+      } catch {
+        return json(400, { ok: false, error: { code: "BAD_REQUEST", message: "The request body broke off." } });
+      }
       if (body === null) {
         return json(413, { ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` } });
       }

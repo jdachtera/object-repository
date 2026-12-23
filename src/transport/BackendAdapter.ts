@@ -299,9 +299,11 @@ export class BackendAdapter implements TransportAdapter {
         }
         case "queryUuids": {
           const plan = this.planOf(request.params, canonicalQuery);
+          this.clamp(plan); // validates the paging
           // Only uuids: not held to `maxRows` (set-based writes and relation loads read them in bulk).
-          if (this.maxRows !== undefined) return ok(await this.backend.queryUuids(this.clampedUuids(plan), ctx));
-          return this.capped(await this.backend.queryUuids(this.clamp(plan), ctx));
+          const uuids = await this.backend.queryUuids(plan, ctx);
+          this.bounded(uuids);
+          return ok(uuids);
         }
         case "count": {
           const plan = this.planOf(request.params, canonicalQuery);
@@ -563,12 +565,6 @@ export class BackendAdapter implements TransportAdapter {
       }
     }
     throw new Error(`upsert on "${model}": the records kept changing under it.`);
-  }
-
-  /** A uuid query's window under `maxRows`: as asked, and well-formed. */
-  private clampedUuids(plan: QueryPlan): QueryPlan {
-    this.clamp(plan); // validates the paging
-    return plan;
   }
 
   /** A failed request's answer (see `safeError`), reporting an internal error to `onError`. */
