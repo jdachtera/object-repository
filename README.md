@@ -151,6 +151,9 @@ await sessions.removeWhere(lt("expiresAt", Date.now()));
 await users.patchWhere(eq("active", false), { archived: true });               // returns the count changed
 ```
 
+An op comes from its builder: an object that only has the shape of one, as a request's JSON may (`{ kind: "inc", by: 1000 }`),
+is refused, and `set(value)` stores any value as it is.
+
 `patch(…, { returning: true })` resolves the record's scalar fields just before and just after *this*
 write (detached snapshots), so of two concurrent `inc(1)`s each gets its own value. `orm.sequence(name,
 { start, step })` builds on it: `next()` and `reserve(n)` never hand out a number twice, across processes.

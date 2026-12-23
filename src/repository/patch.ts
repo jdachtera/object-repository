@@ -4,6 +4,16 @@ import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import type { ValueNode } from "../core/QueryPlan.ts";
 import { isValueExpr, parseValue, type ValueExpr, type ValueInput } from "../expressions/values.ts";
+import { ValidationError } from "../properties/schema.ts";
+
+/**
+ * What the builders below put on the ops they make, and no JSON can carry: a value from a request that has an op's shape
+ * (`{ kind: "inc", by: 1000 }`) is told by it from an op. (`Symbol.for`, for two copies of the library in one program.)
+ */
+const MADE = Symbol.for("object-repository.patchOp");
+
+/** Not enumerable: an op looks, compares and is written as JSON as it did without. */
+const made = (op: PatchOp): PatchOp => Object.defineProperty(op, MADE, { value: true });
 
 /** Field mutations for `Repository.patch` — a value (or value expression) is shorthand for `set`. */
 export type PatchSpec = Record<string, PatchOp | ValueInput>;
@@ -24,31 +34,39 @@ export type PatchSpecFor<T> = {
  */
 export const set = (value: ValueInput): PatchOp =>
   // A literal (a `Date` for a `date()` field included) is encoded by the field's property when the patch runs.
-  isValueExpr(value) ? { kind: "setExpr", value: value.serialize() } : { kind: "set", value: value as JsonValue };
+  made(isValueExpr(value) ? { kind: "setExpr", value: value.serialize() } : { kind: "set", value: value as JsonValue });
 /** Remove a field (Mongo `$unset` / SQL `json_remove`). */
-export const unset = (): PatchOp => ({ kind: "unset" });
+export const unset = (): PatchOp => made({ kind: "unset" });
 /** Atomically add to a numeric field. */
 /**
  * Atomically add to a numeric field: a number, a bigint (on a \`bigint()\` field), or an amount as text
  * (\`inc("0.20")\`, on a \`decimal()\` field — read at that field's scale).
  */
-export const inc = (by: number | bigint | string): PatchOp => ({ kind: "inc", by: typeof by === "bigint" ? bigintKey(by) : by });
+export const inc = (by: number | bigint | string): PatchOp => made({ kind: "inc", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Atomically multiply a numeric field. */
-export const mul = (by: number | bigint): PatchOp => ({ kind: "mul", by: typeof by === "bigint" ? bigintKey(by) : by });
+export const mul = (by: number | bigint): PatchOp => made({ kind: "mul", by: typeof by === "bigint" ? bigintKey(by) : by });
 /** Append values to an array field (Mongo `$push`). */
-export const push = (...values: JsonValue[]): PatchOp => ({ kind: "push", values });
+export const push = (...values: JsonValue[]): PatchOp => made({ kind: "push", values });
 /** Append values not already present (Mongo `$addToSet`). */
-export const addToSet = (...values: JsonValue[]): PatchOp => ({ kind: "addToSet", values });
+export const addToSet = (...values: JsonValue[]): PatchOp => made({ kind: "addToSet", values });
 /** Remove every element equal to any of `values` (Mongo `$pullAll`). */
-export const pull = (...values: JsonValue[]): PatchOp => ({ kind: "pull", values });
+export const pull = (...values: JsonValue[]): PatchOp => made({ kind: "pull", values });
 
-function isPatchOp(value: unknown): value is PatchOp {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as PatchOp).kind === "string" &&
-    ["set", "setExpr", "unset", "inc", "mul", "push", "addToSet", "pull"].includes((value as PatchOp).kind)
-  );
+/** The builder of each kind of op. */
+const BUILDERS: Record<PatchOp["kind"], string> = { set: "set", setExpr: "set", unset: "unset", inc: "inc", mul: "mul", push: "push", addToSet: "addToSet", pull: "pull" };
+
+/**
+ * Whether `value`, given for `field`, is an op a builder made. An object of an op's shape that none has made is refused:
+ * taken for the op, a request's JSON could add to a field or copy a hidden one into it; stored as it is, an op written by
+ * hand would be, without a word.
+ */
+function isPatchOp(field: string, value: unknown): value is PatchOp {
+  if (typeof value !== "object" || value === null) return false;
+  if ((value as { [MADE]?: unknown })[MADE] === true) return true;
+  const { kind } = value as { kind?: unknown };
+  if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(BUILDERS, kind)) return false;
+  const message = `an object with kind "${kind}" was given as a value: build the op with ${BUILDERS[kind as PatchOp["kind"]]}(), or write set(value) to store it as it is.`;
+  throw new ValidationError([{ message: `${field}: ${message}`, path: [field] }]);
 }
 
 /** Value equality for array ops — `===` for scalars, structural for objects/arrays. Also used for
@@ -68,6 +86,7 @@ function comparable(value: JsonValue | undefined): string | undefined {
 
 /**
  * Normalize a patch spec: bare value expressions become `setExpr`, other bare values become `set`.
+ * An object that only has the shape of an op is refused (`isPatchOp`).
  * Accepts the typed `PatchSpecFor<T>` too (whose optional fields admit `undefined`) — an `undefined`
  * value means "field omitted" and is skipped, so `{ name: maybe }` with `maybe === undefined` is a no-op.
  */
@@ -75,7 +94,9 @@ export function normalizePatch(spec: PatchSpec | PatchSpecFor<unknown>): Record<
   const ops: Record<string, PatchOp> = {};
   for (const [field, value] of Object.entries(spec)) {
     if (value === undefined) continue;
-    ops[field] = isPatchOp(value) ? value : set(value);
+    // As a step of the way it is the prototype of every object in the process, which a value would be written into.
+    if (field.split(".").includes("__proto__")) throw new ValidationError([{ message: `"${field}" can't be patched: "__proto__" names no field.`, path: [field] }]);
+    ops[field] = isPatchOp(field, value) ? value : set(value);
   }
   return ops;
 }

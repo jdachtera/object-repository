@@ -1385,10 +1385,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const root: JsonObject = typeof value === "object" && value !== null && !Array.isArray(value) ? copyStored(value) : {};
       let target = root;
       let source: JsonValue | undefined = before[head];
+      // Only what an object holds itself is walked into, nothing it inherits.
+      const own = (object: JsonObject, name: string) => (Object.prototype.hasOwnProperty.call(object, name) ? object[name] : undefined);
       for (const segment of path.slice(1, -1)) {
-        const next = target[segment];
+        const next = own(target, segment);
         target = target[segment] = typeof next === "object" && next !== null && !Array.isArray(next) ? next : {};
-        source = typeof source === "object" && source !== null && !Array.isArray(source) ? (source as JsonObject)[segment] : undefined;
+        source = typeof source === "object" && source !== null && !Array.isArray(source) ? own(source as JsonObject, segment) : undefined;
       }
       const last = path[path.length - 1]!;
       // The op sees the value at its path as it was, as `applyPatch` has every op see the record before.
