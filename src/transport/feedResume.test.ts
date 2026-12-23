@@ -245,6 +245,83 @@ describe("what a feed leaves behind", () => {
   }
   const user = (id: string): Context => ({ identity: { id } });
 
+  /** An adapter served over a WebSocket host, one raw client on it, and how many feeds the store has. */
+  async function socket(options: Partial<ConstructorParameters<typeof BackendAdapter>[0]> = {}) {
+    const store = new InMemoryBackend();
+    let feeds = 0;
+    const changes = store.changes.bind(store);
+    store.changes = (listener, ctx) => {
+      feeds++;
+      const stop = changes(listener, ctx);
+      return () => {
+        feeds--;
+        stop();
+      };
+    };
+    const adapter = new BackendAdapter({ backend: store, models: null, ...options });
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    attachWebSocketServer(wss, adapter, { context: () => ann });
+    await new Promise<void>((resolve) => wss.on("listening", resolve));
+    const client = new WsClient(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`);
+    const frames: Array<{ type: string; resumed?: boolean; id?: string; event?: ChangeEvent }> = [];
+    client.on("message", (data) => frames.push(JSON.parse(String(data)) as never));
+    await new Promise<void>((resolve) => client.on("open", () => resolve()));
+    const write = async (uuid: string) => {
+      store.save("Note", { uuid, owner: "ann" }, SYSTEM_CONTEXT);
+      await store.persist(SYSTEM_CONTEXT);
+      await pause(20);
+    };
+    const close = () => {
+      client.terminate();
+      adapter.close();
+      wss.close();
+    };
+    return { client, frames, write, close, feeds: () => feeds };
+  }
+
+  it("a connection has one feed, however often it asks to resume one nobody knows", async () => {
+    const { client, frames, write, close, feeds } = await socket();
+    try {
+      for (let i = 0; i < 50; i++) client.send(JSON.stringify({ type: "subscribe", resume: `x.${i}` }));
+      await pause(50);
+      expect(frames).toEqual(Array.from({ length: 50 }, () => ({ type: "subscribed", resumed: false })));
+      expect(feeds()).toBe(1);
+      await write("n1");
+      expect(frames.filter((frame) => frame.type === "event").map((frame) => frame.event!.uuid)).toEqual(["n1"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("a connection that names its own feed keeps it", async () => {
+    const { client, frames, write, close, feeds } = await socket();
+    try {
+      await pause(20);
+      await write("n1");
+      await write("n2");
+      // Nothing is sent again, however often it asks: it has had it all on this very connection.
+      for (let i = 0; i < 5; i++) client.send(JSON.stringify({ type: "subscribe", resume: frames[0]!.id }));
+      await pause(30);
+      expect(frames.slice(2)).toEqual(Array.from({ length: 5 }, () => ({ type: "subscribed", resumed: true })));
+      expect(feeds()).toBe(1);
+      await write("n3");
+      expect(frames.filter((frame) => frame.type === "event").map((frame) => frame.event!.uuid)).toEqual(["n1", "n2", "n3"]);
+    } finally {
+      close();
+    }
+  });
+
+  it("a subscriber the server refuses keeps none", async () => {
+    const { client, close, feeds } = await socket({ schema: { schemaVersion: 2, minSupportedSchemaVersion: 2 } });
+    try {
+      for (let i = 0; i < 20; i++) for (const schemaVersion of [2, 1]) client.send(JSON.stringify({ type: "subscribe", schema: { schemaVersion } }));
+      await pause(50);
+      expect(feeds()).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
   it("keeps a bounded number of dropped feeds for one caller, the last ones", () => {
     const { feeds, listeners, emit, feed } = counted();
     const eve = Array.from({ length: 200 }, () => feed(user("eve")));

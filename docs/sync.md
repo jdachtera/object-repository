@@ -212,7 +212,8 @@ A push through this adapter notifies on its own. When the changelog grows elsewh
 or Worker pushed to the same store), tell the adapter: `adapter.notify()`, or `adapter.notify(changes)`
 to tell only the subscribers allowed to see one of them. A `BackendSyncTarget` reports pushes made
 through the same instance by itself. On Cloudflare, see
-[durable-object-host.md](durable-object-host.md#serving-sync).
+[durable-object-host.md](durable-object-host.md#serving-sync). How much one client's connection may take of the
+host is bounded as for any adapter ([deployment.md](deployment.md#what-one-connection-may-take)).
 
 ## Guarantees & limits
 

@@ -50,6 +50,9 @@ export class Room {
 - Each socket has its own change-feed subscription, opened under that socket's context, so a
   `PolicyBackend` below the adapter filters the feed per socket. Subscriptions live in memory and
   are rebuilt from `state.getWebSockets()` when the host is constructed.
+- The context is the one resolved at the upgrade, for as long as the socket stays open, through any number
+  of hibernations. When a user loses access, close their sockets, so that `context` is asked again:
+  `for (const ws of state.getWebSockets()) if (ws.deserializeAttachment()?.ctx.identity?.id === userId) ws.close(4001, "Access changed.")`.
 
 ## The change feed only sees this object's writes
 
@@ -58,6 +61,14 @@ elsewhere, such as a Pages Function writing the same D1 database, never reaches 
 events to the object and call `publish(events)`. Published events bypass the backend, so a
 `PolicyBackend` cannot filter them. `options.visible(event, ctx)` is their only gate, and without
 it every socket receives every published event.
+
+## What one socket may take
+
+`maxConcurrentRequests` (32) of a socket's requests run at a time; the others wait. The runtime offers no way
+to leave a socket unread, so they wait in memory, and a client that sends more than 32 MiB ahead of its
+answers is closed with 1008. Nor does it tell how much of what it was sent a client has yet to read, so one
+that doesn't read is noticed only where the socket has a `bufferedAmount` (`maxFeedBacklogBytes`, 16 MiB).
+[deployment.md](deployment.md#what-one-connection-may-take) has the rest.
 
 ## Serving sync
 

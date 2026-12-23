@@ -7,9 +7,13 @@
 export const DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
 export interface DuplexLike {
-  write(chunk: string | Uint8Array): boolean;
+  write(chunk: string | Uint8Array, sent?: () => void): boolean;
   end?(cb?: () => void): void;
   destroy?(error?: Error): void;
+  pause?(): unknown;
+  resume?(): unknown;
+  /** What was written and not yet read at the other end, or by the system (every Node stream has it). */
+  readonly writableLength?: number;
   on(event: "data", listener: (chunk: Uint8Array | string) => void): unknown;
   on(event: "close", listener: () => void): unknown;
   on(event: "end", listener: () => void): unknown;

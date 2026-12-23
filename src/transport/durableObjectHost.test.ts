@@ -43,6 +43,8 @@ class FakeServerSocket implements HibernatableSocket {
   closedWith: { code?: number; reason?: string } | null = null;
   sent: string[] = [];
   failSends = false;
+  /** As a runtime that tells how much a client has yet to read. */
+  bufferedAmount?: number;
 
   constructor(readonly link: Link) {}
 
@@ -348,6 +350,106 @@ describe("DurableObjectSocketHost", () => {
     room.host.publish([{ model: "Note", uuid: "1", kind: "removed" }]);
     expect(events.map((e) => e.uuid)).toEqual(["1"]);
     expect(stranger.sent).toEqual([]);
+  });
+
+  /** A room whose user belongs to `tenant.of`, a socket of theirs, and what the server sends it. */
+  async function tenantRoom() {
+    const inner = new InMemoryBackend();
+    const secured = new PolicyBackend(inner, { read: (_model, ctx) => eq("tenant", String(ctx.scope?.tenant)) });
+    const tenant = { of: "a" };
+    const room = roomOver(secured, { context: () => ({ identity: { id: "u1" }, scope: { tenant: tenant.of } }) });
+    const dial = async () => {
+      await opened(connect(room, "u1"));
+      const socket = room.state.sockets.at(-1)!;
+      const frames = () => socket.sent.map((frame) => JSON.parse(frame) as { type: string; id?: string; resumed?: boolean; event?: ChangeEvent });
+      return { socket, frames, events: () => frames().flatMap((frame) => (frame.event ? [frame.event.uuid] : [])) };
+    };
+    return { inner, room, tenant, dial, feeds: () => (inner as unknown as { listeners: Set<unknown> }).listeners.size };
+  }
+  const subscribe = (resume?: string) => JSON.stringify({ type: "subscribe", resume });
+
+  it("does not resume the feed of a user who has moved to another tenant", async () => {
+    const { inner, room, tenant, dial } = await tenantRoom();
+    const first = await dial();
+    await write(inner, "Post", { uuid: "one", tenant: "a" });
+    const { id } = first.frames().at(-1)!;
+    room.host.webSocketClose(first.socket, 1006, "");
+    tenant.of = "b";
+    const second = await dial();
+    await room.host.webSocketMessage(second.socket, subscribe(id));
+    expect(second.frames().at(-1)).toEqual({ type: "subscribed", resumed: false });
+    await write(inner, "Post", { uuid: "theirs", tenant: "a" });
+    await write(inner, "Post", { uuid: "ours", tenant: "b" });
+    expect(second.events()).toEqual(["ours"]);
+
+    // Back in the first tenant, the feed that was dropped there goes on.
+    tenant.of = "a";
+    const third = await dial();
+    await room.host.webSocketMessage(third.socket, subscribe(id));
+    expect(third.frames().at(-1)).toEqual({ type: "subscribed", resumed: true });
+    expect(third.events()).toEqual(["theirs"]);
+  });
+
+  it("keeps one feed for a socket, however often it asks to resume one nobody knows, and none for a frame that waited until it was gone", async () => {
+    const { inner, room, dial, feeds } = await tenantRoom();
+    const { socket, events } = await dial();
+    for (let i = 0; i < 50; i++) await room.host.webSocketMessage(socket, subscribe(`x.${i}`));
+    expect(feeds()).toBe(1);
+    await write(inner, "Post", { uuid: "one", tenant: "a" });
+    expect(events()).toEqual(["one"]);
+
+    // Every place is taken, so the next frame waits; when its turn comes the socket is gone.
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const query = inner.query.bind(inner);
+    inner.query = (plan, ctx) => released.then(() => query(plan, ctx));
+    const frame = JSON.stringify({ type: "request", id: 1, op: { method: "query", params: { plan: { model: "Post", where: { type: "all" }, order: [], paging: { start: 0 } } } } });
+    const waiting = Array.from({ length: 40 }, () => room.host.webSocketMessage(socket, frame));
+    waiting.push(room.host.webSocketMessage(socket, subscribe("x.0")));
+    room.host.webSocketClose(socket, 1000, "");
+    release();
+    await Promise.all(waiting);
+    expect(feeds()).toBe(1); // the one it dropped, kept for it to come back
+    await write(inner, "Post", { uuid: "two", tenant: "a" });
+    expect(events()).toEqual(["one"]);
+  });
+
+  it("runs a bounded number of a socket's requests at a time, answers a thousand sent at once, and cuts one that sends without end", async () => {
+    let running = 0;
+    let peak = 0;
+    let hang = false;
+    const room = new FakeRoom({
+      handle: async () => {
+        peak = Math.max(peak, ++running);
+        await new Promise((resolve) => (hang ? undefined : setTimeout(resolve, 1)));
+        running--;
+        return { ok: true };
+      }
+    });
+    await opened(new WebSocketTransport("http://room.test/", { WebSocket: room.dialer() as never }));
+    const [socket] = room.state.sockets as [FakeServerSocket];
+    const request = (id: number, params?: string) => room.host.webSocketMessage(socket, JSON.stringify({ type: "request", id, op: { method: "query", params } }));
+    socket.sent.length = 0;
+    await Promise.all(Array.from({ length: 1_000 }, (_, id) => request(id)));
+    expect(socket.sent).toHaveLength(1_000);
+    expect(peak).toBe(32);
+
+    hang = true;
+    const body = "x".repeat(1_000_000);
+    for (let i = 0; i < 60; i++) void request(i, body); // 28 MB of it waits
+    expect(socket.closedWith).toBeNull();
+    for (let i = 0; i < 10; i++) void request(i, body);
+    expect(socket.closedWith?.code).toBe(1008);
+  });
+
+  it("ends the feed of a client that doesn't read, where the runtime tells", async () => {
+    const { inner, dial, room } = await tenantRoom();
+    const { socket, events } = await dial();
+    socket.bufferedAmount = 100_000_000;
+    for (let i = 0; i < 20; i++) await write(inner, "Post", { uuid: `p${i}`, tenant: "a", body: "x".repeat(1_000_000) });
+    expect(events()).toHaveLength(17); // 16 MiB, and the one that passed them
+    expect(socket.closedWith?.code).toBe(1008);
+    room.host.dispose();
   });
 
   it("stops feeding a socket once it closes, and completes the close with a legal code", async () => {

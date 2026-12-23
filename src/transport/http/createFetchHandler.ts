@@ -2,8 +2,9 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
+import { DEFAULT_FEED_BACKLOG, type FeedLimits } from "../connection.ts";
 
-export interface FetchHandlerOptions {
+export interface FetchHandlerOptions extends FeedLimits {
   /**
    * Build the request context (identity) from the request: the authentication seam (ARCHITECTURE.md §8).
    * A throw or rejection answers 401. Defaults to the system context.
@@ -79,7 +80,7 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
       }
       const refusal = adapter.admitSubscriber?.(schemaHeader(request)) ?? null;
       if (refusal) return json(409, { ok: false, error: refusal });
-      return new Response(changeStream(adapter.subscribe.bind(adapter), ctx, request), {
+      return new Response(changeStream(adapter.subscribe.bind(adapter), ctx, request, options.maxFeedBacklogBytes ?? DEFAULT_FEED_BACKLOG), {
         status: 200,
         headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" }
       });
@@ -92,12 +93,13 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
 /**
  * The SSE body: a comment frame so the client knows the stream is open, then one `data:` frame per
  * event. The subscription ends when the client goes (the response body is cancelled, or the request's
- * signal aborts, whichever the runtime reports).
+ * signal aborts, whichever the runtime reports), or when `backlog` bytes of it wait to be read.
  */
 function changeStream(
   subscribe: NonNullable<TransportAdapter["subscribe"]>,
   ctx: Context,
-  request: Request
+  request: Request,
+  backlog: number
 ): ReadableStream<Uint8Array> {
   // The stream holds the Request, not just its signal: in undici a Request's signal follows the
   // caller's through a weak reference, so a Request collected mid-stream stops reporting the abort.
@@ -110,6 +112,7 @@ function changeStream(
     held = null;
     end?.();
   };
+  const unread = { highWaterMark: backlog, size: (chunk: Uint8Array) => chunk.byteLength };
   return new ReadableStream<Uint8Array>({
     start(controller) {
       if (signal.aborted || !held) {
@@ -121,6 +124,10 @@ function changeStream(
       let open = false;
       const send = (frame: string) => {
         try {
+          if ((controller.desiredSize ?? 0) < 0) {
+            controller.error(new Error("The client doesn't read its change feed.")); // drops what waits
+            return stop();
+          }
           controller.enqueue(encoder.encode(frame));
         } catch {
           stop(); // the stream is already closed: the client is gone
@@ -153,7 +160,7 @@ function changeStream(
       );
     },
     cancel: stop
-  });
+  }, unread);
 }
 
 /** The body as text, or `null` once it passes `limit` bytes (read no further). */

@@ -116,6 +116,29 @@ larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
 `maxBodyBytes` bounds a request body.
 
+### What one connection may take
+
+A request is a few bytes, and its answer may be megabytes. So that a client that asks and doesn't read, or
+sends before it is let in, can't fill the server's memory:
+
+- `attachWebSocketServer`, `attachStreamServer` and `DurableObjectSocketHost` run up to
+  `maxConcurrentRequests` (32) of a connection's requests at a time, and start none while more than 1 MiB of
+  what it was sent is unread. The others wait their turn; none is refused, and while more than 1 MiB of them
+  waits, the socket isn't read. Raise it where commands of one client wait for each other (a long poll). A
+  paused socket doesn't answer a ping of your own either, so a client that has stopped reading looks dead to it.
+- A change feed whose client is more than `maxFeedBacklogBytes` (16 MiB) behind is ended with its
+  connection, on these and on `createRequestListener` and `createFetchHandler`. The client reconnects, and
+  resumes or reads again (a `StreamTransport` tells through `onClose`). A single write that emits more than
+  that to every client has the same effect: write large imports in batches.
+- Requests sent ahead on one HTTP/1.1 connection (pipelining, which browsers and `fetch` don't do) are
+  answered one after the other, and nothing can be asked for behind a change feed.
+- What a client sends while `context` is still looking it up waits, up to about 1 MiB; of a refused one
+  nothing is kept, and it is cut after a second if it doesn't close.
+
+What remains yours is the number of connections and what a single message may weigh before anyone is
+authenticated: give `ws` a `maxPayload` (its default is 100 MiB), `attachStreamServer` a `maxFrameBytes`
+(8 MiB), and limit connections in the proxy in front or with the server's `maxConnections`.
+
 ## Patches
 
 A client that has called `remote.handshake(orm.fingerprint(), ctx)` sends a `patch` or `patchWhere`

@@ -3,8 +3,10 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
+import { Connection, type FeedLimits } from "../connection.ts";
+import { inTurn } from "./inTurn.ts";
 
-export interface HttpServerOptions {
+export interface HttpServerOptions extends FeedLimits {
   /**
    * Build the request context (identity) from the HTTP request — this is the authentication seam
    * (ARCHITECTURE.md §8). Defaults to the system context.
@@ -31,7 +33,7 @@ export function createRequestListener(
   const changesPath = options.changesPath ?? "/changes";
   const maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
 
-  return (req, res) => {
+  return inTurn((req, res, stays) => {
     if (req.method === "POST" && req.url === rpcPath) {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -97,19 +99,24 @@ export function createRequestListener(
             const lastId = req.headers["last-event-id"];
             const frames: string[] = [];
             let open = false;
+            const connection = new Connection(
+              { write: (frame, sent) => void res.write(frame, sent), unsent: () => res.writableLength, end: () => void res.destroy() },
+              options
+            );
+            stays();
             const unsubscribe = subscribe(
               (event, id) => {
                 const frame = `${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`;
-                if (open) res.write(frame);
+                if (open) connection.event(frame);
                 else frames.push(frame); // a resume replays before `subscribe` returns
               },
               ctx,
               typeof lastId === "string" && lastId ? lastId : undefined
             );
             res.write(unsubscribe.resumed ? ":resumed\n\n" : ":ok\n\n");
-            for (const frame of frames) res.write(frame);
+            for (const frame of frames) connection.event(frame);
             open = true;
-            req.on("close", unsubscribe);
+            req.on("close", () => unsubscribe());
           },
           () => unauthorized(res)
         );
@@ -118,7 +125,7 @@ export function createRequestListener(
 
     res.writeHead(404);
     res.end();
-  };
+  });
 }
 
 /** The subscriber's schema advertisement, from its header; absent or unreadable counts as none. */
