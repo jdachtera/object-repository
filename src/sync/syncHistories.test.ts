@@ -141,6 +141,35 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
     for (const rows of await all([a, b, fresh])) expect(rows).toEqual([{ uuid: "n1", title: "A's title", body: "b0" }]);
   });
 
+  it("an edit that beats a removal brings back what others wrote before it, though the server has forgotten that", async () => {
+    if (mode === "based") return;
+    const { remote, target, devices } = await sharing(mode, ["A", "B", "D"]);
+    const [, b, d] = devices as [Replica, Replica, Replica];
+    let isOnline = false;
+    const push: SyncTarget["push"] = async (changes, c) => {
+      if (!isOnline) throw new Error("offline");
+      return remote.push(changes, c);
+    };
+    const breaking: SyncTarget = { handshake: (client, c) => remote.handshake!(client, c), pull: (cursor, c, how) => remote.pull(cursor, c, how), push };
+    const a = open(breaking, "A", mode, { local: devices[0]!.local });
+    await b.edit("n1", { body: "B's body" });
+    await b.sync();
+    await b.remove("n1");
+    await tick();
+    await a.edit("n1", { title: "A's title" });
+    await a.edit("n1", { tag: "A's tag" });
+    await b.sync();
+    await expect(a.sync()).rejects.toThrow("offline"); // after the pull, which brings B's body and the removal
+    await target.compact();
+    isOnline = true;
+    await settle([open(breaking, "A", mode, { local: a.local }), b, d]);
+    const fresh = open(remote, "C", mode);
+    await fresh.sync();
+    const rows = await all([a, b, d, fresh]);
+    expect(rows).toEqual(rows.map(() => rows[0]));
+    expect(rows[0]).toEqual([{ uuid: "n1", title: "A's title", tag: "A's tag", body: mode === "field" ? "B's body" : "b0" }]);
+  });
+
   it("queued edits of one record go as one, the latest", async () => {
     const { devices, target } = await sharing(mode, ["A", "B"]);
     const [a, b] = devices as [Replica, Replica];
