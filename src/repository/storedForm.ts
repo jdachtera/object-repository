@@ -72,6 +72,14 @@ export function isForeign(property: Scalar, stored: JsonValue): boolean {
 }
 
 /**
+ * What a save writes of the value that is read from `stored`: stored before the field was declared, an amount may stand there as a
+ * number, or a date as a text.
+ */
+export function asSaved(property: Scalar, stored: JsonValue): JsonValue {
+  return hasOwnForm(property) && !isForeign(property, stored) ? (property.encode(read(property, stored) as never) as JsonValue) : stored;
+}
+
+/**
  * The JSON type every stored value of the top-level field `path` has: the uuid, or a declared scalar of
  * a built-in type. `undefined` where it isn't fixed — an `array()`/`embedded()`/custom `scalar()`
  * field, a relation, a dotted path, an undeclared field.

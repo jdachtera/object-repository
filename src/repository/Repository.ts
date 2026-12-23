@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { checkTimezones, computedNumber, decodeGroupKey, decodeStored, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNoValue, foldNulComparand, foldSortValue, foldUnorderedComparand, isForeign, keyedComparand, keyType, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { asSaved, checkTimezones, computedNumber, decodeGroupKey, decodeStored, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNoValue, foldNulComparand, foldSortValue, foldUnorderedComparand, isForeign, keyedComparand, keyType, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { TextKeys } from "../expressions/textKeys.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
@@ -518,7 +518,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const stored = this.storedValue(was, name) ?? empty;
     if (property.kind === "scalar" && stored !== null && (instance[name] ?? null) === null && isForeign(property, stored)) return false;
     try {
-      return !this.sameStored(name, this.currentStoredValue(instance, name, property) ?? empty, stored);
+      const current = this.currentStoredValue(instance, name, property) ?? empty;
+      if (this.sameStored(name, current, stored)) return false;
+      return property.kind !== "scalar" || stored === null || !sameValue(current, asSaved(property, stored));
     } catch {
       return true; // not encodable: an edit in progress
     }

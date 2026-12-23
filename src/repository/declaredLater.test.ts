@@ -213,6 +213,32 @@ describe("a value that is none of its field's", () => {
   });
 });
 
+onEveryEngine(engines, "a field whose value was stored in another form is no edit: it goes with what is written since", async (backend) => {
+  await new RepositoryManager({ backend }).define({ name: "dlt_form", properties: { n: integer() } }).all().count();
+  const stored = { price: 1, count: "12", at: "2024-01-01T00:00:00.000Z" };
+  for (const uuid of ["cleared", "patched"]) backend.save("dlt_form", { uuid, n: 1, ...stored }, SYSTEM_CONTEXT);
+  await backend.persist(SYSTEM_CONTEXT);
+  const manager = async () => {
+    const orm = new RepositoryManager({ backend });
+    const forms = orm.define({ name: "dlt_form", properties: { n: integer(), price: decimal({ scale: 2 }), count: bigint(), at: date() } });
+    await orm.ready();
+    return forms;
+  };
+  const forms = await manager();
+  const held = await forms.all().sort("uuid").list();
+  const shown = () => held.map(({ price, count, at }) => [price ?? null, count === undefined ? null : Number(count), at?.getTime() ?? null]);
+  const seen: unknown[] = [shown()];
+  await forms.patch("cleared", { price: unset(), count: unset(), at: unset() });
+  await forms.patch("patched", { price: "5.00", count: 7n, at: new Date(5) });
+  seen.push(shown());
+  for (const form of held) forms.save(Object.assign(form, { n: 2 }));
+  await forms.persist();
+  seen.push((await (await manager()).all().sort("uuid").list()).map(({ n, price }) => [n, price ?? null]));
+  const was = ["1.00", 12, Date.parse(stored.at)];
+  expect(seen).toEqual([[was, was], [[null, null, null], ["5.00", 7, 5]], [[2, null], [2, "5.00"]]]);
+  return seen;
+});
+
 describe("a value of a field that is unique by now", () => {
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const stores = { SQLite: () => new SQLiteBackend(new DatabaseSync(":memory:")), D1: () => new D1Backend(new FakeD1(new DatabaseSync(":memory:"))) };
