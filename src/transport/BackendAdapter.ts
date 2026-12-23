@@ -30,6 +30,7 @@ import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
+import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
@@ -76,6 +77,12 @@ export interface BackendAdapterOptions {
    */
   maxRows?: number;
   /**
+   * How large the result of one read may be, in characters of its JSON, about (default 64 MiB): each row may hold
+   * a lot, and an aggregate may repeat a long text of the request in every one. A larger one is refused with
+   * `TOO_MANY_ROWS`, as is, before it writes anything, a patch that would answer with as much. `Infinity` lifts it.
+   */
+  maxResultBytes?: number;
+  /**
    * How many records a client's `nearest()` may read here, on a store without a vector search of its own,
    * before it fails with `ScanLimitError` (default, as in process: 20,000 full vectors, 200,000 compact
    * copies). A client's own `maxScan` doesn't apply: the search runs here, and only its hits are sent.
@@ -104,6 +111,7 @@ export interface BackendAdapterOptions {
 }
 
 const DEFAULT_MAX_ROWS = 10_000;
+const MIB = 1024 * 1024;
 
 /**
  * Server side of the transport boundary (ARCHITECTURE.md §10): wraps a real `Backend`, decodes a
@@ -122,6 +130,7 @@ export class BackendAdapter implements TransportAdapter {
   private readonly schema?: SchemaVersioning;
   /** Refuse a result over this many rows (undefined: no cap). */
   private readonly maxRows?: number;
+  private readonly maxResultBytes: number;
   private readonly maxScan?: number;
   /** The server's models, when writes are validated against them. */
   private readonly models?: ModelSource;
@@ -148,6 +157,8 @@ export class BackendAdapter implements TransportAdapter {
     const maxRows = options.maxRows ?? DEFAULT_MAX_ROWS;
     if (!(maxRows >= 1)) throw new Error("BackendAdapter: maxRows must be at least 1 (or Infinity).");
     this.maxRows = maxRows === Infinity ? undefined : Math.floor(maxRows);
+    this.maxResultBytes = options.maxResultBytes ?? DEFAULT_MAX_RESULT_BYTES;
+    if (!(this.maxResultBytes >= 1)) throw new Error("BackendAdapter: maxResultBytes must be at least 1 (or Infinity).");
     if (options.maxScan !== undefined && !(options.maxScan >= 1)) throw new Error("BackendAdapter: maxScan must be at least 1.");
     this.maxScan = options.maxScan;
     if (options.models === undefined) {
@@ -184,12 +195,21 @@ export class BackendAdapter implements TransportAdapter {
     return plan;
   }
 
-  /** Refuse a result over `maxRows`: a client must not take a cut-short result for the whole one. */
+  /** Refuse a result over `maxRows` or `maxResultBytes`: a client must not take a cut-short result for the whole one. */
   private capped<T>(rows: T[]): WireResponse {
     if (this.maxRows !== undefined && rows.length > this.maxRows) {
       return err("TOO_MANY_ROWS", `The result has more than ${this.maxRows} rows; page through it (limit / page()).`, { maxRows: this.maxRows });
     }
+    this.bounded(rows);
     return ok(rows);
+  }
+
+  /** Refuse to answer with more than `maxResultBytes`. */
+  private bounded(rows: readonly unknown[]): void {
+    const maxRows = this.maxResultBytes === Infinity ? rows.length : fitting(rows, this.maxResultBytes);
+    if (maxRows === rows.length) return;
+    const size = this.maxResultBytes >= MIB ? `${Math.round(this.maxResultBytes / MIB)} MiB` : `${this.maxResultBytes} bytes`;
+    throw new InvalidRequest(`The result is larger than ${size} (\`maxResultBytes\`); page through it (limit / page()).`, "TOO_MANY_ROWS", { maxRows });
   }
 
   /**
@@ -383,7 +403,7 @@ export class BackendAdapter implements TransportAdapter {
           return err("UNSUPPORTED_METHOD", `Adapter cannot handle "${request.method}"`);
       }
     } catch (error) {
-      if (error instanceof InvalidRequest) return err(error.code, error.message);
+      if (error instanceof InvalidRequest) return err(error.code, error.message, error.details);
       return this.failure("BACKEND_ERROR", error, request, ctx);
     }
   }
@@ -480,6 +500,7 @@ export class BackendAdapter implements TransportAdapter {
     const filter = parse(where);
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
+    this.bounded(rows.map((row) => [row, ops])); // the answer: each record, with what is set in it
     for (let attempt = 0; rows.length > 0; attempt++) {
       if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it.`);
       const moved: string[] = [];
@@ -672,7 +693,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 class InvalidRequest extends Error {
   constructor(
     message: string,
-    readonly code = "INVALID_REQUEST"
+    readonly code = "INVALID_REQUEST",
+    readonly details?: Record<string, unknown>
   ) {
     super(message);
   }

@@ -120,7 +120,8 @@ has, and one with an unknown type or operator, or a name that isn't text, is `IN
 `PolicyBackend` does the same for itself wherever one of its rules applies, so an application's own node type
 is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
-`page()` or `limit`. A read that says how many records it takes, in no order of its own (a `slice`,
+`page()` or `limit`. `maxResultBytes` (64 MiB unless set) does so for a result whose rows are large, and a page of
+a sync pull holds fewer changes where they are. A read that says how many records it takes, in no order of its own (a `slice`,
 records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
 `maxBodyBytes` bounds a request body, which is read before `context` runs, and `attachStreamServer`'s
 `maxFrameBytes` a frame. What a WebSocket client may send at once is for its server to say:

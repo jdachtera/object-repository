@@ -3,13 +3,14 @@ import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } 
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { TransportAdapter, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
-import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
+import type { SyncChange, SyncCursor, SyncPullOptions, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { hlcPhysicalTime } from "../sync/hlc.ts";
 import { byRecord, recordKey, standingChange } from "../sync/merge.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { errorResponse, type ModelSource } from "./BackendAdapter.ts";
+import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { validateWireRecord } from "./validateWrite.ts";
 import { isDerivedName } from "../repository/derived.ts";
 
@@ -44,7 +45,10 @@ export interface SyncTargetAdapterOptions {
    * have them).
    */
   policy?: AccessPolicy;
-  /** The most changes one pull returns (default 1,000); the client pulls again for the rest. */
+  /**
+   * The most changes one pull returns (default 1,000), and fewer where they are large (more than 64 MiB together);
+   * the client pulls again for the rest.
+   */
   maxChanges?: number;
   /** The most changes one push may carry (default 1,000). */
   maxPush?: number;
@@ -207,8 +211,13 @@ export class SyncTargetAdapter implements TransportAdapter {
           // At least 1: a target reads a limit of 0 as "no limit".
           const asked = typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : undefined;
           const cap = this.maxChanges === undefined ? asked : Math.min(asked ?? this.maxChanges, this.maxChanges);
-          const options = { ...(cap === undefined ? {} : { limit: cap }), ...(typeof holds === "string" ? { holds } : {}), ...(this.policy?.read ? { merged: true } : {}) };
-          const result = await this.target.pull(cursor ?? null, ctx, options);
+          const options: SyncPullOptions = { ...(cap === undefined ? {} : { limit: cap }), ...(typeof holds === "string" ? { holds } : {}), ...(this.policy?.read ? { merged: true } : {}) };
+          let result = await this.target.pull(cursor ?? null, ctx, options);
+          // Large changes: fewer at a time, and the client pulls the rest as it does after any page.
+          for (let most = result.changes.length; most > 1 && fitting(result.changes, DEFAULT_MAX_RESULT_BYTES) < result.changes.length; ) {
+            most = Math.floor(most / 2);
+            result = await this.target.pull(cursor ?? null, ctx, { ...options, limit: most });
+          }
           return { ok: true, result: this.scopePull(result, ctx) };
         }
         case "push": {
