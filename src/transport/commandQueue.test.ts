@@ -180,7 +180,8 @@ for (const [name, stack] of Object.entries(stacks)) {
   });
 }
 
-onEveryEngine(engines, "a removal that a refused command has made takes nothing with it, whoever writes with its manager next", async (store) => {
+const nobodys = "a removal that a refused command has made takes nothing with it, whoever writes with its manager next";
+onEveryEngine(engines, nobodys, async (store) => {
   const secured = new PolicyBackend(store, policy);
   const all = (backend: Backend) => {
     const { orm, accounts } = define(backend, system);
@@ -210,7 +211,8 @@ onEveryEngine(engines, "a removal that a refused command has made takes nothing 
   const adapter = new BackendAdapter({ backend: secured, models: server.orm, commands });
   const call = (name: string, input: string) => adapter.handle({ method: "command", params: { name, input } } as never, system);
   expect([(await call("close", "a1")).error?.code, (await call("order", "new")).ok]).toEqual(["IN_USE", true]);
-  const uuids = async (name: string) => (await store.queryUuids({ model: name, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).sort();
+  const every = (name: string) => ({ model: name, where: { type: "all" as const }, order: [], paging: { start: 0 } });
+  const uuids = async (name: string) => (await store.queryUuids(every(name), system)).sort();
   const left = [await uuids(model), await uuids("cmq_card")];
   expect(left).toEqual([["a1"], ["a1's", "new"]]);
   return left;
@@ -337,6 +339,7 @@ describe("what a refused command has saved", () => {
     const stored = async (name: string) =>
       (await store.queryUuids({ model: name, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).sort();
     expect(await Promise.all(told)).toEqual(["no 2, and stored", "b, and stored"]);
-    expect([await stored(model), await stored("cmq_line")]).toEqual([["a", "b"], ["a, for this alone", "b, and stored", "no 2, and stored"]]);
+    expect(await stored(model)).toEqual(["a", "b"]);
+    expect(await stored("cmq_line")).toEqual(["a, for this alone", "b, and stored", "no 2, and stored"]);
   });
 });

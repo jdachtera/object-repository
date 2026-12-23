@@ -123,7 +123,8 @@ function runEmbedSuite(name: string, makeBackend: () => Backend) {
     }
 
     for (const readThrough of [false, true]) {
-      it(`saves an edit of a child the application has made, though its parent was read again in between${readThrough ? ", read through" : ""}`, async () => {
+      const how = readThrough ? ", read through" : "";
+      it(`saves an edit of a child the application has made, though its parent was read again in between${how}`, async () => {
         const backend = makeBackend();
         const orm = new RepositoryManager({ backend, readThrough });
         const { orders, lineItems, addresses } = defineOrders(orm);
