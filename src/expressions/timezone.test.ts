@@ -16,7 +16,8 @@ const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof impor
 describe("a timezone there is none of", () => {
   it("is told from a name in another case and from an offset", () => {
     for (const known of [undefined, "", "UTC", "utc", "Europe/Berlin", "europe/berlin", "US/Pacific", "+05:30", "-0800", "+02"]) expect(() => checkTimezone(known)).not.toThrow();
-    for (const unknown of ["Mars/Olympus", "Berlin", "$zone", "+5:30", "+25:00", "2", "a".repeat(1_000_000)]) expect(() => checkTimezone(unknown)).toThrow(TypeError);
+    const unknowns = ["Mars/Olympus", "Berlin", "$zone", "+5:30", "+25:00", "2", "a".repeat(1_000_000)];
+    for (const unknown of unknowns) expect(() => checkTimezone(unknown)).toThrow(TypeError);
   });
 
   it("isn't for a runtime without timezones to tell: it leaves them to the store", async () => {

@@ -80,8 +80,18 @@ describe("validateMigrationNames", () => {
 
 describe("a journal somebody else has written to", () => {
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
-  const rawSql = { kind: "rawSql", dialect: "*", statement: `UPDATE "User" SET "role" = 'admin' WHERE uuid = 'eve'`, params: [] } as unknown as MigrationOp;
-  const fill = { kind: "fillIndex", model: "User", index: { name: "words", fields: [{ path: "role" }], text: true, portable: true }, phase: "expand" } as unknown as MigrationOp;
+  const rawSql = {
+    kind: "rawSql",
+    dialect: "*",
+    statement: `UPDATE "User" SET "role" = 'admin' WHERE uuid = 'eve'`,
+    params: []
+  } as unknown as MigrationOp;
+  const fill = {
+    kind: "fillIndex",
+    model: "User",
+    index: { name: "words", fields: [{ path: "role" }], text: true, portable: true },
+    phase: "expand"
+  } as unknown as MigrationOp;
 
   it.each([
     ["alone", [rawSql], 0],
@@ -98,10 +108,20 @@ describe("a journal somebody else has written to", () => {
     await (await start()).migrate([]);
     backend.save("User", { uuid: "eve", role: "user" }, SYSTEM_CONTEXT);
     await backend.persist(SYSTEM_CONTEXT);
-    const row: JournalRow = { name: "x", phase: "expand", status: "applied", version: 0, ops, opsHash: "h", cursor: encodeFills({ op, after: null }), appliedAt: 1 };
+    const row: JournalRow = {
+      name: "x",
+      phase: "expand",
+      status: "applied",
+      version: 0,
+      ops,
+      opsHash: "h",
+      cursor: encodeFills({ op, after: null }),
+      appliedAt: 1
+    };
     await new BackendJournal(backend, SYSTEM_CONTEXT).write(row);
     const orm = await start();
-    for (const applyContracts of [false, true]) await expect(orm.migrate([], { applyContracts })).rejects.toThrow(/\[JOURNAL_INCONSISTENT\] The journal says "x" has been applied, and that rawSql is still to be run/);
+    const refused = /\[JOURNAL_INCONSISTENT\] The journal says "x" has been applied, and that rawSql is still to be run/;
+    for (const applyContracts of [false, true]) await expect(orm.migrate([], { applyContracts })).rejects.toThrow(refused);
     const [eve] = await backend.query({ model: "User", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
     expect(eve).toEqual({ uuid: "eve", role: "user" });
   });

@@ -58,7 +58,9 @@ export function decimalUnits(value: unknown, precision: number, scale: number): 
   if (fraction.length > scale) return `Expected at most ${scale} decimal places, got ${JSON.stringify(text)}`;
   // Told by their number, before they are read: a million digits are half a second of work.
   const digits = whole!.replace(/^0+/, "");
-  if (digits.length > precision - scale) return `Expected at most ${precision} digits (${precision - scale} before the point), got ${JSON.stringify(text)}`;
+  if (digits.length > precision - scale) {
+    return `Expected at most ${precision} digits (${precision - scale} before the point), got ${JSON.stringify(text)}`;
+  }
   const units = BigInt(digits + fraction.padEnd(scale, "0"));
   return sign === "-" ? -units : units;
 }

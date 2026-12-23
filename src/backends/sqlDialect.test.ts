@@ -11,7 +11,8 @@ import { compileWhere, compileValue, compileAggregate, compileOrder, compileWind
 import { castTruncate, postgresDialect as PG, mysqlDialect as MY, physicalIndexName } from "./sql/dialect.js";
 import { sqliteDialect as SQLITE } from "./sql/sqliteDialect.js";
 import { lowerToSql } from "./sql/lower.js";
-import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith, field, mod, mul, cond, cmp } from "../expressions/index.js";
+import { eq, gt, inList, notInList, between, and, or, not, exists, size, startsWith } from "../expressions/index.js";
+import { field, mod, mul, cond, cmp } from "../expressions/index.js";
 import type { AggregatePlan, ExpressionNode, ValueNode } from "../core/QueryPlan.js";
 
 const w = (expr: { serialize: () => import("../core/QueryPlan.js").ExpressionNode }, d: typeof PG | typeof MY) =>

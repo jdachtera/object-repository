@@ -28,7 +28,10 @@ const within = <T>(limit: number, run: () => T): T => {
 
 describe("long texts that begin alike", () => {
   it("are grouped by, as one of several keys too", () => {
-    const groups = (groupBy: ValueNode[]) => within(3_000, () => reduceAggregatePlan({ ...all, groupBy, aggregates: [{ name: "n", op: "count" }] }, records));
+    const groups = (groupBy: ValueNode[]) => within(
+      3_000,
+      () => reduceAggregatePlan({ ...all, groupBy, aggregates: [{ name: "n", op: "count" }] }, records)
+    );
     expect(groups([long])).toHaveLength(1_500);
     const pairs = groups([beginning, { type: "field", path: "half" }]);
     expect(pairs).toHaveLength(750);
@@ -36,12 +39,18 @@ describe("long texts that begin alike", () => {
   });
 
   it("are counted, collected in order, partitioned by and sorted by", () => {
-    const [row] = within(3_000, () => reduceAggregatePlan({ ...all, groupBy: [], aggregates: [{ name: "n", op: "countDistinct", value: long }, { name: "all", op: "collect", value: long }] }, records));
+    const [row] = within(3_000, () => reduceAggregatePlan(
+      { ...all, groupBy: [], aggregates: [{ name: "n", op: "countDistinct", value: long }, { name: "all", op: "collect", value: long }] },
+      records
+    ));
     expect(row!.values.n).toBe(1_500);
     expect((row!.values.all as string[]).map((text) => text.slice(-6))).toEqual(records.map((record) => record.uuid));
-    const windows = within(3_000, () => computeWindow({ ...all, partitionBy: [long], order: [], functions: [{ name: "r", kind: "rowNumber" }] }, records));
+    const numbered = { ...all, partitionBy: [long], order: [], functions: [{ name: "r", kind: "rowNumber" as const }] };
+    const windows = within(3_000, () => computeWindow(numbered, records));
     expect(windows.every((record) => record.r === 1)).toBe(true);
-    const sorted = within(3_000, () => [...records].reverse().sort(orderComparator([{ property: "", descending: false, expr: long }], (a, b) => compareText(a as string, b as string))));
+    const sorted = within(3_000, () => [...records].reverse().sort(
+      orderComparator([{ property: "", descending: false, expr: long }], (a, b) => compareText(a as string, b as string))
+    ));
     expect(sorted).toEqual(records);
   });
 
@@ -64,7 +73,8 @@ describe("long texts that begin alike", () => {
 
   it("have a key of their own each, and one for equal ones", () => {
     const keys = new TextKeys();
-    const texts = ["a", "x".repeat(10_000), "x".repeat(10_001), "x".repeat(20_000), `${"x".repeat(20_000)}y`, "text:0:0", "#", `"a"`, "null"];
+    const x = (count: number) => "x".repeat(count);
+    const texts = ["a", x(10_000), x(10_001), x(20_000), `${x(20_000)}y`, "text:0:0", "#", `"a"`, "null"];
     const values = [...texts, null, 1, ["x".repeat(20_000)], { a: "x".repeat(20_000) }, JSON.stringify(["x".repeat(20_000)])];
     expect(new Set(values.map((value) => keys.of(value))).size).toBe(values.length);
     expect(values.map((value) => keys.of(value))).toEqual(values.map((value) => keys.of(structuredClone(value))));
@@ -74,6 +84,9 @@ describe("long texts that begin alike", () => {
 it("a patch adds to a long array, and takes from it, without comparing each value with each", () => {
   const values = Array.from({ length: 20_000 }, (_, i) => `v${i}`);
   const record: JsonObject = { list: values.slice(0, 10_000), other: values };
-  within(1_500, () => applyPatch(record, { list: addToSet(...values.slice(5_000), "v1", { a: 1 }, { a: 1 }, null), other: pull(...values.slice(1), { a: 1 }) }));
+  within(1_500, () => applyPatch(
+    record,
+    { list: addToSet(...values.slice(5_000), "v1", { a: 1 }, { a: 1 }, null), other: pull(...values.slice(1), { a: 1 }) }
+  ));
   expect(record).toEqual({ list: [...values, { a: 1 }, null], other: ["v0"] });
 });

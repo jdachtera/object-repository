@@ -3301,14 +3301,16 @@ function compareValues(
   const sides = [left.compile(values), right.compile(values)];
   if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? sides.map(orNull) : sides };
   return named(sides, (l, r) => {
-    const present: MongoExpr[] = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])].map((value) => ({ $gt: [value, null] }));
+    const nullable = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])];
+    const present: MongoExpr[] = nullable.map((value) => ({ $gt: [value, null] }));
     present.push(...sameKind(natives, [left, l], [right, r]));
     const compared = { [MONGO_CMP[op]]: [l, r] };
     const ordered = present.length ? { $and: [...present, compared] } : compared;
     if (op === "<" || op === ">" || !bothNullable) return ordered;
     // Two arrays or objects have no order, equal ones included: where both may be one, only null is as good as itself.
     const composite = [left, right].every((side) => [undefined, "mixed"].includes(natives.kind(nodeOf(side), "null")));
-    return { $or: [composite ? { $and: [l, r].map((value) => ({ $eq: [orNull(value), null] })) } : { $eq: [orNull(l), orNull(r)] }, ordered] };
+    const none = composite ? { $and: [l, r].map((value) => ({ $eq: [orNull(value), null] })) } : { $eq: [orNull(l), orNull(r)] };
+    return { $or: [none, ordered] };
   });
 }
 
@@ -3561,7 +3563,9 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
   };
   /** An operand that is computed with. A bigint() or decimal() field compiles to its stored key, for a comparison. */
   const computed = (operand: ValueExpr): MongoExpr => {
-    if (givesKey(nodeOf(operand), natives)) throw new NotPushable("Text computed from a bigint() or decimal() field is computed in memory.");
+    if (givesKey(nodeOf(operand), natives)) {
+      throw new NotPushable("Text computed from a bigint() or decimal() field is computed in memory.");
+    }
     return operand.compile(values);
   };
   const keyed = (node: ValueNode): node is Extract<ValueNode, { type: "field" }> => node.type === "field" && givesKey(node, natives);
@@ -3672,7 +3676,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
           const count = args[1] === undefined ? { $max: [{ $subtract: [{ $strLenCP: text }, start] }, 0] } : Number(args[1]);
           return { $cond: [isString, { $substrCP: [text, start, count] }, null] };
         }
-        if (name === "replaceAll") return { $cond: [isString, { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } }, null] };
+        if (name === "replaceAll") {
+          const replaced = { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } };
+          return { $cond: [isString, replaced, null] };
+        }
         if (name === "lower" || name === "upper") {
           // `$toLower`/`$toUpper` fold ASCII letters only, as the reference does; anything but text is null.
           return { $cond: [isString, { [name === "lower" ? "$toLower" : "$toUpper"]: text }, null] };
@@ -3682,7 +3689,10 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
         const number = {
           $switch: {
             branches: [
-              { case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] }, then: { $convert: { input: value, to: "double", onError: null } } },
+              {
+                case: { $in: [{ $type: value }, ["double", "int", "long", "decimal"]] },
+                then: { $convert: { input: value, to: "double", onError: null } }
+              },
               // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
               {
                 case: { $and: [isString, { $regexMatch: { input: text, regex: NUMERIC_TEXT_SOURCE } }] },

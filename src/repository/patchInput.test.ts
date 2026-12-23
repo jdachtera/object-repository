@@ -25,10 +25,15 @@ const stores: Array<[string, () => Backend]> = [
 
 async function users(backend: Backend) {
   const orm = new RepositoryManager({ backend });
-  const repo = orm.define({ name: "User", properties: { name: text({ required: true }), credits: integer(), passwordHash: text(), prefs: embedded<Record<string, unknown>>() } });
+  const repo = orm.define({
+    name: "User",
+    properties: { name: text({ required: true }), credits: integer(), passwordHash: text(), prefs: embedded<Record<string, unknown>>() }
+  });
   await orm.ready();
   await repo.create({ uuid: "ann", name: "Ann", credits: 1, passwordHash: "hash-of-ann", prefs: { theme: "dark" } } as never);
-  const stored = async () => (await backend.query({ model: "User", where: all().serialize(), order: [], paging: { start: 0 } }, { identity: null }))[0]!;
+  const stored = async () => (
+    await backend.query({ model: "User", where: all().serialize(), order: [], paging: { start: 0 } }, { identity: null })
+  )[0]!;
   return { repo, stored };
 }
 
@@ -54,7 +59,9 @@ describe.each(stores)("a patch's value from a request, on %s", (_name, open) => 
         await expect(repo.patchWhere(all(), { [name]: fromRequest(value) })).rejects.toBeInstanceOf(ValidationError);
       }
     }
-    await expect(repo.patch("ann", { name: fromRequest(shapes.set) })).rejects.toThrow('name: an object with kind "setExpr" was given as a value');
+    await expect(
+      repo.patch("ann", { name: fromRequest(shapes.set) })
+    ).rejects.toThrow('name: an object with kind "setExpr" was given as a value');
     expect(await stored()).toEqual(before);
   });
 
@@ -87,7 +94,8 @@ describe.each(stores)("a patch's key from a request, on %s", (_name, open) => {
   it("doesn't reach what every object of the process inherits", async () => {
     const { repo, stored } = await users(open());
     const before = await stored();
-    for (const key of ["prefs.__proto__.isAdmin", "prefs.a.__proto__.isAdmin", "prefs.__proto__", "__proto__.isAdmin", "name.__proto__.isAdmin"]) {
+    const keys = ["prefs.__proto__.isAdmin", "prefs.a.__proto__.isAdmin", "prefs.__proto__", "__proto__.isAdmin", "name.__proto__.isAdmin"];
+    for (const key of keys) {
       const spec = { [key]: true } as never;
       await expect(repo.patch("ann", spec), key).rejects.toThrow(`"${key}" can't be patched: "__proto__" names no field.`);
       await expect(repo.patchWhere(all(), spec), key).rejects.toBeInstanceOf(ValidationError);
@@ -104,7 +112,9 @@ describe.each(stores)("a patch's key from a request, on %s", (_name, open) => {
     const { repo, stored } = await users(open());
     await repo.patch("ann", { "prefs.constructor.prototype.x": 1, "prefs.toString.y": 2, "prefs.valueOf": 3, "prefs.a.b": 4 } as never);
     const prefs = (await stored()).prefs as Record<string, unknown>;
-    expect(Object.entries(prefs)).toEqual([["theme", "dark"], ["constructor", { prototype: { x: 1 } }], ["toString", { y: 2 }], ["valueOf", 3], ["a", { b: 4 }]]);
+    expect(Object.entries(prefs)).toEqual(
+      [["theme", "dark"], ["constructor", { prototype: { x: 1 } }], ["toString", { y: 2 }], ["valueOf", 3], ["a", { b: 4 }]]
+    );
     expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
 });

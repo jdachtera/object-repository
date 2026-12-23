@@ -160,7 +160,9 @@ export function valueReader(node: ValueNode): (record: JsonObject) => JsonValue 
   let made = 0;
   return (record) => {
     const value = expr.evaluate(record);
-    if (typeof value === "string" && (made += value.length) > MAX_TEXTS) throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    if (typeof value === "string" && (made += value.length) > MAX_TEXTS) {
+      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    }
     return value;
   };
 }

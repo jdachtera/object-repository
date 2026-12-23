@@ -111,8 +111,8 @@ export const sqliteDialect: SqlDialect = {
   stringFn: (fn, operand, args) => {
     if (fn === "md5") return null; // no md5 in SQLite: computed in memory
     if (fn === "length") return { sql: `length(${operand})`, params: [] };
-    if (fn === "substr") return { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] };
-    return { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
+    if (fn === "replaceAll") return { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
+    return { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] };
   },
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).
   likeMatch: (column) => `${column} LIKE ?`,

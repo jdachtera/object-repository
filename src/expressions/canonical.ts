@@ -167,7 +167,10 @@ const MAX_GROWTH = 100;
  */
 export function canonicalValue(node: unknown, names: Names = []): ValueNode {
   const value = valueNode(node, names);
-  if (textGrowth(value) > MAX_GROWTH) throw new MalformedNode(`A value expression can't make a text more than ${MAX_GROWTH} times as long as what it is made of: join or replace less.`);
+  if (textGrowth(value) > MAX_GROWTH) {
+    const most = `${MAX_GROWTH} times as long as what it is made of`;
+    throw new MalformedNode(`A value expression can't make a text more than ${most}: join or replace less.`);
+  }
   return value;
 }
 
@@ -200,7 +203,12 @@ function valueNode(node: unknown, names: Names): ValueNode {
     case "vcompare":
       return { type, op: comparator(source.op), left: valueNode(source.left, names), right: valueNode(source.right, names) };
     case "cond":
-      return { type, test: valueNode(source.test, names), then: valueNode(source.then, names), otherwise: valueNode(source.otherwise, names) };
+      return {
+        type,
+        test: valueNode(source.test, names),
+        then: valueNode(source.then, names),
+        otherwise: valueNode(source.otherwise, names)
+      };
     case "switch":
       return {
         type,

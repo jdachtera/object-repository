@@ -345,8 +345,8 @@ async function evaluateAs(
       code: "JOURNAL_INCONSISTENT",
       migration: name,
       message:
-        `The journal says "${name}" has been applied, and that ${strange.kind} is still to be run for it. The library leaves only the filling of indexes for later, ` +
-        "so it didn't write that: find out who changed the table of the journal, and clear the row's cursor."
+        `The journal says "${name}" has been applied, and that ${strange.kind} is still to be run for it. The library leaves only ` +
+        "the filling of indexes for later, so it didn't write that: find out who changed the journal, and clear the row's cursor."
     });
   }
   // Of a table this application doesn't define nothing can be filled: left to a build that does.

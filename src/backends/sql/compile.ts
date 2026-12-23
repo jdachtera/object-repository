@@ -29,7 +29,8 @@ import { hasNode, holdsData } from "../../expressions/names.ts";
 import { textGrowth } from "../../expressions/textGrowth.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { applied, arithFragment, double, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand, valueKind } from "./valueSql.ts";
+import { applied, arithFragment, coalesceFragment, compareFragment, concatFragment, double, negFragment, truncated } from "./valueSql.ts";
+import { nullability, numericOperand, valueKind } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -575,7 +576,8 @@ function allowance(node: ValueNode): number {
   return size;
 }
 
-const sizeOf = ({ sql, params }: SqlFrag): number => params.reduce<number>((size, param) => size + (typeof param === "string" ? param.length : 1), sql.length);
+const sizeOf = ({ sql, params }: SqlFrag): number =>
+  params.reduce<number>((size, param) => size + (typeof param === "string" ? param.length : 1), sql.length);
 
 /** The operands compiled, or `null` where one can't be, or they are too large together (`allowed`). */
 function compileAll(nodes: readonly ValueNode[], compile: (node: ValueNode) => SqlFrag | null): SqlFrag[] | null {
@@ -677,7 +679,9 @@ function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<strin
       if (!operand) return null;
       const { fn } = node;
       // A text column can still hold another type on SQLite, whose `length(5)` is 1 and `lower(5)` '5'.
-      if (d.name === "sqlite" && node.operand.type === "field" && textOperand(node.operand, columns)) operand = { sql: `CASE typeof(${operand.sql}) WHEN 'text' THEN ${operand.sql} END`, params: [] };
+      if (d.name === "sqlite" && node.operand.type === "field" && textOperand(node.operand, columns)) {
+        operand = { sql: `CASE typeof(${operand.sql}) WHEN 'text' THEN ${operand.sql} END`, params: [] };
+      }
       if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
         return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
@@ -726,8 +730,10 @@ function textValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string,
 
 /** Whether a value expression is a 64-bit integer (or null) on every row, to the engine as well. */
 function isWhole(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
-  if (node.type === "arith") return "%&|^".includes(node.op) && (node.op !== "%" || node.operands.every((operand) => isWhole(operand, columns)));
-  return (node.type === "fn" && node.fn === "length") || (node.type === "lit" && node.value === null) || numericKind(node, columns) === "integer";
+  if (node.type === "arith" && node.op === "%") return node.operands.every((operand) => isWhole(operand, columns));
+  if (node.type === "arith") return "&|^".includes(node.op);
+  if ((node.type === "fn" && node.fn === "length") || (node.type === "lit" && node.value === null)) return true;
+  return numericKind(node, columns) === "integer";
 }
 
 /** Whether the text `node` gives comes from a text column, whose collation it is then compared by. */

@@ -262,7 +262,11 @@ describe("parsing", () => {
 
   it("takes no longer for a hostile text than for another of its length", () => {
     const start = performance.now();
-    for (const text of [`a${"!".repeat(200_000)}b`, "<".repeat(200_000), `<a${" ".repeat(200_000)}`, `"${"- ".repeat(100_000)}`, "&a".repeat(100_000), `${"<_>".repeat(60_000)}a`, `${"&_;".repeat(60_000)}a`, `a${"\u0301\u0327".repeat(50_000)}`]) {
+    const texts = [
+      `a${"!".repeat(200_000)}b`, "<".repeat(200_000), `<a${" ".repeat(200_000)}`, `"${"- ".repeat(100_000)}`, "&a".repeat(100_000),
+      `${"<_>".repeat(60_000)}a`, `${"&_;".repeat(60_000)}a`, `a${"\u0301\u0327".repeat(50_000)}`
+    ];
+    for (const text of texts) {
       parseTextQuery(text, { match: "any" });
       postgresDialect.fullText!.parsed!.value(askedTerms(text).include, [], true);
     }

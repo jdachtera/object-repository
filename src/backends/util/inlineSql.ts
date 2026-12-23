@@ -19,7 +19,8 @@ export function placeholders(sql: string): number[] {
 export function checkPaired(sql: string, params: readonly unknown[]): void {
   const { length } = placeholders(sql);
   if (length === params.length) return;
-  const count = length > params.length ? `more placeholders than its ${params.length} value(s)` : `${length} placeholder(s) for ${params.length} value(s)`;
+  const more = length > params.length;
+  const count = more ? `more placeholders than its ${params.length} value(s)` : `${length} placeholder(s) for ${params.length} value(s)`;
   throw new Error(`SQL has ${count}: ${sql.slice(0, 2000)}`);
 }
 

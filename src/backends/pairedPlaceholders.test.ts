@@ -14,10 +14,12 @@ import type { ValueNode } from "../core/QueryPlan.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
-const columns = new Map(Object.entries({ t: "text", n: "integer", f: "float", b: "boolean", d: "date", j: "scalar", xs: "array", e: "embedded" }));
+const columns = new Map(
+  Object.entries({ t: "text", n: "integer", f: "float", b: "boolean", d: "date", j: "scalar", xs: "array", e: "embedded" })
+);
 
 describe("compiled statements", () => {
-  it.each([mysqlDialect, postgresDialect, sqliteDialect])("$name: a fragment has as many placeholders as values, whatever it is made of", (dialect) => {
+  it.each([mysqlDialect, postgresDialect, sqliteDialect])("$name: a fragment has as many placeholders as values", (dialect) => {
     const random = seededRandom(7);
     const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
     const leaves: ValueNode[] = [
@@ -51,11 +53,20 @@ describe("compiled statements", () => {
     for (let i = 0; i < 5_000; i++) {
       const [a, b] = [value(3), value(2)];
       const order = [{ property: "", descending: random() < 0.5, nulls: pick(["first", "last"] as const), expr: a }];
-      paired(compileWhere({ type: "and", expressions: [{ type: "expr", comparator: pick(["=", "!=", "<="] as const), left: a, right: b }, eq("t", "T").serialize()] }, dialect, columns));
+      paired(compileWhere({
+        type: "and",
+        expressions: [{ type: "expr", comparator: pick(["=", "!=", "<="] as const), left: a, right: b }, eq("t", "T").serialize()]
+      }, dialect, columns));
       paired(compileOrder(order, dialect, columns));
-      const aggregate = compileAggregate({ model: "m", where: { type: "all" }, groupBy: [a], aggregates: [{ name: "n", op: pick(["sum", "avg", "countDistinct"] as const), value: b }] }, dialect, columns);
+      const aggregate = compileAggregate({ model: "m", where: { type: "all" }, groupBy: [a], aggregates: [
+        { name: "n", op: pick(["sum", "avg", "countDistinct"] as const), value: b }
+      ] }, dialect, columns);
       paired(aggregate && { sql: aggregate.columns + aggregate.groupBy, params: [...aggregate.params, ...aggregate.groupParams] });
-      const ranked = compileWindow({ model: "m", where: { type: "all" }, partitionBy: [b], order, functions: [{ name: "r", kind: "rank" }] }, dialect, columns);
+      const ranked = compileWindow(
+        { model: "m", where: { type: "all" }, partitionBy: [b], order, functions: [{ name: "r", kind: "rank" }] },
+        dialect,
+        columns
+      );
       paired(ranked && { sql: ranked.columns, params: ranked.params });
     }
     expect(compiled).toBeGreaterThan(2_000);
@@ -64,11 +75,19 @@ describe("compiled statements", () => {
   it("one with more values than places isn't sent", async () => {
     const sent: string[] = [];
     const exec = { run: async (sql: string) => (sent.push(sql), []) };
-    const dialect = { ...mysqlDialect, stringFn: undefined, caseFold: (operand: string) => `REPLACE(${operand}, ?, ?)`, likeMatch: (column: string) => `${column} LIKE ? OR ?` };
+    const dialect = {
+      ...mysqlDialect,
+      stringFn: undefined,
+      caseFold: (operand: string) => `REPLACE(${operand}, ?, ?)`,
+      likeMatch: (column: string) => `${column} LIKE ? OR ?`
+    };
     const backend = new SqlBackend(dialect, exec);
     await backend.registerModel("m", [], [{ name: "t", type: "text" }]);
     sent.length = 0;
-    const where = { type: "and" as const, expressions: [{ type: "textmatch" as const, property: "t", value: "x", mode: "prefix" as const, caseInsensitive: false }, eq("t", "T").serialize()] };
+    const where = { type: "and" as const, expressions: [
+      { type: "textmatch" as const, property: "t", value: "x", mode: "prefix" as const, caseInsensitive: false },
+      eq("t", "T").serialize()
+    ] };
     await expect(backend.query({ model: "m", where, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT)).rejects.toThrow(/placeholders/);
     await expect(backend.count({ model: "m", where, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT)).rejects.toThrow(/placeholders/);
     expect(sent).toEqual([]);

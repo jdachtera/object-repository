@@ -1560,7 +1560,9 @@ export class SqlBackend
     const rows = await exact();
     if (rows[0]?.__outside !== true) return scored(rows);
     // Some stored vectors are outside it: those are scored here, and only the others in the database.
-    const outside = await this.exec.run(...statement(dialect, `SELECT * ${matching} AND NOT ${inRange(norm)}${dialect.paging(MAX_OUTSIDE + 1, 0)}`, where.params));
+    const outside = await this.exec.run(
+      ...statement(dialect, `SELECT * ${matching} AND NOT ${inRange(norm)}${dialect.paging(MAX_OUTSIDE + 1, 0)}`, where.params)
+    );
     return outside.length > MAX_OUTSIDE ? null : scored([...outside, ...(await exact(` AND ${inRange(norm)}`))]);
   }
 
@@ -1944,7 +1946,9 @@ export class SqlBackend
     const narrowed = superset && compileWhere(superset, dialect, cols);
     const columns = this.selected({ model, project: cols && needed });
     const rows = narrowed
-      ? await this.exec.run(...statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params))
+      ? await this.exec.run(
+        ...statement(dialect, `SELECT ${columns} FROM ${this.dialect.ref(model)} WHERE ${narrowed.sql}`, narrowed.params)
+      )
       : await this.exec.run(`SELECT ${columns} FROM ${this.dialect.ref(model)}`, []);
     this.scanned({ model, where, narrowed: !!narrowed, rows: rows.length });
     return rows.map((r) => this.decodeRow(model, r));
@@ -2230,7 +2234,9 @@ export class SqlBackend
         if (filter && !exec.batchOnly && uuids.length * 2 + filter.params.length <= this.maxParams) {
           const { sql, params } = this.meeting(group, uuids);
           const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${sql} ORDER BY ${key}`;
-          const rows = await exec.run(...statement(this.dialect, this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`, params));
+          const rows = await exec.run(
+            ...statement(this.dialect, this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`, params)
+          );
           const met = new Set(rows.map((row) => String(row.uuid)));
           for (const change of chunk) settle(change, met.has(uuidOf(change)) || unmetRemoval(change));
           continue;
@@ -2436,7 +2442,9 @@ export class SqlBackend
     if (!where || assignments.length === 0) return null;
     const sql = `UPDATE ${this.dialect.ref(model)} SET ${assignments.map((a) => a.sql).join(", ")} WHERE ${where.sql} RETURNING *`;
     try {
-      const rows = await this.exec.run(...statement(this.dialect, sql, [...assignments.flatMap((a) => a.params), ...where.params] as JsonValue[]));
+      const rows = await this.exec.run(
+        ...statement(this.dialect, sql, [...assignments.flatMap((a) => a.params), ...where.params] as JsonValue[])
+      );
       return rows.map((row) => this.decodeRow(model, row));
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
@@ -2468,7 +2476,9 @@ export class SqlBackend
           `WHERE ${this.dialect.column("uuid")} = ? AND ${changed.map((i) => `${this.dialect.column(columns[i]!)} IS ?`).join(" AND ")} RETURNING *`;
         let rows: Record<string, unknown>[];
         try {
-          rows = await this.exec.run(...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[]));
+          rows = await this.exec.run(
+            ...statement(this.dialect, sql, [...changed.map((i) => next[i]), uuid, ...changed.map((i) => old[i])] as JsonValue[])
+          );
         } catch (error) {
           throw this.uniqueViolation(error) ?? error;
         }

@@ -31,7 +31,9 @@ export function textGrowth(node: ValueNode): number {
   const either = (texts: Held[], join: (a: number, b: number) => number = Math.max): Held => {
     const all: Held = new Map();
     // What is spelled out is as long as the expression is: joined, it is no longer.
-    for (const held of texts) for (const [source, count] of held) all.set(source, (source === "" ? Math.max : join)(all.get(source) ?? 0, count));
+    for (const [source, count] of texts.flatMap((held) => [...held])) {
+      all.set(source, (source === "" ? Math.max : join)(all.get(source) ?? 0, count));
+    }
     return all;
   };
   const textOf = (value: ValueNode): Held => {
@@ -51,7 +53,9 @@ export function textGrowth(node: ValueNode): number {
       case "fn": {
         const steps: Array<[find: string, by: string]> = [];
         let operand: ValueNode = value;
-        for (; operand.type === "fn" && operand.fn === "replaceAll"; operand = operand.operand) steps.unshift(operand.args as [string, string]);
+        for (; operand.type === "fn" && operand.fn === "replaceAll"; operand = operand.operand) {
+          steps.unshift(operand.args as [string, string]);
+        }
         if (steps.length) return times(textOf(operand), replacing(steps));
         const held = textOf(value.operand);
         if (value.fn === "fold") return times(held, FOLD_GROWTH);

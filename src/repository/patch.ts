@@ -53,7 +53,16 @@ export const addToSet = (...values: JsonValue[]): PatchOp => made({ kind: "addTo
 export const pull = (...values: JsonValue[]): PatchOp => made({ kind: "pull", values });
 
 /** The builder of each kind of op. */
-const BUILDERS: Record<PatchOp["kind"], string> = { set: "set", setExpr: "set", unset: "unset", inc: "inc", mul: "mul", push: "push", addToSet: "addToSet", pull: "pull" };
+const BUILDERS: Record<PatchOp["kind"], string> = {
+  set: "set",
+  setExpr: "set",
+  unset: "unset",
+  inc: "inc",
+  mul: "mul",
+  push: "push",
+  addToSet: "addToSet",
+  pull: "pull"
+};
 
 /**
  * Whether `value`, given for `field`, is an op a builder made. An object of an op's shape that none has made is refused:
@@ -65,8 +74,8 @@ function isPatchOp(field: string, value: unknown): value is PatchOp {
   if ((value as { [MADE]?: unknown })[MADE] === true) return true;
   const { kind } = value as { kind?: unknown };
   if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(BUILDERS, kind)) return false;
-  const message = `an object with kind "${kind}" was given as a value: build the op with ${BUILDERS[kind as PatchOp["kind"]]}(), or write set(value) to store it as it is.`;
-  throw new ValidationError([{ message: `${field}: ${message}`, path: [field] }]);
+  const build = `build the op with ${BUILDERS[kind as PatchOp["kind"]]}(), or write set(value) to store it as it is.`;
+  throw new ValidationError([{ message: `${field}: an object with kind "${kind}" was given as a value: ${build}`, path: [field] }]);
 }
 
 /** Value equality for array ops — `===` for scalars, structural for objects/arrays. Also used for
@@ -95,7 +104,9 @@ export function normalizePatch(spec: PatchSpec | PatchSpecFor<unknown>): Record<
   for (const [field, value] of Object.entries(spec)) {
     if (value === undefined) continue;
     // As a step of the way it is the prototype of every object in the process, which a value would be written into.
-    if (field.split(".").includes("__proto__")) throw new ValidationError([{ message: `"${field}" can't be patched: "__proto__" names no field.`, path: [field] }]);
+    if (field.split(".").includes("__proto__")) {
+      throw new ValidationError([{ message: `"${field}" can't be patched: "__proto__" names no field.`, path: [field] }]);
+    }
     ops[field] = isPatchOp(field, value) ? value : set(value);
   }
   return ops;

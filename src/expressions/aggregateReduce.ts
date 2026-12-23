@@ -117,7 +117,11 @@ export function compensatedSum(nums: readonly number[]): number {
 }
 
 /** Apply one reduction over a row set. `value` is undefined for `count`. */
-export function reduceWithExpr(op: AggregateOp, value: Pick<ValueExpr, "evaluate"> | undefined, rows: readonly JsonObject[]): number | string | null | JsonValue[] {
+export function reduceWithExpr(
+  op: AggregateOp,
+  value: Pick<ValueExpr, "evaluate"> | undefined,
+  rows: readonly JsonObject[]
+): number | string | null | JsonValue[] {
   if (op === "count") return rows.length;
   if (op === "minText" || op === "maxText") {
     // The least (greatest) text in code-point order, as each engine's MIN/MAX over its text collation;
