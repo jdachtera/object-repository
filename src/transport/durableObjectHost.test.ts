@@ -378,7 +378,8 @@ describe("DurableObjectSocketHost", () => {
 
   it("publishes to the others where the gate throws for one reader, who gets nothing", async () => {
     const heard: unknown[] = [];
-    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, onError: (error, _request, ctx) => heard.push([ctx.identity?.id, String(error)]) });
+    const onError = (error: unknown, _request: unknown, ctx: Context) => heard.push([ctx.identity?.id, String(error)]);
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, onError });
     // Written with signed-in users in mind; whoever comes without a name is the first in the room.
     const context = (request: Request) => (request.url.includes("nobody") ? { identity: null } : identityFromUrl(request));
     const room = new FakeRoom(adapter, { context, visible: (event, ctx) => event.record?.owner === ctx.identity!.id });

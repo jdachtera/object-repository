@@ -230,7 +230,8 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
     });
   });
 
-  it("answers all the same where what is told of an error fails itself, at once or later: a log that is down, or refuses what the client sent", async () => {
+  // A log that is down, say, or one that refuses what the client sent.
+  it("answers all the same where what is told of an error fails itself, at once or later", async () => {
     const failing: Array<(error: unknown) => void> = [
       () => {
         throw new Error("no log");

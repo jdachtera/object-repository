@@ -301,7 +301,8 @@ describe("BackendAdapter model guard", () => {
     const saves: object[] = Array.from({ length: 160_000 }, () => ({ model: "N", record: {} }));
     const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     const started = performance.now();
-    const answer = await adapter.handle({ method: "persist", params: { saves: [...saves, { model: "_outbox", record: {} }], removes: [] } }, SYSTEM_CONTEXT);
+    saves.push({ model: "_outbox", record: {} });
+    const answer = await adapter.handle({ method: "persist", params: { saves, removes: [] } }, SYSTEM_CONTEXT);
     expect(answer).toMatchObject({ ok: false, error: { code: "FORBIDDEN_MODEL" } });
     expect(performance.now() - started).toBeLessThan(2_000);
   });

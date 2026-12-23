@@ -279,7 +279,8 @@ describe("a WebSocket upgrade from a page of another origin", () => {
     };
 
     it("is refused from a page of another host, though it brings nothing of the user's", async () => {
-      for (const origin of ["https://evil.example", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "http://10.0.0.7:3000", "null"]) {
+      const pages = ["https://evil.example", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "http://10.0.0.7:3000"];
+      for (const origin of [...pages, "null"]) {
         for (const host of ["localhost:3000", "127.0.0.1:3000", "intranet"]) {
           expect([origin, host, await reach({ origin, host })]).toEqual([origin, host, expect.stringMatching(/^1008 .*allowedOrigins/)]);
         }

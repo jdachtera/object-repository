@@ -401,8 +401,9 @@ describe("what a feed leaves behind", () => {
     const { feeds, listeners, feed } = counted({ maxBytes: 10_000 });
     let written = 0;
     const list = { toJSON: () => (written++, "x".repeat(5_500)) };
+    const saved = () => ({ model: "M", uuid: "a", kind: "saved", record: { uuid: "a", list } }) as unknown as ChangeEvent;
     const tell = () => {
-      for (const { listener } of [...listeners.values()]) listener({ model: "M", uuid: "a", kind: "saved", record: { uuid: "a", list } as never });
+      for (const { listener } of [...listeners.values()]) listener(saved());
     };
     const all = Array.from({ length: 100 }, (_, i) => feed(user(`u${i}`)));
     tell();

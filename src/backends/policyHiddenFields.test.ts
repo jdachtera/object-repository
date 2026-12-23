@@ -99,7 +99,8 @@ describe.each(STORES)("AccessPolicy.hide on %s", (_name, makeStore) => {
   });
 
   it("copies a changed record once for all from whom the same fields are hidden, however many listen", async () => {
-    const hide = (_model: string, ctx: Context) => (ctx.identity === null ? ["email", "passwordHash"] : ctx.identity.id === "root" ? null : ["passwordHash"]);
+    const hide = (_model: string, { identity }: Context) =>
+      identity === null ? ["email", "passwordHash"] : identity.id === "root" ? null : ["passwordHash"];
     const backend = new PolicyBackend(new InMemoryBackend(), { hide });
     const seen: ChangeEvent[][] = [];
     const listen = (ctx: Context) => {

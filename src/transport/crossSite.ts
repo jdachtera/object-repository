@@ -18,7 +18,10 @@ export type AllowedOrigins = readonly string[] | ((origin: string) => boolean);
 
 /** What a page that may not is told. (A WebSocket's close reason holds 123 bytes.) */
 export const FOREIGN_ORIGIN = "A page of this origin may not connect with a cookie, unless the server's allowedOrigins names it.";
-export const FOREIGN_HOST = "Without a `context`, a page of another host may not connect unless the server's allowedOrigins names its origin.";
+export const FOREIGN_HOST = "Without a context, a page of another host may not connect, unless the server's allowedOrigins names it.";
+
+/** Reads a header of the upgrade request, by its name in small letters. */
+type Header = (name: string) => string | null | undefined;
 
 /** `origin` in one spelling, its default port left out; null for one that names no host, as `null` does. */
 function parsed(origin: string): { host: string; name: string; spelled: string } | null {
@@ -41,7 +44,7 @@ function parsed(origin: string): { host: string; name: string; spelled: string }
  * (it runs on the user's own machine, or in their office), and the user's browser can, for any page. There only the
  * host counts, since the page of a development server comes from another port.
  */
-export function foreignUpgrade(allowed: AllowedOrigins = [], open = false): (header: (name: string) => string | null | undefined) => string | null {
+export function foreignUpgrade(allowed: AllowedOrigins = [], open = false): (header: Header) => string | null {
   const listed = typeof allowed === "function" ? null : new Set(allowed.map(spelledOrThrow));
   return (header) => {
     const origin = header("origin");
@@ -53,8 +56,11 @@ export function foreignUpgrade(allowed: AllowedOrigins = [], open = false): (hea
     const says = brings ? FOREIGN_ORIGIN : FOREIGN_HOST;
     if (!from) return says;
     const scheme = from.spelled.slice(0, from.spelled.indexOf("//"));
-    const own = [header("host"), ...(header("x-forwarded-host") ?? "").split(",")].map((host) => host && parsed(`${scheme}//${host.trim()}`));
-    return listed?.has(from.spelled) || own.some((to) => to && (brings ? to.host === from.host : to.name === from.name)) ? null : says;
+    const isOwn = (host: string | null | undefined): boolean => {
+      const own = host ? parsed(`${scheme}//${host.trim()}`) : null;
+      return own !== null && (brings ? own.host === from.host : own.name === from.name);
+    };
+    return listed?.has(from.spelled) || [header("host"), ...(header("x-forwarded-host") ?? "").split(",")].some(isOwn) ? null : says;
   };
 }
 
