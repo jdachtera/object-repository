@@ -123,7 +123,12 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   `write` rule, each row is judged as stored and as it would be after the patch, and written only while
   it is still as judged. The uuid can't be patched.
 - Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
-  through the backend they're given, so pass them the secured one.
+  through the backend they're given, so pass them the secured one, in a manager made for the call:
+  `new RepositoryManager({ backend: secured, context: ctx })`. What that saves is the command's alone: another
+  command that is refused doesn't take it down, and if the handler throws before it has called `persist()`, it is
+  dropped. That takes `AsyncLocalStorage` (Node, Deno, Bun, Workers with Node compatibility) and a `PolicyBackend`.
+  Without either, and in a manager that commands share, what one saves is stored by whoever persists next, though it
+  refuses after that: there, write in `orm.transaction()`, or check first and save last.
 - A request stores, and is answered with, its own writes alone, also while a command or a job has some queued on
   the same backend; refused, it takes none of theirs down with it. A backend of your own needs `takePending` and
   `restorePending` for that: without them, what is queued goes with whichever request comes next.

@@ -4,6 +4,7 @@ import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { Batch, note, saveOf, together, type InstanceHolder, type QueuedWrite, type Removal, type TakenWrites } from "./batch.ts";
 import { StoreQueue, canSetApart, type Queueing } from "./storeQueue.ts";
+import { runningCommand } from "./commandScope.ts";
 import { HELD } from "./unitOfWork.ts";
 
 /** How many queued writes are set aside while others are queued that stand or fall together (`PendingWrites.together`). */
@@ -64,9 +65,16 @@ export class PendingWrites {
   requeued?: { reason: unknown };
   /** The queue the writes are on; a transaction's is its own. */
   readonly store: StoreQueue;
+  /** The client's command that the manager was made in and that alone writes with it: what it queues is that command's (`claim`). */
+  command = runningCommand();
 
   constructor(backend?: Backend, readonly inTransaction = false) {
     this.store = backend ? StoreQueue.of(backend) : new StoreQueue();
+  }
+
+  /** It is written with here: from another command than its own, it is one that the application shares. */
+  used(): void {
+    if (this.command && runningCommand() !== this.command) this.command = undefined;
   }
 
   /** A hard removal of `model`'s `uuid` was queued. */

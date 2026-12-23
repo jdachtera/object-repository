@@ -37,6 +37,7 @@ import { UniqueConstraintError } from "../util/unique.ts";
 import { forgetFlush, isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
 import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
 import type { Batch } from "../../repository/batch.ts";
+import type { PendingWrites } from "../../repository/pendingWrites.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -72,6 +73,8 @@ interface PendingWrite {
   unmet?: UnmetRemoval;
   /** What a policy above this one has queued to look at the record by (`CheckingBackend`). */
   check?: (stored: JsonObject | undefined) => void;
+  /** Who has queued it (`StoreQueue.writer`). */
+  writer?: PendingWrites;
 }
 
 /** A record a flush writes to, as it was judged; `undefined` where there is none. */
@@ -177,7 +180,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
-    keepsQueue(this, inner);
+    keepsQueue(this, inner, {
+      split: (queue, isOwn) => {
+        const [own, others]: [PendingWrite[], PendingWrite[]] = [[], []];
+        for (const change of queue as unknown as PendingWrite[]) (isOwn(change.writer) ? own : others).push(change);
+        return [own, others] as unknown as [PendingQueue, PendingQueue];
+      }
+    });
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -511,7 +520,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
-    this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
+    this.pending.push({ kind: "save", model, record, ctx, dirty, insert, writer: StoreQueue.of(this).writer });
   }
 
   remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
@@ -523,7 +532,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     // Whether the record goes tells whether it matches, as a read by the same filter would.
     if (where) where = this.condition(model, where, ctx);
-    this.pending.push({ kind: "remove", model, record, ctx, where, unmet });
+    this.pending.push({ kind: "remove", model, record, ctx, where, unmet, writer: StoreQueue.of(this).writer });
   }
 
   /** A removal's condition as the store may judge it (`judged`): the same one for all the removals of a flush it was given for. */

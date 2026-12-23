@@ -762,7 +762,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.enqueueSave(record);
     } else {
       const target = this.writeTarget();
-      target.backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx);
+      target.pending.store.by(target.pending, () => target.backend.remove(this.modelName, { uuid: record.uuid as Uuid }, this.ctx));
       target.pending.noteRemoval(this.modelName, record.uuid as Uuid);
     }
     return this;
@@ -3385,11 +3385,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const uuid = instance.uuid as Uuid;
     const baseline = this.cache.getBaseline(uuid);
     const dirty = baseline && this.changedFields(instance, baseline, record, only);
-    if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
+    const { backend, pending } = target;
+    if (dirty === null && !insert) return pending.store.by(pending, () => backend.resave?.(this.modelName, record, this.ctx));
     // An insert is of the whole record: the one the baseline is of is gone.
     const changed = insert ? undefined : (dirty ?? undefined);
     const queued: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline, instance };
-    target.backend.save(this.modelName, record, this.ctx, changed, insert);
+    pending.store.by(pending, () => backend.save(this.modelName, record, this.ctx, changed, insert));
     for (const name of changed ?? Object.keys(record)) this.adopted.get(instance)?.delete(name); // it is the application's again
     // (Only now: one that a layer refuses isn't queued.) Its instance is dropped from the identity map again if its flush fails.
     target.pending.add(this.holder, uuid, queued);
