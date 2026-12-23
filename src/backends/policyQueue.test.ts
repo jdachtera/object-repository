@@ -13,7 +13,8 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
-import type { Backend } from "../core/Backend.js";
+import type { Backend, PersistResult } from "../core/Backend.js";
+import type { QueryPlan } from "../core/QueryPlan.js";
 import { SYSTEM_CONTEXT as system, type Context, type JsonObject } from "../core/types.js";
 import type { WireResponse } from "../core/Transport.js";
 
@@ -50,14 +51,18 @@ async function serve(store: Backend, wrap: (store: Backend) => Backend) {
   await orm.ready();
   const adapter = new BackendAdapter({ backend: top, models: orm });
   const send = (method: string, params: object, as: string) => adapter.handle({ method, params } as never, tenant(as));
-  const persist = (as: string, saves: JsonObject[] = [], removes: string[] = []) =>
-    send("persist", { saves: saves.map((record) => ({ model, record })), removes: removes.map((uuid) => ({ model, record: { uuid } })) }, as);
-  const stored = async () => (await store.query({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).map((row) => String(row.uuid)).sort();
+  const persist = (as: string, saves: JsonObject[] = [], removes: string[] = []) => {
+    const changes = (records: JsonObject[]) => records.map((record) => ({ model, record }));
+    return send("persist", { saves: changes(saves), removes: changes(removes.map((uuid) => ({ uuid }))) }, as);
+  };
+  const every: QueryPlan = { model, where: { type: "all" }, order: [], paging: { start: 0 } };
+  const stored = async () => (await store.query(every, system)).map((row) => String(row.uuid)).sort();
   return { top, orm, posts, send, persist, stored };
 }
 
 /** What an answer says it stored, or why it didn't. */
-const said = (answer: WireResponse) => (answer.ok ? (answer.result as { saved: Array<{ record: JsonObject }> }).saved.map(({ record }) => record.uuid) : answer.error!.code);
+const said = ({ ok, result, error }: WireResponse) =>
+  ok ? (result as unknown as PersistResult).saved.map(({ record }) => record.uuid) : error!.code;
 
 for (const [stack, wrap] of Object.entries(stacks)) {
   onEveryEngine(engines, `a client's request neither stores nor tells of what others have queued: ${stack}`, async (store) => {
@@ -65,9 +70,10 @@ for (const [stack, wrap] of Object.entries(stacks)) {
     store.save(model, { uuid: "report", tenant: "a", title: "nightly" }, system); // a job's, over the store itself
     top.save(model, { uuid: "draft", tenant: "a", title: "a's" }, tenant("a")); // a command's, half done
     const upsert = { model, where: eq("uuid", "u1").serialize(), set: { title: "b's" }, setOnInsert: { uuid: "u1", tenant: "b" } };
-    expect([said(await persist("b")), said(await persist("b", [{ uuid: "b1", tenant: "b", title: "b's" }], ["nothing"]))]).toEqual([[], ["b1"]]);
-    const upserted = await send("upsert", upsert, "b"); // (a layer without patches has none)
-    expect(upserted.ok ? said(upserted) : upserted.error!.code).toEqual(stack === "the policy over hooks" || stack === "hooks over the policy" ? "UNSUPPORTED_METHOD" : ["u1"]);
+    const answers = [await persist("b"), await persist("b", [{ uuid: "b1", tenant: "b", title: "b's" }], ["nothing"])];
+    expect(answers.map(said)).toEqual([[], ["b1"]]);
+    // (A layer without patches of its own has no upsert.)
+    expect(said(await send("upsert", upsert, "b"))).toEqual(stack.includes("hooks") ? "UNSUPPORTED_METHOD" : ["u1"]);
     const before = await stored();
     expect(before.filter((uuid) => uuid !== "u1")).toEqual(["b1"]);
     expect((await top.persist(system)).saved.map(({ record }) => record.uuid)).toEqual(["draft"]);
@@ -106,7 +112,10 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
     const { persist, stored } = await serve(store, stacks[stack]!);
     store.save(model, { uuid: "report", tenant: "a", title: "nightly" }, system);
     const draft = { uuid: "p1", tenant: "a", title: "a's draft, private" };
-    const refused = [await persist("a", [draft, { uuid: "p2", tenant: "a", title: "" }]), await persist("a", [draft, { uuid: "kept", tenant: "a", title: "k" }], ["kept"])];
+    const refused = [
+      await persist("a", [draft, { uuid: "p2", tenant: "a", title: "" }]),
+      await persist("a", [draft, { uuid: "kept", tenant: "a", title: "k" }], ["kept"])
+    ];
     expect(refused.map(said)).toEqual(["BACKEND_ERROR", "BACKEND_ERROR"]);
     expect(said(await persist("b"))).toEqual([]);
     expect(await stored()).toEqual([]);
@@ -118,7 +127,8 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
 describe("two managers, one over the store and one over the policy", () => {
   it("each answers for its own writes: one's refusal is not the other's", async () => {
     const store = new InMemoryBackend();
-    const define = (backend: Backend, context: Context) => new RepositoryManager({ backend, context }).define({ name: model, properties: { tenant: text(), title: text() } });
+    const define = (backend: Backend, context: Context) =>
+      new RepositoryManager({ backend, context }).define({ name: model, properties: { tenant: text(), title: text() } });
     const [job, client] = [define(store, system), define(new PolicyBackend(store, policy), tenant("b"))];
     await job.create({ uuid: "theirs", tenant: "a", title: "a's" });
     job.save(job.createInstance({ uuid: "report", tenant: "a", title: "nightly" }));

@@ -4,6 +4,7 @@ import type {
   Backend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   FieldSpec,
   IndexSpec,
@@ -44,7 +45,9 @@ import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
-import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import {
+  queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
+} from "../util/rewrites.ts";
 import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
 import { IndexConflictError, MigrationNotSupportedError } from "../../migrations/errors.ts";
@@ -583,12 +586,57 @@ function appliedBefore(error: unknown): number | undefined {
  * A document removed meanwhile matches nothing, and there is nothing to write to.
  */
 function unlessChanged(doc: Record<string, unknown>): MongoFilter {
-  const changed = { $toInt: { $concat: ["changed since it was read: ", { $toString: "$_id" }] } };
-  return { _id: doc._id, $expr: { $cond: [{ $eq: ["$$ROOT", { $literal: doc }] }, true, changed] } };
+  return { _id: doc._id, $expr: { $cond: [{ $eq: ["$$ROOT", { $literal: doc }] }, true, CHANGED] } };
 }
+const CHANGED = { $toInt: { $concat: ["changed since it was read: ", { $toString: "$_id" }] } };
 const CONVERSION_FAILURE = 241;
 
-/** How many times in a row the write of one document may find it changed since it was read (`rewriteInPlace`). */
+/**
+ * `unlessChanged` for a document that isn't equal to itself as it was read: its fields come from the driver in another
+ * order than they are stored in (numeric names), or an integer past 2^53 rounded. It is told by the names of its fields,
+ * and by those that hold a text, a boolean, a safe integer or null.
+ */
+function unlessPlainlyChanged(doc: Record<string, unknown>): MongoFilter {
+  const plain = ([name, value]: [string, unknown]) =>
+    !/[.$]/.test(name) && (value === null || typeof value === "string" || typeof value === "boolean" || Number.isSafeInteger(value));
+  const names = { $map: { input: { $objectToArray: "$$ROOT" }, in: "$$this.k" } };
+  const same = Object.entries(doc).filter(plain).map(([name, value]) => ({ $eq: [`$${name}`, { $literal: value }] }));
+  return { _id: doc._id, $expr: { $cond: [{ $and: [{ $setEquals: [names, { $literal: Object.keys(doc) }] }, ...same] }, true, CHANGED] } };
+}
+
+/** A write held to a document as it was read (`heldAsRead`) found it changed. */
+class DocumentChanged extends Error {
+  constructor(readonly model: string, readonly id: string, readonly doc: Record<string, unknown>) {
+    super(`A document of "${model}" changed since it was read.`);
+  }
+}
+
+/**
+ * `batches`, the first write of each document in `found` (by `model\0id`) held to it as it was read. None of them creates
+ * it again: one that has been removed by then stays removed.
+ */
+function heldAsRead(
+  batches: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+  found: ReadonlyMap<string, Record<string, unknown>>,
+  untold: ReadonlySet<string>
+): Array<[model: string, writes: CollectionWrites]> {
+  const left = new Map(found);
+  return batches.map(([model, writes]) => {
+    const ops = writes.ops.map((op, i) => {
+      const key = `${model}\0${writes.ids[i]}`;
+      const [[kind, write]] = Object.entries(op) as [[string, { filter?: MongoFilter; upsert?: boolean }]];
+      if (!found.has(key) || !write.filter) return op;
+      const doc = left.get(key);
+      left.delete(key);
+      const held = doc && (untold.has(key) ? unlessPlainlyChanged(doc) : unlessChanged(doc));
+      const filter = held ? { $and: [held, write.filter] } : write.filter;
+      return { [kind]: { ...write, ...(write.upsert ? { upsert: false } : {}), filter } };
+    });
+    return [model, { ...writes, ops }];
+  });
+}
+
+/** How many times in a row the write of one document may find it changed since it was read (`rewriteInPlace`, `flush`). */
 const REWRITE_ATTEMPTS = 64;
 
 /** Two documents as the driver returns them, the same. */
@@ -735,6 +783,7 @@ export class MongoBackend
     AggregatingBackend,
     RawQueryable<MongoRawQuery>,
     RewritingBackend,
+    CheckingBackend,
     LeasingBackend
 {
   readonly capabilities = CAPABILITIES;
@@ -1867,6 +1916,10 @@ export class MongoBackend
     this.saveQueue.push(queuedRewrite(model, uuid, change));
   }
 
+  queueCheck(model: string, uuid: string, check: (stored: JsonObject | undefined) => void, _ctx: Context): void {
+    this.saveQueue.push(queuedCheck(model, uuid, check));
+  }
+
   /**
    * Pre-write uniqueness check (opt-in): catch same-batch duplicates in memory, then `find` a
    * pre-existing document colliding on any unique key (excluding the batch's own saved/removed ids).
@@ -1978,7 +2031,7 @@ export class MongoBackend
    * rewrite is written first, in a flush of its own: `flushRewrites`.)
    */
   async persist(_ctx: Context): Promise<PersistResult> {
-    const { rewrites, saves } = splitRewrites(this.saveQueue);
+    const { checks, rewrites, saves } = splitQueue(this.saveQueue);
     let saved = saves;
     let removed = this.removeQueue;
     this.saveQueue = [];
@@ -1990,7 +2043,7 @@ export class MongoBackend
       }
     }
 
-    await this.ensureAll([...rewrites, ...saved, ...removed].map((change) => change.model));
+    await this.ensureAll([...checks, ...rewrites, ...saved, ...removed].map((change) => change.model));
     const rewritten = await this.flushRewrites(rewrites);
     if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(saved);
     for (const change of saved) this.refuseArrayKeys(change.model, change.record);
@@ -2005,8 +2058,9 @@ export class MongoBackend
     const depended = new Map<string, CollectionWrites>();
     const push = (model: string, id: string, op: object, onto = writes): CollectionWrites => {
       const collection = onto.get(model) ?? { ops: [], ids: [] };
+      const identity = this.identityFor(model);
       collection.ops.push(op);
-      collection.ids.push(id);
+      collection.ids.push(identity.decode(identity.encode(id))); // as documents are found by, however the caller spells it
       onto.set(model, collection);
       return collection;
     };
@@ -2051,7 +2105,7 @@ export class MongoBackend
       else push(change.model, id, op);
     }
     try {
-      const undone = await this.flush([...depended, ...writes], conditional);
+      const undone = await this.flush([...depended, ...writes], conditional, checks);
       saved = saved.filter((change) => !undone.has(change));
       removed = removed.filter((change) => !undone.has(change));
     } catch (error) {
@@ -2323,13 +2377,20 @@ export class MongoBackend
    * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
    * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
    * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
+   *
+   * `checks` (`queueCheck`) are made on the documents the transaction reads, which another client's write is a conflict
+   * with; elsewhere the first write of each is held to the document its check was made on (`heldAsRead`).
    */
-  private async flush(batches: ReadonlyArray<[model: string, writes: CollectionWrites]>, conditional: ReadonlyMap<PersistedChange, MongoFilter>): Promise<Set<PersistedChange>> {
+  private async flush(
+    batches: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+    conditional: ReadonlyMap<PersistedChange, MongoFilter>,
+    checks: readonly QueuedCheck[]
+  ): Promise<Set<PersistedChange>> {
     const kept = new Set<PersistedChange>();
     const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
-    if (count === 0) return kept;
-    if (count === 1) {
+    if (count === 0 && !checks.length) return kept;
+    if (count === 1 && !checks.length) {
       const [model, collection] = batches[0]!;
       const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
@@ -2341,6 +2402,7 @@ export class MongoBackend
       try {
         await session.withTransaction(async () => {
           kept.clear(); // (tried again)
+          await this.runChecks(checks, session);
           for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
           for (const [model, collection] of batches) {
             const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
@@ -2352,6 +2414,46 @@ export class MongoBackend
       }
       return kept;
     }
+    const untold = new Set<string>();
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.flushInPlace(batches, conditional, checks, untold);
+      } catch (error) {
+        if (!(error instanceof DocumentChanged)) throw error;
+        const { model, id } = error;
+        if (attempt === REWRITE_ATTEMPTS) throw new PatchContentionError(model, REWRITE_ATTEMPTS, "rewrite");
+        // Its check says what it makes of the document as it is now; one that reads as it did isn't equal to itself.
+        if (sameDocument((await this.readByKey(model, [id])).get(id), error.doc)) untold.add(`${model}\0${id}`);
+      }
+    }
+  }
+
+  /** Make `checks` on the documents as they are now, read in `session`'s transaction where there is one; resolves these, by `model\0id`. */
+  private async runChecks(checks: readonly QueuedCheck[], session?: MongoSession): Promise<Map<string, Record<string, unknown>>> {
+    const found = new Map<string, Record<string, unknown>>();
+    for (const model of new Set(checks.map((queued) => queued.model))) {
+      const queued = checks.filter((one) => one.model === model);
+      const docs = await this.readByKey(model, queued.map(({ record }) => String(record.uuid)), session);
+      for (const { record, check } of queued) {
+        const doc = docs.get(String(record.uuid));
+        check(doc && fromStored(doc, model, this.identityFor(model), this.natives(model)));
+        if (doc) found.set(`${model}\0${String(record.uuid)}`, doc);
+      }
+    }
+    return found;
+  }
+
+  /** `flush` without a transaction. `untold`: the documents checked that aren't equal to themselves (`unlessPlainlyChanged`). */
+  private async flushInPlace(
+    given: ReadonlyArray<[model: string, writes: CollectionWrites]>,
+    conditional: ReadonlyMap<PersistedChange, MongoFilter>,
+    checks: readonly QueuedCheck[],
+    untold: ReadonlySet<string>
+  ): Promise<Set<PersistedChange>> {
+    const kept = new Set<PersistedChange>();
+    const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
+    const found = await this.runChecks(checks);
+    const batches = found.size ? heldAsRead(given, found, untold) : given;
     const before = new Map<string, Map<string, Record<string, unknown>>>();
     for (const [model, { ids }] of batches) before.set(model, new Map([...(before.get(model) ?? []), ...(await this.readByKey(model, ids))]));
     const written: Array<[string, string[]]> = [];
@@ -2373,7 +2475,9 @@ export class MongoBackend
           // Ordered: the writes before the failed one were applied, the rest weren't.
           const applied = appliedBefore(error);
           if (applied !== undefined) written[written.length - 1] = [model, collection.ids.slice(0, applied)];
-          throw error;
+          const id = applied === undefined ? "" : collection.ids[applied]!;
+          const doc = (error as { code?: unknown } | null)?.code === CONVERSION_FAILURE && found.get(`${model}\0${id}`);
+          throw doc ? new DocumentChanged(model, id, doc) : error;
         }
         if (collection.depended) await judge(model, collection.depended);
       }
@@ -2383,6 +2487,7 @@ export class MongoBackend
       }
       return kept;
     } catch (error) {
+      if (batches.length === 1 && batches[0]![1].ops.length === 1) throw error; // atomic by itself
       try {
         await this.restore(written, before, new Set([...conditional.keys()].map((change) => `${change.model}\0${uuidOf(change)}`)));
       } catch (restoreError) {

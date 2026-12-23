@@ -33,6 +33,7 @@ import type {
   RawQueryable,
   RewritingBackend,
   Rewritten,
+  CheckingBackend,
   SchemaAwareBackend,
   TransactionalBackend,
   TextSearchingBackend,
@@ -53,7 +54,9 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
-import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import {
+  queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
+} from "../util/rewrites.ts";
 import { batches, lengthOf } from "../util/batches.ts";
 import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
@@ -187,8 +190,8 @@ function sameFields(a: FieldSpec[], b: FieldSpec[]): boolean {
 }
 
 /** Group persisted changes by model, preserving first-seen order. */
-function groupByModel(changes: PersistedChange[]): Map<string, PersistedChange[]> {
-  const groups = new Map<string, PersistedChange[]>();
+function groupByModel<T extends PersistedChange>(changes: readonly T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
   for (const change of changes) {
     const list = groups.get(change.model);
     if (list) list.push(change);
@@ -285,6 +288,7 @@ export class SqlBackend
     PatchingBackend,
     MultiPatchingBackend,
     RewritingBackend,
+    CheckingBackend,
     TextSearchingBackend,
     VectorSearchingBackend
 {
@@ -2057,13 +2061,17 @@ export class SqlBackend
     this.saveQueue.push(queuedRewrite(model, uuid, change));
   }
 
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, _ctx: Context): void {
+    this.saveQueue.push(queuedCheck(model, uuid, check));
+  }
+
   /** As many as D1 reads in one statement, where the rows aren't locked between the read and the write. */
   get rewritesPerPersist(): number | undefined {
     return this.exec.batchOnly ? this.rowsPer(1) : undefined;
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
-    const { rewrites, saves: queued } = splitRewrites(this.saveQueue);
+    const { checks, rewrites, saves: queued } = splitQueue(this.saveQueue);
     let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
@@ -2073,11 +2081,12 @@ export class SqlBackend
         change.record.uuid = generateUuid();
       }
     }
-    const runs = this.writeRuns(queued);
+    const runs = this.writeRuns(queued, new Set(checks.map(({ model, record }) => `${model}\0${String(record.uuid)}`)));
+    const given = runs.map((run) => run.inserts);
     const saves = runs.flatMap((run) => run.saves);
     // Provision tables/indexes (DDL) *before* the transaction: MySQL implicitly commits on DDL, so a
     // CREATE inside the tx would break its atomicity. The writes then run as one atomic unit.
-    for (const model of new Set([...rewrites, ...queued, ...removed].map((c) => c.model))) await this.ensure(model);
+    for (const model of new Set([...checks, ...rewrites, ...queued, ...removed].map((c) => c.model))) await this.ensure(model);
 
     // An "ignore" insert another writer's row beat is known only from its statement's result, which a
     // batch-only driver (D1) hands back once the batch has run.
@@ -2087,13 +2096,14 @@ export class SqlBackend
     const kept = new Set<PersistedChange>();
     const conditional = await this.conditionalRemovals(removed);
     let rewritten: Resolved = { saved: [], removed: [] };
-    const inserts = runs.some((run) => run.inserts.length > 0);
     const writes = async (exec: SqlExecutor) => {
-      kept.clear(); // (tried again)
+      for (const tried of [kept, lost]) tried.clear(); // (tried again)
+      settled.length = 0;
+      await this.runChecks(exec, checks);
       const removals = await this.judgeRemovals(exec, conditional, runs.flatMap((run) => [...run.saves, ...run.inserts]), kept);
       const certain = removed.filter((change) => !change.where || removals.certain.has(change));
       for (const [i, run] of runs.entries()) {
-        run.inserts = await this.writeInserts(exec, run.inserts, lost, settled);
+        run.inserts = await this.writeInserts(exec, given[i]!, lost, settled);
         if (i === 0 && rewrites.length) {
           rewritten = await this.applyRewrites(exec, rewrites, rewritten);
           await this.writeChanges(exec, rewritten.saved, rewritten.removed, true);
@@ -2102,7 +2112,7 @@ export class SqlBackend
       }
       await this.removeConditionally(exec, removals, kept, settled);
     };
-    const several = rewrites.length + queued.length + removed.length > 1;
+    const several = checks.length + rewrites.length + queued.length + removed.length > 1;
     const write = async () => {
       if (this.exec.transaction) await this.exec.transaction(writes);
       else await this.inScope(() => writes(this.exec), several);
@@ -2114,9 +2124,10 @@ export class SqlBackend
           await write();
           break;
         } catch (error) {
-          // A batch taken back because a row it rewrites was written since it was read (`holdAsRead`) is made again.
-          if (!rewrites.length || inserts || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
-          if (attempt === PATCH_ATTEMPTS) throw new PatchContentionError(rewrites[0]!.model, PATCH_ATTEMPTS, "rewrite");
+          // A batch taken back because a row it checks or rewrites was written since it was read (`holdAsRead`) is made again.
+          const [read] = [...checks, ...rewrites];
+          if (!read || !this.exec.batchOnly || !/malformed JSON/i.test(String(error))) throw error;
+          if (attempt === PATCH_ATTEMPTS) throw new PatchContentionError(read.model, PATCH_ATTEMPTS, "rewrite");
           rewritten = { saved: [], removed: [] };
         }
       }
@@ -2150,9 +2161,9 @@ export class SqlBackend
    * A unique index sees each write as it lands, though, and a value that one record gives up is free for those written
    * after it. So a record saved again with another value of a unique key starts a new run: written once, as it was last
    * saved, it would still hold the value it had meanwhile given up, or never give up one another takes. And so
-   * does an insert after a save that may have given one up.
+   * does an insert after a save that may have given one up. `there`: the records known to be stored.
    */
-  private writeRuns(queued: readonly PersistedChange[]): WriteRun[] {
+  private writeRuns(queued: readonly PersistedChange[], there: ReadonlySet<string>): WriteRun[] {
     const inserts = new Set(claimInserts(queued.filter((change) => change.insert)));
     const keys = new Map<string, UniqueKeySpec[]>();
     const keysOf = (model: string) => keys.get(model) ?? keys.set(model, uniqueKeySpecs(this.indexes.get(model) ?? [])).get(model)!;
@@ -2177,7 +2188,7 @@ export class SqlBackend
       const moves = before !== undefined && specs.some((spec) => uniqueKey(before, spec) !== uniqueKey(record, spec));
       if (moves && run.saves.has(key)) run = start();
       // (One that says nothing of its fields is most often of a new record, which gives nothing up.)
-      if (moves || (change.dirty && specs.some((spec) => movesKey(change.dirty!, spec)))) run.moved.add(model);
+      if (moves || specs.some((spec) => (change.dirty ? movesKey(change.dirty, spec) : there.has(key)))) run.moved.add(model);
       const previous = run.saves.get(key);
       if (!previous) return void run.saves.set(key, change);
       const { dirty: _dropped, ...rest } = change;
@@ -2296,6 +2307,24 @@ export class SqlBackend
       const check = `SELECT json(CASE WHEN EXISTS (SELECT 1 FROM ${this.dialect.ref(change.model)} WHERE ${same}) THEN '1' ELSE '{' END)`;
       if (change.unmet === "fail") await run(check, params, () => {});
       await remove([change], same, params);
+    }
+  }
+
+  /**
+   * Make a persist's checks (`queueCheck`) on the rows as they stand, which stay locked until it ends. Without an
+   * interactive transaction (D1) they are read outside the batch, which fails if one has changed by then.
+   */
+  private async runChecks(exec: SqlExecutor, checks: readonly QueuedCheck[]): Promise<void> {
+    // In the order of their keys, as `patchMany` locks them: two flushes over the same rows wait for each other, not both.
+    for (const [model, queued] of [...groupByModel(checks)].sort(([a], [b]) => byCodePoint(a, b))) {
+      const stored = new Map<string, JsonObject>();
+      const uuids = [...new Set(queued.map(({ record }) => String(record.uuid)))].sort(byCodePoint);
+      for (const chunk of chunked(uuids, this.rowsPer(1))) {
+        const rows = await exec.run(this.dialect.lockMany(model, chunk.length), chunk);
+        for (const row of rows) stored.set(String(row.uuid), this.decodeRow(model, row));
+        if (exec.batchOnly) this.holdAsRead(exec, model, rows);
+      }
+      for (const { record, check } of queued) check(stored.get(String(record.uuid)));
     }
   }
 

@@ -692,6 +692,29 @@ export interface RewritingBackend {
   readonly rewritesApart?: boolean;
 }
 
+/**
+ * Optional capability: hold a `persist()` to a record that was read before it. A `PolicyBackend` asks its rules about the
+ * record a write replaces, and has the store look at it again as it writes.
+ */
+export interface CheckingBackend {
+  /**
+   * Queue a look at the record `uuid` for the next `persist()`, which hands `check` the record as it is stored (`undefined`:
+   * there is none) before anything of that persist is written, and lets no other client's write of the record in between that
+   * and its own. What `check` throws fails the persist, which stores nothing. It is synchronous, and is called again
+   * where the store has to start over. `discardPending`, `takePending` and `restorePending` cover it as they do the writes.
+   *
+   * It may bring a record that the persist saves with `dirty` up to the one it is handed, in place, in the other fields:
+   * so a store that writes them takes them from the record it was given to save, after its checks, and a layer that
+   * passes this on passes on the records themselves.
+   */
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, ctx: Context): void;
+}
+
+/** Narrow a backend to the checking interface. */
+export function isChecking(backend: object): backend is CheckingBackend {
+  return typeof (backend as Partial<CheckingBackend>).queueCheck === "function";
+}
+
 /** Narrow a backend to the rewriting interface. */
 export function isRewriting(backend: object): backend is RewritingBackend {
   return typeof (backend as Partial<RewritingBackend>).queueRewrite === "function";

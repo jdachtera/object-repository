@@ -4,6 +4,7 @@ import type {
   LeasingBackend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   IndexSpec,
   PersistResult,
@@ -20,7 +21,9 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
-import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
+import {
+  queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
+} from "../util/rewrites.ts";
 import { scan, uuidsNamed } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
@@ -86,7 +89,7 @@ export interface IndexedDBBackendOptions {
  * paging via the shared `scan()` helper. Object stores and indexes are provisioned from the
  * `registerModel` calls the RepositoryManager makes during `define`.
  */
-export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend, RewritingBackend {
+export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend, RewritingBackend, CheckingBackend {
   readonly capabilities = CAPABILITIES;
 
   private readonly name: string;
@@ -262,6 +265,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     this.saveQueue.push(queuedRewrite(model, uuid, change));
   }
 
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, _ctx: Context): void {
+    this.registerModel(model, []);
+    this.saveQueue.push(queuedCheck(model, uuid, check));
+  }
+
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
     let removed = this.removeQueue;
@@ -281,9 +289,10 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
-        const { rewrites, saves } = splitRewrites(saved);
-        if (rewrites.length) {
-          const rewritten = await this.applyRewrites(tx, rewrites);
+        const { checks, rewrites, saves } = splitQueue(saved);
+        saved = saves;
+        if (checks.length || rewrites.length) {
+          const rewritten = await this.applyRewrites(tx, checks, rewrites);
           saved = [...rewritten.saved, ...saves];
           removed = [...rewritten.removed, ...removed];
         }
@@ -293,8 +302,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
         // Judged inside the write transaction too, so what they are judged on is what is removed.
         if (removed.some((change) => change.where)) removed = await this.metRemovals(tx, removed, saved);
-        // Only a batch with a rewrite or a conditional removal, or one a unique index has to be checked for in JS, awaits
-        // anything before its writes are issued.
+        // Only a batch with a check, a rewrite or a conditional removal, or one a unique index has to be checked for in JS,
+        // awaits anything before its writes are issued.
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);
@@ -381,12 +390,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
 
   /**
    * The saves and removals a persist's rewrites come to, from the records as its own readwrite transaction reads
-   * them: IndexedDB lets no other writer of these stores in until it ends.
+   * them: IndexedDB lets no other writer of these stores in until it ends. Its checks are made on the same records first.
    */
-  private async applyRewrites(tx: IDBTransaction, rewrites: QueuedRewrite[]): Promise<Resolved> {
-    const read = ({ model, record }: QueuedRewrite) => requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
-    const stored = await Promise.all(rewrites.map(read));
+  private async applyRewrites(tx: IDBTransaction, checks: QueuedCheck[], rewrites: QueuedRewrite[]): Promise<Resolved> {
+    const read = ({ model, record }: PersistedChange) =>
+      requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+    const [checked, stored] = await Promise.all([Promise.all(checks.map(read)), Promise.all(rewrites.map(read))]);
     try {
+      checks.forEach(({ check }, i) => check(checked[i]));
       return resolveRewrites(rewrites, stored);
     } catch (error) {
       tx.abort();

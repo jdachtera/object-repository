@@ -62,19 +62,19 @@ const reads = Object.fromEntries(
 const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Record<string, string> }> = {
   "observe()": {
     wrap: (inner) => observe(inner),
-    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, patch: PASSED, patchMany: PASSED, ...rewrites(PASSED), upsert: PASSED, transaction: PASSED }
+    members: { ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, queueCheck: PASSED, patch: PASSED, patchMany: PASSED, ...rewrites(PASSED), upsert: PASSED, transaction: PASSED }
   },
   HooksBackend: {
     wrap: (inner) => new HooksBackend(inner, {}),
     members: {
-      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, count: OWN,
+      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, migrationApplied: PASSED, resave: PASSED, queueCheck: PASSED, count: OWN,
       ...rewrites("the hooks would not run"), patch: "the hooks would not run", patchMany: "the hooks would not run", upsert: "the hooks would not run", transaction: "the hooks would not run"
     }
   },
   multiWriteBackend: {
     wrap: (inner) => multiWriteBackend({ primary: inner, secondaries: [new InMemoryBackend()] }),
     members: {
-      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, resave: PASSED,
+      ...maintenance, ...queue, ...reads, compile: NO_COMPILE, resave: PASSED, queueCheck: PASSED,
       migrationApplied: "migrations refuse to run through it",
       ...rewrites("each store would compute the record from its own"), patch: OWN, patchMany: OWN, upsert: "the secondary, an in-memory store, has none", transaction: "no transaction spans two stores"
     }
@@ -82,7 +82,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
   PolicyBackend: {
     wrap: (inner) => new PolicyBackend(inner, {}),
     members: {
-      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, textMatchesAny: PASSED, resave: OWN,
+      ...maintenance, ...queue, compile: NO_COMPILE, migrationApplied: PASSED, textScoresSpanTable: PASSED, textMatchesAny: PASSED, resave: OWN, queueCheck: OWN,
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN, raw: OWN, patch: OWN, patchMany: OWN,
       ...rewrites("what it computes would not be judged"),
       compilesRelated: "the other model has read rules of its own", join: "the other model has read rules of its own",
@@ -97,6 +97,7 @@ const DECORATORS: Record<string, { wrap(inner: Backend): Backend; members: Recor
       count: OWN, aggregate: OWN, window: OWN, textSearch: OWN, vectorSearch: OWN,
       compilesRelated: "the other model's removed records would count", join: "the other model's removed records would count",
       recurse: "the walk would go through removed records", raw: "a statement of the caller's reads removed records too",
+      queueCheck: "it reads the record itself, to stamp what it writes",
       ...rewrites(UNSTAMPED), patch: UNSTAMPED, patchMany: UNSTAMPED, upsert: UNSTAMPED, transaction: UNSTAMPED
     }
   }

@@ -92,12 +92,15 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     queryUuids: (plan, ctx) => primary.queryUuids(plan, ctx),
 
     save: (model, record, ctx, dirty) => {
-      // Fix the uuid once, up front, so every store keys the row identically; hand each backend its
+      // Fix the uuid once, up front, so every store keys the row identically; hand each secondary its
       // own shallow copy so one store's in-place stamping (e.g. a sync version) can't leak to another.
+      // (The primary gets the record itself, which a check may still bring up to date: `queueCheck`.)
       // Every target gets the same `dirty` hint, so a scoped write on one store never diverges from
       // a full write on another.
       if (typeof record.uuid !== "string" || record.uuid.length === 0) record.uuid = generateUuid();
-      for (const backend of targets) backend.save(model, { ...record }, ctx, dirty);
+      const copies = secondaries.map(() => ({ ...record }));
+      primary.save(model, record, ctx, dirty);
+      secondaries.forEach((backend, i) => backend.save(model, copies[i]!, ctx, dirty));
     },
     // Each store judges a condition on its own copy, as it does a patch's filter. Where the flush depends on it,
     // the primary has judged for all: if it isn't met there, nothing reaches a secondary.
@@ -186,7 +189,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   // Read capabilities follow the primary (that's where reads resolve). `raw` is opaque and
   // backend-native: it can't be fanned to a differently-shaped secondary, so the primary serves it.
   passOn(wrapped, primary, OPTIONAL_READS);
-  passOn(wrapped, primary, ["resave"]); // what it changes, if anything, is between the primary and its server
+  // What a `resave` changes, if anything, is between the primary and its server; and a flush the primary refuses for a check
+  // reaches no secondary.
+  passOn(wrapped, primary, ["resave", "queueCheck"]);
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to

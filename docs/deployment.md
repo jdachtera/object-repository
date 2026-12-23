@@ -100,10 +100,17 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
 
 - `read(model, ctx)` returns a filter ANDed into every query, count, aggregate and the change feed. Of a
   removal, the feed tells those who could read the record, if it was made through this `PolicyBackend`.
-- `write(model, record, ctx)` judges each save against the record sent **and** the stored record it would
-  replace, so a client can't take over a record by naming its uuid. A removal (`remove`, `removeWhere`, a
-  cascade) names its record by uuid alone, so it is judged by the stored record. One the caller can't read
-  or may not write refuses the whole persist; one that isn't there is nothing to remove, and no error.
+- `write(model, record, ctx)` judges each save by the record sent, by the stored record it would
+  replace, so a client can't take over a record by naming its uuid, **and** by what it makes of that one: with the
+  fields hidden from the caller, and with the stored values of those that a save of some fields doesn't name. A
+  removal (`remove`, `removeWhere`, a cascade) names its record by uuid alone, so it is judged by the stored record.
+  One the caller can't read or may not write refuses the whole persist; one that isn't there is nothing to remove,
+  and no error.
+- The stored record is the one there when the write is made. The store looks at it again as it writes, in the same
+  transaction, and where another client has changed it since the rules were asked, they are asked again; so a lock,
+  a hidden flag or a new owner set meanwhile holds. Every built-in store does that, and passes through `observe()`,
+  `HooksBackend` and `multiWriteBackend` too. A backend of your own needs `queueCheck` (`CheckingBackend`) for it:
+  without, or behind a `SyncBackend` or a `RemoteBackend`, a write lands on whatever has come in between.
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
   is saved back. Hide a field in every model that embeds it, too.
