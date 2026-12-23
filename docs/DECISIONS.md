@@ -22,7 +22,8 @@ instead of evicting it.
 - Reason: every other committed write updates cached instances in place.
 - For users: an instance held before a `patch()` shows the patched values afterwards. An `upsert()` of a record that is
   there, and `restore()`, are held to the same: they store the fields they were given, and an edit made on the instance
-  stays one until it is saved.
+  stays one until it is saved. So it is with one made while they wait for their turn, and with what another `upsert()` of the
+  record is to store.
 
 ## 2a. What a `save()` writes
 

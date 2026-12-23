@@ -903,6 +903,58 @@ async function openOver(backend: Backend, store: Backend = backend) {
   };
 }
 
+describe("an upsert() of a record whose instance another caller has, too", () => {
+  onEveryEngine(engines, "stores what it was given, and nothing of what the other is to store", async (backend) => {
+    const { items } = await open(backend);
+    await items.get("1");
+    // Each is told what became of its own.
+    const outcome = await told(
+      items.upsert(eq("uuid", "1"), { set: { n: 1 } }),
+      items.upsert(eq("uuid", "1"), { set: { n: 2, key: "taken" } })
+    );
+    const read = async () => {
+      const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+      return [row!.key, row!.n];
+    };
+    const seen: unknown[] = [outcome, await read()];
+    // The object given is read as the call is made.
+    const row = { n: 3 };
+    const upserting = items.upsert(eq("uuid", "1"), { set: row });
+    row.n = 4;
+    await upserting;
+    seen.push(await read());
+    expect(seen).toEqual([["ok", "refused"], ["one", 1], ["one", 3]]);
+    // Where the record isn't there yet, the second may find the instance the first has made of it.
+    for (let moment = 0; moment < 12; moment++) {
+      const own = { uuid: `n${moment}`, key: `n${moment}` };
+      const inserting = items.upsert(eq("uuid", own.uuid), { set: { n: 1 }, setOnInsert: { key: own.key } });
+      for (let i = 0; i < moment; i++) await null;
+      const outcome = await told(inserting, items.upsert(eq("uuid", own.uuid), { set: { n: 2, key: "taken" } }));
+      const plan = { model: "fot_item", where: eq("uuid", own.uuid).serialize(), order: [], paging: { start: 0 } };
+      expect([moment, outcome, (await backend.query(plan, ctx)).map(({ n }) => n)]).toEqual([moment, ["ok", "refused"], [1]]);
+    }
+    return seen;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+
+  it("leaves an edit made while it waits for the application to save", async () => {
+    for (let moment = 0; moment < 12; moment++) {
+      const store = new InMemoryBackend();
+      const { items } = await open(store);
+      const item = (await items.get("1"))!;
+      const upserting = items.upsert(eq("uuid", "1"), { set: { n: 1 } });
+      for (let i = 0; i < moment; i++) await null;
+      const isEdited = item.n === 1; // (before that, the upsert is the later one)
+      if (isEdited) item.n = 9;
+      await upserting;
+      const plan = { model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } };
+      const n = async () => (await store.query(plan, ctx))[0]!.n;
+      expect([moment, await n(), item.n]).toEqual([moment, 1, isEdited ? 9 : 1]);
+      await items.save(item).persist();
+      expect(await n()).toBe(isEdited ? 9 : 1);
+    }
+  });
+});
+
 describe("a hook that doesn't wait for what it persists", () => {
   it("doesn't end the process when the write it runs for is refused", async () => {
     const unhandled: unknown[] = [];

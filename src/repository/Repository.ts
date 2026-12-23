@@ -1714,9 +1714,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     data: { set?: Partial<InferModel<P>>; setOnInsert?: Partial<InferModel<P>> }
   ): Promise<InferModel<P>> {
     this.assertImmediateWriteAllowed("upsert()");
+    const set: Partial<InferModel<P>> = { ...data.set! }; // now: the caller may go on with the objects it gave
+    const setOnInsert: Partial<InferModel<P>> = { ...data.setOnInsert! };
     await this.queuedFirst();
-    const set = data.set ?? {};
-    const setOnInsert = data.setOnInsert ?? {};
     const pre = await this.preprocessWhere(match.serialize());
     pre.node = substituteNode(pre.node, this.mirrors);
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0, end: 1 } };
@@ -3307,11 +3307,29 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * Save `instance` at once, `only` these fields of it. Refused, it isn't served any more: it has values the store doesn't.
-   * (Not known to the flush where a layer refuses it as it is queued.)
+   * Save `instance` as it is now, at once: all of it, or `only` these fields. Refused, it isn't served any more: it has values
+   * the store doesn't. (Not known to the flush where a layer refuses it as it is queued.)
    */
   private async saveNow(instance: Record_, only?: ReadonlySet<string>): Promise<void> {
-    await this.flushOwn(() => this.enqueueSave(instance, undefined, only)).catch((error: unknown) => {
+    const ours = { ...instance };
+    const queue = () => {
+      // What it holds by its turn may be another's: an edit not saved yet, or what a second call that waits is to store.
+      const now = { ...instance };
+      const names = [...(only ?? new Set([...Object.keys(ours), ...Object.keys(now)]))].filter((name) => now[name] !== ours[name]);
+      const put = (from: Record_) => {
+        for (const name of names) {
+          if (name in from) instance[name] = from[name];
+          else delete instance[name];
+        }
+      };
+      put(ours);
+      try {
+        this.enqueueSave(instance, undefined, only);
+      } finally {
+        put(now);
+      }
+    };
+    await this.flushOwn(queue).catch((error: unknown) => {
       if (this.cache.getInstance(instance.uuid as Uuid) === instance) this.holder.forget(instance.uuid as Uuid);
       throw error;
     });
