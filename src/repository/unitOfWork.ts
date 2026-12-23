@@ -1,9 +1,18 @@
 import type { Backend, InsertMode, PersistResult, RewritingBackend, UnmetRemoval } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
+import { asOne } from "../backends/util/ontoStored.ts";
 
+interface HeldSave {
+  kind: "save";
+  model: string;
+  record: JsonObject;
+  ctx: Context;
+  dirty?: readonly string[];
+  insert?: InsertMode;
+}
 type HeldWrite = (
-  | { kind: "save"; model: string; record: JsonObject; ctx: Context; dirty?: readonly string[]; insert?: InsertMode }
+  | HeldSave
   | { kind: "resave"; model: string; record: JsonObject; ctx: Context }
   | { kind: "remove"; model: string; record: JsonObject; ctx: Context; where?: ExpressionNode; unmet?: UnmetRemoval }
 ) & {
@@ -86,12 +95,15 @@ export class UnitOfWork {
    * stored — `null` for one it removes. Lets a write inside the transaction read its own earlier writes.
    */
   heldRows(model: string): Map<string, JsonObject | null> {
-    const rows = new Map<string, JsonObject | null>();
+    const last = new Map<string, HeldSave | null>();
     for (const write of this.held) {
       if (write.model !== model || write.kind === "resave") continue;
-      rows.set(String(write.record.uuid), write.kind === "save" ? write.record : null);
+      const uuid = String(write.record.uuid);
+      const before = last.get(uuid);
+      // (Another repository of the transaction's may have saved another field of it before.)
+      last.set(uuid, write.kind === "remove" ? null : before ? asOne(before, write) : write);
     }
-    return rows;
+    return new Map([...last].map(([uuid, save]) => [uuid, save && save.record]));
   }
 
   /**
