@@ -22,8 +22,8 @@ export interface WebSocketTransportOptions {
   onClose?: () => void;
   /**
    * Reopen the change feed when the connection drops (default on): after `initialDelayMs` (default
-   * 500), doubling up to `maxDelayMs` (default 30,000), until it is back or the feed is closed. `false`
-   * leaves a dropped feed closed until the next request opens a new connection.
+   * 500), doubling up to `maxDelayMs` (default 30,000), until a connection has stayed open for ten seconds
+   * or the feed is closed. `false` leaves a dropped feed closed until the next request opens a new connection.
    */
   reconnect?: false | { initialDelayMs?: number; maxDelayMs?: number };
   /**
@@ -69,6 +69,8 @@ export class WebSocketTransport implements Transport {
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = 0;
+  /** When the connection in use opened. */
+  private openedAt = 0;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private lastHeard = 0;
   /** The server on this connection answers pings. */
@@ -155,6 +157,9 @@ export class WebSocketTransport implements Transport {
   private lost(socket: WebSocketLike): void {
     if (this.dropped.has(socket)) return;
     this.dropped.add(socket);
+    // One that stayed up a while starts the backoff over. One closed at once (by a server that refuses this
+    // client only then) keeps backing off, or it would be reopened twice a second for good.
+    if (this.socket === socket && Date.now() - this.openedAt > 10_000) this.reconnectDelay = 0;
     if (this.socket === socket || this.socket === null) {
       this.socket = null;
       this.connecting = null;
@@ -178,7 +183,7 @@ export class WebSocketTransport implements Transport {
     this.reconnectDelay = 0;
   }
 
-  /** After a drop, while a feed is open: try again after a growing delay, until a connection opens. */
+  /** After a drop, while a feed is open: try again, after a delay that grows until a connection has stayed up. */
   private scheduleReconnect(): void {
     const options = this.options.reconnect;
     if (options === false || this.closed || this.listeners.size === 0 || this.reconnectTimer) return;
@@ -263,7 +268,7 @@ export class WebSocketTransport implements Transport {
       if (settled) return;
       settled = true;
       this.socket = socket;
-      this.reconnectDelay = 0;
+      this.openedAt = Date.now();
       this.startHeartbeat(socket);
       const resuming = !!this.lastEventId;
       if (this.listeners.size > 0) this.sendSubscribe(socket);

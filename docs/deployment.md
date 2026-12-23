@@ -64,7 +64,8 @@ every client shares (and for WebSocket clients), host the adapter in a Durable O
 session cookie or bearer token, verify it, and return `{ identity }` (with a `scope` for what else your
 rules ask, such as the tenant). **Without one, every request runs
 as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
-refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, and for a change feed
+refuses the request (HTTP) or closes the connection (WebSocket). A client with an open change feed tries
+again after a delay that doubles, up to 30 seconds (`reconnect`). For a WebSocket, and for a change feed
 over HTTP (`GET /changes`), the context is resolved once, when the connection opens, and holds for as long
 as it stays open: short-lived tokens need a reconnect to refresh.
 

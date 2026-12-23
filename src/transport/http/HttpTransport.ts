@@ -202,8 +202,10 @@ export class HttpTransport implements Transport {
           for (const line of frame.split("\n")) {
             if (line.startsWith("id:")) id = line.slice(3).trim();
             else if (line.startsWith("data:")) {
-              deliverEvent(JSON.parse(line.slice(5).trim()), [onEvent]);
-              if (id) feed.lastId = id;
+              deliverEvent(parsed(line.slice(5)), [onEvent]);
+              // Also past one that can't be read: asked for again, it would come again. An id no header can hold
+              // would fail every request from here on.
+              if (id && /^[\x20-\x7e]{1,200}$/.test(id)) feed.lastId = id;
             }
           }
         }
@@ -212,6 +214,15 @@ export class HttpTransport implements Transport {
       // Aborted by the caller, or the connection dropped.
     }
     return "ended";
+  }
+}
+
+/** An event's text as JSON; `undefined` where it isn't any. */
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }
 
