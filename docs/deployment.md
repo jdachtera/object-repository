@@ -170,7 +170,10 @@ A refusal reaches the client with its code and details, as a typed error (`Valid
 `UniqueConstraintError`, `PolicyError`, `ScanLimitError`; others as `RemoteError` with the code). Anything else — a
 driver error, a bug — reaches it as `BACKEND_ERROR: An internal error occurred.` (`COMMAND_ERROR` from a
 command, `SYNC_ERROR` from the sync adapter), so table names, hosts and stack traces stay on the server;
-log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. An answer that can't be written as
+log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. A command's guard refuses with
+`FORBIDDEN` and its input check with `INVALID_INPUT` whatever they throw, with the text of a `CommandError`, a
+validator's error or a plain `new Error("Only team leads may do this.")`; anything else (their query failed) goes
+to `onError`, and the client is told no more than the code says. An answer that can't be written as
 JSON (a command that returns a bigint) is `INTERNAL: The request could not be handled.` to the client, and goes
 to `onError` too, as does a change event that can't: the subscriber goes without it.
 

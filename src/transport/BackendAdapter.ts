@@ -31,7 +31,7 @@ import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import type { TransportAdapter, WireRequest, WireResponse } from "../core/Transport.ts";
 import { executeCommand, CommandError, type CommandMap, type CommandReply } from "./command.ts";
 import { ValidationError } from "../properties/schema.ts";
-import { RemovalConditionError, ScanLimitError } from "../core/errors.ts";
+import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -603,6 +603,7 @@ export class BackendAdapter implements TransportAdapter {
   private async command(params: unknown, ctx: Context): Promise<WireResponse> {
     if (!this.commands) return err("UNSUPPORTED_METHOD", "This adapter has no commands registered.");
     const { name, input } = (params ?? {}) as { name?: unknown; input?: unknown };
+    const report = (internal: unknown) => this.report(internal, { method: "command", params }, ctx);
     const changes: ChangeEvent[] = [];
     // Only models the client may see — the change feed's rule: a command that writes the journal, or a
     // concurrent write to a model this adapter doesn't expose, must not hand the client those rows.
@@ -610,11 +611,11 @@ export class BackendAdapter implements TransportAdapter {
       if (this.modelAllowed(event.model)) changes.push(event);
     }, ctx);
     try {
-      const value = await executeCommand(this.commands, name, input, ctx);
+      const value = await executeCommand(this.commands, name, input, ctx, report);
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
       if (error instanceof CommandError) return err(error.code, error.message, error.details);
-      return safeError("COMMAND_ERROR", error, (internal) => this.report(internal, { method: "command", params: params as never }, ctx));
+      return safeError("COMMAND_ERROR", error, report);
     } finally {
       unsubscribe();
     }
@@ -708,15 +709,13 @@ function err(code: string, message: string, details?: Record<string, unknown>): 
 function safeError(code: string, error: unknown, report?: (error: unknown) => void): WireResponse {
   // The client's own answers — its input refused, a unique key taken, the access policy, a search too
   // large — go back in full, with their code and details, so the client can rebuild the typed error (`RemoteBackend`).
-  if (error instanceof ValidationError || error instanceof UniqueConstraintError || error instanceof PolicyError || error instanceof ScanLimitError || error instanceof RemovalConditionError) {
-    return errorResponse(error);
-  }
+  if (isRefusal(error)) return errorResponse(error);
   report?.(error);
   return err(code, "An internal error occurred.");
 }
 
 /** A refusal the client is told about in full: its code, message, and what rebuilds the typed error. */
-export function errorResponse(error: ValidationError | UniqueConstraintError | PolicyError | ScanLimitError | RemovalConditionError): WireResponse {
+export function errorResponse(error: ObjectRepositoryError): WireResponse {
   if (error instanceof ValidationError) {
     const issues = error.issues.map((issue) => ({
       message: issue.message,
