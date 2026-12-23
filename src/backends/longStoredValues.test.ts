@@ -76,6 +76,41 @@ describe.skipIf(!live)("a stored text that is too long for Postgres to build", (
     });
   }
 
+  it("an index is passed over by a role that may run no DO block, and in a transaction of the application's own", async (context) => {
+    if (!pool) return context.skip();
+    const refused = Object.assign(new Error("permission denied for language plpgsql"), { code: "42501" });
+    const asked = pool;
+    const query = async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith("DO")) throw refused;
+      return asked.query(sql, params);
+    };
+    const client = new pg.Client({ connectionString: process.env.PG_URL ?? "postgres://test:test@127.0.0.1:5432/test" });
+    await client.connect();
+    try {
+      for (const open of [() => new PostgresBackend({ query }), () => new PostgresBackend(client)]) {
+        const define = async (index?: true) => {
+          const told: string[] = [];
+          const orm = new RepositoryManager({ backend: open(), onProvisionError: (_model, error) => told.push(String((error as Error).message)) });
+          const docs = orm.define({ name: "lsv_docs", properties: { owner: text({ index }), body: text({ index }) } });
+          await orm.ready();
+          return { told, found: (await docs.all().filter(eq("owner", "ann")).list()).map((doc) => doc.uuid), docs };
+        };
+        await pool.query(`DROP TABLE IF EXISTS "lsv_docs"`);
+        const { docs } = await define();
+        await docs.create({ uuid: "mine", owner: "ann", body: "a quick fox" });
+        await docs.create({ uuid: "long", owner: "mallory", body: incompressible(4000) });
+        await client.query("BEGIN");
+        const { told, found } = await define(true);
+        await client.query("COMMIT");
+        expect({ told, found }).toEqual({ told: [expect.stringContaining(`"body" on "lsv_docs" wasn't built`)], found: ["mine"] });
+        const built = await pool.query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'lsv_docs' ORDER BY indexname");
+        expect(built.rows.map((row) => row.indexname as string)).toEqual(["lsv_docs_owner", "lsv_docs_pkey"]);
+      }
+    } finally {
+      await client.end();
+    }
+  });
+
   it("a unique index leaves the model without it unusable, and says why", async (context) => {
     if (!pool) return context.skip();
     await pool.query(`DROP TABLE IF EXISTS "lsv_docs"`);

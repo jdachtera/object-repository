@@ -3395,9 +3395,15 @@ export class SqlBackend
       if (index.unique || this.dialect.name !== "postgres" || !(await this.nativePartialIndexes()))
         return this.createIndexOnce(model, index.name, name, create(name));
       // Any user can have stored a value that is too long for it, while the field had no index. That must not stop every
-      // query of the model, nor abort a transaction this runs in.
+      // query of the model, nor abort a transaction this runs in: there the database itself has to pass over it. Not
+      // elsewhere, for a role may be refused a `DO` block.
+      const isInside = this.isScoped || (await this.exec.transactionOpen?.().catch(() => true));
       const orNone = `DO $index$ BEGIN ${create(name)}; EXCEPTION WHEN program_limit_exceeded THEN NULL; END $index$`;
-      await this.createIndexOnce(model, index.name, name, orNone);
+      try {
+        await this.createIndexOnce(model, index.name, name, isInside ? orNone : create(name));
+      } catch (error) {
+        if ((error as { cause?: { code?: unknown } }).cause?.code !== "54000") throw error; // program_limit_exceeded
+      }
       if ((await this.indexNames(model))?.has(name) !== false) return;
       this.unbuilt.add(name);
       this.notice(
