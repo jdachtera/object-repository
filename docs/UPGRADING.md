@@ -130,6 +130,20 @@ What an application on 3.0.0-rc.9 meets:
   transaction, for records that only make sense together. A refusal of what was queued before is told by the
   next `persist()`. Of two managers over one backend, `persist()` can now reject because the other's flush was
   refused and took these writes along: they had been lost without a word.
+- **Saves in memory and on IndexedDB** write only the fields that changed. Code that relied on a save to put back the
+  whole record has to set the fields.
+- **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them.
+- **While IndexedDB is blocked** by another tab, `persist()` rejects with `SchemaUpgradeBlockedError`, and so do the calls
+  that wait behind it. Saves and removals stay queued, and the next `persist()` stores them in order; make a `create()`,
+  `patch()`, `upsert()` or `removeWhere()` that rejected again.
+- **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left
+  them, and `removeWhere()` throws `ReferenceRestrictError` at the call, not at the commit.
+- **Hooks:** what a `HooksBackend` hook saves is part of the write the hook runs for, also with a repository of another
+  manager: it is stored with that write or not at all, and the hook's `persist()` is told which. A `create()`,
+  `patch()` or `upsert()` in a hook is made after that write, and not if it is refused. An audit line that has to stay
+  when the write is refused must be written outside the hook.
+- **Patch operations come from their builders.** If your code writes them as plain objects (`{ kind: "inc", by: 1 }`),
+  `patch()` refuses them: use `inc(1)`, `push(...)` and so on, or `set(value)` to store a value that looks like one.
 - **Records that are there already:** on Mongo, `create()` is refused, or tells that it gave way, where another
   process inserted the uuid at the same moment, and `insertOne` and `insertMany` of `compat/mongo` are refused
   for a stored `uuid`, which they overwrote.
@@ -150,6 +164,10 @@ What an application on 3.0.0-rc.9 meets:
   3.0 can't restore: look for such patches in your code, and correct the records from another source. Filters,
   sorts and groups over such expressions now find what they say. A computed patch whose result a number doesn't
   hold exactly is refused.
+- **Arithmetic on Postgres and MySQL** is computed in doubles, as in JavaScript. Sums and products of `integer()` fields
+  between 2^53 and 2^63 were exact there and are rounded now: keep such numbers in `bigint()` or `decimal()` fields. An
+  expression index built by hand on the SQL the library sent for arithmetic or `lower()` has to be built anew from the
+  new text.
 - **Filters on a `decimal()` with more digits than the field:** `lte("price", "9.995")` on a field of scale 2 no
   longer finds 10.00, and `lt("price", 1000000)` on a `decimal(8,2)` finds every amount.
 - **Expressions over values of another kind:** arithmetic over text, `concat` of a number or a boolean, and a computed
@@ -224,6 +242,18 @@ What an application on 3.0.0-rc.9 meets:
   forgotten.
 - **Field-level sync under an access policy** reads the logged changes of the records a pull or push names: run
   `compact()` regularly.
+  A record with more than 200 logged changes is put together at its next push where there is a policy or a `stamp`
+  hook, and its older `history()` entries go. Copy them elsewhere (in `beforeCommit`, say) if you need them.
+- **The `stamp` hook** runs for every saved change, also of clients without `based` and on targets without
+  `compareAndSet`. For a field-level change `record` is what the change makes of the stored record. If your hook took a
+  base for granted, handle `current` being `null`.
+- **Pushes under a policy** are held to what other processes store: where one was first, the push is read and judged
+  again, and `beforeCommit` may be called again for it. Server code that calls `target.push()` itself while clients
+  push from other processes passes `{ judge: (change) => change }` to take part in that.
+- **Offline data:** use one local database, `SyncBackend` and transport for each signed-in account, and keep data you
+  don't sync in a database of its own ([sync.md](sync.md)).
+- **Clients over `StreamTransport`:** update them before you give the server a schema version. One on rc.9 or before
+  fails its handshake there if a repository was defined first.
 - **Text indexes:** on SQLite and D1, one that an interrupted start or a failed migration step left empty is
   filled at the first start. On Mongo, one built by rc.9 reads a record's `language` field as the language of the
   text; a model with such a field is told so through `onProvisionError`: drop the index and add it again in a
@@ -364,6 +394,19 @@ list says so.
   `onError` hears of it. Throw a `CommandError` for text meant for the user.
 - **Requests a server can't rebuild** from the keys it knows are refused (`INVALID_REQUEST`): a plan, filter, sort key,
   aggregate or patch with a node type or a key of your own.
+- **Access rules answer at once.** `read` returns a filter or `null` (not `undefined` or `false`), `hide` an array or
+  `null`, `write` a boolean. An `async` rule, which used to let everything through, fails the request with
+  `BACKEND_ERROR` and is told to `onError`: look things up when you build the context. `write` is asked about up to
+  three records of a save, and again if the record has changed meanwhile, so it must have no side effects.
+- **`models: null`:** set `expose`. Without it, names of a database's catalog and another spelling of a registered model's
+  name are refused with `FORBIDDEN_MODEL`; every other table can still be named.
+- **Server code has to call `persist()` for what it saves.** A client's request handled by a `BackendAdapter` used to
+  store what server code had saved on the same backend; it stores the client's writes alone now.
+- **Expressions of clients** that could make a text more than 100 times as long as its parts are refused
+  (`INVALID_REQUEST`). Set `statement_timeout` (Postgres) or `max_execution_time` (MySQL) in the database besides: the
+  library's own timeout stops waiting, not the statement.
+- **Reconnecting:** if WebSocket clients seem slow to come back after a deployment, check that the server accepts them
+  (`allowedOrigins`, `context`): they wait longer each time for a server that closes connections as they open.
 - **Limits** that are new:
 
   | What | Limit | Past it |
@@ -448,6 +491,12 @@ list says so.
 - Without `queueRewrite` (`RewritingBackend`), a patch the store can't compute is written with `patchMany`, only while the
   record is as it was read, and tried again otherwise; several records may then be patched in part. A decorator
   that has nothing to do with a write forwards it.
+- `queueCheck(model, uuid, check, ctx)` (`CheckingBackend`), for a backend beneath a `PolicyBackend`: the next persist hands
+  the stored record to `check` before it writes anything, with no other write in between, and what it throws takes the
+  persist back. Without it, a write in flight can still undo what someone else has just set. A decorator passes it on,
+  and hands over the queued records themselves, not copies: the check may bring one up to date.
+- A `SyncTarget` of your own, or a subclass that overrides `push`, works as before: the adapter judges its pushes one after
+  the other. To have them judged where they are stored, set `judges` and ask `options.judge` about each change.
 - `textSearch` has a fifth argument, `{ match }`. A backend that heeds it, and a decorator that passes it on, says so
   with `textMatchesAny: true`; without that, `match: "any"` is searched the portable way. `textScoresSpanTable: false`
   says that its scores depend on nothing but the record: only then does a `PolicyBackend` with a read rule use it.

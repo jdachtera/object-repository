@@ -51,6 +51,41 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - A command's guard or input check passed on the text of any error, a driver's with its table names and hosts too
   (2.0.0 and 3.0.0-rc.9). That goes to `onError` now; a `CommandError` and a plain `new Error("...")` still
   reach the client.
+- With a save or removal in flight, a client could undo what someone else had just set on the record: a lock, a hidden
+  flag, a new owner (3.0.0-rc.9; 2.0.0 never looked at the stored record). A write under an access policy is held to
+  the record as the store has it when it is written, on every built-in store; so is a pushed change with sync, also
+  where another process or a `merge` hook changed the record in between. `write` is asked about what a save of some
+  fields makes of the stored record, too. A backend of your own needs `queueCheck` for it (`CheckingBackend`).
+- A client's request stored, was answered with, or lost what the server's own code or another request had queued on the
+  same store (2.0.0 and 3.0.0-rc.9). It carries its own writes alone now, also where a rule or a hook refuses it
+  half-way, and its answer names no record a hook wrote along that the client may not read.
+- With field-level sync, any user could read what another's removed record had held, and take it over, by writing to
+  its uuid (3.0.0-rc.9). A removed record stays its owner's: nobody else can bring it back, leave an edit waiting for
+  its return, or remove it once more. A removal of a uuid the server has never seen holds back only the user it came
+  from.
+- With sync, a client that named no base got round the `stamp` hook, and could write what only the server sets
+  (3.0.0-rc.9). The hook runs for every saved change now.
+- While a field was being renamed, sync served and took a hidden field under its old name (3.0.0-rc.9).
+- A save that named a record by another spelling of its uuid (an ObjectId in capitals, a Postgres uuid without dashes)
+  could erase the fields hidden from the caller (3.0.0-rc.9). It keeps them.
+- An access rule that was `async` by mistake let every write through, and a `read` that forgot its `return` every
+  record (3.0.0-rc.9). Such an answer is an error now, told to `onError`.
+- With `models: null` and no `expose`, a client could read the database's own catalog, and on SQLite a model under
+  another spelling of its name, past a policy that goes by the name (3.0.0-rc.9). Both are refused. Set `expose` all
+  the same: any other table can still be named.
+- Every client was told the names of all models and fields in the server's migrations (3.0.0-rc.9). It hears of those
+  it can reach and see.
+- A small request could hold the server up for seconds or minutes, or take its memory: a crafted `decimal()` or
+  `bigint()` value, nested text functions and arithmetic, groups, sorts and joins over long texts, search terms of odd
+  characters, many changes of one record in a push (3.0.0-rc.9; the arithmetic on 2.0.0 too). These cost what their
+  size suggests now, and an expression that can make a text more than 100 times as long is refused
+  (`INVALID_REQUEST`).
+- A server that hands values of a request to `patch()` itself: a plain object shaped like an operation was carried out
+  as one, so a user could copy a hidden field into a visible one (2.0.0 and 3.0.0-rc.9), and a key like
+  `prefs.__proto__.isAdmin` wrote into every object of the process (3.0.0-rc.9). Operations come from their builders
+  alone now, and such a key is refused.
+- A sync server a device doesn't trust could write into the device's outbox and sync state, or have its later edits
+  lose to everybody else's by a version from the far future (3.0.0-rc.9).
 - Two samples in the docs left a server open, so look at what you copied. With README's, anyone could store
   records without an owner (2.0.0 and 3.0.0-rc.9): its write rule refuses a caller without an identity now, and
   it passes a `context`. With the Durable Object's, anyone who reached the object could publish events to every
@@ -98,8 +133,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   replica refuses, with the uuids of both records.
 - For backends, decorators and sync targets of one's own, all optional: `Backend.resave()`, a condition on
   `Backend.remove()` (`where`, `unmet`, `RemovalConditionError`), `queueRewrite` (`RewritingBackend`: a
-  queued write computed from the record as it stands when it is written), `textMatchesAny` (`TextSearchingBackend`:
-  `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
+  queued write computed from the record as it stands when it is written), `queueCheck` (`CheckingBackend`: a look at
+  a stored record before the flush writes, which can take it back), `registeredAs`, `textMatchesAny`
+  (`TextSearchingBackend`: `textSearch` heeds `match`), `SyncTarget.standing()` and `SyncPullOptions.merged`.
 - `migrate(migrations, { settleContracts: ["0001_drop_nick"] })` gives up a contract an earlier run left
   owed: it is recorded as done and never run. `plan()` warns when a release would drop a field or model the
   build still declares (`SCHEMA_STILL_DECLARED`), and of a contract a later migration has overtaken
@@ -111,7 +147,7 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   time fails its `reconcile()` with `TIMEOUT` instead of holding up the later ones. `onRejected` is handed
   the refused record as it was on the device (`local`).
 - For sync targets of one's own, optional: `SyncTarget.atomic(ctx)` and `push`'s third argument
-  (`SyncPushOptions.part`).
+  (`SyncPushOptions.part`, and `judge` with `SyncTarget.judges`: an access policy asked where the changes are stored).
 - `pnpm bench` times `nearest()` and `search()` through an index.
 - `PolicyBackend` passes `search(query, { index })` on to the engine's own full-text search with the read
   rule in the query, and refuses a search through a hidden field. On SQLite, whose scores depend on the
@@ -308,6 +344,25 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - MySQL: `dropField` drops the indexes over several fields that include it, as on the other engines. MySQL left
   them over the remaining fields, where a unique one refused valid records.
 - `PolicyBackend` refuses a patch of the uuid.
+- A write under a `PolicyBackend` is judged once more if the record has changed by the time it is written, and `write` is
+  asked about up to three records of a save: the one sent, the stored one, and what the save makes of it. What a client
+  is told of its save is the record as stored.
+- The writes of a `HooksBackend` hook, also with another manager's repository, are stored with the write the hook runs
+  for, or not at all, and the hook's `persist()` says which.
+- In memory and on IndexedDB `save()` writes only the changed fields, as on the other engines: a `patch()` made before
+  the `persist()` isn't undone, and two tabs don't overwrite each other's fields.
+- In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `removeWhere()` throws `ReferenceRestrictError` itself,
+  not the commit, and `get()` returns records as the transaction has left them.
+- Arithmetic over `integer()` fields on Postgres and MySQL is computed in doubles, as in memory. Past 64 bits it failed
+  the query for everybody; between 2^53 and 2^63 it was exact and is rounded now. Bitwise operators take the last 64
+  bits.
+- A text made by a value expression has a longest, 4 million characters. An expression that could make one more than 20
+  times as long as its parts is computed in memory (`onScan` hears of it).
+- `WebSocketTransport` waits longer each time for a server that closes connections as they open: its delay starts over
+  only after one has stayed open for ten seconds.
+- Sync: a field-level record with more than 200 logged changes is put together at its next push where the server has a
+  policy or a `stamp` hook, and its older `history()` entries go. A change with a version lower than one of its field
+  versions is refused.
 - `attachWebSocketServer` closes a connection that `context` refuses with code 1008.
 - `inList` and `notInList` over records in memory look a value up instead of going through the list for each, and
   `InMemorySyncTarget` no longer goes through its log for each pushed change.
@@ -435,6 +490,32 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Fixed
 
+- A client's `patch()` that met another save of the record on the server could put the record's other fields back on the
+  client, and a later save of the old value was not written.
+- A `create()`, `patch()`, `upsert()` or `removeWhere()` in a transaction on SQLite, D1, IndexedDB, Mongo and in memory
+  was lost when a later `persist()` was refused and the callback went on. A record removed with `removeWhere()` and made
+  again in one transaction was refused or lost there, and saving a record read after a patch undid the patch.
+- `upsert()` and `removeWhere()` missed records that were queued or being stored when they were called. `upsert()` and
+  `restore()` stored edits of a held instance that were never saved (Postgres, MySQL).
+- After a flush whose answer was lost, a field set back to its old value is written again.
+- Mongo: two processes that `create()` one record at the same moment were both told it was inserted; the second gets
+  `UniqueConstraintError`, or `inserted: false` with `"ignore"`. A `create()` of a record another process had removed
+  stored only a part of its fields. A deeply nested expression ran the process out of memory.
+- IndexedDB, while another tab holds up an upgrade: a `create()` that failed was stored by the next `persist()` all the
+  same, and removals with `onDelete` consequences and the writes of a `multiWriteBackend`'s secondary were lost. What
+  every manager has queued stays queued, in order.
+- `create()` stores the data as they are at the call, also when the caller changes the object afterwards.
+- Grouping, counting, sorting, joining, `in` lists and unique checks over long texts that begin alike took a time that
+  grew with the square of their number, and so did text search over texts with many combining marks, and `addToSet()`
+  and `pull()` with thousands of values.
+- `StreamTransport` connects to a server with a schema version when repositories are defined before the handshake: the
+  feed that server refused failed the handshake. Requests fail with the server's reason when it closes the connection.
+- `HttpTransport`'s change feed passes over an event that isn't JSON, where it asked for it again and again, and a large
+  event no longer blocks the client for seconds. A `persist()` of more than 10,000 records through a `RemoteBackend`
+  with an open feed takes a time that grows with their number.
+- A synced field named like something every object has (`constructor`, `valueOf`) no longer stops the sync, and
+  `compact()` no longer brings back fields of an earlier record of a uuid where whole-record and field-level clients
+  share a log.
 - Value expressions over `decimal()` and `bigint()` fields compute with the number the field holds, in filters,
   sorts, groups, aggregates and computed patches. `price: set(add(field("price"), 1))` stored 1.00 in every
   record. `coalesce(field("price"), 0)`, and `cond` or `switchExpr` of an amount and another number, compare,

@@ -11,15 +11,19 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Queries and writes
 
-- `arithmetic-out-of-range`, probed on Postgres and MySQL: arithmetic that leaves the range of the engine's type fails the whole query, where the reference computes in doubles: `mul` of two `integer()` fields past 2^63, a `float()` past 1.8e308, and `toInt` (Postgres) or `bitAnd` (both) of a number past 2^63, for which SQLite has another answer. One record with two large integers makes `sum(mul(field("n"), field("m")))` fail for everybody. Casting the operands to double would settle it, and changes the SQL of all arithmetic.
 - `nested-transaction`, probed: an `orm.transaction()` inside another is a transaction of its own. It stays committed when the outer one rolls back, on every engine, and with a pool it waits without end on a row the outer one has written (Postgres). Only on a single Postgres or MySQL connection is it a savepoint of the outer one. Needs a decision on what it should be.
 - `refused-transaction-takes-others`, probed in memory and on IndexedDB: where there is no `AsyncLocalStorage`, as in a browser, what was saved and not persisted before a transaction is stored with its commit. If the commit is refused (a unique key, say), those writes are dropped with it, and their own `persist()` resolves.
+
+- `restrict-swept-along`, probed, on rc.9 too: a hard removal that `onDelete: "restrict"` forbids, queued by one manager and taken along by the `persist()` of another over the same store, is stored without the check. The first manager's own `persist()` then rejects with `ReferenceRestrictError` although the record is gone.
+- `lost-commit-outside-instance`, probed: an instance held outside a transaction is saved in it through `tx.repository()`, and the commit's answer is lost. Setting the field back to its old value and saving writes nothing, and the store keeps the transaction's value.
+- `float-overflow`, read: arithmetic over `float()` fields whose result passes 1.8e308 fails the whole statement on Postgres and MySQL.
 
 ### Sync
 
 - `sync-log-not-migrated`, probed in every mode: a migration on the server doesn't reach the sync log. After a `renameField`, a device that starts with an empty store gets every record nobody has saved since without the renamed field. Keeping the old field declared with `mirrors` on the clients is the way around it ([sync.md](sync.md#guarantees--limits)).
 - `newly-hidden-field-refuses-edit`, probed in every mode: when a policy starts to hide a field, devices still hold it and send it with their next edit of each record. The server refuses that push (`FORBIDDEN`), and the edit goes to `onRejected`. The edit after it goes through. Needs a decision: refuse, or keep the stored value and take the rest.
 - `partition-move-field-level`, probed: with `fieldLevel`, a log split with `partition` and no `read` rule on the adapter, a record moved to another partition by a device that doesn't know a concurrent edit of another field arrives there with the old value of that field, and keeps it. With a `read` rule, as sync.md advises, it is right.
+- `field-mode-seed-20040`, probed: one of 400 random histories of field-level sync ends with a value of a record that was removed. Not analysed.
 
 ## Low
 
@@ -45,6 +49,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `tiny-vectors-32bit`, probed: on Postgres, an exact cosine search can rank stored vectors of a length around 1e-22 to 1e-21 wrongly. Other lengths and metrics are right. Checking each vector's length would double the time of every such search.
 - `mysql-negative-zero-group`, probed: grouping by a computed value that is 0 in one record and -0 in another gives two groups with the key 0 on MySQL, one on the reference.
 - `fractional-mod`, probed on SQLite, Postgres and MySQL: `mod()` by a fraction takes the rest of the quotient as the engine rounds it: 1.5 by 0.1 is 0 there and 0.0999… in JavaScript.
+- `mod-past-2-53`, probed: `mod()` of doubles whose quotient is past 2^53 is inexact on Postgres and SQLite, and SQLite's bitwise operators stop at the ends of the 64-bit range.
 - `mongo-number-in-odd-text`, read: in a path of an `embedded()` or undeclared field, arithmetic on Mongo counts a text in hexadecimal, octal or binary (`"0x10"`) and an array of one number as 0, where the reference reads the number.
 
 ### Writes and stores
@@ -56,6 +61,11 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `object-in-text-column`, probed: with `models: null` on a server, an object or array sent for a `text()` column is stored as `[object Object]` on MySQL or as an array literal on Postgres, and fails on SQLite.
 - `mongo-text-index-remembered`, read: `MongoBackend` notes at the start which text index a collection has. If another process replaces it during a rolling deploy, searches run against the new one until a restart.
 - `older-dialect-whole-embedded`, probed: a filter on a whole `embedded()` field through a `SqlDialect` written for 3.0.0-rc.9 fails on SQLite with "bad JSON path". It does on rc.9 too.
+
+- `changes-unwritten-fields`, probed: an event of `changes()` on SQL and Mongo gives the fields a save didn't write as the saver knew them. Repositories correct that for themselves, a subscriber of the raw feed can't.
+- `hook-removals-at-commit`, read: removals a hook makes while a transaction commits don't get their `onDelete` consequences.
+- `mongo-undo-crosses`, read: on a standalone Mongo, undoing a refused flush can overwrite or remove what another client has written to the same uuid meanwhile. A replica set has transactions.
+- `long-uuids-collide`, read: maps by uuid (the in-memory store, identity maps) go through every entry for uuids of more than 16,383 characters.
 
 ### Migrations
 
@@ -70,6 +80,9 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Sync
 
+- `record-grows`, read: a record's size and number of fields aren't bounded over many pushes by someone who may write it, nor is the log of a record saved whole until `compact()` runs.
+- `merge-hook-copies`, read: a `compareAndSet` target with a `merge` hook stores and answers one merged copy for each based change of a push.
+- `pull-without-end`, probed: `reconcile()` goes on for as long as the server says there is more, also over empty pages.
 - `compact-window-across-processes`, read: if `compact()` runs in another process and an edit revives a removed record within the few milliseconds between its last read and its delete, a field value from before the removal can stay on a device that pulled in that moment. The condition a removal can carry doesn't close it: the deleted rows don't change, a newer one appears beside them. It needs a condition over the log's other rows, or a lock.
 - `sync-sends-whole-record`, gap: every pushed edit carries the whole record, its vector included ([PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md)).
 - `unanswered-push-after-restart`, probed, based mode: the server merged an edit or still had it under way, no answer came, the app was restarted, and the record is edited again before the next sync. That edit is then merged from the version before both, or comes to `onConflict`. Without a restart it is right. It needs a stored note before every push.
@@ -86,7 +99,6 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Transports
 
-- `stream-error-frame`, read: `StreamTransport` rejects every request in flight when the server sends an `error` frame. A versioned server refuses the feed a repository opens when it is defined, before the handshake, and that fails the handshake then under way.
-- `websocket-reconnect-delay`, read: `WebSocketTransport` starts its delay over with each connection that opens, so a client with an open feed whose server closes at once comes back every 500 ms.
-- `sse-bad-frame`, read: an SSE frame that isn't JSON ends the feed of an `HttpTransport`, which asks for the same event again and again.
 - `held-feed-not-resumed`, read: while the server hasn't noticed that an old connection is dead (a sleeping laptop), a client that reconnects can't resume its feed and reads again.
+- `client-answer-size`, probed: `HttpTransport` and `WebSocketTransport` don't bound what they read, so a server can fill a client's memory. `StreamTransport` has `maxFrameBytes`.
+- `client-redirects`, read: `HttpTransport` follows redirects, and `fetch` sends custom headers, an API key say, along to another host.
