@@ -545,6 +545,21 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Fixed
 
+- `page()` over a field nobody declares, a path into an `embedded()` field, an array or a relation whose record is gone
+  repeated records without end, or ended early. A text among the numbers of such a field left the whole list unsorted.
+- On MySQL, one text longer than `sort_buffer_size` failed every list sorted by its field; on Postgres and MySQL, so did
+  arithmetic whose result a double can't hold (inside a transaction on Postgres it still does).
+- On Postgres, a model whose index met a text too long for one didn't work at all. It works without the index, and
+  `onProvisionError` is told.
+- On SQLite, grouping by a computed whole number past 2^53 failed for clients.
+- `recurse()` on SQLite and Postgres went round a cycle in the data once for every row of the table.
+- Mongo: of the indexes of a new collection, one was now and then not built until the next write.
+- A field that another manager declares while a write of the model is under way no longer fails that write.
+- A hook of `observe()` that throws no longer fails an operation that was carried out, and
+  `DurableObjectSocketHost.publish()` goes on to the other sockets where `visible` throws for one.
+- A repository keeps the results of the last 1,000 queries, where it kept all since the last write, and a server's
+  repositories no longer keep every record that clients write.
+- `count()` on IndexedDB of what is below the lowest or above the highest key is 0, where it threw a `DataError`.
 - A client's `patch()` that met another save of the record on the server could put the record's other fields back on the
   client, and a later save of the old value was not written.
 - A `create()`, `patch()`, `upsert()` or `removeWhere()` in a transaction on SQLite, D1, IndexedDB, Mongo and in memory

@@ -388,6 +388,21 @@ function bigintKeyExpr(stored: string): MongoExpr {
   };
 }
 
+/**
+ * `createIndex`, asked again where Mongo gave it up for the collection's sake: the indexes of a new one are asked for all at
+ * once, each of which makes it, and one of those who come second can find it gone (NamespaceNotFound).
+ */
+async function buildIndex(collection: MongoCollection, keys: Record<string, unknown>, options: object): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await collection.createIndex(keys, options);
+      return;
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== 26 || attempt === 5) throw error;
+    }
+  }
+}
+
 /** Every BSON type a stored value can have but `null`: what a unique index's key fields must hold. */
 const NON_NULL_TYPES = ["double", "string", "object", "array", "binData", "objectId", "bool", "date", "int", "long", "decimal"];
 
@@ -1082,9 +1097,7 @@ export class MongoBackend
   private async keyIndex(model: string): Promise<void> {
     const { field } = this.identityFor(model);
     if (field === "_id") return;
-    await this.db
-      .collection(model)
-      .createIndex({ [field]: 1 }, { unique: true, sparse: true })
+    await buildIndex(this.db.collection(model), { [field]: 1 }, { unique: true, sparse: true })
       .catch((error: unknown) => {
         const code = (error as { code?: number } | null)?.code;
         if (code !== 85 && code !== 86) throw error;
@@ -1176,7 +1189,7 @@ export class MongoBackend
     // later ones behind each other would make provisioning observably incomplete mid-flight.
     await Promise.all(
       planned.filter(({ index }) => !unbuilt.includes(index)).map(({ index, keys, options }) =>
-        collection.createIndex(keys, options).then(async () => {
+        buildIndex(collection, keys, options).then(async () => {
           serves(index);
           // One that a process left which died while it replaced the plain index: this one is there now.
           const left = index.unique && (await listed)?.some(({ name }) => name === besideName(index.name));

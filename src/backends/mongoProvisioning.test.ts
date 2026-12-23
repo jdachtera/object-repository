@@ -11,7 +11,7 @@
  *   monitor is seen to expire a document (start that server with `--setParameter ttlMonitorSleepSecs=1`).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClientSession, MongoClient, ObjectId, type Db } from "mongodb";
+import { ClientSession, MongoClient, ObjectId, type CreateIndexesOptions, type Db, type IndexSpecification } from "mongodb";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { isProvisionWarning } from "../core/Backend.ts";
 import { MongoBackend, objectIdIdentity, type MongoDatabase } from "./mongo/MongoBackend.js";
@@ -256,6 +256,34 @@ describe("MongoBackend partial indexes", () => {
 });
 
 describe("MongoBackend index builds and writes", () => {
+  it("asks for an index again that Mongo gave up while the collection was being made", async (ctx) => {
+    if (!db) return ctx.skip();
+    const lost = new Set<string>();
+    const collection = db.collection.bind(db);
+    const racing = Object.create(db, {
+      collection: {
+        value: (name: string) => {
+          const found = collection(name);
+          const createIndex = found.createIndex.bind(found);
+          // (Seen on Mongo 8: "Index build: failed because collection dropped".)
+          found.createIndex = async (keys: IndexSpecification, options?: CreateIndexesOptions) => {
+            const key = JSON.stringify(keys);
+            if (lost.has(key)) return createIndex(keys, options);
+            lost.add(key);
+            throw Object.assign(new Error("ns not found"), { code: 26, codeName: "NamespaceNotFound" });
+          };
+          return found;
+        }
+      }
+    }) as Db;
+    const errors: unknown[] = [];
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(racing)), onProvisionError: (_model, error) => errors.push(error) });
+    orm.define({ name: "raced", properties: { a: text(), b: text() }, indexes: [{ name: "a", fields: ["a"], unique: true }, { name: "b", fields: ["b"] }] });
+    await orm.ready();
+    expect(errors).toEqual([]);
+    expect((await db.collection("raced").listIndexes().toArray()).map((ix) => ix.name).sort()).toEqual(["_id_", "a", "b", "uuid_1"]);
+  });
+
   it("fails the writes of a model whose unique index can't be built, and builds it again on the next write", async (ctx) => {
     if (!db) return ctx.skip();
     await db.collection("members").insertMany([{ uuid: "1", user_id: 2 }, { uuid: "2", user_id: 2 }]);
