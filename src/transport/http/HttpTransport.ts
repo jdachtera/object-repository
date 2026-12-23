@@ -1,6 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SCHEMA_HEADER, type Transport, type WireRequest, type WireResponse, type WireUnsubscribe } from "../../core/Transport.ts";
 import { ObjectRepositoryError, RemoteError } from "../../core/errors.ts";
+import { deliverEvent } from "../deliverEvent.ts";
 
 export interface HttpTransportOptions {
   /** Fetch implementation (defaults to the global). */
@@ -201,7 +202,7 @@ export class HttpTransport implements Transport {
           for (const line of frame.split("\n")) {
             if (line.startsWith("id:")) id = line.slice(3).trim();
             else if (line.startsWith("data:")) {
-              onEvent(JSON.parse(line.slice(5).trim()));
+              deliverEvent(JSON.parse(line.slice(5).trim()), [onEvent]);
               if (id) feed.lastId = id;
             }
           }

@@ -1,5 +1,6 @@
 import type { Context } from "../../core/types.ts";
 import type { Transport, WireRequest, WireResponse, WireUnsubscribe } from "../../core/Transport.ts";
+import { deliverEvent } from "../deliverEvent.ts";
 
 /** Minimal browser-style WebSocket surface, so the transport works with the global or `ws`. */
 export interface WebSocketLike {
@@ -309,6 +310,7 @@ export class WebSocketTransport implements Transport {
     } catch {
       return; // a malformed server frame must not throw out of the socket's message handler
     }
+    if (typeof message !== "object" || message === null) return;
     if ((message as { type?: string }).type === "pong") {
       this.pongSeen = true;
       return;
@@ -320,8 +322,8 @@ export class WebSocketTransport implements Transport {
         entry.resolve(message.response);
       }
     } else if (message.type === "event") {
-      for (const listener of this.listeners) listener(message.event);
-      if (message.id) this.lastEventId = message.id;
+      deliverEvent(message.event, this.listeners);
+      if (message.id && typeof message.id === "string") this.lastEventId = message.id;
     } else if ((message as { type?: string }).type === "subscribed" && this.awaitingResume) {
       clearTimeout(this.awaitingResume);
       this.awaitingResume = null;

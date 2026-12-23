@@ -335,9 +335,10 @@ export class RemoteBackend implements Backend {
     const handle: WireUnsubscribe = this.transport.subscribe(
       { method: "changes", params: {}, ...(this.advertisement ? { schema: this.advertisement } : {}) },
       (event) => {
-        if (isEcho(this.echoes, event as ChangeEvent)) return; // this client's own write, already reported
-        if (this.persisting > 0) remember(this.fedDuringPersist, [echoKey(event as ChangeEvent)]);
-        this.fanout(event as ChangeEvent);
+        if (!isChange(event)) return;
+        if (isEcho(this.echoes, event)) return; // this client's own write, already reported
+        if (this.persisting > 0) remember(this.fedDuringPersist, [echoKey(event)]);
+        this.fanout(event);
       },
       ctx,
       () => {
@@ -358,7 +359,7 @@ export class RemoteBackend implements Backend {
    * reactive reloads as a normal write, even over request/response HTTP with no subscription.
    */
   deliverChanges(events: ChangeEvent[]): void {
-    for (const event of events) this.fanout(event);
+    for (const event of events) if (isChange(event)) this.fanout(event);
   }
 
   private fanout(event: ChangeEvent): void {
@@ -426,6 +427,12 @@ function boundOf({ where, paging }: QueryPlan): number | undefined {
   };
   const bound = Math.min(listed(where), (paging.end ?? Infinity) - paging.start);
   return bound === Infinity ? undefined : bound;
+}
+
+/** Whether what a server sent as a change names a record, as every listener takes for granted. */
+function isChange(event: unknown): event is ChangeEvent {
+  const { model, uuid } = (event ?? {}) as { model?: unknown; uuid?: unknown };
+  return typeof model === "string" && typeof uuid === "string";
 }
 
 /** How long a reported write waits for its echo on the feed before it is forgotten. */
