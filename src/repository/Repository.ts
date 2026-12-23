@@ -1,4 +1,4 @@
-import type { Backend, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
+import type { Backend, ChangeListener, InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
 import {
   isAggregating, isCounting, isMultiPatching, isPatching, isJoining, isRecursing, isRelatedPushdown, isRewriting, isTextSearching,
   isTransactional, isUpserting, isVectorSearching, isWindowing
@@ -43,7 +43,11 @@ import type { FieldHiding } from "../backends/decorators/passOn.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { writes, type Batch, type InstanceHolder, type QueuedWrite, type Removal } from "./batch.ts";
 import { PendingWrites } from "./pendingWrites.ts";
+import { changesWhileHeld } from "./changesWhileHeld.ts";
 import { txContext, type ActiveTransaction } from "./txContext.ts";
+
+/** The repositories with live queries on them, which nobody else need hold (`changesWhileHeld`). */
+const LISTENING = new Set<object>();
 
 /** How many rows `reloadBaselines` asks the store for at once. */
 const RELOAD_CHUNK = 500;
@@ -167,6 +171,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly generateId: () => string;
   private readonly cache = new QueryCache<InferModel<P>>();
   private readonly unsubscribe: () => void;
+  /** What becomes of an event of the change feed. (Kept here for `changesWhileHeld`.) */
+  private readonly heard: ChangeListener;
   /**
    * Live-query listeners notified after a *relevant* committed change to this model. Each carries the
    * query's compiled filter (`matcher`); a change fires a listener only if the changed record matches
@@ -271,7 +277,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // sibling repository sharing this backend (e.g. cascaded relation saves). The same event
     // refreshes the write baseline used for dirty-field diffing (§12): a confirmed write is the
     // new "last known persisted" state for that uuid.
-    this.unsubscribe = backend.changes((event) => {
+    this.heard = (event) => {
       if (event.model !== this.modelName) return;
       // The record's stored form before this change (for the relevance test below) — captured before
       // we overwrite the baseline. `next` is the post-change form (absent on a delete).
@@ -324,7 +330,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       for (const listener of this.liveListeners) {
         if (listener.affects(previous, next)) listener.notify();
       }
-    }, ctx);
+    };
+    this.unsubscribe = this.pending.command ? changesWhileHeld(backend, this.heard, ctx) : backend.changes(this.heard, ctx);
   }
 
   /**
@@ -562,8 +569,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     };
     const entry = { notify: listener, affects };
     this.liveListeners.add(entry);
+    LISTENING.add(this);
 
-    const unsubscribes: Array<() => void> = [() => this.liveListeners.delete(entry)];
+    const unsubscribes: Array<() => void> = [
+      () => {
+        this.liveListeners.delete(entry);
+        if (this.liveListeners.size === 0) LISTENING.delete(this);
+      }
+    ];
     // Cross-model: re-run on a change to a referenced relation target that matches, before or after it,
     // the part of the filter on that target (`customer.country` → `country` on customers), registered on
     // the target the same way — so a path across several relations (`customer.address.country`) is
