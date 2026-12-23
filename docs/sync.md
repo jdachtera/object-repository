@@ -212,6 +212,11 @@ const backend = new SyncBackend({
 - To have a value unique everywhere, enforce it on the server, in a table kept by `beforeCommit`: the second device's
   record is then refused (`onRejected`, `UNIQUE_CONSTRAINT`) and the first one's takes its place.
 
+A record whose values the store can't take at all (another user sent an object for a field this build declares as an
+integer and the server's doesn't know yet) waits in the same way, and so do those of a model it has no table for. All else is
+synced; `reconcile()` then rejects with `NOT_STORED` and the record's name, once a session. It is tried again when the server has
+something newer of it, and with each new session.
+
 ## Server-pushed sync
 
 `backend.watch(ctx)` reconciles now and again whenever the server says there are changes to pull, so a
