@@ -972,7 +972,7 @@ export class BackendSyncTarget implements SyncTarget {
     // field versions of the field-level ones kept, their highest version, and whether some are obsolete if it is lower.
     interface Seen {
       whole?: string;
-      fields?: Record<string, string>;
+      fields?: Map<string, string>;
       highest?: string;
       covered?: boolean;
     }
@@ -995,13 +995,14 @@ export class BackendSyncTarget implements SyncTarget {
         }
         if (row.version > (record.highest ?? "")) record.highest = row.version;
         const held = record.fields;
-        const has = (field: string): string => held?.[field] ?? held?.[TOMBSTONE_FIELD] ?? "";
+        const has = (field: string): string => held?.get(field) ?? held?.get(TOMBSTONE_FIELD) ?? "";
         if (held && Object.entries(row.fieldVersions).every(([field, version]) => version <= has(field))) obsolete.push(row.uuid);
         else if (superseded) record.covered = true;
         else {
-          const fields = { ...held };
-          for (const [field, version] of Object.entries(row.fieldVersions)) if (version > (fields[field] ?? "")) fields[field] = version;
-          record.fields = fields;
+          const fields = (record.fields = held ?? new Map<string, string>());
+          for (const [field, version] of Object.entries(row.fieldVersions)) {
+            if (version > (fields.get(field) ?? "")) fields.set(field, version);
+          }
         }
       }
       before = page[page.length - 1]!.seq;

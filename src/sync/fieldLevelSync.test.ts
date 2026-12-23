@@ -135,4 +135,24 @@ describe("SyncBackend — field-level deltas across a restart", () => {
     }
     for (const be of [a, b]) expect(await row(be)).toMatchObject({ title: "from-A", body: "from-B" });
   });
+
+  it.each(["constructor", "toString"])("syncs a field called %s as any other, and saves records that haven't got it", async (name) => {
+    const server = new InMemorySyncTarget();
+    const [a, b, c] = [device(server, "A"), device(server, "B"), device(server, "C")];
+    const save = async (on: SyncBackend, record: JsonObject) => {
+      on.save("Note", record, ctx);
+      await on.persist(ctx);
+      for (const each of [on, a, b]) await each.reconcile(ctx);
+    };
+    const data = (record: JsonObject) => Object.entries(record).filter(([key, value]) => !key.startsWith("_") && value != null);
+    const shown = async () => Promise.all([a, b].map(async (each) => data(await row(each))));
+    await save(a, { uuid: "n1", title: "t0", [name]: "Ferrari" });
+    await save(b, { uuid: "n1", title: "t1", [name]: "Ferrari" });
+    expect(await shown()).toEqual([1, 2].map(() => expect.arrayContaining([["title", "t1"], [name, "Ferrari"]])));
+    await save(b, { uuid: "n1", title: "t2" });
+    await save(a, { uuid: "n1", title: "t3" });
+    await c.reconcile(ctx);
+    expect(structuredClone(await row(c))).toMatchObject({ title: "t3" });
+    for (const each of await shown()) expect(Object.fromEntries(each)).toEqual({ uuid: "n1", title: "t3" });
+  });
 });

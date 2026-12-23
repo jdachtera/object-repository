@@ -43,7 +43,8 @@ import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
 import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
 import { HybridLogicalClock } from "./hlc.ts";
-import { applyChange, changeOf, isData, isLive, isTombstone, lastWriteWins, received, revives, versionOf, versionsOf } from "./merge.ts";
+import { applyChange, changeOf, fieldOf, hasField, isData, isLive, isTombstone } from "./merge.ts";
+import { lastWriteWins, received, revives, versionOf, versionsOf } from "./merge.ts";
 import { answerRefused } from "./refusedPush.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 
@@ -548,7 +549,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     change.record = { ...kept, ...Object.fromEntries(Object.entries(row).filter(([name]) => isData(name))) };
     // A field that only the transform knows is of this edit, as what it was computed from is.
     const versions = change.fieldVersions;
-    if (versions) for (const field of fields) if (isData(field) && field in row) versions[field] ??= change.version;
+    for (const field of versions ? fields : []) {
+      if (isData(field) && hasField(row, field) && !hasField(versions!, field)) versions![field] = change.version;
+    }
     return "changed";
   }
 
@@ -899,14 +902,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
         ? write.dirty.filter(isData)
         : [...new Set([...Object.keys(live!), ...Object.keys(record)])].filter(
             // null and absent are one stored state
-            (field) => isData(field) && !write.received?.has(field) && !sameValue(live![field] ?? null, record[field] ?? null)
+            (field) => isData(field) && !write.received?.has(field) && !sameField(live!, record, field)
           );
     const written = withDerivedDirty(this.derived.get(model) ?? [], changed);
     const next = whole ? { ...record } : { ...live! };
     if (!whole) {
       for (const field of written) {
-        if (record[field] === undefined) delete next[field];
-        else next[field] = record[field]!;
+        const value = fieldOf(record, field);
+        if (value === undefined) delete next[field];
+        else next[field] = value;
       }
     }
     const fieldVersions = { ...prior, ...Object.fromEntries(changed.map((field) => [field, version])) };
@@ -1937,7 +1941,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const local = rows.get(key);
     // A save made before this that doesn't say what it changed doesn't undo it (`Write.received`).
     const saves = [...(this.unsettled.get(key) ?? [])].filter((write) => write.kind === "save" && !write.dirty);
-    const changed = saves.length ? Object.keys({ ...local, ...next }).filter((field) => isData(field) && !sameValue(local?.[field] ?? null, next?.[field] ?? null)) : [];
+    const both = saves.length ? Object.keys({ ...local, ...next }).filter(isData) : [];
+    const changed = both.filter((field) => !sameField(local ?? {}, next ?? {}, field));
     const stored = () => {
       this.setAside(key, null);
       this.stored(key, next);
@@ -2002,13 +2007,14 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     for (const entry of entries) {
       const { record, fieldVersions, version } = entry.change;
       if (!isLive(record) || !fieldVersions) continue;
-      const since = Object.keys(stands).filter((field) => isData(field) && stands[field]! > (fieldVersions[field] ?? "") && stands[field]! < version);
+      const isSince = (field: string): boolean => stands[field]! > (fieldOf(fieldVersions, field) ?? "") && stands[field]! < version;
+      const since = Object.keys(stands).filter((field) => isData(field) && isSince(field));
       if (!since.length) continue;
       const next = { ...record! };
       const versions = { ...fieldVersions };
       for (const field of since) {
         versions[field] = stands[field]!;
-        if (field in local) next[field] = local[field]!;
+        if (hasField(local, field)) next[field] = local[field]!;
         else delete next[field];
       }
       const change = { ...entry.change, record: { ...next, [FIELD_VERSIONS_FIELD]: versions }, fieldVersions: versions };
@@ -2030,6 +2036,9 @@ const SHAPING: ReadonlySet<MigrationOp["kind"]> = new Set([
 ]);
 /** What bringing a queued change to a new shape comes to. */
 type Reshaped = "changed" | "dropped" | "same";
+
+/** Whether two states of a record have one value of a field; null and absent are one. */
+const sameField = (a: JsonObject, b: JsonObject, field: string): boolean => sameValue(fieldOf(a, field) ?? null, fieldOf(b, field) ?? null);
 
 const latestOf = (entries: readonly OutboxEntry[]): SyncChange =>
   entries.map((entry) => entry.change).reduce((a, b) => (b.version > a.version ? b : a));

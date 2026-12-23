@@ -6,7 +6,7 @@ import type { TransportAdapter, WireError, WireRequest, WireResponse, WireUnsubs
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { hlcPhysicalTime } from "../sync/hlc.ts";
-import { byRecord, recordKey, standingChange } from "../sync/merge.ts";
+import { byRecord, hasField, recordKey, standingChange } from "../sync/merge.ts";
 import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -505,6 +505,14 @@ export class SyncTargetAdapter implements TransportAdapter {
       for (const stamp of Object.values(change.fieldVersions ?? {})) this.checkVersion(stamp);
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
+      }
+      // A name every object answers to is no field, as in the record (`validateWireRecord`), unless it is declared. (Others
+      // that a record can't have say nothing: up to 3.0.0-rc.9 clients send versions of `_version` and of paths, too.)
+      const declared = this.models?.repository(model)?.properties;
+      const isOdd = (name: string): boolean => (name in Object.prototype && !hasField(declared!, name)) || name.includes("\u0000");
+      const odd = declared && Object.keys(change.fieldVersions ?? {}).find(isOdd);
+      if (odd !== undefined) {
+        throw new ValidationError([{ message: `A change's fieldVersions name ${JSON.stringify(odd)}, which can't be a field.` }]);
       }
       const fieldVersions = change.fieldVersions && withoutOwn(change.fieldVersions);
       const hidden = this.hidden(model, ctx);

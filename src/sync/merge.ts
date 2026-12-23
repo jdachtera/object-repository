@@ -3,7 +3,7 @@
  * asks what the changes in its log come to (`standingChange`), to judge a record by that.
  */
 import type { ConflictPolicy, SyncChange } from "../core/SyncTarget.ts";
-import type { JsonObject } from "../core/types.ts";
+import type { JsonObject, JsonValue } from "../core/types.ts";
 import { FIELD_VERSIONS_FIELD, RESERVED_RECORD_FIELDS as RESERVED, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
 import { isDerivedName, withoutDerived } from "../repository/derived.ts";
 
@@ -17,6 +17,13 @@ export const isLive = (record: JsonObject | null | undefined): boolean => record
 export const isData = (name: string): boolean => name !== "uuid" && !RESERVED.has(name) && !isDerivedName(name);
 export const versionOf = (record: JsonObject | undefined): string | undefined =>
   typeof record?.[VERSION_FIELD] === "string" ? record[VERSION_FIELD] : undefined;
+
+/** Whether a record, or its field versions, has this field. The name is another device's choice, and every object answers to `toString`. */
+export const hasField = (fields: object, name: string): boolean => Object.prototype.hasOwnProperty.call(fields, name);
+
+/** A record's value, or its version, of a field: its own. */
+export const fieldOf = <T>(fields: Readonly<Record<string, T>>, name: string): T | undefined =>
+  hasField(fields, name) ? fields[name] : undefined;
 
 /** The field versions a record is stored with; none if it has none. */
 export function versionsOf(record: JsonObject): Record<string, string> {
@@ -115,32 +122,31 @@ function mergeByField(local: JsonObject, change: SyncChange): JsonObject | null 
   const incoming = change.record!;
   const localFv = versionsOf(local);
   const incomingFv = change.fieldVersions!;
-  const merged: JsonObject = { uuid: local.uuid! };
-  const mergedFv: Record<string, string> = {};
+  const merged: Array<[string, JsonValue]> = [["uuid", local.uuid!]];
+  const mergedFv: Array<[string, string]> = [];
   // A field neither record holds any more counts by its version: older changes must not bring it back.
   const fields = new Set([local, incoming, localFv, incomingFv].flatMap((side) => Object.keys(side)).filter(isData));
-  const localRemoval = localFv[TOMBSTONE_FIELD] ?? "";
-  const incomingRemoval = incomingFv[TOMBSTONE_FIELD] ?? "";
+  const versionIn = (versions: Record<string, string>, field: string): string => fieldOf(versions, field) ?? "";
+  const localRemoval = versionIn(localFv, TOMBSTONE_FIELD);
+  const incomingRemoval = versionIn(incomingFv, TOMBSTONE_FIELD);
   const localVersion = versionOf(local) ?? "";
   // A change that sets no field still counts against a removal.
   let changedFromLocal = incomingRemoval > localRemoval || change.version > localVersion;
-  if (localRemoval || incomingRemoval) mergedFv[TOMBSTONE_FIELD] = incomingRemoval > localRemoval ? incomingRemoval : localRemoval;
+  if (localRemoval || incomingRemoval) mergedFv.push([TOMBSTONE_FIELD, incomingRemoval > localRemoval ? incomingRemoval : localRemoval]);
   for (const field of fields) {
-    const lv = localFv[field] ?? "";
-    const iv = incomingFv[field] ?? "";
+    const lv = versionIn(localFv, field);
+    const iv = versionIn(incomingFv, field);
     if (iv < localRemoval && lv < incomingRemoval) continue; // gone on both sides
     const takeIncoming = lv < incomingRemoval || (iv > lv && !(iv < localRemoval));
-    if (takeIncoming) {
-      if (field in incoming) merged[field] = incoming[field]!;
-      changedFromLocal = true;
-    } else if (field in local) {
-      merged[field] = local[field]!;
-    }
+    if (takeIncoming) changedFromLocal = true;
+    const winner = takeIncoming ? incoming : local;
+    if (hasField(winner, field)) merged.push([field, winner[field]!]);
     const winnerV = takeIncoming ? iv : lv;
-    if (winnerV) mergedFv[field] = winnerV;
+    if (winnerV) mergedFv.push([field, winnerV]);
   }
   if (!changedFromLocal) return null; // local already dominates every field
-  merged[FIELD_VERSIONS_FIELD] = mergedFv;
-  merged[VERSION_FIELD] = change.version > localVersion ? change.version : localVersion;
-  return merged;
+  // `fromEntries` defines each as the object's own, where assigning one named `__proto__` would set its prototype.
+  merged.push([FIELD_VERSIONS_FIELD, Object.fromEntries(mergedFv)]);
+  merged.push([VERSION_FIELD, change.version > localVersion ? change.version : localVersion]);
+  return Object.fromEntries(merged);
 }

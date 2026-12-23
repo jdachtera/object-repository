@@ -177,6 +177,22 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
     expect([code, current!.record!.title, "secret" in current!.record!]).toEqual(["FORBIDDEN", "t6", false]);
   });
 
+  it("refuses versions of names every object answers to, as in the record", async () => {
+    const { push, pull } = serve();
+    for (const name of ["toString", "constructor", "__proto__", "a\u0000b"]) {
+      const change = put({ owner: "alice", title: "t" }, { owner: 1, title: 1 });
+      const fieldVersions = Object.fromEntries([...Object.entries(change.fieldVersions!), [name, v(1)]]);
+      expect(await push({ ...change, fieldVersions }, alice)).toEqual(["VALIDATION_FAILED"]);
+    }
+    // As a client up to 3.0.0-rc.9 sends them.
+    const own = { uuid: 1, _version: 1, _fieldVersions: 1, "meta.size": 1 };
+    const fine = put({ owner: "alice", title: "t" }, { owner: 1, title: 1, __words_title: 1, _deleted: 0, ...own });
+    expect(await push(fine, alice)).toEqual(["taken"]);
+    const { record, fieldVersions } = (await pull(alice)).changes[0]!;
+    expect(fieldVersions).toMatchObject(stamps({ owner: 1, title: 1, _deleted: 0 }));
+    expect(Object.keys(record!).sort()).toEqual(["_fieldVersions", "_version", "owner", "title", "uuid"]);
+  });
+
   it("those who may see the record as it stands are told of a change to it", async () => {
     const { push, adapter } = serve({ policy: withEditor });
     await push(put({ owner: "alice", title: "t0" }, { owner: 1, title: 1 }), alice);
