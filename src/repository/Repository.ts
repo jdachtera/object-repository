@@ -3477,7 +3477,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** `create()` inside a write-batching transaction: refused or skipped if the uuid is taken as it sees it. */
   private async createInTransaction(data: Partial<InferModel<P>>, onConflict: InsertMode): Promise<{ inserted: boolean; instance: InferModel<P> }> {
-    const instance = this.createInstance(data);
+    const instance = this.buildInstance(data as Record_) as InferModel<P>; // in the identity map once it is queued
     const uuid = (instance as Record_).uuid as Uuid;
     const [taken] = await this.rowsInTransaction({ model: this.modelName, where: eq("uuid", uuid).serialize(), order: [], paging: { start: 0, end: 1 } });
     if (taken) {

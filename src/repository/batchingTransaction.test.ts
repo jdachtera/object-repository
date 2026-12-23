@@ -201,3 +201,27 @@ describe("a record read in a transaction after a patch of it", () => {
     return out;
   }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
 });
+
+describe("a create() in a transaction of a record that is there", () => {
+  onEveryEngine(engines, "leaves the record to be read, changed and saved", async (backend) => {
+    const orm = new RepositoryManager({ backend });
+    const visits = orm.define({ name: "btx_visits", properties: { page: text(), n: integer() } });
+    await orm.ready();
+    for (const uuid of ["a", "b"]) visits.save(visits.createInstance({ uuid, page: "home", n: 5 }));
+    await visits.persist();
+    const seen: unknown[] = [];
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof visits>("btx_visits");
+      seen.push(await mine.create({ uuid: "a", n: 1 }).then(() => "inserted", (error: Error) => error.name));
+      seen.push((await mine.create({ uuid: "b", n: 1 }, { onConflict: "ignore" })).inserted);
+      for (const uuid of ["a", "b"]) {
+        const visit = (await mine.get(uuid))!;
+        visit.n! += 1;
+        mine.save(visit);
+      }
+    });
+    const out = [...seen, ...(await visits.all().sort("uuid").list()).map((visit) => [visit.page, visit.n])];
+    expect(out).toEqual(["UniqueConstraintError", false, ["home", 6], ["home", 6]]);
+    return out;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+});
