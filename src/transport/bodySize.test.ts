@@ -40,7 +40,8 @@ const adapter: TransportAdapter = { handle: async (request) => (seen.push(reques
 
 const hosts: Record<string, (pieces: number) => { send(piece: Uint8Array): Promise<void>; end(): Promise<unknown> }> = {
   "the HTTP listener": () => {
-    const req = Object.assign(new EventEmitter(), { method: "POST", url: "/rpc", headers: { "content-type": "application/json" }, destroy: () => {} });
+    const head = { method: "POST", url: "/rpc", headers: { "content-type": "application/json" } };
+    const req = Object.assign(new EventEmitter(), head, { destroy: () => {} });
     const answered = new Promise((resolve) => {
       const res = { headersSent: false, writeHead: () => {}, end: resolve };
       createRequestListener(adapter)(req as never, res as never);
@@ -62,9 +63,10 @@ const hosts: Record<string, (pieces: number) => { send(piece: Uint8Array): Promi
   },
   "the stream server's line reader": () => {
     const stream = new EventEmitter();
-    const line = new Promise((resolve) =>
-      attachLineReader(stream as never, { onLine: (text) => resolve(seen.push(JSON.parse(text))), onOversize: () => resolve("too large"), onClose: () => {} })
-    );
+    const line = new Promise((resolve) => {
+      const onLine = (text: string) => resolve(seen.push(JSON.parse(text)));
+      attachLineReader(stream as never, { onLine, onOversize: () => resolve("too large"), onClose: () => {} });
+    });
     return { send: async (piece) => void stream.emit("data", piece), end: () => (stream.emit("data", new Uint8Array([10])), line) };
   }
 };
@@ -89,7 +91,8 @@ describe("a body whose declared length is over the limit", () => {
     const server = createServer(createRequestListener(adapter, { maxBodyBytes: 1_000 }));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
-      const req = httpRequest({ port: (server.address() as AddressInfo).port, method: "POST", path: "/rpc", headers: { "content-type": "application/json", "content-length": 1_001 } });
+      const headers = { "content-type": "application/json", "content-length": 1_001 };
+      const req = httpRequest({ port: (server.address() as AddressInfo).port, method: "POST", path: "/rpc", headers });
       req.on("error", () => {});
       const status = new Promise((resolve) => {
         req.on("response", (res) => resolve(res.statusCode));

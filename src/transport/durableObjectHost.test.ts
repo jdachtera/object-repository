@@ -321,6 +321,40 @@ describe("DurableObjectSocketHost", () => {
     expect(await commandClient<typeof commands>(transport).whoami(undefined)).toBe("alice");
   });
 
+  it("wakes for everybody though one socket's advertisement, or its feed, can't be opened", async () => {
+    // Every wake builds the host anew, from what each socket keeps: what threw there would throw on each.
+    const inner = new InMemoryBackend();
+    const served = new BackendAdapter({ backend: inner, models: null, fingerprint: "f", schema: { schemaVersion: 7 } });
+    const heard: string[] = [];
+    const adapter: TransportAdapter = {
+      handle: served.handle.bind(served),
+      admitSubscriber: served.admitSubscriber.bind(served),
+      subscribe: (onEvent, ctx, resume) => {
+        if (ctx.identity!.id === "bob") throw new Error("no feed for bob");
+        return served.subscribe(onEvent as never, ctx, resume);
+      },
+      report: (error) => heard.push(String(error))
+    };
+    const room = new FakeRoom(adapter, { context: identityFromUrl });
+    const schema = { schemaVersion: 7, fingerprint: "f" };
+    const request = { method: "handshake", params: schema } as const;
+    const mallory = connect(room, "mallory");
+    const bob = connect(room, "bob");
+    const alice = connect(room, "alice");
+    for (const transport of [mallory, bob, alice]) await transport.request(request, SYSTEM_CONTEXT);
+    const events: ChangeEvent[] = [];
+    const poison = { schemaVersion: 7, fingerprint: { toString: 1 } } as never;
+    mallory.subscribe({ method: "changes", params: {}, schema: poison }, () => {}, SYSTEM_CONTEXT);
+    bob.subscribe({ method: "changes", params: {}, schema }, () => {}, SYSTEM_CONTEXT);
+    alice.subscribe({ method: "changes", params: {}, schema }, (event) => events.push(event as ChangeEvent), SYSTEM_CONTEXT);
+
+    room.hibernate();
+    await write(inner, "Note", { text: "after wake" });
+    expect(events).toHaveLength(1);
+    expect(new Set(heard)).toEqual(new Set(["Error: no feed for bob"]));
+    expect(await bob.request(request, SYSTEM_CONTEXT)).toMatchObject({ ok: true });
+  });
+
   it("publishes out-of-band events to every socket the visibility gate allows", async () => {
     const room = roomOver(new InMemoryBackend(), { visible: (event, ctx) => event.record?.owner === ctx.identity?.id });
     const alice = connect(room, "alice");

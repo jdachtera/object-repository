@@ -32,8 +32,10 @@ function transportFor(handler: (request: Request) => Promise<Response>, options:
 }
 
 const JSON_TYPE = { "content-type": "application/json" };
-const call = (handler: (request: Request) => Promise<Response>, path: string, init?: RequestInit) =>
-  handler(new Request(`${BASE}${path}`, { ...init, headers: { ...(init?.method === "POST" ? JSON_TYPE : {}), ...(init?.headers as Record<string, string>) } }));
+const call = (handler: (request: Request) => Promise<Response>, path: string, init: RequestInit = {}) => {
+  const headers = { ...(init.method === "POST" ? JSON_TYPE : {}), ...(init.headers as object) };
+  return handler(new Request(`${BASE}${path}`, { ...init, headers }));
+};
 const code = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
 
 describe("createFetchHandler", () => {
@@ -138,7 +140,8 @@ describe("createFetchHandler", () => {
 
   it("answers 400 for a body that breaks off, which is the client's doing and nothing for onError", async () => {
     const heard: unknown[] = [];
-    const handler = createFetchHandler(new BackendAdapter({ backend: new InMemoryBackend(), models: null, onError: (error) => heard.push(error) }));
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, onError: (error) => heard.push(error) });
+    const handler = createFetchHandler(adapter);
     const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(new Error("connection lost")) });
     const res = await handler(new Request(`${BASE}/rpc`, { method: "POST", headers: JSON_TYPE, body, duplex: "half" } as RequestInit));
     expect([res.status, await code(res), heard]).toEqual([400, "BAD_REQUEST", []]);

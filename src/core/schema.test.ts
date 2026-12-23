@@ -94,7 +94,8 @@ describe("an advertisement that isn't one", () => {
   });
 
   it("says what is wrong with a version, briefly", () => {
-    const message = (schemaVersion: unknown) => (checkSchemaCompatibility({ schemaVersion: schemaVersion as number }, { schemaVersion: 7 }) as { message: string }).message;
+    const message = (version: unknown) =>
+      (checkSchemaCompatibility({ schemaVersion: version as number }, { schemaVersion: 7 }) as { message: string }).message;
     expect(message(NaN)).toBe("The client advertises schemaVersion NaN, which is not a non-negative integer.");
     expect(message({})).toContain("schemaVersion an object,");
     expect(message("x".repeat(100_000)).length).toBeLessThan(200);

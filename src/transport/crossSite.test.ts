@@ -80,7 +80,13 @@ describe("POST /rpc takes JSON alone, which a page of another origin can't send 
 
     it("takes JSON however it is written, and what every HttpTransport sends", async () => {
       await withHost(async (post, reached) => {
-        for (const type of ["application/json", "application/json; charset=utf-8", "Application/JSON ;charset=utf-8", "application/vnd.api+json", "application/problem+json; v=1"]) {
+        for (const type of [
+          "application/json",
+          "application/json; charset=utf-8",
+          "Application/JSON ;charset=utf-8",
+          "application/vnd.api+json",
+          "application/problem+json; v=1"
+        ]) {
           expect([type, (await post({ body, headers: { "content-type": type } })).status]).toEqual([type, 200]);
         }
         // A client that names the header itself, in another spelling, sends both.
@@ -97,7 +103,8 @@ describe("a WebSocket upgrade from a page of another origin", () => {
   type Dial = (headers: Record<string, string>) => Promise<{ admitted: boolean; code: number; says: string }>;
   const HOST = "app.example.com";
 
-  const hosts: Record<string, (options: { allowedOrigins?: AllowedOrigins }, run: (dial: Dial, reached: string[]) => Promise<void>) => Promise<void>> = {
+  type WithHost = (options: { allowedOrigins?: AllowedOrigins }, run: (dial: Dial, reached: string[]) => Promise<void>) => Promise<void>;
+  const hosts: Record<string, WithHost> = {
     "the WebSocket server": async (options, run) => {
       const { reached, adapter, context } = noting();
       const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
@@ -123,11 +130,13 @@ describe("a WebSocket upgrade from a page of another origin", () => {
         0 = {};
         1: HibernatableSocket = { send: () => {}, close: () => {}, serializeAttachment: () => {}, deserializeAttachment: () => null };
       };
-      const host = new DurableObjectSocketHost({ acceptWebSocket: () => void reached.push("accepted"), getWebSockets: () => [] }, adapter, { ...options, context, WebSocketPair: Pair });
+      const state = { acceptWebSocket: () => void reached.push("accepted"), getWebSockets: () => [] };
+      const host = new DurableObjectSocketHost(state, adapter, { ...options, context, WebSocketPair: Pair });
       await run(async (headers) => {
         reached.length = 0;
         // Node's Response has no status 101: past the pair is let in.
-        const response = await host.upgrade(new Request("https://room.internal/", { headers: { upgrade: "websocket", host: HOST, ...headers } })).catch(() => null);
+        const request = new Request("https://room.internal/", { headers: { upgrade: "websocket", host: HOST, ...headers } });
+        const response = await host.upgrade(request).catch(() => null);
         return { admitted: reached.includes("accepted"), code: response?.status ?? 101, says: response ? await response.text() : "" };
       }, reached);
     }
@@ -195,11 +204,15 @@ describe("a WebSocket upgrade from a page of another origin", () => {
     });
 
     it("is let in from the origins the server names, and no others", async () => {
-      await withHost({ allowedOrigins: ["https://front.example/", "http://localhost:5173", "capacitor://localhost", "HTTPS://Shop.Example:443"] }, async (dial) => {
-        for (const origin of ["https://front.example", "http://localhost:5173", "capacitor://localhost", "https://shop.example", `https://${HOST}`]) {
+      const allowedOrigins = ["https://front.example/", "http://localhost:5173", "capacitor://localhost", "HTTPS://Shop.Example:443"];
+      const front = "https://front.example";
+      const allowed = [front, "http://localhost:5173", "capacitor://localhost", "https://shop.example", `https://${HOST}`];
+      const others = ["http://front.example", `${front}:8443`, "http://localhost:5174", "https://a.front.example", "ionic://localhost"];
+      await withHost({ allowedOrigins }, async (dial) => {
+        for (const origin of allowed) {
           expect([origin, (await dial({ cookie, origin })).admitted]).toEqual([origin, true]);
         }
-        for (const origin of ["http://front.example", "https://front.example:8443", "http://localhost:5174", "https://a.front.example", "ionic://localhost", "null"]) {
+        for (const origin of [...others, "null"]) {
           expect([origin, (await dial({ cookie, origin })).admitted]).toEqual([origin, false]);
         }
       });
@@ -211,15 +224,17 @@ describe("a WebSocket upgrade from a page of another origin", () => {
     });
 
     it("needs the origins written as origins", async () => {
-      for (const allowed of ["front.example", "*", "null", ""]) {
-        await expect(withHost({ allowedOrigins: [allowed] }, async () => {})).rejects.toThrow(`allowedOrigins: ${JSON.stringify(allowed)} is no origin`);
+      for (const no of ["front.example", "*", "null", ""]) {
+        const told = `allowedOrigins: ${JSON.stringify(no)} is no origin`;
+        await expect(withHost({ allowedOrigins: [no] }, async () => {})).rejects.toThrow(told);
       }
     });
   });
 
   it("compares with the URL where a Worker hands on a request without its Host", async () => {
     const host = new DurableObjectSocketHost({ acceptWebSocket: () => {}, getWebSockets: () => [] }, noting().adapter);
-    const upgrade = (origin: string) => host.upgrade(new Request(`https://${HOST}/room`, { headers: { upgrade: "websocket", cookie, origin } }));
+    const upgrade = (origin: string) =>
+      host.upgrade(new Request(`https://${HOST}/room`, { headers: { upgrade: "websocket", cookie, origin } }));
     await expect(upgrade(`https://${HOST}`)).rejects.toThrow("WebSocketPair"); // let in, as far as Node goes
     expect((await upgrade("https://evil.example")).status).toBe(403);
   });
@@ -239,7 +254,8 @@ describe("the stream server on a TCP port", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
       // What `fetch(url, { method: "POST", mode: "no-cors", body })` puts on the wire.
-      const answer = fetch(`http://127.0.0.1:${port(server)}/`, { method: "POST", body: `\n{"type":"request","id":1,"op":{"method":"persist"}}\n` });
+      const frames = `\n{"type":"request","id":1,"op":{"method":"persist"}}\n`;
+      const answer = fetch(`http://127.0.0.1:${port(server)}/`, { method: "POST", body: frames });
       await answer.then((res) => res.text()).catch(() => {});
       expect(reached).toEqual([]);
     } finally {

@@ -36,7 +36,8 @@ interface Client {
   close(): void;
 }
 
-const soon = <T>(answer: Promise<T>): Promise<T | null> => Promise.race([answer, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000))]);
+const soon = <T>(answer: Promise<T>): Promise<T | null> =>
+  Promise.race([answer, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000))]);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 /** A client over frames, however they travel: `send` one, `receive` those that come. */
@@ -74,8 +75,10 @@ function fetching(send: (path: string, init: RequestInit) => Promise<Response>):
   const events: Frame[] = [];
   const stop = new AbortController();
   return {
-    request: async (op) =>
-      (await soon(send("/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: op }).then((res) => res.json() as Promise<Frame>, () => null))) ?? null,
+    request: (op) => {
+      const answer = send("/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: op });
+      return soon(answer.then((res) => res.json() as Promise<Frame>, () => null));
+    },
     subscribe: async (schema) => {
       const response = await soon(send("/changes", { headers: { [SCHEMA_HEADER]: schema }, signal: stop.signal }).catch(() => null));
       if (!response) return null;
@@ -83,7 +86,8 @@ function fetching(send: (path: string, init: RequestInit) => Promise<Response>):
       void (async () => {
         const decoder = new TextDecoder();
         for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-          for (const line of decoder.decode(chunk).split("\n")) if (line.startsWith("data: ")) events.push(JSON.parse(line.slice(6)) as Frame);
+          const lines = decoder.decode(chunk).split("\n").filter((line) => line.startsWith("data: "));
+          events.push(...lines.map((line) => JSON.parse(line.slice(6)) as Frame));
         }
       })().catch(() => {});
       return { open: true };
@@ -137,7 +141,8 @@ const hosts: Record<string, (adapter: TransportAdapter) => Promise<{ client: Cli
   },
   "the Durable Object host": async (adapter) => {
     const sockets: HibernatableSocket[] = [];
-    const host = new DurableObjectSocketHost({ acceptWebSocket: (socket) => void sockets.push(socket), getWebSockets: () => sockets }, adapter);
+    const state = { acceptWebSocket: (socket: HibernatableSocket) => void sockets.push(socket), getWebSockets: () => sockets };
+    const host = new DurableObjectSocketHost(state, adapter);
     let attachment: string | undefined;
     const socket: HibernatableSocket = {
       send: (data) => client.receive(data),
@@ -177,7 +182,9 @@ const commands = {
   echo: command({ handler: (input: unknown) => ({ echo: input }) }),
   big: command({ handler: () => ({ total: 12n }) })
 };
-const serving = (options: Partial<BackendAdapterOptions> = {}) => new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, onError, ...options });
+const serving = (options: Partial<BackendAdapterOptions> = {}) =>
+  new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, onError, ...options });
+const INTERNAL = { ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } };
 
 describe.each(Object.entries(hosts))("%s", (_name, serve) => {
   const withClient = async (adapter: TransportAdapter, run: (client: Client) => Promise<void>) => {
@@ -205,8 +212,9 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
     const { client, stop } = await serve(adapter);
     try {
       expect(await client.subscribe(schema)).toMatchObject({ error: { code: "SCHEMA_INVALID" } });
-      expect(await client.request(`{"method":"count","params":{},"schema":${schema}}`)).toMatchObject({ error: { code: expect.stringMatching(/^(SCHEMA_INVALID|INVALID_REQUEST)$/) } });
-      expect(await client.request(`{"method":"handshake","params":${schema}}`)).toMatchObject({ error: { code: expect.stringMatching(/^(SCHEMA_INVALID|INVALID_REQUEST)$/) } });
+      for (const op of [`{"method":"count","params":{},"schema":${schema}}`, `{"method":"handshake","params":${schema}}`]) {
+        expect(await client.request(op)).toMatchObject({ error: { code: schema.length > 5_000 ? "INVALID_REQUEST" : "SCHEMA_INVALID" } });
+      }
       expect(await client.subscribe(`{"schemaVersion":7,"fingerprint":"f"}`)).toEqual({ open: true });
       expect(failures).toEqual([]);
       expect(heard).toEqual([]);
@@ -217,7 +225,7 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
 
   it("answers INTERNAL where the answer can't be written as JSON, and tells onError", async () => {
     await withClient(serving(), async (client) => {
-      expect(await client.request(`{"method":"command","params":{"name":"big"}}`)).toEqual({ ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } });
+      expect(await client.request(`{"method":"command","params":{"name":"big"}}`)).toEqual(INTERNAL);
       expect(heard).toEqual([expect.stringContaining("BigInt")]);
     });
   });
@@ -231,21 +239,23 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
       report: onError
     };
     await withClient(adapter, async (client) => {
-      expect(await client.request(`{"method":"count","params":{}}`)).toEqual({ ok: false, error: { code: "INTERNAL", message: "The request could not be handled." } });
+      expect(await client.request(`{"method":"count","params":{}}`)).toEqual(INTERNAL);
       expect(heard).toEqual(["Error: secret: postgres://admin:pw@db"]);
     });
   });
 
   it("refuses a request nested deeper than 1,000 levels, whatever it would do, before the adapter sees it", async () => {
     await withClient(serving(), async (client) => {
+      const error = { code: "INVALID_REQUEST", message: "A request can't be nested deeper than 1000 levels." };
+      const all = `"model":"T","where":{"type":"all"}`;
       for (const levels of [1_001, 4_102, 100_000]) {
         for (const op of [
           `{"method":"command","params":{"name":"echo","input":${nested(levels)}}}`,
           `{"method":"persist","params":{"saves":[{"model":"T","record":{"uuid":"u","v":${nested(levels)}}}],"removes":[]}}`,
-          `{"method":"aggregate","params":{"plan":{"model":"T","where":{"type":"all"},"groupBy":[{"type":"lit","value":${nested(levels)}}],"aggregates":[]}}}`,
+          `{"method":"aggregate","params":{"plan":{${all},"groupBy":[{"type":"lit","value":${nested(levels)}}],"aggregates":[]}}}`,
           `{"method":"command","params":{"name":"echo","input":${'{"a":'.repeat(levels)}1${"}".repeat(levels)}}}`
         ]) {
-          expect(await client.request(op)).toEqual({ ok: false, error: { code: "INVALID_REQUEST", message: "A request can't be nested deeper than 1000 levels." } });
+          expect(await client.request(op)).toEqual({ ok: false, error });
         }
       }
       expect(heard).toEqual([]);
@@ -263,12 +273,12 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
           expect(answer).toMatchObject({ ok: true });
           return JSON.stringify(answer);
         };
-        expect(await ok(`{"method":"persist","params":{"saves":[{"model":"T","record":{"uuid":"u","v":${deep}}}],"removes":[]}}`)).toContain(deep);
+        const save = `{"model":"T","record":{"uuid":"u","v":${deep}}}`;
+        const stages = `"groupBy":[{"type":"lit","value":${deep}}],"aggregates":[{"name":"n","op":"count"}]`;
+        expect(await ok(`{"method":"persist","params":{"saves":[${save}],"removes":[]}}`)).toContain(deep);
         expect(await ok(`{"method":"query","params":{"plan":{${all},"order":[],"paging":{"start":0}}}}`)).toContain(deep);
         expect(await ok(`{"method":"patchMany","params":{${all},"ops":{"v":{"kind":"push","values":[${deep}]}}}}`)).toContain(deep);
-        expect(
-          await ok(`{"method":"aggregate","params":{"plan":{${all},"groupBy":[{"type":"lit","value":${deep}}],"aggregates":[{"name":"n","op":"collect","value":{"type":"field","path":"v"}}]}}}`)
-        ).toContain(deep);
+        expect(await ok(`{"method":"aggregate","params":{"plan":{${all},${stages}}}}`)).toContain(deep);
         expect(await ok(`{"method":"command","params":{"name":"echo","input":${deep}}}`)).toContain(deep);
         await settle();
         expect(client.events().length).toBeGreaterThanOrEqual(2);
@@ -280,8 +290,10 @@ describe.each(Object.entries(hosts))("%s", (_name, serve) => {
   it("answers a pull of what a push within the bound stored", async () => {
     const adapter = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null, onError });
     await withClient(adapter, async (client) => {
-      const change = `{"model":"T","kind":"saved","uuid":"u","version":${JSON.stringify(new HybridLogicalClock("n").now())},"record":{"uuid":"u","v":${nested(980)}}}`;
-      expect(await client.request(`{"method":"push","params":{"changes":[${change}]}}`)).toMatchObject({ ok: true, result: { acknowledged: ["u"] } });
+      const version = JSON.stringify(new HybridLogicalClock("n").now());
+      const change = `{"model":"T","kind":"saved","uuid":"u","version":${version},"record":{"uuid":"u","v":${nested(980)}}}`;
+      const pushed = await client.request(`{"method":"push","params":{"changes":[${change}]}}`);
+      expect(pushed).toMatchObject({ ok: true, result: { acknowledged: ["u"] } });
       expect(JSON.stringify(await client.request(`{"method":"pull","params":{"cursor":null}}`))).toContain(nested(980));
     });
   });

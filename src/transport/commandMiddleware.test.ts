@@ -10,6 +10,7 @@ import { BackendAdapter } from "./BackendAdapter.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { command, commandClient, requireIdentity, requireRole, CommandError, type CommandMiddleware } from "./command.js";
 import type { Context } from "../core/types.js";
+import type { QueryPlan } from "../core/QueryPlan.js";
 import type { StandardSchemaV1 } from "../core/standardSchema.js";
 import { z } from "zod";
 import { SQLiteBackend } from "../backends/sqlite/index.js";
@@ -125,8 +126,10 @@ describe("an error in a command's guard or input check", () => {
       guarded: command({ use: [async (): Promise<void> => void (await fail())], handler: () => "done" }),
       checked: command({ input, handler: () => "done" })
     };
-    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands: cmds, onError: (error, request) => heard.push([request.method, error]) });
-    const answer = async (name: string) => (await adapter.handle({ method: "command", params: { name, input: 1 } }, { identity: null } as never)).error;
+    const onError = (error: unknown, request: { method: string }) => heard.push([request.method, error]);
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands: cmds, onError });
+    const answer = async (name: string) =>
+      (await adapter.handle({ method: "command", params: { name, input: 1 } }, { identity: null })).error;
     return { guarded: await answer("guarded"), checked: await answer("checked"), heard };
   };
   const throwing = (error: unknown) => () => {
@@ -139,11 +142,12 @@ describe("an error in a command's guard or input check", () => {
   it("goes to onError and not to the client where a store, a driver or a bug threw it", async () => {
     const db = new DatabaseSync(":memory:");
     const store = new SQLiteBackend(db, { ensureSchema: false });
+    const plan: QueryPlan = { model: "internal_acl", where: { type: "all" }, order: [], paging: { start: 0 } };
     const failures: [string, () => unknown][] = [
       ["a missing table, by the driver", () => db.prepare("SELECT * FROM internal_acl").all()],
-      ["a missing table, by a backend", () => store.query({ model: "internal_acl", where: { type: "all" }, order: [], paging: { start: 0 } }, { identity: null } as never)],
+      ["a missing table, by a backend", () => store.query(plan, { identity: null })],
       ["a refused connection", () => fetch("http://127.0.0.1:1/internal_acl")],
-      ["a driver's plain Error with a code", throwing(Object.assign(new Error("connect ECONNREFUSED 10.0.3.7:5432"), { code: "ECONNREFUSED" }))],
+      ["a driver's plain Error with a code", throwing(Object.assign(new Error("connect 10.0.3.7:5432"), { code: "ECONNREFUSED" }))],
       ["one with an errno", throwing(Object.assign(new Error("read ECONNRESET 10.0.3.7"), { errno: -104 }))],
       ["one with a cause (D1)", throwing(new Error("D1_ERROR: no such table: internal_acl", { cause: new Error("no such table") }))],
       ["a class of the driver's own", throwing(new (class DatabaseError extends Error {})("relation \"internal_acl\" does not exist"))],
@@ -175,6 +179,7 @@ describe("an error in a command's guard or input check", () => {
     expect(checked).toEqual({ code: "INVALID_INPUT", message: String(issues) });
     expect(guarded).toEqual({ code: "FORBIDDEN", message: issues.message });
     expect(heard).toEqual([]);
-    expect((await run(throwing(new CommandError("TEAPOT", "no coffee here")))).guarded).toEqual({ code: "TEAPOT", message: "no coffee here" });
+    const teapot = { code: "TEAPOT", message: "no coffee here" };
+    expect((await run(throwing(new CommandError(teapot.code, teapot.message)))).guarded).toEqual(teapot);
   });
 });

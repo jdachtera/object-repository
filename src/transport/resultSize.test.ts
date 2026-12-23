@@ -10,9 +10,8 @@ import { RemoteBackend } from "./RemoteBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { HybridLogicalClock } from "../sync/hlc.js";
-import type { SyncPullOptions, SyncPullResult } from "../core/SyncTarget.js";
+import type { SyncChange, SyncPullOptions, SyncPullResult } from "../core/SyncTarget.js";
 import type { WireMethod } from "../core/Transport.js";
-import type { JsonObject } from "../core/types.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text } from "../properties/factories.js";
@@ -41,13 +40,14 @@ describe("an answer's size", () => {
     }
     const many = await served(5_000, "x");
     const key = [{ type: "lit", value: "x".repeat(15_000) }, { type: "field", path: "uuid" }];
-    expect(await many.request("aggregate", { plan: { ...all, groupBy: key, aggregates: [] } })).toMatchObject({ error: { code: "TOO_MANY_ROWS" } });
+    expect((await many.request("aggregate", { plan: { ...all, groupBy: key, aggregates: [] } })).error?.code).toBe("TOO_MANY_ROWS");
   });
 
   it("is bounded where one row holds what each record gives", async () => {
     const { request } = await served(5, "x", { maxResultBytes: 200_000 });
     const value = { type: "concat", operands: [{ type: "lit", value: "x".repeat(56 * 1024) }, { type: "field", path: "uuid" }] };
-    const collect = (where: unknown) => request("aggregate", { plan: { model: "T", where, groupBy: [], aggregates: [{ name: "m", op: "collect", value }] } });
+    const aggregates = [{ name: "m", op: "collect", value }];
+    const collect = (where: unknown) => request("aggregate", { plan: { model: "T", where, groupBy: [], aggregates } });
     expect(await collect({ type: "all" })).toMatchObject({ error: { code: "TOO_MANY_ROWS" } });
     expect(await collect({ type: "in", property: "uuid", values: ["u0000", "u0001"] })).toMatchObject({ ok: true });
   });
@@ -68,10 +68,11 @@ describe("an answer's size", () => {
   });
 
   it("is a number the server chooses, or none", async () => {
-    const plan = { ...all, order: [], paging: { start: 0 } };
-    expect((await (await served(10, "x".repeat(100), { maxResultBytes: 500 })).request("query", { plan })).error?.code).toBe("TOO_MANY_ROWS");
-    expect((await (await served(10, "x".repeat(100), { maxResultBytes: 5_000 })).request("query", { plan })).ok).toBe(true);
-    expect((await (await served(200, "x".repeat(MB / 2), { maxResultBytes: Infinity })).request("query", { plan })).ok).toBe(true);
+    const query = async (count: number, value: string, maxResultBytes: number) =>
+      (await served(count, value, { maxResultBytes })).request("query", { plan: { ...all, order: [], paging: { start: 0 } } });
+    expect((await query(10, "x".repeat(100), 500)).error?.code).toBe("TOO_MANY_ROWS");
+    expect((await query(10, "x".repeat(100), 5_000)).ok).toBe(true);
+    expect((await query(200, "x".repeat(MB / 2), Infinity)).ok).toBe(true);
     await expect(served(1, "x", { maxResultBytes: 0 })).rejects.toThrow("maxResultBytes");
     await expect(served(1, "x", { maxResultBytes: NaN })).rejects.toThrow("maxResultBytes");
   });
@@ -80,7 +81,8 @@ describe("an answer's size", () => {
     const { backend, request } = await served(200, "x");
     const patch = (value: string) => request("patchMany", { ...all, ops: { v: { kind: "set", value } } });
     expect(await patch("y".repeat(MB / 2))).toMatchObject({ ok: false, error: { code: "TOO_MANY_ROWS" } });
-    const values = async () => new Set((await backend.query({ ...all, order: [], paging: { start: 0 } } as never, ctx)).map((row) => row.v));
+    const plan = { ...all, order: [], paging: { start: 0 } } as never;
+    const values = async () => new Set((await backend.query(plan, ctx)).map((row) => row.v));
     expect(await values()).toEqual(new Set(["x"]));
     expect(await patch("y")).toMatchObject({ ok: true, result: { count: 200 } });
     expect(await values()).toEqual(new Set(["y"]));
@@ -97,13 +99,17 @@ describe("an answer's size", () => {
 describe("a pull's size", () => {
   const push = async (target: InMemorySyncTarget, count: number, value: string) => {
     const clock = new HybridLogicalClock("n");
-    const changes = Array.from({ length: count }, (_, i) => ({ model: "T", kind: "saved" as const, uuid: `u${i}`, version: clock.now(), record: { uuid: `u${i}`, v: value } as JsonObject }));
+    const changes = Array.from({ length: count }, (_, i): SyncChange => {
+      const uuid = `u${i}`;
+      return { model: "T", kind: "saved", uuid, version: clock.now(), record: { uuid, v: value } };
+    });
     await target.push(changes, ctx);
   };
   const pulls = async (adapter: SyncTargetAdapter) => {
     const sizes: number[] = [];
     for (let cursor: string | null = null; ; ) {
-      const { changes, cursor: next, hasMore } = (await adapter.handle({ method: "pull", params: { cursor } }, ctx)).result as SyncPullResult;
+      const answer = await adapter.handle({ method: "pull", params: { cursor } }, ctx);
+      const { changes, cursor: next, hasMore } = answer.result as SyncPullResult;
       sizes.push(changes.length);
       cursor = next;
       if (!hasMore) return sizes;

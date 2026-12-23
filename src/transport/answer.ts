@@ -14,6 +14,7 @@ import type { TransportAdapter, WireError, WireRequest, WireResponse } from "../
  */
 const MAX_LEVELS = 1_000;
 
+/** Level by level: walked down, a value nested too deep would end the walk as it ends any other. */
 function nestedTooDeep(value: unknown): boolean {
   let level = [value];
   for (let depth = 0; level.length > 0; depth++) {
@@ -21,12 +22,15 @@ function nestedTooDeep(value: unknown): boolean {
     for (const holder of level) {
       if (typeof holder !== "object" || holder === null) continue;
       if (depth === MAX_LEVELS) return true;
-      for (const held of Array.isArray(holder) ? (holder as unknown[]) : Object.values(holder)) if (typeof held === "object" && held !== null) inner.push(held);
+      const values: unknown[] = Array.isArray(holder) ? holder : Object.values(holder);
+      for (const held of values) if (typeof held === "object" && held !== null) inner.push(held);
     }
     level = inner;
   }
   return false;
 }
+
+const TOO_DEEP: WireError = { code: "INVALID_REQUEST", message: `A request can't be nested deeper than ${MAX_LEVELS} levels.` };
 
 /** What a client is told of a failure in the host; `TransportAdapter.report` hears what it was. */
 export const INTERNAL: WireError = { code: "INTERNAL", message: "The request could not be handled." };
@@ -52,7 +56,7 @@ export async function answer(
   frame: (response: WireResponse) => unknown = (response) => response
 ): Promise<{ status: number; text: string }> {
   const refusal = (status: number, error: WireError) => ({ status, text: JSON.stringify(frame({ ok: false, error })) });
-  if (nestedTooDeep(request)) return refusal(400, { code: "INVALID_REQUEST", message: `A request can't be nested deeper than ${MAX_LEVELS} levels.` });
+  if (nestedTooDeep(request)) return refusal(400, TOO_DEEP);
   try {
     return { status: 200, text: JSON.stringify(frame(await adapter.handle(request, ctx))) };
   } catch (error) {

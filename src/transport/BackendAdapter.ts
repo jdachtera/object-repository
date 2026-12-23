@@ -209,7 +209,8 @@ export class BackendAdapter implements TransportAdapter {
     const maxRows = this.maxResultBytes === Infinity ? rows.length : fitting(rows, this.maxResultBytes);
     if (maxRows === rows.length) return;
     const size = this.maxResultBytes >= MIB ? `${Math.round(this.maxResultBytes / MIB)} MiB` : `${this.maxResultBytes} bytes`;
-    throw new InvalidRequest(`The result is larger than ${size} (\`maxResultBytes\`); page through it (limit / page()).`, "TOO_MANY_ROWS", { maxRows });
+    const message = `The result is larger than ${size} (\`maxResultBytes\`); page through it (limit / page()).`;
+    throw new InvalidRequest(message, "TOO_MANY_ROWS", { maxRows });
   }
 
   /**
