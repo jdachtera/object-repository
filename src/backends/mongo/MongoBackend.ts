@@ -564,6 +564,13 @@ function sameValue(a: unknown, b: unknown): boolean {
 /** True when writing `field` writes `path` too, or the other way round (one is the other or holds it). */
 const overlaps = (field: string, path: string): boolean => field === path || path.startsWith(`${field}.`) || field.startsWith(`${path}.`);
 
+/** Whether a path overlaps one of `paths`, told without comparing it with each: a client may write thousands of fields at once. */
+function overlapping(paths: readonly string[]): (path: string) => boolean {
+  const headsOf = (path: string): string[] => path.split(".").flatMap((_, at, names) => (at ? [names.slice(0, at).join(".")] : []));
+  const [whole, within] = [new Set(paths), new Set(paths.flatMap(headsOf))];
+  return (path) => whole.has(path) || within.has(path) || headsOf(path).some((head) => whole.has(head));
+}
+
 /** The writes one persist sends to one collection, and the id of the record each touches. */
 interface CollectionWrites {
   ops: object[];
@@ -2116,9 +2123,9 @@ export class MongoBackend
       if (!Object.keys(update).length) continue;
       if (!change.insert) {
         // The document may have been removed meanwhile: then this inserts the record, whole, as on every engine.
-        const written = [...Object.keys(stored), ...Object.keys(unset)];
+        const written = overlapping([...Object.keys(stored), ...Object.keys(unset)]);
         const rest = this.storedChange({ ...change, dirty: Object.keys(change.record) }).stored;
-        update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
+        update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written(path)));
       }
       const collection = push(change.model, id, { updateOne: { filter, update, upsert: true } });
       if (change.insert) (collection.yielding ??= new Map()).set(collection.ops.length - 1, change);

@@ -5,6 +5,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { RemoteBackend } from "./RemoteBackend.js";
@@ -263,6 +264,16 @@ describe("BackendAdapter options form: malformed requests", () => {
     store.save = (model, record, c, dirty, insert) => (seen.push(dirty), save(model, record, c, dirty, insert));
     await persist(adapter, [{ model: "Post", record: { uuid: "p1", title: "y" }, dirty: ["title", "constructor", "__proto__", "toString"] }]);
     expect(seen[0]).toEqual(["title", "views"]); // views: absent, so its default was filled in
+  });
+
+  it("hands on a removal by its uuid alone, whatever else the client says of the record", async () => {
+    const { store, orm } = server();
+    const heard: JsonObject[] = [];
+    const beforeRemove = (_model: string, record: JsonObject) => void heard.push(record);
+    const adapter = new BackendAdapter({ backend: new HooksBackend(store, { beforeRemove, afterRemove: beforeRemove }), models: orm });
+    await persist(adapter, [{ model: "Author", record: { uuid: "a", name: "ann" } }]);
+    await persist(adapter, [], [{ model: "Author", record: { uuid: "a", name: "somebody else", isLocked: false } }]);
+    expect([heard, await stored(store, "Author")]).toEqual([[{ uuid: "a" }, { uuid: "a" }], []]);
   });
 
   it("refuses an unknown insert mode and malformed paging", async () => {

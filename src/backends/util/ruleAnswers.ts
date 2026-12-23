@@ -26,6 +26,9 @@ export function hiddenNames(policy: AccessPolicy, model: string, ctx: Context): 
     throw mistaken("hide", model, names, "a list of field names, or null");
   }
   const hidden = [...(names as Iterable<string>)];
+  // Fields are hidden whole: a path into one would hide nothing.
+  const other = hidden.find((name) => typeof name !== "string" || name.includes("."));
+  if (other !== undefined) throw mistaken("hide", model, other, "the names of whole fields: to hide a part of one, hide all of it");
   return hidden.length ? hidden : null;
 }
 

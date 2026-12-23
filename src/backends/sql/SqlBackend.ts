@@ -2157,7 +2157,7 @@ export class SqlBackend
       settled.length = 0;
       await this.runChecks(exec, checks);
       // A check may have brought the saves queued for its record up to what is stored (`CheckingBackend`).
-      if (checks.length) for (const { merged } of runs) for (const [one, { of }] of merged) one.record = of.reduce(asOne).record;
+      if (checks.length) for (const { merged } of runs) for (const [one, { of }] of merged) one.record = asOne(of).record;
       const removals = await this.judgeRemovals(exec, conditional, runs.flatMap((run) => [...run.saves, ...run.inserts]), kept);
       const certain = removed.filter((change) => !change.where || removals.certain.has(change));
       for (const [i, run] of runs.entries()) {
@@ -2228,8 +2228,7 @@ export class SqlBackend
     const keysOf = (model: string) => keys.get(model) ?? keys.set(model, uniqueKeySpecs(this.indexes.get(model) ?? [])).get(model)!;
     const newRun = () => ({
       inserts: [] as PersistedChange[],
-      saves: new Map<string, PersistedChange>(),
-      merged: new Map<PersistedChange, MergedSaves>(),
+      saves: new Map<string, MergedSaves>(),
       moved: new Set<string>()
     });
     const runs: Array<ReturnType<typeof newRun>> = [];
@@ -2254,14 +2253,21 @@ export class SqlBackend
       if (moves && run.saves.has(key)) run = start();
       // (One that says nothing of its fields is most often of a new record, which gives nothing up.)
       if (moves || specs.some((spec) => (change.dirty ? movesKey(change.dirty, spec) : there.has(key)))) run.moved.add(model);
-      const previous = run.saves.get(key);
-      if (!previous) return void run.saves.set(key, change);
-      const one = asOne({ ...previous }, { ...change });
-      run.saves.set(key, one);
-      run.merged.set(one, { of: [...(run.merged.get(previous)?.of ?? [previous]), change], last: at });
-      run.merged.delete(previous);
+      const several = run.saves.get(key);
+      if (!several) return void run.saves.set(key, { of: [change], last: at });
+      several.of.push(change);
+      several.last = at;
     });
-    return runs.map(({ inserts, saves, merged }) => ({ inserts, saves: [...saves.values()], merged }));
+    return runs.map(({ inserts, saves }) => {
+      const merged = new Map<PersistedChange, MergedSaves>();
+      const written = [...saves.values()].map((several) => {
+        if (several.of.length === 1) return several.of[0]!;
+        const one = asOne(several.of);
+        merged.set(one, several);
+        return one;
+      });
+      return { inserts, saves: written, merged };
+    });
   }
 
   /** The conditional ones of these removals (`Backend.remove`), by table, condition and what follows if it isn't met. */

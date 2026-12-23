@@ -21,10 +21,12 @@ import { canonicalAggregate, canonicalFilter, canonicalOp, canonicalQuery, Malfo
 import { namedPaths } from "../expressions/names.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyPatch } from "../repository/patch.ts";
+import { declaredModel } from "../backends/util/declaredModels.ts";
 import { registeredAs, registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
-import { flushAlone } from "../repository/storeQueue.ts";
+import { flushAlone, StoreQueue } from "../repository/storeQueue.ts";
+import { asCommand, type RunningCommand } from "../repository/commandScope.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
@@ -43,6 +45,7 @@ import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
 import { compactName, isDerivedName as isDerived, derivedTouched, withDerivedDirty, type DerivedField } from "../repository/derived.ts";
 import { isFieldName, validateWireRecord, type ModelLookup } from "./validateWrite.ts";
+import { fewSavesEach } from "./repeatedSaves.ts";
 import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./feedSessions.ts";
 
 /** The models a server defines: a `RepositoryManager` (or anything that looks up a model's properties). */
@@ -398,11 +401,14 @@ export class BackendAdapter implements TransportAdapter {
             if (error instanceof ValidationError) return errorResponse(error);
             throw error;
           }
+          const indexesOf = (model: string) => declaredModel(this.backend, model)?.indexes ?? registeredIndexes(this.backend, model);
+          const written = fewSavesEach(checked, indexesOf);
+          if (!written) return err("INVALID_REQUEST", "A record is saved too often in one request: save it once, as it is to be.");
           const queue = () => {
-            for (const change of checked) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
+            for (const change of written) this.backend.save(change.model, change.record, ctx, change.dirty, change.insert);
             for (const change of removes) {
               const { where, unmet } = conditionOf(change) ?? {};
-              this.backend.remove(change.model, change.record, ctx, where, unmet);
+              this.backend.remove(change.model, { uuid: change.record.uuid! }, ctx, where, unmet); // (a hook reads what it is given)
             }
           };
           const { saved, removed } = await flushAlone(this.backend, queue, ctx);
@@ -659,10 +665,14 @@ export class BackendAdapter implements TransportAdapter {
     const unsubscribe = this.backend.changes((event) => {
       if (this.modelAllowed(event.model)) changes.push(event);
     }, ctx);
+    const { commands } = this;
+    const running: RunningCommand = {};
     try {
-      const value = await executeCommand(this.commands, name, input, ctx, report);
+      const value = await asCommand(running, () => executeCommand(commands, name, input, ctx, report));
+      running.isDone = true;
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
+      StoreQueue.of(this.backend).dropOf(running, this.backend, error);
       if (error instanceof CommandError) return err(error.code, error.message, error.details);
       return safeError("COMMAND_ERROR", error, report);
     } finally {

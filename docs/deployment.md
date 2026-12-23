@@ -124,8 +124,9 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   `HooksBackend` and `multiWriteBackend` too. A backend of your own needs `queueCheck` (`CheckingBackend`) for it:
   without, or behind a `SyncBackend` or a `RemoteBackend`, a write lands on whatever has come in between.
 - A rule answers at once. An `async` one (its promise would pass for a yes), a `read` that returns nothing where it
-  means `null`, and a `hide` that returns a string are errors: the request fails with `BACKEND_ERROR`, and `onError`
-  is told which rule it was. What a rule has to look up belongs in the context, or in a cache it can read.
+  means `null`, and a `hide` that returns a string, or a path into a field (`"profile.phone"`: hide all of `profile`),
+  are errors: the request fails with `BACKEND_ERROR`, and `onError` is told which rule it was. What a rule has to look
+  up belongs in the context, or in a cache it can read.
 - `hide(model, ctx)` names fields a caller may not see: they are stripped from reads and the change
   feed, can't be filtered or sorted by, can't be written, and keep their stored values when a record
   is saved back. Hide a field in every model that embeds it, too.
@@ -133,7 +134,12 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   `write` rule, each row is judged as stored and as it would be after the patch, and written only while
   it is still as judged. The uuid can't be patched.
 - Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
-  through the backend they're given, so pass them the secured one.
+  through the backend they're given, so pass them the secured one, in a manager made for the call:
+  `new RepositoryManager({ backend: secured, context: ctx })`. What that saves is the command's alone: another
+  command that is refused doesn't take it down, and if the handler throws before it has called `persist()`, it is
+  dropped. That takes `AsyncLocalStorage` (Node, Deno, Bun, Workers with Node compatibility) and a `PolicyBackend`.
+  Without either, and in a manager that commands share, what one saves is stored by whoever persists next, though it
+  refuses after that: there, write in `orm.transaction()`, or check first and save last.
 - A request stores, and is answered with, its own writes alone, also while a command or a job has some queued on
   the same backend; refused, it takes none of theirs down with it. A backend of your own needs `takePending` and
   `restorePending` for that: without them, what is queued goes with whichever request comes next.
@@ -145,6 +151,10 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   `cascade` and `setNull` leave such records as they are, and a modified client needn't apply any of it. A server
   that relies on a relation's `onDelete` refuses such removals in `write`, does them in a command through a manager
   that sees every record, or has a foreign key in the database.
+- **`softDelete` and `timestamps` are the client's to apply as well.** To the server a soft-deleted record is one with
+  a `deletedAt`: a client that asks without the filter its repository adds reads it, and one that may write it can restore
+  it, or send a `createdAt` of its own. Where that matters, have `read` leave such records out
+  (`and(eq("tenant", tenant(ctx)), isNull("deletedAt"))`): what a caller can't read it can't write either.
 
 Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (see [sync.md](sync.md)).
 

@@ -55,7 +55,8 @@ const mistakes: Record<string, [policy: object, says: RegExp]> = {
   "a read without its return": [{ read: () => void eq("owner", "ann") }, /read answered undefined .*or null where all of the model/],
   "a read that says no": [{ read: () => false }, /read answered false/],
   "an async hide": [{ hide: async () => ["secret"] }, /hide answered a promise/],
-  "a hide that names a field, not a list": [{ hide: () => "secret" }, /hide answered "secret" .*a list of field names/]
+  "a hide that names a field, not a list": [{ hide: () => "secret" }, /hide answered "secret" .*a list of field names/],
+  "a hide that names a part of a field": [{ hide: () => ["other", "secret.key"] }, /hide answered "secret\.key" .*names of whole fields/]
 };
 
 describe("a rule that answers what can only be a mistake", () => {

@@ -29,6 +29,7 @@ import {
 import { passOn, type FieldHiding } from "./passOn.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
+import { declaredModel } from "../util/declaredModels.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { hiddenNames, mayWrite, readRule } from "../util/ruleAnswers.ts";
 import { unchanged } from "../util/unchanged.ts";
@@ -36,6 +37,7 @@ import { UniqueConstraintError } from "../util/unique.ts";
 import { forgetFlush, isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
 import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
 import type { Batch } from "../../repository/batch.ts";
+import type { PendingWrites } from "../../repository/pendingWrites.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -71,6 +73,8 @@ interface PendingWrite {
   unmet?: UnmetRemoval;
   /** What a policy above this one has queued to look at the record by (`CheckingBackend`). */
   check?: (stored: JsonObject | undefined) => void;
+  /** Who has queued it (`StoreQueue.writer`). */
+  writer?: PendingWrites;
 }
 
 /** A record a flush writes to, as it was judged; `undefined` where there is none. */
@@ -105,7 +109,8 @@ class RecordMoved extends Error {
 
 /**
  * Per-context access rules (ARCHITECTURE.md §8). A rule answers at once: a promise from one, a `read` that answers
- * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string is an error, not a rule.
+ * neither a filter nor `null` (a missing `return`), or a `hide` that answers a string or a path into a field is an error, not
+ * a rule.
  *
  * `read` returns an expression AND-ed into every query for a model (row-level security via query
  * rewriting — the same mechanism as relation preprocessing). `write` authorizes a save/remove.
@@ -159,8 +164,9 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private conditions = new Map<ExpressionNode, { model: string; ctx: Context; where: ExpressionNode }>();
   /** The removals being flushed, by model and uuid, each with the stored record: who hears of it (`changes`). */
   private readonly removing = new Map<string, { ctx: Context; row?: JsonObject }>();
-  /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
-  private readonly fields = new Map<string, string[]>();
+  /** Per model, its declared fields (`fieldsOf`), and per list of them, the renamed ones and what holds their values (`mirrorsOf`). */
+  private readonly fields = new Map<string, readonly FieldSpec[]>();
+  private readonly mirrors = new WeakMap<readonly FieldSpec[], ReadonlyMap<string, string>>();
   /** Per model, its declared indexes (`indexesOf`), and per list of indexes, what its portable ones keep. */
   private readonly indexes = new Map<string, IndexSpec[]>();
   private readonly derived = new WeakMap<IndexSpec[], DerivedField[]>();
@@ -169,15 +175,19 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private nextContextKey = 0;
   /** Those that listen here: the inner backend has nothing to tell of a removal that found no record. */
   private readonly listeners = new Set<ChangeListener>();
-  /** Per model, canonical field → the legacy field holding its value (open compatibility windows). */
-  private readonly mirrors = new Map<string, Map<string, string>>();
 
   constructor(
     private readonly inner: Backend,
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
-    keepsQueue(this, inner);
+    keepsQueue(this, inner, {
+      split: (queue, isOwn) => {
+        const [own, others]: [PendingWrite[], PendingWrite[]] = [[], []];
+        for (const change of queue as unknown as PendingWrite[]) (isOwn(change.writer) ? own : others).push(change);
+        return [own, others] as unknown as [PendingQueue, PendingQueue];
+      }
+    });
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -284,7 +294,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       if (named) throw new PolicyError(`Write to "${model}.${named}" denied for the current context.`);
     }
     if (!this.policy.write) return inner.patchMany(model, readable.where, ops, ctx);
-    const declared = this.fields.get(model) ?? [];
+    const declared = this.fieldsOf(model).map((field) => field.name);
     let rows = await inner.query(readable, ctx);
     let count = 0;
     for (let attempt = 0; rows.length > 0; attempt++) {
@@ -307,13 +317,25 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   registerModel(model: string, indexes: IndexSpec[], fields?: FieldSpec[]): void | Promise<void> {
-    if (fields) this.fields.set(model, fields.map((field) => field.name));
+    if (fields) this.fields.set(model, fields);
     this.indexes.set(model, indexes);
-    const mirrors = new Map<string, string>();
-    for (const field of fields ?? []) if (field.mirroredBy) mirrors.set(field.name, field.mirroredBy);
-    if (mirrors.size) this.mirrors.set(model, mirrors);
-    else this.mirrors.delete(model);
     if (isSchemaAware(this.inner)) return this.inner.registerModel(model, indexes, fields);
+  }
+
+  /** `model`'s fields as registered here, or as declared by a manager over the store beneath alone, or one yet to register it. */
+  private fieldsOf(model: string): readonly FieldSpec[] {
+    return this.fields.get(model) ?? declaredModel(this.inner, model)?.fields ?? NO_FIELDS;
+  }
+
+  /** `model`'s renamed fields whose compatibility window is open → the legacy field that holds the value of each. */
+  private mirrorsOf(model: string): ReadonlyMap<string, string> {
+    const fields = this.fieldsOf(model);
+    let mirrors = this.mirrors.get(fields);
+    if (!mirrors) {
+      mirrors = new Map(fields.flatMap(({ name, mirroredBy }) => (mirroredBy ? [[name, mirroredBy] as const] : [])));
+      this.mirrors.set(fields, mirrors);
+    }
+    return mirrors;
   }
 
   /** `model`'s indexes as registered here, or with the store beneath: a manager may be defined over that alone. */
@@ -345,7 +367,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     const names = hiddenNames(this.policy, model, ctx);
     if (!names) return null;
     const hidden = new Set(names);
-    for (const [canonical, legacy] of this.mirrors.get(model) ?? []) {
+    for (const [canonical, legacy] of this.mirrorsOf(model)) {
       if (hidden.has(canonical) || hidden.has(legacy)) {
         hidden.add(canonical);
         hidden.add(legacy);
@@ -432,8 +454,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    */
   private readFilter(model: string, ctx: Context): Expression | null {
     const filter = readRule(this.policy, model, ctx);
-    const mirrors = this.mirrors.get(model);
-    if (!filter || !mirrors) return filter;
+    const mirrors = this.mirrorsOf(model);
+    if (!filter || !mirrors.size) return filter;
     return parse(substituteNode(filter.serialize(), mirrors));
   }
 
@@ -499,7 +521,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     if (written) throw new PolicyError(`Write to "${model}.${written}" denied for the current context.`);
     this.authorizeWrite(model, record, ctx);
-    this.pending.push({ kind: "save", model, record, ctx, dirty, insert });
+    this.pending.push({ kind: "save", model, record, ctx, dirty, insert, writer: StoreQueue.of(this).writer });
   }
 
   remove(model: string, record: JsonObject, ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
@@ -511,7 +533,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     }
     // Whether the record goes tells whether it matches, as a read by the same filter would.
     if (where) where = this.condition(model, where, ctx);
-    this.pending.push({ kind: "remove", model, record, ctx, where, unmet });
+    this.pending.push({ kind: "remove", model, record, ctx, where, unmet, writer: StoreQueue.of(this).writer });
   }
 
   /** A removal's condition as the store may judge it (`judged`): the same one for all the removals of a flush it was given for. */
@@ -708,7 +730,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         judged.removals.set(key, { ctx, row: before });
         continue;
       }
-      const record = this.merged(change, before);
+      const record = this.merged(change, gives(change) ? undefined : before);
       note(record);
       if (before && !gives(change)) this.authorizeWrite(model, record, ctx);
       let { insert } = change;
@@ -891,12 +913,13 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   private authorizeWrite(model: string, record: JsonObject, ctx: Context): void {
     // During an open window the legacy field is the authoritative copy (an older build may have handed the record to
     // someone else through it alone), for this rule as for the read filter.
-    const mirrors = this.mirrors.get(model);
-    if (!mayWrite(this.policy, model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
+    if (!mayWrite(this.policy, model, authoritative(record, this.mirrorsOf(model)), ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
     }
   }
 }
+
+const NO_FIELDS: readonly FieldSpec[] = [];
 
 /** The fields in which two records differ, a null one being an absent one: a column can't tell them apart. */
 const differing = (a: JsonObject, b: JsonObject): string[] =>

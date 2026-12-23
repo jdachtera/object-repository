@@ -459,7 +459,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   constructor(options: SyncBackendOptions) {
     const { local } = options;
-    keepsQueue(this, local, true);
+    keepsQueue(this, local, { isInOrder: true });
     this.local = local;
     this.remote = options.remote;
     this.conflict = options.conflict ?? lastWriteWins;

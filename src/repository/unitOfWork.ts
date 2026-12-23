@@ -103,7 +103,7 @@ export class UnitOfWork {
       const uuid = String(write.record.uuid);
       const before = last.get(uuid);
       // (Another repository of the transaction's may have saved another field of it before.)
-      last.set(uuid, write.kind === "remove" ? null : before ? asOne(before, write) : write);
+      last.set(uuid, write.kind === "remove" ? null : before ? asOne([before, write]) : write);
     }
     return new Map([...last].map(([uuid, save]) => [uuid, save && save.record]));
   }

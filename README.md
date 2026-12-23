@@ -435,7 +435,9 @@ const receiptId = await rpc.checkout({ cartId });
 ```
 
 A handler refuses with `throw new CommandError("CONFLICT", "changed meanwhile", { conflicts })`: the
-client's call rejects with a `CommandError` of that `code`, and `details` arrive with it.
+client's call rejects with a `CommandError` of that `code`, and `details` arrive with it. A handler that writes does so
+best with a manager of its own, for its caller: `new RepositoryManager({ backend: secured, context: ctx })`. Then what it
+saves before it refuses isn't stored ([docs/deployment.md](docs/deployment.md#authorization)).
 
 The change events from a command's writes come back with its reply, so live queries and caches on the
 client update as they would for a local write.

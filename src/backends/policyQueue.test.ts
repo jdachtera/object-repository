@@ -128,10 +128,11 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
 
 /**
  * A flush that is judged again because someone wrote in between is one flush to everybody else. The hook beneath runs once
- * more, and is told of each of its lines what became of what it was for.
+ * more, and its first line goes with what it was for: where it asks what became of that (`asks`), it is told so.
  */
-for (const alone of [true, false]) {
-  const how = alone ? "a client's, alone" : "the application's, with what is queued beneath";
+for (const [alone, asks] of [[true, false], [false, false], [true, true], [false, true]] as const) {
+  const whose = alone ? "a client's, alone" : "the application's, with what is queued beneath";
+  const how = whose + (asks ? ", and a hook that persists" : "");
   onEveryEngine(engines, `a flush that has to be judged again is told of as one: ${how}`, async (store) => {
     const define = (backend: Backend, context: Context) => {
       const orm = new RepositoryManager({ backend, context });
@@ -140,12 +141,14 @@ for (const alone of [true, false]) {
     const job = define(store, system);
     await job.orm.ready();
     await job.posts.create({ uuid: "p", tenant: "b", title: "first", note: "0" });
-    const lines: Promise<string>[] = [];
+    let lines = 0;
     const log = define(store, system);
+    const told: Array<Promise<string>> = [];
     const beforeSave = (_model: string, record: JsonObject) => {
       if (record.uuid !== "p") return;
-      const line = log.posts.save(log.posts.createInstance({ uuid: `line ${lines.length + 1}`, tenant: "a", title: "" })).persist();
-      lines.push(line.then(() => "stored", () => "not stored"));
+      const line = `line ${++lines}`;
+      log.posts.save(log.posts.createInstance({ uuid: line, tenant: "a", title: "" }));
+      if (asks) told.push(log.posts.persist().then(() => `${line} is stored`, () => `${line} isn't`));
     };
     // (A hidden value that has changed has a save of the whole record made again: it is to be kept.)
     const hide = (_model: string, ctx: Context) => (ctx === system ? null : ["note"]);
@@ -176,8 +179,8 @@ for (const alone of [true, false]) {
     store.query = query;
     const uuids = async () => (await job.posts.all().listUuids()).sort();
     const before = await uuids();
-    expect(before.filter((uuid) => uuid.startsWith("line"))).toEqual(["line 3"]);
-    expect(await Promise.all(lines)).toEqual(["not stored", "not stored", "stored"]);
+    expect([lines, before.filter((uuid) => uuid.startsWith("line"))]).toEqual([3, ["line 3"]]);
+    expect(await Promise.all(told)).toEqual(asks ? ["line 1 isn't", "line 2 isn't", "line 3 is stored"] : []);
     expect(before.includes("report")).toBe(!alone);
     await job.posts.persist();
     await log.posts.persist(); // has nothing left
@@ -186,6 +189,36 @@ for (const alone of [true, false]) {
     expect(stored).toMatchObject({ title: "mine", note: "0" });
   });
 }
+
+onEveryEngine(engines, "what is refused as it is judged again is nobody else's affair, as what is refused at once", async (store) => {
+  const define = (backend: Backend, context: Context) => {
+    const orm = new RepositoryManager({ backend, context });
+    return { orm, posts: orm.define({ name: model, properties: { tenant: text(), title: text() } }) };
+  };
+  const job = define(store, system);
+  await job.orm.ready();
+  await job.posts.create({ uuid: "p", tenant: "b", title: "first" });
+  const top = new PolicyBackend(store, policy);
+  // Handed to another tenant, once the policy has read it.
+  const query = store.query.bind(store);
+  let reads = 0;
+  store.query = async (plan, ctx) => {
+    const rows = await query(plan, ctx);
+    if (ctx !== system && ++reads === 2) {
+      await flushAlone(store, () => store.save(model, { uuid: "p", tenant: "a", title: "handed on" }, system), system);
+    }
+    return rows;
+  };
+  job.posts.save(job.posts.createInstance({ uuid: "report", tenant: "a", title: "nightly" }));
+  top.save(model, { uuid: "p", tenant: "b", title: "mine" }, tenant("b"));
+  await expect(top.persist(tenant("b"))).rejects.toMatchObject({ code: "FORBIDDEN" });
+  expect(reads).toBeGreaterThan(2);
+  await job.posts.persist();
+  store.query = query;
+  const every: QueryPlan = { model, where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } };
+  const stored = await query(every, system);
+  expect(stored.map(({ uuid, title }) => [uuid, title])).toEqual([["p", "handed on"], ["report", "nightly"]]);
+});
 
 describe("two managers, one over the store and one over the policy", () => {
   it("a refusal of the one above isn't the other's, whose writes the next persist() above takes along", async () => {
