@@ -257,6 +257,26 @@ describe("a record from a request", () => {
     expect(eve.role ?? null).toBeNull();
     expect((await define().all().list()).map(({ name, role }) => [name, role ?? null])).toEqual([["eve 2", null]]);
   });
+
+  it("embedded in another has no field from a key __proto__ either", async () => {
+    const backend = new InMemoryBackend();
+    const define = () => {
+      const orm = new RepositoryManager({ backend });
+      orm.define({ name: "rqv_line", properties: { sku: text(), free: text() } });
+      return orm.define({ name: "rqv_order", properties: { first: relationToOne<{ uuid: string }>({ model: "rqv_line", storage: "embed" }) } });
+    };
+    const orders = define();
+    const { free: _refused, ...rest } = JSON.parse('{"sku":"X","free":"yes","__proto__":{"free":"yes"}}');
+    const line = (uuid: string) => Object.assign({ uuid }, rest) as { uuid: string };
+    await orders.create({ uuid: "created", first: line("l1") });
+    for (const uuid of ["edited", "patched"]) await orders.create({ uuid, first: { uuid } });
+    const edited = (await orders.get("edited"))!;
+    Object.assign(edited.first!, rest);
+    await orders.save(edited).persist();
+    await orders.patch("patched", { first: line("l2") });
+    const stored = (await define().all().sort("uuid").list()) as unknown as Array<{ uuid: string; first: { sku: string; free?: string } }>;
+    expect(stored.map(({ uuid, first }) => [uuid, first.sku, first.free ?? null])).toEqual(["created", "edited", "patched"].map((uuid) => [uuid, "X", null]));
+  });
 });
 
 describe("a number from a request", () => {

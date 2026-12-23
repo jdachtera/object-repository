@@ -521,7 +521,8 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
   const composite = (side: ValueNode) => side.type === "lit" && isComposite(side.value);
   if (folded.op !== "=" && folded.op !== "!=" && (composite(folded.left) || composite(folded.right))) return { type: "lit", value: false };
   // Nor against NaN or `undefined`, which equal nothing either (`foldNoValue`).
-  if ([folded.left, folded.right].some((side) => side.type === "lit" && isNoValue(side.value))) return { type: "lit", value: folded.op === "!=" };
+  const isNone = [folded.left, folded.right].some((side) => side.type === "lit" && isNoValue(side.value));
+  if (isNone) return { type: "lit", value: folded.op === "!=" };
   const left = valueJsonType(folded.left, properties);
   const right = valueJsonType(folded.right, properties);
   if (left && right && left !== right) return { type: "lit", value: folded.op === "!=" };

@@ -124,6 +124,11 @@ function hasGivenPrototype(record: Record_): boolean {
   return !(Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function");
 }
 
+/** A record that is about to be stored has nothing from such a prototype any more. */
+function keepOwnFields(record: Record_): void {
+  if (hasGivenPrototype(record)) Object.setPrototypeOf(record, Object.prototype);
+}
+
 /** Resolves a model name to its repository (the RepositoryManager registry). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type RelationResolver = ((model: string) => Repository<any> | undefined) & {
@@ -330,7 +335,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         this.cache.deleteBaseline(event.uuid);
       } else if (next) {
         // Made here, and saved by a transaction's repository: it is the record's instance, as it is when saved here.
-        if (made && !previous && !this.cache.getInstance(event.uuid) && this.isStoredAs(made, next)) this.cache.setInstance(event.uuid, made as InferModel<P>);
+        if (made && !previous && !this.cache.getInstance(event.uuid) && this.isStoredAs(made, next)) {
+          this.cache.setInstance(event.uuid, made as InferModel<P>);
+        }
         // A write made through another Repository object (a transaction scope, a second manager, sync)
         // moves the baseline below; the cached instance has to move with it, or `get()` serves the old
         // values and the next save of it diffs them as edits against the new baseline — writing them
@@ -1943,7 +1950,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (uuid !== undefined) return uuid;
       throw new ValidationError([{ message: `${name}: a patch of a relation takes the related record, or its uuid`, path: [name] }]);
     };
-    if (op.kind === "set") return { kind: "set", value: Array.isArray(op.value) && property.kind === "relationToMany" ? op.value.map(stored) : stored(op.value) };
+    if (op.kind === "set") {
+      const { value } = op;
+      return { kind: "set", value: Array.isArray(value) && property.kind === "relationToMany" ? value.map(stored) : stored(value) };
+    }
     return op.kind === "push" || op.kind === "addToSet" || op.kind === "pull" ? { ...op, values: op.values.map(stored) } : op;
   }
 
@@ -3057,7 +3067,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** The records embedded in a field of `instance`, as they are read now (`embeddedInstance`). */
   private embeddedIn(instance: Record_, name: string, rows: JsonObject[]): Record_[] {
-    const held = ([instance[name] ?? []].flat() as Record_[]).map((child, i) => (child.uuid === String(rows[i]?.uuid) && this.embedded.has(child) ? child : undefined));
+    const children = [instance[name] ?? []].flat() as Record_[];
+    const held = children.map((child, i) => (child.uuid === String(rows[i]?.uuid) && this.embedded.has(child) ? child : undefined));
     return rows.map((row, i) => this.embeddedInstance(row, held[i]));
   }
 
@@ -3420,8 +3431,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * its uuid only where it is that one.
    */
   private serializeEmbedded(instance: Record_): JsonObject {
+    keepOwnFields(instance);
     const uuid = instance.uuid as Uuid;
-    return this.serialize(instance, undefined, this.embedded.get(instance) ?? (this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : {}));
+    const own = this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : {};
+    return this.serialize(instance, undefined, this.embedded.get(instance) ?? own);
   }
 
   /** `serialize` as a record of this model is written: with the fields its portable indexes keep. */
@@ -3502,7 +3515,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
-    if (hasGivenPrototype(instance)) Object.setPrototypeOf(instance, Object.prototype);
+    keepOwnFields(instance);
     refuseUuid(instance.uuid);
     visited.add(instance);
 

@@ -143,8 +143,9 @@ export class HooksBackend implements Backend, SchemaAwareBackend, CountingBacken
 
   async persist(ctx: Context): Promise<PersistResult> {
     const result = await this.inner.persist(ctx);
-    if (this.hooks.afterSave) for (const change of result.saved) goesOn("afterSave", change.model, this.hooks.afterSave(change.model, withoutDerived(change.record), ctx));
-    if (this.hooks.afterRemove) for (const change of result.removed) goesOn("afterRemove", change.model, this.hooks.afterRemove(change.model, change.record, ctx));
+    const { afterSave, afterRemove } = this.hooks;
+    if (afterSave) for (const { model, record } of result.saved) goesOn("afterSave", model, afterSave.call(this.hooks, model, withoutDerived(record), ctx));
+    if (afterRemove) for (const { model, record } of result.removed) goesOn("afterRemove", model, afterRemove.call(this.hooks, model, record, ctx));
     return result;
   }
 
@@ -176,10 +177,12 @@ const isPromise = (answer: unknown): boolean => typeof (answer as { then?: unkno
 function doneAtOnce(hook: string, model: string, answer: unknown): void {
   if (!isPromise(answer)) return;
   Promise.resolve(answer).catch(() => {}); // it has nobody else to tell
-  throw new Error(`Hooks.${hook} answered a promise for "${model}". It has to be done when it returns: look up what it needs before the write is made.`);
+  const how = "It has to be done when it returns: look up what it needs before the write is made.";
+  throw new Error(`Hooks.${hook} answered a promise for "${model}". ${how}`);
 }
 
 /** The write is stored, and its caller waits for no hook: what becomes of one that goes on is logged, not the end of the process. */
 function goesOn(hook: string, model: string, answer: unknown): void {
-  if (isPromise(answer)) Promise.resolve(answer).catch((error: unknown) => console.error(`[object-repository] ${hook} of "${model}" failed`, error));
+  if (!isPromise(answer)) return;
+  Promise.resolve(answer).catch((error: unknown) => console.error(`[object-repository] ${hook} of "${model}" failed`, error));
 }
