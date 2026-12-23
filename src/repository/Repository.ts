@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { bigintComparand, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldUnorderedComparand, pushableGroupKey, storedJsonType } from "./storedForm.ts";
+import { bigintComparand, computedNumber, decimalComparand, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -1801,7 +1801,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (property?.kind !== "scalar" || value === null || value === undefined) continue;
       let decoded: unknown;
       try {
-        decoded = property.decode(value as never);
+        decoded = property.decode((typeof value === "number" ? computedNumber(value, property.type) : value) as never);
       } catch {
         throw new ValidationError([{ message: `Computed value ${JSON.stringify(value)} can't be stored in "${name}".`, path: [name] }]);
       }
@@ -1932,10 +1932,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const pre = await this.preprocessWhere(plan.where);
     const effective = substituteAggregate(pre.rewritten ? { ...plan, where: pre.node } : plan, this.mirrors);
     const backend = this.backend;
-    const rows =
+    let rows =
       isAggregating(backend) && plan.groupBy.every((node) => pushableGroupKey(node, this.properties))
         ? await backend.aggregate(effective, this.ctx)
         : await this.reduceStored(effective);
+    // Of no record some stores make no group (Mongo), where a total over none is one still.
+    if (rows.length === 0 && plan.groupBy.length === 0) rows = reduceAggregatePlan(effective, []);
     // Keys are decoded by the plan as the model declares it: `effective` may read a field under the
     // name an open compatibility window still stores it as.
     // A sum/min/max over 64-bit integers is a bigint — 0n too, for a group with none to reduce.
@@ -1960,7 +1962,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         Object.entries(values).map(([name, value]) => {
           if (bigints.has(name)) return [name, BigInt(value as string | number)];
           if (decimals.has(name)) return [name, typeof value === "number" && value === 0 ? decimalText(0n, decimals.get(name)!) : String(value)];
-          return [name, value];
+          // `collect`, and the least and greatest text.
+          if (Array.isArray(value)) return [name, value.map(unkeyed) as JsonValue[]];
+          return [name, typeof value === "string" ? String(unkeyed(value)) : value];
         })
       );
     return rows.map((row) => ({ key: plan.groupBy.map((node, i) => decodeGroupKey(node, row.key[i], this.properties)), values: decodeValues(row.values) }));
@@ -2017,9 +2021,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     });
   }
 
-  /** Encode a scalar's runtime value to its stored, comparable form (uuid/unknown pass through). */
+  foldSortValue(value: ValueNode): ValueNode {
+    return foldSortValue(value, this.properties);
+  }
+
+  /** Encode a field's runtime value to its stored, comparable form (uuid/unknown pass through). */
   encodeKey(property: string, value: unknown): JsonValue {
     const property_ = this.properties[property] as AnyProperty | undefined;
+    if (property_ && "targetModel" in property_ && property_.storage !== "embed") {
+      const uuidOf = (related: unknown) => (isRecord(related) ? String(related.uuid) : related) as JsonValue;
+      return Array.isArray(value) ? value.map(uuidOf) : uuidOf(value);
+    }
     if (property_?.kind === "scalar") return property_.encode(property_.validate(value)) as JsonValue;
     return value as JsonValue;
   }
@@ -2304,7 +2316,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if ("property" in node) this.guardArrayPath(node.property);
     if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
     const nullable = this.nullTest(node);
-    if (nullable) return { node: nullable, rewritten: true };
+    if (nullable) return { node: (await this.preprocessWhere(nullable)).node, rewritten: true };
     switch (node.type) {
       case "nin": {
         const membership = this.arrayMembership(node);

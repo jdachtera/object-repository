@@ -100,7 +100,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
       if (node.type === "and" && mayFail(node, d)) return guarded(node, d, columns);
-      const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
+      const { merged, others } = textsInOneArray(node, d, columns);
       const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
       const join = node.type === "and" ? " AND " : " OR ";
@@ -172,24 +172,35 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
 /**
  * The branches of an `or` that look for a text each in the same array, as one condition per array with one parameter
  * (`json.containsAny`), and the other branches. A text search asks for each of its words so: more than D1 binds
- * parameters, and SQLite would take the list apart again for every one.
+ * parameters, and SQLite would take the list apart again for every one. The conditions of an `and` that each want a
+ * text not to be there (`notInList` on an array) are the negation of one such condition.
  */
 function textsInOneArray(
-  nodes: ExpressionNode[],
+  node: Extract<ExpressionNode, { type: "and" | "or" }>,
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): { merged: SqlFrag[]; others: ExpressionNode[] } {
   const containsAny = d.json?.containsAny;
-  if (!containsAny) return { merged: [], others: nodes };
-  const isText = (node: ExpressionNode): node is Extract<ExpressionNode, { type: "contains" }> & { value: string } =>
-    node.type === "contains" && typeof node.value === "string" && TOP.test(node.property) && columns?.get(node.property) === "array";
+  if (!containsAny) return { merged: [], others: node.expressions };
+  const negated = node.type === "and";
+  const textOf = (child: ExpressionNode): { property: string; value: string } | null => {
+    const test = !negated ? child : child.type === "not" ? child.expression : null;
+    if (test?.type !== "contains" || typeof test.value !== "string") return null;
+    return TOP.test(test.property) && columns?.get(test.property) === "array" ? { property: test.property, value: test.value } : null;
+  };
   const texts = new Map<string, Set<string>>();
-  for (const node of nodes) if (isText(node)) texts.set(node.property, (texts.get(node.property) ?? new Set()).add(node.value));
+  for (const child of node.expressions) {
+    const text = textOf(child);
+    if (text) texts.set(text.property, (texts.get(text.property) ?? new Set()).add(text.value));
+  }
   const several = [...texts].filter(([, values]) => values.size > 1);
   const names = new Set(several.map(([name]) => name));
   return {
-    merged: several.map(([name, values]) => containsAny(d.column(name), [...values])),
-    others: nodes.filter((node) => !(isText(node) && names.has(node.property)))
+    merged: several.map(([name, values]) => {
+      const any = containsAny(d.column(name), [...values]);
+      return negated ? { sql: `NOT COALESCE(${any.sql}, FALSE)`, params: any.params } : any;
+    }),
+    others: node.expressions.filter((child) => !names.has(textOf(child)?.property ?? ""))
   };
 }
 
@@ -270,9 +281,10 @@ export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: Readon
     });
     return kept.length ? { type: "and", expressions: kept } : null;
   }
-  if (node.type !== "or") return compileWhere(node, d, columns) && node;
+  // An `or()` of none says something too: that no record matches.
+  if (node.type !== "or" || !node.expressions.length) return compileWhere(node, d, columns) && node;
   const parts = node.expressions.map((e) => supersetOf(e, d, columns));
-  if (!parts.length || parts.some((part) => part === null)) return null;
+  if (parts.some((part) => part === null)) return null;
   return { type: "or", expressions: parts as ExpressionNode[] };
 }
 
@@ -462,8 +474,11 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     const type = columns!.get(property)!;
     const params = values.map((value) => encodeValue(type, value, d) as JsonValue);
     const col = d.column(property);
-    const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
-    return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+    const member = decimalMember(col, params, d) ?? {
+      sql: `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`,
+      params
+    };
+    return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
   }
   if (vectorDimensions(columns?.get(property)) !== null) {
     const params = values.map(vectorNumbers);
@@ -512,6 +527,9 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
  */
 export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const value = (operand: ValueNode) => compileValue(operand, d, columns);
+  // The reference computes with the number that text or a boolean stands for: Postgres refuses to, the others read them
+  // their own way.
+  const numeric = (operand: ValueNode) => !columns || numericOperand(operand, (path) => columns.get(path));
   switch (node.type) {
     case "field": {
       if (!TOP.test(node.path)) return null;
@@ -530,9 +548,10 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (typeof node.value === "number") return { sql: String(node.value), params: [] };
       if (typeof node.value === "boolean") return { sql: node.value ? "TRUE" : "FALSE", params: [] };
       if (node.value === null) return { sql: "NULL", params: [] };
+      if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => (numeric(operand) ? value(operand) : null));
       if (ps.some((p) => !p)) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
@@ -542,17 +561,17 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
-      const i = value(node.operand);
+      const i = numeric(node.operand) ? value(node.operand) : null;
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => compileText(operand, d, columns));
       if (ps.some((p) => !p)) return null;
       return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
     }
     case "coalesce": {
       const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
+      if (ps.some((p) => !p) || !oneType(node.operands, columns)) return null;
       return coalesceFragment(ps as SqlFrag[]);
     }
     case "vcompare":
@@ -571,13 +590,14 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     }
     case "cond": {
       const parts = [compileTruth(node.test, d, columns), value(node.then), value(node.otherwise)];
-      if (parts.some((p) => !p)) return null;
+      if (parts.some((p) => !p) || !oneType([node.then, node.otherwise], columns)) return null;
       return {
         sql: `CASE WHEN ${parts[0]!.sql} THEN ${parts[1]!.sql} ELSE ${parts[2]!.sql} END`,
         params: parts.flatMap((p) => p!.params)
       };
     }
     case "switch": {
+      if (!oneType([...node.branches.map((branch) => branch.then), node.otherwise], columns)) return null;
       const params: JsonValue[] = [];
       const whens: string[] = [];
       for (const branch of node.branches) {
@@ -614,6 +634,28 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
   }
 }
 
+/**
+ * Whether values that an expression compares, or gives one or another of, are text on every row, or numbers, or
+ * booleans. A result of two types is one no statement of Postgres has, and elsewhere a boolean comes back as a number.
+ */
+function oneType(nodes: readonly ValueNode[], columns?: ReadonlyMap<string, string>): boolean {
+  if (!columns) return true;
+  const some = nodes.filter((node) => !(node.type === "lit" && node.value === null));
+  const isBoolean = (node: ValueNode): boolean =>
+    ["vcompare", "vand", "vor", "vnot"].includes(node.type) ||
+    (node.type === "field" ? columns.get(node.path) === "boolean" : node.type === "lit" && typeof node.value === "boolean");
+  const isType = [(node: ValueNode) => textOperand(node, columns), (node: ValueNode) => numericOperand(node, (path) => columns.get(path)), isBoolean];
+  return some.length === 0 || isType.some((is) => some.every(is));
+}
+
+/** An operand of a concatenation: text, or an integer, which every engine writes as the reference does. */
+function compileText(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const part = compileValue(node, d, columns);
+  if (!part || !columns || textOperand(node, columns)) return part;
+  if (numericKind(node, columns) !== "integer") return null;
+  return d.name === "postgres" ? { sql: `CAST(${part.sql} AS text)`, params: part.params } : part;
+}
+
 /** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
 function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
   switch (node.type) {
@@ -630,6 +672,8 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":
       return textOperand(node.then, columns) && textOperand(node.otherwise, columns);
+    case "switch":
+      return node.branches.every((branch) => textOperand(branch.then, columns)) && textOperand(node.otherwise, columns);
     default:
       return false;
   }
@@ -664,6 +708,7 @@ function compileTruth(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<stri
  * SQLite compiler shares): a null or absent column equals null, differs from 5, and orders nowhere.
  */
 function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (!oneType([left, right], columns)) return null; // Postgres refuses it, and the others compare the two each their own way
   const l = compileValue(left, d, columns);
   const r = compileValue(right, d, columns);
   return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;
@@ -865,24 +910,24 @@ export function compileWindow(
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): { columns: string; params: JsonValue[] } | null {
-  const params: JsonValue[] = [];
+  const bound: JsonValue[] = [];
   const partitionParts: string[] = [];
   for (const node of plan.partitionBy) {
     const c = compileValue(node, d, columns);
     if (!c) return null;
-    params.push(...c.params);
+    bound.push(...c.params);
     partitionParts.push(c.sql);
   }
   // Over a real column holding the value, or a computed value of one type (see `compileOrder`).
   const order = compileOrder(plan.order, d, columns);
   if (!order) return null;
-  params.push(...order.params);
+  bound.push(...order.params);
   const orderParts = order.keys;
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${
     partitionParts.length && orderParts.length ? " " : ""
   }${orderParts.length ? `ORDER BY ${orderParts.join(", ")}` : ""})`;
   const cols = plan.functions.map((fn, i) => `${WINDOW_FN[fn.kind]} ${over} AS w${i}`).join(", ");
-  return { columns: cols, params };
+  return { columns: cols, params: plan.functions.flatMap(() => bound) }; // the window is written out for each function
 }
 
 /**
@@ -926,6 +971,13 @@ export function compileOrder(
     }
   }
   return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
+}
+
+/** A long list of `decimal()` values as one parameter, where the dialect binds one: as text on SQLite, whose column is text. */
+function decimalMember(col: string, values: JsonValue[], d: SqlDialect): SqlFrag | null {
+  if (!d.anyOf || values.length <= (d.inlineListMax ?? INLINE_LIST_MAX)) return null;
+  if (d.name === "sqlite") return d.anyOf(col, values as string[]);
+  return d.name === "postgres" ? { sql: `${col} = ANY(CAST(? AS numeric[]))`, params: [`{${values.join(",")}}`] } : null;
 }
 
 /**

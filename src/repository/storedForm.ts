@@ -4,11 +4,12 @@
  * hands back (`decodeGroupKey`). Both make every engine give the in-memory reference's answer
  * (ARCHITECTURE.md §11: a backend can change a query's performance, never its result).
  */
-import { decimalKey, decimalSpec, decimalUnits, isDecimalKey } from "../core/decimal.ts";
-import { bigintKeyOf, isBigintKey } from "../core/bigint.ts";
-import type { ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
+import { decimalKey, decimalKeyText, decimalOfKey, decimalSpec, isDecimalKey, plainDecimal } from "../core/decimal.ts";
+import { BIGINT_MAX, BIGINT_MIN, bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import type { Comparator, ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonValue } from "../core/types.ts";
 import type { AnyProperty, PropertyMap } from "../properties/infer.ts";
+import { nullability } from "../backends/sql/valueSql.ts";
 
 /** The JSON type of a stored value, where it is fixed. */
 export type StoredJsonType = "number" | "string" | "boolean";
@@ -39,66 +40,120 @@ export function storedJsonType(properties: PropertyMap, path: string): StoredJso
 type ComparandNode = Extract<ExpressionNode, { type: "compare" | "in" | "nin" | "between" }>;
 
 /**
- * A comparison on a `decimal(p,s)` field with its comparands as stored keys: text, a number or a bigint
- * naming an amount (`eq("price", "12.3")`, `gt("price", 10)`). A comparand that names none at that
- * precision and scale (`"abc"`, a fourth fraction digit at scale 2) is left as it is, and folds as
- * mistyped — no stored amount equals it. `null` where nothing changes.
+ * Where a comparand falls among the stored keys of a `bigint()` or `decimal()` field: on the one it names
+ * (`exact`), or, for a number the field can't hold (`"9.995"` at scale 2, 1e30), above `key` and below the next;
+ * `key` is `null` below them all.
  */
-export function decimalComparand(node: ComparandNode, precision: number, scale: number): ComparandNode | null {
-  const key = (value: JsonValue): JsonValue => {
-    if (value === null || isDecimalKey(value as unknown)) return value;
-    const units = decimalUnits(value, precision, scale);
-    return typeof units === "string" ? value : decimalKey(units, precision, scale);
+interface Place {
+  key: string | null;
+  exact: boolean;
+  /** An integer past 2^53 given as a number, which may not be the one that was written: it equals nothing. */
+  unsafe?: boolean;
+}
+
+/** A number, a bigint (which a filter holds as its key), or text that writes one out, in plain digits. */
+function plainDigits(value: JsonValue): { negative: boolean; whole: string; fraction: string } | null {
+  const given = isBigintKey(value) ? bigintOfKey(value).toString() : value;
+  const text = typeof given === "number" ? plainDecimal(String(given)) : typeof given === "string" ? given.trim() : "";
+  const match = /^([+-])?(\d+)(?:\.(\d+))?$/.exec(text);
+  return match && { negative: match[1] === "-", whole: match[2]!, fraction: match[3] ?? "" };
+}
+
+/** The stored keys of one field, in their order: comparing two by code point compares the numbers. */
+interface Keys {
+  isKey(value: unknown): boolean;
+  /** `null` for a comparand that isn't a number. */
+  place(value: JsonValue): Place | null;
+  lowest: string;
+  /** The key after `key`, `null` for the highest. */
+  next(key: string): string | null;
+}
+
+/**
+ * A comparison with every comparand a stored key of the field, that holds for the same records as with the numbers
+ * given: `< 9.995` is `<= 9.99` at scale 2. One that isn't a number equals nothing and is ordered nowhere, as any
+ * mistyped comparand. `null` where they are keys already.
+ */
+function placedComparand(node: ComparandNode, keys: Keys): ComparandNode | null {
+  const given = (value: JsonValue): boolean => value === null || keys.isKey(value);
+  const equal = (value: JsonValue): JsonValue | undefined => {
+    if (given(value)) return value;
+    const place = keys.place(value);
+    return place?.exact && !place.unsafe ? place.key! : undefined;
   };
+  const none: ComparandNode = { type: "in", property: node.property, values: [] };
   switch (node.type) {
     case "compare": {
-      const value = key(node.value);
-      return value === node.value ? null : { ...node, value };
+      const { property, comparator, value } = node;
+      if (given(value)) return null;
+      if (comparator === "=" || comparator === "!=") {
+        const key = equal(value);
+        if (key !== undefined) return { ...node, value: key };
+        return comparator === "=" ? none : { type: "nin", property, values: [] };
+      }
+      const place = keys.place(value);
+      if (!place) return none;
+      if (place.exact) return { ...node, value: place.key! };
+      if (comparator === "<" || comparator === "<=") return place.key === null ? none : { ...node, comparator: "<=", value: place.key };
+      return place.key === null ? { ...node, comparator: ">=", value: keys.lowest } : { ...node, comparator: ">", value: place.key };
     }
     case "in":
-    case "nin": {
-      const values = node.values.map(key);
-      return values.every((value, i) => value === node.values[i]) ? null : { ...node, values };
-    }
+    case "nin":
+      return node.values.every(given) ? null : { ...node, values: node.values.map(equal).filter((value) => value !== undefined) };
     case "between": {
-      const [lowerEnd, upperEnd] = [key(node.lowerEnd), key(node.upperEnd)];
-      return lowerEnd === node.lowerEnd && upperEnd === node.upperEnd ? null : { ...node, lowerEnd, upperEnd };
+      if (given(node.lowerEnd) && given(node.upperEnd)) return null;
+      const [low, high] = [node.lowerEnd, node.upperEnd].map((end) => (given(end) ? { key: end as string, exact: true } : keys.place(end)));
+      if (!low || !high || (high.key === null && !high.exact)) return none;
+      const lowerEnd = low.exact ? low.key : low.key === null ? keys.lowest : keys.next(low.key);
+      return lowerEnd === null && !low.exact ? none : { ...node, lowerEnd, upperEnd: high.key };
     }
   }
 }
 
+/** A comparison on a `decimal(p,s)` field in stored keys: with text, a number or a bigint (`gt("price", "9.995")`). */
+export function decimalComparand(node: ComparandNode, precision: number, scale: number): ComparandNode | null {
+  const bound = 10n ** BigInt(precision);
+  const key = (units: bigint): string => decimalKey(units, precision, scale);
+  return placedComparand(node, {
+    isKey: isDecimalKey,
+    lowest: key(1n - bound),
+    next: (at) => {
+      const { units } = decimalOfKey(at);
+      return units + 1n < bound ? key(units + 1n) : null;
+    },
+    place: (value) => {
+      if (value === Infinity || value === -Infinity) return { key: value < 0 ? null : key(bound - 1n), exact: false };
+      const digits = plainDigits(value);
+      if (!digits) return null;
+      const exact = /^0*$/.test(digits.fraction.slice(scale));
+      const size = BigInt(digits.whole + digits.fraction.slice(0, scale).padEnd(scale, "0"));
+      const units = digits.negative ? -size - (exact ? 0n : 1n) : size;
+      if (units >= bound) return { key: key(bound - 1n), exact: false };
+      return units <= -bound ? { key: null, exact: false } : { key: key(units), exact };
+    }
+  });
+}
+
 /**
- * A comparison on a `bigint()` field with its comparands as stored keys: a safe-integer number or the
- * decimal digits of an integer (`eq("id", 5)`, `eq("id", "9007199254740993")`) is the integer it names. A
- * comparand that names none is left as it is, and folds as mistyped. `null` where nothing changes.
+ * A comparison on a `bigint()` field in stored keys: with a number or the decimal digits of an integer
+ * (`eq("id", 5)`, `eq("id", "9007199254740993")`).
  */
 export function bigintComparand(node: ComparandNode): ComparandNode | null {
-  const key = (value: JsonValue): JsonValue => {
-    if (value === null || isBigintKey(value as unknown)) return value;
-    if ((typeof value === "number" && Number.isSafeInteger(value)) || (typeof value === "string" && /^-?\d+$/.test(value))) {
-      try {
-        return bigintKeyOf(value);
-      } catch {
-        return value; // out of range: no stored value equals it
-      }
+  return placedComparand(node, {
+    isKey: isBigintKey,
+    lowest: bigintKey(BIGINT_MIN),
+    next: (at) => (bigintOfKey(at) < BIGINT_MAX ? bigintKey(bigintOfKey(at) + 1n) : null),
+    place: (value) => {
+      if (value === Infinity || value === -Infinity) return { key: value < 0 ? null : bigintKey(BIGINT_MAX), exact: false };
+      const digits = plainDigits(value);
+      if (!digits) return null;
+      const exact = /^0*$/.test(digits.fraction);
+      const size = BigInt(digits.whole);
+      const integer = digits.negative ? -size - (exact ? 0n : 1n) : size;
+      if (integer > BIGINT_MAX) return { key: bigintKey(BIGINT_MAX), exact: false };
+      return integer < BIGINT_MIN ? { key: null, exact: false } : { key: bigintKey(integer), exact, unsafe: typeof value === "number" && !Number.isSafeInteger(value) };
     }
-    return value;
-  };
-  switch (node.type) {
-    case "compare": {
-      const value = key(node.value);
-      return value === node.value ? null : { ...node, value };
-    }
-    case "in":
-    case "nin": {
-      const values = node.values.map(key);
-      return values.every((value, i) => value === node.values[i]) ? null : { ...node, values };
-    }
-    case "between": {
-      const [lowerEnd, upperEnd] = [key(node.lowerEnd), key(node.upperEnd)];
-      return lowerEnd === node.lowerEnd && upperEnd === node.upperEnd ? null : { ...node, lowerEnd, upperEnd };
-    }
-  }
+  });
 }
 
 /**
@@ -292,7 +347,13 @@ export function decodeGroupKey(node: ValueNode, raw: JsonValue | undefined, prop
     if (property?.kind === "relationToOne") return relatedUuid(raw);
     if (property?.kind === "relationToMany") return Array.isArray(raw) ? raw.map(relatedUuid) : raw;
   }
-  return asStored(keyType(node, properties), raw);
+  return unkeyed(asStored(keyType(node, properties), raw));
+}
+
+/** What a stored key of a `bigint()` or `decimal()` holds, where a computed value is one; any other value as it is. */
+export function unkeyed(value: JsonValue): JsonValue | bigint {
+  if (isBigintKey(value)) return bigintOfKey(value);
+  return isDecimalKey(value) ? decimalKeyText(value) : value;
 }
 
 /**
@@ -389,14 +450,131 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
     }
     return branches.length ? { ...folded, branches } : folded.otherwise;
   }
-  if (folded.type !== "vcompare") return folded;
+  if (folded.type !== "vcompare") return keyedChoice(folded, properties) ?? folded;
+  const keyed = keyedValues(folded, properties);
+  if (keyed) return keyed;
   // An ordering against an array or object literal never holds: they have no order.
   const composite = (side: ValueNode) => side.type === "lit" && isComposite(side.value);
   if (folded.op !== "=" && folded.op !== "!=" && (composite(folded.left) || composite(folded.right))) return { type: "lit", value: false };
   const left = valueJsonType(folded.left, properties);
   const right = valueJsonType(folded.right, properties);
   if (left && right && left !== right) return { type: "lit", value: folded.op === "!=" };
+  // So with a computed value, whose type is as fixed. Where both sides may be null, that is all they can have in common.
+  const [leftType, rightType] = [left ?? keyType(folded.left, properties), right ?? keyType(folded.right, properties)];
+  if (leftType && rightType && leftType !== rightType) {
+    if (folded.op === "<" || folded.op === ">") return { type: "lit", value: false };
+    if (nullability(folded.left) === "never" || nullability(folded.right) === "never") return { type: "lit", value: folded.op === "!=" };
+    const isNull = (side: ValueNode): ValueNode => ({ type: "vcompare", op: "=", left: side, right: { type: "lit", value: null } });
+    const bothNull: ValueNode = { type: "vand", operands: [isNull(folded.left), isNull(folded.right)] };
+    return folded.op === "!=" ? { type: "vnot", operand: bothNull } : bothNull;
+  }
   return foldNulCompare(folded, properties) ?? folded;
+}
+
+/**
+ * A number computed for a field of the stored type `type`, as that field takes it. For a `decimal()` it is the amount
+ * at its scale that the number is, but for the rounding of binary arithmetic (0.1 + 0.2 is 0.30000000000000004).
+ * Throws for a `bigint()` or a `decimal()` whose digits are more than a number is exact to: `inc` and `mul` are exact.
+ */
+export function computedNumber(value: number, type: string): number {
+  const inexact = () => new RangeError(`${value} has more digits than a number holds exactly`);
+  if (type === "bigint" && !Number.isSafeInteger(value)) throw inexact();
+  const spec = decimalSpec(type);
+  if (!spec) return value;
+  const unit = 10 ** spec.scale;
+  const units = Math.round(value * unit);
+  if (Number.isSafeInteger(units)) return Math.abs(units / unit - value) <= Math.abs(value) * 2 ** -50 ? units / unit : value;
+  if (Number(value.toPrecision(15)) !== value) throw inexact();
+  return value;
+}
+
+const FLIPPED: Readonly<Record<Comparator, Comparator>> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!=" };
+
+/**
+ * A comparison of a `bigint()` or `decimal()` field, whose stored key only another key of its kind compares with:
+ * a literal becomes one, as a plain filter's comparand does, and beside any other number the field is read as a
+ * number too. `null` for any other comparison.
+ */
+function keyedValues(node: Extract<ValueNode, { type: "vcompare" }>, properties: PropertyMap): ValueNode | null {
+  const [left, right] = [keyedType(node.left, properties), keyedType(node.right, properties)];
+  if (left === right) {
+    // Two fields of one kind, or none. A bigint beside a number is one: `gt(add(field("n"), 1), 5n)`.
+    const number = (side: ValueNode, beside: ValueNode): ValueNode =>
+      side.type === "lit" && isBigintKey(side.value) && keyType(beside, properties) === "number" ? { type: "lit", value: Number(bigintOfKey(side.value)) } : side;
+    const [l, r] = [number(node.left, node.right), number(node.right, node.left)];
+    return l === node.left && r === node.right ? null : { ...node, left: l, right: r };
+  }
+  const [field, type, other, op] = left ? [node.left, left, node.right, node.op] : [node.right, right!, node.left, FLIPPED[node.op]];
+  if (other.type === "lit") {
+    if (other.value === null) return null;
+    const keyed = keyedLiteral(op, other.value, type);
+    if (keyed?.type === "compare") return { type: "vcompare", op: keyed.comparator, left: field, right: { type: "lit", value: keyed.value } };
+    return keyed && { type: "lit", value: keyed.type === "nin" };
+  }
+  if (!(left && right) && keyType(other, properties) !== "number") return null;
+  return { ...node, left: asNumber(node.left, properties), right: asNumber(node.right, properties) };
+}
+
+/** The stored type of the `bigint()` or `decimal()` field that `node` gives the key of, itself or as whichever value it chooses. */
+function keyedType(node: ValueNode, properties: PropertyMap): string | undefined {
+  if (node.type === "field") {
+    const property = properties[node.path] as AnyProperty | undefined;
+    return property?.kind === "scalar" && (property.type === "bigint" || decimalSpec(property.type)) ? property.type : undefined;
+  }
+  // A literal among them that is a number is a key of that type already (`keyedChoice`).
+  const isKey = (choice: ValueNode) => choice.type === "lit" && (choice.value === null || isBigintKey(choice.value) || isDecimalKey(choice.value));
+  const types = new Set((choicesOf(node) ?? []).filter((choice) => !isKey(choice)).map((choice) => keyedType(choice, properties)));
+  return types.size === 1 ? [...types][0] : undefined;
+}
+
+/** `value` compared with a field of the stored type `type`, as a filter compares it. */
+function keyedLiteral(comparator: Comparator, value: JsonValue, type: string): ComparandNode | null {
+  const compare: ComparandNode = { type: "compare", property: "", comparator, value };
+  const spec = decimalSpec(type);
+  return spec ? decimalComparand(compare, spec.precision, spec.scale) : bigintComparand(compare);
+}
+
+/** `node` as a number, where it gives a stored key. */
+function asNumber(node: ValueNode, properties: PropertyMap): ValueNode {
+  if (keyedType(node, properties)) return { type: "fn", fn: "toNumber", operand: node };
+  return node.type === "lit" && isBigintKey(node.value) ? { type: "lit", value: Number(bigintOfKey(node.value)) } : node;
+}
+
+/** The values one of which `node` gives. */
+function choicesOf(node: ValueNode): ValueNode[] | null {
+  if (node.type === "coalesce") return node.operands;
+  if (node.type === "cond") return [node.then, node.otherwise];
+  return node.type === "switch" ? [...node.branches.map((branch) => branch.then), node.otherwise] : null;
+}
+
+/**
+ * A `coalesce`, `cond` or `switch` that gives a `bigint()` or `decimal()` field or something else: its values are of
+ * one kind, for it to be compared, sorted and summed as one. The literals become keys of the field
+ * (`coalesce(field("price"), 0)`), or, where one can't or another number is among them, the field is read as a number.
+ * `null` where nothing changes, as beside a value that isn't a number.
+ */
+function keyedChoice(node: ValueNode, properties: PropertyMap): ValueNode | null {
+  const choices = choicesOf(node);
+  const type = choices?.map((choice) => keyedType(choice, properties)).find(Boolean);
+  if (!choices || !type) return null;
+  const isNull = (choice: ValueNode) => choice.type === "lit" && choice.value === null;
+  const each = (change: (choice: ValueNode) => ValueNode): ValueNode => {
+    if (node.type === "coalesce") return { ...node, operands: node.operands.map(change) };
+    if (node.type === "cond") return { ...node, then: change(node.then), otherwise: change(node.otherwise) };
+    const { branches, otherwise } = node as Extract<ValueNode, { type: "switch" }>;
+    return { type: "switch", branches: branches.map((branch) => ({ ...branch, then: change(branch.then) })), otherwise: change(otherwise) };
+  };
+  const keys = new Map<ValueNode, ValueNode>();
+  for (const choice of choices) {
+    if (choice.type !== "lit" || choice.value === null) continue;
+    const keyed = keyedLiteral("=", choice.value, type);
+    if (keyed?.type === "compare") keys.set(choice, { type: "lit", value: keyed.value });
+  }
+  if (choices.every((choice) => isNull(choice) || keys.has(choice) || keyedType(choice, properties) === type)) {
+    return keys.size ? each((choice) => keys.get(choice) ?? choice) : null;
+  }
+  const isNumber = (choice: ValueNode) => isNull(choice) || keyedType(choice, properties) !== undefined || keyType(asNumber(choice, properties), properties) === "number";
+  return choices.every(isNumber) ? each((choice) => asNumber(choice, properties)) : null;
 }
 
 /**
@@ -405,12 +583,11 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
  * is the lowest code point (`s < p + "\0…"` exactly when `s <= p`). Postgres can't bind the literal.
  */
 function foldNulCompare(node: Extract<ValueNode, { type: "vcompare" }>, properties: PropertyMap): ValueNode | null {
-  const flipped: Record<string, typeof node.op> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "=", "!=": "!=" };
   const [field, literal, op] =
     node.left.type === "field" && node.right.type === "lit"
       ? [node.left, node.right.value, node.op]
       : node.right.type === "field" && node.left.type === "lit"
-        ? [node.right, node.left.value, flipped[node.op]!]
+        ? [node.right, node.left.value, FLIPPED[node.op]]
         : [null, null, node.op];
   if (!field || typeof literal !== "string" || !hasNul(literal) || !nulFree(properties, field.path)) return null;
   if (op === "=") return { type: "lit", value: false };
@@ -436,10 +613,16 @@ function refuseNulLiterals(node: ValueNode): void {
 }
 
 function containsNul(value: unknown): boolean {
-  if (typeof value === "string") return value.includes("\u0000");
+  // The stored key of a bigint() or decimal() begins with one: a comparison is made of it, in memory.
+  if (typeof value === "string") return value.includes("\u0000") && !isBigintKey(value) && !isDecimalKey(value);
   if (Array.isArray(value)) return value.some(containsNul);
   if (value && typeof value === "object") return Object.entries(value).some(([key, inner]) => key.includes("\u0000") || containsNul(inner));
   return false;
+}
+
+/** A sort key's value, folded as a filter's is (`foldMistypedValue`): the comparisons in it, and amounts among numbers. */
+export function foldSortValue(node: ValueNode, properties: PropertyMap): ValueNode {
+  return foldValue(node, properties);
 }
 
 /** The reference's `truthy` for a literal: false, null and 0 are false. */
@@ -480,6 +663,7 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
 export function foldMistypedExpr(node: Extract<ExpressionNode, { type: "expr" }>, properties: PropertyMap): ExpressionNode {
   const comparison = foldMistypedValue({ type: "vcompare", op: node.comparator, left: node.left, right: node.right }, properties);
   if (comparison.type === "lit") return comparison.value === true ? { type: "all" } : { type: "in", property: "uuid", values: [] };
+  if (comparison.type === "vand" || comparison.type === "vnot") return { type: "expr", left: comparison, comparator: "=", right: { type: "lit", value: true } };
   if (comparison.type !== "vcompare" || (comparison.left === node.left && comparison.right === node.right && comparison.op === node.comparator)) return node;
   // The fold may change the comparator too (a NUL bound's `<` becomes `<=` its prefix, and a literal
   // on the left swaps the sides): take the folded comparison whole.

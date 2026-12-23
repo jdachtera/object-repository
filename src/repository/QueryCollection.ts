@@ -103,6 +103,8 @@ export interface Queryable<T> {
   runNearest?(plan: QueryPlan, property: string, vector: readonly number[], options: NearestOptions, read?: ReadOptions): Promise<Array<{ record: T; score: number }>>;
   /** The model's indexes, for what a `portable` one keeps. */
   readonly indexes?: readonly IndexSpec[];
+  /** A sort key's value as every engine and the reference compute it alike. */
+  foldSortValue?(value: ValueNode): ValueNode;
   /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
   encodeKey(property: string, value: unknown): JsonValue;
   /**
@@ -191,10 +193,11 @@ export class QueryCollection<T> {
   sort(expr: ValueExpr, options?: boolean | SortOptions): QueryCollection<T>;
   sort(key: (keyof T & string) | ValueExpr, options: boolean | SortOptions = false): QueryCollection<T> {
     const { descending = false, nulls } = typeof options === "boolean" ? { descending: options } : options;
+    const folded = (expr: ValueNode): ValueNode => this.source.foldSortValue?.(expr) ?? expr;
     const sortKey: SortKey =
       typeof key === "string"
         ? { property: key, descending, ...(nulls ? { nulls } : {}) }
-        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: key.serialize() };
+        : { property: "", descending, ...(nulls ? { nulls } : {}), expr: folded(key.serialize()) };
     return new QueryCollection(this.source, this.expression, [...this.order, sortKey], this.paging, this.includeDeletedFlag);
   }
 
@@ -276,11 +279,26 @@ export class QueryCollection<T> {
     };
     if (!key.expr) return stored(key.property);
     const record: JsonObject = {};
-    for (const head of new Set(valueNodePaths(key.expr).map((path) => path.split(".")[0]!))) {
+    for (const head of storedHeads([key.expr])) {
       const value = stored(head);
       if (value !== null) record[head] = value;
     }
     return parseValue(key.expr).evaluate(record) ?? null;
+  }
+
+  /** The fields `heads` of `row` as the store holds them, without those that have no value. */
+  private storedPart(row: T, heads: ReadonlySet<string>): JsonObject {
+    const part: JsonObject = {};
+    for (const head of heads) {
+      const value = (row as Record<string, unknown>)[head];
+      if (value === null || value === undefined) continue;
+      try {
+        part[head] = head === "uuid" ? String(value) : this.source.encodeKey(head, value);
+      } catch {
+        part[head] = value as JsonValue; // stored before its schema refused it
+      }
+    }
+    return part;
   }
 
   toPlan(): QueryPlan {
@@ -365,8 +383,10 @@ export class QueryCollection<T> {
     const values: T[K][] = [];
     for (const row of await this.fetchAll()) {
       const value = row[key];
-      if (!seen.has(value)) {
-        seen.add(value);
+      // A Date, an array or an object is an instance of its own in each record: told apart by what it holds.
+      const same = isValueObject(value) ? `\0${JSON.stringify(value)}` : value;
+      if (!seen.has(same)) {
+        seen.add(same);
         values.push(value);
       }
     }
@@ -472,7 +492,19 @@ export class QueryCollection<T> {
 
     const rows = await this.fetchAll();
     warnIfUnbounded(this.source.modelName, rows.length);
-    return computeWindow(plan, rows as unknown as JsonObject[]) as unknown as Array<T & { [N in keyof W]: number }>;
+    return this.ranked(plan, rows) as Array<T & { [N in keyof W]: number }>;
+  }
+
+  /**
+   * `rows` with the plan's window columns, computed here. Over the values as stored, as every store ranks and tells
+   * them apart: the text of a `decimal()` doesn't sort as its amount, and a relation is the related record's uuid.
+   */
+  private ranked(plan: WindowPlan, rows: readonly T[]): T[] {
+    const heads = storedHeads([...plan.partitionBy, ...plan.order.map((key) => key.expr ?? field(key.property).serialize())]);
+    const ranks = computeWindow({ ...plan, keep: undefined }, rows.map((row) => this.storedPart(row, heads)));
+    const out = rows.map((row, i) => ({ ...row, ...Object.fromEntries(plan.functions.map(({ name }) => [name, ranks[i]![name]])) }));
+    const { keep } = plan;
+    return keep ? out.filter((row) => ((row as Record<string, unknown>)[keep.name] as number) <= keep.max) : out;
   }
 
   /**
@@ -497,7 +529,7 @@ export class QueryCollection<T> {
       keep: { name, max: count }
     };
     const pushed = await this.source.runWindow(plan, this.opts());
-    const rows = pushed ?? (computeWindow(plan, (await this.fetchAll()) as unknown as JsonObject[]) as unknown as T[]);
+    const rows = pushed ?? this.ranked(plan, await this.fetchAll());
     for (const row of rows) delete (row as Record<string, unknown>)[name];
     return rows as T[];
   }
@@ -711,6 +743,20 @@ export class QueryCollection<T> {
     }, this.opts());
   }
 }
+
+/** A `Date`, or a plain array or object that isn't a record: one with a uuid is the same instance wherever it is. */
+function isValueObject(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (value instanceof Date) return true;
+  if (Array.isArray(value)) return !value.some((item) => isRecordLike(item));
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) && !isRecordLike(value);
+}
+
+const isRecordLike = (value: unknown): boolean => typeof (value as { uuid?: unknown } | null)?.uuid === "string";
+
+/** The fields that these values read. */
+const storedHeads = (nodes: readonly ValueNode[]): Set<string> => new Set(nodes.flatMap(valueNodePaths).map((path) => path.split(".")[0]!));
 
 /**
  * The strict "row is after the cursor" predicate for a lexicographic keyset order — expands

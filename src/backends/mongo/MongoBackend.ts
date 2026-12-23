@@ -33,7 +33,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { NUMERIC_TEXT_SOURCE, parseValue } from "../../expressions/values.ts";
+import { MAX_DATE, NUMERIC_TEXT_SOURCE, concat, parseValue } from "../../expressions/values.ts";
 import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
@@ -51,7 +51,7 @@ import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
 import { hasNode } from "../../expressions/names.ts";
 import { getPath } from "../../expressions/path.ts";
-import { nullability } from "../sql/valueSql.ts";
+import { nullability, numericOperand } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
@@ -272,6 +272,13 @@ class NativeFields {
   maybeArray(path: string): boolean {
     return this.types !== undefined && !isSingleValue(this.types.get(path.split(".")[0]!));
   }
+  /** Whether the declared types are known. */
+  get declared(): boolean {
+    return this.types !== undefined;
+  }
+  type(path: string): string | undefined {
+    return this.types?.get(path);
+  }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
     return this.types?.get(path) === "array";
@@ -291,6 +298,8 @@ class NativeFields {
 }
 
 const NO_NATIVES = new NativeFields();
+/** The fields of a value whose own types nobody declared: an element of an array. */
+const UNDECLARED = new NativeFields(undefined, undefined, undefined, new Map());
 
 /**
  * A `bigint()` field's stored key (`core/bigint.ts`) computed from the NumberLong a document holds, inside
@@ -2536,6 +2545,11 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // An array: whole-value equality, which `$eq` alone isn't.
     if (Array.isArray(v) && this.topLevel && comparator === "=") return this.outsideArrays(property, wholeEq(prop, v));
     if (Array.isArray(v) && this.topLevel && comparator === "!=") return { $nor: [this.compare(property, "=", value)] };
+    // Within an element, where `$expr` may not appear, `$eq` alone: it takes a stored array that holds this one, too.
+    if (Array.isArray(v) && this.maybeArray(property) && (comparator === "=" || comparator === "!=")) {
+      const equal = this.outsideArrays(property, { [prop]: { $eq: v } });
+      return comparator === "=" ? equal : { $nor: [equal] };
+    }
     // `$eq`, never a bare value: a bare object value like `{ $ne: null }` would be *executed* as an
     // operator — `password: { $ne: null }` matching every row — where the reference compares it.
     if (comparator === "=") return this.value(property, { $eq: v });
@@ -2543,28 +2557,29 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return this.value(property, { [MONGO_OP[comparator]]: v });
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
+    if (!this.topLevel) throw new NotPushable("Mongo computes nothing for each element of an array.");
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
     return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives)) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
-    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false));
+    const prop = this.prop(property);
+    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false, this.natives.declared ? UNDECLARED : NO_NATIVES));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
-    if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
-    // A predicate on the `value` sentinel targets the *scalar element itself*. `$elemMatch` requires an
-    // object, so a bare value (`{value: "de"}` → `"de"`) must be wrapped as `{$eq: "de"}` — a raw
-    // `{$elemMatch: "de"}` is rejected by Mongo. An operator body (`{$gt: 5}`) is already valid.
-    const elementMatch =
-      "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
-    return { [this.prop(property)]: { $elemMatch: elementMatch } };
+    if (Object.keys(compiled).length === 0) return { [prop]: { $type: "array", $not: { $size: 0 } } };
+    // `value` is the element itself where that is a bare value, and its own field of that name where it is a document.
+    const bare = bareElement(predicate.serialize());
+    if (!this.natives.declared && bare.length === 1 && "value" in compiled) return { [prop]: { $elemMatch: bare[0]! } };
+    if (!this.natives.declared || bare.length === 0) return { [prop]: { $elemMatch: compiled } };
+    return { $or: [compiled, ...bare.map((condition) => ({ $type: BARE_TYPES, ...condition }))].map((element) => ({ [prop]: { $elemMatch: element } })) };
   }
   // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
   // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
   in(property: string, values: JsonValue[]): MongoFilter {
     const prop = this.prop(property);
-    if (this.topLevel && values.some((value) => Array.isArray(value))) {
+    if ((this.topLevel || this.maybeArray(property)) && values.some((value) => Array.isArray(value))) {
       // An array member is matched whole (`wholeEq`): `$in` would also take a stored array holding it.
       const scalars = values.filter((value) => !Array.isArray(value));
       const arrays = values.filter((value) => Array.isArray(value)).map((value) => this.compare(property, "=", value));
@@ -2642,6 +2657,49 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   not(expression: Expression): MongoFilter {
     return { $nor: [expression.compile(this)] };
   }
+}
+
+/** Every BSON type of an array's element that isn't a document. */
+const BARE_TYPES = [...NON_NULL_TYPES.filter((type) => type !== "object"), "null"];
+
+/** The most of them an `any()` is spelled out in. */
+const MAX_ALTERNATIVES = 100;
+
+/**
+ * The conditions of an `any()` on an element that is a bare value, of which one is to hold, each as the operators of an
+ * `$elemMatch`: that takes no `$and`, `$or` or `$nor` for a bare value. `NotPushable` for a predicate that can't be
+ * spelled so.
+ */
+function bareElement(node: ExpressionNode, negated = false): MongoFilter[] {
+  if (node.type === "not") return bareElement(node.expression, !negated);
+  if (node.type === "and" || node.type === "or") {
+    const children = node.expressions.map((child) => bareElement(child, negated));
+    if ((node.type === "or") !== negated) return children.flat();
+    return children.reduce((met, child) => {
+      if (met.length * child.length > MAX_ALTERNATIVES) throw new NotPushable("Too many conditions on an element.");
+      return met.flatMap((left) => child.map((right) => bothOf(left, right)));
+    }, [{}]);
+  }
+  // A bare value has no other field: a condition on one holds, or doesn't, as for a record without it.
+  if (!("property" in node) || node.property !== "value") return parse(node).match({}) !== negated ? [{}] : [];
+  if (node.type === "in" || node.type === "nin") return [{ [(node.type === "in") !== negated ? "$in" : "$nin"]: node.values }];
+  if (node.type === "compare") {
+    const { comparator, value } = node;
+    if (value === null && (comparator === "<" || comparator === ">")) return negated ? [{}] : [];
+    if (value === null || comparator === "=" || comparator === "!=") return [{ [(comparator === "!=") !== negated ? "$ne" : "$eq"]: value }];
+  }
+  const { value, ...others } = parse(node).compile(new MongoVisitor(UUID_IDENTITY, NO_FIELDS, false));
+  if (node.type === "contains" || node.type === "any" || value === undefined || Object.keys(others).length) {
+    throw new NotPushable("A condition Mongo can't put on a bare element.");
+  }
+  const condition = isOperatorObject(value) ? value : { $eq: value };
+  return [negated ? { $not: condition } : condition];
+}
+
+/** Two sets of operators that are both to hold. */
+function bothOf(a: MongoFilter, b: MongoFilter): MongoFilter {
+  if (Object.keys(a).some((operator) => operator in b)) throw new NotPushable("Mongo takes an operator once for an element.");
+  return { ...a, ...b };
 }
 
 /** Compile a serialized expression AST to a MongoDB query filter (identity-aware for `uuid`/FK fields). */
@@ -2923,7 +2981,8 @@ const AGG_ACCUMULATOR: Record<Exclude<AggregateStage["op"], "count" | "countDist
 function groupId(groupBy: ValueNode[], values: ValueVisitor<MongoExpr>): unknown {
   if (groupBy.length === 0) return null;
   if (groupBy.length === 1) return parseValue(groupBy[0]!).compile(values);
-  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, parseValue(node).compile(values)]));
+  // Without `$ifNull` a missing value and a null one would be two keys: a sub-document has the field or hasn't.
+  return Object.fromEntries(groupBy.map((node, i) => [`g${i}`, { $ifNull: [parseValue(node).compile(values), null] }]));
 }
 
 /** Recover the group-key values (parallel to `groupBy`) from a `$group` document's `_id`. */
@@ -2969,6 +3028,10 @@ function aggregateAccumulator(agg: AggregateStage, values: ValueVisitor<MongoExp
   // Over a bigint() field the NumberLong itself (`$avg` of longs is a double, as the reference's mean is).
   if (bigintReduction(agg, natives) || (agg.op === "avg" && agg.value?.type === "field" && natives.bigint(agg.value.path))) {
     return { [AGG_ACCUMULATOR[agg.op as "sum" | "avg" | "min" | "max"]]: `$${(agg.value as { path: string }).path}` };
+  }
+  // The key of a bigint() field, as one of several values: `$sum` leaves it out, for no number.
+  if (agg.op !== "countDistinct" && agg.op !== "minText" && agg.op !== "maxText" && agg.op !== "collect" && givesKey(agg.value!, natives)) {
+    throw new NotPushable("A reduction of bigint() fields among other values is computed in memory.");
   }
   const value = parseValue(agg.value!).compile(values);
   // countDistinct pushes down as `$addToSet` (server-side dedup); the client sizes the returned set.
@@ -3037,13 +3100,128 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
  * convert (text, say, or a double past the long range): the reference reads such a value as no date,
  * and gives null.
  */
-function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
-  const value = operand.compile(values);
-  // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
+function toMongoDate(value: MongoExpr): MongoExpr {
+  return { $toDate: { $convert: { input: asNumber(value), to: "long", onError: null, onNull: null } } };
+}
+
+/** A value of any type as `Number()` reads it, `null` where that is no number: it trims text, and reads an empty one as 0. */
+function asNumber(value: MongoExpr): MongoExpr {
+  // `$convert` refuses both.
   const trimmed = { $trim: { input: value } };
   const read = { $cond: [{ $eq: [{ $type: value }, "string"] }, { $cond: [{ $eq: [trimmed, ""] }, 0, trimmed] }, value] };
-  const double = { $convert: { input: read, to: "double", onError: null, onNull: null } };
-  return { $toDate: { $convert: { input: double, to: "long", onError: null, onNull: null } } };
+  return { $convert: { input: read, to: "double", onError: null, onNull: null } };
+}
+
+/**
+ * A number as a signed 64-bit integer, truncated toward zero, for Mongo's bitwise operators: one past the range wraps
+ * around, as the reference's does. `$toLong` would fail the command there, and Mongo comes to an `$or` before the other
+ * conditions of an `$and`: the failure would tell of a record an access policy hides.
+ */
+function toLong(value: MongoExpr): MongoExpr {
+  const turn = 2 ** 64;
+  const rest = { $mod: [{ $trunc: value }, turn] };
+  const wrapped = {
+    $switch: {
+      branches: [
+        { case: { $gte: [rest, turn / 2] }, then: { $subtract: [rest, turn] } },
+        { case: { $lt: [rest, -turn / 2] }, then: { $add: [rest, turn] } }
+      ],
+      default: rest
+    }
+  };
+  return { $convert: { input: { $trunc: value }, to: "long", onError: { $convert: { input: wrapped, to: "long", onError: 0 } } } };
+}
+
+/**
+ * A number held as a double, as JavaScript writes it. Mongo writes the same digits, but turns to an exponent from 1e16
+ * and below 1e-4, where JavaScript does from 1e21 and below 1e-6, and writes that with two digits.
+ */
+function doubleText(value: MongoExpr): MongoExpr {
+  const size = { $abs: value };
+  const part = (i: number): MongoExpr => ({ $arrayElemAt: [{ $split: ["$$written", "e"] }, i] });
+  const digits = { $replaceAll: { input: part(0), find: ".", replacement: "" } };
+  const exponent = { $abs: { $toInt: part(1) } };
+  const zeros = (count: MongoExpr): MongoExpr => ({ $substrCP: ["0".repeat(21), 0, count] });
+  const from = (low: number, high: number): MongoExpr => ({ $and: [{ $gte: [size, low] }, { $lt: [size, high] }] });
+  const text = {
+    $switch: {
+      branches: [
+        { case: { $eq: [size, 0] }, then: "0" },
+        { case: from(1e16, 1e21), then: { $concat: [digits, zeros({ $subtract: [{ $add: [exponent, 1] }, { $strLenCP: digits }] })] } },
+        { case: from(1e-6, 1e-4), then: { $concat: ["0.", zeros({ $subtract: [exponent, 1] }), digits] } }
+      ],
+      default: { $replaceAll: { input: "$$written", find: "e-0", replacement: "e-" } }
+    }
+  };
+  return { $let: { vars: { written: { $toString: size } }, in: { $concat: [{ $cond: [{ $lt: [value, 0] }, "-", ""] }, text] } } };
+}
+
+/** A value as the text the reference joins it as: `$concat` fails the command over anything but text. Nothing is the empty text. */
+function joinedText(value: MongoExpr): MongoExpr {
+  const type = { $type: "$$joined" };
+  return {
+    $let: {
+      vars: { joined: value },
+      in: {
+        $switch: {
+          branches: [
+            { case: { $eq: [type, "string"] }, then: "$$joined" },
+            { case: { $eq: [type, "double"] }, then: doubleText("$$joined") }
+          ],
+          default: { $convert: { input: "$$joined", to: "string", onError: "", onNull: "" } }
+        }
+      }
+    }
+  };
+}
+
+/** The tokens `dateToString` writes (`formatDate`), as what a date operator gives and the digits it is written with. */
+const DATE_TOKENS: Record<string, [operator: string, width: number]> = {
+  "%Y": ["$year", 4],
+  "%m": ["$month", 2],
+  "%d": ["$dayOfMonth", 2],
+  "%H": ["$hour", 2],
+  "%M": ["$minute", 2],
+  "%S": ["$second", 2]
+};
+
+/** From the first day of the year 1 to the last but one of 9999: `$dateToString` writes these dates, in every timezone. */
+const WRITABLE_DATES = [new Date(-62_135_596_800_000), new Date(253_402_214_400_000)] as const;
+
+/**
+ * A date in a format. `$dateToString` fails the command over a year past 9999 or before 0: there each part is written by
+ * itself, as the reference does.
+ */
+function dateText(format: string, date: MongoExpr, timezone: string | undefined): MongoExpr {
+  const at = { date: "$$date", ...(timezone ? { timezone: textArgument(timezone) } : {}) };
+  const [first, last] = WRITABLE_DATES;
+  const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", first] }, { $lt: ["$$date", last] }] }] };
+  const parts = format.split(/(%[%YmdHMS])/).filter(Boolean).map((piece): MongoExpr => {
+    const token = DATE_TOKENS[piece];
+    if (!token) return { $literal: piece === "%%" ? "%" : piece };
+    const [operator, width] = token;
+    const digits = { $toString: { [operator]: at } };
+    return { $concat: [{ $substrCP: ["0".repeat(width), 0, { $max: [0, { $subtract: [width, { $strLenCP: digits }] }] }] }, digits] };
+  });
+  const native = { $dateToString: { format: textArgument(format), ...at } };
+  return { $let: { vars: { date }, in: { $cond: [writable, native, { $concat: parts }] } } };
+}
+
+/** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
+function givesKey(node: ValueNode, natives: NativeFields): boolean {
+  const gives = (value: ValueNode): boolean => givesKey(value, natives);
+  switch (node.type) {
+    case "field":
+      return natives.bigint(node.path) || natives.decimal(node.path) !== undefined;
+    case "coalesce":
+      return node.operands.some(gives);
+    case "cond":
+      return gives(node.then) || gives(node.otherwise);
+    case "switch":
+      return gives(node.otherwise) || node.branches.some((branch) => gives(branch.then));
+    default:
+      return false;
+  }
 }
 
 /** The format or timezone of a date operator. Mongo takes an expression there: a text starting with `$` would read the field it names. */
@@ -3076,6 +3254,44 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     }
     return identity.expressions.read(stored);
   };
+  /** An operand that is computed with. A bigint() or decimal() field compiles to its stored key, for a comparison. */
+  const computed = (operand: ValueExpr): MongoExpr => {
+    if (givesKey(operand.serialize(), natives)) throw new NotPushable("Text computed from a bigint() or decimal() field is computed in memory.");
+    return operand.compile(values);
+  };
+  const toDouble = (value: MongoExpr): MongoExpr => ({ $convert: { input: value, to: "double", onError: null, onNull: null } });
+  /** An operand with the number a bigint() or decimal() field holds in the place of its key. */
+  const unkeyed = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    return node.type === "field" && givesKey(node, natives) ? toDouble("$" + node.path) : computed(operand);
+  };
+  /**
+   * An operand as a number, as the reference reads one: text that writes one out too, and a boolean as 1 or 0.
+   * Mongo's operators fail the command over anything but a number.
+   */
+  const numeric = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const known = !natives.declared || givesKey(node, natives) || numericOperand(node, (path) => natives.type(path));
+    return known ? unkeyed(operand) : asNumber(computed(operand));
+  };
+  /** An operand as the text it is joined as. Without the declared types, what an operand is isn't known: it is taken for text. */
+  const textOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    if (node.type === "lit" && typeof node.value !== "string") return { $literal: concat(operand).evaluate({}) };
+    const type = node.type === "field" ? natives.type(node.path) : undefined;
+    if (type === "array" || type === "embedded" || type === "json") throw new NotPushable("The text of an array or an object is computed in memory.");
+    const isId = node.type === "field" && (node.path === "uuid" || refs.has(node.path));
+    const isText = type === "text" || isId || node.type === "lit" || node.type === "concat" || node.type === "datestring";
+    return isText || !natives.declared ? { $ifNull: [computed(operand), ""] } : joinedText(computed(operand));
+  };
+  /** An operand as a date: none, for a number no JavaScript Date reaches. */
+  const dateOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const date = toMongoDate(unkeyed(operand));
+    if (!natives.declared || (node.type === "field" && natives.type(node.path) === "date")) return date;
+    const reached = { $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] };
+    return { $let: { vars: { date }, in: { $cond: [reached, "$$date", null] } } };
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
       fieldPath(path);
@@ -3086,22 +3302,27 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     },
     lit: (value) => ({ $literal: value }),
     arith: (op, operands) => {
+      if (op === "&" || op === "|" || op === "^") {
+        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
+        const integer = (operand: ValueExpr): MongoExpr => {
+          const node = operand.serialize();
+          if (node.type === "field" && natives.bigint(node.path)) return { $toLong: { $ifNull: [`$${node.path}`, 0] } };
+          return toLong({ $ifNull: [numeric(operand), 0] });
+        };
+        return { [ARITH_MONGO[op]]: operands.map(integer) };
+      }
       // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
       // returns null if any operand is null, diverging from in-memory.
-      const parts = operands.map((operand) => ({ $ifNull: [operand.compile(values), 0] }));
+      const parts = operands.map((operand) => ({ $ifNull: [numeric(operand), 0] }));
       if ((op === "/" || op === "%") && parts.length === 2) {
         // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
         // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
         return { $cond: [{ $eq: [parts[1], 0] }, 0, { [ARITH_MONGO[op]]: parts }] };
       }
-      if (op === "&" || op === "|" || op === "^") {
-        // Over the operands as 64-bit integers, truncated toward zero (`$bitAnd` takes only int/long).
-        return { [ARITH_MONGO[op]]: parts.map((part) => ({ $toLong: { $trunc: part } })) };
-      }
       return { [ARITH_MONGO[op]]: parts };
     },
-    neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(values), 0] }, -1] }),
-    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(values), ""] })) }),
+    neg: (operand) => ({ $multiply: [{ $ifNull: [numeric(operand), 0] }, -1] }),
+    concat: (operands) => ({ $concat: operands.map(textOf) }),
     coalesce: (operands) => {
       // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
       const compiled = operands.map((operand) => operand.compile(values));
@@ -3111,15 +3332,17 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       // Stored as epoch ms → a Date (`toMongoDate`); the date operators default to UTC, and Mongo's
       // 1-based $month and 1–7 $dayOfWeek already match the in-memory reference. A timezone is passed
       // through to the operator's `{ date, timezone }` form (Mongo evaluates the offset, DST-aware).
-      const date = toMongoDate(operand, values);
+      const date = dateOf(operand);
       return { [MONGO_DATE_OP[part]]: timezone ? { date, timezone: textArgument(timezone) } : date };
     },
-    datestring: (format, operand, timezone) => ({
-      $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: textArgument(timezone) } : {}) }
-    }),
+    datestring: (format, operand, timezone) => {
+      const date = dateOf(operand);
+      if (natives.declared) return dateText(format, date, timezone);
+      return { $dateToString: { format: textArgument(format), date, ...(timezone ? { timezone: textArgument(timezone) } : {}) } };
+    },
     fn: (name, operand, args) => {
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
-      const value = operand.compile(values);
+      const value = name === "toNumber" || name === "toInt" ? unkeyed(operand) : computed(operand);
       const isString = { $eq: [{ $type: value }, "string"] };
       // Code points, as the reference counts them (`$strLenCP`, `$substrCP`); `$replaceAll` is exact.
       if (name === "length") return { $cond: [isString, { $strLenCP: value }, null] };

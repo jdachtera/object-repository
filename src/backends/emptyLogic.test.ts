@@ -10,11 +10,13 @@
  * (`eq("tags.slug", x)`) becomes an `or()` of one `contains` per matching target, none when no target
  * matches (Ghost's `tag:podcast` before the tag exists).
  */
+import { expect } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { array, integer, relationToMany, text } from "../properties/factories.js";
-import { all, and, any, eq, inList, not, or, type Expression } from "../expressions/index.js";
+import { all, and, any, eq, includesText, inList, not, or, type Expression } from "../expressions/index.js";
 import { allOf, anyOf, cond } from "../expressions/values.js";
+import { PolicyBackend } from "./decorators/PolicyBackend.js";
 import type { Backend } from "../core/Backend.js";
 
 const engines = useEngines("elg_");
@@ -60,6 +62,25 @@ onEveryEngine(engines, "an empty and() matches every record and an empty or() no
     patchedAll: await posts.patchWhere(and(), { n: 9 }),
     after: (await posts.all().sort("title").list()).map((post) => [post.title, post.n])
   };
+});
+
+// A page in uuid order is read in batches under the part of the filter that the store can run, and held to the rest here.
+onEveryEngine(engines, "an empty or() beside a condition the store can't run leaves nothing of a page", async (backend) => {
+  const posts = await site(backend);
+  const folded = includesText("title", "e", { fold: true });
+  const page = async (where: Expression) => (await posts.all().filter(where).page({ limit: 10 })).items.map((post) => post.title);
+  const unruled = new RepositoryManager({ backend: new PolicyBackend(backend, { read: () => or(...([] as string[]).map((name) => eq("title", name))) }) });
+  const hidden = unruled.define({ name: "elg_posts", properties: { title: text() } });
+  const result = {
+    folded: await page(folded),
+    andEmptyOr: await page(and(folded, or())),
+    nested: await page(and(or(or(), and(or(), eq("n", 1))), folded)),
+    missingTag: await page(and(folded, eq("tags.slug", "podcast"))),
+    slice: (await posts.all().filter(and(or(), folded)).sort("uuid").slice(0, 5).list()).length,
+    byPolicy: (await hidden.all().filter(folded).page({ limit: 10 })).items.length
+  };
+  expect(result).toEqual({ folded: ["Hello", "Bye", "Other"], andEmptyOr: [], nested: [], missingTag: [], slice: 0, byPolicy: 0 });
+  return result;
 });
 
 onEveryEngine(engines, "a relationToMany filter whose target matches nothing matches no record", async (backend) => {

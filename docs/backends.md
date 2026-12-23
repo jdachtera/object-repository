@@ -103,7 +103,8 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   transactions take turns on it. While your own `BEGIN` is open on it, what the library writes is part of
   your transaction, committed or rolled back with it, and a write that fails takes back its own statements
   alone (a savepoint). So library writes and your own SQL can be one transaction. Don't open or end one while a
-  call of the library's is still running.
+  call of the library's is still running. A read made beside a transaction sees what that has written so far, there
+  being one connection: for concurrent requests, use a pool.
 - **Options:**
   - The second argument, `{ timeoutMs, retries }`, adds a per-call timeout. Reads and whole
     transactions retry; a write only times out, because retrying it could apply it twice.

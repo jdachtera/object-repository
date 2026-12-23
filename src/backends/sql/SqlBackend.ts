@@ -52,7 +52,7 @@ import type { AggregatePlan, AggregateResultRow, ExpressionNode, QueryPlan, Wind
 import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
-import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, lengthOf } from "../util/batches.ts";
 import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
