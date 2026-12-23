@@ -362,7 +362,7 @@ export class BackendAdapter implements TransportAdapter {
             conditions?: unknown;
           };
           if (!Array.isArray(saves) || !Array.isArray(removes)) return err("INVALID_RECORD", "persist takes arrays of saves and removes.");
-          for (const change of [...saves, ...removes]) {
+          for (const [at, change] of [...saves, ...removes].entries()) {
             if (typeof change !== "object" || change === null) return err("INVALID_RECORD", "A change must be an object.");
             if (change.insert !== undefined && change.insert !== "fail" && change.insert !== "ignore") {
               return err("INVALID_RECORD", 'insert must be "fail" or "ignore".');
@@ -371,7 +371,7 @@ export class BackendAdapter implements TransportAdapter {
             // Every store stringifies a uuid it deletes or updates by, so `["<uuid>"]` would name a real
             // row while slipping past checks that look for a string. A save may omit it (a fresh insert).
             const uuid = (change.record as { uuid?: unknown } | null)?.uuid;
-            const fresh = saves.includes(change) && (uuid === undefined || uuid === null || uuid === "");
+            const fresh = at < saves.length && (uuid === undefined || uuid === null || uuid === "");
             if (!fresh && (typeof uuid !== "string" || !uuid)) return err("INVALID_RECORD", "A record's uuid must be a non-empty string.");
           }
           const conditionOf = this.removalConditions(removes, conditions);

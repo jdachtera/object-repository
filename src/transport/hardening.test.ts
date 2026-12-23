@@ -296,6 +296,16 @@ describe("BackendAdapter model guard", () => {
     expect(persist.ok ? undefined : persist.error?.code).toBe("FORBIDDEN_MODEL");
   });
 
+  it("looks at each change of a large persist once, not at all of them for each", async () => {
+    // 4 MB, as one frame of a socket: seconds in which nobody else would be answered, and four times as many for twice the frame.
+    const saves: object[] = Array.from({ length: 160_000 }, () => ({ model: "N", record: {} }));
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
+    const started = performance.now();
+    const answer = await adapter.handle({ method: "persist", params: { saves: [...saves, { model: "_outbox", record: {} }], removes: [] } }, SYSTEM_CONTEXT);
+    expect(answer).toMatchObject({ ok: false, error: { code: "FORBIDDEN_MODEL" } });
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it("maps an internal backend error to an opaque message (no schema/driver leak)", async () => {
     // a backend whose query throws a detailed internal error
     const backend = new InMemoryBackend();
