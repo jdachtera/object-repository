@@ -26,7 +26,7 @@ import { asciiLower } from "../../expressions/nodes.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand, valueKind } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -492,6 +492,8 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
  */
 export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const value = (operand: ValueNode) => compileValue(operand, d, columns);
+  // A column, and what is computed from it, has one type: a value that is now a number and now text has none.
+  if (valueKind(node, (path) => columns?.get(path)) === "mixed") return null;
   switch (node.type) {
     case "field": {
       if (!TOP.test(node.path)) return null;
@@ -512,7 +514,7 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (node.value === null) return { sql: "NULL", params: [] };
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => numberValue(operand, d, columns));
       if (ps.some((p) => !p)) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
@@ -522,11 +524,11 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
     }
     case "neg": {
-      const i = value(node.operand);
+      const i = numberValue(node.operand, d, columns);
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map(value);
+      const ps = node.operands.map((operand) => textValue(operand, d, columns));
       if (ps.some((p) => !p)) return null;
       return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
     }
@@ -603,6 +605,30 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
   }
 }
 
+/**
+ * An operand of arithmetic. The reference reads each with `Number()`: true is 1, and text is the number it
+ * spells, which the engines each read by rules of their own, or refuse: computed in memory.
+ */
+function numberValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const kind = valueKind(node, (path) => columns?.get(path));
+  if (kind === "text") return null;
+  const compiled = compileValue(node, d, columns);
+  return compiled && kind === "boolean" ? { sql: `(CASE WHEN ${compiled.sql} THEN 1 ELSE 0 END)`, params: compiled.params } : compiled;
+}
+
+/**
+ * An operand of a concatenation, as text. Only a whole number is written alike everywhere: a fraction or a large
+ * number, and true, are what each engine prints (`1e15`, `1000000000000000.0`, `1`), so they join in memory. So
+ * does any number on Postgres, which takes the text of `COALESCE(count, '')` for one, and whose cast to text
+ * sorts by the database's collation.
+ */
+function textValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (node.type === "lit" && node.value !== null && typeof node.value !== "string") return { sql: "?", params: [String(node.value)] };
+  const kind = valueKind(node, (path) => columns?.get(path));
+  if (kind === "boolean" || (kind === "number" && (d.name === "postgres" || numericKind(node, columns) !== "integer"))) return null;
+  return compileValue(node, d, columns);
+}
+
 /** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
 function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
   switch (node.type) {
@@ -653,6 +679,9 @@ function compileTruth(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<stri
  * SQLite compiler shares): a null or absent column equals null, differs from 5, and orders nowhere.
  */
 function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  // Values of two kinds are never equal and have no order, where an engine reads one as the other: in memory.
+  const [leftKind, rightKind] = [left, right].map((node) => valueKind(node, (path) => columns?.get(path)));
+  if (leftKind && rightKind && leftKind !== rightKind && leftKind !== "null" && rightKind !== "null") return null;
   const l = compileValue(left, d, columns);
   const r = compileValue(right, d, columns);
   return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;

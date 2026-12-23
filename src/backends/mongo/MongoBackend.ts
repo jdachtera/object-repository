@@ -33,7 +33,7 @@ import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import type { ValueExpr, ValueVisitor } from "../../expressions/values.ts";
 import type { ArithOp } from "../../core/QueryPlan.ts";
 import { parse } from "../../expressions/parse.ts";
-import { NUMERIC_TEXT_SOURCE, parseValue, timezoneName } from "../../expressions/values.ts";
+import { NUMERIC_TEXT_SOURCE, add, applyFn, concat, parseValue, timezoneName } from "../../expressions/values.ts";
 import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
@@ -50,7 +50,7 @@ import { IndexConflictError, MigrationNotSupportedError } from "../../migrations
 import type { MigrationOp } from "../../migrations/types.ts";
 import { all } from "../../expressions/builders.ts";
 import { getPath } from "../../expressions/path.ts";
-import { nullability } from "../sql/valueSql.ts";
+import { nullability, valueKind, type ValueKind } from "../sql/valueSql.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
 /** The unfiltered predicate, for a migration operation that touches every record. */
@@ -270,6 +270,18 @@ class NativeFields {
   /** Whether a stored value at `path` may be an array, or be inside one: unless its field is declared as a single value. */
   maybeArray(path: string): boolean {
     return this.types !== undefined && !isSingleValue(this.types.get(path.split(".")[0]!));
+  }
+  /**
+   * The kind of value `node` has, as far as the declared types tell; `known` for all where they aren't given. A
+   * bigint() or a decimal() is read as its stored key, a text.
+   */
+  kind(node: ValueNode, known?: ValueKind): ValueKind | undefined {
+    if (!this.types) return known;
+    return valueKind(node, (path) => (this.bigints.has(path) || this.decimals.has(path) ? "text" : this.types!.get(path)));
+  }
+  /** Whether `path` is declared as a field of whole numbers. */
+  whole(path: string): boolean {
+    return ["integer", "date"].includes(this.types?.get(path) ?? "");
   }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
@@ -2555,8 +2567,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return this.value(property, { [MONGO_OP[comparator]]: v });
   }
   expr(left: ValueExpr, comparator: Comparator, right: ValueExpr): MongoFilter {
+    if (!this.topLevel) throw new NotPushable("Mongo compares no computed values inside $elemMatch.");
     // Computed comparisons use the aggregation-expression form via $expr, with the reference's null rule.
-    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives)) };
+    return { $expr: compareValues(comparator, left, right, mongoValues(this.identity, this.refs, this.natives), this.natives) };
   }
   any(property: string, predicate: Expression): MongoFilter {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
@@ -3023,7 +3036,13 @@ type MongoExpr = unknown;
  * present values (`$gt: [v, null]` is false for null and for missing); and `<=`/`>=` also hold when both
  * sides are null. A side that can't be null (`nullability`, shared with the SQL compilers) is left bare.
  */
-function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values: ValueVisitor<MongoExpr> = MONGO_VALUES): MongoExpr {
+function compareValues(
+  op: Comparator,
+  left: ValueExpr,
+  right: ValueExpr,
+  values: ValueVisitor<MongoExpr> = MONGO_VALUES,
+  natives: NativeFields = NO_NATIVES
+): MongoExpr {
   const leftCan = nullability(left.serialize());
   const rightCan = nullability(right.serialize());
   const l = left.compile(values);
@@ -3031,11 +3050,99 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
   const orNull = (value: MongoExpr) => ({ $ifNull: [value, null] });
   const bothNullable = leftCan !== "never" && rightCan !== "never";
   if (op === "=" || op === "!=") return { [MONGO_CMP[op]]: bothNullable ? [orNull(l), orNull(r)] : [l, r] };
-  const present = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])].map((value) => ({ $gt: [value, null] }));
+  const present: MongoExpr[] = [...(leftCan === "never" ? [] : [l]), ...(rightCan === "never" ? [] : [r])].map((value) => ({ $gt: [value, null] }));
+  present.push(...sameKind(natives, [left, l], [right, r]));
   const compared = { [MONGO_CMP[op]]: [l, r] };
   const ordered = present.length ? { $and: [...present, compared] } : compared;
   if (op === "<" || op === ">" || !bothNullable) return ordered;
   return { $or: [{ $eq: [orNull(l), orNull(r)] }, ordered] };
+}
+
+/** Whether `value` is of a kind that has an order: an array or an object has none. */
+const isKind = (value: MongoExpr, kind: ValueKind): MongoExpr =>
+  kind === "number" ? { $in: [{ $type: value }, BSON_NUMBERS] } : { $eq: [{ $type: value }, kind === "text" ? "string" : "bool"] };
+
+/**
+ * What an ordering of two values has to be sure of besides: that they are of one kind. Mongo orders any value
+ * against any other by its BSON type, each text above every number, where the reference orders neither. Nothing
+ * where the declared types say so already, or aren't given.
+ */
+function sameKind(natives: NativeFields, ...sides: ReadonlyArray<[ValueExpr, MongoExpr]>): MongoExpr[] {
+  const kinds = new Set<ValueKind>();
+  const unknown: MongoExpr[] = [];
+  for (const [expr, value] of sides) {
+    const kind = natives.kind(expr.serialize(), "null");
+    if (kind === "null") return []; // no order either way, which the test for a value says
+    if (kind === undefined || kind === "mixed") unknown.push(value);
+    else kinds.add(kind);
+  }
+  if (kinds.size > 1) return [{ $literal: false }];
+  if (kinds.size) return unknown.map((value) => isKind(value, [...kinds][0]!));
+  return [{ $or: (["number", "text", "boolean"] as const).map((kind) => ({ $and: unknown.map((value) => isKind(value, kind)) })) }];
+}
+
+/**
+ * Whether a value expression reads no field. Mongo works such a one out while it plans the query, down to branches
+ * that would never be taken, and fails the command over `$trim` of a number: these are worked out here.
+ */
+const isConstant = (expr: ValueExpr): boolean => valueFields(expr.serialize()).length === 0;
+
+/** The white space `Number()` takes off a text. `$trim` alone takes U+0000 too, by which a stored key begins (`core/bigint.ts`). */
+const BLANKS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
+/**
+ * `value`, of any type, as the reference reads an operand of arithmetic: a text is the number it spells, true is 1,
+ * and what is no number is 0, where Mongo's operators fail the command over one document that holds it. (Only a text
+ * in hexadecimal, octal or binary, and an array of one number, are 0 here and that number there.)
+ */
+function numberFrom(value: MongoExpr): MongoExpr {
+  const trimmed = { $trim: { input: "$$v", chars: BLANKS } };
+  const spelled = { $and: [isKind("$$v", "text"), { $regexMatch: { input: trimmed, regex: NUMERIC_TEXT_SOURCE } }] };
+  return {
+    $let: {
+      vars: { v: value },
+      in: {
+        $switch: {
+          branches: [
+            { case: isKind("$$v", "number"), then: "$$v" },
+            { case: { $eq: ["$$v", true] }, then: 1 },
+            { case: spelled, then: { $convert: { input: trimmed, to: "double", onError: 0 } } }
+          ],
+          default: 0
+        }
+      }
+    }
+  };
+}
+
+/**
+ * `value`, of any type, as the reference joins it to a text (`String()`, and "" for null), where `$concat` takes
+ * nothing but text. A whole number is converted as one: a double prints as `1e+16`. An array is its elements with
+ * commas between them (`nested`: not of one inside it).
+ */
+function textFrom(value: MongoExpr, nested = false): MongoExpr {
+  const whole = { $and: [{ $eq: ["$$v", { $trunc: "$$v" }] }, { $lte: [{ $abs: "$$v" }, Number.MAX_SAFE_INTEGER] }] };
+  const join = () => {
+    const element = { $concat: [{ $cond: [{ $eq: ["$$this", 0] }, "", ","] }, textFrom({ $arrayElemAt: ["$$v", "$$this"] }, true)] };
+    return { $reduce: { input: { $range: [0, { $size: "$$v" }] }, initialValue: "", in: { $concat: ["$$value", element] } } };
+  };
+  return {
+    $let: {
+      vars: { v: value },
+      in: {
+        $switch: {
+          branches: [
+            { case: isKind("$$v", "text"), then: "$$v" },
+            { case: isKind("$$v", "number"), then: { $toString: { $cond: [whole, { $convert: { input: "$$v", to: "long", onError: "$$v" } }, "$$v"] } } },
+            { case: isKind("$$v", "boolean"), then: { $toString: "$$v" } },
+            { case: { $eq: [{ $type: "$$v" }, "object"] }, then: "[object Object]" },
+            ...(nested ? [] : [{ case: { $isArray: "$$v" }, then: join() }])
+          ],
+          default: { $convert: { input: "$$v", to: "string", onError: "", onNull: "" } }
+        }
+      }
+    }
+  };
 }
 
 /**
@@ -3050,6 +3157,11 @@ function compareValues(op: Comparator, left: ValueExpr, right: ValueExpr, values
  * and gives null.
  */
 function toMongoDate(operand: ValueExpr, values: ValueVisitor<MongoExpr>): MongoExpr {
+  if (isConstant(operand)) {
+    const constant = operand.evaluate({});
+    const date = new Date(constant === null ? NaN : Number(constant));
+    return { $literal: Number.isNaN(date.getTime()) ? null : date };
+  }
   const value = operand.compile(values);
   // `Number()` trims whitespace and reads empty text as 0; `$convert` refuses both.
   const trimmed = { $trim: { input: value } };
@@ -3091,6 +3203,29 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     }
     return identity.expressions.read(stored);
   };
+  /** An operand of arithmetic, a number: null and a missing field are 0, as the reference coerces them (`num()`). */
+  const numberOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const kind = natives.kind(node, "number");
+    if (kind === "number" || kind === "null") return { $ifNull: [operand.compile(values), 0] };
+    if (isConstant(operand)) return { $literal: add(operand).evaluate({}) };
+    // What is known to be none isn't read here at all: `Number()` finds one in more texts than Mongo does.
+    if (kind === "text" || kind === "mixed" || (node.type === "field" && natives.array(node.path))) throw new NotPushable("Mongo computes with numbers alone.");
+    return numberFrom(operand.compile(values));
+  };
+  /** An operand of a concatenation, a text: null and a missing field are "". */
+  const textOf = (operand: ValueExpr): MongoExpr => {
+    const node = operand.serialize();
+    const kind = natives.kind(node, "text");
+    if (kind === "text" || kind === "null") return { $ifNull: [operand.compile(values), ""] };
+    if (isConstant(operand)) return { $literal: concat(operand).evaluate({}) };
+    // Servers print a fraction each in their own way, and `textFrom` joins no array inside another.
+    const whole = node.type === "field" ? natives.whole(node.path) : node.type === "datepart" || (node.type === "fn" && node.fn === "length");
+    if ((kind === "number" && !whole) || (node.type === "field" && natives.array(node.path))) {
+      throw new NotPushable("Mongo writes a fraction, and an array, in another way than the reference.");
+    }
+    return textFrom(operand.compile(values));
+  };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
       fieldPath(path);
@@ -3101,9 +3236,9 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     },
     lit: (value) => ({ $literal: value }),
     arith: (op, operands) => {
-      // The reference coerces a null/missing operand to 0 (`num()`), so `$ifNull` each — a bare `$add`
-      // returns null if any operand is null, diverging from in-memory.
-      const parts = operands.map((operand) => ({ $ifNull: [operand.compile(values), 0] }));
+      if (operands.every(isConstant)) return { $literal: parseValue({ type: "arith", op, operands: operands.map((operand) => operand.serialize()) }).evaluate({}) };
+      // Each coerced to a number: a bare `$add` is null if any operand is, and fails over a text.
+      const parts = operands.map(numberOf);
       if ((op === "/" || op === "%") && parts.length === 2) {
         // Reference returns 0 for a zero divisor; a bare `$divide`/`$mod` *aborts the whole aggregation*
         // on a 0 divisor. Guard with `$cond` for exact parity and no crash.
@@ -3115,8 +3250,8 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       }
       return { [ARITH_MONGO[op]]: parts };
     },
-    neg: (operand) => ({ $multiply: [{ $ifNull: [operand.compile(values), 0] }, -1] }),
-    concat: (operands) => ({ $concat: operands.map((operand) => ({ $ifNull: [operand.compile(values), ""] })) }),
+    neg: (operand) => ({ $multiply: [numberOf(operand), -1] }),
+    concat: (operands) => ({ $concat: operands.map(textOf) }),
     coalesce: (operands) => {
       // $ifNull is binary; fold right so coalesce(a, b, c) -> $ifNull[a, $ifNull[b, c]].
       const compiled = operands.map((operand) => operand.compile(values));
@@ -3133,6 +3268,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       $dateToString: { format: textArgument(format), date: toMongoDate(operand, values), ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) }
     }),
     fn: (name, operand, args) => {
+      if (isConstant(operand)) return { $literal: applyFn(name, operand.evaluate({}), args) };
       if (name === "fold" || name === "md5") throw new NotPushable(`${name}() has no Mongo operator.`);
       const value = operand.compile(values);
       const isString = { $eq: [{ $type: value }, "string"] };
@@ -3165,7 +3301,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
       };
       return name === "toInt" ? { $add: [{ $trunc: number }, 0] } : number;
     },
-    vcompare: (op, left, right) => compareValues(op, left, right, values),
+    vcompare: (op, left, right) => compareValues(op, left, right, values, natives),
     vand: (operands) => ({ $and: operands.map((operand) => operand.compile(values)) }),
     vor: (operands) => ({ $or: operands.map((operand) => operand.compile(values)) }),
     vnot: (operand) => ({ $not: [operand.compile(values)] }),

@@ -53,6 +53,56 @@ export function numericOperand(node: ValueNode, fieldType: (path: string) => str
   }
 }
 
+/** What a value expression is on every row where it isn't null: `mixed` where that depends on the row. */
+export type ValueKind = "number" | "text" | "boolean" | "null" | "mixed";
+
+/**
+ * The kind of value `node` has, as far as the stored types of the fields it reads show; `undefined` where they
+ * don't (a field with no declared type, a type of a dialect's own). A typed column holds one kind, and an
+ * operator over operands of another is either refused by the engine (Postgres: `COALESCE(count, 'none')`) or
+ * reads them as it sees fit (MySQL: `'12' = 12`), where the reference takes each value for what it is.
+ */
+export function valueKind(node: ValueNode, fieldType: (path: string) => string | undefined): ValueKind | undefined {
+  const common = (nodes: readonly ValueNode[]): ValueKind | undefined => {
+    const kinds = new Set(nodes.map((n) => valueKind(n, fieldType)));
+    kinds.delete("null");
+    if (kinds.size > 1) return kinds.has(undefined) ? undefined : "mixed";
+    return kinds.size ? [...kinds][0] : "null";
+  };
+  switch (node.type) {
+    case "field": {
+      const type = node.path === "uuid" ? "text" : fieldType(node.path);
+      if (type === "text" || type === "json") return "text"; // a json() column holds the text the reference reads
+      return type === "boolean" ? "boolean" : NUMERIC_TYPES.has(type ?? "") ? "number" : undefined;
+    }
+    case "lit":
+      if (node.value === null) return "null";
+      return typeof node.value === "number" ? "number" : typeof node.value === "string" ? "text" : typeof node.value === "boolean" ? "boolean" : undefined;
+    case "arith":
+    case "neg":
+    case "datepart":
+      return "number";
+    case "concat":
+    case "datestring":
+      return "text";
+    case "fn":
+      return node.fn === "toNumber" || node.fn === "toInt" || node.fn === "length" ? "number" : "text";
+    case "vcompare":
+    case "vand":
+    case "vor":
+    case "vnot":
+      return "boolean";
+    case "coalesce":
+      return common(node.operands);
+    case "cond":
+      return common([node.then, node.otherwise]);
+    case "switch":
+      return common([...node.branches.map((branch) => branch.then), node.otherwise]);
+    default:
+      return undefined;
+  }
+}
+
 export interface SqlFragment {
   sql: string;
   params: JsonValue[];

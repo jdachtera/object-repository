@@ -30,6 +30,11 @@ for application-level gaps.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")`, DST-aware on the
   reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo. A timezone
   there is none of is refused with a `TypeError` before a record is read (over the wire, as `INVALID_REQUEST`).
+- **Operands of another kind:** arithmetic reads each operand as JavaScript's `Number()` does (text is the
+  number it spells, true is 1, anything else 0), `concat` writes each as `String()` does, and values of two
+  kinds are never equal and have no order. What an engine would compute otherwise, or refuse, is computed in
+  memory over the rows the rest of the filter reads: arithmetic over a `text()` field, a `float()` in a
+  `concat`, `coalesce(field("count"), "none")`.
 - **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
