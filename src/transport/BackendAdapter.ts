@@ -488,7 +488,8 @@ export class BackendAdapter implements TransportAdapter {
    * record still matches the filter) — else the record is read and tried again. So an `inc` from two
    * clients at once counts both, a guard such as `used + 10 <= cap` lets only as many through as fit,
    * and a value the model refuses is never stored. The store's own `patchMany` does each write, so a
-   * `PolicyBackend` judges it as it judges any patch. Resolves the records written, as they now read.
+   * `PolicyBackend` judges it as it judges any patch. Resolves the records written: the other fields as they were read for that,
+   * which a client that has heard of another write since knows better (`RemoteBackend.news`).
    */
   private async patchMany(
     backend: Backend & MultiPatchingBackend,
