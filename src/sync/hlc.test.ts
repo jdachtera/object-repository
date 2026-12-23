@@ -26,6 +26,25 @@ describe("HybridLogicalClock", () => {
     for (const stamp of stamps) expect(hlcPhysicalTime(stamp)).not.toBeNull();
   });
 
+  it("goes just past a stamp whose counter another replica widened, and counts it for what it would carry over to", () => {
+    const clock = new HybridLogicalClock("A");
+    const time = Date.now() + 1_000;
+    for (const digits of ["1500000", "9".repeat(16), "9".repeat(20), "9".repeat(400)]) {
+      const wide = `${String(time).padStart(15, "0")}:${digits}:Z`;
+      const edit = clock.after(wide);
+      expect(edit > wide).toBe(true);
+      expect(hlcPhysicalTime(edit)).toBe(time + 1);
+      const other = new HybridLogicalClock("B");
+      other.update(wide);
+      expect(other.now() > wide).toBe(true);
+      expect(hlcPhysicalTime(other.now())).toBe(time + 1);
+    }
+    // Up to 3.0.0-rc.9 an honest device could get to seven digits.
+    expect(hlcPhysicalTime(at(time, 1_500_000))).toBe(time + 1);
+    expect(hlcPhysicalTime(`${String(time).padStart(15, "0")}:${"9".repeat(16)}:Z`)).toBeGreaterThan(time + 100 * 86_400_000);
+    expect(hlcPhysicalTime(`${String(time).padStart(15, "0")}:${"9".repeat(400)}:Z`)).toBeNull();
+  });
+
   it("stamps a creation below every edit, and an earlier one above a later one", async () => {
     const clock = new HybridLogicalClock("A");
     const first = clock.created();

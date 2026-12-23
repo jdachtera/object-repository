@@ -5,8 +5,10 @@ import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } fro
 import type { TransportAdapter, WireError, WireRequest, WireResponse, WireUnsubscribe } from "../core/Transport.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
-import { hlcPhysicalTime } from "../sync/hlc.ts";
-import { byRecord, recordKey, standingChange } from "../sync/merge.ts";
+import type { SyncJudge, SyncLogged } from "../core/SyncTarget.ts";
+import { fnv1a } from "../core/hash.ts";
+import { hlcInPlace, hlcPhysicalTime } from "../sync/hlc.ts";
+import { hasField, LoggedRecord, loggedRecords, recordKey, restamped } from "../sync/merge.ts";
 import { answerRefused } from "../sync/refusedPush.ts";
 import type { AccessPolicy } from "../backends/decorators/PolicyBackend.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -45,7 +47,7 @@ export interface SyncTargetAdapterOptions {
    * With field-level sync the record judged is the one all the log's changes of it come to, not the latest change,
    * which holds its device's values of the fields it didn't set: that is what a pull sends, what a push replaces, and
    * what it makes of the record has to pass `write` too. So the target reads the changes of the records a pull or a
-   * push names: run its `compact()` now and then.
+   * push names: run its `compact()` now and then. A removed record is judged by what it was before.
    * A policy needs a target with `latest()`, and for field-level sync one with `standing()` (both built-in targets
    * have them).
    */
@@ -81,6 +83,13 @@ const DEFAULT_MAX_SKEW_MS = 5 * 60 * 1000;
  * the client pulls them, under the same scoping as any pull.
  */
 export const SYNC_NOTICE = { kind: "sync" } as const;
+
+/**
+ * A field of a removal's record in the log, for one of a record of which the log had nothing to judge it by: who sent it
+ * (a hash), and the version of the removal it goes over that did count (`""`: none). It counts for that user alone.
+ */
+const UNJUDGED = "__unjudged";
+type Unjudged = { by: string; over: string };
 
 interface Subscriber {
   readonly ctx: Context;
@@ -179,7 +188,7 @@ export class SyncTargetAdapter implements TransportAdapter {
     const named = changes.filter((change) => this.modelAllowed(change.model));
     this.noticing = Promise.resolve()
       .then(() => target.standing!(named, SYSTEM_CONTEXT))
-      .then((logged) => [...byRecord(logged).values()].map((each) => standingChange(each)!), () => undefined)
+      .then((logged) => [...loggedRecords(logged).values()].map((record) => record.standing!), () => undefined)
       .then((standing) => void (standing?.length === 0 || this.tell(standing)))
       .catch(() => undefined); // a rule that throws: the push went through all the same
   }
@@ -203,7 +212,7 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
   private modelAllowed(model: unknown): model is string {
-    if (typeof model !== "string" || model.startsWith("_")) return false;
+    if (typeof model !== "string" || !model || model.startsWith("_") || model.includes("\u0000")) return false;
     if (this.models && !this.models.repository(model)) return false;
     return this.exposed ? this.exposed.has(model) : true;
   }
@@ -241,20 +250,7 @@ export class SyncTargetAdapter implements TransportAdapter {
           }
           const atomic = this.target.atomic?.(ctx) ?? false;
           if (atomic && part === true) return fail("ATOMIC_PUSH", "A push is taken as a whole or not at all here: push all there is at once.");
-          const { accepted, rejected, result } = await this.inTurn(list, async () => {
-            const checked = await this.checkPush(list, ctx);
-            const judged = atomic && checked.rejected.length ? { accepted: [], rejected: await this.allRefused(checked, ctx) } : checked;
-            const none: SyncPushResult = { acknowledged: [], conflicts: [] };
-            return { ...judged, result: judged.accepted.length ? await this.target.push(judged.accepted, ctx).catch(answerRefused) : none };
-          });
-          // A target that reports its own pushes notifies through `targetFeed` instead.
-          if (!this.target.subscribe && (result.acknowledged.length || result.merged?.length)) {
-            const acknowledged = new Set(result.acknowledged);
-            this.notify([...accepted.filter((change) => acknowledged.has(change.uuid)), ...(result.merged ?? [])]);
-          }
-          await this.noticing; // a host may end with the answer (a Worker)
-          const scoped = await this.scopeConflicts(result, ctx);
-          return { ok: true, result: rejected.length ? { ...scoped, rejected: [...(scoped.rejected ?? []), ...rejected] } : scoped };
+          return { ok: true, result: await this.take(list, atomic, ctx) };
         }
         case "handshake": {
           const client = (request.params ?? {}) as SchemaAdvertisement;
@@ -319,7 +315,8 @@ export class SyncTargetAdapter implements TransportAdapter {
   /** A change as `ctx` may see it, or `null` when it may not see it at all. */
   private visibleChange(change: SyncChange, ctx: Context): SyncChange | null {
     if (!this.modelAllowed(change.model)) return null;
-    if (change.kind === "removed" || !change.record) return change;
+    if (!change.record) return change;
+    if (change.kind === "removed") return { ...change, record: withoutOwn(change.record) };
     if (!this.visible(change.model, change.record, ctx)) return null;
     // Without the fields hidden from it, nor those a store keeps for itself: a portable index's words of a
     // hidden field would tell it, and a replica computes its own.
@@ -341,33 +338,96 @@ export class SyncTargetAdapter implements TransportAdapter {
     return { ...result, changes };
   }
 
-  /** A push's answer as `ctx` may see it. */
+  /**
+   * A push's answer as `ctx` may see it. It has each record once, however many changes of it were pushed: with every one
+   * of them, a small push would have an answer of any size. (A client takes the last there is of a record.)
+   */
   private async scopeConflicts(result: SyncPushResult, ctx: Context): Promise<SyncPushResult> {
+    const [conflicts, merged] = [lastOfEach(result.conflicts), lastOfEach(result.merged)];
     // Field by field, what beat a change is the record as it stands (now, with what else of this push went through).
-    const beaten = [...(result.conflicts ?? []), ...(result.rejected ?? []).flatMap(({ current: change }) => change ?? [])].filter((change) => change.fieldVersions);
-    const logged = this.policy?.read && beaten.length ? await this.logOf(beaten, ctx) : new Map<string, SyncChange[]>();
-    const current = (change: SyncChange): SyncChange => (change.fieldVersions && standingChange(logged.get(recordKey(change)) ?? [])) || change;
-    const conflicts: SyncChange[] = [];
-    for (const change of result.conflicts ?? []) {
-      const visible = this.visibleChange(current(change), ctx);
-      if (visible) conflicts.push(visible);
-    }
-    const scoped: SyncPushResult = { ...result, conflicts };
-    // A target that compares and sets answers merged changes and refusals with the stored record: as the client may see it.
-    if (result.merged) {
-      const merged: SyncChange[] = [];
-      for (const change of result.merged) {
-        const visible = this.visibleChange(change, ctx);
-        if (visible) merged.push(visible);
+    const refused = lastOfEach(result.rejected).flatMap((rejection) => rejection.current ?? []);
+    const beaten = [...conflicts, ...refused].filter((change) => change.fieldVersions);
+    const logged = this.policy?.read && beaten.length ? await this.logOf(beaten, ctx) : new Map<string, LoggedRecord>();
+    const current = (change: SyncChange): SyncChange | null =>
+      this.visibleChange((change.fieldVersions && logged.get(recordKey(change))?.standing) || change, ctx);
+    return {
+      ...result,
+      conflicts: conflicts.flatMap((change) => current(change) ?? []),
+      // A target that compares and sets answers merged changes and refusals with the stored record: as the client may see it.
+      ...(result.merged ? { merged: merged.flatMap((change) => this.visibleChange(change, ctx) ?? []) } : {}),
+      ...(result.rejected ? { rejected: withCurrent(result.rejected, (rejection) => rejection.current && current(rejection.current)) } : {})
+    };
+  }
+
+  /**
+   * Have the target store what it may of a push, and resolve its answer as `ctx` may see it. Each change is checked by
+   * itself first, and then held to the policy by what its record is at the moment it is stored: by the target, which knows
+   * that moment (`SyncPushOptions.judge`), or here, for one that doesn't ask.
+   */
+  private async take(changes: readonly SyncChange[], atomic: boolean, ctx: Context): Promise<SyncPushResult> {
+    const accepted: SyncChange[] = [];
+    const refused: SyncRejection[] = [];
+    for (const change of changes) {
+      try {
+        accepted.push(this.checkChange(change, ctx));
+      } catch (error) {
+        const [model, uuid] = [change?.model, change?.uuid].map((name) => (typeof name === "string" ? name : "")) as [string, string];
+        refused.push({ model, uuid, ...refusal(error) });
       }
-      scoped.merged = merged;
     }
-    if (result.rejected) {
-      scoped.rejected = result.rejected.map((rejection) =>
-        rejection.current ? { ...rejection, current: this.visibleChange(current(rejection.current), ctx) } : rejection
-      );
+    if (atomic && refused.length) return { acknowledged: [], conflicts: [], rejected: await this.allRefused(accepted, refused, ctx) };
+    const push = async (list: SyncChange[], judge?: SyncJudge): Promise<SyncPushResult> =>
+      list.length ? this.target.push(list, ctx, judge && { judge }).catch(answerRefused) : { acknowledged: [], conflicts: [] };
+    const judge = this.policy && this.judge(ctx);
+    const answer =
+      !judge || this.target.judges
+        ? await push(accepted, judge)
+        : await this.inTurn(accepted, () => this.judged(accepted, judge, push, atomic, ctx));
+    // What a judge refused is told with what the record is once the push is stored, as what was refused before that.
+    const looked = answer.rejected?.filter(({ current }) => current === undefined) ?? [];
+    refused.push(...looked);
+    // A target that reports its own pushes notifies through `targetFeed` instead.
+    if (!this.target.subscribe && (answer.acknowledged.length || answer.merged?.length)) {
+      const acknowledged = new Set(answer.acknowledged);
+      this.notify([...accepted.filter((change) => acknowledged.has(change.uuid)), ...(answer.merged ?? [])]);
     }
-    return scoped;
+    await this.noticing; // a host may end with the answer (a Worker)
+    const told = answer.rejected?.filter((rejection) => !looked.includes(rejection)) ?? [];
+    const { rejected, ...result } = await this.scopeConflicts({ ...answer, rejected: told }, ctx);
+    const all = [...rejected!, ...(await this.lookedUp(refused, ctx))];
+    return all.length ? { ...result, rejected: all } : result;
+  }
+
+  /** `push`, to a target that doesn't judge: by what it has of the records before. */
+  private async judged(
+    changes: readonly SyncChange[],
+    judge: SyncJudge,
+    push: (list: SyncChange[]) => Promise<SyncPushResult>,
+    atomic: boolean,
+    ctx: Context
+  ): Promise<SyncPushResult> {
+    const logged = await this.logOf(changes, ctx);
+    const accepted: SyncChange[] = [];
+    const conflicts: SyncChange[] = [];
+    const rejected: SyncRejection[] = [];
+    for (const change of changes) {
+      const record = logged.get(recordKey(change)) ?? new LoggedRecord();
+      logged.set(recordKey(change), record);
+      const verdict = judge(change, record);
+      if (!verdict) conflicts.push(record.standing!);
+      else if ("code" in verdict) rejected.push({ model: change.model, uuid: change.uuid, ...verdict });
+      else {
+        accepted.push(verdict);
+        // The next change of the record in this push is judged by what this one leaves. (Not one that names its base:
+        // whether that is taken, and as what, is the target's to say.)
+        if (change.fieldVersions || change.base === undefined) record.add(verdict);
+      }
+    }
+    if (atomic && rejected.length) return { acknowledged: [], conflicts, rejected: await this.allRefused(accepted, rejected, ctx) };
+    const result = await push(accepted);
+    conflicts.unshift(...(result.conflicts ?? []));
+    rejected.unshift(...(result.rejected ?? []));
+    return { ...result, conflicts, ...(rejected.length ? { rejected } : {}) };
   }
 
   /**
@@ -376,8 +436,7 @@ export class SyncTargetAdapter implements TransportAdapter {
    * another's, or the new value of a field that is hidden from this client.
    */
   private async inTurn<T>(changes: readonly SyncChange[], push: () => Promise<T>): Promise<T> {
-    if (!this.policy) return push();
-    const keys = new Set(changes.map((change) => recordKey(change ?? { model: "", uuid: "" })));
+    const keys = new Set(changes.map(recordKey));
     const run = Promise.all(new Set([...keys].map((key) => this.pushing.get(key)))).then(push);
     const done = run.then(() => undefined, () => undefined);
     for (const key of keys) this.pushing.set(key, done);
@@ -389,107 +448,113 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
   /**
-   * Check every pushed change before any reaches the target: its model, its record against the
-   * server's model, the access policy against both the record and the one it replaces, and no hidden
-   * field set. A record without its hidden fields takes them from the stored record.
-   */
-  private async checkPush(changes: SyncChange[], ctx: Context): Promise<{ accepted: SyncChange[]; rejected: SyncRejection[] }> {
-    const refusals = new Map<number, ValidationError | PolicyError>();
-    const attempt = <T>(at: number, check: () => T): T | null => {
-      try {
-        return check();
-      } catch (error) {
-        if (!(error instanceof ValidationError || error instanceof PolicyError)) throw error;
-        refusals.set(at, error);
-        return null;
-      }
-    };
-    const checked = changes.map((change, at) => attempt(at, () => this.checkChange(change, ctx)));
-    // Of those the policy judges, and those a refusal answers with what the server has instead.
-    const asked = changes.filter((change, at) => (this.policy || refusals.has(at)) && typeof change?.uuid === "string" && change.uuid && this.modelAllowed(change.model));
-    const before = await this.logOf(asked, ctx);
-    const logged = new Map(before);
-    const accepted: SyncChange[] = [];
-    checked.forEach((change, at) => {
-      if (!change) return;
-      if (this.policy && !attempt(at, () => (this.authorize(this.policy!, change, logged.get(recordKey(change)) ?? [], ctx), true))) return;
-      accepted.push(change);
-      // The next change of the record in this push is judged by what this one leaves. (Not one that names its base:
-      // whether that is taken, and as what, is the target's to say.)
-      if (this.policy && (change.fieldVersions || change.base === undefined)) logged.set(recordKey(change), [...(logged.get(recordKey(change)) ?? []), change]);
-    });
-    const rejected = [...refusals].sort(([a], [b]) => a - b).map(([at, error]): SyncRejection => {
-      const change = changes[at];
-      const model = typeof change?.model === "string" ? change.model : "";
-      const uuid = typeof change?.uuid === "string" ? change.uuid : "";
-      // What the client should hold instead: the server's own version, as the client may see it.
-      // `null`: the server has nothing for it the client may see. Left out: it couldn't look.
-      let current: SyncChange | null | undefined;
-      if ((this.target.standing || this.target.latest) && this.modelAllowed(model) && uuid) {
-        const stored = standingChange(before.get(recordKey({ model, uuid })) ?? []);
-        current = stored ? this.visibleChange(stored, ctx) : null;
-      }
-      return { model, uuid, code: error.code, message: error.message, ...(current !== undefined ? { current } : {}) };
-    });
-    return { accepted, rejected };
-  }
-
-  /**
    * The refusals of an all-or-nothing push some changes of which were refused: of all of them. A stamp too far ahead
    * keeps its edit, which comes again under another; so either all of them do, or none.
    */
-  private async allRefused({ accepted, rejected }: { accepted: readonly SyncChange[]; rejected: readonly SyncRejection[] }, ctx: Context): Promise<SyncRejection[]> {
-    const again = rejected.every(({ code }) => code === "VERSION_AHEAD");
+  private async allRefused(others: readonly SyncChange[], refused: readonly SyncRejection[], ctx: Context): Promise<SyncRejection[]> {
+    const again = refused.every(({ code }) => code === "VERSION_AHEAD");
     const why = again
       ? { code: "VERSION_AHEAD", message: "Another change of this push is stamped ahead of the server's clock; none was stored." }
       : { code: "NOT_APPLIED", message: "Another change of this push was refused; none was stored." };
-    const logged = await this.logOf(accepted, ctx);
-    const others = accepted.map(({ model, uuid }) => {
-      const stored = standingChange(logged.get(recordKey({ model, uuid })) ?? []);
-      const current = this.target.standing || this.target.latest ? { current: stored && this.visibleChange(stored, ctx) } : {};
-      return { model, uuid, ...why, ...current };
-    });
-    return [...rejected.map((rejection) => (rejection.code === "VERSION_AHEAD" ? { ...rejection, ...why } : rejection)), ...others];
+    const all = refused.map((each) => (each.code === "VERSION_AHEAD" ? { ...each, ...why } : each));
+    return this.lookedUp([...all, ...others.map(({ model, uuid }) => ({ model, uuid, ...why }))], ctx);
   }
 
-  /** What the target has logged of the records `changes` name that tells what they stand at, by `recordKey`. */
-  private async logOf(changes: readonly SyncChange[], ctx: Context): Promise<Map<string, SyncChange[]>> {
+  /**
+   * These refusals with what the client should hold instead: the server's own version, as the client may see it; `null`
+   * where the server has nothing for it that it may see. Left out where the server can't look.
+   */
+  private async lookedUp(refused: readonly SyncRejection[], ctx: Context): Promise<SyncRejection[]> {
+    if (!this.target.standing && !this.target.latest) return [...refused];
+    const known = ({ model, uuid }: SyncRejection): boolean => this.modelAllowed(model) && uuid !== "";
+    const logged = await this.logOf(refused.filter(known), ctx);
+    return withCurrent(refused, (rejection) => {
+      if (!known(rejection)) return undefined;
+      const standing = logged.get(recordKey(rejection))?.standing;
+      return standing ? this.visibleChange(standing, ctx) : null;
+    });
+  }
+
+  /** What the target has logged of the records `changes` name, by `recordKey`. */
+  private async logOf(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, ctx: Context): Promise<Map<string, LoggedRecord>> {
     const { target } = this;
     const named = [...new Map(changes.map(({ model, uuid }) => [recordKey({ model, uuid }), { model, uuid }])).values()];
     if (!named.length) return new Map();
-    if (target.standing) return byRecord(await target.standing(named, ctx));
+    if (target.standing) return loggedRecords(await target.standing(named, ctx));
     const latest = target.latest ? await Promise.all(named.map(({ model, uuid }) => target.latest!(model, uuid, ctx))) : [];
-    return byRecord(latest.filter((change) => change !== null));
+    return loggedRecords(latest.filter((change) => change !== null));
+  }
+
+  /** The policy as a target asks it about each change it is to store under `ctx`. */
+  private judge(ctx: Context): SyncJudge {
+    return (change, logged, merged) => {
+      try {
+        return this.authorize(change, logged, merged ?? false, ctx);
+      } catch (error) {
+        return refusal(error);
+      }
+    };
   }
 
   /**
    * Hold a pushed change to the policy, given what is logged of its record; throws `PolicyError` to refuse it. The record
    * must be the context's to write as it stands, and so must what the change makes of it: merged field by field, a value
    * the change didn't set is the stored one, whatever it carries for it. It has to pass as it was sent, too: a table
-   * the server keeps from the log is made from that.
+   * the server keeps from the log is made from that. Answers the change with the values the record has of the fields that are
+   * hidden from it.
+   *
+   * A removed record is still whose it was: what it held is in the log, and an edit later than the removal brings it back.
+   * So all that is said of it is judged by the record from before, whether it brings it back or not, but for a change that
+   * makes it anew. One that isn't the context's to say, and that changes nothing now, comes to nothing (`null`).
+   *
+   * Where the log has nothing of the record but a removal, or nothing at all, nobody can say whose it was. A removal is
+   * taken all the same (a device may have made the record and removed it before it ever synced), but holds back only its
+   * own user (`UNJUDGED`): another's change made before it is stored past it. A field-level save that doesn't
+   * bring the record back comes to nothing: it would lie in wait for one that does.
    */
-  private authorize(policy: AccessPolicy, change: SyncChange, logged: readonly SyncChange[], ctx: Context): void {
-    const { model, uuid, record, baseRecord } = change;
-    const stored = standingChange(logged);
+  private authorize(sent: SyncChange, logged: SyncLogged, merged: boolean, ctx: Context): SyncChange | null {
+    const { model, uuid, kind, fieldVersions } = sent;
+    const denied = (why = "."): PolicyError => new PolicyError(`Write to "${model}" denied for the current context${why}`);
+    const named = `record ${JSON.stringify(uuid)}`;
+    if (merged) {
+      if (kind === "removed" || this.writable(model, sent.record!, ctx)) return sent;
+      throw denied(`: merged with what the server has of it, ${named} is not writable by it.`);
+    }
+    const removal = logged.standing?.kind === "removed" ? logged.standing.version : null;
+    const unjudged = removal === null ? undefined : (logged.standing!.record?.[UNJUDGED] as Unjudged | undefined);
+    const by = fnv1a(JSON.stringify(ctx.identity?.id ?? null));
+    const held = kind === "saved" && unjudged && unjudged.by !== by && sent.version <= removal! && sent.version > unjudged.over;
+    const change = held ? restamped(sent, hlcInPlace(removal!, "server")) : sent;
+    const isRemoved = removal !== null && (kind === "removed" || change.version <= removal); // still, with this change
+    const madeAfter = fieldVersions && hasField(fieldVersions, TOMBSTONE_FIELD) ? fieldVersions[TOMBSTONE_FIELD]! : "";
+    const anew = removal !== null && kind === "saved" && (!fieldVersions || (madeAfter >= removal && !isRemoved));
+    const before = anew ? undefined : logged.saved?.record;
     const kept: JsonObject = {}; // the stored values of the fields hidden from it
-    if (stored && stored.kind === "saved" && stored.record) {
-      if (!this.visible(model, stored.record, ctx) || !this.writable(model, stored.record, ctx)) {
-        throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not writable by it.`);
+    if (before) {
+      if (!this.visible(model, before, ctx) || !this.writable(model, before, ctx)) {
+        if (isRemoved) return null;
+        throw denied(`: ${named} is not writable by it.`);
       }
-      for (const name of this.hidden(model, ctx) ?? []) if (stored.record[name] !== undefined) kept[name] = stored.record[name]!;
-      if (change.kind === "saved") Object.assign(record!, kept);
-      if (baseRecord) Object.assign(baseRecord, kept);
+      for (const name of this.hidden(model, ctx) ?? []) if (hasField(before, name)) kept[name] = before[name]!;
     }
-    // A removal is judged by the record it removes (above); one that removes nothing removes nothing.
-    if (change.kind !== "saved" || !policy.write) return;
-    if (!this.writable(model, record!, ctx)) throw new PolicyError(`Write to "${model}" denied for the current context.`);
-    const next = change.fieldVersions && standingChange([...logged, change]);
-    if (next && next.kind === "saved" && !this.writable(model, { ...kept, ...next.record }, ctx)) {
-      throw new PolicyError(`Write to "${model}" denied for the current context: with what the server has of it, record ${JSON.stringify(uuid)} is not writable by it.`);
+    const own = {
+      ...change,
+      ...(kind === "saved" ? { record: { ...change.record, ...kept } } : {}),
+      ...(change.baseRecord ? { baseRecord: { ...change.baseRecord, ...kept } } : {})
+    };
+    if (kind === "removed") {
+      if (before) return own; // judged by the record it removes, above
+      return { ...own, record: { ...own.record, [UNJUDGED]: { by, over: unjudged?.over ?? removal ?? "" } } };
     }
+    if (fieldVersions && isRemoved && !before) return null;
+    if (!this.writable(model, own.record!, ctx)) throw denied();
+    if (fieldVersions && !this.writable(model, logged.made(own)!, ctx)) {
+      throw denied(`: with what the server has of it, ${named} is not writable by it.`);
+    }
+    return own;
   }
 
-  /** Check one pushed change by itself (see `checkPush`); throws `ValidationError` or `PolicyError` to refuse it. */
+  /** Check one pushed change by itself; throws `ValidationError` or `PolicyError` to refuse it. */
   private checkChange(change: SyncChange, ctx: Context): SyncChange {
     {
       if (typeof change !== "object" || change === null) throw new ValidationError([{ message: "A change must be an object." }]);
@@ -506,7 +571,21 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
-      const fieldVersions = change.fieldVersions && withoutOwn(change.fieldVersions);
+      // Its version is the highest, or a removal later than the change wouldn't be later than all it says: a field of it
+      // could outlast that, and turn up in a record another user makes under the uuid.
+      if (Object.values(change.fieldVersions ?? {}).some((stamp) => stamp > change.version)) {
+        throw new ValidationError([{ message: "A change's version must be at least as high as those of its fields." }]);
+      }
+      // A name every object answers to is no field, as in the record (`validateWireRecord`), unless it is declared. (Others
+      // that a record can't have say nothing: up to 3.0.0-rc.9 clients send versions of `_version` and of paths, too.)
+      const declared = this.models?.repository(model)?.properties;
+      const isOdd = (name: string): boolean => (name in Object.prototype && !hasField(declared!, name)) || name.includes("\u0000");
+      const odd = declared && Object.keys(change.fieldVersions ?? {}).find(isOdd);
+      if (odd !== undefined) {
+        throw new ValidationError([{ message: `A change's fieldVersions name ${JSON.stringify(odd)}, which can't be a field.` }]);
+      }
+      // (A removal is of the whole record.)
+      const fieldVersions = kind === "saved" && change.fieldVersions ? withoutOwn(change.fieldVersions) : undefined;
       const hidden = this.hidden(model, ctx);
       const checkRecord = (sent: unknown, missing: string): JsonObject => {
         if (typeof sent !== "object" || sent === null || Array.isArray(sent)) throw new ValidationError([{ message: missing }]);
@@ -540,8 +619,9 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       // A removal's record is only its tombstone: built here, so a client can't slip data in with it.
       const tombstone: JsonObject = { uuid, [VERSION_FIELD]: change.version, [TOMBSTONE_FIELD]: true };
+      const { fieldVersions: _sent, ...rest } = change;
       return {
-        ...change,
+        ...rest,
         record: kind === "saved" ? record : tombstone,
         ...(fieldVersions ? { fieldVersions } : {}),
         ...(baseRecord !== undefined ? { baseRecord } : {})
@@ -567,6 +647,30 @@ class VersionAheadError extends ValidationError {
     super([{ message }]);
     this.name = "VersionAheadError";
   }
+}
+
+/** The last of these for each record they are of. */
+function lastOfEach<T extends Pick<SyncChange, "model" | "uuid">>(list: readonly T[] = []): T[] {
+  return [...new Map(list.map((each) => [recordKey(each), each])).values()];
+}
+
+/** Refusals with what the server has instead, the last one of each record; the others say nothing of it. */
+function withCurrent(
+  refused: readonly SyncRejection[],
+  current: (rejection: SyncRejection) => SyncChange | null | undefined
+): SyncRejection[] {
+  const last = new Set(lastOfEach(refused));
+  return refused.map((rejection) => {
+    const { current: _current, ...rest } = rejection;
+    const has = last.has(rejection) ? current(rejection) : undefined;
+    return has === undefined ? rest : { ...rest, current: has };
+  });
+}
+
+/** Why a change is refused that was found to be, by the policy or the model; anything else thrown is the server's to see to. */
+function refusal(error: unknown): Pick<SyncRejection, "code" | "message"> {
+  if (!(error instanceof ValidationError || error instanceof PolicyError)) throw error;
+  return { code: error.code, message: error.message };
 }
 
 function positive(name: string, value: number): number | undefined {

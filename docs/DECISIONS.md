@@ -146,10 +146,12 @@ one persist is refused on every engine, the reference included.
   reveal the value), and so is writing one; a save without the field keeps its stored value.
   Top-level fields only.
 - **Sync uses the same policy, checked against the stored record.** A push is judged by the record it
-  replaces, so a client can't take over a record by its uuid. The server stamps pushed records with
-  their change's uuid and version. Versions are client-chosen HLC timestamps, but the server refuses a
-  malformed one, or one more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, with
-  `VERSION_AHEAD`, since last-write-wins would let it outrank every later write.
+  replaces, so a client can't take over a record by its uuid. The target asks for that verdict itself,
+  between reading the record and storing the change: a push under way can't undo what another has just
+  stored. The server stamps pushed records with their change's uuid and version. Versions are
+  client-chosen HLC timestamps, but the server refuses a malformed one, or one more than
+  `maxClockSkewMs` (default 5 minutes) ahead of its clock, with `VERSION_AHEAD`, since last-write-wins
+  would let it outrank every later write.
 - **The adapters take options only.** `models` is required (or an explicit `null`), so a server never
   serves or accepts models it didn't mean to by omission.
 

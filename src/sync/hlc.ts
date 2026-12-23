@@ -91,8 +91,10 @@ function format(physical: number, counter: number, nodeId: string): string {
 }
 
 function parse(timestamp: string): { physical: number; counter: number } {
-  const [physical, counter] = timestamp.split(":");
-  return { physical: Number(physical), counter: Number(counter) };
+  const [physical, counter] = timestamp.split(":").map(Number) as [number, number];
+  // A counter of more digits is another replica's: up to 3.0.0-rc.9 one could widen, and anybody can send one of twenty
+  // digits. The next millisecond is past it already; carried over into the time, it would lead centuries ahead.
+  return counter >= 10 ** COUNTER_WIDTH ? { physical: physical + 1, counter: 0 } : { physical, counter };
 }
 
 function pad(value: number, width: number): string {
@@ -105,9 +107,10 @@ function pad(value: number, width: number): string {
  */
 export function hlcPhysicalTime(timestamp: unknown): number | null {
   // The node id after the second colon is the replica's own choice (it may hold colons, or be empty), and
-  // 3.0.0-rc.9 and before let the counter widen past six digits after a long burst within one millisecond.
-  if (typeof timestamp !== "string" || !/^\d{15}:\d{6,}:/.test(timestamp)) return null;
-  const physical = Number(timestamp.slice(0, PHYSICAL_WIDTH));
+  // 3.0.0-rc.9 and before let the counter widen past six digits after a long burst within one millisecond. What such
+  // a one carries over to counts as time: a clock that makes its next timestamp from this one goes there.
+  const [, time, counter] = (typeof timestamp === "string" && /^(\d{15}):(\d{6,}):/.exec(timestamp)) || [];
+  const physical = Number(time) + Math.floor(Number(counter) / 10 ** COUNTER_WIDTH);
   return Number.isSafeInteger(physical) ? physical : null;
 }
 
@@ -126,6 +129,12 @@ export function hlcPast(version: string, nodeId: string): string | null {
   const { physical, counter } = parse(version);
   return Number.isFinite(physical) && Number.isFinite(counter) ? format(physical, counter + 1, nodeId) : null;
 }
+
+/**
+ * A version just past `version` and before any its device makes after that: for what a server stores in place of that
+ * device's change, which an edit made since goes over all the same.
+ */
+export const hlcInPlace = (version: string, nodeId: string): string => `${version}~${nodeId}`;
 
 /** When a timestamp was made (ms), a creation's (`HybridLogicalClock.created`) too; `null` where it doesn't say. */
 export function hlcMadeAt(timestamp: string): number | null {

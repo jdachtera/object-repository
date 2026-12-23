@@ -5,7 +5,7 @@
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
-import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
+import { BackendSyncTarget, type SyncMerge } from "../sync/BackendSyncTarget.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
 import { SyncTargetAdapter } from "./SyncTargetAdapter.js";
@@ -16,7 +16,7 @@ import { text, integer } from "../properties/factories.js";
 import { all, eq } from "../expressions/index.js";
 import type { Context, JsonObject } from "../core/types.js";
 import type { QueryPlan } from "../core/QueryPlan.js";
-import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
+import type { SyncChange, SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
 import type { WireResponse } from "../core/Transport.js";
 
 const alice: Context = { identity: { id: "alice" } };
@@ -140,6 +140,180 @@ describe("SyncTargetAdapter options form: pushes", () => {
     expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "a4", secret: "new" });
   });
 
+  describe("judges a change by what its record is when it is stored", () => {
+    const admin: Context = { identity: { id: "admin" } };
+    /** Alice's own, unless the office has closed them (`n` 1), which she can't undo; `secret` is the office's. */
+    const own: AccessPolicy = {
+      read: (_model, { identity }) => (identity?.id === "admin" ? null : eq("owner", String(identity?.id))),
+      write: (_model, record, { identity }) => identity?.id === "admin" || (record.owner === identity?.id && record.n !== 1),
+      hide: policy.hide!
+    };
+    const over = (target: SyncTarget): SyncTargetAdapter => new SyncTargetAdapter({ target, models: models(), policy: own });
+    const byField = (each: SyncChange, ...fields: string[]): SyncChange => ({
+      ...each, fieldVersions: Object.fromEntries(fields.map((field) => [field, each.version]))
+    });
+    const based = (each: SyncChange): SyncChange => ({ ...each, base: hlc("v1") });
+    const [asIs, officeSets, aliceSets] = [
+      (each: SyncChange) => each,
+      (each: SyncChange) => byField(each, "n", "secret", "owner"),
+      (each: SyncChange) => byField(each, "text", "n")
+    ];
+    /** The store as one process reaches it: before its `at`-th read or write from now, `work` of another goes in between. */
+    const interrupted = (store: InMemoryBackend) => {
+      const how = { at: 0, work: async (): Promise<void> => undefined };
+      const seen = new Proxy(store, {
+        get(backing, name) {
+          const own = Reflect.get(backing, name) as unknown;
+          if (typeof own !== "function") return own;
+          const call = own.bind(backing) as (...args: unknown[]) => unknown;
+          if (!["query", "queryUuids", "window", "persist", "patch", "patchMany", "removeMany"].includes(String(name))) return call;
+          return async (...args: unknown[]) => {
+            if (how.at > 0 && --how.at === 0) await how.work();
+            return call(...args);
+          };
+        }
+      });
+      return { how, seen };
+    };
+
+    const targets: Array<[string, () => SyncTarget]> = [
+      ["InMemorySyncTarget", () => new InMemorySyncTarget()],
+      ["BackendSyncTarget", () => new BackendSyncTarget(new InMemoryBackend())],
+      ["a compare-and-set BackendSyncTarget", () => new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true })]
+    ];
+    it.each(targets)("whichever way what it is came there, on %s", async (_name, make) => {
+      const target = make();
+      const [adapter, office] = [over(target), over(target)];
+      const start = { owner: "alice", text: "a", n: 0, secret: "old" };
+      await push(office, ["n1", "n2", "n3", "n4"].map((uuid) => change(uuid, start, "v1")), admin);
+      const [, , answer] = await Promise.all([
+        push(office, [change("n1", { ...start, secret: "new" }, "v5"), change("n2", { ...start, n: 1 }, "v5")], admin),
+        target.push([change("n3", { ...start, owner: "bob" }, "v5"), change("n4", { ...start, n: 1 }, "v5")], admin),
+        push(adapter, [
+          ...["n1", "n2", "n3"].map((uuid) => change(uuid, { owner: "alice", text: "mine", n: 0 }, "v6")),
+          byField(change("n4", { owner: "alice", text: "mine", n: 0 }, "v6"), "text", "n")
+        ], alice)
+      ]);
+      expect(refusals(answer)).toEqual(["FORBIDDEN", "FORBIDDEN", "FORBIDDEN"]);
+      expect((await target.latest!("Note", "n1", admin))!.record).toMatchObject({ text: "mine", secret: "new" });
+    });
+
+    it.each([
+      ["whole records", asIs, asIs],
+      ["changes field by field", officeSets, aliceSets],
+      ["one of each", asIs, aliceSets],
+      ["the other way round", officeSets, asIs],
+      ["one that names its base", asIs, based],
+      ["both", based, based],
+      ["what the server's own code pushes", asIs, asIs, true]
+    ])("between processes too: %s", async (_name, theirs, hers, ownCode = false) => {
+      let met = 0;
+      for (const often of [false, true]) for (let at = 1; ; at++) {
+        const store = new InMemoryBackend();
+        const { how, seen } = interrupted(store);
+        const merge: SyncMerge = ({ theirs: stored, ours }) => ({ ...stored.record, ...ours.record });
+        const options = { compareAndSet: true, merge };
+        const other = new BackendSyncTarget(store, options);
+        const [here, there] = [over(new BackendSyncTarget(seen, options)), over(other)];
+        const start = { owner: "alice", text: "a", n: 0, secret: "old" };
+        // (With one changed field by field that is older, and that the log has twice.)
+        const older = byField(change("n1", { ...start, text: "older" }, "v0"), "text");
+        await push(there, [change("n1", start, "v1"), change("n2", start, "v1"), ...(often ? [older, older] : [])], admin);
+        await push(here, [change("warm", start, "v1")], admin);
+        let answer: string[] | null = null;
+        how.at = at;
+        how.work = async () => {
+          const changes = [
+            theirs(change("n1", { ...start, n: 1 }, "v5")),
+            theirs(change("n2", { ...start, secret: "new" }, "v5")),
+            change("n3", { owner: "bob", n: 0 }, "v5")
+          ];
+          if (!ownCode) answer = refusals(await push(there, changes, admin));
+          else answer = ((await other.push(changes, admin, { judge: (each) => each })).rejected ?? []).map(({ code }) => code);
+        };
+        const own = { owner: "alice", text: "mine", n: 0 };
+        const pushed = [hers(change("n1", own, "v6")), hers(change("n2", own, "v6")), change("n3", { owner: "alice", n: 0 }, "v6")];
+        const refused = refusals(await push(here, pushed, alice));
+        if (!answer) break; // it was done by then
+        // Judged by what the office made of the records, or stored before that: which then has the later word … or none.
+        const { changes } = await new RemoteSyncTarget(new InProcessTransport(there)).pull(null, admin);
+        const last = (uuid: string) => changes.filter((each) => each.uuid === uuid).at(-1)!.record;
+        if (refused.length) {
+          met++;
+          expect([refused, answer], `${at}`).toEqual([["FORBIDDEN", "FORBIDDEN"], []]);
+          expect([last("n1"), last("n2"), last("n3")]).toMatchObject([{ n: 1 }, { text: "mine", secret: "new" }, { owner: "bob" }]);
+        } else expect(last("n3"), `${at}`).toMatchObject({ owner: "alice" });
+      }
+      expect(met).toBeGreaterThan(6);
+    });
+
+    it("also what the target's merge makes of it with what it missed", async () => {
+      const rule: AccessPolicy = { write: (_model, { text, n }) => !(text === "published" && n === 0) };
+      const target = new BackendSyncTarget(new InMemoryBackend(), {
+        compareAndSet: true,
+        merge: ({ base, ours, theirs }) => {
+          const changed = Object.entries(ours.record!).filter(([name, value]) => value !== base![name]);
+          return { ...theirs.record, ...Object.fromEntries(changed) };
+        },
+        stamp: ({ record }) => ({ ...record, secret: "stamped" })
+      });
+      const adapter = new SyncTargetAdapter({ target, models: models(), policy: rule });
+      await push(adapter, [{ ...change("n1", { owner: "alice", text: "draft", n: 7 }, "v1"), base: null }], alice);
+      await push(adapter, [{ ...change("n1", { owner: "alice", text: "published", n: 7 }, "v2"), base: hlc("v1") }], alice);
+      const missed = await push(adapter, [{ ...change("n1", { owner: "alice", text: "draft", n: 0 }, "v3"), base: hlc("v1") }], bob);
+      expect(refusals(missed)).toEqual(["FORBIDDEN"]);
+      expect((await target.latest("Note", "n1", admin))!.record).toMatchObject({ text: "published", n: 7, secret: "stamped" });
+      const fits = await push(adapter, [{ ...change("n1", { owner: "bob", text: "draft", n: 7 }, "v3"), base: hlc("v1") }], bob);
+      expect(refusals(fits)).toEqual([]);
+      expect((await target.latest("Note", "n1", admin))!.record).toMatchObject({ owner: "bob", text: "published", n: 7 });
+    });
+
+    it("and stores nothing of a push while judging which a rule fails", async () => {
+      const failing: AccessPolicy = {
+        write: (_model, { text }) => {
+          if (text === "fails") throw new Error("no connection");
+          return true;
+        }
+      };
+      for (const [, make] of targets) {
+        const target = make();
+        const adapter = new SyncTargetAdapter({ target, models: models(), policy: failing });
+        await push(adapter, [change("n1", { owner: "alice", text: "a" }, "v1")], alice);
+        const changes = [change("n1", { owner: "alice", text: "b" }, "v2"), change("n2", { owner: "alice", text: "fails" }, "v2")];
+        expect(await push(adapter, changes, alice)).toMatchObject({ ok: false, error: { code: "SYNC_ERROR" } });
+        expect([(await target.latest!("Note", "n1", alice))!.record!.text, await target.latest!("Note", "n2", alice)]).toEqual(["a", null]);
+        await push(adapter, [change("n1", { owner: "alice", text: "c" }, "v3")], alice);
+        expect((await target.pull(null, alice)).changes.map(({ record }) => record!.text)).toContain("c");
+      }
+    });
+
+    it("by itself, where the target doesn't ask: one of the application's, or a built-in one with a push of its own", async () => {
+      class Audited extends BackendSyncTarget {
+        override push(changes: SyncChange[], ctx: Context) {
+          return super.push(changes, ctx);
+        }
+      }
+      const inner = new InMemorySyncTarget();
+      const wrapped: SyncTarget = {
+        pull: (c, x, o) => inner.pull(c, x, o),
+        push: (c, x) => inner.push(c, x),
+        latest: (m, u, x) => inner.latest(m, u, x)
+      };
+      for (const target of [new Audited(new InMemoryBackend()), wrapped]) {
+        const adapter = over(target);
+        const start = { owner: "alice", text: "a", n: 0, secret: "old" };
+        await push(adapter, [change("n1", start, "v1"), change("n2", { owner: "bob" }, "v1")], admin);
+        const [, answer] = await Promise.all([
+          push(adapter, [change("n1", { ...start, secret: "new" }, "v5")], admin),
+          push(adapter, [change("n1", { owner: "alice", text: "mine", n: 0 }, "v6"), change("n2", { owner: "alice", n: 0 }, "v6")], alice)
+        ]);
+        expect(refusals(answer)).toEqual(["FORBIDDEN"]);
+        expect((await target.latest!("Note", "n1", admin))!.record).toMatchObject({ text: "mine", secret: "new" });
+        expect((await target.latest!("Note", "n2", admin))!.record).toMatchObject({ owner: "bob" });
+      }
+    });
+  });
+
   it("returns conflicts scoped like a pull", async () => {
     const { target, adapter } = serve();
     await target.push([change("a1", { owner: "alice", text: "new", secret: "s" }, "v5")], alice);
@@ -152,6 +326,34 @@ describe("SyncTargetAdapter options form: pushes", () => {
     await push(adapter, [change("a1", { owner: "alice", text: "t" }, "v1")], alice);
     await push(adapter, [{ model: "Note", uuid: "a1", kind: "removed", version: hlc("v2"), record: { owner: "alice", text: "smuggled" } }], alice);
     expect((await target.latest!("Note", "a1", alice))!.record).toEqual({ uuid: "a1", _version: hlc("v2"), _deleted: true });
+  });
+
+  it("answers a push of many changes of one record with that record once", async () => {
+    const text = "x".repeat(50_000);
+    const byField = (each: SyncChange): SyncChange => ({ ...each, fieldVersions: { text: each.version } });
+    for (const make of [() => new InMemorySyncTarget(), () => new BackendSyncTarget(new InMemoryBackend())]) {
+      const { adapter } = serve(make());
+      await push(adapter, [change("a1", { owner: "alice", text }, "v500"), change("b1", { owner: "bob", text }, "v500")], alice);
+      await push(adapter, [change("b1", { owner: "bob", text }, "v500")], bob);
+      const many = (uuid: string, record: JsonObject, from = 0) =>
+        Array.from({ length: 100 }, (_, i) => change(uuid, record, `v${from + i}`));
+      for (const [changes, code] of [
+        [many("a1", { owner: "alice", text: "older" }), undefined], // each beaten by what is there
+        [many("a1", { owner: "bob", text: "no longer hers" }, 600), "FORBIDDEN"],
+        [many("a1", { owner: "alice", secret: "hers to set?" }, 600), "FORBIDDEN"],
+        [many("a1", { owner: "bob" }, 600).map(byField), "FORBIDDEN"],
+        [many("a1", { owner: "alice", n: "seven" }, 600), "VALIDATION_FAILED"]
+      ] as Array<[SyncChange[], string | undefined]>) {
+        const answer = await push(adapter, changes, alice);
+        expect(new Set(refusals(answer))).toEqual(new Set(code ? [code] : []));
+        expect(refusals(answer)).toHaveLength(code ? 100 : 0);
+        expect(JSON.stringify(answer).length).toBeLessThan(100_000);
+        const { conflicts, rejected } = (answer as { result: SyncPushResult }).result;
+        expect((rejected?.at(-1)?.current ?? conflicts.at(-1))!.record).toMatchObject({ owner: "alice", text });
+      }
+      const others = (await push(adapter, many("b1", { owner: "alice" }, 600), alice)) as { result: SyncPushResult };
+      expect(others.result.rejected!.at(-1)).toMatchObject({ code: "FORBIDDEN", current: null });
+    }
   });
 
   it("caps a push", async () => {

@@ -21,6 +21,13 @@ export interface SyncTarget<_T = JsonObject> {
   push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions): Promise<SyncPushResult>;
 
   /**
+   * Whether `push` asks `SyncPushOptions.judge` about each change. Without it a `SyncTargetAdapter` with an access policy
+   * judges a push by itself, before it hands it on, and the pushes that go through that adapter one after the other: what
+   * reaches the target another way in between is missed.
+   */
+  readonly judges?: boolean;
+
+  /**
    * Whether a push under this context is all or nothing. Optional; without it, it isn't. Asked by a `SyncTargetAdapter`,
    * which then passes on a push as a whole or not at all, and by a `SyncBackend` with no wire in between.
    */
@@ -103,7 +110,37 @@ export interface SyncPushOptions {
    * everything at once. One that doesn't know it (3.0.0-rc.9 and before) takes the part as a push of its own.
    */
   part?: boolean;
+  /**
+   * Asked about each change before it is stored, by a target that `judges`. An option of this process: it doesn't go
+   * over a wire.
+   */
+  judge?: SyncJudge;
 }
+
+/** What is logged of one record. Its answers are of the moment: what is to be kept has to be copied. */
+export interface SyncLogged {
+  /** What its saves come to, merged as a field-level replica merges them: what it is, or was before it was removed. */
+  readonly saved: SyncChange | null;
+  /** Its latest removal. */
+  readonly removed: SyncChange | null;
+  /** The one of the two it stands at; `null` where nothing is logged of it. */
+  readonly standing: SyncChange | null;
+  /** The record its saves come to with this one more. */
+  made(change: SyncChange): JsonObject | undefined;
+}
+
+/**
+ * Says what may become of a pushed change, given what the log has of its record: the target reads that where nothing else
+ * can be stored before this change is, and takes the changes of the push before it into it. Answers the change to
+ * store, why it is refused, or `null` where it comes to nothing: the client is then answered what stands, as for a
+ * change that is beaten. `merged`: this is what the target's `merge` made of a change that was judged before.
+ * A refusal comes back without what the record stands at (`SyncRejection.current`): whoever judges looks it up.
+ */
+export type SyncJudge = (
+  change: SyncChange,
+  logged: SyncLogged,
+  merged?: boolean
+) => SyncChange | Pick<SyncRejection, "code" | "message"> | null;
 
 /** Opaque, target-defined checkpoint (a server seq, an HLC timestamp, a token, ...). */
 export type SyncCursor = string;
@@ -195,7 +232,7 @@ export interface SyncRejection {
   /**
    * The server's current change for the record, as the client may see it, or `null` where it has none
    * the client may see. Absent when the server couldn't look (a target without `latest()`): the client
-   * then keeps its copy.
+   * then keeps its copy. Of several refusals of one record in an answer, the last has it.
    */
   current?: SyncChange | null;
 }
