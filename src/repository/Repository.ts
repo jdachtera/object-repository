@@ -1183,7 +1183,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * event has normally done it already: it moved the baseline (see the change-feed handler). A feed that
    * reports later than the write resolves (a remote store's) hasn't, and the instance would keep the old
    * values: those are read back from the store and merged the same way. An instance with no baseline to
-   * merge from is dropped from the identity map, so the next read loads it afresh.
+   * merge from is dropped from the identity map, so the next read loads it afresh: not one whose save waits, which the
+   * store needn't hold yet.
    */
   private async catchUp(seen: Map<Uuid, JsonObject | undefined>): Promise<void> {
     const behind = [...seen].filter(([uuid, was]) => this.cache.getInstance(uuid) && this.cache.getBaseline(uuid) === was).map(([uuid]) => uuid);
@@ -1197,7 +1198,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (!instance || was !== seen.get(uuid)) continue;
       const row = rows.get(uuid);
       if (!row || !was) {
-        this.cache.deleteInstance(uuid);
+        if (!this.hasQueuedWrite(uuid)) this.cache.deleteInstance(uuid);
         continue;
       }
       this.adoptCommitted(instance, was, row);
@@ -3602,10 +3603,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private async patchInTransaction(where: ExpressionNode, ops: Record<string, PatchOp>): Promise<JsonObject[]> {
     const rows = await this.rowsInTransaction({ model: this.modelName, where, order: [], paging: { start: 0 } });
-    for (const row of rows) this.patchRow(row, ops);
     const target = this.writeTarget();
     const dirty = dirtyHint(this.patchedFields(ops));
-    for (const row of rows) {
+    const before = rows.map(copyStored);
+    for (const row of rows) this.patchRow(row, ops);
+    for (const [i, row] of rows.entries()) {
       const uuid = String(row.uuid);
       const was = this.keepBaseline(uuid, target.pending);
       // Dropped from the identity map if the transaction rolls back.
@@ -3613,10 +3615,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.atOnce(() => target.backend.save(this.modelName, row, this.ctx, dirty));
       // The record's one instance takes the patched values, keeping edits made here and not yet saved.
       const instance = this.cache.getInstance(uuid) as Record_ | undefined;
-      if (instance && was) {
-        this.adoptCommitted(instance, was, row);
-        this.cache.setBaseline(uuid, row);
-      } else if (instance) this.cache.deleteInstance(uuid);
+      if (!instance) continue;
+      // (By way of what the transaction held before: of a field saved in it, the baseline would say that it is such an edit.)
+      if (was) this.adoptCommitted(instance, was, before[i]!);
+      this.adoptCommitted(instance, before[i]!, row);
+      this.cache.setBaseline(uuid, row);
     }
     this.cache.invalidateResults();
     return rows;

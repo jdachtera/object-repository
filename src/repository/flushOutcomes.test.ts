@@ -379,6 +379,23 @@ describe("inside a transaction", () => {
     return { out, stored: await stored() };
   }, 120_000, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
 
+  onEveryEngine(engines, "a patch() finds what each of the repositories has saved of the record in it", async (backend) => {
+    const { orm, items } = await open(backend);
+    const outer = (await items.get("1"))!;
+    const after = await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      const own = (await mine.get("1"))!;
+      outer.n = 5;
+      await items.save(outer).persist();
+      own.key = "new";
+      await mine.save(own).persist(); // knows nothing of the other field
+      return (await mine.patch("1", { n: inc(1) }, { returning: true }))!.after;
+    });
+    const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect([after.key, after.n, row!.key, row!.n]).toEqual(["new", 6, "new", 6]);
+    return null;
+  });
+
   onEveryEngine(engines, "a removal refused by a relation takes nothing with it that was persisted before", async (backend) => {
     const { orm, items, parts, save, stored } = await open(backend);
     const item = (await items.get("1"))!;
