@@ -515,15 +515,20 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     // along with its writes may be of a record it can't read.
     const own = new Set(pending.filter((change) => change.ctx === ctx).map(keyOfWrite));
     const seen = (kind: ChangeEvent["kind"]) => (change: PersistedChange): PersistedChange[] => {
-      if (!own.has(keyOfWrite(change)) && !this.mayHear({ kind, model: change.model, uuid: String(change.record.uuid), record: change.record }, ctx)) return [];
-      const hidden = this.hidden(change.model, ctx);
-      return [hidden ? { ...change, record: this.strip(change.record, hidden) } : change];
+      const { model, record } = change;
+      if (!own.has(keyOfWrite(change)) && !this.mayHear({ kind, model, uuid: String(record.uuid), record }, ctx)) return [];
+      const hidden = this.hidden(model, ctx);
+      return [hidden ? { ...change, record: this.strip(record, hidden) } : change];
     };
     return { saved: result.saved.flatMap(seen("saved")), removed: result.removed.flatMap(seen("removed")) };
   }
 
   /** Queue these writes, authorized against the `stored` rows, on the store. */
-  private forward(pending: readonly PendingWrite[], stored: Map<string, JsonObject>, removals: Map<string, { ctx: Context; row?: JsonObject }>): void {
+  private forward(
+    pending: readonly PendingWrite[],
+    stored: Map<string, JsonObject>,
+    removals: Map<string, { ctx: Context; row?: JsonObject }>
+  ): void {
     for (const change of pending) {
       if (change.kind === "save") {
         const record = this.keepHidden(change, stored);

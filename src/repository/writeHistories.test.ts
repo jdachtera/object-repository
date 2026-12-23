@@ -84,7 +84,8 @@ interface Op {
 const define = (backend: Backend) => {
   const orm = new RepositoryManager({ backend });
   const properties = { key: text({ unique: true }), tag: text(), n: integer(), price: decimal({ scale: 0 }) };
-  return { orm, items: orm.define({ name: "whi_items", properties }), logs: orm.define({ name: "whi_logs", properties: { line: text() } }) };
+  const logs = orm.define({ name: "whi_logs", properties: { line: text() } });
+  return { orm, items: orm.define({ name: "whi_items", properties }), logs };
 };
 type Manager = ReturnType<typeof define>;
 type Items = Manager["items"];
@@ -128,7 +129,8 @@ const setups: Record<string, (store: Backend, logged: Logged) => Manager[] | Pro
   "a server and its client": async (store) => {
     const server = define(store);
     const policed = new PolicyBackend(store, { write: (model, record) => model !== "whi_items" || !isRefused(record) });
-    const remote = new RemoteBackend(new InProcessTransport(new BackendAdapter({ backend: policed, models: server.orm })), store.capabilities);
+    const adapter = new BackendAdapter({ backend: policed, models: server.orm });
+    const remote = new RemoteBackend(new InProcessTransport(adapter), store.capabilities);
     await remote.handshake(server.orm.fingerprint(), SYSTEM_CONTEXT);
     return [define(remote), server];
   }
@@ -288,12 +290,14 @@ async function history(store: Backend, setup: string, seed: number, callers: num
   const managerOf = (i: number) => managers[i % managers.length]!;
   await Promise.all(Array.from({ length: callers }, (_, i) => caller("abc"[i]!, managerOf(i))));
   failing.on = false;
-  for (let i = 0; i < 2; i++) for (const { items } of managers) await items.persist().catch(() => {}); // the first may tell of one that went ahead
+  // (Twice: the first may tell of one that went ahead.)
+  for (const { items } of [...managers, ...managers]) await items.persist().catch(() => {});
 
   const { items: others, logs } = define(store);
   for (const [uuid, call] of logged) {
     const isTold = await call.then(() => true, () => false);
-    if (isTold && !(await logs.get(uuid))) return [`seed ${seed}: the hook's ${uuid} isn't there, and it was told that it is`, ...log].join("\n  ");
+    if (!isTold || (await logs.get(uuid))) continue;
+    return [`seed ${seed}: the hook's ${uuid} isn't there, and it was told that it is`, ...log].join("\n  ");
   }
   for (const [uuid, states] of possible) {
     const stored = shown(await others.get(uuid));
