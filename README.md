@@ -488,5 +488,7 @@ pnpm demo:web:verify    # check the web demos in headless Chromium
 ```
 
 `pnpm install` sets up the git hooks in `.githooks/`: a commit runs both type-checks; a push also runs
-the test suite with the coverage gate. The tests that need Postgres, MySQL or Mongo run when
+the test suite with the coverage gate. A clone from before 3.0.0-rc.10 needs one `pnpm install` more: until
+then, checking out somebody else's branch runs whatever hooks that branch brings. Installing or committing
+on a branch runs its code in any case, so read it first. The tests that need Postgres, MySQL or Mongo run when
 `PG_URL` / `MYSQL_URL` / `MONGO_URL` point at a server and skip otherwise. The demos are described in [examples/README.md](examples/README.md).
