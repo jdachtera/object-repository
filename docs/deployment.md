@@ -64,8 +64,16 @@ every client shares (and for WebSocket clients), host the adapter in a Durable O
 session cookie or bearer token, verify it, and return `{ identity }` (with a `scope` for what else your
 rules ask, such as the tenant). **Without one, every request runs
 as the system context**, which a `PolicyBackend` typically lets do anything. A function that throws
-refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
-resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
+refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, and for a change feed
+over HTTP (`GET /changes`), the context is resolved once, when the connection opens, and holds for as long
+as it stays open: short-lived tokens need a reconnect to refresh.
+
+**When a user loses access** (signed out, removed from a tenant, a role less), a request over HTTP is judged
+anew, but a WebSocket and an open feed go on under the context they were opened with. Close that user's
+connections: the WebSocket, or the response of the `/changes` request. The client reconnects by itself,
+`context` is asked again, and because its answer has changed, the feed starts over instead of being resumed.
+There is no other switch. Rules that look a membership up themselves, rather than read it from the context,
+are asked for each event and need none of this.
 
 On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
 `headers: async () => ({ authorization: `Bearer ${await token()}` })`.
@@ -173,11 +181,15 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.
 - **Clients.** Both transports reopen a dropped change feed with backoff, and resume it: the adapter
-  keeps a dropped subscriber's session (30 s and its last 500 events by default, `feedResume`), so a
-  reconnect within that gets the events it missed — filtered by its own read policy, for the same
-  identity only — and no `onReconnect`. Later, or past those events, the feed starts over and
-  `onReconnect` is where the client refetches. Sessions live in the process: behind a load balancer, a
-  reconnect that lands on another process starts over.
+  keeps a dropped subscriber's session (30 s and its last 500 events or 4 MiB by default, `feedResume`), so
+  a reconnect within that gets the events it missed, filtered by its own read policy, and no `onReconnect`.
+  Later, or past those events, the feed starts over and `onReconnect` is where the client refetches. Sessions
+  live in the process: behind a load balancer, a reconnect that lands on another process starts over.
+  It resumes only in an equal context: the same identity, the same scope and whatever else you put into it
+  (but `requestId`), by value. A context that differs with every request (a token's `iat` or `exp`), or holds
+  what has no value to compare (a `Set`, a function, an instance of a class), is safe but never resumes; put
+  only what your rules ask into it. The number kept is bounded (`maxDropped`, 2,000, and 20 of one identity),
+  the first dropped going first.
 - **Several server processes.** Caches read through to Postgres, MySQL and Mongo by default, so a
   write by one process is seen by the others. Several `BackendSyncTarget` processes can share one
   store ([sync.md](sync.md)); each tells only its own subscribers of a push, so notify the others

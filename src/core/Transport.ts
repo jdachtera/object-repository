@@ -99,8 +99,17 @@ export interface TransportAdapter {
    * and, after a dropped connection, passes the last one it delivered as `resume`. The subscription it
    * returns tells, as `resumed`, whether it took up from there (the events after `resume` are delivered
    * first) or starts over — when the client has to refetch, as after any reconnect.
+   *
+   * A transport calls the subscription when the connection is lost, and `end`, where there is one, when the
+   * subscriber won't come back for it: another one takes its place, or it is refused. One that has no way to
+   * resume passes `false` as `resume`, and nothing is kept for it. `session` is what the ids of the
+   * subscription's events begin with (`<session>.<number>`): a client that asks to resume the one it has, has it.
    */
-  subscribe?(onEvent: (event: unknown, id?: string) => void, ctx: Context, resume?: string): WireUnsubscribe & { resumed?: boolean };
+  subscribe?(
+    onEvent: (event: unknown, id?: string) => void,
+    ctx: Context,
+    resume?: string | false
+  ): WireUnsubscribe & { resumed?: boolean; session?: string; end?: () => void };
   /**
    * Judge a change-feed subscriber's schema advertisement as a request would be judged: the refusal
    * to send it, or `null` to admit it. A feed carries the same records a query returns, so a client
