@@ -178,7 +178,8 @@ describe("WebSocketTransport", () => {
         this.emit("close");
       }
     }
-    const transport = new WebSocketTransport("ws://x", { WebSocket: Socket as unknown as never, reconnect: { initialDelayMs: 100, maxDelayMs: 1_000 } });
+    const reconnect = { initialDelayMs: 100, maxDelayMs: 1_000 };
+    const transport = new WebSocketTransport("ws://x", { WebSocket: Socket as unknown as never, reconnect });
     try {
       transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
       await vi.advanceTimersByTimeAsync(4_000);
@@ -298,14 +299,15 @@ describe("transport review regressions", () => {
       return new Response(events.join(""), { headers: { "content-type": "text/event-stream" } });
     });
     const seen: unknown[] = [];
-    const stop = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } }).subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx);
+    const transport = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx);
     await vi.waitFor(() => expect(asked.length).toBeGreaterThan(1));
     stop();
     expect(seen[0]).toEqual(good);
     expect(asked.slice(0, 2)).toEqual([undefined, "s.3"]);
   });
 
-  it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed for good", async (id) => {
+  it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed", async (id) => {
     let asked = 0;
     const server: Server = createServer((_request, response) => {
       asked++;
@@ -314,7 +316,8 @@ describe("transport review regressions", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const stop = new HttpTransport(url, { reconnect: { initialDelayMs: 5, maxDelayMs: 5 } }).subscribe({ method: "changes", params: {} }, () => {}, ctx);
+    const transport = new HttpTransport(url, { reconnect: { initialDelayMs: 5, maxDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
     try {
       await vi.waitFor(() => expect(asked).toBeGreaterThan(2));
     } finally {

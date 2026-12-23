@@ -267,12 +267,33 @@ describe("Stream transport over Unix socket", () => {
     });
   });
 
+  it("onError hears of an error, whatever the server sends for one", async () => {
+    const unreadable = { code: 1, message: { toString: 1 } };
+    const errors = [undefined, null, 7, {}, { code: "X" }, { message: "no code" }, unreadable, { code: "X", message: "Y" }];
+    const frames = errors.map((error) => JSON.stringify({ type: "error", error }) + "\n");
+    const server = net.createServer((sock) => void sock.write(frames.join("")));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const told: Array<{ code?: unknown; message: unknown }> = [];
+    const socket = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+    const transport = new StreamTransport(socket, { onError: (error) => told.push(error) });
+    try {
+      await vi.waitFor(() => expect(told).toHaveLength(frames.length));
+      for (const { code, message } of told) expect([typeof message, typeof (code ?? "")]).toEqual(["string", "string"]);
+      expect(told.slice(5).map(({ message }) => message)).toEqual(["no code", "Stream protocol error", "Y"]);
+      expect(told.at(-1)).toEqual({ code: "X", message: "Y" });
+    } finally {
+      transport.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("a request fails with what the server said last before it closed the connection", async () => {
     const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     const refuses = { context: () => Promise.reject(new Error("no such user")) };
     await withUnixServer(adapter, async (sockPath) => {
       const transport = new StreamTransport(net.connect(sockPath));
-      await expect(transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx)).rejects.toThrow("Connection could not be authenticated.");
+      const request = transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx);
+      await expect(request).rejects.toThrow("Connection could not be authenticated.");
     }, refuses);
   });
 
