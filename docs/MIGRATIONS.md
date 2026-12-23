@@ -428,8 +428,10 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     written into a field retyped to `json` is stored as raw text. An older build reads
     a wider decimal column, but one of a release before 3.0.0 fails on the digits it doesn't expect. Retype
     after every older build is gone, or add a new field of the new type behind a rename window.
-13. **Renaming an indexed field.** On IndexedDB and Mongo an index stays on the old field path
-    (on SQL it follows the column, SQLite's text index too). Drop the index before the rename and add it on the new name after. What
+13. **Renaming or dropping an indexed field.** On IndexedDB and Mongo an index stays on the old field path
+    (on SQL it follows the column, SQLite's text index too, and a dropped column takes every index over it along, one
+    over several fields included; an index over a relation's stays, and is for a `dropIndex`). Drop the index before
+    the rename and add it on the new name after. What
     a `portable` index kept of the old field stays under the old name: drop it too
     (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`). While the window is open,
     `search(…, { index })` leaves a text index over the renamed field out and reads the records instead.
