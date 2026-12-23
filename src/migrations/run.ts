@@ -902,18 +902,20 @@ function followLayout(options: Running, op: MigrationOp): void {
     // and a column for it would stand empty beside the values the overflow still holds.
     const application = (name: string) => options.declared[op.model]?.fields.find((field) => field.name === name);
     const at = layout.fields.findIndex((field) => field.name === op.to || field.name === op.from);
+    let { fields } = layout;
     if (at >= 0 || application(op.to)) {
       const renamed = { name: op.to, type: op.type };
       // Declared beside it, the old name is another field's by now, unless it is the older half of a window. (Not one
       // an earlier step of the run has added: that is the field itself.)
       const target = layout.fields.find((field) => field.name === op.to);
       const reused = target !== undefined && target.mirroredBy !== op.from ? application(op.from) : undefined;
-      const fields = layout.fields.flatMap((field) => (field.name === op.from ? (reused ?? []) : field.name === op.to ? [] : [field]));
+      fields = layout.fields.flatMap((field) => (field.name === op.from ? (reused ?? []) : field.name === op.to ? [] : [field]));
       fields.splice(at < 0 ? fields.length : Math.min(at, fields.length), 0, renamed);
-      const follows = (index: IndexSpec) => options.columnar && !own.includes(index);
-      const indexes = layout.indexes.map((index) => (follows(index) ? renameInIndex(index, op.from, op.to) : index));
-      options.models[op.model] = { fields: withDerivedFields(fields, indexes), indexes };
     }
+    // Whether or not the application declares the field any more.
+    const follows = (index: IndexSpec) => options.columnar && !own.includes(index) && isOver(index, op.from);
+    const indexes = layout.indexes.map((index) => (follows(index) ? renameInIndex(index, op.from, op.to) : index));
+    options.models[op.model] = { fields: withDerivedFields(fields, indexes), indexes };
   }
 }
 
