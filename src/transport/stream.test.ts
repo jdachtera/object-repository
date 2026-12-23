@@ -225,6 +225,80 @@ describe("Stream transport over Unix socket", () => {
     });
   });
 
+  it("connects to a versioned server though the feed of a repository defined before the handshake is refused first", async () => {
+    const inner = new InMemoryBackend();
+    const adapter = new BackendAdapter({ backend: inner, models: null, schema: { schemaVersion: 2, minSupportedSchemaVersion: 1 } });
+    await withUnixServer(adapter, async (sockPath) => {
+      const told: Array<{ code?: string }> = [];
+      const transport = new StreamTransport(() => net.connect(sockPath), { onError: (error) => told.push(error as { code?: string }) });
+      try {
+        const remote = new RemoteBackend(transport, inner.capabilities);
+        const orm = new RepositoryManager({ backend: remote, schema: { schemaVersion: 1 } });
+        const users = orm.define({ name: "User", properties: { name: text() } });
+        const events: string[] = [];
+        remote.changes((event) => events.push(event.uuid), ctx);
+        await remote.handshake(orm.fingerprint(), ctx, { schemaVersion: 1 });
+        expect(told).toEqual([expect.objectContaining({ code: "SCHEMA_TOO_OLD" })]);
+        expect(await users.all().list()).toEqual([]);
+        // The feed opened again with the handshake delivers.
+        await vi.waitFor(async () => {
+          inner.save("User", { uuid: "a", name: "x" }, ctx);
+          await inner.persist(ctx);
+          expect(events).toContain("a");
+        });
+      } finally {
+        transport.close();
+      }
+    });
+  });
+
+  it("an error frame fails no request the server goes on to answer", async () => {
+    const inner = new InMemoryBackend();
+    // A `hello` this server doesn't wait for is answered with BAD_FRAME, and what follows it is served all the same.
+    await withUnixServer(new BackendAdapter({ backend: inner, models: null }), async (sockPath) => {
+      const told: unknown[] = [];
+      const transport = new StreamTransport(net.connect(sockPath), { hello: { v: 1 }, onError: (error) => told.push(error) });
+      try {
+        expect(await transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx)).toMatchObject({ ok: true });
+        expect(told).toEqual([expect.objectContaining({ code: "BAD_FRAME" })]);
+      } finally {
+        transport.close();
+      }
+    });
+  });
+
+  it("a request fails with what the server said last before it closed the connection", async () => {
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
+    const refuses = { context: () => Promise.reject(new Error("no such user")) };
+    await withUnixServer(adapter, async (sockPath) => {
+      const transport = new StreamTransport(net.connect(sockPath));
+      await expect(transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx)).rejects.toThrow("Connection could not be authenticated.");
+    }, refuses);
+  });
+
+  it("a refused feed is no reason for a connection that closes later", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orm-stream-"));
+    const server = net.createServer((sock) => {
+      let asked = 0;
+      sock.write(JSON.stringify({ type: "error", error: { code: "SCHEMA_TOO_OLD", message: "Upgrade." } }) + "\n");
+      sock.on("data", () => {
+        if (asked++) sock.end();
+        else sock.write(JSON.stringify({ type: "response", id: 0, response: { ok: true } }) + "\n");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(join(dir, "s.sock"), resolve));
+    const transport = new StreamTransport(net.connect(join(dir, "s.sock")));
+    try {
+      const request = () => transport.request({ method: "handshake", params: { fingerprint: "" } }, ctx);
+      expect(await request()).toEqual({ ok: true });
+      await expect(request()).rejects.toThrow("Stream connection closed");
+    } finally {
+      transport.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("discards a partial trailing line at EOF cleanly on both server and client", async () => {
     const inner = new InMemoryBackend();
     let serverSawError = false;

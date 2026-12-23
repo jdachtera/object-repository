@@ -54,6 +54,8 @@ export class StreamTransport implements Transport {
     { resolve: (response: WireResponse) => void; reject: (error: Error) => void }
   >();
   private readonly listeners = new Set<(event: unknown) => void>();
+  /** What an `error` frame said that nothing has followed yet: why the server closes the connection, if it does. */
+  private lastError: string | undefined;
   public serverHello: Record<string, unknown> | null = null;
 
   constructor(
@@ -105,6 +107,7 @@ export class StreamTransport implements Transport {
   }
 
   private wire(stream: DuplexLike): void {
+    this.lastError = undefined;
     if (this.options.hello) {
       stream.write(JSON.stringify({ ...this.options.hello, type: "hello" }) + "\n");
     }
@@ -122,12 +125,12 @@ export class StreamTransport implements Transport {
       onClose: () => {
         if (this.stream === stream) this.stream = null;
         this.connecting = null;
-        this.failAllPending("Stream connection closed");
+        this.failAllPending(this.lastError ?? "Stream connection closed");
         this.options.onClose?.();
       },
       onError: (err) => {
         this.options.onError?.(err);
-        this.failAllPending(err.message || "Stream connection error");
+        this.failAllPending(this.lastError ?? (err.message || "Stream connection error"));
       },
     });
   }
@@ -177,6 +180,7 @@ export class StreamTransport implements Transport {
       return;
     }
     if (!message || typeof message !== "object") return;
+    this.lastError = undefined;
     if (message.type === "response") {
       const entry = this.pending.get(message.id);
       if (entry) {
@@ -189,10 +193,11 @@ export class StreamTransport implements Transport {
       this.serverHello = message;
       this.options.onHello?.(message);
     } else if (message.type === "error") {
+      // It answers no request: the server refuses a feed opened before the handshake, say, and answers the
+      // handshake all the same. Where it is about the connection, the server closes that, and the requests fail with it.
       const text: unknown = message.error?.message;
-      const reason = typeof text === "string" ? text : "Stream protocol error";
-      this.options.onError?.(message.error ?? new Error(reason));
-      this.failAllPending(reason);
+      this.lastError = typeof text === "string" ? text : "Stream protocol error";
+      this.options.onError?.(message.error ?? new Error(this.lastError));
     }
   }
 }
