@@ -6,12 +6,15 @@ import { RepositoryManager } from "./RepositoryManager.js";
 
 it("a manager that is disposed of listens to the backend no longer, with none of its repositories", async () => {
   const backend = new InMemoryBackend();
-  let listeners = 0;
+  const listening = new Set<unknown>();
   const changes = backend.changes.bind(backend);
   backend.changes = (listener, ctx) => {
     const stop = changes(listener, ctx);
-    listeners++;
-    return () => (listeners--, stop());
+    listening.add(stop);
+    return () => {
+      listening.delete(stop);
+      stop();
+    };
   };
   const define = () => {
     const orm = new RepositoryManager({ backend });
@@ -21,10 +24,10 @@ it("a manager that is disposed of listens to the backend no longer, with none of
   const request = define();
   await request.notes.create({ uuid: "n", title: "a" });
   await request.tags.create({ name: "t" });
-  const before = listeners;
+  const before = listening.size;
   request.orm.dispose();
   request.orm.dispose(); // (once more does nothing)
-  expect(listeners).toBe(before / 2);
+  expect(listening.size).toBe(before / 2);
   await request.notes.persist();
   expect((await server.notes.get("n"))!.title).toBe("a");
 });
