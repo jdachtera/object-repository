@@ -28,7 +28,7 @@ function parsed(origin: string): { host: string; name: string; spelled: string }
   try {
     const { protocol, host, hostname } = new URL(origin.trim());
     // All of these are the machine the browser runs on.
-    const name = /^(.*\.)?localhost$|^127(\.\d+){3}$|^\[::1\]$/i.test(hostname) ? "localhost" : hostname.toLowerCase();
+    const name = /^(.*\.)?localhost$|^127(\.\d+){3}$|^0\.0\.0\.0$|^\[::1?\]$/i.test(hostname) ? "localhost" : hostname.toLowerCase();
     return host ? { host, name, spelled: `${protocol}//${host}`.toLowerCase() } : null;
   } catch {
     return null;
