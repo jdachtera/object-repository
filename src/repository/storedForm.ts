@@ -57,7 +57,8 @@ function plainDigits(value: JsonValue): { negative: boolean; whole: string; frac
   const given = isBigintKey(value) ? bigintOfKey(value).toString() : value;
   const text = typeof given === "number" ? plainDecimal(String(given)) : typeof given === "string" ? given.trim() : "";
   const match = /^([+-])?(\d+)(?:\.(\d+))?$/.exec(text);
-  return match && { negative: match[1] === "-", whole: match[2]!, fraction: match[3] ?? "" };
+  // Forty digits are past every range already, as a million are, which take half a second to read.
+  return match && { negative: match[1] === "-", whole: match[2]!.replace(/^0+(?=\d)/, "").slice(0, 40), fraction: match[3] ?? "" };
 }
 
 /** The stored keys of one field, in their order: comparing two by code point compares the numbers. */
