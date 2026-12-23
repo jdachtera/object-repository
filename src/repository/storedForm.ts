@@ -281,13 +281,16 @@ export function foldNoValue(node: ExpressionNode): ExpressionNode | null {
       const predicate = foldNoValuesIn(node.predicate);
       return predicate === node.predicate ? null : { ...node, predicate };
     }
+    case "expr":
+      if (![node.left, node.right].some((side) => side.type === "lit" && isNoValue(side.value))) return null;
+      return node.comparator === "!=" ? { type: "all" } : { type: "or", expressions: [] };
     default:
       return null;
   }
 }
 
-/** `foldNoValue` for each comparison of an element's predicate, which no other pass goes into. */
-function foldNoValuesIn(node: ExpressionNode): ExpressionNode {
+/** `foldNoValue` for each comparison of a filter: of an element's predicate, or an access rule, which no other pass goes into. */
+export function foldNoValuesIn(node: ExpressionNode): ExpressionNode {
   if (node.type === "and" || node.type === "or") {
     const expressions = node.expressions.map(foldNoValuesIn);
     return expressions.some((child, i) => child !== node.expressions[i]) ? { type: node.type, expressions } : node;
