@@ -257,6 +257,11 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   are retried; single writes only time out. The database goes on with such a statement: set a limit there as
   well (`statement_timeout` on Postgres, `max_execution_time` on MySQL), so that nobody's costly filter or sort
   keeps it from the others.
+- **Memory.** A repository keeps each record it has read, so that it is one instance, for as long as the repository
+  lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose
+  `get()` and `list()` read whatever clients ask for, comes to hold all of it. Read for a request with `select()`, which
+  keeps nothing, inside `orm.transaction`, whose repositories end with it, or through a manager made for the request, and
+  then `dispose()` each of its repositories: without, the backend goes on telling them of every write.
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.

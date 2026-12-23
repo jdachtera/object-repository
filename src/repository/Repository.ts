@@ -278,10 +278,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const previous = this.cache.getBaseline(event.uuid);
       const told = event.kind === "removed" ? undefined : event.record;
       const next = told && this.pending.store.told(event.model, event.uuid, told, previous);
+      const isForgotten = this.cache.mayHaveForgotten(event.uuid);
       // Only the cached results this write can change: the record matches their filter before or after
       // it, or is one of their records (which also covers a record whose prior state isn't known here).
       this.cache.invalidateResults((matcher, uuids) => {
-        if (uuids.has(event.uuid) || !matcher) return true;
+        if (uuids.has(event.uuid) || !matcher || isForgotten) return true;
         try {
           return (next != null && matcher.match(next)) || (previous != null && matcher.match(previous));
         } catch {
@@ -310,7 +311,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           const mine = this.serialize(cached);
           if (Object.keys(mine).some((name) => !this.sameStored(name, mine[name], next[name]))) this.cache.deleteInstance(event.uuid);
         }
-        this.cache.setBaseline(event.uuid, next);
+        this.cache.hearBaseline(event.uuid, next);
         // A soft-delete lands as a `saved` with the marker set — evict it from the identity map so the
         // next `get()`/relation load re-queries and the default live filter excludes it.
         if (this.softDelete && next[this.softDelete.field] != null) {
@@ -322,7 +323,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       // always re-runs. This is conservative-correct — a row outside a query's filter both before and
       // after a change cannot alter that query's result set (membership, order, count, or aggregate).
       for (const listener of this.liveListeners) {
-        if (listener.affects(previous, next)) listener.notify();
+        if (isForgotten || listener.affects(previous, next)) listener.notify();
       }
     }, ctx);
   }

@@ -1,4 +1,13 @@
+import { fnv1a } from "../core/hash.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
+import { lengthOf } from "../backends/util/batches.ts";
+
+/** How much a repository keeps of the records it has only heard of (`hearBaseline`), in characters, about. */
+const MOST_HEARD = 2_000_000;
+/** What one of them takes besides its values. */
+const PER_RECORD = 200;
+/** The bits that say which of them have been let go (`mayHaveForgotten`). */
+const FORGOTTEN_BITS = 1 << 20;
 
 /**
  * Whether a cached result can be affected by a write: given the result's filter (its `matcher`, `null`
@@ -36,6 +45,11 @@ export class QueryCache<T> {
   private readonly instances = new Map<Uuid, T>();
   private readonly results = new Map<string, CachedResult<T>>();
   private readonly baseline = new Map<Uuid, JsonObject>();
+  /** The baselines of records that are only heard of, the longest ago first, each with its length; and of all of them. */
+  private readonly heard = new Map<Uuid, number>();
+  private heardLength = 0;
+  /** By a hash of their uuids. */
+  private forgotten: Uint8Array | undefined;
 
   /** Every cached instance, by uuid. */
   instanceEntries(): IterableIterator<[Uuid, T]> {
@@ -47,6 +61,7 @@ export class QueryCache<T> {
   }
   setInstance(uuid: Uuid, instance: T): void {
     this.instances.set(uuid, instance);
+    this.unhear(uuid);
   }
   deleteInstance(uuid: Uuid): void {
     this.instances.delete(uuid);
@@ -98,10 +113,41 @@ export class QueryCache<T> {
    * its own (`ScalarProperty.decode`).
    */
   setBaseline(uuid: Uuid, record: JsonObject): void {
+    this.unhear(uuid);
     this.baseline.set(uuid, { ...record });
+  }
+  /**
+   * `setBaseline` for a record a change event tells of. One that nobody has loaded here is kept only among the last such:
+   * a server's repositories hear of every record its clients write, and would otherwise hold each of them until it ends.
+   */
+  hearBaseline(uuid: Uuid, record: JsonObject): void {
+    const isLoaded = this.instances.has(uuid) || (this.baseline.has(uuid) && !this.heard.has(uuid));
+    this.setBaseline(uuid, record);
+    if (isLoaded) return;
+    const length = lengthOf(record) + PER_RECORD;
+    this.heard.set(uuid, length);
+    this.heardLength += length;
+    for (const oldest of this.heard.keys()) {
+      if (this.heardLength <= MOST_HEARD) break;
+      this.deleteBaseline(oldest);
+      this.forgotten ??= new Uint8Array(FORGOTTEN_BITS / 8);
+      const bit = bitOf(oldest);
+      this.forgotten[bit >> 3]! |= 1 << (bit & 7);
+    }
+  }
+  /** Whether `uuid` may be one that has been heard of, and let go: what it was before a change isn't known then. */
+  mayHaveForgotten(uuid: Uuid): boolean {
+    if (!this.forgotten || this.baseline.has(uuid)) return false;
+    const bit = bitOf(uuid);
+    return (this.forgotten[bit >> 3]! & (1 << (bit & 7))) !== 0;
+  }
+  private unhear(uuid: Uuid): void {
+    this.heardLength -= this.heard.get(uuid) ?? 0;
+    this.heard.delete(uuid);
   }
   /** Have `baseline`, which `getBaseline` returned before, stand again: itself, as failed writes are known by it (`PendingWrites`). */
   putBackBaseline(uuid: Uuid, baseline: JsonObject): void {
+    this.unhear(uuid);
     this.baseline.set(uuid, baseline);
   }
   /** Apply an out-of-band change of the stored shape to every baseline (a migration dropped a field). */
@@ -114,8 +160,13 @@ export class QueryCache<T> {
   }
   clearBaselines(): void {
     this.baseline.clear();
+    this.heard.clear();
+    this.heardLength = 0;
   }
   deleteBaseline(uuid: Uuid): void {
+    this.unhear(uuid);
     this.baseline.delete(uuid);
   }
 }
+
+const bitOf = (uuid: Uuid): number => parseInt(fnv1a(uuid), 16) % FORGOTTEN_BITS;
