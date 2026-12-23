@@ -14,13 +14,13 @@ import type { Backend } from "../core/Backend.js";
 import type { ValueNode } from "../core/QueryPlan.js";
 import type { WireMethod } from "../core/Transport.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
-import { integer, text } from "../properties/factories.js";
+import { float, integer, text } from "../properties/factories.js";
 import { ValidationError } from "../properties/schema.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { onEveryEngine, useEngines } from "../testing/engines.testutil.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { add, bitXor, cmp, coalesce, concat, cond, div, eq, field, fold, lit, lower, md5, mod, mul, neg, replaceAll } from "./index.js";
-import { strLen, substr, switchExpr, toInt, upper, type ValueExpr } from "./index.js";
+import { dateToString, strLen, substr, switchExpr, toInt, upper, year, type ValueExpr } from "./index.js";
 import { textGrowth } from "./textGrowth.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -72,6 +72,20 @@ describe("the text of a statement", () => {
     }
     const inMongo = (levels: number) => JSON.stringify(compileMongoFilter(eq(make(levels), 1).serialize())).length;
     expect(inMongo(12)).toBeLessThan(12 * inMongo(2));
+  });
+
+  it("has no $let in what another binds, for Mongo to go through twice as often with each level", () => {
+    const inBindings = (expr: unknown, within = false): number => {
+      if (typeof expr !== "object" || expr === null) return 0;
+      return Object.entries(expr).reduce((count, [key, value]) => {
+        const { vars, in: body } = key === "$let" ? (value as { vars: unknown; in: unknown }) : { vars: null, in: value };
+        return count + (key === "$let" && within ? 1 : 0) + inBindings(vars, true) + inBindings(body, within);
+      }, 0);
+    };
+    const dated = (levels: number) => nested(levels, (inner) => dateToString(year(inner), "%Y"), n);
+    for (const make of [...Object.values(hostile), dated]) {
+      expect(inBindings(compileMongoFilter(eq(make(8), 1).serialize()))).toBe(0);
+    }
   });
 
   it("is measured while it is put together: hundreds of levels take no time", () => {
@@ -278,4 +292,25 @@ onEveryEngine(engines, "an honest expression of a dozen levels, in a filter, a s
     sorted: (await rows.all().sort(HONEST).sort("uuid").list()).map((row) => row.uuid),
     sum: await rows.all().aggregate((a) => ({ total: a.sum(HONEST), most: a.max(HONEST) }))
   };
+});
+
+onEveryEngine(engines, "functions nested two dozen deep, which take a store no longer than a few do", async (backend) => {
+  const orm = new RepositoryManager({ backend });
+  const rows = orm.define({ name: "esz_deep", properties: { t: text(), n: integer(), f: float() } });
+  await orm.ready();
+  for (const [t, n] of [["AbC", 5], ["x", 7]] as const) rows.queueCreate({ t, n, f: n + 0.5 } as never);
+  await rows.persist();
+  const deep: ValueExpr[] = [
+    nested(24, lower, t),
+    nested(24, lower, field("n")),
+    nested(20, (inner) => mod(field("f"), inner), field("n")),
+    nested(22, (inner) => toInt(inner), field("f"))
+  ];
+  const found: number[] = [];
+  for (const value of deep) {
+    const start = performance.now();
+    found.push(await rows.all().filter(eq(coalesce(value, 5), 5)).count(), await rows.all().filter(eq(coalesce(value, "x"), "x")).count());
+    expect(performance.now() - start).toBeLessThan(3_000);
+  }
+  return found;
 });

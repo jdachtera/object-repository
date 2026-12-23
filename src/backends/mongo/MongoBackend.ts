@@ -194,7 +194,7 @@ export function objectIdIdentity(
     expressions: {
       read: (stored) => ({ $toString: stored }),
       // A computed id (a hex string) as the `ObjectId` a reference field holds; null stays null.
-      write: (id) => ({ $let: { vars: { v: id }, in: { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] } } })
+      write: (id) => bound({ v: id }, { $cond: [{ $eq: [{ $type: "$$v" }, "string"] }, { $toObjectId: "$$v" }, "$$v"] })
     }
   };
 }
@@ -372,7 +372,10 @@ function bigintKeyExpr(stored: string): MongoExpr {
   return {
     $cond: [
       { $in: [{ $type: stored }, ["int", "long", "double", "decimal"]] },
-      { $let: { vars: { d: digits }, in: { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] } } },
+      bound(
+        { d: digits },
+        { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] }
+      ),
       null
     ]
   };
@@ -3395,7 +3398,32 @@ function named(values: readonly MongoExpr[], make: (...names: MongoExpr[]) => Mo
   const made = JSON.stringify(make(...values.map((value, i) => (isShort(value) ? value : `$$n${i}`))));
   const again = values.flatMap((_, i) => (made.split(`"$$n${i}"`).length > 2 ? [i] : []));
   const result = make(...values.map((value, i) => (again.includes(i) ? `$$n${i}` : value)));
-  return again.length ? { $let: { vars: Object.fromEntries(again.map((i) => [`n${i}`, values[i]])), in: result } } : result;
+  return again.length ? bound(Object.fromEntries(again.map((i) => [`n${i}`, values[i]])), result) : result;
+}
+
+/**
+ * `body` with `vars`, none of which names another, bound in it. In a pipeline Mongo's optimizer goes twice through what a
+ * `$let` binds, so that it takes twice as long for each `$let` in what the next one binds, and neither a time limit nor
+ * `killOp` ends it: forty `lower()` in one another, 1.7 KB, held a server for good. A value with a `$let` in it is bound
+ * by a `$map` over it alone, through which it goes once.
+ */
+function bound(vars: Record<string, MongoExpr>, body: MongoExpr): MongoExpr {
+  const [plain, nested]: [string, MongoExpr][][] = [[], []];
+  for (const entry of Object.entries(vars)) (holdsLet(entry[1]) ? nested : plain)!.push(entry);
+  return nested!.reduceRight<MongoExpr>(
+    (inner, [as, value]) => ({ $arrayElemAt: [{ $map: { input: [value], as, in: inner } }, 0] }),
+    plain!.length ? { $let: { vars: Object.fromEntries(plain!), in: body } } : body
+  );
+}
+
+/** By expression, whether there is a `$let` in it: asked of an operand again at each level it is nested in. */
+const lets = new WeakMap<object, boolean>();
+
+function holdsLet(expr: MongoExpr): boolean {
+  if (typeof expr !== "object" || expr === null) return false;
+  let known = lets.get(expr);
+  if (known === undefined) lets.set(expr, (known = "$let" in expr || Object.values(expr).some(holdsLet)));
+  return known;
 }
 
 /**
@@ -3480,19 +3508,14 @@ const BLANKS = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u200
 function numberFrom(value: MongoExpr): MongoExpr {
   const trimmed = { $trim: { input: asText("$$v"), chars: BLANKS } };
   const spelled = { $and: [isKind("$$v", "text"), { $regexMatch: { input: trimmed, regex: NUMERIC_TEXT_SOURCE } }] };
-  return {
-    $let: {
-      vars: { v: value },
-      in: {
-        $switch: {
-          branches: [
-            { case: isKind("$$v", "number"), then: "$$v" },
-            { case: { $eq: ["$$v", true] }, then: 1 },
-            { case: spelled, then: { $convert: { input: trimmed, to: "double", onError: 0 } } }
-          ],
-          default: 0
-        }
-      }
+  return bound({ v: value }, {
+    $switch: {
+      branches: [
+        { case: isKind("$$v", "number"), then: "$$v" },
+        { case: { $eq: ["$$v", true] }, then: 1 },
+        { case: spelled, then: { $convert: { input: trimmed, to: "double", onError: 0 } } }
+      ],
+      default: 0
     }
   };
 }
@@ -3510,21 +3533,19 @@ function textFrom(value: MongoExpr, nested = false): MongoExpr {
     const size = { $size: { $cond: [{ $isArray: "$$v" }, "$$v", []] } };
     return { $reduce: { input: { $range: [0, size] }, initialValue: "", in: { $concat: ["$$value", element] } } };
   };
-  return {
-    $let: {
-      vars: { v: value },
-      in: {
-        $switch: {
-          branches: [
-            { case: isKind("$$v", "text"), then: "$$v" },
-            { case: isKind("$$v", "number"), then: { $cond: [whole, { $toString: { $convert: { input: "$$v", to: "long", onError: 0 } } }, fraction] } },
-            { case: isKind("$$v", "boolean"), then: { $toString: "$$v" } },
-            { case: { $eq: [{ $type: "$$v" }, "object"] }, then: "[object Object]" },
-            ...(nested ? [] : [{ case: { $isArray: "$$v" }, then: join() }])
-          ],
-          default: asText("$$v")
-        }
-      }
+  return bound({ v: value }, {
+    $switch: {
+      branches: [
+        { case: isKind("$$v", "text"), then: "$$v" },
+        {
+          case: isKind("$$v", "number"),
+          then: { $cond: [whole, { $toString: { $convert: { input: "$$v", to: "long", onError: 0 } } }, fraction] }
+        },
+        { case: isKind("$$v", "boolean"), then: { $toString: "$$v" } },
+        { case: { $eq: [{ $type: "$$v" }, "object"] }, then: "[object Object]" },
+        ...(nested ? [] : [{ case: { $isArray: "$$v" }, then: join() }])
+      ],
+      default: asText("$$v")
     }
   };
 }
@@ -3596,7 +3617,7 @@ function doubleText(value: MongoExpr): MongoExpr {
       default: { $replaceAll: { input: "$$written", find: "e-0", replacement: "e-" } }
     }
   };
-  return { $let: { vars: { written: { $toString: size } }, in: { $concat: [{ $cond: [{ $lt: [value, 0] }, "-", ""] }, text] } } };
+  return bound({ written: { $toString: size } }, { $concat: [{ $cond: [{ $lt: [value, 0] }, "-", ""] }, text] });
 }
 
 /** The tokens `dateToString` writes (`formatDate`), as what a date operator gives and the digits it is written with. */
@@ -3631,7 +3652,7 @@ function dateText(format: string, date: MongoExpr, timezone: string | undefined)
   // A letter the reference doesn't know stays as it is; Mongo refuses some, and has a meaning for others.
   const known = pieces.map((piece) => (DATE_TOKENS[piece] || piece === "%%" ? piece : piece.replaceAll("%", "%%"))).join("");
   const native = { $dateToString: { format: textArgument(known), ...at } };
-  return { $let: { vars: { date }, in: { $cond: [writable, native, { $concat: parts }] } } };
+  return bound({ date }, { $cond: [writable, native, { $concat: parts }] });
 }
 
 /** Whether `node` may give the stored key of a bigint() or decimal() field, itself or as one of several values. */
@@ -3736,7 +3757,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
     const date = toMongoDate(unkeyed(operand), kindOf(operand, "text"));
     if (!natives.declared || (node.type === "field" && natives.type(node.path) === "date")) return date;
     const reached = { $and: [{ $gte: ["$$date", new Date(-MAX_DATE)] }, { $lte: ["$$date", new Date(MAX_DATE)] }] };
-    return { $let: { vars: { date }, in: { $cond: [reached, "$$date", null] } } };
+    return bound({ date }, { $cond: [reached, "$$date", null] });
   };
   const values: ValueVisitor<MongoExpr> = {
     field: (path) => {
