@@ -552,7 +552,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - On MySQL, one text longer than `sort_buffer_size` failed every list sorted by its field; on Postgres and MySQL, so did
   arithmetic whose result a double can't hold (inside a transaction on Postgres it still does).
 - On Postgres, a model whose index met a text too long for one didn't work at all. It works without the index, and
-  `onProvisionError` is told.
+  `onProvisionError` is told. Once the text is shortened or removed, the index is built at the next start (at a later
+  one, while a transaction from before that is still open: Postgres indexes what it could still read).
 - On SQLite, grouping by a computed whole number past 2^53 failed for clients.
 - `recurse()` on SQLite and Postgres went round a cycle in the data once for every row of the table.
 - Mongo: of the indexes of a new collection, one was now and then not built until the next write.

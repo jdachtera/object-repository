@@ -66,14 +66,19 @@ describe.skipIf(!live)("a stored text that is too long for Postgres to build", (
       const find = async () => (await after.docs.all().search("fox", { fields: ["body"], index: index.name })).map(({ record }) => record.uuid);
       if (search) expect(await find()).toEqual(["mine"]);
 
-      // Without that record it is built, at the next start or registration.
+      // Without that record it is built, at the next start or registration: the first since no session has a snapshot from
+      // before the removal, another test file's say. Postgres indexes a removed row for as long as one could still read it.
       await after.docs.removeWhere(eq("owner", "mallory"));
-      const last = define([index]);
-      await last.orm.ready();
+      let last = define([index]);
+      for (const end = Date.now() + 30_000; ; last = define([index])) {
+        await last.orm.ready();
+        if (!last.told.length || Date.now() > end) break;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
       expect(last.told).toEqual([]);
       const built = await pool.query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'lsv_docs'");
       expect(built.rows.map((row) => row.indexname as string)).toContain(`lsv_docs_${index.name}`);
-    });
+    }, 60_000);
   }
 
   it("an index is passed over by a role that may run no DO block, and in a transaction of the application's own", async (context) => {
