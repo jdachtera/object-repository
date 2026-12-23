@@ -168,6 +168,10 @@ describe("the texts an expression makes", () => {
         textGrowth(letters.reduce((of, letter, i) => replaceAll(of, letter, letters[(i + 1) % 500]!.repeat(3)), t).serialize())
       ).toBe(Infinity);
       expect(textGrowth(letters.reduce((of, letter) => replaceAll(of, letter, "x".repeat(1_000_000)), t).serialize())).toBe(Infinity);
+      const wide = concat(...Array.from({ length: 15_000 }, (_, i) => field(`f${i}`)));
+      for (const around of [(inner: ValueExpr) => concat(inner, "x"), (inner: ValueExpr) => coalesce(inner, t), lower]) {
+        expect(textGrowth(nested(500, around, wide).serialize())).toBe(1);
+      }
     });
   });
 

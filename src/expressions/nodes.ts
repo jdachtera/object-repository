@@ -101,7 +101,6 @@ export function compareText(a: string, b: string): number {
   return a.length < b.length ? -1 : 1;
 }
 
-/** How many characters `compareText` looks at one by one. */
 /**
  * What JavaScript makes of an array or an object of a record's data where it wants a text or a number ("1,2",
  * "[object Object]"). By itself it asks the object, and throws over one with a "toString" of its own: one record that
@@ -112,6 +111,7 @@ export function primitive<T>(value: T): T | string {
   return typeof value === "object" && value !== null && isPlain(value) ? "[object Object]" : value;
 }
 
+/** How many characters `compareText` looks at one by one. */
 const ALIKE = 64;
 
 /**
@@ -457,9 +457,10 @@ export class And implements Expression {
     return { type: "and", expressions: this.expressions.map((e) => e.serialize()) };
   }
   hash(): string {
-    // Sort child hashes so `and(a, b)` and `and(b, a)` produce the same cache key.
+    // Sort child hashes so `and(a, b)` and `and(b, a)` produce the same cache key. Each is JSON, and stands there as it is: as
+    // a text of its own it would be quoted once more at each level around it, and twice as long.
     const parts = this.expressions.map((e) => e.hash()).sort();
-    return JSON.stringify({ type: "and", expressions: parts });
+    return `{"type":"and","expressions":[${parts.join()}]}`;
   }
   compile<R>(visitor: ExpressionVisitor<R>): R {
     return visitor.and(this.expressions);
@@ -477,7 +478,7 @@ export class Or implements Expression {
   }
   hash(): string {
     const parts = this.expressions.map((e) => e.hash()).sort();
-    return JSON.stringify({ type: "or", expressions: parts });
+    return `{"type":"or","expressions":[${parts.join()}]}`;
   }
   compile<R>(visitor: ExpressionVisitor<R>): R {
     return visitor.or(this.expressions);
@@ -494,7 +495,7 @@ export class Not implements Expression {
     return { type: "not", expression: this.expression.serialize() };
   }
   hash(): string {
-    return JSON.stringify({ type: "not", expression: this.expression.hash() });
+    return `{"type":"not","expression":${this.expression.hash()}}`;
   }
   compile<R>(visitor: ExpressionVisitor<R>): R {
     return visitor.not(this.expression);

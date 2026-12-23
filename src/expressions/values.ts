@@ -353,7 +353,7 @@ export function timezoneName(timezone: string): string | null {
   } catch {
     name = null;
   }
-  if (timezoneNames.size < 1000) timezoneNames.set(timezone, name); // the names come from clients, too
+  keep(timezoneNames, timezone, name);
   return name;
 }
 

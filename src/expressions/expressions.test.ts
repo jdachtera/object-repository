@@ -121,6 +121,11 @@ describe("serialize / parse round-trip (the wire protocol)", () => {
 
   it("hashes and/or order-independently", () => {
     expect(and(eq("a", 1), eq("b", 2)).hash()).toEqual(and(eq("b", 2), eq("a", 1)).hash());
+    // As long as the filter is, however deep: some 2^40 characters when each level quoted what is in it once more.
+    let deep = eq("a", 'say "1"') as Expression;
+    for (let i = 0; i < 40; i++) deep = i % 2 ? and(or(deep, eq("b", i)), eq("c", 2)) : not(deep);
+    expect(JSON.parse(deep.hash())).toMatchObject({ type: "and" });
+    expect(deep.hash().length).toBeLessThan(10_000);
   });
 });
 
