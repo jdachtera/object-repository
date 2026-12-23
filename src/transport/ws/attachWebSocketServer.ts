@@ -2,7 +2,7 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
 import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
-import { FOREIGN_ORIGIN, foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
+import { foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
 import { Connection, endFeed, replaceFeed, type ConnectionLimits, type Feed } from "../connection.ts";
 import { errorFrame, eventFrame, isPing, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
@@ -39,7 +39,8 @@ export interface WebSocketServerOptions extends ConnectionLimits {
    * The other origins whose pages may connect with the user's cookie: a list (`["https://app.example.com"]`), or a
    * function that judges one. A browser sends the cookie whichever page connects, so a connection with a cookie
    * from an origin that is neither the server's own (`Host`, `X-Forwarded-Host`) nor allowed here is closed
-   * (1008), before `context` runs. One without a cookie (a token, a client that is no browser) isn't judged.
+   * (1008), before `context` runs. One without a cookie (a token, a client that is no browser) isn't judged. Without
+   * a `context` every page of another host has to be allowed: whoever gets through is let in for the system itself.
    */
   allowedOrigins?: AllowedOrigins;
 }
@@ -56,7 +57,7 @@ export function attachWebSocketServer(
   options: WebSocketServerOptions = {}
 ): void {
   const contextFor = options.context ?? ((): Context => SYSTEM_CONTEXT);
-  const foreign = foreignUpgrade(options.allowedOrigins);
+  const foreign = foreignUpgrade(options.allowedOrigins, !options.context);
 
   server.on("connection", (socket, request) => {
     // A socket emits `error` for a malformed frame or a broken connection, and an `error` event with no
@@ -72,8 +73,9 @@ export function attachWebSocketServer(
       },
       options
     );
-    if (foreign((name) => request?.headers?.[name]?.toString())) {
-      socket.close(1008, FOREIGN_ORIGIN);
+    const refusal = foreign((name) => request?.headers?.[name]?.toString());
+    if (refusal) {
+      socket.close(1008, refusal);
       return connection.refuse();
     }
     let closed = false;

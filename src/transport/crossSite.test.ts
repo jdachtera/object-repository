@@ -223,11 +223,87 @@ describe("a WebSocket upgrade from a page of another origin", () => {
       });
     });
 
+    it("is refused, and ends nobody's process, where the server's function can't judge what the client calls its origin", async () => {
+      const allowedOrigins = (origin: string) => new URL(origin).hostname.endsWith(".preview.example"); // `null` is no URL
+      await withHost({ allowedOrigins }, async (dial, reached) => {
+        for (const origin of ["null", "not an origin", "https://", "https://evil.example"]) {
+          const answer = await dial({ cookie, origin });
+          expect([origin, answer.admitted, answer.code]).toEqual([origin, false, name.includes("Durable") ? 403 : 1008]);
+        }
+        expect(reached).toEqual([]);
+        expect((await dial({ cookie, origin: "https://pr-7.preview.example" })).admitted).toBe(true);
+      });
+      // Its own origin is a matter of the headers, not of the function.
+      const broken = () => { throw new Error("no list yet"); };
+      await withHost({ allowedOrigins: broken }, async (dial) => {
+        expect((await dial({ cookie, origin: `https://${HOST}` })).admitted).toBe(true);
+        expect((await dial({ cookie, origin: "https://evil.example" })).admitted).toBe(false);
+      });
+    });
+
+    it("is refused where the function answers a promise, which would pass for a yes", async () => {
+      const allowedOrigins = (async () => false) as unknown as (origin: string) => boolean;
+      await withHost({ allowedOrigins }, async (dial, reached) => {
+        expect((await dial({ cookie, origin: "https://evil.example" })).admitted).toBe(false);
+        expect(reached).toEqual([]);
+      });
+    });
+
     it("needs the origins written as origins", async () => {
       for (const no of ["front.example", "*", "null", ""]) {
         const told = `allowedOrigins: ${JSON.stringify(no)} is no origin`;
         await expect(withHost({ allowedOrigins: [no] }, async () => {})).rejects.toThrow(told);
       }
+    });
+  });
+
+  // Such a server takes everybody who reaches it for itself. One on somebody's own machine, or in their office, is
+  // reached by none but them, and by every page they have open: a POST of such a page is refused for its content type.
+  describe("to a server without a `context`", () => {
+    const reach = async (headers: Record<string, string>, allowedOrigins?: AllowedOrigins) => {
+      const { reached, adapter } = noting();
+      const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      attachWebSocketServer(server, adapter, { allowedOrigins });
+      await new Promise<void>((resolve) => server.on("listening", resolve));
+      const socket = new WebSocket(`ws://127.0.0.1:${port(server)}`, { headers });
+      const says = await new Promise<string>((resolve) => {
+        socket.on("error", () => {});
+        socket.on("open", () => socket.send(`{"type":"request","id":1,"op":{"method":"query"}}`));
+        socket.on("message", () => resolve(""));
+        socket.on("close", (code, reason) => resolve(`${code} ${String(reason)}`));
+      });
+      socket.terminate();
+      server.close();
+      expect(reached).toEqual(says ? [] : ["query"]);
+      return says;
+    };
+
+    it("is refused from a page of another host, though it brings nothing of the user's", async () => {
+      for (const origin of ["https://evil.example", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "http://10.0.0.7:3000", "null"]) {
+        for (const host of ["localhost:3000", "127.0.0.1:3000", "intranet"]) {
+          expect([origin, host, await reach({ origin, host })]).toEqual([origin, host, expect.stringMatching(/^1008 .*allowedOrigins/)]);
+        }
+      }
+      expect(await reach({ origin: "http://localhost:5173", host: "db.evil.example" })).toMatch(/^1008/);
+    });
+
+    it("is let in from one of its own host on any port, as in development, from no page at all, and where it is named", async () => {
+      for (const [origin, host] of [
+        ["http://localhost:5173", "localhost:3000"],
+        ["http://localhost:5173", "127.0.0.1:3000"],
+        ["http://127.0.0.1:5173", "[::1]:3000"],
+        ["http://app.localhost:5173", "localhost:3000"],
+        ["http://192.168.1.7:5173", "192.168.1.7:3000"],
+        ["https://demo.example", "demo.example"],
+        ["", "localhost:3000"]
+      ] as const) {
+        expect([origin, host, await reach({ ...(origin && { origin }), host })]).toEqual([origin, host, ""]);
+      }
+      expect(await reach({ origin: "https://demo.example", host: "127.0.0.1:80", "x-forwarded-host": "demo.example" })).toBe("");
+      expect(await reach({ origin: "https://front.example", host: "localhost:3000" }, ["https://front.example"])).toBe("");
+      expect(await reach({ origin: "https://front.example", host: "localhost:3000" }, () => true)).toBe("");
+      // A cookie may be what a check of the application's own goes by: there the port counts, as ever.
+      expect(await reach({ origin: "http://localhost:5173", host: "localhost:3000", cookie })).toMatch(/^1008/);
     });
   });
 

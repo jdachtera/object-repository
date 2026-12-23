@@ -92,6 +92,16 @@ attachWebSocketServer(wss, adapter, { context: authenticate, allowedOrigins: ["h
 ```
 
 A bearer token, or a ticket in the WebSocket's URL, is only sent by a page that has it, and needs none of this.
+A function in place of the list is asked about whatever the client calls its origin, `null` and nonsense included; it
+allows by returning `true`, and one that throws doesn't.
+
+**A server that asks nobody who they are** (no `context`) is safe only where nobody else can reach it: on your own
+machine, in an office. A browser there reaches it for every page it has open. So `attachWebSocketServer` without a
+`context` refuses the pages of every other host (`localhost` on another port, as in development, is no other) unless
+`allowedOrigins` names them, as the content type keeps them from `POST /rpc`. That is no protection from a page whose
+host name its owner points at your machine (DNS rebinding), or from other programs: give it a `context` that asks for a
+token. If your `context` goes by something else that a browser brings for any page, a client certificate or the caller's
+address, compare `Origin` in it yourself.
 
 On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
 `headers: async () => ({ authorization: `Bearer ${await token()}` })`.

@@ -5,7 +5,7 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
-import { FOREIGN_ORIGIN, foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
+import { foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
 import { Connection, endFeed, replaceFeed, type ConnectionLimits, type Feed } from "../connection.ts";
 import { errorFrame, eventFrame, isPing, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
@@ -126,7 +126,8 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       return new Response("Expected a WebSocket upgrade.", { status: 426, headers: { Upgrade: "websocket" } });
     }
     const header = (name: string) => request.headers.get(name) ?? (name === "host" ? new URL(request.url).host : null);
-    if (this.foreign(header)) return new Response(FOREIGN_ORIGIN, { status: 403 });
+    const refusal = this.foreign(header);
+    if (refusal) return new Response(refusal, { status: 403 });
     let ctx: Context;
     try {
       ctx = await (this.options.context ?? ((): Context => SYSTEM_CONTEXT))(request);
