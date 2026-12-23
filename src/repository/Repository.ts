@@ -76,6 +76,9 @@ const CHECKED_ATTEMPTS = 64;
 /** How many values the filter of one of its writes may compare: a server's store may be a D1, which binds 100 in a statement. */
 const CHECKED_VALUES = 80;
 
+/** How many instances that were made under a uuid of their own and not saved yet are remembered (`createInstance`). */
+const MAX_MADE = 10_000;
+
 const COMPUTED_RANGE: Readonly<Record<string, number>> = {
   integer: Number.MAX_SAFE_INTEGER,
   float: Number.MAX_VALUE,
@@ -111,15 +114,14 @@ function refuseUuid(uuid: unknown): void {
 }
 
 /**
- * `source` without what it has from a plain object it was given for a prototype. `Object.assign({}, body)` makes one of a
- * key `__proto__` in a request's JSON, and its fields would be the record's, past whoever has gone through those of `body`.
- * (An instance of a class has a prototype that says of which.)
+ * Whether a record has a plain object for a prototype. `Object.assign(record, body)` makes one of a key `__proto__` in a
+ * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (An instance of a
+ * class has a prototype that says of which.)
  */
-function ownFields(source: Record_): Record_ {
-  const prototype = Object.getPrototypeOf(source) as { constructor?: unknown } | null;
-  if (prototype === null || prototype === Object.prototype) return source;
-  const isClass = Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function";
-  return isClass ? source : { ...source };
+function hasGivenPrototype(record: Record_): boolean {
+  const prototype = Object.getPrototypeOf(record) as { constructor?: unknown } | null;
+  if (prototype === null || prototype === Object.prototype) return false;
+  return !(Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function");
 }
 
 /** Resolves a model name to its repository (the RepositoryManager registry). */
@@ -215,6 +217,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly pending: PendingWrites;
   /** This repository's identity map, as the pending-write tracker keeps it in step. */
   private readonly holder: InstanceHolder;
+  /** The last instances made under a uuid they were given, until one is saved or the store tells of that uuid (`createInstance`). */
+  private readonly made = new Map<Uuid, Record_>();
   /** Each record of this model that was read inside another one (`embeddedInstance`), by its instance: as it was stored there. */
   private readonly embedded = new WeakMap<Record_, JsonObject>();
   /**
@@ -319,10 +323,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const fields = new Set([...Object.keys(write.record), ...Object.keys(next ?? {})]);
         return !next || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], next[name]));
       });
+      const made = this.made.get(event.uuid);
+      this.made.delete(event.uuid);
       if (event.kind === "removed") {
         this.cache.deleteInstance(event.uuid);
         this.cache.deleteBaseline(event.uuid);
       } else if (next) {
+        // Made here, and saved by a transaction's repository: it is the record's instance, as it is when saved here.
+        if (made && !previous && !this.cache.getInstance(event.uuid) && this.isStoredAs(made, next)) this.cache.setInstance(event.uuid, made as InferModel<P>);
         // A write made through another Repository object (a transaction scope, a second manager, sync)
         // moves the baseline below; the cached instance has to move with it, or `get()` serves the old
         // values and the next save of it diffs them as edits against the new baseline — writing them
@@ -476,6 +484,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const same = (x: unknown, y: unknown): boolean =>
       isRecord(x) && isRecord(y) && [...new Set([...Object.keys(x), ...Object.keys(y)])].every((key) => target.sameStored(key, x[key], y[key]));
     return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((item, i) => same(item, b[i])) : same(a, b);
+  }
+
+  /** Whether the store holds for `instance` just what a save of it writes. */
+  private isStoredAs(instance: Record_, stored: JsonObject): boolean {
+    try {
+      const mine = this.serialize(instance);
+      return Object.keys(this.properties).every((name) => this.sameStored(name, mine[name], stored[name]));
+    } catch {
+      return false; // edited since to what can't be stored
+    }
   }
 
   /** Whether `instance` holds something other than the stored record `was` in field `name`: an unsaved edit. */
@@ -703,9 +721,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   createInstance(data: Partial<InferModel<P>> = {}): InferModel<P> {
     const instance = this.buildInstance(data as Record_);
-    // Under a uuid it was given there may be a record, which is what a `get()` is for until this one is saved: it may never
-    // be, and what others read, and save again, would have its values.
-    if (instance.uuid !== (data as Record_).uuid) this.cache.setInstance(instance.uuid as Uuid, instance as InferModel<P>);
+    const uuid = instance.uuid as Uuid;
+    if (uuid !== (data as Record_).uuid) this.cache.setInstance(uuid, instance as InferModel<P>);
+    else {
+      // Under a uuid it was given there may be a record, which is what a `get()` is for until this one is saved: it may never
+      // be, and what others read, and save again, would have its values.
+      this.made.set(uuid, instance);
+      if (this.made.size > MAX_MADE) this.made.delete(this.made.keys().next().value!);
+    }
     return instance as InferModel<P>;
   }
 
@@ -714,7 +737,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * validates each given scalar, fills a default for each absent one, and starts relations empty.
    */
   private buildInstance(source: Record_): Record_ {
-    source = ownFields(source);
+    if (hasGivenPrototype(source)) source = { ...source };
     const uuid =
       typeof source.uuid === "string" && source.uuid.length > 0 ? source.uuid : this.generateId();
     refuseUuid(uuid);
@@ -3479,6 +3502,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   ): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
+    if (hasGivenPrototype(instance)) Object.setPrototypeOf(instance, Object.prototype);
     refuseUuid(instance.uuid);
     visited.add(instance);
 
@@ -3490,6 +3514,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const target = this.writeTarget();
     const known = this.cache.getInstance(uuid);
     if (known !== instance) replaced.push(() => (known ? this.cache.setInstance(uuid, known) : this.cache.deleteInstance(uuid)));
+    this.made.delete(uuid);
     this.cache.setInstance(uuid, instance as InferModel<P>);
     this.maintainInverse(instance, visited, writes, only, replaced);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and

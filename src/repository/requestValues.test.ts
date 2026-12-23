@@ -155,6 +155,23 @@ describe("a record given under somebody else's uuid", () => {
     expect(seen).toEqual(Array(8).fill([Array(3).fill(["ann", "hers"]), ["anns", "ann", "hers, edited"]]).flat());
     return seen;
   });
+
+  onEveryEngine(engines, "is what is read there once a transaction has stored it, and not where it has stored another", async (backend) => {
+    const { orm, notes } = await seeded(backend);
+    const seen: unknown[] = [];
+    for (const [uuid, title] of [["one", "mine"], ["two", "another"]] as const) {
+      const made = notes.createInstance({ uuid, owner: "bob", title: "mine" });
+      await orm.transaction(async (tx) => {
+        const own = tx.repository<typeof notes>("rqv_note");
+        own.save(title === "mine" ? made : own.createInstance({ uuid, owner: "eve", title }));
+        await own.persist();
+      });
+      const got = (await notes.get(uuid))!;
+      seen.push([got === made, got.owner, got.title]);
+    }
+    expect(seen).toEqual([[true, "bob", "mine"], [false, "eve", "another"]]);
+    return seen;
+  });
 });
 
 describe("a record from a request", () => {
@@ -226,6 +243,19 @@ describe("a record from a request", () => {
       }
     }
     expect((await users.create(new Draft())).instance.name).toBe("from a getter");
+  });
+
+  it("assigned to a stored one gives it no field from a key __proto__", async () => {
+    const backend = new InMemoryBackend();
+    const define = () => new RepositoryManager({ backend }).define({ name: "rqv_proto", properties: { name: text(), role: text() } });
+    const users = define();
+    await users.create({ uuid: "a", name: "eve" });
+    const { role: _refused, ...rest } = JSON.parse('{"name":"eve 2","role":"admin","__proto__":{"role":"admin"}}');
+    const eve = Object.assign((await users.get("a"))!, rest);
+    users.save(eve);
+    await users.persist();
+    expect(eve.role ?? null).toBeNull();
+    expect((await define().all().list()).map(({ name, role }) => [name, role ?? null])).toEqual([["eve 2", null]]);
   });
 });
 
