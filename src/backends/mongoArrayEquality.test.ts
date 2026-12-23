@@ -7,10 +7,10 @@
  * Any other comparison is with the array as one value too, which no scalar equals and none is less than, where
  * Mongo would try each element: in a field nobody declared, an `array()` one, and on the way of a dotted path.
  */
-import { describe } from "vitest";
+import { describe, expect, it } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { array, text } from "../properties/factories.js";
-import { any, between, contains, eq, exists, gt, includesText, inList, isNotNull, isNull, lte, neq, not, notInList, startsWith } from "../expressions/builders.js";
+import { array, embedded, text } from "../properties/factories.js";
+import { all, any, between, contains, eq, exists, gt, includesText, inList, isNotNull, isNull, lte, neq, not, notInList, size, startsWith } from "../expressions/builders.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import type { Backend } from "../core/Backend.js";
@@ -134,5 +134,57 @@ describe("a comparison with a stored array", () => {
       out[`not ${name}`] = (await rows.all().filter(not(filter)).listUuids()).sort();
     }
     return out;
+  });
+
+  // Beside those: what holds of a value that isn't there, and an array's own conditions.
+  for (const indexed of [false, true]) {
+    onEveryEngine(engines, `is with the array itself in an embedded() field and on a path in one${indexed ? ", other fields of it indexed" : ""}`, async (backend) => {
+      const orm = new RepositoryManager({ backend });
+      const rows = orm.define({
+        name: "mae_embedded",
+        properties: { x: embedded<JsonValue>() },
+        indexes: indexed ? [{ name: "by_other", fields: ["x.other"] }] : []
+      });
+      await orm.ready();
+      const more: Record<string, JsonValue> = { deep: { k: { l: "a" } }, deepNull: { k: { l: null } }, deepList: { k: [{ l: "a" }, { l: [1, 2] }] }, lists: [{ k: ["a", null] }, { k: null }], list: { k: [null] } };
+      for (const [uuid, x] of Object.entries({ ...STORED, ...more })) {
+        if (typeof x === "object" && x !== null) rows.save(rows.createInstance({ uuid, x }));
+      }
+      rows.save(rows.createInstance({ uuid: "absent" }));
+      await rows.persist();
+      const out: Record<string, Record<string, string[]>> = {};
+      for (const path of ["x", "x.k", "x.k.l"]) {
+        out[path] = await answers(backend, "mae_embedded", {
+          isNull: isNull(path),
+          isNotNull: isNotNull(path),
+          exists: exists(path),
+          "exists not": exists(path, false),
+          size: size(path, 2),
+          any: any(path, eq("value", "a")),
+          "any at all": any(path, all())
+        });
+      }
+      return out;
+    });
+  }
+
+  it("reads the index a test for null is declared for [Mongo]", async (context) => {
+    await engines.exclusive("Mongo", async () => {
+      const backend = await engines.list.find(({ name }) => name === "Mongo")!.open();
+      if (!backend) return context.skip();
+      const orm = new RepositoryManager({ backend });
+      const rows = orm.define({ name: "mae_indexed", properties: { x: embedded<JsonValue>() }, indexes: [{ name: "by_k", fields: ["x.k"] }] });
+      await orm.ready();
+      for (let i = 0; i < 50; i++) rows.save(rows.createInstance({ uuid: `r${i}`, x: { k: i % 10 ? i : null } }));
+      await rows.persist();
+      const store = backend as unknown as {
+        filter(model: string, where: ReturnType<Expression["serialize"]>): object;
+        db: { command(command: object): Promise<{ executionStats: { totalDocsExamined: number; nReturned: number } }> };
+      };
+      for (const [where, found] of [[isNull("x.k"), 5], [isNotNull("x.k"), 45]] as const) {
+        const explain = { find: "mae_indexed", filter: store.filter("mae_indexed", where.serialize()) };
+        expect((await store.db.command({ explain, verbosity: "executionStats" })).executionStats).toMatchObject({ totalDocsExamined: found, nReturned: found });
+      }
+    });
   });
 });

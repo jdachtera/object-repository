@@ -265,7 +265,9 @@ class NativeFields {
     readonly decimals: ReadonlyMap<string, { precision: number; scale: number }> = new Map(),
     private readonly decimal128?: Decimal128Class,
     /** The declared types; left out where the model isn't known (`compileMongoFilter` called alone). */
-    private readonly types?: ReadonlyMap<string, string>
+    private readonly types?: ReadonlyMap<string, string>,
+    /** The paths the declared indexes name. */
+    private readonly indexed: ReadonlySet<string> = NO_FIELDS
   ) {}
   /** Whether a stored value at `path` may be an array, or be inside one: unless its field is declared as a single value. */
   maybeArray(path: string): boolean {
@@ -282,6 +284,13 @@ class NativeFields {
   /** Whether `path` is declared as a field of whole numbers. */
   whole(path: string): boolean {
     return ["integer", "date"].includes(this.types?.get(path) ?? "");
+  }
+  /**
+   * Whether a test for null at `path` can see to arrays: it is, or is in, a declared field, and no index would be read
+   * for it otherwise. With `$type` beside it Mongo reads none.
+   */
+  nullsApartFromArrays(path: string): boolean {
+    return this.array(path) || (!this.indexed.has(path) && this.types?.has(path.split(".")[0]!) === true);
   }
   /** Whether `path` is an `array()` field. */
   array(path: string): boolean {
@@ -765,7 +774,7 @@ export class MongoBackend
   private natives(model: string): NativeFields {
     const types = this.fieldTypes.get(model) ?? new Map<string, string>();
     const decimals = new Map([...types].flatMap(([name, type]) => (decimalSpec(type) ? [[name, decimalSpec(type)!] as const] : [])));
-    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128, types);
+    return new NativeFields(new Set([...types].filter(([, type]) => type === "bigint").map(([name]) => name)), decimals, this.decimal128, types, new Set(this.indexSpecs.get(model)?.flatMap((index) => index.fields.map((field) => field.path))));
   }
 
   registeredIndexes(model: string): IndexSpec[] | undefined {
@@ -2526,9 +2535,19 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   }
   /** `filter` on the value at `property`, unless the path to it leads through an array. */
   private outsideArrays(property: string, filter: MongoFilter): MongoFilter {
-    if (!this.maybeArray(property) || !property.includes(".")) return filter;
+    const above = this.above(property);
+    return above.length ? { $and: [filter, ...above.map((path) => ({ [path]: { $not: { $type: "array" } } }))] } : filter;
+  }
+  /** The paths on the way to `property` that may hold an array: a path doesn't lead through one. */
+  private above(property: string): string[] {
+    if (!this.maybeArray(property)) return [];
     const names = this.prop(property).split(".");
-    return { $and: [filter, ...names.slice(1).map((_, i) => ({ [names.slice(0, i + 1).join(".")]: { $not: { $type: "array" } } }))] };
+    return names.slice(1).map((_, i) => names.slice(0, i + 1).join("."));
+  }
+  /** `filter`, which holds where there is no value at `property`: so does one whose path leads through an array. */
+  private orBelowArrays(property: string, filter: MongoFilter): MongoFilter {
+    const above = this.natives.nullsApartFromArrays(property) ? this.above(property) : [];
+    return above.length ? { $or: [filter, ...above.map((path) => ({ [path]: { $type: "array" } }))] } : filter;
   }
 
   // Map the model's `uuid` to the stored key field, and encode id-typed values (uuid + FK refs).
@@ -2577,13 +2596,13 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
-    if (Object.keys(compiled).length === 0) return { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } };
+    if (Object.keys(compiled).length === 0) return this.outsideArrays(property, { [this.prop(property)]: { $type: "array", $not: { $size: 0 } } });
     // A predicate on the `value` sentinel targets the *scalar element itself*. `$elemMatch` requires an
     // object, so a bare value (`{value: "de"}` → `"de"`) must be wrapped as `{$eq: "de"}` — a raw
     // `{$elemMatch: "de"}` is rejected by Mongo. An operator body (`{$gt: 5}`) is already valid.
     const elementMatch =
       "value" in compiled ? (isOperatorObject(compiled.value) ? compiled.value : { $eq: compiled.value }) : compiled;
-    return { [this.prop(property)]: { $elemMatch: elementMatch } };
+    return this.outsideArrays(property, { [this.prop(property)]: { $elemMatch: elementMatch } });
   }
   // Mongo's `$in: [null]` also matches a missing field, which the reference's null does not: a null
   // member is matched by `$type: "null"` (an explicit null only), as in `compare`.
@@ -2629,21 +2648,23 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     return this.value(property, { $gte: this.val(property, lowerEnd), $lte: this.val(property, upperEnd) });
   }
   exists(property: string, shouldExist: boolean): MongoFilter {
-    return { [this.prop(property)]: { $exists: shouldExist } };
+    const filter = { [this.prop(property)]: { $exists: shouldExist } };
+    return shouldExist ? this.outsideArrays(property, filter) : this.orBelowArrays(property, filter);
   }
   isNull(property: string, negated: boolean): MongoFilter {
     // Mongo `{field: null}` matches a null value OR a missing field (exactly null-or-absent); `$ne: null`
     // matches present-and-not-null (it excludes both null and missing), mirroring the reference. Both take an
-    // array holding a null for one: kept from it on an `array()` field; on an undeclared one, which may be a
-    // to-one relation, the test for an array would keep `$ne: null` from reading an index.
-    if (this.maybeArray(property) && this.natives.array(property)) {
-      const absent = this.value(property, { $eq: null });
+    // array holding a null for one, and look for one in each element of an array on the way: kept from it where
+    // that costs no index (`nullsApartFromArrays`). Elsewhere, on an undeclared field which may be a to-one
+    // relation, say, they are left the form that reads one.
+    if (this.maybeArray(property) && this.natives.nullsApartFromArrays(property)) {
+      const absent = this.orBelowArrays(property, { [this.prop(property)]: { $eq: null, $not: { $type: "array" } } });
       return negated ? { $nor: [absent] } : absent;
     }
     return { [this.prop(property)]: negated ? { $ne: null } : null };
   }
   size(property: string, length: number): MongoFilter {
-    return { [this.prop(property)]: { $size: length } };
+    return this.outsideArrays(property, { [this.prop(property)]: { $size: length } });
   }
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
     if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
