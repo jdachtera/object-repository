@@ -467,6 +467,47 @@ describe("compacting a field-level log", () => {
   });
 });
 
+describe("removals whose version claims a time of its own", () => {
+  const wide = (offset: number, digits: number) => `${String(Date.now() + offset).padStart(15, "0")}:${"9".repeat(digits)}:x`;
+  const removal = (version: string, uuid = "none") => ({
+    model: "Note", uuid, kind: "removed" as const, version, record: { uuid, _version: version, _deleted: true }
+  });
+
+  it("put no record that is made later ahead of the clock, whether the log has them already or they are pushed", async () => {
+    for (const stamp of [wide(-100 * DAY, 16), wide(-100 * DAY, 20), wide(-100 * DAY, 400), `${"0".repeat(15)}:000000:x`]) {
+      const { remote, target, adapter } = serve("plain");
+      const answer = await adapter.handle({ method: "push", params: { changes: [removal(stamp)] } as never }, ctx);
+      if (stamp.includes("9999999")) expect(answer).toMatchObject({ result: { rejected: [{ code: "VERSION_AHEAD" }] } });
+      await target.push([removal(stamp), removal(wide(-100 * DAY, 6), "old")], ctx); // from a server up to 3.0.0-rc.9
+      await target.compact({ keepRemovalsMs: 90 * DAY });
+      expect(await target.latest("Note", "old", ctx)).toBeNull();
+      const a = open(remote, "A", "plain");
+      await a.notes.create({ uuid: "n1", title: "t0" });
+      await a.sync();
+      await a.edit("n1", { title: "t1" });
+      await settle([a]);
+      expect(a.heard).toEqual([]);
+      expect((await target.latest("Note", "n1", ctx))!.record).toMatchObject({ title: "t1" });
+      expect((await target.latest("Note", "n1", ctx))!.version < wide(DAY, 6)).toBe(true);
+    }
+  });
+
+  it("nor does a version of that kind, which the log has of a record, hold up those who edit it", async () => {
+    for (const mode of MODES) {
+      const { remote, target } = serve(mode);
+      const stamp = wide(1_000, 20);
+      const fieldVersions = mode === "field" ? { fieldVersions: { title: stamp } } : {};
+      const record = { uuid: "n1", title: "t0", _version: stamp };
+      await target.push([{ model: "Note", uuid: "n1", kind: "saved", version: stamp, record, ...fieldVersions }], ctx);
+      const [a, b] = [open(remote, "A", mode), open(remote, "B", mode)];
+      await settle([a, b], 1);
+      await a.edit("n1", { title: "t1" });
+      await settle([a, b]);
+      expect([a.heard, await b.rows()]).toEqual([[], [{ uuid: "n1", title: "t1" }]]);
+    }
+  });
+});
+
 describe("numbers after a log's end was forgotten", () => {
   it("aren't given out again to a build without a sequence yet", async () => {
     const store = new SQLiteBackend(new DatabaseSync(":memory:"));

@@ -926,9 +926,7 @@ export class BackendSyncTarget implements SyncTarget {
 
   /** `change` with `record` (a removal's tombstone when `undefined`), under a version past it and `current`. */
   private stamped(change: SyncChange, record: JsonObject | undefined, current: SyncChange): SyncChange {
-    this.clock.update(current.version);
-    this.clock.update(change.version);
-    const version = this.clock.now();
+    const version = this.clock.after(current.version > change.version ? current.version : change.version);
     const removed = change.kind === "removed" && record === change.record;
     const body: JsonObject = removed
       ? { uuid: change.uuid, [VERSION_FIELD]: version, [TOMBSTONE_FIELD]: true }
@@ -1038,8 +1036,10 @@ export class BackendSyncTarget implements SyncTarget {
         return made >= until && made <= now;
       });
       ended = recent >= 0;
-      // One without a time of its own can't be told to be old.
-      const removals = (ended ? page.slice(0, recent) : page).filter((row) => row.kind === "removed" && hlcMadeAt(row.version) !== null);
+      // One without a time of its own can't be told to be old, nor one that says it is still to come: a record made from
+      // now on goes past the versions of all these (`pastForgotten`), so none of them may be ahead.
+      const past = ended ? page.slice(0, recent) : page;
+      const removals = past.filter((row) => row.kind === "removed" && (hlcMadeAt(row.version) ?? until) < until);
       const standing = await this.latestRows(removals.map(toChange));
       for (const removal of removals) {
         if (standing.get(`${removal.srcModel}\u0000${removal.srcUuid}`)?.version !== removal.version) continue; // made again since

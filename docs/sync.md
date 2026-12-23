@@ -303,6 +303,7 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   stamp (`VERSION_AHEAD`) keeps the edit and is pushed again under a new stamp.
 - **Versions are bounded.** The server refuses (`VERSION_AHEAD`) a version that isn't a well-formed HLC
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
-  included. `maxClockSkewMs: null` accepts any version string.
+  included. A counter of more than six digits counts for the time it would carry over to.
+  `maxClockSkewMs: null` accepts any version string.
 - **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
   Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).
