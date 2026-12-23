@@ -122,13 +122,13 @@ function refuseUuid(uuid: unknown): void {
 
 /**
  * Whether a record has a plain object for a prototype. `Object.assign(record, body)` makes one of a key `__proto__` in a
- * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (An instance of a
- * class has a prototype that says of which.)
+ * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (That of a class, or
+ * another one the application has made for its records, has a function in it, its `constructor` or a method: no JSON has.)
  */
 function hasGivenPrototype(record: Record_): boolean {
-  const prototype = Object.getPrototypeOf(record) as { constructor?: unknown } | null;
+  const prototype = Object.getPrototypeOf(record) as object | null;
   if (prototype === null || prototype === Object.prototype) return false;
-  return !(Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function");
+  return !Object.values(Object.getOwnPropertyDescriptors(prototype)).some(({ value, get }) => get || typeof value === "function");
 }
 
 /** A record that is about to be stored has nothing from such a prototype any more. */
