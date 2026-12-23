@@ -3,7 +3,7 @@ import type { Context, JsonObject, Uuid } from "../core/types.ts";
 import { forgetFlush, keptFor, notBegun } from "../backends/util/keptFlush.ts";
 import { isAsStored } from "../backends/util/ontoStored.ts";
 import { Batch } from "./batch.ts";
-import type { RunningCommand } from "./commandScope.ts";
+import { runningCommand, type RunningCommand } from "./commandScope.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 
 /**
@@ -34,8 +34,13 @@ export class Queueing {
 /** The layers with a queue of their own, from which a flush passes the writes on (`keepsQueue`), and the store beneath each. */
 const keepers = new WeakMap<Backend, Backend>();
 const queues = new WeakMap<Backend, StoreQueue>();
+/** Whose a write is (`of`), and with whose manager it was made (`by`): a hook writes with its own for the one it runs for. */
+export interface Writer {
+  of: PendingWrites;
+  by: PendingWrites;
+}
 /** By such a layer, how to part what `takePending` took off its queue: the writes whose `StoreQueue.writer` `isOwn`, and the others. */
-type Split = (queue: PendingQueue, isOwn: (writer: PendingWrites | undefined) => boolean) => [own: PendingQueue, others: PendingQueue];
+type Split = (queue: PendingQueue, isOwn: (writer: Writer | undefined) => boolean) => [own: PendingQueue, others: PendingQueue];
 const splits = new WeakMap<Backend, Split>();
 
 /**
@@ -85,7 +90,7 @@ export class StoreQueue {
   /** See `keepsQueue`: a flush needn't wait for those under way, then. */
   isInOrder = false;
   /** See `by`. */
-  private writing: PendingWrites | undefined;
+  private writing: Writer | undefined;
 
   /** (None: a transaction's own, `holder` is whose queue it is.) */
   constructor(private readonly holder?: Backend) {}
@@ -129,7 +134,8 @@ export class StoreQueue {
    *
    * What the managers of a client's command have queued on a layer that tells is that command's (`PendingWrites.command`): it
    * takes nothing else, and nobody else takes that. Else a command that is refused would take other users' writes down with
-   * it, and what one has saved before it refuses would be stored all the same.
+   * it, and what one has saved before it refuses would be stored all the same. (But for what a hook has written for it with
+   * a manager of its own, and asks for by a `persist()`: that says that it is stored.)
    */
   claim(batch: Batch, backend: Backend, isTold: (writer: PendingWrites) => boolean = () => true): void {
     if (batch.queue !== undefined) backend.restorePending!(batch.queue);
@@ -137,27 +143,44 @@ export class StoreQueue {
     if (batch.queue === undefined) return;
     batch.tracker?.used();
     const command = commandOf(batch.tracker);
-    const split = this.holder && splits.get(this.holder);
-    if (split) {
-      const [own, others] = split(batch.queue, (writer) => !writer || commandOf(writer) === command);
-      batch.queue = own;
-      backend.restorePending!(others);
+    // (Asked for by a hook, that is what it has written for the same command; by the application, all of it.)
+    const { writing } = this;
+    const asking = writing ? writing.of.command : runningCommand();
+    const isAsked = ({ of, by }: Writer) => by === batch.tracker && (of.command === asking || (!asking && !writing));
+    const parted = this.parted(batch.queue, (writer) => !writer || commandOf(writer.of) === command || isAsked(writer));
+    if (parted) {
+      batch.queue = parted.own;
+      backend.restorePending!(parted.others);
     }
     this.setApart(batch, backend);
     batch.isShared = true;
-    this.carry(batch, isTold, (writer) => !split || commandOf(writer) === command);
+    this.carry(batch, isTold, (writer) => !parted || commandOf(writer) === command || parted.isAllOf(writer));
+  }
+
+  /** `queue`, off a layer that tells, in two; `isAllOf`: whether the first, and that alone, has something made with that manager. */
+  private parted(queue: PendingQueue, isOwn: (writer: Writer | undefined) => boolean) {
+    const split = this.holder && splits.get(this.holder);
+    if (!split) return undefined;
+    const [here, there] = [new Set<PendingWrites>(), new Set<PendingWrites>()];
+    const [own, others] = split(queue, (writer) => {
+      const is = isOwn(writer);
+      if (writer) (is ? here : there).add(writer.by);
+      return is;
+    });
+    return { own, others, isAllOf: (by: PendingWrites) => here.has(by) && !there.has(by) };
   }
 
   /** Who queues a write now, for the layer to note with it; `undefined` where it is queued on the backend itself. */
-  get writer(): PendingWrites | undefined {
-    return this.queueing?.batch.tracker ?? this.writing;
+  get writer(): Writer | undefined {
+    const of = this.queueing?.batch.tracker ?? this.writing?.of;
+    return of && { of, by: this.writing?.by ?? of };
   }
 
   /** Run `queue`, which queues a write of `writer`'s. (What a hook writes with another manager as it does is for that one.) */
   by<T>(writer: PendingWrites, queue: () => T): T {
     writer.used();
     const before = this.writing;
-    this.writing ??= writer;
+    this.writing = { of: before?.of ?? writer, by: writer };
     try {
       return queue();
     } finally {
@@ -165,21 +188,22 @@ export class StoreQueue {
     }
   }
 
-  /** `command` has failed, for `reason`: what it has queued and not asked to be stored is dropped, for nobody else is to store it. */
+  /** Drop what `command` has left here (`dropOf`), and what still ran of one that has failed before, and has left for long. */
   dropOf(command: RunningCommand, backend: Backend, reason: unknown): void {
-    const now = (command.failedAt = Date.now());
-    const split = this.holder && splits.get(this.holder);
-    const queue = split && backend.restorePending && backend.takePending?.();
-    if (!split || queue === undefined) return;
+    if (!this.holder || !splits.has(this.holder)) return;
+    const queue = backend.restorePending && backend.takePending?.();
+    if (queue === undefined) return;
+    const now = command.failedAt!;
     const isLeft = (writer?: PendingWrites) => {
       const of = writer?.command;
-      return of?.failedAt !== undefined && (of === command || of.failedAt < now - AFTER_FAILURE);
+      return of?.failedAt !== undefined && (of === command || Math.max(of.failedAt, writer!.lateAt) < now - AFTER_FAILURE);
     };
-    const own = [...this.writers].filter(isLeft);
-    backend.restorePending!(split(queue, isLeft)[1]);
-    for (const writer of own) {
+    const { others, isAllOf } = this.parted(queue, (writer) => isLeft(writer?.of))!;
+    backend.restorePending!(others);
+    for (const writer of this.writers) {
+      if (!isLeft(writer) && !isAllOf(writer)) continue;
       this.writers.delete(writer);
-      writer.handOver(false)?.drop(reason);
+      writer.abandon(reason);
     }
   }
 
@@ -330,7 +354,19 @@ export class StoreQueue {
 /** The command that what `writer` has queued is of. (What one leaves there that has succeeded is the application's.) */
 const commandOf = (writer?: PendingWrites): RunningCommand | undefined => (writer?.command?.isDone ? undefined : writer?.command);
 
-/** For how long what still runs of a failed command may store what it queues (ms): what is left then goes with the next one's. */
+/**
+ * `command` has failed, for `reason`: what it has queued and not asked to be stored is dropped, for nobody else is to store it.
+ * On each policy it has written through, which needn't be the one that clients' requests go through.
+ */
+export function dropOf(command: RunningCommand, reason: unknown): void {
+  command.failedAt = Date.now();
+  for (const [queue, backend] of command.queues) queue.dropOf(command, backend, reason);
+}
+
+/**
+ * For how long what still runs of a failed command may store what it has queued (ms): what is left then goes with the next
+ * one's. (From its last write: a worker that the command has started may run for as long as the server.)
+ */
 const AFTER_FAILURE = 60_000;
 
 /** Store what is queued on `backend`, as a `persist()` does, for one who hasn't queued it: those who have are told of it. */

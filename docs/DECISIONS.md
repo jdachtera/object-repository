@@ -87,7 +87,8 @@ An `upsert()` and a `removeWhere()` read the records only after that, so they fi
 - Not so for a manager made in a client's command (`BackendAdapter`) over a `PolicyBackend`: another user could have a
   command refused by the rules just as this one persists, or have one refuse what it had saved and see it stored all the
   same. What such a manager queues goes with its own `persist()`, or that of another manager of the same command, and is
-  dropped if the command fails before that.
+  dropped if the command fails before that, on whichever policy it is queued: what still runs of the command is told so by its
+  next `persist()`. What a hook over the policy queues for the command goes with it, unless the hook calls `persist()`.
 - What is stored by itself is so on the store beneath as well: a `create()`, a transaction, and a client's request to a
   `BackendAdapter`. What a server's own code has queued, on the same backend or on the store beneath the clients' policy,
   isn't stored with a client's writes, doesn't go down with them and isn't told of in the answer.

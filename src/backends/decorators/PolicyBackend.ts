@@ -35,9 +35,8 @@ import { hiddenNames, mayWrite, readRule } from "../util/ruleAnswers.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { UniqueConstraintError } from "../util/unique.ts";
 import { forgetFlush, isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
-import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
+import { StoreQueue, keepsQueue, passOn as passFlushOn, type Writer } from "../../repository/storeQueue.ts";
 import type { Batch } from "../../repository/batch.ts";
-import type { PendingWrites } from "../../repository/pendingWrites.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -74,7 +73,7 @@ interface PendingWrite {
   /** What a policy above this one has queued to look at the record by (`CheckingBackend`). */
   check?: (stored: JsonObject | undefined) => void;
   /** Who has queued it (`StoreQueue.writer`). */
-  writer?: PendingWrites;
+  writer?: Writer;
 }
 
 /** A record a flush writes to, as it was judged; `undefined` where there is none. */
