@@ -43,7 +43,8 @@ import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
 import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
 import { HybridLogicalClock } from "./hlc.ts";
-import { applyChange, changeOf, isData, isLive, isTombstone, lastWriteWins, received, revives, versionOf, versionsOf } from "./merge.ts";
+import { applyChange, bare, changeOf, isData, isLive, isTombstone, lastWriteWins } from "./merge.ts";
+import { received, revives, versionOf, versionsOf } from "./merge.ts";
 import { answerRefused } from "./refusedPush.ts";
 import { ObjectRepositoryError, RemoteError } from "../core/errors.ts";
 
@@ -111,9 +112,13 @@ interface BaseRow {
   record?: JsonObject | null;
 }
 
-/** Models that belong to this replica alone: the outbox, the bases, and the library's migration bookkeeping. */
+/**
+ * Models that belong to this replica alone: the outbox, the bases, and the library's migration bookkeeping. In any
+ * case: to SQLite, `_OUTBOX` is the same table, and a server may name what it likes.
+ */
 function isLocalOnly(model: string): boolean {
-  return model === OUTBOX_MODEL || model === BASE_MODEL || model === STATE_MODEL || isReservedModel(model);
+  const name = model.toLowerCase();
+  return name === OUTBOX_MODEL || name === BASE_MODEL || name === STATE_MODEL || isReservedModel(name);
 }
 
 /** A record's key, in memory and stored. No NUL in it: SQLite cuts a text there and Postgres refuses it. */
@@ -893,20 +898,21 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // after its removal carries that along, so a merge knows the fields of the one before as gone.
     const prior = live ? versionsOf(live) : stored ? { [TOMBSTONE_FIELD]: versionOf(stored) ?? "" } : {};
     const whole = Object.keys(prior).every((field) => field === TOMBSTONE_FIELD);
+    const [given, here] = [bare(record), bare(live ?? {})];
     const changed = whole
       ? Object.keys(record).filter(isData)
       : write.dirty
         ? write.dirty.filter(isData)
         : [...new Set([...Object.keys(live!), ...Object.keys(record)])].filter(
             // null and absent are one stored state
-            (field) => isData(field) && !write.received?.has(field) && !sameValue(live![field] ?? null, record[field] ?? null)
+            (field) => isData(field) && !write.received?.has(field) && !sameValue(here[field] ?? null, given[field] ?? null)
           );
     const written = withDerivedDirty(this.derived.get(model) ?? [], changed);
     const next = whole ? { ...record } : { ...live! };
     if (!whole) {
       for (const field of written) {
-        if (record[field] === undefined) delete next[field];
-        else next[field] = record[field]!;
+        if (given[field] === undefined) delete next[field];
+        else next[field] = given[field]!;
       }
     }
     const fieldVersions = { ...prior, ...Object.fromEntries(changed.map((field) => [field, version])) };
@@ -1407,6 +1413,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /** Queue the server's change as the local record. */
   private storeTheirs(change: SyncChange, ctx: Context): void {
     const { model, uuid } = change;
+    if (isLocalOnly(model)) return; // what a push is answered with may name another model than was pushed
     if (change.record) {
       const record = received(change);
       const stored = () => {
@@ -1973,7 +1980,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (next === undefined && mixes) next = incoming.record ? received(incoming) : null;
     if (next === undefined) {
       this.foundHere(key, incoming, local);
-      if (this.fieldLevel && incoming.kind === "removed" && isLive(local)) this.bringAlong(local!, entries, ctx);
+      if (this.fieldLevel && incoming.kind === "removed" && isLive(local)) this.bringAlong(bare(local!), entries, ctx);
       if (this.retrying) {
         this.setAside(key, null); // what is here has overtaken it
         // An edit here beats a removal that waited, and with it what the record was before: only the log has that.

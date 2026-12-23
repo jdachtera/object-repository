@@ -18,10 +18,13 @@ export const isData = (name: string): boolean => name !== "uuid" && !RESERVED.ha
 export const versionOf = (record: JsonObject | undefined): string | undefined =>
   typeof record?.[VERSION_FIELD] === "string" ? record[VERSION_FIELD] : undefined;
 
+/** These fields and nothing under any other name: one may be called what every object inherits (`constructor`). */
+export const bare = <T extends object>(fields: T): T => Object.assign(Object.create(null) as T, fields);
+
 /** The field versions a record is stored with; none if it has none. */
 export function versionsOf(record: JsonObject): Record<string, string> {
   const stored = record[FIELD_VERSIONS_FIELD];
-  return stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, string>) : {};
+  return bare(stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, string>) : {});
 }
 
 /** A received change's record as it is stored: under the change's version, and without another store's `__` fields. */
@@ -111,12 +114,13 @@ export function changeOf({ model, uuid }: Pick<SyncChange, "model" | "uuid">, re
  * arrive in. Returns the merged record, or `null` when it is identical to `local` (nothing to apply — avoids a
  * redundant write and re-sync).
  */
-function mergeByField(local: JsonObject, change: SyncChange): JsonObject | null {
-  const incoming = change.record!;
-  const localFv = versionsOf(local);
-  const incomingFv = change.fieldVersions!;
-  const merged: JsonObject = { uuid: local.uuid! };
-  const mergedFv: Record<string, string> = {};
+function mergeByField(before: JsonObject, change: SyncChange): JsonObject | null {
+  const local = bare(before);
+  const incoming = bare(change.record!);
+  const localFv = versionsOf(before);
+  const incomingFv = bare(change.fieldVersions!);
+  const merged = bare<JsonObject>({ uuid: local.uuid! });
+  const mergedFv = bare<Record<string, string>>({});
   // A field neither record holds any more counts by its version: older changes must not bring it back.
   const fields = new Set([local, incoming, localFv, incomingFv].flatMap((side) => Object.keys(side)).filter(isData));
   const localRemoval = localFv[TOMBSTONE_FIELD] ?? "";
@@ -140,7 +144,7 @@ function mergeByField(local: JsonObject, change: SyncChange): JsonObject | null 
     if (winnerV) mergedFv[field] = winnerV;
   }
   if (!changedFromLocal) return null; // local already dominates every field
-  merged[FIELD_VERSIONS_FIELD] = mergedFv;
+  merged[FIELD_VERSIONS_FIELD] = { ...mergedFv };
   merged[VERSION_FIELD] = change.version > localVersion ? change.version : localVersion;
-  return merged;
+  return { ...merged };
 }
