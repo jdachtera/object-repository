@@ -376,6 +376,21 @@ describe("DurableObjectSocketHost", () => {
     expect(bobEvents.map((e) => e.uuid)).toEqual(["2"]);
   });
 
+  it("publishes to the others where the gate throws for one reader, who gets nothing", async () => {
+    const heard: unknown[] = [];
+    const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null, commands, onError: (error, _request, ctx) => heard.push([ctx.identity?.id, String(error)]) });
+    // Written with signed-in users in mind; whoever comes without a name is the first in the room.
+    const context = (request: Request) => (request.url.includes("nobody") ? { identity: null } : identityFromUrl(request));
+    const room = new FakeRoom(adapter, { context, visible: (event, ctx) => event.record?.owner === ctx.identity!.id });
+    const nobody = connect(room, "nobody");
+    const alice = connect(room, "alice");
+    const seen = [listen(nobody), listen(alice)];
+    await Promise.all([opened(nobody), opened(alice)]);
+    room.host.publish([{ model: "Note", uuid: "1", kind: "saved", record: { owner: "alice" } }]);
+    expect(seen.map((events) => events.map((event) => event.uuid))).toEqual([[], ["1"]]);
+    expect(heard).toEqual([[undefined, expect.stringContaining("TypeError")]]);
+  });
+
   it("publishes to everyone without a gate, and skips sockets it did not accept", async () => {
     const room = roomOver(new InMemoryBackend());
     const transport = connect(room, "alice");

@@ -43,13 +43,11 @@ export interface DurableObjectSocketHostOptions extends ConnectionLimits {
    */
   allowedOrigins?: AllowedOrigins;
   /**
-   * Gate for events handed to `publish()`. Feed events from the adapter are already filtered by any
-   * `PolicyBackend` below it; published events bypass the backend, so this is their only filter.
-   * Defaults to delivering every published event to every socket.
    * Gate for events handed to `publish()`: whether `ctx` may see the record. Feed events from the adapter
    * are already filtered by any `PolicyBackend` below it; published events bypass the backend, so this is
    * the only thing to choose their readers. (The fields the policy hides from a reader are taken out all
-   * the same.) Defaults to delivering every published event to every socket.
+   * the same.) A reader it throws for gets nothing, and the adapter's `onError` hears of it. Defaults to
+   * delivering every published event to every socket.
    */
   visible?: (event: ChangeEvent, ctx: Context) => boolean;
   /** `WebSocketPair` constructor; defaults to the Workers global. Inject it in tests. */
@@ -234,7 +232,12 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
 
   /** What `ctx` gets of a published event; nothing if one of the policy's rules throws, as in the feed. */
   private published(event: ChangeEvent, ctx: Context): unknown {
-    if (this.options.visible && !this.options.visible(event, ctx)) return null;
+    try {
+      if (this.options.visible && !this.options.visible(event, ctx)) return null;
+    } catch (error) {
+      tell(this.adapter, error, CHANGES, ctx); // for one reader, whom the others needn't go without it for
+      return null;
+    }
     try {
       // An adapter of the application's own may not say; the library's own models are nobody's business.
       return this.adapter.published ? this.adapter.published(event, ctx) : event.model.startsWith("_") ? null : event;
