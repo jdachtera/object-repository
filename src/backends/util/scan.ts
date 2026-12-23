@@ -2,7 +2,7 @@ import type { JsonObject, JsonValue, Paging, SortKey } from "../../core/types.ts
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import { and, gt } from "../../expressions/builders.ts";
 import { parse } from "../../expressions/parse.ts";
-import { compareText } from "../../expressions/nodes.ts";
+import { compareText, primitive } from "../../expressions/nodes.ts";
 import { orderComparator } from "../../expressions/order.ts";
 
 /**
@@ -103,5 +103,5 @@ function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0;
   // Strings by code point, as every store orders them (`compareText`), not by UTF-16 code unit.
   if (typeof a === "string" && typeof b === "string") return compareText(a, b);
-  return (a as number | string) < (b as number | string) ? -1 : 1;
+  return (primitive(a) as number | string) < (primitive(b) as number | string) ? -1 : 1;
 }

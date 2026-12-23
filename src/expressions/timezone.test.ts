@@ -20,6 +20,20 @@ describe("a timezone there is none of", () => {
     for (const unknown of unknowns) expect(() => checkTimezone(unknown)).toThrow(TypeError);
   });
 
+  it("doesn't take the place of a real one, however many a client names", () => {
+    for (let i = 0; i < 2_500; i++) expect(() => checkTimezone(`Mars/${i}`)).toThrow(TypeError);
+    // As many as there are to name: an offset is one.
+    for (let i = 0; i < 1_440; i++) {
+      const offset = `+${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`;
+      expect(year(field("ts"), offset).evaluate({ ts: 0 })).toBe(1970);
+    }
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    const local = dateToString(field("ts"), "%H", "Europe/Berlin");
+    for (let i = 0; i < 100; i++) expect(local.evaluate({ ts: i * 86_400_000 })).toBe("01");
+    expect(made.mock.calls.length).toBeLessThan(5); // not one for each record
+    made.mockRestore();
+  });
+
   it("isn't for a runtime without timezones to tell: it leaves them to the store", async () => {
     vi.stubGlobal("Intl", {});
     vi.resetModules();

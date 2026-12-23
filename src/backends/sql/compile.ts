@@ -24,9 +24,10 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
 import { applyFn, parseValue } from "../../expressions/values.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
-import { textGrowth } from "../../expressions/textGrowth.ts";
+import { swells, textGrowth } from "../../expressions/textGrowth.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
 import { applied, arithFragment, coalesceFragment, compareFragment, concatFragment, double, negFragment, truncated } from "./valueSql.ts";
@@ -229,10 +230,20 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
 function canFail(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(canFail);
   if (typeof node !== "object" || node === null) return false;
-  const { type, fn } = node as { type?: unknown; fn?: unknown };
-  if (type === "arith" || (type === "fn" && fn === "toInt")) return true;
-  return Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+  let known = failing.get(node);
+  if (known === undefined) {
+    const { type, fn } = node as { type?: unknown; fn?: unknown };
+    known =
+      type === "arith" ||
+      (type === "fn" && fn === "toInt") ||
+      Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+    failing.set(node, known);
+  }
+  return known;
 }
+
+/** What `canFail` said of a node. It is asked at each level a condition is nested in, of all that is beneath. */
+const failing = new WeakMap<object, boolean>();
 
 /**
  * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
@@ -276,27 +287,56 @@ function hasHugeLiteral(node: unknown): boolean {
  * A condition that can fail is left out with it: the database would compute it on rows the uncompilable one
  * leaves out, an access policy's read filter say, and its failure tell of them (see `guarded`).
  */
-export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
+export function supersetOf(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode | null {
   if (node.type === "and") {
-    const left = new Set(leftToMemory(node, d, columns));
+    const left = new Set(leftToMemory(node, d, columns, known));
     const kept = conjuncts(node).flatMap((part) => {
       if (!left.has(part)) return part;
-      return mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? []);
+      return mayFail(part, d) ? [] : (supersetOf(part, d, columns, known) ?? []);
     });
     return kept.length ? { type: "and", expressions: kept } : null;
   }
   // An `or()` of none says something too: that no record matches.
-  if (node.type !== "or" || !node.expressions.length) return compileWhere(node, d, columns) && node;
-  const parts = node.expressions.map((e) => supersetOf(e, d, columns));
+  if (node.type !== "or" || !node.expressions.length) return compiles(node, d, columns, known) ? node : null;
+  const parts = node.expressions.map((e) => supersetOf(e, d, columns, known));
   if (parts.some((part) => part === null)) return null;
   return { type: "or", expressions: parts as ExpressionNode[] };
 }
 
 /** The conditions of `node` that rows read by `supersetOf(node)` have yet to be held to. */
-export function leftToMemory(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode[] {
+export function leftToMemory(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode[] {
   const parts = conjuncts(node);
-  const whole = new Set(parts.filter((part) => compileWhere(part, d, columns)));
+  const whole = new Set(parts.filter((part) => compiles(part, d, columns, known)));
   return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
+}
+
+/** By node, whether it compiles. */
+type Compiles = Map<ExpressionNode, boolean>;
+
+/**
+ * Whether `compileWhere` can compile `node`: an `and`, an `or` and a `not` where it can what they are made of. Asked at
+ * each level of a filter, so each node is compiled once: compiled anew at every level, one a thousand levels deep, 60 KB
+ * of a request, took a minute with no record in the table.
+ */
+function compiles(node: ExpressionNode, d: SqlDialect, columns: ReadonlyMap<string, string> | undefined, known: Compiles): boolean {
+  let answer = known.get(node);
+  if (answer === undefined) {
+    if (node.type === "and" || node.type === "or") answer = node.expressions.every((child) => compiles(child, d, columns, known));
+    else if (node.type === "not") answer = compiles(node.expression, d, columns, known);
+    else answer = compileWhere(node, d, columns) !== null;
+    known.set(node, answer);
+  }
+  return answer;
 }
 
 /** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
@@ -355,6 +395,7 @@ function compileTextMatch(
   columns?: ReadonlyMap<string, string>
 ): SqlFrag | null {
   if (!TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  if (node.mode !== "prefix" && node.value.length > LONGEST_FOUND_BY_STORE) return null;
   // An engine with its own exact matching (SQLite: `instr`/`substr`) takes every case, folded ones too.
   if (d.textMatch) {
     // Only a string matches, as in the reference: a text column can still hold another type on SQLite.
@@ -684,6 +725,7 @@ function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<strin
       }
       if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
+        if (fn === "replaceAll" && String(node.args?.[0]).length > LONGEST_FOUND_BY_STORE) return null;
         return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
       }
       if (fn === "lower" || fn === "upper") {
@@ -918,6 +960,8 @@ export function compileAggregate(
   repeatKeys = false
 ): AggregateSql | null {
   const fieldType = (path: string) => columns?.get(path);
+  const most = plan.aggregates.flatMap(({ op, value }) => (value && (op === "minText" || op === "maxText") ? [value] : []));
+  if (swells([...plan.groupBy, ...most].filter((node) => mayBeText(node, columns)))) return null;
   const keyParams: JsonValue[] = [];
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
@@ -998,6 +1042,7 @@ export function compileAggregate(
     }
     aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op as keyof typeof AGG]}(${v.sql}), 0) AS a${i}`);
   }
+  if (finish.filter((how) => how === "values").length > MAX_LISTS) return null;
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
@@ -1010,6 +1055,13 @@ export function compileAggregate(
   };
   return finish.length ? { ...sql, finish } : sql;
 }
+
+/** Whether `node` gives a text, or something kept as JSON, for all that is known of the columns. */
+const mayBeText = (node: ValueNode, columns?: ReadonlyMap<string, string>): boolean =>
+  !["number", "boolean", "null"].includes(valueKind(node, (path) => columns?.get(path)) ?? "");
+
+/** The most sums whose every value the database hands over: with more, the records themselves are read once. */
+const MAX_LISTS = 20;
 
 /** Whether a value expression has one value for all records: it reads no field. */
 const isConstant = (node: ValueNode): boolean => !hasNode(node, "field");
@@ -1060,6 +1112,7 @@ export function compileOrder(
 ): { sql: string; params: JsonValue[]; keys: string[] } | null {
   const keys: string[] = [];
   const params: JsonValue[] = [];
+  if (swells(order.flatMap(({ expr }) => (expr && mayBeText(expr, columns) ? [expr] : [])))) return null;
   for (const key of order) {
     let value: SqlFrag;
     // A constant orders nothing, and one that is a whole number would name a column by its position.

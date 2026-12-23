@@ -19,6 +19,7 @@
 import type { TextSearchOptions } from "../core/Backend.ts";
 import type { Expression } from "./Expression.ts";
 import { all, and, includesText, not, or } from "./builders.ts";
+import { indexOfText } from "./findText.ts";
 import { foldText } from "./nodes.ts";
 
 /** The parsed query: the terms a match must hold, and the ones it must not. Folded. */
@@ -135,7 +136,7 @@ export function textSearch(fields: TextFields, query: string, options: TextSearc
 function occurrences(text: string, term: string): { all: number; words: number } {
   let all = 0;
   let words = 0;
-  for (let at = text.indexOf(term); at !== -1; at = text.indexOf(term, at + term.length)) {
+  for (let at = indexOfText(text, term); at !== -1; at = indexOfText(text, term, at + term.length)) {
     all++;
     const before = at === 0 ? "" : text[at - 1]!;
     const after = text[at + term.length] ?? "";

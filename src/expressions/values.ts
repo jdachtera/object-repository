@@ -1,7 +1,8 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { asciiLower, compareJson, foldText } from "./nodes.ts";
+import { asciiLower, compareJson, foldText, primitive } from "./nodes.ts";
+import { indexOfText, replaceText } from "./findText.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
 import { ValidationError } from "../properties/schema.ts";
@@ -106,7 +107,7 @@ class Concat implements ValueExpr {
     let length = 0;
     const texts = this.operands.map((operand) => {
       const value = operand.evaluate(record);
-      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(plain(value) ?? "");
+      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(primitive(plain(value)) ?? "");
       checkLength((length += text.length));
       return text;
     });
@@ -150,19 +151,26 @@ function checkLength(length: number): void {
   if (length > MAX_TEXT) throw tooLong("A value expression would make", MAX_TEXT, "join or replace less");
 }
 
+/** The texts one sort or grouping holds, whatever number of expressions they are of. */
+export class HeldTexts {
+  private length = 0;
+  add(length: number): void {
+    if ((this.length += length) > MAX_TEXTS) {
+      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    }
+  }
+}
+
 /**
  * `node`'s value for one record after another, for who holds the values of all of them until the last is read. A text
  * of the request in it (`concat(<1 MB>, field("uuid"))`) is there for each of them.
  */
-export function valueReader(node: ValueNode): (record: JsonObject) => JsonValue {
+export function valueReader(node: ValueNode, held: HeldTexts): (record: JsonObject) => JsonValue {
   const expr = parseValue(node);
   if (node.type === "field" || node.type === "lit") return (record) => expr.evaluate(record); // the record's own, or one for all
-  let made = 0;
   return (record) => {
     const value = expr.evaluate(record);
-    if (typeof value === "string" && (made += value.length) > MAX_TEXTS) {
-      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
-    }
+    if (typeof value === "string") held.add(value.length);
     return value;
   };
 }
@@ -179,9 +187,9 @@ function replaced(text: string, find: string, by: string): string {
   const more = by.length - find.length;
   if (more > 0 && text.length * (by.length / find.length) > MAX_TEXT) {
     let length = text.length;
-    for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length)) checkLength((length += more));
+    for (let at = indexOfText(text, find); at >= 0; at = indexOfText(text, find, at + find.length)) checkLength((length += more));
   }
-  return text.split(find).join(by);
+  return replaceText(text, find, by);
 }
 
 /**
@@ -303,7 +311,7 @@ class DatePartExpr implements ValueExpr {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
-    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
     if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return zonedFields(ms, this.timezone)[this.part];
   }
@@ -345,7 +353,7 @@ export function timezoneName(timezone: string): string | null {
   } catch {
     name = null;
   }
-  if (timezoneNames.size < 1000) timezoneNames.set(timezone, name); // the names come from clients, too
+  keep(timezoneNames, timezone, name);
   return name;
 }
 
@@ -362,6 +370,15 @@ export function checkTimezone(timezone: string | null | undefined): void {
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
+/**
+ * Remembers `value` by a timezone's name. The names come from clients, too: a full map starts over, for one that took no
+ * more would leave it to whoever filled it that the timezones of everybody else are made anew for each record.
+ */
+function keep<T>(known: Map<string, T>, timezone: string, value: T): void {
+  if (known.size >= 1_000) known.clear();
+  known.set(timezone, value);
+}
+
 /** The formatter of a timezone's dates: kept, since making one takes ten times as long as using it, for each record. */
 function formatterOf(timezone: string): Intl.DateTimeFormat {
   const kept = formatters.get(timezone);
@@ -377,7 +394,7 @@ function formatterOf(timezone: string): Intl.DateTimeFormat {
     second: "2-digit",
     hour12: false
   });
-  if (formatters.size < 100) formatters.set(timezone, made);
+  keep(formatters, timezone, made);
   return made;
 }
 
@@ -452,7 +469,7 @@ class DateToStringExpr implements ValueExpr {
   evaluate(record: JsonObject): JsonValue {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
-    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
     if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return formatDate(new Date(ms), this.format, this.timezone);
   }
@@ -805,7 +822,7 @@ function parsed(node: ValueNode): ValueExpr {
 }
 
 function num(value: JsonValue): number {
-  const n = typeof value === "number" ? value : Number(plain(value));
+  const n = typeof value === "number" ? value : Number(primitive(plain(value)));
   return Number.isFinite(n) ? n : 0;
 }
 

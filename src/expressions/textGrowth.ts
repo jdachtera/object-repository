@@ -21,27 +21,34 @@ type Held = Map<string, number>;
 export function textGrowth(node: ValueNode): number {
   let most = 1;
   const times = (held: Held, factor: number): Held => {
-    const grown: Held = new Map();
+    if (factor <= 1) return held;
     for (const [source, count] of held) {
-      grown.set(source, count * factor);
+      held.set(source, count * factor);
       most = Math.max(most, count * factor);
     }
-    return grown;
+    return held;
   };
+  // Into the largest of them, which is nobody else's: one of thousands of fields isn't written out again at each level around it.
   const either = (texts: Held[], join: (a: number, b: number) => number = Math.max): Held => {
-    const all: Held = new Map();
-    // What is spelled out is as long as the expression is: joined, it is no longer.
-    for (const [source, count] of texts.flatMap((held) => [...held])) {
-      all.set(source, (source === "" ? Math.max : join)(all.get(source) ?? 0, count));
+    const all = texts.reduce((largest, held) => (held.size > largest.size ? held : largest), new Map() as Held);
+    for (const held of texts) {
+      if (held === all) continue;
+      for (const [source, count] of held) {
+        // What is spelled out is as long as the expression is: joined, it is no longer.
+        const joined = (source === "" ? Math.max : join)(all.get(source) ?? 0, count);
+        all.set(source, joined);
+        most = Math.max(most, joined);
+      }
     }
     return all;
   };
   const textOf = (value: ValueNode): Held => {
+    if (most > ENDLESS) return new Map();
     switch (value.type) {
       case "field":
         return new Map([[value.path, 1]]);
       case "concat":
-        return times(either(value.operands.map(textOf), (a, b) => a + b), 1);
+        return either(value.operands.map(textOf), (a, b) => a + b);
       case "coalesce":
         return either(value.operands.map(textOf));
       case "cond":
@@ -83,6 +90,42 @@ export function textGrowth(node: ValueNode): number {
   };
   textOf(node);
   return most;
+}
+
+/** How many texts of a record, and how much text of the request, a store may be asked to make for each record or group. */
+const MAX_COPIES = 20;
+const MAX_SPELLED = 10_000;
+
+/**
+ * Whether these texts, made for every record or group, could take far more than what they are made of: one that the request
+ * spells out again and again, or one of the record two hundred times over. A driver puts an answer of them together in this
+ * process before anything here can count it, so a store isn't asked for them: computed here, they are counted one by one.
+ */
+export function swells(texts: readonly ValueNode[]): boolean {
+  const total = (of: (node: ValueNode) => number) => texts.reduce((sum, node) => sum + of(node), 0);
+  return total(spelledOut) > MAX_SPELLED || total(textGrowth) > MAX_COPIES;
+}
+
+/** The length of what the expression itself spells out of the text `node` gives. */
+function spelledOut(node: ValueNode): number {
+  switch (node.type) {
+    case "lit":
+      return typeof node.value === "string" ? node.value.length : 0;
+    case "concat":
+      return node.operands.reduce((sum, operand) => sum + spelledOut(operand), 0);
+    case "coalesce":
+      return node.operands.reduce((most, operand) => Math.max(most, spelledOut(operand)), 0);
+    case "cond":
+      return Math.max(spelledOut(node.then), spelledOut(node.otherwise));
+    case "switch":
+      return node.branches.reduce((most, branch) => Math.max(most, spelledOut(branch.then)), spelledOut(node.otherwise));
+    case "datestring":
+      return node.format.length;
+    case "fn":
+      return spelledOut(node.operand) + (node.fn === "replaceAll" ? String(node.args?.[1] ?? "").length : 0);
+    default:
+      return 0;
+  }
 }
 
 /**

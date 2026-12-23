@@ -155,6 +155,8 @@ const orm = new RepositoryManager({ backend: new MySqlBackend(createPool({ uri }
   server's RSA key, and mysql2 3.27 and later refuse to fetch it unless told to. Connect over TLS (`ssl`),
   pass the key (`serverPublicKey`), or, for a local server, `allowPublicKeyRetrieval: true` (or
   `?allowPublicKeyRetrieval=true` in the URL).
+- **`sql_mode`:** mysql2 writes values into the text of a statement, and goes by `NO_BACKSLASH_ESCAPES` from 3.27 on. With
+  an older one, or another driver that writes them so, keep that mode off: a value could end its own quotes.
 - **Options:** the same as Postgres.
 - **One connection instead of a pool:** as on Postgres, a write joins the transaction you have open on it. DDL
   commits it, though, so let `await orm.ready()` finish before you open one.

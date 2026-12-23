@@ -157,8 +157,9 @@ has, and one with an unknown type or operator, or a name that isn't text, is `IN
 is refused there (`FORBIDDEN`). `maxRows` refuses a result
 larger than it (`TOO_MANY_ROWS`) instead of serving a whole table to one request: clients page with
 `page()` or `limit`. `maxResultBytes` (64 MiB unless set) does so for a result whose rows are large, and a page of
-a sync pull holds fewer changes where they are. A read that says how many records it takes, in no order of its own (a `slice`,
-records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
+a sync pull holds fewer changes where they are. An aggregate takes up to 200 group keys and reductions together, and a
+sort up to 200 keys: each is held for every group or record (`INVALID_REQUEST`, ask for the others in another request).
+A read that says how many records it takes, in no order of its own (a `slice`, records by uuid, the pages of `nearest()`), the client asks for in smaller parts when it was refused.
 `maxBodyBytes` bounds a request body, which is read before `context` runs, and `attachStreamServer`'s
 `maxFrameBytes` a frame. What a WebSocket client may send at once is for its server to say:
 `new WebSocketServer({ maxPayload: 1 << 20 })`, where `ws` takes 100 MiB unless told. A request nested deeper

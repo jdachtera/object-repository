@@ -154,6 +154,8 @@ export interface AggregatePlan {
    */
   groupBy: ValueNode[];
   aggregates: AggregateStage[];
+  /** The most groups that are asked for, whichever: a server refuses an answer of more, and has no use for them. All without it. */
+  limit?: number;
 }
 
 /** One row of an aggregate result: the group-key values (parallel to `groupBy`) and the reductions. */

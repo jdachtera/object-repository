@@ -2001,7 +2001,8 @@ export class SqlBackend
     const repeatKeys = !!this.dialect.collation && plan.groupBy.length > 0 && (await this.alterDialect()) !== this.dialect;
     const agg = cols ? compileAggregate(plan, dialect, cols, repeatKeys) : null;
     if (where && agg) {
-      const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}`;
+      const cut = plan.limit !== undefined && plan.groupBy.length ? this.dialect.paging(plan.limit, 0) : "";
+      const sql = `SELECT ${agg.columns} FROM ${this.dialect.ref(plan.model)} WHERE ${where.sql}${agg.groupBy}${cut}`;
       const rows = await this.exec.run(...statement(dialect, sql, [...agg.params, ...where.params, ...agg.groupParams]));
       return rows.map((row) => ({
         key: plan.groupBy.map((_, i) => {
@@ -3896,6 +3897,19 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
 /** The most terms FTS5 is asked for at once: a longer query is searched for portably. */
 const MAX_FTS5_TERMS = 5_000;
 
+/**
+ * The most words of a query a record is ranked by together. Of words that are all required, `ts_rank` compares every place
+ * of each with every place of every other: 64 of them in a text of 65 KB took it three seconds, for each such record.
+ * Beyond, a record is ranked by how often it has each.
+ */
+const MAX_RANKED_TOGETHER = 8;
+
+/**
+ * The most phrases Postgres is asked to find, each in one of several fields, of a query that requires them all: it takes the
+ * words of every field apart anew for each. A query of more is searched for portably.
+ */
+const MAX_PHRASES = 20;
+
 type Bound = { sql: string; params: string[] };
 
 /** The condition and the score of a search for a parsed query. `null` where the dialect can't take it. */
@@ -3926,10 +3940,9 @@ function fullTextSearch(
   const holds = (terms: readonly AskedTerm[], name = config): Bound | null => {
     const [words, phrases] = [terms.filter(oneWord), terms.filter((term) => !oneWord(term))];
     const inDocument = words.length ? [{ sql: fullText.match(columns, name, parsed.query(name)), params: [parsed.value(words, [], true)] }] : [];
-    const inFields = phrases.flatMap((phrase) => {
-      const value = parsed.value([phrase], [], true);
-      return columns.map((column) => ({ sql: fullText.match([column], name, parsed.query(name)), params: [value] }));
-    });
+    const inFields = phrases.length
+      ? columns.map((column) => ({ sql: fullText.match([column], name, parsed.query(name)), params: [parsed.value(phrases, [], true)] }))
+      : [];
     const tests = [...inDocument, ...inFields];
     if (tests.some(({ params }) => params[0] === null)) return null;
     return { sql: `(${tests.map(({ sql }) => sql).join(" OR ")})`, params: tests.map(({ params }) => params[0]!) };
@@ -3944,12 +3957,15 @@ function fullTextSearch(
   // Ranked by the included terms alone: `ts_rank` counts how near an excluded word is to them as well.
   const words = exclude.filter(oneWord);
   const [included, all] = [parsed.value(include, [], any), parsed.value(include, words, any)];
-  if (included === null || all === null) return null;
+  const each = include.flatMap((term) => term.words.map((word): AskedTerm => ({ text: word, words: [word] })));
+  const ranked = each.length > MAX_RANKED_TOGETHER ? parsed.value(each, [], true) : included;
+  if (included === null || all === null || ranked === null) return null;
   const conditions: Bound[] = [{ sql: match, params: [all] }];
   // With stop words alone to look for, the exclusions would be all that is left of it.
   if (words.length) conditions.push({ sql: parsed.hasWords(query!), params: [included] });
   // What the index finds, held to its phrases. One of stop words alone is no condition, as in the query.
   const phrases = include.filter((term) => !oneWord(term));
+  if (!any && phrases.length > MAX_PHRASES) return null;
   const asked = phrases.length && any ? [holds(include)] : phrases.map((phrase) => {
     const held = holds([phrase]);
     return held && { sql: `(NOT ${parsed.hasWords(query!)} OR ${held.sql})`, params: [held.params[0]!, ...held.params] };
@@ -3960,7 +3976,7 @@ function fullTextSearch(
   conditions.push(...(asked as Bound[]), ...(kept ? [{ sql: `NOT ${kept.sql}`, params: kept.params }] : []));
   return {
     condition: { sql: conditions.map(({ sql }) => sql).join(" AND "), params: conditions.flatMap(({ params }) => params) },
-    score: { sql: rank, params: [included] }
+    score: { sql: rank, params: [ranked] }
   };
 }
 

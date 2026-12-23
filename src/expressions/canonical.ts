@@ -64,9 +64,16 @@ function flag(value: unknown, what: string): boolean {
   return value;
 }
 
+/**
+ * How many names deep a path may lead: MySQL and Mongo hold no value nested deeper. A store may look at each of the places
+ * on the way, whose names are as long as the way to them.
+ */
+const MAX_DEPTH = 100;
+
 /** A field name or path, reported to `names`. */
 function name(value: unknown, names: Names): string {
   const path = text(value, "A field name");
+  if (path.length > MAX_DEPTH && path.split(".").length > MAX_DEPTH) throw new MalformedNode(`A field's path is at most ${MAX_DEPTH} names deep.`);
   names.push(path);
   return path;
 }
@@ -276,7 +283,10 @@ function canonicalPaging(paging: unknown): Paging {
 
 /** `names` are those of the filter; `read` those the groups and reductions are made of. */
 export function canonicalAggregate(plan: unknown, names: Names = [], read: Names = names): AggregatePlan {
-  const { model, where, groupBy, aggregates } = object(plan, "A plan");
+  const { model, where, groupBy, aggregates, limit } = object(plan, "A plan");
+  if (!absent(limit) && !(Number.isSafeInteger(limit) && (limit as number) > 0)) {
+    throw new MalformedNode(`A limit must be a whole number of 1 or more, not ${shown(limit)}.`);
+  }
   return {
     model: text(model, "A model"),
     where: canonicalFilter(where, names),
@@ -286,7 +296,8 @@ export function canonicalAggregate(plan: unknown, names: Names = [], read: Names
       const op = aggregateOp(stage.op);
       if (absent(stage.value) && op !== "count") throw new MalformedNode(`"${op}" takes a value to reduce.`);
       return { name: text(stage.name, "An aggregate's name"), op, ...(absent(stage.value) ? {} : { value: canonicalValue(stage.value, read) }) };
-    })
+    }),
+    ...(absent(limit) ? {} : { limit: limit as number })
   };
 }
 

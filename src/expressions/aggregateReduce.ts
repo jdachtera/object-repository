@@ -19,7 +19,7 @@
  */
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
-import { parseValue, valueReader, type ValueExpr } from "./values.ts";
+import { HeldTexts, parseValue, valueReader, type ValueExpr } from "./values.ts";
 import { compareText } from "./nodes.ts";
 import { TextKeys } from "./textKeys.ts";
 import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
@@ -195,11 +195,12 @@ export function collectValues(values: readonly unknown[]): JsonValue[] {
  * backends' `GROUP BY` / `$group` dedupe keys — and each bucket reduced independently.
  */
 export function reduceAggregatePlan(plan: AggregatePlan, rows: readonly JsonObject[]): AggregateResultRow[] {
-  const keyReaders = plan.groupBy.map(valueReader);
+  const held = new HeldTexts();
+  const keyReaders = plan.groupBy.map((node) => valueReader(node, held));
   const stages = plan.aggregates.map(({ name, op, value }) => ({
     name,
     op,
-    value: value && (op === "collect" || op === "countDistinct" ? { evaluate: valueReader(value) } : parseValue(value))
+    value: value && (op === "collect" || op === "countDistinct" ? { evaluate: valueReader(value, held) } : parseValue(value))
   }));
   const reduce = (group: readonly JsonObject[]) =>
     Object.fromEntries(stages.map((s) => [s.name, reduceWithExpr(s.op, s.value, group)]));
@@ -212,9 +213,13 @@ export function reduceAggregatePlan(plan: AggregatePlan, rows: readonly JsonObje
   for (const row of rows) {
     const key = keyReaders.map((read) => read(row));
     const hash = key.map((value) => keys.of(value)).join();
-    const bucket = buckets.get(hash) ?? { key, rows: [] };
+    let bucket = buckets.get(hash);
+    if (!bucket) {
+      if (buckets.size === plan.limit) continue;
+      if (key.length > 1) held.add(hash.length); // the texts of each of its keys once more
+      buckets.set(hash, (bucket = { key, rows: [] }));
+    }
     bucket.rows.push(row);
-    buckets.set(hash, bucket);
   }
   return [...buckets.values()].map(({ key, rows: group }) => ({ key, values: reduce(group) }));
 }
