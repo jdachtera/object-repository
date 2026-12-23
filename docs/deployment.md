@@ -141,6 +141,10 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   `cascade` and `setNull` leave such records as they are, and a modified client needn't apply any of it. A server
   that relies on a relation's `onDelete` refuses such removals in `write`, does them in a command through a manager
   that sees every record, or has a foreign key in the database.
+- **`softDelete` and `timestamps` are the client's to apply as well.** To the server a soft-deleted record is one with
+  a `deletedAt`: a client that asks without the filter its repository adds reads it, and one that may write it can restore
+  it, or send a `createdAt` of its own. Where that matters, have `read` leave such records out
+  (`and(eq("tenant", tenant(ctx)), isNull("deletedAt"))`): what a caller can't read it can't write either.
 
 Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (see [sync.md](sync.md)).
 
