@@ -2,7 +2,8 @@
 
 What an application on 2.x changes to run on 3.0. 3.0 has no compatibility layer for 2.x: deprecated
 APIs are gone, and it doesn't adopt or repair what a 2.x release stored. The data checks below cover
-SQLite and D1.
+SQLite and D1. An application on a release candidate reads [From a 3.0 release candidate](#from-a-30-release-candidate),
+and both read [Servers](#servers).
 
 ## Requirements
 
@@ -84,7 +85,8 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
 - **Transports:** change feeds reconnect with backoff (missed changes aren't replayed: refetch in
   `onReconnect`); `WebSocketTransport` pings every 25 s; `HttpTransport` retries reads, never writes. The
   SSE request carries an `x-object-repository-schema` header, so a cross-origin server must list it in
-  `Access-Control-Allow-Headers`. Upgrade server and clients together: a 3.0 client needs a 3.0 server.
+  `Access-Control-Allow-Headers`. Upgrade server and clients together: a 3.0 client needs a 3.0 server. What a
+  server has to change is under [Servers](#servers).
 - **Index names:** two different indexes of one name on a model are refused by `define()`, two unnamed ones
   over the same fields among them (one of them partial, say): name the second. An index declared under a
   property's name replaces the property's own `index: true`; a partial or TTL index can't have the name of a
@@ -94,10 +96,6 @@ Node 20.16 or later. MySQL 8.0.17 or later (MariaDB is not supported).
 
 What an application on 3.0.0-rc.9 meets:
 
-- **Upgrade servers first.** A client could send SQL of its own to a `BackendAdapter` over a SQL store, on
-  2.0.0 and on every release candidate up to rc.9 (CHANGELOG, Security). Nothing changes for the library's
-  own clients: a server now answers `INVALID_REQUEST` to a plan, filter, sort key, aggregate or patch it
-  can't rebuild from its known keys.
 - **`define()` refuses more**, so an application can fail at its start:
   - a property whose name starts with `__`, which is for the library's own fields now. Give the property another
     name and what is stored too: `m.renameField("Item", "__mine", "mine", "text")`.
@@ -113,22 +111,53 @@ What an application on 3.0.0-rc.9 meets:
   value. For a large table see [backends.md](backends.md).
 - **Indexes that differ from their declaration** are reported through `onProvisionError`, with the migration
   to write (`dropIndex`, then `addIndex`). A migration's `addIndex` that finds another index of its name
-  fails with `IndexConflictError` (`INDEX_CONFLICT`); it counted as applied before.
+  fails with `IndexConflictError` (`INDEX_CONFLICT`); it counted as applied before. In a database that rc.9
+  migrated or built, expect it for
+  - an index over a renamed field's old column, or over the JSON overflow, under a name you declare (SQL);
+  - a partial index whose `where` compares a `decimal()` or `bigint()` field: it was built to match no record, on
+    Mongo and SQL, and guards nothing. Look for duplicates before you build it anew.
+
+  One that nothing declares any more isn't reported. On MySQL, where a migration has dropped a field that was in an
+  index over several, the index stayed over the others, and a unique one refuses valid records: drop it
+  (`SHOW INDEX FROM <table>`).
+- **Case-insensitive unique indexes on Mongo:** one that rc.9 built over a collection with documents doesn't cover
+  those. Find them, and give the index anew in a migration (`dropIndex`, then `addIndex`):
+  `db.users.find({ email: { $type: "string" }, "__ci.email": { $exists: false } })`. An index of this kind that is
+  new reads the whole collection at the first start, while writes wait: for a large one, let a migration add it.
 - **Flushes:** `persist()` stores and answers for what was queued when it was called. `create()`,
   `upsert()`, `removeWhere()` and `restore()` store their own write alone, after what was queued before. So
   `save(a)` and then a refused `create(b)` stores `a`: use `queueCreate` and one `persist()`, or a
   transaction, for records that only make sense together. A refusal of what was queued before is told by the
-  next `persist()`.
+  next `persist()`. Of two managers over one backend, `persist()` can now reject because the other's flush was
+  refused and took these writes along: they had been lost without a word.
+- **Records that are there already:** on Mongo, `create()` is refused, or tells that it gave way, where another
+  process inserted the uuid at the same moment, and `insertOne` and `insertMany` of `compat/mongo` are refused
+  for a stored `uuid`, which they overwrote.
+- **`compat/mongo` upserts** that insert count `$inc` from 0 and apply `$push`. Code that added the first count
+  itself would count it twice.
 - **Transactions on Postgres:** if the callback catches a refused write and returns, `transaction()` rejects
   with that error. Postgres had rolled all of it back, without a word.
 - **Unsaved edits** survive a query that reads the instance again on every engine. Code that relied on a
   query to throw them away on SQLite, IndexedDB or in memory has to do that itself.
 - **Access policy:** where a `PolicyBackend` rule applies, a filter node of your own type is refused with
   `PolicyError`. Express it with the library's nodes, or read the model through the backend beneath the
-  policy.
+  policy. A patch that sets the uuid is refused too.
 - **Searches:** a query has words, "phrases" and -exclusions and no other operator on any engine. On
   Postgres `or` was one: use `search(query, { match: "any" })`. Scores of Postgres searches with an
-  exclusion or a hyphenated word differ from before.
+  exclusion or a hyphenated word differ from before, and a phrase stands within one field there.
+- **Computed values over `decimal()` and `bigint()`:** in a release candidate, `set(add(field("price"), 1))` and other
+  expressions over such a field computed with 0 in its place. Records patched that way hold wrong amounts, which
+  3.0 can't restore: look for such patches in your code, and correct the records from another source. Filters,
+  sorts and groups over such expressions now find what they say. A computed patch whose result a number doesn't
+  hold exactly is refused.
+- **Filters on a `decimal()` with more digits than the field:** `lte("price", "9.995")` on a field of scale 2 no
+  longer finds 10.00, and `lt("price", 1000000)` on a `decimal(8,2)` finds every amount.
+- **Expressions over values of another kind:** arithmetic over text, `concat` of a number or a boolean, and a computed
+  number compared with text have the reference's answer everywhere ([QUERY_SURFACE.md](QUERY_SURFACE.md)). SQLite and
+  MySQL had their own, so a filter that relied on one (`concat` of `true` was `"1"`) finds other records.
+- **Timezones:** a name that doesn't exist is refused with a `TypeError` before anything is read.
+- **Cursors:** one of `page()` taken before the upgrade is refused where the sort is an expression that compares
+  values, or falls back from a `decimal()` or `bigint()` field. Start such a listing again.
 - **Searches through a layer:** behind `PolicyBackend`, `HooksBackend`, `multiWriteBackend`, `SyncBackend` or a
   `RemoteBackend`, `search(query, { index })` goes through the store's own text index now, as it always did on the
   store itself. It finds whole words there and no longer parts of them: "refund" doesn't find "refunds" on SQLite, nor
@@ -138,9 +167,11 @@ What an application on 3.0.0-rc.9 meets:
   repository has not read, are gone then.
 - **Arrays on Mongo:** a comparison on a field nobody declared, or an `embedded()` one, is with a stored array
   as a whole, as on the other engines. `eq("tags", "x")` no longer finds `["x", "y"]` there: declare the field
-  `array()`, or use `contains` or `any`.
+  `array()`, or use `contains` or `any`. In an `embedded()` field, `isNull` no longer takes `["a", null]` for a null.
 - **Unchanged saves** store nothing. Code that saved records untouched to backfill something needs a patch or
   a migration.
+- **Nested values:** MySQL refuses one nested deeper than 100 levels in an `array()`, `embedded()` or undeclared
+  field, and SQLite deeper than 1,000 (`ValidationError`): neither could read the column after.
 - **Migrations:** a `transform` can be called again for a record the application changed while the migration
   ran: compute from the record alone. A backend of your own needs `queueRewrite` (`RewritingBackend`) for the
   application to go on writing beside a migration; without it, migrations work as before.
@@ -156,6 +187,13 @@ What an application on 3.0.0-rc.9 meets:
 - **Retype to a wider decimal only after every build older than 3.0.0 is gone:** such a build fails on the
   decimal places it doesn't expect. A rollback whose `down` retypes a field back to a narrower type is
   refused; roll forward with a new field instead.
+- **Migrating a device with unpushed edits:** `orm.migrate()` over a `SyncBackend` takes queued edits through retypes,
+  fills and transforms. A `transform` is no longer called for removed records (`_deleted: true`), so a check for
+  them can go. With `fieldLevel`, unpushed edits that a device on rc.9 made with `patch()`, or of a record made again
+  after its removal, can stay its own after the update: let devices sync before they update, where you can.
+- **A new device after a rename:** the server's log isn't migrated and keeps records in the shape they were pushed in.
+  Keep the old field declared with `mirrors` on the clients, or a device that starts empty reads those records
+  without the renamed field.
 - **Sync:** a replica gets one more reserved local model, `_sync_state`, and the keys of `_sync_base` changed;
   both are taken care of when it is opened. A build on rc.9 that opens the replica again (a release rolled back,
   a tab still open) doesn't know the new keys: in based mode, an edit 3.0 made and hadn't pushed comes to
@@ -166,13 +204,18 @@ What an application on 3.0.0-rc.9 meets:
 - **Sync and unique indexes:** on a replica, a change that doesn't fit one waits instead of making
   `reconcile()` reject; pass `onUniqueConflict` to hear of it. On a server whose `beforeCommit` writes to a
   table with a unique key, a record that breaks it comes back in `rejected` as `UNIQUE_CONSTRAINT`, and the hook
-  is called again for parts of the push; `target.push()` throws for it only where `atomic(ctx)` is true.
+  is called again for parts of the push. Where `atomic(ctx)` is true, `target.push()` throws for it, and a client is
+  answered that all of its push is refused.
 - **Requests of a sync** have a minute to be answered (`requestTimeoutMs`); then `reconcile()` rejects with
   a `RemoteError` `TIMEOUT` and the next call asks anew. Set `Infinity` for the old behaviour. Set
   `HttpTransport`'s `timeoutMs` too, which ends the request.
 - **A partitioned sync log:** `partition.of` is called with the record as the server has it: for a removal,
   `change.record` is the removed record with `_deleted: true`, where it was only the tombstone. Removals
-  logged before the update keep the partition they were stored with.
+  logged before the update mostly have no partition. The first start of the target gives each the one its record
+  was last saved in, before it answers the first request; on a large log that takes a while. Clients hear of them
+  with their next session.
+- **A `merge` hook** may look at `removed`: the record was then removed and made anew since the edit's base. Without
+  it, the two are merged as before.
 - **A `SyncTarget` of your own**, or a wrapper around one, passes on `push`'s third argument and, where
   pushes can be all or nothing, implements `atomic(ctx)`. Without them a `SyncBackend` may push in parts to
   an atomic server.
@@ -184,13 +227,30 @@ What an application on 3.0.0-rc.9 meets:
 - **Text indexes:** on SQLite and D1, one that an interrupted start or a failed migration step left empty is
   filled at the first start. On Mongo, one built by rc.9 reads a record's `language` field as the language of the
   text; a model with such a field is told so through `onProvisionError`: drop the index and add it again in a
-  migration.
-
+  migration. A collection takes one text index: of several declared, the first is built, and one that is there stays.
 - **Types:** some unions have new members, which an exhaustive `switch` or a `Record` over them has to name:
   `StoredType` (`vector(…)`), `MigrationOp` (`fillIndex`), `MigrationBlockerCode` and `MigrationWarningCode`
   (`CONTRACT_OVERTAKEN`), `ContractAction` (`settled`) and `WireMethod` (`textSearch`, `vectorSearch`).
 - **A backend, decorator or dialect of your own** goes on compiling and working: see
   [Custom backends](#custom-backends) for what it can take part in.
+- **A clone of this repository** needs one `pnpm install`: until then, checking out a branch runs the git hooks that
+  branch brings.
+
+### Texts cut inside an emoji
+
+A text cut inside an emoji (`"party 🎉".slice(0, -1)`) in an `array()`, `embedded()` or undeclared field was stored as an
+escape that Postgres and MySQL can't read, and every filter on that column fails while such a row is there. So does
+U+0000 in an undeclared field on Postgres. 3.0 stores the first with U+FFFD for the half character. Repair what is
+stored once for each JSON column (`_extra`, and one for each `array()` and `embedded()` field):
+
+```sql
+-- Postgres: half characters, and U+0000
+UPDATE "<table>" SET "<column>" = regexp_replace("<column>", '(?<!\\)((?:\\\\)*)\\u(?:d[89a-f][0-9a-f]{2}|0000)', '\1�', 'g')
+WHERE "<column>" ~ '\\u(?:d[89a-f][0-9a-f]{2}|0000)';
+-- MySQL: half characters
+UPDATE <table> SET <column> = REGEXP_REPLACE(<column>, '(?<!\\\\)((?:\\\\\\\\)*)\\\\ud[89a-f][0-9a-f]{2}', '$1�')
+WHERE <column> REGEXP '\\\\ud[89a-f][0-9a-f]{2}';
+```
 
 ### Columns a release candidate's `retypeField` left behind
 
@@ -247,8 +307,9 @@ field's old column (`price` renamed to `priceCents` and a new `price: decimal(10
 
 On Mongo, a retype of a `bigint()` or `decimal()` to `text` stored the driver's JSON
 (`{"$numberDecimal":"-0.05"}`, or `{"high":…,"low":…,"unsigned":false}` for an integer past 2^53). A step to such
-a type that ran before `define()` stored the library's own text for the value: it reads right, but no filter
-finds it. A rename or copy failed; on 3.0 the migration goes on. To find them:
+a type that ran before `define()` stored the library's own text for the value, and so did the application after a
+history that begins with `createModel`, for `decimal()` and `bigint()` fields of later migrations, until it was
+restarted: it reads right, but no filter finds it. A rename or copy failed; on 3.0 the migration goes on. To find them:
 
 ```js
 db.Item.find({ label: /^\{"(\$numberDecimal|high)":/ }); // a text() field
@@ -277,6 +338,56 @@ const repair = {
 
 ObjectId, Decimal128, Long and Binary values that the model doesn't declare and an earlier `transform` went over
 are plain objects now, and can't be restored.
+
+## Servers
+
+What a server that clients reach over the network changes or checks, from 2.x and from a release candidate.
+[deployment.md](deployment.md) has the reasons. Upgrade servers before clients: what a client of an older one could do is
+in the [CHANGELOG](../CHANGELOG.md), under Security. For the library's own clients nothing changes, except where this
+list says so.
+
+- **`POST /rpc` needs `content-type: application/json`** (or a `+json` type), and is answered 415 without. `HttpTransport` of
+  every version sends it. A client written by hand (`curl -d`, a `fetch` with a string body) has to add the header.
+- **Cookies and WebSockets.** If your front end is served from another origin than the WebSocket server (another
+  subdomain or port included) and any cookie reaches that server, name the front end:
+  `attachWebSocketServer(wss, adapter, { context, allowedOrigins: ["https://app.example.com"] })`, and the same option
+  on `DurableObjectSocketHost`. Otherwise the connection is closed with code 1008, or answered 403. Any cookie counts, an
+  analytics cookie of the parent domain too, and so does a password the browser keeps. Behind a proxy that
+  changes `Host`, let it set `X-Forwarded-Host`, or name the origin. In development this concerns a dev server on
+  another port.
+- **`context`:** a dropped change feed resumes only if it returns an equal context: the same identity, scope and
+  anything else you put into it, but `requestId`. With a token's `iat` or `exp` in it, a `Set`, a function or an
+  instance of a class, feeds no longer resume, and clients refetch through `onReconnect` after each drop. Put only what
+  your rules ask into it.
+- **Commands:** a guard or input check may still refuse with `throw new Error("text for the user")`. A thrown string, an
+  error class of your own, or an error with a `code` or a `cause` reaches the client without its text now, and
+  `onError` hears of it. Throw a `CommandError` for text meant for the user.
+- **Requests a server can't rebuild** from the keys it knows are refused (`INVALID_REQUEST`): a plan, filter, sort key,
+  aggregate or patch with a node type or a key of your own.
+- **Limits** that are new:
+
+  | What | Limit | Past it |
+  |---|---|---|
+  | The result of one read or patch, as JSON | `maxResultBytes` on `BackendAdapter`, 64 MiB | `TOO_MANY_ROWS`; a patch is refused before it writes |
+  | Nesting of a request | 1,000 levels | `INVALID_REQUEST` |
+  | Nesting of a value in a record, and U+0000 in a field the model doesn't declare | 500 levels | `VALIDATION_FAILED` |
+  | Requests of one WebSocket or stream under way | `maxConcurrentRequests`, 32 | The others wait |
+  | How far a client may be behind on the change feed | `maxFeedBacklogBytes`, 16 MiB | It is disconnected, reconnects, and resumes or reads again |
+  | What is kept for a dropped feed | `feedResume.maxBytes`, 4 MiB; `feedResume.maxDropped`, 2,000 feeds, 20 of one identity | The feed starts over (`onReconnect`) |
+
+  Raise `maxConcurrentRequests` where commands of one client wait for each other (long polls). Split a bulk write
+  that emits more than `maxFeedBacklogBytes`. A `StreamTransport` doesn't reopen its feed by itself: read again in
+  `onClose`. If you chain hundreds of conditions with `or(or(a, b), c)`, write `or(...conditions)` or `inList(…)`.
+- **WebSocket servers:** set `maxPayload` on your `WebSocketServer`. Its default of 100 MiB is what one message may weigh
+  before anyone is authenticated. A connection that `context` refuses is closed with code 1008.
+- **README's server sample:** if you copied it, add a `context` to `createRequestListener`, and change the write rule to
+  `ctx.identity !== null && record.owner === ctx.identity.id`.
+- **Durable Objects:** if your object takes events at a `/publish` or `/notify` path of `fetch`, anyone your Worker
+  forwards can call it: move it to a method of the object ([durable-object-host.md](durable-object-host.md)).
+  `publish()` no longer sends events of models your `models` or `expose` leave out, and takes the fields the policy
+  hides out of what each reader gets.
+- **A transport adapter of your own:** `subscribe` may get `false` as `resume` (a transport that can't resume). Implement
+  `published(event, ctx)` if it is served by a `DurableObjectSocketHost` and hides fields.
 
 ## SQLite and D1
 
@@ -346,6 +457,7 @@ are plain objects now, and can't be restored.
   `SyncBackend` forwards it.
 - `SqlDialect.createIndex(model, name, keys, unique, columnTypes?, where?, keyed?)` takes `IndexKey[]`;
   new members `maxIdentifierLength`, `jsonKey`, optional `anyOf`, `collation` and `json.containsAny`.
-  `fullText.match` and `rank` get the parsed query as a third argument, an SQL expression with one `?`
+  `stringFn` and `caseFold` are given a stand-in for the operand's SQL, and may only place it in what they return, not
+  read it. `fullText.match` and `rank` get the parsed query as a third argument, an SQL expression with one `?`
   (`fullText.parsed`). A dialect that ignores it goes on getting the query as typed, and is not asked for
   `match: "any"`.
