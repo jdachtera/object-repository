@@ -195,8 +195,8 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
   pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to, and so are
   the computed ones beside it.
 - **Search:** a `text` index is Mongo's text index, which `search(query, { index })` reads through as
-  `$text` (one text index per collection: a second declared one is searched the portable way). `nearest()`
-  compares in the process. `$text` can't require several words, so each is searched for by itself, in one
+  `$text` (one text index per collection: the first declared is built, and any other is searched the portable
+  way and reported through `onProvisionError`). `nearest()` compares in the process. `$text` can't require several words, so each is searched for by itself, in one
   aggregation, and what all of them find is kept.
   - Words match in any form their `language` gives them, and its stop words are ignored. Without a `language`
     that is English, Mongo's default; `language: "none"` matches words as they are. A record's own `language`

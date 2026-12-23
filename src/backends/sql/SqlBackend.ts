@@ -3001,7 +3001,9 @@ export class SqlBackend
     // Nor bitwise operators, nor `jsonb_typeof` / `#>` (the JSON tests).
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
     const json = !!this.dialect.collation && !!this.dialect.json && JSON_TEST.test(serialized);
-    if (!longList && !foldsCase && !bitwise && !json) return this.dialect;
+    // Nor a collation in an expression.
+    const collates = !!this.dialect.collation && !!this.dialect.codePoint && TEXT_LITERAL.test(serialized);
+    if (!longList && !foldsCase && !bitwise && !json && !collates) return this.dialect;
     return this.alterDialect();
   }
 
@@ -3810,6 +3812,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     ...dialect,
     columnType: (type) => dialect.columnType(type).replace(/ COLLATE "[^"]*"/g, ""),
     anyOf: undefined,
+    codePoint: undefined, // it compares any text by code point
     caseFold: undefined,
     stringFn: undefined, // no `substr`: the string functions run in memory
     json: undefined, // no `jsonb_typeof`: JSON tests run in memory
@@ -3845,23 +3848,50 @@ function fullTextSearch(
     const params = [typed.replace(/\0/g, " ")];
     return { condition: { sql: fullText.match(columns, config), params }, score: { sql: fullText.rank(columns, config), params } };
   }
+  const oneWord = ({ words }: AskedTerm) => words.length === 1 || columns.length === 1;
+  /**
+   * Whether a record holds one of `terms`. The document of the index is the fields one after the other, in which the
+   * end of one and the start of the next read as a phrase: words are looked for there, a phrase in each field.
+   */
+  const holds = (terms: readonly AskedTerm[], name = config): Bound | null => {
+    const [words, phrases] = [terms.filter(oneWord), terms.filter((term) => !oneWord(term))];
+    const inDocument = words.length ? [{ sql: fullText.match(columns, name, parsed.query(name)), params: [parsed.value(words, [], true)] }] : [];
+    const inFields = phrases.flatMap((phrase) => {
+      const value = parsed.value([phrase], [], true);
+      return columns.map((column) => ({ sql: fullText.match([column], name, parsed.query(name)), params: [value] }));
+    });
+    const tests = [...inDocument, ...inFields];
+    if (tests.some(({ params }) => params[0] === null)) return null;
+    return { sql: `(${tests.map(({ sql }) => sql).join(" OR ")})`, params: tests.map(({ params }) => params[0]!) };
+  };
   if (include.length === 0) {
     // Nothing to look up or to rank by: each record is read. A stop word is in no index of its language, so the
     // excluded words are looked for in no language as well.
-    const excluded = parsed.value(exclude, [], true);
-    if (excluded === null) return null;
-    const configs = [...new Set([config, "simple"])];
-    const sql = configs.map((name) => `NOT (${fullText.match(columns, name, parsed.query(name))})`).join(" AND ");
-    return { condition: { sql, params: configs.map(() => excluded) }, score: { sql: "0", params: [] } };
+    const held = [...new Set([config, "simple"])].map((name) => holds(exclude, name));
+    if (held.some((test) => test === null)) return null;
+    return { condition: { sql: held.map((test) => `NOT ${test!.sql}`).join(" AND "), params: held.flatMap((test) => test!.params) }, score: { sql: "0", params: [] } };
   }
   // Ranked by the included terms alone: `ts_rank` counts how near an excluded word is to them as well.
-  const [included, all] = [parsed.value(include, [], any), parsed.value(include, exclude, any)];
+  const words = exclude.filter(oneWord);
+  const [included, all] = [parsed.value(include, [], any), parsed.value(include, words, any)];
   if (included === null || all === null) return null;
-  const condition = exclude.length
-    ? // With stop words alone to look for, the exclusions would be all that is left of it.
-      { sql: `${match} AND ${parsed.hasWords(query!)}`, params: [all, included] }
-    : { sql: match, params: [all] };
-  return { condition, score: { sql: rank, params: [included] } };
+  const conditions: Bound[] = [{ sql: match, params: [all] }];
+  // With stop words alone to look for, the exclusions would be all that is left of it.
+  if (words.length) conditions.push({ sql: parsed.hasWords(query!), params: [included] });
+  // What the index finds, held to its phrases. One of stop words alone is no condition, as in the query.
+  const phrases = include.filter((term) => !oneWord(term));
+  const asked = phrases.length && any ? [holds(include)] : phrases.map((phrase) => {
+    const held = holds([phrase]);
+    return held && { sql: `(NOT ${parsed.hasWords(query!)} OR ${held.sql})`, params: [held.params[0]!, ...held.params] };
+  });
+  const excluded = exclude.filter((term) => !oneWord(term));
+  const kept = excluded.length ? holds(excluded) : undefined;
+  if (kept === null || asked.some((test) => test === null)) return null;
+  conditions.push(...(asked as Bound[]), ...(kept ? [{ sql: `NOT ${kept.sql}`, params: kept.params }] : []));
+  return {
+    condition: { sql: conditions.map(({ sql }) => sql).join(" AND "), params: conditions.flatMap(({ params }) => params) },
+    score: { sql: rank, params: [included] }
+  };
 }
 
 /** How many vectors of a length pgvector can't compute with an exact search reads beside its own. */
@@ -3883,6 +3913,8 @@ function indexableVector(version: number, dimensions: number): VectorColumnType 
   return version >= 7 && dimensions <= 4000 ? "halfvec" : null;
 }
 
+/** A text among a plan's value expressions, which may be compared with no text column beside it. */
+const TEXT_LITERAL = /"type":"lit","value":"/;
 /** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
 const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)"/;
 

@@ -274,6 +274,34 @@ export interface ZonedFields {
   second: number;
 }
 
+/** An offset from UTC. Mongo reads one, and so does `Intl` in newer runtimes. */
+const OFFSET = /^[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?$/;
+const timezoneNames = new Map<string, string | null>();
+
+/** The name `Intl` has for `timezone` ("Europe/Berlin" for "europe/berlin"); `null` for one it doesn't know. */
+export function timezoneName(timezone: string): string | null {
+  let name = timezoneNames.get(timezone);
+  if (name !== undefined) return name;
+  try {
+    name = new Intl.DateTimeFormat("en-US", { timeZone: timezone }).resolvedOptions().timeZone;
+  } catch {
+    name = null;
+  }
+  if (timezoneNames.size < 1000) timezoneNames.set(timezone, name); // the names come from clients, too
+  return name;
+}
+
+/**
+ * Refuse a timezone there is none of, whatever the records hold: evaluated in memory, a date expression would fail
+ * over the first record with a date, and answer where there is none.
+ */
+export function checkTimezone(timezone: string | null | undefined): void {
+  if (!timezone || OFFSET.test(timezone) || timezoneName(timezone) !== null) return;
+  // A runtime that knows of none (some phones' JavaScript) can still ask a server.
+  if (timezoneName("Europe/Berlin") === null) return;
+  throw new TypeError(`Unknown timezone ${JSON.stringify(String(timezone).slice(0, 60))}: name one of the IANA database ("Europe/Berlin", "UTC").`);
+}
+
 /**
  * Decompose an epoch-ms instant into wall-clock fields, in an IANA `timezone` when given (DST-aware,
  * via `Intl`) or UTC otherwise. This is the single source of truth for `datePart`/`dateToString`, so a
@@ -292,6 +320,7 @@ export function zonedFields(ms: number, timezone?: string): ZonedFields {
       second: d.getUTCSeconds()
     };
   }
+  checkTimezone(timezone);
   const parts: Record<string, string> = {};
   const fmt = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
@@ -708,6 +737,8 @@ function applyArith(op: Exclude<ArithOp, "&" | "|" | "^">, a: number, b: number)
       return b === 0 ? 0 : a / b;
     case "%":
       return b === 0 ? 0 : a % b;
+    default:
+      throw new Error(`Unknown arithmetic operator ${JSON.stringify(op)}.`); // in a plan from a client
   }
 }
 

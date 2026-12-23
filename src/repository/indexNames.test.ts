@@ -31,7 +31,7 @@ describe("index names", () => {
       if ((await sql("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")).length === 0) return context.skip("the server has no pgvector");
       const { orm } = define([{ fields: ["embedding"], vector: { metric: "cosine" } }, { fields: ["embedding"], vector: { metric: "dot" } }], backend);
       await orm.ready();
-      const built = (await sql("SELECT indexdef FROM pg_indexes WHERE tablename = 'ixn_docs' AND indexdef LIKE '%hnsw%'")).map((row) => /vector_(\w+)_ops/.exec(String(row.indexdef))?.[1]);
+      const built = (await sql("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'ixn_docs' AND indexdef LIKE '%hnsw%'")).map((row) => /vector_(\w+)_ops/.exec(String(row.indexdef))?.[1]);
       expect(built.sort()).toEqual(["cosine", "ip"]);
     });
   });

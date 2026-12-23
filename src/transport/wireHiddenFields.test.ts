@@ -234,7 +234,7 @@ describe("a guest is told nothing of a hidden field", () => {
       const { send } = await serve(store);
       for (const property of ["$ROOT.secret", "$CURRENT.secret"]) expect(await send("queryUuids", query(everything, [{ property, descending: false, nulls: "last" }]))).toBe("BACKEND_ERROR");
       const zoned = { type: "datestring", format: "%Y", operand: field("n"), timezone: "$secret" };
-      expect(await send("aggregate", aggregate({ op: "maxText", value: zoned }))).toBe("BACKEND_ERROR");
+      expect(await send("aggregate", aggregate({ op: "maxText", value: zoned }))).toBe("INVALID_REQUEST"); // no timezone has the name
       await expect(store.query({ model: MODEL, where: { type: "expr", left: zoned, comparator: "=", right: lit("x") } } as never, SYSTEM_CONTEXT)).rejects.not.toThrow(/hash-|Abc-/);
     });
   });

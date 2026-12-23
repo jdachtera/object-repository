@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { checkTimezones, computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
@@ -1861,6 +1861,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * no-op but caught in `preprocessWhere`.
    */
   private guardOrder(order: readonly SortKey[]): void {
+    for (const { expr } of order) if (expr) checkTimezones(expr);
     // A computed key (`sort(lower(field("name")))`) is checked by each field it reads.
     const paths = order.flatMap((key) => (key.expr ? valueNodePaths(key.expr) : [key.property]));
     for (const path of paths) this.guardArrayPath(path);
@@ -2221,6 +2222,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   // the instances aren't put in the identity map there's no partial-load cache pollution.
 
   async runProject(plan: QueryPlan, selection: Selection, options?: ReadOptions): Promise<unknown[]> {
+    const check = (chosen: Selection): void => {
+      for (const sel of Object.values(chosen)) {
+        if (isValueExpr(sel)) checkTimezones(sel.serialize());
+        else if (sel !== true) check(sel);
+      }
+    };
+    check(selection);
+    for (const { expr } of plan.order) if (expr) checkTimezones(expr);
     plan = { ...plan, where: this.liveWhere(plan.where, options?.includeDeleted), order: await this.resolveOrder(plan.order) };
     const effective = await this.effectivePlan(plan);
     // The projection is derived from the selection here, *after* `effectivePlan` substituted, so it

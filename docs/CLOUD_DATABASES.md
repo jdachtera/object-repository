@@ -136,8 +136,8 @@ then collide.
 - **Firestore with MongoDB compatibility.** Indexes over arrays need multikey enabled at creation,
   which `MongoBackend` never requests. Test `contains`/`any` over array fields.
 - **Azure DocumentDB.** Partial unique indexes are enforced only under some filter conditions: test
-  that duplicates are rejected. Only one text index per collection is allowed, so a model with two
-  `text: true` indexes fails at `registerModel`.
+  that duplicates are rejected. As on Mongo, only one text index per collection is allowed: of two `text: true`
+  indexes the first declared is built.
 
 ## 5. Needs a new backend or dialect
 

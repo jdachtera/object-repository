@@ -126,6 +126,12 @@ export interface SqlDialect {
    * it in `CREATE TABLE`), and its text order is already the reference's.
    */
   readonly collation?: { readonly probe: string };
+  /**
+   * `text` compared by code point, as a text column is, where it comes from none (`cond(paid, "B", "a")`): the
+   * collation of the database or of the connection may put "a" before "B", or take the two cases for one. Left out
+   * where the engine compares any text so.
+   */
+  codePoint?(text: string): string;
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
@@ -561,6 +567,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       : undefined,
     columnType: (t) => typeOf(types, t, PG_DECIMAL),
     collation,
+    codePoint: collation && ((text) => `(${text} COLLATE "C")`),
     concat: (parts) => `(${parts.join(" || ")})`,
     bigintHole: "CAST(? AS bigint)",
     decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
@@ -690,6 +697,7 @@ export const mysqlDialect: SqlDialect = {
       : fn === "substr"
         ? { sql: `SUBSTRING(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
         : { sql: `REPLACE(${operand}, ?, ?)`, params: [args[0]!, args[1]!] },
+  codePoint: (text) => `(CONVERT(${text} USING utf8mb4) COLLATE ${MYSQL_COLLATION})`,
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,

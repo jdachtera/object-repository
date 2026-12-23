@@ -74,7 +74,7 @@ describe("Mongo value-expression compilation", () => {
   it("coerces unary minus, concat and coalesce for null parity", () => {
     expect(compile(neg(field("a")))).toEqual({ $multiply: [{ $ifNull: ["$a", 0] }, -1] });
     expect(compile(concat(field("a"), "x"))).toEqual({
-      $concat: [{ $ifNull: ["$a", ""] }, { $ifNull: [{ $literal: "x" }, ""] }]
+      $concat: [{ $ifNull: ["$a", ""] }, { $literal: "x" }]
     });
     expect(compile(coalesce(field("a"), field("b"), 3))).toEqual({ $ifNull: ["$a", { $ifNull: ["$b", { $literal: 3 }] }] });
   });

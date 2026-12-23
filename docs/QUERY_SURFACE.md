@@ -28,7 +28,13 @@ for application-level gaps.
 - **Distinct counts:** `countDistinct`, pushed down as `COUNT(DISTINCT)` on SQL and `$addToSet` + size
   on Mongo.
 - **Timezone-aware date bucketing:** `dateToString`/`year`/`hour(…, "Europe/Berlin")`, DST-aware on the
-  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo.
+  reference and the SQL engines (which reduce a zoned part in memory) and pushed down on Mongo. A timezone
+  there is none of is refused with a `TypeError` before a record is read (over the wire, as `INVALID_REQUEST`).
+- **Operands of another kind:** arithmetic reads each operand as JavaScript's `Number()` does (text is the
+  number it spells, true is 1, anything else 0), `concat` writes each as `String()` does, and values of two
+  kinds are never equal and have no order. What an engine would compute otherwise, or refuse, is computed in
+  memory over the rows the rest of the filter reads: arithmetic over a `text()` field, a `float()` in a
+  `concat`, `coalesce(field("count"), "none")`.
 - **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
@@ -81,8 +87,8 @@ for application-level gaps.
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
   Postgres and Mongo), whole words only, ties by uuid, under the collection's filter and a `PolicyBackend`'s
   read rule. Each is asked for the words, phrases and exclusions of the query, in its own syntax, never for the
-  text as typed. An excluded word takes no part in the ranking. An empty query finds every record, and one of
-  punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
+  text as typed. A phrase stands within one field. An excluded word takes no part in the ranking. An empty query
+  finds every record, and one of punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
   (Postgres compares them), and in what a stored text's words are, so that Postgres has `-19` for a word of
   "covid-19" and Mongo `5€` for one. On MySQL, IndexedDB, and SQLite under a read rule, it is the portable
   search, as for a query of more than 5,000 words. An

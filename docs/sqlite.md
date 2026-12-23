@@ -96,6 +96,8 @@ Everything compiles to SQL except:
 
 - A date part or `dateToString` with an IANA timezone. SQLite's `strftime` has no zones, so the rows are
   filtered or grouped in memory, with the same results as elsewhere.
+- A value expression over operands of another kind than its operator takes: arithmetic over a `text()` field, a
+  `float()` or `boolean()` in a `concat`, values of two kinds compared or side by side in a `coalesce` or `cond`.
 - Filters that can't be compiled whole. Their compilable part narrows the read, and the rest runs over
   those rows. `onScan` reports these.
 
