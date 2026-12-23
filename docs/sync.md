@@ -239,9 +239,10 @@ through the same instance by itself. On Cloudflare, see
 - **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
   finds the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made
   from. Its loaded records and live queries hear of what another tab wrote once that has been synced, with its own
-  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. One case is left
-  in based mode: an edit stored in the milliseconds in which another tab puts the server's version of that very
-  record in its place counts as made from that version.
+  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. In based mode
+  milliseconds are left in which two tabs can miss each other: an edit stored just while another tab puts the
+  server's version of that very record in its place counts as made from that version. Where that must not be, edit
+  and sync in one tab at a time.
 - **Migrations.** Each device migrates its own store, with the edits it hasn't pushed
   ([MIGRATIONS.md](MIGRATIONS.md#decorated-and-synced-stacks)). The server's log keeps every record as it was pushed,
   so a device that starts with an empty store gets those nobody has saved since in the old shape. For a renamed

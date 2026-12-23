@@ -105,6 +105,18 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
     expect(events).toHaveLength(3); // its own edit told once, not again when the server names it
   });
 
+  it("a record whose push one of them got no answer to is gone once another device has removed it", async () => {
+    const { tab, other, b, during } = await devices(mode);
+    await tab.notes.create({ uuid: "n2", title: "new" });
+    during.push = () => Promise.reject(new Error("answer lost"));
+    await expect(tab.sync()).rejects.toThrow("answer lost");
+    await b.sync();
+    await b.remove("n2");
+    await b.sync();
+    await settle([other, tab, b]); // the other tab knows of the push from the store alone
+    for (const device of [other, tab, b]) expect((await device.rows()).map(({ uuid }) => uuid)).toEqual(["n1"]);
+  });
+
   it("an answer that comes after the other tab has synced on undoes nothing of that", async () => {
     const { tab, other, b, during } = await devices(mode, true);
     await tab.edit("n1", { title: "A's" });

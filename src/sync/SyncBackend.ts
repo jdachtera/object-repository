@@ -388,10 +388,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly unanswered = new Set<string>();
   /** Who listens to this store's changes, … */
   private readonly listeners = new Set<(event: ChangeEvent) => void>();
-  /** … what the page of a pull under way has found here that they may not know of (`takePage`), … */
-  private found: Map<string, ChangeEvent> | null = null;
-  /** … and the last edit made here of each record, which they do, until the server names it. */
-  private readonly made = new Map<string, string>();
+  /** … the page of a pull under way, with what it found here that they may not know of (`takePage`), … */
+  private page: { first: boolean; found: Map<string, ChangeEvent> } | null = null;
+  /** … and the state of each record as last stored from here, which they do (`stampOf`), until a pull names it. */
+  private readonly heardOf = new Map<string, string>();
   /** What the `write` under way is to store. */
   private queue: Queued[] = [];
   /** Whether the bases are known to be under the keys used now (`BASE_KEYS`). */
@@ -809,7 +809,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const queued of made) {
         if (beaten.includes(queued)) continue;
         this.edited.set(keyOfChange(queued.change), queued.change.version);
-        this.made.set(keyOfChange(queued.change), queued.change.version);
+        this.stored(keyOfChange(queued.change), queued.change.record!);
       }
       // As the caller made them: a removal is stored as a tombstone, and the outbox is this layer's own.
       const stored = result.saved.filter(({ model }) => model !== OUTBOX_MODEL);
@@ -948,21 +948,33 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * here. Not on a first pull, which names every record.
    */
   private async takePage(changes: readonly SyncChange[], unsent: Unsent, first: boolean, ctx: Context): Promise<void> {
-    const found = (this.found = first ? null : new Map<string, ChangeEvent>());
+    const found = new Map<string, ChangeEvent>();
+    this.page = { first, found };
     try {
       await (this.based ? this.takeTheirs(changes, unsent, ctx) : this.receiveAll(changes, ctx));
     } finally {
-      this.found = null;
+      this.page = null;
     }
-    for (const event of found?.values() ?? []) for (const hear of [...this.listeners]) hear(event);
+    for (const event of found.values()) for (const hear of [...this.listeners]) hear(event);
   }
 
-  /** A pull names a record that is `here` already. What was made here itself is known here. */
+  /** A pull names a record that is `here` already. */
   private foundHere(key: string, incoming: SyncChange, here: JsonObject | undefined): void {
-    if (!this.found || !here) return;
-    const own = this.made.get(key) === incoming.version;
-    if (own) this.made.delete(key);
-    if (!own || versionOf(here) !== incoming.version) this.found.set(key, { model: incoming.model, uuid: incoming.uuid, kind: "saved", record: here });
+    if (!this.page || this.page.first || !here) return;
+    if (this.heardOf.get(key) !== this.stampOf(here)) this.page.found.set(key, { model: incoming.model, uuid: incoming.uuid, kind: "saved", record: here });
+    else if (versionOf(here) === incoming.version) this.heardOf.delete(key); // nothing older follows
+  }
+
+  /** `record` was stored from here, so the listeners have heard of it. (Of what a first pull brings, nothing is kept.) */
+  private stored(key: string, record: JsonObject | null): void {
+    if (this.page?.first) return;
+    if (record) this.heardOf.set(key, this.stampOf(record));
+    else this.heardOf.delete(key);
+  }
+
+  /** What tells one state of a stored record from another: field by field, its latest version alone doesn't. */
+  private stampOf(record: JsonObject): string {
+    return `${versionOf(record) ?? ""}${this.fieldLevel ? ` ${JSON.stringify(versionsOf(record))}` : ""}`;
   }
 
   /**
@@ -1098,10 +1110,10 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.pulledTo === undefined) {
       const state = await this.readLocal(STATE_MODEL, all(), ctx);
       this.readAside(state);
-      for (const { uuid, versions } of state) {
+      this.takeSent(state);
+      for (const { uuid } of state) {
         const row = String(uuid);
-        if (row.startsWith(SENT)) for (const version of versions as string[]) this.sent.set(version, row);
-        else if (row.startsWith(KEPT)) this.kept.add(row.slice(KEPT.length));
+        if (row.startsWith(KEPT)) this.kept.add(row.slice(KEPT.length));
         else if (row.startsWith(COUNTED)) this.counted.add(row.slice(COUNTED.length));
       }
       this.pulledTo = String(state.find(({ uuid }) => uuid === PULLED)?.cursor ?? "");
@@ -1218,6 +1230,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const rows = await this.localRecords(changes, ctx);
     const removes = changes.some((change) => change.kind === "removed" && isLive(rows.get(keyOfChange(change))));
     const queued = this.named || removes ? grouped(await this.outbox(ctx)) : null;
+    // Whether the server may have had what is removed: another tab may have pushed it (`unknownThere`).
+    const isMade = (change: SyncChange) => change.kind === "removed" && queued?.get(keyOfChange(change))?.some((entry) => entry.insert);
+    if (changes.some(isMade)) await this.readSent(ctx);
     if (this.retrying) {
       for (const [key, { over }] of this.aside) if (over !== undefined && versionOf(rows.get(key)) === over && !this.unsettled.has(key)) rows.delete(key);
     } else if (this.named) {
@@ -1285,6 +1300,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       return version !== undefined && version !== bases.get(key)?.version && version !== incoming.version && !unsent.has(key) && !this.isEdited(key);
     });
     if (strange.length) await this.noticeOthers(strange.map(([key]) => key), unsent, ctx);
+    const isUnbased = (key: string) => (bases.get(key)?.version ?? null) === null;
+    if ([...arriving].some(([key, incoming]) => incoming.kind === "removed" && unsent.has(key) && isUnbased(key))) await this.readSent(ctx);
     const taken: Array<[key: string, version: string]> = [];
     await this.write(() => {
       for (const change of changes) {
@@ -1305,7 +1322,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           if (!this.retrying) this.deferred.set(key, incoming); // what waits goes on waiting for the push's answer
           // A record made here in place of one that was removed: from here on, made after that removal. Were it pushed
           // as one there has never been, a later removal of its own would look like this one.
-          const unbased = (base?.version ?? null) === null && !base?.held;
+          const unbased = isUnbased(key) && !base?.held;
           const carried = unsent.get(key)?.some(({ change }) => this.sent.has(change.version));
           if (incoming.kind === "removed" && unbased && !carried) this.setBase(key, { version: incoming.version, held: false }, ctx);
           continue;
@@ -1370,8 +1387,14 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /** Queue the server's change as the local record. */
   private storeTheirs(change: SyncChange, ctx: Context): void {
     const { model, uuid } = change;
-    if (change.record) this.queue.push({ kind: "save", model, record: this.withDerived(model, received(change)), ctx, theirs: change, stored: () => this.setAside(keyOf(model, uuid), null) });
-    else if (change.kind === "removed") this.drop(model, uuid, ctx);
+    if (change.record) {
+      const record = received(change);
+      const stored = () => {
+        this.setAside(keyOf(model, uuid), null);
+        this.stored(keyOf(model, uuid), record);
+      };
+      this.queue.push({ kind: "save", model, record: this.withDerived(model, record), ctx, theirs: change, stored });
+    } else if (change.kind === "removed") this.drop(model, uuid, ctx);
   }
 
   /** The outbox entries in the store. */
@@ -1529,6 +1552,15 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return first;
   }
 
+  /** Read again what is noted as sent (`SENT`): another tab notes what it pushes as well. */
+  private async readSent(ctx: Context): Promise<void> {
+    this.takeSent(await this.readLocal(STATE_MODEL, all(), ctx));
+  }
+
+  private takeSent(rows: readonly JsonObject[]): void {
+    for (const { uuid, versions } of rows) if (String(uuid).startsWith(SENT)) for (const version of versions as string[]) this.sent.set(version, String(uuid));
+  }
+
   /** Forget what was noted of changes that aren't in the outbox any more: they were answered. */
   private async forgetSent(unsent: Unsent, ctx: Context): Promise<void> {
     if (!this.sent.size && !this.unanswered.size) return;
@@ -1591,6 +1623,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     // may still be getting, first. Were it only told of the edit, it would take one without a base for a new record,
     // though another device had removed this one meanwhile, and merge another with the change it was made from as
     // with somebody else's: what the edit took back of it would stay.
+    if (latest.some((change) => (bases.get(keyOfChange(change))?.version ?? null) === null && entriesOf.get(keyOfChange(change))!.length > 1)) await this.readSent(ctx);
     const asked = latest.flatMap((change) => {
       const key = keyOfChange(change);
       const base = bases.get(key)?.version ?? null;
@@ -1865,6 +1898,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const changed = saves.length ? Object.keys({ ...local, ...next }).filter((field) => isData(field) && !sameValue(local?.[field] ?? null, next?.[field] ?? null)) : [];
     const stored = () => {
       this.setAside(key, null);
+      this.stored(key, next);
       for (const write of saves) for (const field of changed) (write.received ??= new Set()).add(field);
     };
     if (next) {

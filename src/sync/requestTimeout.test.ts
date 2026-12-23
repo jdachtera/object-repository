@@ -131,6 +131,7 @@ describe.each(MODES)("a request that gets no answer [%s]", (mode) => {
       await settle([a, b], 1);
       await a.edit("n1", { title: "1" });
       if (other) {
+        await later(2); // the later edit, by the clock too
         await b.edit("n1", { body: "B's" });
         await b.sync();
       }
