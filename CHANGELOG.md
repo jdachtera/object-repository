@@ -347,8 +347,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - A write under a `PolicyBackend` is judged once more if the record has changed by the time it is written, and `write` is
   asked about up to three records of a save: the one sent, the stored one, and what the save makes of it. What a client
   is told of its save is the record as stored.
-- The writes of a `HooksBackend` hook, also with another manager's repository, are stored with the write the hook runs
-  for, or not at all, and the hook's `persist()` says which.
+- The writes of a `HooksBackend` hook, also with another manager's repository or on the store beneath a `PolicyBackend` or
+  `SyncBackend`, are stored with the write the hook runs for, or not at all, and the hook's `persist()` says which. One
+  the hook doesn't wait for needn't be caught: refused, it ended a Node process.
 - In memory and on IndexedDB `save()` writes only the changed fields, as on the other engines: a `patch()` made before
   the `persist()` isn't undone, and two tabs don't overwrite each other's fields.
 - In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, `removeWhere()` throws `ReferenceRestrictError` itself,
@@ -497,7 +498,13 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   again in one transaction was refused or lost there, and saving a record read after a patch undid the patch.
 - `upsert()` and `removeWhere()` missed records that were queued or being stored when they were called. `upsert()` and
   `restore()` stored edits of a held instance that were never saved (Postgres, MySQL).
+  Of two at once, the first stored the values of the second. An `upsert()` stores what it was given at the call.
+- SQL: of two managers that saved different fields of one record in the same flush, one lost its field without a word.
 - After a flush whose answer was lost, a field set back to its old value is written again.
+- When a `SyncBackend`'s `reconcile()` was refused because of saves that weren't persisted yet, the next `persist()`
+  resolved, and `get()` served a record that wasn't stored.
+- In a transaction on SQLite, D1, IndexedDB, Mongo and in memory, a `patch()` sees what the transaction's other
+  repositories have saved of the record, and brings an instance saved before it up to date.
 - Mongo: two processes that `create()` one record at the same moment were both told it was inserted; the second gets
   `UniqueConstraintError`, or `inserted: false` with `"ignore"`. A `create()` of a record another process had removed
   stored only a part of its fields. A deeply nested expression ran the process out of memory.

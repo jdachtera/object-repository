@@ -139,9 +139,10 @@ What an application on 3.0.0-rc.9 meets:
 - **In a transaction** on SQLite, D1, IndexedDB, Mongo and in memory, `get()` returns records as the transaction has left
   them, and `removeWhere()` throws `ReferenceRestrictError` at the call, not at the commit.
 - **Hooks:** what a `HooksBackend` hook saves is part of the write the hook runs for, also with a repository of another
-  manager: it is stored with that write or not at all, and the hook's `persist()` is told which. A `create()`,
-  `patch()` or `upsert()` in a hook is made after that write, and not if it is refused. An audit line that has to stay
-  when the write is refused must be written outside the hook.
+  manager and where the hook sits above a `PolicyBackend` or `SyncBackend` and writes to the store beneath: it is stored
+  with that write or not at all. rc.9 kept such a line when the `create()` or transaction was refused. To log refused
+  attempts too, write the line with `create()`: it is made after the write, whatever became of that. The hook's
+  `persist()` is told what became of the write, and needn't be caught where nobody waits for it.
 - **Patch operations come from their builders.** If your code writes them as plain objects (`{ kind: "inc", by: 1 }`),
   `patch()` refuses them: use `inc(1)`, `push(...)` and so on, or `set(value)` to store a value that looks like one.
 - **Records that are there already:** on Mongo, `create()` is refused, or tells that it gave way, where another
@@ -250,6 +251,8 @@ What an application on 3.0.0-rc.9 meets:
 - **Pushes under a policy** are held to what other processes store: where one was first, the push is read and judged
   again, and `beforeCommit` may be called again for it. Server code that calls `target.push()` itself while clients
   push from other processes passes `{ judge: (change) => change }` to take part in that.
+- **Saves that aren't persisted when a sync runs** are stored by its `reconcile()`. If that is refused, the next
+  `persist()` of the manager that saved them is refused with the same error, where it resolved before.
 - **Offline data:** use one local database, `SyncBackend` and transport for each signed-in account, and keep data you
   don't sync in a database of its own ([sync.md](sync.md)).
 - **Clients over `StreamTransport`:** update them before you give the server a schema version. One on rc.9 or before

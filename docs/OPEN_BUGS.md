@@ -23,6 +23,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `sync-log-not-migrated`, probed in every mode: a migration on the server doesn't reach the sync log. After a `renameField`, a device that starts with an empty store gets every record nobody has saved since without the renamed field. Keeping the old field declared with `mirrors` on the clients is the way around it ([sync.md](sync.md#guarantees--limits)).
 - `newly-hidden-field-refuses-edit`, probed in every mode: when a policy starts to hide a field, devices still hold it and send it with their next edit of each record. The server refuses that push (`FORBIDDEN`), and the edit goes to `onRejected`. The edit after it goes through. Needs a decision: refuse, or keep the stored value and take the rest.
 - `partition-move-field-level`, probed: with `fieldLevel`, a log split with `partition` and no `read` rule on the adapter, a record moved to another partition by a device that doesn't know a concurrent edit of another field arrives there with the old value of that field, and keeps it. With a `read` rule, as sync.md advises, it is right.
+- `whole-record-sync-loses-field`, probed, on rc.9 too: a `SyncBackend` without `fieldLevel` stores the whole record as its instance shows it. Where a transaction or a second manager writes another field of it at the same time, one of the two is lost though both are told it is stored. Turn `fieldLevel` on where that can happen.
 - `field-mode-seed-20040`, probed: one of 400 random histories of field-level sync ends with a value of a record that was removed. Not analysed.
 
 ## Low
@@ -55,6 +56,9 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 ### Writes and stores
 
 - `unique-value-after-whole-save`, probed on the SQL engines: a record saved whole under a stored uuid that was never read (`createInstance({ uuid })`) gives up a unique value, and an insert in the same `persist()` takes it: refused with `UNIQUE_CONSTRAINT`, as the insert goes first.
+- `read-while-written`, probed: a `get()` or `list()` under way while a write of the same record is told of puts the older record back into the repository until the next event. Saving the old value may then write nothing. What is stored stays right.
+- `cascade-hook-lines`, probed: where an `onDelete` cascade has to be worked out again, a hook's lines of the attempt before are told to be stored though they aren't.
+- `multiwrite-separate-accounts`, read: a manager over a `multiWriteBackend` and one directly over its primary don't tell each other of a refusal.
 - `raw-persist-untold`, probed: when the application calls `persist()` on the backend itself and that is refused, a manager's queued writes go with it, and its next `persist()` resolves.
 - `indexeddb-second-persist-waits`, probed: while another tab holds up an upgrade of the database, the first `persist()` rejects with `SchemaUpgradeBlockedError`, but a second one waits until that tab lets go.
 - `multiwrite-old-secondary`, probed: a secondary of `multiWriteBackend` that has no `takePending` (a backend of one's own from before it) keeps a batch the primary refused, and flushes it with the next `persist()`.
