@@ -707,10 +707,10 @@ export class BackendAdapter implements TransportAdapter {
 }
 
 /**
- * What a name alone would reach in a database besides models: its catalog (SQLite's, with the pragmas it reads as tables,
- * Postgres's, Mongo's), and the table SQLite keeps for a text index, which has the texts of every record.
+ * What a name alone would reach in a database besides models: its catalog (SQLite's, with the pragmas and the statistics it
+ * reads as tables, Postgres's, Mongo's), and the table SQLite keeps for a text index, which has the texts of every record.
  */
-const NO_MODEL = /^(sqlite_|pragma_|pg_|system\.)|__fts_/i;
+const NO_MODEL = /^(sqlite_|pragma_|dbstat$|pg_|system\.)|__fts_/i;
 
 /** How often a patch tries a record that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

@@ -382,8 +382,9 @@ export class SqlBackend
 
   registeredAs(model: string): string | undefined {
     if (this.indexes.has(model)) return model;
-    if (this.dialect.name === "postgres") return undefined; // quoted, a name is as it is written
-    return [...this.indexes.keys()].find((name) => name.toLowerCase() === model.toLowerCase());
+    const { name, maxIdentifierLength } = this.dialect; // (Postgres keeps the case of a quoted name, and cuts a longer one)
+    const table = (of: string) => (name === "postgres" ? of.slice(0, maxIdentifierLength) : of.toLowerCase());
+    return [...this.indexes.keys()].find((registered) => table(registered) === table(model));
   }
 
   async registerModel(model: string, indexes: IndexSpec[], fields: FieldSpec[] = []): Promise<void> {

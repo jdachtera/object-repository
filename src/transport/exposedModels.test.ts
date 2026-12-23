@@ -45,7 +45,7 @@ describe("a server with `models: null` and no `expose`", () => {
     };
     expect(await ask("exm_User")).toMatch(/"name":"Ann"/);
     const others = [
-      "exm_user", "EXM_USER", "sqlite_master", "SQLITE_SCHEMA", "sqlite_sequence", "pragma_table_list", "PRAGMA_database_list",
+      "exm_user", "EXM_USER", "sqlite_master", "SQLITE_SCHEMA", "sqlite_sequence", "pragma_table_list", "PRAGMA_database_list", "dbstat",
       "exm_User__fts_about", "exm_user__FTS_about_content", "pg_user", "PG_Tables", "pg_stat_activity", "system.profile", "system.views"
     ];
     const answers = await Promise.all(others.map(ask));
@@ -55,6 +55,19 @@ describe("a server with `models: null` and no `expose`", () => {
     const refused = answers.slice(engine === "sqlite" || engine === "mysql" ? 0 : 2);
     expect(refused).toEqual(refused.map(() => "FORBIDDEN_MODEL"));
     expect((await send(adapter, "persist", saving("sqlite_master"))).error?.code).toBe("FORBIDDEN_MODEL");
+    return null;
+  });
+
+  onEveryEngine(engines, "takes a name longer than a table's for no model that begins like it", async (store) => {
+    const name = `exm_${"n".repeat(59)}`; // 63 characters, where Postgres cuts a name
+    const secured = new PolicyBackend(store, { hide: (model) => (model === name ? ["passwordHash"] : null) });
+    const users = new RepositoryManager({ backend: store }).define({ name, properties: { name: text(), passwordHash: text() } });
+    await users.create({ uuid: "u", name: "Ann", passwordHash: "hash of ann" });
+    const adapter = new BackendAdapter({ backend: secured, models: null });
+    expect((await send(adapter, "query", about(name))).result).toEqual([{ uuid: "u", name: "Ann" }]);
+    for (const longer of [`${name}n`, `${name}_of_another`]) {
+      expect(JSON.stringify(await send(adapter, "query", about(longer)))).not.toContain("hash of ann");
+    }
     return null;
   });
 

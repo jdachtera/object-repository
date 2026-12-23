@@ -260,8 +260,9 @@ export interface SchemaAwareBackend {
    */
   registeredIndexes?(model: string): IndexSpec[] | undefined;
   /**
-   * The registered model that a read of `model` would read: `model` itself, or, where the store compares the names of its
-   * tables without case (SQLite, MySQL on some systems), the one that differs from it in that alone. `undefined` for none.
+   * The registered model that a read of `model` would read: `model` itself, or another one that the store takes it for
+   * (SQLite and, on some systems, MySQL compare the names of tables without case; Postgres cuts one to 63 bytes).
+   * `undefined` for none.
    */
   registeredAs?(model: string): string | undefined;
 }
