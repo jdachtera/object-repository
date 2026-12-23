@@ -730,7 +730,8 @@ function matchedCount(result: unknown): number {
 
 /** The `{ key: encodedId }` filter selecting one record by its model id. */
 function keyFilter(id: string, identity: MongoIdentity): MongoFilter {
-  return { [identity.field]: identity.encode(id) };
+  // (An object would be a condition: `{ $ne: "" }` finds any record.)
+  return { [identity.field]: identity.encode(String(id)) };
 }
 
 /** A `$text` query as the server reads it: the `parsedTextQuery` of its `explain`. */

@@ -24,6 +24,139 @@ const body = (json: string): never => JSON.parse(json) as never;
 const outcome = (act: () => unknown): Promise<unknown> =>
   Promise.resolve().then(act).then((answer) => (answer === null || answer === undefined || Array.isArray(answer) ? answer : "done"), (error: Error) => error.message);
 
+describe("a uuid from a request", () => {
+  const define = async (backend: Backend, softDelete = false) => {
+    const orm = new RepositoryManager({ backend });
+    const users = orm.define({ name: softDelete ? "rqv_soft" : "rqv_user", softDelete: softDelete as never, properties: { name: text(), role: text() } });
+    await orm.ready();
+    return users;
+  };
+
+  it("may be a driver's id, which no request can hold", async () => {
+    class ObjectId {
+      toString(): string {
+        return "ann";
+      }
+    }
+    const users = await define(new InMemoryBackend());
+    await users.create({ uuid: "ann", name: "Ann" });
+    const id = new ObjectId() as never;
+    expect([(await users.get(id))?.name, (await users.getMany([id])).length, (await users.patch(id, { name: "Anna" }))?.name]).toEqual(["Ann", 1, "Anna"]);
+    await users.remove({ uuid: id } as never).persist();
+    expect(await users.all().count()).toBe(0);
+  });
+
+  onEveryEngine(engines, "is text, or names no record", async (backend) => {
+    const seen: unknown[] = [];
+    for (const softDelete of [false, true]) {
+      const seeded = await define(backend, softDelete);
+      for (const uuid of ["ann", "bob", "1"]) await seeded.create({ uuid, name: uuid, role: "user" });
+      for (const uuid of ['{"$ne":""}', '{"$gt":""}', '["ann"]', '[["ann"]]', "1", "true"]) {
+        const users = await define(backend, softDelete); // another request's, which has read nothing
+        const write = async (queue: () => unknown) => {
+          queue();
+          await users.persist();
+        };
+        seen.push([
+          uuid,
+          await outcome(() => users.get(body(uuid))),
+          await outcome(() => users.get(body(uuid), { includeDeleted: true })),
+          await outcome(() => users.getMany([body(uuid)])),
+          await outcome(() => users.patch(body(uuid), { role: "admin" })),
+          await outcome(() => users.patch(body(uuid), { role: "admin" }, { returning: true })),
+          await outcome(() => users.patch(body(uuid), { role: "admin" }, { where: eq("role", "user") })),
+          await outcome(() => write(() => users.remove({ uuid: body(uuid) } as never))),
+          await outcome(() => write(() => users.save({ uuid: body(uuid), name: "mine", role: "admin" } as never))),
+          softDelete ? await outcome(() => users.restore(body(uuid))) : null
+        ]);
+      }
+      const stored = await (await define(backend, softDelete)).all().includeDeleted().sort("uuid").list();
+      expect(stored.map(({ uuid, name, role }) => [uuid, name, role])).toEqual([["1", "1", "user"], ["ann", "ann", "user"], ["bob", "bob", "user"]]);
+    }
+    for (const [uuid, one, deleted, many, patched, returned, guarded, removed, saved, restored] of seen as unknown[][]) {
+      expect([one, deleted, many, patched, returned, guarded, restored], String(uuid)).toEqual([null, null, [], null, null, null, null]);
+      for (const refusal of [removed, saved]) expect(refusal, String(uuid)).toMatch(/^A uuid is a string, not /);
+    }
+    return seen;
+  });
+});
+
+describe("a record given under somebody else's uuid", () => {
+  const define = async (backend: Backend) => {
+    const orm = new RepositoryManager({ backend });
+    const notes = orm.define({
+      name: "rqv_note",
+      properties: { owner: text({ required: true }), title: text(), at: date(), pages: relationToMany<{ uuid: string }>({ model: "rqv_page", remoteProperty: "note" }) }
+    });
+    orm.define({ name: "rqv_page", properties: { at: date(), note: relationToOne<{ uuid: string }>({ model: "rqv_note", remoteProperty: "pages" }) } });
+    await orm.ready();
+    return { orm, notes };
+  };
+  const seeded = async (backend: Backend) => {
+    const { orm, notes } = await define(backend);
+    await notes.removeWhere(all());
+    await notes.create({ uuid: "anns", owner: "ann", title: "hers" });
+    await notes.create({ uuid: "bobs", owner: "bob", title: "his" });
+    return { orm, notes };
+  };
+  const stored = async (backend: Backend) => (await (await define(backend)).notes.all().sort("uuid").list()).map(({ uuid, owner, title }) => [uuid, owner, title]);
+  const both = [["anns", "ann", "hers"], ["bobs", "bob", "his"]];
+
+  onEveryEngine(engines, "isn't written over it by an upsert that leaves it out, nor by a patch of the uuid", async (backend) => {
+    const seen: unknown[] = [];
+    const mine = (uuid: string) => and(eq("uuid", uuid), eq("owner", "bob"));
+    const attempts: Array<(notes: Awaited<ReturnType<typeof define>>["notes"], orm: RepositoryManager) => Promise<unknown>> = [
+      (notes) => notes.upsert(mine("anns"), { set: { owner: "bob", title: "taken" } }),
+      (notes) => notes.upsert(eq("title", "new"), { set: { owner: "bob" }, setOnInsert: { uuid: "anns" } }),
+      (_notes, orm) => orm.transaction(async (tx) => void (await tx.repository("rqv_note").upsert(mine("anns"), { set: { owner: "bob", title: "taken" } as never }))),
+      (notes) => notes.patch("bobs", { uuid: "anns", title: "taken" }),
+      (notes) => notes.patch("bobs", { uuid: "anns", title: "taken" }, { where: eq("owner", "bob") }),
+      (notes) => notes.patch("bobs", { uuid: "anns", title: "taken" }, { returning: true }),
+      (notes) => notes.patchWhere(mine("bobs"), { uuid: "anns", title: "taken" }),
+      (notes) => notes.patchWhere(eq("owner", "bob"), { uuid: "anns", title: "taken" }),
+      (_notes, orm) => orm.transaction(async (tx) => void (await tx.repository("rqv_note").patch("bobs", { uuid: "anns" } as never)))
+    ];
+    for (const attempt of attempts) {
+      const { orm, notes } = await seeded(backend);
+      const outcome = await attempt(notes, orm).then(() => "stored", (error: { code?: unknown }) => error.code);
+      seen.push([outcome, await stored(backend)]);
+    }
+    expect(seen).toEqual([...Array(3).fill(["UNIQUE_CONSTRAINT", both]), ...Array(6).fill(["VALIDATION_FAILED", both])]);
+
+    // The record's own uuid is no change of it, and what is new or one's own is stored as before.
+    const { notes } = await seeded(backend);
+    await notes.patch("bobs", { uuid: "bobs", title: "whole" });
+    await notes.patchWhere(mine("bobs"), { uuid: "bobs", owner: "bob" });
+    expect((await notes.upsert(mine("bobs"), { set: { title: "again" } })).title).toBe("again");
+    expect((await notes.upsert(mine("more"), { set: { title: "new" } })).uuid).toBe("more");
+    expect((await notes.upsert(eq("uuid", "last"), { set: { owner: "bob", title: "new" } })).uuid).toBe("last");
+    const after = await stored(backend);
+    expect(after).toEqual([["anns", "ann", "hers"], ["bobs", "bob", "again"], ["last", "bob", "new"], ["more", "bob", "new"]]);
+    return [seen, after];
+  });
+
+  onEveryEngine(engines, "isn't what others read there before it is stored, or once it is refused", async (backend) => {
+    const seen: unknown[] = [];
+    for (const readFirst of [true, false]) {
+      for (const refused of [null, { title: "taken" }, { owner: "eve", at: "soon" }, { owner: "eve", pages: [{ uuid: "p", at: "soon" }] }]) {
+        await seeded(backend);
+        const { notes } = await define(backend); // a server's, for all of its requests
+        if (readFirst) await notes.all().list();
+        if (refused) expect(() => notes.save({ uuid: "anns", ...refused } as never)).toThrow();
+        else notes.createInstance({ uuid: "anns", owner: "eve", title: "taken" }); // to look at, and then not saved
+        const got = [await notes.get("anns"), ...(await notes.getMany(["anns"])), ...(await notes.all().filter(eq("uuid", "anns")).list())];
+        seen.push(got.map((note) => [note?.owner, note?.title]));
+        const note = (await notes.get("anns"))!;
+        note.title = "hers, edited";
+        await notes.save(note).persist();
+        seen.push((await stored(backend))[0]);
+      }
+    }
+    expect(seen).toEqual(Array(8).fill([Array(3).fill(["ann", "hers"]), ["anns", "ann", "hers, edited"]]).flat());
+    return seen;
+  });
+});
+
 describe("a number from a request", () => {
   const define = async (backend: Backend) => {
     const orm = new RepositoryManager({ backend });
