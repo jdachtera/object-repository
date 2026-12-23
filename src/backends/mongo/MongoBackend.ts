@@ -3473,14 +3473,17 @@ function dateText(format: string, date: MongoExpr, timezone: string | undefined)
   const at = { date: "$$date", ...(timezone ? { timezone: mongoTimezone(timezone) } : {}) };
   const [first, last] = WRITABLE_DATES;
   const writable = { $or: [{ $eq: ["$$date", null] }, { $and: [{ $gte: ["$$date", first] }, { $lt: ["$$date", last] }] }] };
-  const parts = format.split(/(%[%YmdHMS])/).filter(Boolean).map((piece): MongoExpr => {
+  const pieces = format.split(/(%[%YmdHMS])/).filter(Boolean);
+  const parts = pieces.map((piece): MongoExpr => {
     const token = DATE_TOKENS[piece];
     if (!token) return { $literal: piece === "%%" ? "%" : piece };
     const [operator, width] = token;
     const digits = { $ifNull: [{ $toString: { [operator]: at } }, ""] }; // no date is none of these: see `isConstant`
     return { $concat: [{ $substrCP: ["0".repeat(width), 0, { $max: [0, { $subtract: [width, { $strLenCP: digits }] }] }] }, digits] };
   });
-  const native = { $dateToString: { format: textArgument(format), ...at } };
+  // A letter the reference doesn't know stays as it is; Mongo refuses some, and has a meaning for others.
+  const known = pieces.map((piece) => (DATE_TOKENS[piece] || piece === "%%" ? piece : piece.replaceAll("%", "%%"))).join("");
+  const native = { $dateToString: { format: textArgument(known), ...at } };
   return { $let: { vars: { date }, in: { $cond: [writable, native, { $concat: parts }] } } };
 }
 

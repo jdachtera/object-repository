@@ -671,7 +671,7 @@ function readsText(node: ValueNode, columns?: ReadonlyMap<string, string>): bool
   const reads = (value: ValueNode): boolean => readsText(value, columns);
   switch (node.type) {
     case "field":
-      return node.path === "uuid" || columns?.get(node.path) === "text";
+      return node.path === "uuid" || ["text", "json"].includes(columns?.get(node.path) ?? ""); // a json() column is a text
     case "concat":
     case "coalesce":
       return node.operands.some(reads);
@@ -863,8 +863,9 @@ export function compileAggregate(
     groupCols.push(`${g.sql} AS g${i}`);
     // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
     // refuses a constant in GROUP BY (or takes a whole number for a position): it is selected only. pg-mem (asked for `repeatKeys`) crashes on
-    // such a select, so there the aggregate is reduced in memory.
-    if (isConstant(plan.groupBy[i]!)) {
+    // such a select, so there the aggregate is reduced in memory. (So is one an operator makes of its operands: an
+    // ordering against null never holds.)
+    if (isConstant(plan.groupBy[i]!) || g.sql === "TRUE" || g.sql === "FALSE") {
       if (repeatKeys) return null;
       continue;
     }

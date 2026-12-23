@@ -42,7 +42,10 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `soft-removed-not-persisted`, probed: a record soft-removed and not persisted yet is left out by `list()`, but found by `nearest()`, by `search()` through a text index on SQLite, Postgres and Mongo, and counted by `count()`.
 - `restored-deletedAt`, probed: after `restore()` the cached instance has `deletedAt: null`, one loaded anew has none.
 - `nearest-on-any`, probed with the compiler: on a `Repository<any>`, `nearest()` takes no field name. One typed by `define()` is fine.
-- `tiny-vectors-32bit`, estimated: on Postgres, stored vectors of a length around 1e-23 to 1e-20 can rank imprecisely.
+- `tiny-vectors-32bit`, probed: on Postgres, an exact cosine search can rank stored vectors of a length around 1e-22 to 1e-21 wrongly. Other lengths and metrics are right. Checking each vector's length would double the time of every such search.
+- `mysql-negative-zero-group`, probed: grouping by a computed value that is 0 in one record and -0 in another gives two groups with the key 0 on MySQL, one on the reference.
+- `fractional-mod`, probed on SQLite, Postgres and MySQL: `mod()` by a fraction takes the rest of the quotient as the engine rounds it: 1.5 by 0.1 is 0 there and 0.0999… in JavaScript.
+- `mongo-number-in-odd-text`, read: in a path of an `embedded()` or undeclared field, arithmetic on Mongo counts a text in hexadecimal, octal or binary (`"0x10"`) and an array of one number as 0, where the reference reads the number.
 
 ### Writes and stores
 

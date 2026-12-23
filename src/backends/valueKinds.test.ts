@@ -189,6 +189,16 @@ describe("an operator over operands of another kind than it takes", () => {
     };
   });
 
+  onEveryEngine(engines, "a json() field, and a test that never holds, are group keys", async (backend) => {
+    const rows = await seed(backend);
+    const groups = async (expr: ValueExpr) =>
+      (await rows.all().groupByExpr(expr, (g) => ({ count: g.count() }))).map((group) => [group.key, group.count]).sort(byText);
+    return { json: await groups(field("meta")), never: await groups(cmp(field("price"), "<", null)) };
+  });
+
+  onEveryEngine(engines, "a letter dateToString doesn't know stays as it is", (backend) =>
+    answers(backend, { odd: dateToString(field("day"), "%q %j %Y%%q") }));
+
   onEveryEngine(engines, "a divisor the engine finds to be zero while it plans the query divides nothing", (backend) =>
     answers(backend, {
       byText: div(anyOf(field("day"), "x"), cond(anyOf(true, field("n")), 0, field("price"))),
