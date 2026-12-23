@@ -65,13 +65,16 @@ async function refresh() {
     `avg <b>$${totals.avg.toFixed(2)}</b>`;
 }
 
+/** What is stored is for whoever writes it to choose: text, not markup. */
+const esc = (text) => String(text).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+
 function drawChart(groups) {
   const max = Math.max(1, ...groups.map((g) => g.revenue));
   $("chart").innerHTML = groups
     .map((g) => {
       const pct = (g.revenue / max) * 100;
       return `<div class="bar-row">
-        <span class="bar-label">${g.key}</span>
+        <span class="bar-label">${esc(g.key)}</span>
         <span class="bar-track"><span class="bar-fill" style="width:${pct}%"></span></span>
         <span class="bar-val">$${Math.round(g.revenue).toLocaleString()}<small> · ${g.n.toLocaleString()}</small></span>
       </div>`;
