@@ -1,7 +1,7 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { compareJson, foldText } from "./nodes.ts";
+import { asciiLower, compareJson, foldText } from "./nodes.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
 import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
@@ -155,9 +155,9 @@ export function applyFn(name: ValueFn, given: JsonValue | undefined, args: reado
     case "replaceAll":
       return typeof value === "string" ? value.split(args[0] as string).join(args[1] as string) : null;
     case "lower":
-      return typeof value === "string" ? value.replace(/[A-Z]/g, (c) => c.toLowerCase()) : null;
+      return typeof value === "string" ? asciiLower(value) : null;
     case "upper":
-      return typeof value === "string" ? value.replace(/[a-z]/g, (c) => c.toUpperCase()) : null;
+      return typeof value === "string" ? value.replace(/[a-z]+/g, (run) => run.toUpperCase()) : null;
     case "toNumber":
     case "toInt": {
       const n = typeof value === "number" ? value : typeof value === "string" && NUMERIC_TEXT.test(value) ? Number(value) : NaN;
@@ -280,6 +280,7 @@ const timezoneNames = new Map<string, string | null>();
 
 /** The name `Intl` has for `timezone` ("Europe/Berlin" for "europe/berlin"); `null` for one it doesn't know. */
 export function timezoneName(timezone: string): string | null {
+  if (timezone.length > 100) return null; // none is as long, and a thousand of a client's would be kept below
   let name = timezoneNames.get(timezone);
   if (name !== undefined) return name;
   try {

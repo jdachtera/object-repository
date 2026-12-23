@@ -357,14 +357,17 @@ export class Size implements Expression {
   }
 }
 
-/** What `fold` makes of text: NFKD, without combining marks, lowercased. */
+/**
+ * What `fold` makes of text: NFKD, without combining marks, lowercased. The marks go first as well: normalizing puts a
+ * run of them in order, which takes a time that grows with the square of its length (64 KB of them half a second).
+ */
 export function foldText(value: string): string {
-  return value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+  return value.replace(/\p{M}+/gu, "").normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
 }
 
 /** ASCII-only lowercasing — A–Z → a–z, everything else untouched (matches stock SQLite `lower()`). */
 export function asciiLower(value: string): string {
-  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return value.replace(/[A-Z]+/g, (run) => run.toLowerCase());
 }
 
 export class TextMatch implements Expression {
@@ -376,11 +379,18 @@ export class TextMatch implements Expression {
     readonly fold = false
   ) {}
 
+  private folded(text: string): string {
+    return this.fold ? foldText(text) : this.caseInsensitive ? asciiLower(text) : text;
+  }
+
+  /** The text to look for as it is compared: folded once, not for each record. */
+  private needle: string | undefined;
+
   match(record: JsonObject): boolean {
     const value = getPath(record, this.property);
     if (typeof value !== "string") return false;
-    const haystack = this.fold ? foldText(value) : this.caseInsensitive ? asciiLower(value) : value;
-    const needle = this.fold ? foldText(this.value) : this.caseInsensitive ? asciiLower(this.value) : this.value;
+    const haystack = this.folded(value);
+    const needle = (this.needle ??= this.folded(this.value));
     switch (this.mode) {
       case "prefix":
         return haystack.startsWith(needle);

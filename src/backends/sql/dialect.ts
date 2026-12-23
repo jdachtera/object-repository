@@ -845,8 +845,11 @@ const MAX_TS_WORD = 2_046;
 /** `text` as an operand of `to_tsquery`: within the quotes nothing is an operator, whatever it holds. */
 const tsOperand = (text: string): string => `'${text.replace(/['\\]/g, "$&$&")}'`;
 
-/** A tag or a character reference of HTML by itself: Postgres reads it as one, and leaves it out of the index. */
-const MARKUP = /^[^\p{L}\p{N}\p{M}]*(?:&#?\w+;|<\/?\w[^<>]*>)[^\p{L}\p{N}\p{M}]*$/u;
+/**
+ * A tag or a character reference of HTML by itself: Postgres reads it as one, and leaves it out of the index. The tag is
+ * the one with the term's first letter (a term has one): what follows is then read once, not for each `<_>` before it.
+ */
+const MARKUP = /^[^\p{L}\p{N}\p{M}]*(?:&(?=#?\w*[\p{L}\p{N}\p{M}])#?\w+;|<(?=[^<>]*[\p{L}\p{N}\p{M}])\/?\w[^<>]*>)[^\p{L}\p{N}\p{M}]*$/u;
 /** A sign with a word right behind it: Postgres may take the two, and a word before the sign, for one. */
 const JOINED = /[^\s\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}]/u;
 
