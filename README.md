@@ -194,6 +194,10 @@ users.all().where({ age: "old" });        // compile error: age is a number
 await users.patch(id, { age: "old" });    // compile error: patches are typed too
 ```
 
+The object is a program: a value taken from a request unchecked may be an operator (`{ "$ne": "" }`). Check that it is a
+string, or use `filter(eq(…))`; [docs/deployment.md](docs/deployment.md#route-handlers-of-your-own) has the rest of what a
+route handler has to see to.
+
 ### Live queries
 
 `liveQuery` re-runs a query after each committed change that could affect it, local or from the
@@ -449,6 +453,9 @@ const people = mongoCollection(repo);
 await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] }).sort({ age: -1 }).limit(20).toArray();
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```
+
+A filter or an update from a request is code, as it is to Mongo: `{ email: req.body.email }` matches any record if that is
+`{ "$ne": "" }`. Check the types of what goes into one.
 
 As in Mongo, `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` write a document only while it still matches, so
 of several workers that claim jobs with one filter each gets a job of its own. `replaceOne` finds and then saves.

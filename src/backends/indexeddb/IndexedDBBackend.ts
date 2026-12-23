@@ -1011,9 +1011,13 @@ function exactRangeFor(comparator: Comparator, value: JsonValue, keyRange: typeo
   if (typeof value !== "number" && typeof value !== "string") return null;
   const [low, high] = typeClass(value);
   const open = comparator === ">" || comparator === "<";
-  return comparator === ">" || comparator === ">="
-    ? keyRange.bound(value, high, open, typeof value === "string")
-    : keyRange.bound(low, value, false, open);
+  try {
+    return comparator === ">" || comparator === ">="
+      ? keyRange.bound(value, high, open, typeof value === "string")
+      : keyRange.bound(low, value, false, open);
+  } catch {
+    return null; // no key is below "", nor above Infinity: an empty range, as in `boundRange`
+  }
 }
 
 /** `boundRange`, clamped as `exactRangeFor` is: both ends must be numbers, or both strings. */

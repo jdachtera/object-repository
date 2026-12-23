@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { checkTimezones, computedNumber, decodeGroupKey, decodeStored, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, isForeign, keyedComparand, keyType, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { checkTimezones, computedNumber, decodeGroupKey, decodeStored, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNoValue, foldNulComparand, foldSortValue, foldUnorderedComparand, isForeign, keyedComparand, keyType, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { TextKeys } from "../expressions/textKeys.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
@@ -24,6 +24,7 @@ import { UniqueConstraintError } from "../backends/util/unique.ts";
 import type { OnDelete, RelationToManyProperty, RelationToOneProperty } from "../properties/RelationProperty.ts";
 import type { AnyProperty, InferModel, PropertyMap, Snapshot } from "../properties/infer.ts";
 import { backOff, PatchContentionError, patchReturning } from "./returning.ts";
+import { uuidsNamed } from "../backends/util/scan.ts";
 import { unchanged, unchangedInside } from "../backends/util/unchanged.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { hasNode, namedPaths } from "../expressions/names.ts";
@@ -78,6 +79,9 @@ const CHECKED_ATTEMPTS = 64;
 /** How many values the filter of one of its writes may compare: a server's store may be a D1, which binds 100 in a statement. */
 const CHECKED_VALUES = 80;
 
+/** How many instances that were made under a uuid of their own and not saved yet are remembered (`createInstance`). */
+const MAX_MADE = 10_000;
+
 const COMPUTED_RANGE: Readonly<Record<string, number>> = {
   integer: Number.MAX_SAFE_INTEGER,
   float: Number.MAX_VALUE,
@@ -92,13 +96,40 @@ const BUILTIN_ACCEPTS: Readonly<Record<string, readonly ValueKind[]>> = {
 };
 
 /**
- * A uuid can't hold U+0000 (NUL): Postgres can't store it, so it is refused on every engine, as a `text()`
- * value holding one is — which lets a comparison with one be answered without the store.
+ * The uuid that `value` is; `undefined` for what is none, under which there is no record. A uuid is text, and nothing else
+ * from a request is one: an object (`{ "$ne": "" }`) would be a condition to Mongo, and `["<uuid>"]` a record's uuid to a
+ * store that makes text of it, past an application that has looked for the record and found none. (An instance of a class,
+ * which no JSON makes, is taken at its text: a driver's ObjectId.) Nor can it hold U+0000 (NUL): Postgres can't store it, so
+ * it is refused on every engine, as a `text()` value holding one is.
  */
-function refuseNulUuid(uuid: unknown): void {
-  if (typeof uuid === "string" && uuid.includes("\u0000")) {
-    throw new ValidationError([{ message: "A uuid cannot contain U+0000 (NUL): Postgres can't store it", path: ["uuid"] }]);
-  }
+function uuidOf(value: unknown): Uuid | undefined {
+  const prototype: unknown = typeof value === "object" && value !== null && !Array.isArray(value) ? Object.getPrototypeOf(value) : null;
+  const uuid = prototype === null || prototype === Object.prototype ? value : String(value);
+  return typeof uuid === "string" && !uuid.includes("\u0000") ? uuid : undefined;
+}
+
+/** Refuse to write under what can't be a uuid (`uuidOf`). A record may be saved without one, and is given one then. */
+function refuseUuid(uuid: unknown): void {
+  if (uuid === undefined || uuid === null || uuidOf(uuid) !== undefined) return;
+  const other = Array.isArray(uuid) ? "an array" : `a value of type ${typeof uuid}`;
+  const message = typeof uuid === "string" ? "A uuid cannot contain U+0000 (NUL): Postgres can't store it" : `A uuid is a string, not ${other}`;
+  throw new ValidationError([{ message, path: ["uuid"] }]);
+}
+
+/**
+ * Whether a record has a plain object for a prototype. `Object.assign(record, body)` makes one of a key `__proto__` in a
+ * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (An instance of a
+ * class has a prototype that says of which.)
+ */
+function hasGivenPrototype(record: Record_): boolean {
+  const prototype = Object.getPrototypeOf(record) as { constructor?: unknown } | null;
+  if (prototype === null || prototype === Object.prototype) return false;
+  return !(Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function");
+}
+
+/** A record that is about to be stored has nothing from such a prototype any more. */
+function keepOwnFields(record: Record_): void {
+  if (hasGivenPrototype(record)) Object.setPrototypeOf(record, Object.prototype);
 }
 
 /** Resolves a model name to its repository (the RepositoryManager registry). */
@@ -194,6 +225,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly pending: PendingWrites;
   /** This repository's identity map, as the pending-write tracker keeps it in step. */
   private readonly holder: InstanceHolder;
+  /** The last instances made under a uuid they were given, until one is saved or the store tells of that uuid (`createInstance`). */
+  private readonly made = new Map<Uuid, Record_>();
   /**
    * Per loaded instance, its reference relations some of whose targets weren't found (removed, or not to be
    * read here): what it shows, for what is stored. As long as it shows that, it is unchanged.
@@ -303,10 +336,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const fields = new Set([...Object.keys(write.record), ...Object.keys(next ?? {})]);
         return !next || [...fields].every((name) => !writes(write, name) || this.sameStored(name, write.record[name], next[name]));
       });
+      const made = this.made.get(event.uuid);
+      this.made.delete(event.uuid);
       if (event.kind === "removed") {
         this.cache.deleteInstance(event.uuid);
         this.cache.deleteBaseline(event.uuid);
       } else if (next) {
+        // Made here, and saved by a transaction's repository: it is the record's instance, as it is when saved here.
+        if (made && !previous && !this.cache.getInstance(event.uuid) && this.isStoredAs(made, next)) {
+          this.cache.setInstance(event.uuid, made as InferModel<P>);
+        }
         // A write made through another Repository object (a transaction scope, a second manager, sync)
         // moves the baseline below; the cached instance has to move with it, or `get()` serves the old
         // values and the next save of it diffs them as edits against the new baseline — writing them
@@ -456,6 +495,16 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((item, i) => same(item, b[i])) : same(a, b);
   }
 
+  /** Whether the store holds for `instance` just what a save of it writes. */
+  private isStoredAs(instance: Record_, stored: JsonObject): boolean {
+    try {
+      const mine = this.serialize(instance);
+      return Object.keys(this.properties).every((name) => this.sameStored(name, mine[name], stored[name]));
+    } catch {
+      return false; // edited since to what can't be stored
+    }
+  }
+
   /** Whether `instance` holds something other than the stored record `was` in field `name`: an unsaved edit. */
   private editedSince(instance: Record_, was: JsonObject, name: string, property: AnyProperty): boolean {
     const empty: JsonValue = property.kind === "relationToMany" ? [] : null; // an absent list of references is an empty one
@@ -486,7 +535,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** A relation of an instance as it is stored: the records themselves where it embeds them, else their uuids. */
   private storedRelation(instance: Record_, name: string, property: RelationToOneProperty | RelationToManyProperty): JsonValue {
     const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
-    const of = (related: Record_): JsonValue => (embed ? embed.serialize(related, undefined, embed.readFrom(related)) : (related.uuid as JsonValue));
+    const of = (related: Record_): JsonValue => (embed ? embed.serializeEmbedded(related) : (related.uuid as JsonValue));
     const value = instance[name];
     const stored = property.kind === "relationToMany" ? (Array.isArray(value) ? (value as Record_[]) : []).map(of) : value ? of(value as Record_) : null;
     const gap = this.unresolved.get(instance)?.get(name);
@@ -726,10 +775,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   // --- unit of work: create / read / save / patch / upsert -----------------------------------
 
-  /** Build a validated, uuid-stamped instance (not yet persisted — call `save` + `persist`). */
+  /**
+   * Build a validated, uuid-stamped instance (not yet persisted — call `save` + `persist`, which store it whatever is
+   * stored under its uuid; `create` stores it only where nothing is).
+   */
   createInstance(data: Partial<InferModel<P>> = {}): InferModel<P> {
     const instance = this.buildInstance(data as Record_);
-    this.cache.setInstance(instance.uuid as Uuid, instance as InferModel<P>);
+    const uuid = instance.uuid as Uuid;
+    if (uuid !== (data as Record_).uuid) this.cache.setInstance(uuid, instance as InferModel<P>);
+    else {
+      // Under a uuid it was given there may be a record, which is what a `get()` is for until this one is saved: it may never
+      // be, and what others read, and save again, would have its values.
+      this.made.set(uuid, instance);
+      if (this.made.size > MAX_MADE) this.made.delete(this.made.keys().next().value!);
+    }
     return instance as InferModel<P>;
   }
 
@@ -738,9 +797,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * validates each given scalar, fills a default for each absent one, and starts relations empty.
    */
   private buildInstance(source: Record_): Record_ {
+    if (hasGivenPrototype(source)) source = { ...source };
     const uuid =
       typeof source.uuid === "string" && source.uuid.length > 0 ? source.uuid : this.generateId();
-    refuseNulUuid(uuid);
+    refuseUuid(uuid);
     const instance: Record_ = { uuid };
 
     for (const name of Object.keys(this.properties)) {
@@ -772,8 +832,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * as it does in a query; `{ includeDeleted: true }` returns it too (its marker set).
    */
   async get(uuid: Uuid, options?: ReadOptions): Promise<InferModel<P> | null> {
-    // No record has a uuid holding U+0000 (`refuseNulUuid`), and Postgres can't even bind one.
-    if (typeof uuid === "string" && uuid.includes("\u0000")) return null;
+    const named = uuidOf(uuid);
+    if (named === undefined) return null; // no such record
+    uuid = named;
     if (this.readThrough || options?.includeDeleted) {
       return ((await this.loadMany([uuid], { refresh: this.readThrough, includeDeleted: options?.includeDeleted }))[0] ?? null) as InferModel<P> | null;
     }
@@ -790,8 +851,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** The records among `uuids` that exist (soft-deleted ones only with `{ includeDeleted: true }`), as `get`. */
   async getMany(uuids: Uuid[], options?: ReadOptions): Promise<InferModel<P>[]> {
-    uuids = uuids.filter((uuid) => !(typeof uuid === "string" && uuid.includes("\u0000"))); // as `get`
-    const instances = await this.loadMany(uuids, { refresh: this.readThrough, includeDeleted: options?.includeDeleted });
+    const named = uuids.map(uuidOf).filter((uuid) => uuid !== undefined); // as `get`
+    const instances = await this.loadMany(named, { refresh: this.readThrough, includeDeleted: options?.includeDeleted });
     return instances as InferModel<P>[];
   }
 
@@ -812,6 +873,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   remove(instance: InferModel<P>, options?: { hard?: boolean }): this {
     this.assertNotMigrating("remove()");
     const record = instance as Record_;
+    refuseUuid(record.uuid);
     if (this.softDelete && !options?.hard) {
       record[this.softDelete.field] = new Date();
       this.enqueueSave(record);
@@ -830,7 +892,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   async restore(uuid: Uuid): Promise<InferModel<P> | null> {
     if (!this.softDelete) throw new Error(`restore() requires softDelete on "${this.modelName}".`);
-    if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
+    const named = uuidOf(uuid);
+    if (named === undefined) return null; // no such record
+    uuid = named;
     // As the store has it: it may have been removed by another process since it was read here.
     const [row] = await this.loadMany([uuid], { includeDeleted: true, refresh: true });
     if (!row) return null;
@@ -1165,12 +1229,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     options?: { where?: Expression; returning?: boolean }
   ): Promise<InferModel<P> | { before: Snapshot<P>; after: Snapshot<P> } | null> {
     this.assertImmediateWriteAllowed("patch()");
-    if (typeof uuid === "string" && uuid.includes("\u0000")) return null; // no such record (`refuseNulUuid`)
+    const named = uuidOf(uuid);
+    if (named === undefined) return null; // no such record
+    uuid = named;
     // Which windows are open decides the fields written — and a model declaring one is registered only
     // once that's known.
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = deriveOps(this.derived, this.mirrorOps(this.encodePatchOps(normalizePatch(spec))));
-    this.stampUpdatedAt(ops);
+    const ops = this.patchOps(spec, uuid);
     if (options?.returning) return this.patchReturningOne(uuid, ops, options.where);
     // The cached instance stays the record's one instance: the write brings it up to the patched values
     // (keeping fields edited here and not yet saved), so an object reached through a relation, or held
@@ -1187,6 +1252,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.cache.invalidateResults();
     await this.catchUp(seen);
     return this.get(uuid);
+  }
+
+  /**
+   * What `spec` writes, in stored form, to the record `uuid` (to several, without one). The uuid is what names a record:
+   * patched, the record would be written over the one of that uuid, or beside itself. A whole record may be given, though,
+   * with its own.
+   */
+  private patchOps(spec: PatchSpecFor<InferModel<P>>, uuid?: Uuid): Record<string, PatchOp> {
+    const given = normalizePatch(spec);
+    if (given.uuid && !(given.uuid.kind === "set" && given.uuid.value === uuid)) {
+      throw new ValidationError([{ message: `"uuid" can't be patched: it says which record is meant.`, path: ["uuid"] }]);
+    }
+    delete given.uuid;
+    const ops = deriveOps(this.derived, this.mirrorOps(this.encodePatchOps(given)));
+    this.stampUpdatedAt(ops);
+    return ops;
   }
 
   /** `patch(…, { returning: true })`: see there. */
@@ -1711,9 +1792,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   async patchWhere(filter: Expression, spec: PatchSpecFor<InferModel<P>>): Promise<number> {
     this.assertImmediateWriteAllowed("patchWhere()");
     if (this.mirrors.size > 0) await this.windows?.ready;
-    const ops = deriveOps(this.derived, this.mirrorOps(this.encodePatchOps(normalizePatch(spec))));
-    this.stampUpdatedAt(ops);
-    const pre = await this.preprocessWhere(filter.serialize());
+    const matching = filter.serialize();
+    const named = uuidsNamed(matching);
+    const ops = this.patchOps(spec, named?.length === 1 ? named[0] : undefined);
+    const pre = await this.preprocessWhere(matching);
     pre.node = substituteNode(pre.node, this.mirrors);
     const plan: QueryPlan = { model: this.modelName, where: pre.node, order: [], paging: { start: 0 } };
     if (this.batching()) return (await this.patchInTransaction(pre.node, ops)).length;
@@ -1763,6 +1845,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * `setOnInsert` values. Returns the resulting instance (re-read by `match`); an edit made on it and not saved yet stays
    * one, and isn't stored.
    *
+   * A uuid given for the new record, by `match` too, is a new one: where a record of that uuid is stored which `match`
+   * leaves out (`and(eq("uuid", id), eq("owner", me))`, and it is somebody else's), it is a `UniqueConstraintError`.
+   *
    * On a backend with an atomic upsert (Mongo; a server, after the `handshake`) this is one store operation, for scalar fields;
    * elsewhere — or when the record it might insert would be refused, which only an insert can tell —
    * it is read-then-write. For racing writers there, make the key a `unique` field so the store
@@ -1785,6 +1870,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const given = new Set(Object.keys(set));
     if (this.batching()) {
       const [row] = await this.rowsInTransaction(plan);
+      if (!row) await this.refuseTaken(insertData.uuid, plan, (stored) => this.rowsInTransaction(stored));
       const instance = row ? (await this.instancesOf([row]))[0]! : this.createInstance(insertData as Partial<InferModel<P>>);
       if (row) this.applyFields(instance as Record_, set);
       this.atOnce(() => this.enqueueSave(instance as Record_, undefined, row && given));
@@ -1801,6 +1887,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       this.cache.invalidateResults();
     } else {
       const [existing] = await this.execute(plan);
+      if (!existing) await this.refuseTaken(insertData.uuid, plan, (stored) => this.backend.query(stored, this.ctx));
       const instance = existing ?? this.createInstance(insertData as Partial<InferModel<P>>);
       if (existing) this.applyFields(existing as Record_, set);
       await this.saveNow(instance as Record_, existing && given);
@@ -1809,6 +1896,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Return the freshly persisted instance (re-read so relations/decoding are consistent).
     const [result] = await this.runQuery(plan);
     return result as InferModel<P>;
+  }
+
+  /**
+   * Refuse to insert under the uuid of a record that is there. An `upsert` that found none may have been given one:
+   * `and(eq("uuid", id), eq("owner", me))` leaves out somebody else's, and saved, the new record would take its place.
+   */
+  private async refuseTaken(uuid: unknown, { where }: QueryPlan, query: (plan: QueryPlan) => Promise<JsonObject[]>): Promise<void> {
+    const isAsked = where.type === "compare" && where.property === "uuid" && where.comparator === "=" && where.value === uuid;
+    if (uuid === undefined || isAsked) return;
+    const [taken] = await query({ model: this.modelName, where: eq("uuid", uuid as Uuid).serialize(), order: [], paging: { start: 0, end: 1 } });
+    if (taken) throw new UniqueConstraintError(this.modelName, ["uuid"]);
   }
 
   /**
@@ -1893,6 +1991,27 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
+   * An op on a relation with the records it names as a save stores them (`storedRelation`): by their uuids, or inside
+   * this one where the relation embeds them. Never as they were given: a user set as a post's author would be in the post
+   * with all of its fields, for whoever may read that.
+   */
+  private relationOp(op: PatchOp, name: string, property: RelationToOneProperty | RelationToManyProperty): PatchOp {
+    const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
+    const stored = (value: JsonValue): JsonValue => {
+      if (value === null) return null;
+      if (isRecord(value) && embed) return embed.serializeEmbedded(value);
+      const uuid = uuidOf(isRecord(value) && value.uuid !== undefined ? value.uuid : value);
+      if (uuid !== undefined) return uuid;
+      throw new ValidationError([{ message: `${name}: a patch of a relation takes the related record, or its uuid`, path: [name] }]);
+    };
+    if (op.kind === "set") {
+      const { value } = op;
+      return { kind: "set", value: Array.isArray(value) && property.kind === "relationToMany" ? value.map(stored) : stored(value) };
+    }
+    return op.kind === "push" || op.kind === "addToSet" || op.kind === "pull" ? { ...op, values: op.values.map(stored) } : op;
+  }
+
+  /**
    * Validate + encode the value of each `set` op on a scalar field to its stored form, exactly as
    * `encodeFields` does for `create`/`save`/`upsert` — so `patch({ meta: { a: 1 } })` on a `json()`
    * field stores the string, and a `date()` stores epoch ms. Every other op (`setExpr`, `inc`, array
@@ -1902,6 +2021,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private encodePatchOps(ops: Record<string, PatchOp>): Record<string, PatchOp> {
     for (const [name, op] of Object.entries(ops)) {
       const property = this.properties[name] as AnyProperty | undefined;
+      // By what `Number()` makes of a text that is none, an amount would be NaN for good, and on SQLite back at nothing.
+      if ((op.kind === "inc" || op.kind === "mul") && typeof op.by !== "string" && !Number.isFinite(op.by)) {
+        throw new ValidationError([{ message: `${op.kind}(${String(op.by)}): expected a finite number`, path: [name] }]);
+      }
       if (property?.kind === "scalar" && property.dimensions !== undefined && op.kind !== "set" && op.kind !== "unset" && op.kind !== "setExpr") {
         throw new ValidationError([{ message: `${op.kind} on a vector() field: set it whole`, path: [name] }]);
       }
@@ -1910,7 +2033,9 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         const type = (property as { type: string }).type;
         throw new ValidationError([{ message: `${op.kind} on a ${type} field, which holds no list: set it whole, or declare an array()`, path: [name] }]);
       }
-      if (op.kind === "set" && property?.kind === "scalar") {
+      if (property?.kind === "relationToOne" || property?.kind === "relationToMany") {
+        ops[name] = this.relationOp(op, name, property);
+      } else if (op.kind === "set" && property?.kind === "scalar") {
         ops[name] = { kind: "set", value: property.encode(property.validate(op.value)) as JsonValue };
       } else if (op.kind === "inc" && property?.kind === "scalar" && decimalSpec(property.type) && !isDecimalKey(op.by as unknown)) {
         // An exact amount, at the field's precision and scale: the increment as a stored key.
@@ -2077,6 +2202,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       return read.filter((instance) => (instance as Record_)[this.softDelete!.field] == null);
     }
     const hash = planHash(plan);
+    if (hash === null) return this.execute(substitutePlan(plan, this.mirrors));
     const cached = this.cache.getResult(hash);
     if (cached) return cached;
 
@@ -2543,6 +2669,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // which windows are still open.
     if (this.mirrors.size > 0) await this.windows?.ready;
     if ("property" in node) this.guardArrayPath(node.property);
+    const plain = foldNoValue(node);
+    if (plain) return { node: (await this.preprocessWhere(plain)).node, rewritten: true };
     if (node.type === "expr") for (const path of [...valueNodePaths(node.left), ...valueNodePaths(node.right)]) this.guardArrayPath(path);
     const nullable = this.nullTest(node);
     if (nullable) return { node: (await this.preprocessWhere(nullable)).node, rewritten: true };
@@ -3365,6 +3493,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return json;
   }
 
+  /** `serialize` for an instance another record embeds: with the undeclared fields it was read with (`readFrom`). */
+  private serializeEmbedded(instance: Record_): JsonObject {
+    keepOwnFields(instance);
+    return this.serialize(instance, undefined, this.readFrom(instance));
+  }
+
   /** `serialize` as a record of this model is written: with the fields its portable indexes keep. */
   private storedRecord(instance: Record_, only?: ReadonlySet<string>): JsonObject {
     const record = this.serialize(instance, only);
@@ -3382,9 +3516,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private enqueueSave(instance: Record_, insert?: InsertMode, only?: ReadonlySet<string>): void {
     const target = this.writeTarget();
     const { backend, pending } = target;
+    const replaced: Array<() => void> = [];
     try {
       const writes: Array<() => void> = [];
-      this.prepareSave(instance, new Set(), writes, insert, only);
+      this.prepareSave(instance, new Set(), writes, insert, only, replaced);
       if (writes.length === 1) return writes[0]!();
       const asked = pending.together(backend, () => writes.forEach((write) => write()));
       if (!asked) return;
@@ -3394,6 +3529,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       asked.outcome = pending.exclusive(() => this.flushEarlier(batch, target)).then(() => batch.outcome);
       asked.outcome.catch(() => {});
     } catch (error) {
+      for (const putBack of replaced.reverse()) putBack();
       const uuid = instance.uuid as Uuid;
       if (insert && this.cache.getInstance(uuid) === instance) this.cache.deleteInstance(uuid); // there is no such record
       throw error;
@@ -3434,12 +3570,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     instance: Record_,
     visited: Set<object>,
     writes: Array<() => void>,
-    insert?: InsertMode,
-    only?: ReadonlySet<string>
+    insert: InsertMode | undefined,
+    only: ReadonlySet<string> | undefined,
+    /** Filled with what gives the identity maps back the instances they had, for a save that is refused. */
+    replaced: Array<() => void>
   ): void {
     this.assertNotMigrating("save()");
     if (visited.has(instance)) return;
-    refuseNulUuid(instance.uuid);
+    keepOwnFields(instance);
+    refuseUuid(instance.uuid);
     visited.add(instance);
 
     this.applyTimestamps(instance);
@@ -3448,8 +3587,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.enforceScalars(instance, only);
     const uuid = instance.uuid as Uuid;
     const target = this.writeTarget();
+    const known = this.cache.getInstance(uuid);
+    if (known !== instance) replaced.push(() => (known ? this.cache.setInstance(uuid, known) : this.cache.deleteInstance(uuid)));
+    this.made.delete(uuid);
     this.cache.setInstance(uuid, instance as InferModel<P>);
-    this.maintainInverse(instance, visited, writes, only);
+    this.maintainInverse(instance, visited, writes, only, replaced);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
     if (this.mirrors.size > 0 && this.windows && !this.windows.known) {
@@ -3816,7 +3958,13 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
   }
 
-  private maintainInverse(instance: Record_, visited: Set<object>, writes: Array<() => void>, only?: ReadonlySet<string>): void {
+  private maintainInverse(
+    instance: Record_,
+    visited: Set<object>,
+    writes: Array<() => void>,
+    only: ReadonlySet<string> | undefined,
+    replaced: Array<() => void>
+  ): void {
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar" || property.kind === "computed" || (only && !only.has(name))) continue;
@@ -3836,6 +3984,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             : [];
 
       for (const y of related) {
+        // A record is saved as it stands: of this one nothing would be left but its uuid.
+        if (Object.keys(y).every((key) => key === "uuid") && target.cache.getInstance(y.uuid as Uuid) !== y) {
+          const message = `${name}: { uuid } is no ${property.targetModel} to save along with this record: give the record itself, as get() answers it`;
+          throw new ValidationError([{ message, path: [name] }]);
+        }
         if (remote?.kind === "relationToMany") {
           let arr = y[remoteName] as Record_[] | undefined;
           if (!Array.isArray(arr)) {
@@ -3846,7 +3999,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         } else if (remote?.kind === "relationToOne") {
           y[remoteName] = instance;
         }
-        target.prepareSave(y, visited, writes);
+        target.prepareSave(y, visited, writes, undefined, undefined, replaced);
       }
     }
   }
@@ -3925,8 +4078,17 @@ function partlyPatched(error: unknown, patched: number, total: number): unknown 
   return error;
 }
 
-function planHash(plan: QueryPlan): string {
-  return JSON.stringify({ where: plan.where, order: plan.order, paging: plan.paging });
+/**
+ * What a plan's result is kept under, or `null` where the text doesn't tell it from another plan's: JSON has null for each
+ * number that isn't finite, and what is below Infinity isn't below -Infinity.
+ */
+function planHash(plan: QueryPlan): string | null {
+  let isExact = true;
+  const hash = JSON.stringify({ where: plan.where, order: plan.order, paging: plan.paging }, (_key, value: unknown) => {
+    if (typeof value === "number" && !Number.isFinite(value)) isExact = false;
+    return value;
+  });
+  return isExact ? hash : null;
 }
 
 /** Index loaded records by uuid, for distributing a batched relation load back to each parent. */

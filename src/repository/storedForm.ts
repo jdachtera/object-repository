@@ -256,6 +256,49 @@ export function foldUnorderedComparand(node: ComparandNode): ExpressionNode | nu
   return null;
 }
 
+/** What a request leaves of a value it doesn't hold (`body.token`), or of a number that is none (`Number(query.max)`). */
+const isNoValue = (value: JsonValue | undefined): boolean => value === undefined || Number.isNaN(value);
+
+/**
+ * Fold a comparison with `undefined` or NaN, which nothing equals and which nothing is above or below. To the engines
+ * they are something: `undefined` is a missing value to Mongo, and every record without the field would match; to Postgres
+ * NaN is the largest number, so that every amount is below it, and to MySQL the name of a column. `null` when there is
+ * nothing to fold.
+ */
+export function foldNoValue(node: ExpressionNode): ExpressionNode | null {
+  switch (node.type) {
+    case "compare":
+      if (!isNoValue(node.value)) return null;
+      return node.comparator === "!=" ? { type: "all" } : { type: "in", property: node.property, values: [] };
+    case "between":
+      return isNoValue(node.lowerEnd) || isNoValue(node.upperEnd) ? { type: "in", property: node.property, values: [] } : null;
+    case "contains":
+      return isNoValue(node.value) ? { type: "in", property: node.property, values: [] } : null;
+    case "in":
+    case "nin":
+      return node.values.some(isNoValue) ? { ...node, values: node.values.filter((value) => !isNoValue(value)) } : null;
+    case "any": {
+      const predicate = foldNoValuesIn(node.predicate);
+      return predicate === node.predicate ? null : { ...node, predicate };
+    }
+    default:
+      return null;
+  }
+}
+
+/** `foldNoValue` for each comparison of an element's predicate, which no other pass goes into. */
+function foldNoValuesIn(node: ExpressionNode): ExpressionNode {
+  if (node.type === "and" || node.type === "or") {
+    const expressions = node.expressions.map(foldNoValuesIn);
+    return expressions.some((child, i) => child !== node.expressions[i]) ? { type: node.type, expressions } : node;
+  }
+  if (node.type === "not") {
+    const expression = foldNoValuesIn(node.expression);
+    return expression === node.expression ? node : { type: "not", expression };
+  }
+  return foldNoValue(node) ?? node;
+}
+
 /** The stored types whose strings `ScalarProperty.validate` holds free of U+0000 (NUL), at any depth. */
 const NUL_FREE_TYPES = new Set(["text", "json", "array", "embedded"]);
 
@@ -522,6 +565,9 @@ function foldValue(node: ValueNode, properties: PropertyMap): ValueNode {
   // An ordering against an array or object literal never holds: they have no order.
   const composite = (side: ValueNode) => side.type === "lit" && isComposite(side.value);
   if (folded.op !== "=" && folded.op !== "!=" && (composite(folded.left) || composite(folded.right))) return { type: "lit", value: false };
+  // Nor against NaN or `undefined`, which equal nothing either (`foldNoValue`).
+  const isNone = [folded.left, folded.right].some((side) => side.type === "lit" && isNoValue(side.value));
+  if (isNone) return { type: "lit", value: folded.op === "!=" };
   const left = valueJsonType(folded.left, properties);
   const right = valueJsonType(folded.right, properties);
   if (left && right && left !== right) return { type: "lit", value: folded.op === "!=" };
@@ -669,6 +715,8 @@ function foldNulCompare(node: Extract<ValueNode, { type: "vcompare" }>, properti
  */
 function refuseNulLiterals(node: ValueNode): void {
   if (node.type === "lit") {
+    // (A comparison with it is folded by now, `foldValue`: this one is computed with.)
+    if (Number.isNaN(node.value)) throw new Error("A value expression cannot compute with NaN: check the number it is given.");
     if (containsNul(node.value)) throw new Error("A value expression cannot use a string holding U+0000 (NUL): no store holds one, and Postgres can't bind it.");
     return;
   }
@@ -706,6 +754,8 @@ export function foldMistypedFilter(node: ExpressionNode, properties: PropertyMap
     case "in":
     case "nin":
     case "between": {
+      const plain = foldNoValue(node);
+      if (plain) return plain;
       const keyed = keyedComparand(node, properties) ?? node;
       const type = storedJsonType(properties, node.property);
       return (type && foldMistypedComparand(keyed, type)) || foldUnorderedComparand(keyed) || keyed;

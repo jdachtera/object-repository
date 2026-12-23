@@ -109,8 +109,9 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: node scripts/release.mjs published npm || npm publish "./object-repository-$VERSION.tgz" --provenance --access public --tag "$DIST_TAG"
 
-  # JSR publishes the sources of a checkout, not the tarball. After npm, so nothing it runs can reach
-  # what goes there.
+  # JSR publishes the sources of a checkout, not the tarball. After npm, so nothing it runs can reach the
+  # tarball that goes there. (The token it can ask for would do for npm too, as npm goes by this file's name:
+  # what runs here is locked, or named by its exact version, as in the job before.)
   jsr:
     needs: [plan, npm]
     runs-on: ubuntu-latest
@@ -126,7 +127,11 @@ jobs:
         with:
           node-version: 22
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # jsr runs Deno, and fetches the latest there is on the day, unchecked, unless it is told of one.
+      - run: npm install --prefix "$RUNNER_TEMP/deno" --ignore-scripts --no-audit --no-fund @deno/linux-x64-glibc@2.9.9
       - name: jsr publish
+        env:
+          DENO_BIN_PATH: ${{ runner.temp }}/deno/node_modules/@deno/linux-x64-glibc/deno
         run: node scripts/release.mjs published jsr || pnpm exec jsr publish
 
   # The tag of a release from main. (A tag this token pushes starts no workflow.)

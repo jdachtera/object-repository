@@ -54,6 +54,33 @@ describe("recurse in one statement", () => {
     });
   }
 
+  it("goes round a cycle once, however large the table: a record that is its own parent is for anybody to write", async () => {
+    const db = new DatabaseSync(":memory:");
+    const walked: number[] = [];
+    const prepare = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      const walk = /^(WITH RECURSIVE "__walk"\("__id", "__depth"\) AS \(.*\)) SELECT "rp_nodes"\.\*/s.exec(sql)?.[1];
+      const all = statement.all.bind(statement) as (...params: never[]) => unknown[];
+      // How many rows the walk itself goes over, for what it answers with. (Its parameters come before the order's.)
+      if (walk) statement.all = ((...params: never[]) => (walked.push(Number((prepare(`${walk} SELECT COUNT(*) AS n FROM "__walk"`).get(...params) as { n: number }).n)), all(...params))) as never;
+      return statement;
+    };
+    const { nodes } = await setup(new SQLiteBackend(db));
+    for (let i = 0; i < 500; i++) nodes.save(nodes.createInstance({ uuid: `other${i}`, rank: i }));
+    nodes.save(nodes.createInstance({ uuid: "loop", parent: "loop", rank: 0 } as never));
+    for (let i = 0; i < 20; i++) nodes.save(nodes.createInstance({ uuid: `reply${i}`, parent: "loop", rank: i } as never));
+    await nodes.persist();
+    const walk = async (root: string, on: Record<string, string>) => {
+      const found = await nodes.all().filter(eq("uuid", root)).recurse(on);
+      return [found.length, Math.max(...found.map(({ depth }) => depth)), walked.pop()];
+    };
+    expect(await walk("loop", { uuid: "parent" })).toEqual([21, 1, 21]);
+    expect(await walk("c", { uuid: "parent" })).toEqual([3, 2, 3]);
+    expect((await walk("reply1", { parent: "uuid" })).slice(0, 2)).toEqual([2, 1]);
+    expect(walked).toEqual([]);
+  });
+
   it("walks level by level behind a PolicyBackend, so its read rule applies", async () => {
     const { nodes, queries } = await setup(new PolicyBackend(new SQLiteBackend(new DatabaseSync(":memory:")), { read: () => neq("uuid", "x") }));
     const walked = (await nodes.all().filter(eq("uuid", "r")).sort("rank").recurse({ uuid: "parent" }, { where: all() })).map(({ record }) => record.uuid);

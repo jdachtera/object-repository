@@ -225,7 +225,9 @@ const server = createServer(async (req, res) => {
 // Realtime chat over WebSocket, sharing the HTTP server's port.
 attachWebSocketServer(new WebSocketServer({ server, path: "/ws/chat" }), new BackendAdapter({ backend: chatStore, models: chatModels }));
 
-server.listen(PORT, () => {
+// For this machine alone: nobody signs in, and whoever reaches the port may write. A server for others needs a
+// `context` and a `PolicyBackend` (docs/deployment.md).
+server.listen(PORT, "localhost", () => {
   console.log(`\n  ORM web demos →  http://localhost:${PORT}   (server store: ${DB})\n`);
   console.log("    /            three-demo hub");
   console.log("    /sync.html   offline sync (open in two tabs)");

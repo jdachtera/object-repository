@@ -27,6 +27,13 @@ interface CachedResult<T> {
 }
 
 /**
+ * How many results are kept, the last read ones, and how long the text of a query may be whose result is. Queries are built
+ * from what users ask for, and one that no write affects would be kept for good, with whatever text was searched for.
+ */
+const MAX_RESULTS = 1_000;
+const MAX_HASH = 20_000;
+
+/**
  * Per-repository cache (ARCHITECTURE.md §7).
  *
  * Three roles:
@@ -72,7 +79,10 @@ export class QueryCache<T> {
 
   getResult(hash: string): T[] | undefined {
     const cached = this.results.get(hash);
-    return cached ? cached.items.slice() : undefined;
+    if (!cached) return undefined;
+    this.results.delete(hash); // to the end: the first is the one not asked for the longest
+    this.results.set(hash, cached);
+    return cached.items.slice();
   }
   /** The current generation, to pass back to `setResult` once the read it started has returned. */
   resultGeneration(): number {
@@ -83,7 +93,9 @@ export class QueryCache<T> {
    * the cache after the store answered, so that result may predate it: it isn't kept.
    */
   setResult(hash: string, items: T[], generation: number, uuidOf: (item: T) => Uuid, matcher: ResultMatcher | null = null): void {
-    if (generation !== this.generation) return;
+    if (generation !== this.generation || hash.length > MAX_HASH) return;
+    this.results.delete(hash);
+    if (this.results.size >= MAX_RESULTS) this.results.delete(this.results.keys().next().value!);
     this.results.set(hash, { items: items.slice(), uuids: new Set(items.map(uuidOf)), matcher });
   }
   /**

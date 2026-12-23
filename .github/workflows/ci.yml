@@ -45,6 +45,12 @@ jobs:
       # resolution) and loads, and publint finds nothing wrong with package.json.
       - run: node scripts/check-package.mjs
       - run: pnpm exec publint
+      # The sources as JSR takes them: it refuses an exported name without a type of its own, which would be
+      # found out only once the version is on npm. (Deno by its version, as in release.yml.)
+      - run: npm install --prefix "$RUNNER_TEMP/deno" --ignore-scripts --no-audit --no-fund @deno/linux-x64-glibc@2.9.9
+      - env:
+          DENO_BIN_PATH: ${{ runner.temp }}/deno/node_modules/@deno/linux-x64-glibc/deno
+        run: pnpm exec jsr publish --dry-run --allow-dirty
       - run: pnpm run docs:api
 
   # The full suite, live engines included, in three jobs of about the same length: the applications replayed

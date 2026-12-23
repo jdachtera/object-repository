@@ -206,6 +206,48 @@ What remains yours is the number of connections and what a single message may we
 authenticated: give `ws` a `maxPayload` (its default is 100 MiB), `attachStreamServer` a `maxFrameBytes`
 (8 MiB), and limit connections in the proxy in front or with the server's `maxConnections`.
 
+## Route handlers of your own
+
+`BackendAdapter` checks what clients send. A handler that takes values from a request to a repository itself (Express,
+a Next.js route, a command) stands where the adapter does, and what the types say of `req.body` is a promise nobody
+keeps. What `create`, `patch` and `upsert` refuse by themselves: a value that isn't one of its field, a uuid that isn't
+text, an object that has the shape of a patch op, a key with `__proto__` in it, a patch of the uuid. A comparison with a value
+of another kind, with NaN (`Number(req.query.max)`) or with `undefined` matches nothing (`neq` and `notInList`, everything). The rest is
+yours to say:
+
+```ts
+const Edit = z.object({ title: z.string().max(200), body: z.string() });   // the fields a caller may set, and no other
+
+app.patch("/posts/:id", async (req, res) => {
+  const mine = eq("owner", req.user.id);
+  const post = await posts.patch(req.params.id, Edit.parse(req.body), { where: mine }); // whose it is, in the write itself
+  res.status(post ? 200 : 404).json(post ? { title: post.title, body: post.body } : {});
+});
+```
+
+- **Name the fields.** `create(req.body)` takes every field the model declares (`role`, `owner`), and `patch(id, req.body)`
+  those it doesn't declare as well. A record given for a relation with a `remoteProperty` is saved along, with
+  all that is in it: `posts.create({ author: { uuid: "…", role: "admin" } })` writes to the user. The same goes for the
+  answer: an instance is the whole record, and `res.json(post)` sends every field of it and of the records it refers to.
+- **Check what you `save`.** It stores an instance as it stands, and what was assigned to it isn't checked again.
+- **`create` for a new record.** It refuses a uuid that is taken. `createInstance` and `save` store the record under the uuid
+  it has, whatever is there: with one from a request, that may be somebody else's.
+- **Ask in the write whose record it is**, as above (`patch(…, { where })`, `patchWhere`, `removeWhere(and(eq("uuid", id), mine))`,
+  `upsert(and(eq("uuid", id), mine), …)`), not by a `get()` before it: another request may come in between.
+- **A filter object is a program.** `where({ token: req.body.token })`, and any filter of `object-repository/compat/mongo`, takes
+  `{ "$ne": "" }` for an operator, and matches some other record. Check that the value is a string (`z.string()`), or write
+  `filter(eq("token", req.body.token))`, which takes any value for the value it is. So does a pipeline given to `orm.raw()`
+  on Mongo (`{ $eq: value }`); on SQL, values go into `params`. (An older mysql2 writes an object given there into the
+  statement as `column = value`: check it is none, or give the pool `stringifyObjects: true`.)
+- **Names from a list of yours.** A caller who may name the field of a `sort`, a `groupBy`, a filter or a `select` can read, or
+  put in order, any field of the model.
+- **`page()`'s cursor holds the values of the sort keys** of the page's last record, as readable text. Sort by what the caller may
+  see, or keep the cursor on the server.
+
+A repository keeps the records it has read for as long as it lives: they are one object each, for everybody who asks. So treat
+an instance that you change and don't save as changed for all, `patch()` where you can, and give a job that reads a whole
+table a `RepositoryManager` of its own, and `dispose()` its repositories when it is done.
+
 ## Patches
 
 A client that has called `remote.handshake(orm.fingerprint(), ctx)` sends a `patch` or `patchWhere`
