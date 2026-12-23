@@ -28,7 +28,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
-import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
+import { forgetFlush, isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
 import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
@@ -134,7 +134,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
-    keepsQueue(this);
+    keepsQueue(this, inner);
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -496,14 +496,16 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.taken();
-    const { isAlone } = StoreQueue.of(this);
+    const { alone } = StoreQueue.of(this);
+    const isKept = isKeptFor(this);
     const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
     let result: PersistResult;
     try {
       const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
-      result = await passFlushOn(this.inner, isAlone, () => this.forward(pending, stored, removals), ctx);
+      result = await passFlushOn(this.inner, alone, () => this.forward(pending, stored, removals), ctx);
     } catch (error) {
       if (!forgetFlush(error)) throw error;
+      if (isKept) throw notBegun(error);
       // The store couldn't be opened: the next persist writes them (`keptFlush.ts`).
       this.pending = [...pending, ...this.pending];
       const batch = new Set(pending);
@@ -613,10 +615,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return key;
   }
 
-  /** Drop the queued writes here and below — without this, a rolled-back write would commit. */
+  /**
+   * Drop the queued writes — without this, a rolled-back write would commit. Those here: what is on the queue of the store
+   * beneath was queued by others (`persist`).
+   */
   discardPending(): void {
     this.taken();
-    this.inner.discardPending?.();
   }
 
   /**

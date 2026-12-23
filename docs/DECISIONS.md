@@ -74,14 +74,17 @@ An `upsert()` and a `removeWhere()` read the records only after that, so they fi
 - Two managers over one backend object meet on its queue, and a `persist()` of either stores what both have queued. If it
   is refused, the other manager's next `persist()` is refused too, with the same error. So it is with a manager over a
   `PolicyBackend` or a `SyncBackend` and one over the store beneath: a `persist()` of the first takes along what the second
-  has queued, not the other way round.
+  has queued, not the other way round. A `reconcile()` of a `SyncBackend` stores what is queued on it first: where that is
+  refused, whoever saved it is told by the next `persist()`, though the sync may have run in the background.
 - What is stored by itself is so on the store beneath as well: a `create()`, a transaction, and a client's request to a
   `BackendAdapter`. What a server's own code has queued, on the same backend or on the store beneath the clients' policy,
   isn't stored with a client's writes, doesn't go down with them and isn't told of in the answer.
 - What a hook (`HooksBackend`, or `beforeCommit` of a `BackendSyncTarget`) queues, with whichever manager, stands or falls with
   the write it runs for. A `persist()` it calls waits for that write, and tells what became of it, where that is stored at
   once or is one of several that a `save()` queues together; beside a single `save()` it stores what is queued by then, as it
-  always has. A `create()` or another write that is stored at once, made in a hook, comes after what the hook runs for.
+  always has. A `create()` or another write that is stored at once, made in a hook, comes after what the hook runs for,
+  whatever became of that. It is the same for a hook above a `PolicyBackend` or a `SyncBackend` that writes to the store
+  beneath. A hook that doesn't ask what became of its `persist()` needn't catch the error.
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.

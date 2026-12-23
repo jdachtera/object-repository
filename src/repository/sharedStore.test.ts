@@ -19,6 +19,9 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
+import { BackendAdapter } from "../transport/BackendAdapter.js";
+import { InProcessTransport } from "../transport/InProcessTransport.js";
+import { RemoteBackend } from "../transport/RemoteBackend.js";
 import { SYSTEM_CONTEXT as ctx } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 
@@ -336,6 +339,32 @@ describe("a store that couldn't begin a flush", () => {
     expect(await stored()).toEqual(["a3", "b0", "c0"]);
   });
 
+  it("whatever another caller does as it says so: nothing is stored twice, nor after all", async () => {
+    for (const isAtOnce of [false, true]) {
+      for (let moment = 0; moment < 16; moment++) {
+        const { store } = open();
+        const flushed: string[] = [];
+        const persist = store.persist.bind(store);
+        store.persist = async (context) => {
+          const { saves } = store.takePending() as unknown as { saves: { record: { uuid: string } }[] };
+          store.restorePending({ saves, removes: [] } as never);
+          const result = await persist(context);
+          flushed.push(...saves.map(({ record }) => record.uuid));
+          return result;
+        };
+        const [one, two] = [define(store), define(store)];
+        const first = isAtOnce ? one.items.create({ uuid: "a", key: "a" }) : one.save("a").persist();
+        const asked = failures(first);
+        for (let i = 0; i < moment; i++) await null;
+        const [second] = await failures(two.save("b").persist());
+        expect(await asked).toEqual(["rejected"]);
+        await two.items.persist();
+        await one.items.persist();
+        expect({ moment, second, flushed: flushed.sort() }).toEqual({ moment, second, flushed: isAtOnce ? ["b"] : ["a", "b"] });
+      }
+    }
+  });
+
   it("over a PolicyBackend: keeps them for its next persist(), whoever calls that, and what went along beneath it", async () => {
     const { store, stored } = open();
     const policed = new PolicyBackend(store, {});
@@ -485,6 +514,22 @@ describe("what succeeds after a flush whose answer was lost", () => {
   });
 });
 
+describe("what a sync stores of the application's writes that aren't persisted yet", () => {
+  for (const where of ["on the sync", "on the store beneath it"]) {
+    it(`(${where}) is told of by the application's next persist(), stored or refused`, async () => {
+      const local = new InMemoryBackend();
+      const sync = new SyncBackend({ local, remote: new InMemorySyncTarget() });
+      const { items, save } = await open(where === "on the sync" ? sync : local);
+      save("a");
+      expect(await told(sync.reconcile(ctx), items.persist())).toEqual(["ok", "ok"]);
+      save("b", "taken");
+      expect(await told(sync.reconcile(ctx))).toEqual(["UniqueConstraintError"]); // (one in the background tells nobody)
+      expect([await told(items.persist()), await items.get("b"), await rows(local)]).toEqual([["UniqueConstraintError"], null, ["0", "a"]]);
+      expect(await told(items.persist())).toEqual(["ok"]);
+    });
+  }
+});
+
 describe("what beforeCommit of a BackendSyncTarget writes with a manager", () => {
   const change = (uuid: string) => ({ model: "Note", uuid, kind: "saved" as const, record: { uuid }, version: `00000000000001${uuid}:000000:A` });
   it("stands or falls with the push, and the manager's other writes don't", async () => {
@@ -513,5 +558,80 @@ describe("what beforeCommit of a BackendSyncTarget writes with a manager", () =>
       // (One that is waited for can't wait for the push itself.)
       expect(await told(...asked)).toEqual(isLater ? ["ok", "ok"] : ["UniqueConstraintError", "ok"]);
     }
+  });
+});
+
+describe("a hook above a layer that keeps its queue, which writes to the store beneath", () => {
+  const layers: Record<string, (store: Backend) => Backend> = {
+    "a PolicyBackend": (store) => new PolicyBackend(store, {}),
+    "a PolicyBackend over another": (store) => new PolicyBackend(observe(new PolicyBackend(store, {})), {}),
+    "a SyncBackend": (store) => new SyncBackend({ local: store, remote: new InMemorySyncTarget() })
+  };
+  for (const [name, over] of Object.entries(layers)) {
+    onEveryEngine(engines, `${name}: its lines are stored with the write they are for, or go down with it`, async (backend) => {
+      const beneath = await open(backend);
+      const audit = define(backend);
+      const calls: Promise<unknown>[] = [];
+      const layered = new HooksBackend(over(backend), {
+        beforeSave: (model, record) => {
+          if (model !== "shs_item") return;
+          audit.logs.save(audit.logs.createInstance({ uuid: `for ${String(record.uuid)}`, line: "" }));
+          if (calls.length % 2) calls.push(audit.logs.persist()); // one that doesn't persist its line leaves that to the write
+          else calls.push(Promise.resolve());
+        }
+      });
+      const { orm, items } = define(layered);
+      await orm.ready();
+      const server = new BackendAdapter({ backend: layered, models: orm });
+      const theirs = define(new RemoteBackend(new InProcessTransport(server), backend.capabilities)).items;
+      const insert = (uuid: string, key: string) =>
+        orm.transaction(async (tx) => {
+          const mine = tx.repository<Manager["items"]>("shs_item");
+          mine.save(mine.createInstance({ uuid, key, n: 0 }));
+        });
+      beneath.save("theirs", "taken"); // what others have queued there stays theirs, refused or not
+      const outcome: string[] = [];
+      for (const [uuid, key] of [["a", "a"], ["b", "b"], ["x", "a"], ["y", "a"]] as const) {
+        outcome.push(...(await told(items.create({ uuid, key, n: 0 }))));
+        outcome.push(...(await told(insert(`t${uuid}`, `t${key}`))));
+        outcome.push(...(await told(theirs.save(theirs.createInstance({ uuid: `c${uuid}`, key: `c${key}`, n: 0 })).persist())));
+      }
+      outcome.push(...(await told(items.upsert(eq("uuid", "a"), { set: { n: 1 } }))));
+      const lines = await told(...calls);
+      const own = await told(beneath.items.persist());
+      // (The client's error has a name of its own.)
+      const isOk = (told: string[]) => told.map((one) => one === "ok");
+      const written = ["a", "ta", "ca", "b", "tb", "cb"];
+      expect({ outcome: isOk(outcome), own, logs: await rows(backend, "shs_log"), items: await rows(backend) }).toEqual({
+        outcome: [true, true, true, true, true, true, false, false, false, false, false, false, true],
+        own: ["UniqueConstraintError"],
+        logs: written.map((uuid) => `for ${uuid}`).sort(),
+        items: ["0", ...written].sort()
+      });
+      // Whoever asked for a line is told what became of it.
+      expect(isOk(lines)).toEqual([true, true, true, true, true, true, true, false, true, false, true, false, true]);
+      return null;
+    }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+  }
+});
+
+describe("a write that a hook beneath a PolicyBackend refuses", () => {
+  it("is told to its caller, and to nobody who waits for a flush of something else", async () => {
+    const store = new Slow();
+    const [one, two] = [await open(store), define(store)];
+    const beforeSave = (_model: string, record: { uuid?: unknown }) => {
+      if (record.uuid === "no") throw new RangeError("not that one");
+    };
+    const above = define(new PolicyBackend(new HooksBackend(store, { beforeSave }), {}));
+    store.waits = [20];
+    one.save("a");
+    const first = one.items.persist();
+    one.save("b");
+    const second = one.items.persist(); // waits for its turn
+    two.save("c");
+    above.save("no");
+    expect(await told(above.items.persist(), first, second)).toEqual(["RangeError", "ok", "ok"]);
+    expect(await rows(store)).toEqual(["0", "a", "b"]);
+    expect([await told(two.items.persist()), await rows(store)]).toEqual([["ok"], ["0", "a", "b", "c"]]);
   });
 });

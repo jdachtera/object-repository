@@ -272,7 +272,7 @@ export class PendingWrites {
     try {
       store.within(own, backend, noted, true);
     } catch (error) {
-      if (own.isApart) for (const part of own.carried) part.drop(error);
+      if (own.isApart) own.giveUp(error); // (the application's edits are still to be saved)
       else if (current.size > size) this.refuse(error);
       throw error;
     }

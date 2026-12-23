@@ -1,6 +1,6 @@
 import type { Backend, MigrationTargeting, PersistResult } from "../core/Backend.ts";
 import type { Context, JsonObject, Uuid } from "../core/types.ts";
-import { forgetFlush, notBegun } from "../backends/util/keptFlush.ts";
+import { forgetFlush, keptFor, notBegun } from "../backends/util/keptFlush.ts";
 import { Batch } from "./batch.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 
@@ -14,12 +14,13 @@ export class Queueing {
   /** Whether a hook has asked for it to be stored. */
   isAsked = false;
 
-  constructor(readonly batch: Batch) {}
+  /** `whole`: what it is stored with, where that is on the queue of a layer above (`Batch.beneath`). */
+  constructor(readonly batch: Batch, private readonly whole = batch) {}
 
   /** What becomes of it: for a hook, which is called before it is whole. */
   async settled(): Promise<void> {
     await null; // whole, and under way, by then
-    await (this.outcome ?? this.batch.outcome);
+    await (this.outcome ?? this.whole.outcome);
   }
 
   /** Once it is stored, or refused: for what a hook has stored at once, which comes after it. */
@@ -28,15 +29,21 @@ export class Queueing {
   }
 }
 
-/** The layers with a queue of their own, from which a flush passes the writes on (`keepsQueue`). */
-const keepers = new WeakSet<Backend>();
+/** The layers with a queue of their own, from which a flush passes the writes on (`keepsQueue`), and the store beneath each. */
+const keepers = new WeakMap<Backend, Backend>();
 const queues = new WeakMap<Backend, StoreQueue>();
 
-/** `layer` holds what is queued through it itself, until it is flushed: that isn't on the queue of the store beneath it (`passOn`). */
-export const keepsQueue = (layer: Backend): void => void keepers.add(layer);
+/**
+ * `layer` holds what is queued through it itself, until it is flushed: that isn't on the queue of the `store` beneath it
+ * (`passOn`). `isInOrder`: it carries out the calls of its `persist()` one after the other, as they are made.
+ */
+export function keepsQueue(layer: Backend, store: Backend, isInOrder = false): void {
+  keepers.set(layer, store);
+  if (isInOrder) StoreQueue.of(layer).isInOrder = true;
+}
 
 /** Whose queue the writes made on `backend` are on: that of a layer that keeps one, or of the store beneath those that don't. */
-function holderOf(backend: Backend): Backend {
+export function queueHolder(backend: Backend): Backend {
   let current = backend as Backend & Partial<MigrationTargeting>;
   for (;;) {
     if (keepers.has(current) || typeof current.migrationTarget !== "function") return current;
@@ -67,17 +74,26 @@ export class StoreQueue {
   readonly waiting = new Set<Batch>();
   /** What the flushes under way carry, each manager's part by itself. */
   readonly flying = new Set<Batch>();
+  /** See `keepsQueue`: a flush needn't wait for those under way, then. */
+  isInOrder = false;
+
+  /** (None: a transaction's own, `holder` is whose queue it is.) */
+  constructor(private readonly holder?: Backend) {}
 
   static of(backend: Backend): StoreQueue {
-    const holder = holderOf(backend);
-    const queue = queues.get(holder) ?? new StoreQueue();
+    const holder = queueHolder(backend);
+    const queue = queues.get(holder) ?? new StoreQueue(holder);
     queues.set(holder, queue);
     return queue;
   }
 
-  /** For a layer that keeps its queue, as `persist()` is called: whether it is to store one caller's writes alone (`passOn`). */
-  get isAlone(): boolean {
-    return this.launching !== undefined && this.launching.isApart && !this.launching.isShared;
+  /**
+   * For a layer that keeps its queue, as `persist()` is called: where it is to store one caller's writes alone, what is to go
+   * with them beneath it (`Batch.beneath`); `null` where it isn't (`passOn`).
+   */
+  get alone(): Batch | null {
+    const { launching } = this;
+    return launching?.isApart && !launching.isShared ? (launching.beneath ??= new Batch()) : null;
   }
 
   /**
@@ -102,8 +118,22 @@ export class StoreQueue {
     if (batch.queue !== undefined) backend.restorePending!(batch.queue);
     batch.queue = backend.restorePending && backend.takePending?.();
     if (batch.queue === undefined) return;
-    batch.isApart = batch.isShared = true;
+    this.setApart(batch, backend);
+    batch.isShared = true;
     this.carry(batch, isTold);
+  }
+
+  private setApart(batch: Batch, backend: Backend): void {
+    batch.isApart = true;
+    batch.forgetQueue = () => {
+      const { queue } = batch;
+      batch.queue = undefined;
+      if (queue === undefined) return;
+      const others = backend.takePending!()!;
+      backend.restorePending!(queue);
+      backend.discardPending?.();
+      backend.restorePending!(others);
+    };
   }
 
   /**
@@ -126,12 +156,22 @@ export class StoreQueue {
    * With `joins`, all of it does, and only if none of it is refused.
    *
    * Where nothing can be set aside, the batch is what is on the queue, with all the others' writes.
+   *
+   * On a layer that keeps its queue, a hook above it may write to the store beneath: what it writes there for one caller's
+   * writes is set apart in the same way, and waits for these to be passed on (`Batch.beneath`).
    */
-  within<T>(batch: Batch, backend: Backend, queue: () => T, joins = false): T {
+  within<T>(batch: Batch, backend: Backend, queue: () => T, joins = false, whole = batch): T {
+    const store = this.holder && keepers.get(this.holder);
+    if (!store || joins || batch.isShared) return this.queueTo(batch, backend, queue, joins, whole);
+    batch.beneath ??= new Batch();
+    return StoreQueue.of(store).within(batch.beneath, store, () => this.queueTo(batch, backend, queue, false, whole), false, whole);
+  }
+
+  private queueTo<T>(batch: Batch, backend: Backend, queue: () => T, joins: boolean, whole: Batch): T {
     const { queueing: outer, launching: before, writers } = this;
     const { tracker } = batch;
     const others = tracker?.isCurrent(batch) ? undefined : backend.restorePending && backend.takePending?.();
-    const inside = (this.queueing = new Queueing(batch));
+    const inside = (this.queueing = new Queueing(batch, whole));
     if (others === undefined) {
       try {
         return queue();
@@ -143,7 +183,7 @@ export class StoreQueue {
         this.launching = before;
       }
     }
-    batch.isApart = true;
+    this.setApart(batch, backend);
     const waiting = [...writers];
     const aside = new Set(tracker ? [...waiting, tracker] : waiting);
     for (const writer of aside) writer.setAside(writer === tracker ? batch : undefined);
@@ -171,11 +211,17 @@ export class StoreQueue {
     }
   }
 
-  /**
-   * `batch` goes to the store: call it in the same synchronous turn as `backend.persist()`, which is when every
-   * backend takes its own queue; then `settle` or `drop` it.
-   */
+  /** Begin the flush of `batch`, which is on the queue of `backend`; then `settle` or `drop` it. */
+  flush(batch: Batch, backend: Backend, ctx: Context): Promise<PersistResult> {
+    this.launch(batch);
+    const begin = () => backend.persist(ctx);
+    // (Set apart, it is queued again from here where the store can't begin it: `requeue`.)
+    return batch.isApart && this.holder ? keptFor(this.holder, begin) : begin();
+  }
+
+  /** `batch` goes to the store: in the same turn as `backend.persist()`, which is when every backend takes its own queue. */
   launch(batch: Batch): void {
+    batch.isLaunched = true;
     if (this.queueing?.batch === batch) {
       this.queueing = undefined;
       this.launching = batch; // (until `within` ends)
@@ -207,6 +253,7 @@ export class StoreQueue {
     this.waiting.clear();
     for (const one of [batch, ...later].reverse()) {
       one.isRequeued = true;
+      one.forgetQueue = undefined;
       one.outcome ??= rejected(error);
       for (const part of [one, ...one.carried.splice(0)]) {
         part.tracker?.takeBack(part, error);
@@ -217,6 +264,9 @@ export class StoreQueue {
     }
   }
 }
+
+/** Store what is queued on `backend`, as a `persist()` does, for one who hasn't queued it: those who have are told of it. */
+export const flushQueued = (backend: Backend, ctx: Context): Promise<PersistResult> => passOn(backend, null, () => undefined, ctx);
 
 /** A promise that has failed with `reason`, for whoever asks for it. */
 export function rejected(reason: unknown): Promise<never> {
@@ -236,39 +286,23 @@ export function canSetApart(backend: Backend): boolean {
 /**
  * Store what `queue` queues on `backend` by itself, begun in this turn: for a caller that keeps no notes of its writes. What
  * others have queued there and not persisted yet is neither stored with it, nor dropped with it when it is refused, nor
- * told of in the answer; what a hook writes as it is queued goes with it. (`own`: what is to go with it otherwise;
- * `isPassedOn`: see `passOn`.)
+ * told of in the answer; what a hook writes as it is queued goes with it. (`own`: what is to go with it otherwise.)
  *
  * It is the caller's to make again when it fails: a store that couldn't begin the flush doesn't keep it for the next one.
  */
-export async function flushAlone(
-  backend: Backend,
-  queue: () => void,
-  ctx: Context,
-  own = new Batch(),
-  isPassedOn = false
-): Promise<PersistResult> {
+export async function flushAlone(backend: Backend, queue: () => void, ctx: Context, own = new Batch()): Promise<PersistResult> {
   const store = StoreQueue.of(backend);
-  const along = { queue: own.queue, parts: own.carried.length };
-  let isLaunched = false;
   try {
     own.outcome = store.within(own, backend, () => {
       queue();
-      store.launch(own);
-      isLaunched = true;
-      return backend.persist(ctx);
+      return store.flush(own, backend, ctx);
     });
     const result = await own.outcome;
     own.settle(result);
     return result;
   } catch (error) {
     const isKept = forgetFlush(error);
-    if (isPassedOn && along.queue !== undefined && (isKept || !isLaunched)) {
-      // Nothing of it was tried: what a layer passes on is dropped, or kept there, and what went along is queued where it was.
-      for (const part of own.carried.splice(along.parts)) part.drop(error);
-      own.queue = along.queue;
-      store.requeue(own, backend, error);
-    } else if (isLaunched) own.drop(error);
+    if (own.isLaunched) own.drop(error);
     else store.discard(own, backend, error); // a layer refused one of the writes: what was queued before that is dropped
     throw isKept ? notBegun(error) : error;
   }
@@ -276,18 +310,45 @@ export async function flushAlone(
 
 /**
  * For a layer that keeps its queue (`keepsQueue`): store what a flush of it passes on, which `queue` queues on the `store`
- * beneath. Where that flush is of one caller's writes alone (`isAlone`, of the layer's queue as its `persist()` was called), a
- * client's request say, so is this one. Else it takes along what is queued on the store itself, as every `persist()` there
- * would, and those who queued it are told what became of it.
+ * beneath. Where that flush is of one caller's writes alone (`alone`: `StoreQueue.alone` of the layer's queue as its `persist()`
+ * was called), a client's request say, so is this one. Else it takes along what is queued on the store itself, as every
+ * `persist()` there would, and those who queued it are told what became of it.
  */
-export async function passOn(store: Backend, isAlone: boolean, queue: () => void, ctx: Context): Promise<PersistResult> {
+export async function passOn(store: Backend, alone: Batch | null, queue: () => void, ctx: Context): Promise<PersistResult> {
+  if (alone || !canSetApart(store)) return flushAlone(store, queue, ctx, alone ?? undefined);
+  const waiting = StoreQueue.of(store);
   const own = new Batch();
-  if (!isAlone) {
-    const { waiting } = StoreQueue.of(store);
-    StoreQueue.of(store).claim(own, store);
-    if (own.isApart) waiting.add(own);
-    if (own.carried.length) await own.ready();
-    if (own.isRequeued) await own.outcome!.catch((error: unknown) => Promise.reject(notBegun(error))); // with one before it
+  own.isShared = true;
+  try {
+    waiting.within(own, store, queue);
+  } catch (error) {
+    waiting.discard(own, store, error); // a layer beneath refused one of them as it was queued: that is nobody else's affair
+    throw error;
   }
-  return flushAlone(store, queue, ctx, own, true);
+  // What is on the queue goes ahead of it, but is kept by itself: where the store can't begin the flush, that is queued again
+  // for those who queued it, and the rest is for the layer to keep.
+  const along = new Batch();
+  waiting.claim(along, store);
+  waiting.waiting.add(along);
+  own.outcome = (async () => {
+    try {
+      if (along.carried.length && !(waiting.isInOrder && waiting.waiting.size === 1)) await along.ready();
+      if (along.isRequeued) await along.outcome!.catch((error: unknown) => Promise.reject(notBegun(error))); // with one before it
+      const result = await waiting.within(own, store, () => {
+        store.restorePending!(along.queue!);
+        waiting.launch(along);
+        return waiting.flush(own, store, ctx);
+      });
+      along.settle(result);
+      own.settle(result);
+      return result;
+    } catch (error) {
+      const isKept = forgetFlush(error);
+      if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
+      else along.drop(error);
+      own.drop(error);
+      throw isKept ? notBegun(error) : error;
+    }
+  })();
+  return own.outcome;
 }

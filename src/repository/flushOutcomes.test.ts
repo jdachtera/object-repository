@@ -902,3 +902,38 @@ async function openOver(backend: Backend, store: Backend = backend) {
       (await store.query({ model: "fot_item", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx)).map((row) => String(row.uuid))
   };
 }
+
+describe("a hook that doesn't wait for what it persists", () => {
+  it("doesn't end the process when the write it runs for is refused", async () => {
+    const unhandled: unknown[] = [];
+    const listeners = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", (error) => void unhandled.push(error));
+    try {
+      for (const isOwn of [true, false]) {
+        const store = new InMemoryBackend();
+        const other = await open(store);
+        const orm = new RepositoryManager({
+          backend: new HooksBackend(store, {
+            beforeSave: (model) => {
+              if (model !== "fot_item") return;
+              const lines = isOwn ? logs : other.logs;
+              void lines.save(lines.createInstance({ line: "" })).persist();
+            }
+          })
+        });
+        const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+        const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+        const row = { uuid: "a", key: "taken", n: 0 };
+        const insert = () => orm.transaction(async (tx) => void tx.repository<typeof items>("fot_item").save(items.createInstance(row)));
+        expect(await told(items.create(row), insert())).toEqual(["refused", "refused"]);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const stored = await store.query({ model: "fot_log", where: { type: "all" }, order: [], paging: { start: 0 } }, ctx);
+        expect([unhandled, stored]).toEqual([[], []]);
+      }
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      for (const listener of listeners) process.on("unhandledRejection", listener);
+    }
+  });
+});

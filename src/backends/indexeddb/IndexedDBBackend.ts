@@ -26,7 +26,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
-import { keepingFlush, notBegun } from "../util/keptFlush.ts";
+import { isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
 import { namesFields, ontoStored } from "../util/ontoStored.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
@@ -268,6 +268,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
+    const isKept = isKeptFor(this);
 
     for (const change of saved) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
@@ -321,6 +322,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         // conflict, an invalid key; closing a connection never aborts a running transaction), and
         // requeued it would fail the same way every time, sinking every later persist with it.
         if (!writing) {
+          if (isKept) throw notBegun(error);
           this.saveQueue = [...saved, ...this.saveQueue];
           this.removeQueue = [...removed, ...this.removeQueue];
           const batch = new Set([...saved, ...removed]);

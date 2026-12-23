@@ -34,7 +34,8 @@ import { ProvisionWarning, isMultiPatching, isPatching, isProvisionWarning, isSc
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
-import { keepAlong } from "../util/keptFlush.ts";
+import { queueHolder } from "../../repository/storeQueue.ts";
+import { isKeptFor, keepAlong, keptFor } from "../util/keptFlush.ts";
 import { OPTIONAL_READS, passOn } from "./passOn.ts";
 
 /** What `takePending` takes: each store's queue, the primary's first, and what the secondaries are owed. */
@@ -113,9 +114,12 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
       const claimed = [...owed, secondaries.map((backend) => backend.takePending?.())];
       owed = [];
       let result: PersistResult;
+      const isKept = isKeptFor(wrapped); // (with the secondaries' copies: all of it was taken off the queue here)
+      const flush = () => primary.persist(ctx);
       try {
-        result = await primary.persist(ctx); // source of truth for the change feed
+        result = await (isKept ? keptFor(queueHolder(primary), flush) : flush()); // source of truth for the change feed
       } catch (error) {
+        if (isKept) throw error;
         const forget = () => void (owed = owed.filter((batch) => !claimed.includes(batch)));
         if (keepAlong(error, forget)) owed = [...claimed, ...owed];
         throw error;

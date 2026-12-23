@@ -15,6 +15,27 @@ export function keepingFlush(error: unknown, forget: () => void): unknown {
   return own;
 }
 
+/** Whose `persist()` is being called by one that keeps what can't be stored yet itself. */
+let keptOf: object | undefined;
+
+/**
+ * Begin a flush of `store` (`begin` calls its `persist()`) that the caller itself queues again, or gives up, should the store
+ * not be able to begin it. The store isn't to put it back then: before the caller hears of the error, another one would take
+ * it off the queue with its own writes, and it would be stored twice, or after all.
+ */
+export function keptFor<T>(store: object, begin: () => T): T {
+  const before = keptOf;
+  keptOf = store;
+  try {
+    return begin();
+  } finally {
+    keptOf = before;
+  }
+}
+
+/** For `store`, in the first step of its `persist()`: whether it is called so. */
+export const isKeptFor = (store: object): boolean => keptOf === store;
+
 /**
  * For a layer that has set something aside for the flush that failed with `error`: whether that is back on the store's
  * queue. Then `forget` is run with what takes it off.

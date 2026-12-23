@@ -37,9 +37,10 @@ import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/bui
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
-import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../repository/storeQueue.ts";
+import { Batch } from "../repository/batch.ts";
+import { StoreQueue, flushQueued, keepsQueue, passOn as passFlushOn } from "../repository/storeQueue.ts";
 import { passOn, type FieldHiding } from "../backends/decorators/passOn.ts";
-import { forgetFlush, keepingFlush } from "../backends/util/keptFlush.ts";
+import { forgetFlush, isKeptFor, keepingFlush } from "../backends/util/keptFlush.ts";
 import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
 import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
@@ -444,7 +445,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   constructor(options: SyncBackendOptions) {
     const { local } = options;
-    keepsQueue(this);
+    keepsQueue(this, local, true);
     this.local = local;
     this.remote = options.remote;
     this.conflict = options.conflict ?? lastWriteWins;
@@ -588,6 +589,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   private hold(write: Write): void {
     this.waiting.push(write);
+    this.unsettle(write);
+  }
+
+  /** This write is neither in the store nor dropped yet. */
+  private unsettle(write: Write): void {
     const key = keyOf(write.model, String(write.record.uuid));
     const others = this.unsettled.get(key);
     if (others) others.add(write);
@@ -607,8 +613,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   persist(ctx: Context): Promise<PersistResult> {
     const writes = this.waiting;
     this.waiting = [];
-    const { isAlone } = StoreQueue.of(this);
-    return this.exclusive(() => this.commit(writes, ctx, isAlone));
+    const { alone } = StoreQueue.of(this);
+    const isKept = isKeptFor(this);
+    return this.exclusive(() => this.commit(writes, ctx, alone, isKept));
   }
 
   /** Drop the writes not persisted: none of them has reached the local store, so none replicates. */
@@ -617,7 +624,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     this.waiting = [];
   }
 
-  /** The writes not persisted, as they were made: they are stamped only by the `persist` that stores them. */
+  /** The writes not persisted, as they were made: they are stamped only by the `persist` that stores them. (Still to be settled.) */
   takePending(): PendingQueue {
     const taken = this.waiting;
     this.waiting = [];
@@ -625,7 +632,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   restorePending(taken: PendingQueue): void {
-    this.waiting = [...(taken as unknown as Write[]), ...this.waiting];
+    const writes = taken as unknown as Write[];
+    this.waiting = [...writes, ...this.waiting];
+    for (const write of writes) this.unsettle(write); // (settled, where the local store couldn't begin a flush of it)
   }
 
   /** Run `step` once every step before it is done: nothing else changes the local store between its reads and its writes. */
@@ -638,9 +647,9 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   /**
    * Store what `queue` puts and drops (`put`, `drop`) in one flush, begun in the same turn, so that no flush but this
    * carries any of it. If `queue` throws, or the flush fails, none of it is stored. The exception is what came from
-   * the server and doesn't fit a unique index here: that is put aside, and the rest stored without it. (`isAlone`: see `flush`.)
+   * the server and doesn't fit a unique index here: that is put aside, and the rest stored without it. (`alone`: see `flush`.)
    */
-  private async write(queue: () => void, ctx: Context, isAlone = true): Promise<PersistResult> {
+  private async write(queue: () => void, ctx: Context, alone: Batch | null = new Batch()): Promise<PersistResult> {
     this.queue = [];
     queue();
     const queued = this.queue;
@@ -648,7 +657,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const last = new Map(queued.filter((write) => write.theirs).map((write) => [keyOf(write.model, String(write.record.uuid)), write]));
     const writes = queued.filter((write) => !write.theirs || last.get(keyOf(write.model, String(write.record.uuid))) === write);
     try {
-      const result = await this.flush([...writes, ...this.asideRows()], ctx, isAlone);
+      const result = await this.flush([...writes, ...this.asideRows()], ctx, alone);
       this.asideChanged.clear();
       for (const write of queued) write.stored?.();
       return result;
@@ -769,18 +778,18 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /**
    * Store these in the local store, begun in this turn: by themselves, where they are the sync's own. What the application
-   * persists takes along what it has queued there itself (`isAlone`: not so; see `passOn` in storeQueue.ts).
+   * persists takes along what it has queued there itself (`alone` is null then: see `passOn` in storeQueue.ts).
    * (Where that can't be opened, what it keeps for its next flush would be of a step that has failed here, and is done
    * again as a whole, from what the store then holds: it is taken off.)
    */
-  private flush(writes: readonly LocalWrite[], ctx: Context, isAlone = true): Promise<PersistResult> {
+  private flush(writes: readonly LocalWrite[], ctx: Context, alone: Batch | null = new Batch()): Promise<PersistResult> {
     const queue = () => {
       for (const { kind, model, record, dirty, insert, where, unmet, ...own } of writes as ReadonlyArray<LocalWrite & { ctx?: Context }>) {
         if (kind === "remove") this.local.remove(model, record, own.ctx ?? ctx, where, unmet);
         else this.local.save(model, record, own.ctx ?? ctx, dirty, insert);
       }
     };
-    return passFlushOn(this.local, isAlone, queue, ctx);
+    return passFlushOn(this.local, alone, queue, ctx);
   }
 
   /** In a `write`: save `record`. */
@@ -794,7 +803,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   }
 
   /** Store these writes, each stamped past what the store holds of its record, with their outbox entries. */
-  private async commit(given: readonly Write[], ctx: Context, isAlone: boolean): Promise<PersistResult> {
+  private async commit(given: readonly Write[], ctx: Context, alone: Batch | null, isKept: boolean): Promise<PersistResult> {
     let written = false;
     let kept = false;
     try {
@@ -810,7 +819,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
           const queued = this.apply(write, rows);
           if (queued) made.push({ write, ...queued });
         }
-      }, ctx, isAlone);
+      }, ctx, alone);
       written = true;
       // An insert left out because another connection to the store took the uuid since it was read: that record
       // stands, and nothing is to be pushed.
@@ -835,7 +844,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       if (written || !forgetFlush(error)) throw error;
       // The local store couldn't be opened. The next persist writes them, as it would without a sync in between.
       kept = true;
-      this.waiting = [...given, ...this.waiting];
+      if (!isKept) this.waiting = [...given, ...this.waiting];
       const batch = new Set(given);
       throw keepingFlush(error, () => {
         this.waiting = this.waiting.filter((write) => !batch.has(write));
@@ -1045,7 +1054,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
    * saved and not persisted when it is called are persisted first; those made later wait for a persist.
    */
   async reconcile(ctx: Context): Promise<void> {
-    const persisted = this.waiting.length ? this.persist(ctx) : undefined;
+    const persisted = this.waiting.length ? flushQueued(this, ctx) : undefined;
     persisted?.catch(() => undefined); // reported below, once the reconciles before this are done
     const run = this.next && sameValue(this.next.ctx as unknown as JsonValue, ctx as unknown as JsonValue) ? this.next : this.queueReconcile(ctx);
     if (persisted) run.persists.push(persisted);
@@ -1431,7 +1440,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       const moved = [...this.moving].filter(([key, { writes }]) => !writes.some((write) => this.unsettled.get(key)?.has(write)));
       const move = (): void => moved.forEach(([key, { version }]) => this.setBase(key, { version, held: false }, ctx));
       if (moved.length) await this.write(move, ctx);
-      await this.local.persist(ctx);
+      await flushQueued(this.local, ctx);
       return grouped(await this.outbox(ctx));
     });
   }
@@ -1793,9 +1802,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (theirs) this.hlc.update(theirs.version);
     for (;;) {
       // Those not persisted yet are stored now, those of a persist under way by it.
-      const mine = this.waiting.filter((write) => keyOf(write.model, String(write.record.uuid)) === key);
-      this.waiting = this.waiting.filter((write) => !mine.includes(write));
-      if (mine.length) await this.exclusive(() => this.commit(mine, ctx, true));
+      if (this.waiting.some((write) => keyOf(write.model, String(write.record.uuid)) === key)) await flushQueued(this, ctx);
       const opened = await this.exclusive(async () => {
         const local = (await this.localRecords([change], ctx)).get(key);
         // (Edited in another tab, it is another record here than the one pushed …)

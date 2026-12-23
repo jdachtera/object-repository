@@ -64,6 +64,15 @@ export class Batch {
   /** Whether it was taken off the queue with all that others had there (`StoreQueue.claim`), and isn't one caller's alone. */
   isShared = false;
   queue?: PendingQueue;
+  /** Whether its flush has begun: `queue` is the store's by then. */
+  isLaunched = false;
+  /** Tell the backend that `queue` won't come back, whose queue it is off: a `SyncBackend` keeps account of what waits. */
+  forgetQueue?: () => void;
+  /**
+   * Of one caller's writes on a layer that keeps its queue (`keepsQueue`): what a hook above that layer wrote for them on the
+   * queue of the store beneath. It goes along when the layer passes them on.
+   */
+  beneath?: Batch;
   /** What its flush comes to, once begun: for every `persist()` that waits for this batch. */
   outcome?: Promise<PersistResult>;
   /** Why it can't be stored any more: something of it went ahead, and was refused (`PendingWrites.refuse`). */
@@ -114,9 +123,17 @@ export class Batch {
 
   /** It isn't stored, for `reason`: every manager with writes in it drops them, and is told. */
   drop(reason: unknown): void {
+    this.giveUp(reason);
     this.tracker?.drop(this, reason);
-    for (const part of this.carried.splice(0)) part.drop(reason);
     this.tell?.({ reason });
+  }
+
+  /** `drop`, but for the writes of its own manager. */
+  giveUp(reason: unknown): void {
+    if (!this.isLaunched) this.forgetQueue?.();
+    this.forgetQueue = undefined;
+    this.beneath?.drop(reason); // (nothing, where the layer has passed it on)
+    for (const part of this.carried.splice(0)) part.drop(reason);
   }
 }
 

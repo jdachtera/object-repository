@@ -819,7 +819,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * SQLite, Mongo), `persist()` on the transaction's own repositories (`tx.repository(…)`) writes
    * nothing yet: the transaction commits everything it queued when it ends, or drops it if it throws.
    */
-  async persist(): Promise<this> {
+  persist(): Promise<this> {
+    const isHooks = this.writeTarget().pending.store.queueing !== undefined;
+    const call = this.persistQueued();
+    // A hook can't wait for it, and may leave it at that: what refuses the write it runs for mustn't end the process then.
+    if (isHooks) call.catch(() => {});
+    return call;
+  }
+
+  private async persistQueued(): Promise<this> {
     this.assertNotMigrating("persist()");
     const target = this.writeTarget();
     const { backend, pending } = target;
@@ -960,8 +968,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         flushing = store.within(batch, backend, () => {
           for (const consequence of consequences) consequence();
           queue?.();
-          store.launch(batch);
-          return backend.persist(this.ctx);
+          return store.flush(batch, backend, this.ctx);
         });
       } catch (error) {
         // A relation (`restrict`), or a layer below as a consequence was queued, refused it: none of it is stored.
@@ -981,6 +988,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           throw error;
         }
         batch.queue = own;
+        batch.isLaunched = false;
         await backOff(attempt);
       }
     }
