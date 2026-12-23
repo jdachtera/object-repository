@@ -20,10 +20,11 @@ import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
 import { forgetFlush } from "../backends/util/keptFlush.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import { isDerivedName } from "../repository/derived.ts";
+import { sameValue } from "../repository/patch.ts";
 import type { SyncJudge, SyncRejection } from "../core/SyncTarget.ts";
 import { FIELD_VERSIONS_FIELD, SYSTEM_CONTEXT, TOMBSTONE_FIELD, VERSION_FIELD } from "../core/types.ts";
-import { HybridLogicalClock, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
-import { LoggedRecord, recordKey, restamped } from "./merge.ts";
+import { HybridLogicalClock, hlcInPlace, hlcIsEdit, hlcMadeAt, hlcNode, hlcPast } from "./hlc.ts";
+import { fieldOf, isData, LoggedRecord, recordKey, restamped, versionsOf } from "./merge.ts";
 import { refusing } from "./refusedPush.ts";
 
 /** What a `merge` hook is given: the record at the change's base, the pushed change, and the stored one it missed. */
@@ -70,9 +71,10 @@ export interface BackendSyncTargetOptions {
   /** The node id in the versions this target stamps (merged or restamped changes; default `"server"`). */
   nodeId?: string;
   /**
-   * The record to store for a change it takes by compare and set (after a merge too): the place to set
-   * what only the server may set, such as who wrote it, when, or a revision number. The stored record is
-   * answered as `merged`, so the client holds it as the log does. A change without a base isn't stamped.
+   * The record to store for a change (after a merge too): the place to set what only the server may set, such as who
+   * wrote it, when, or a revision number. The stored record is answered as `merged`, or for a change without a base in
+   * `conflicts`, so the client holds it as the log does. For a field-level change `record` is what the change makes of the
+   * stored one, and of what comes back only what differs from that is set. A removal isn't stamped.
    */
   stamp?: (input: SyncStampInput) => JsonObject | Promise<JsonObject>;
   /**
@@ -681,7 +683,7 @@ export class BackendSyncTarget implements SyncTarget {
     const last = judge ? await this.latestRows(changes, null, "seq") : undefined;
     // The stored latest change of every record named, read in one query per model.
     const stored = await this.latestRows(changes);
-    const logged = judge ? await this.readLogged(changes, stored) : undefined;
+    const logged = judge || this.stamp ? await this.readLogged(changes, stored) : undefined;
     // Read after those: a removal another process dropped before they were read is told of here.
     let { version: forgotten } = await this.forgotten();
     // Field-level changes a stored removal beats.
@@ -758,20 +760,23 @@ export class BackendSyncTarget implements SyncTarget {
         known.push(change);
         if (record.standing!.version !== change.version) again.add(record);
       } else if (change.fieldVersions || version === undefined || change.version > version) {
-        if (!change.fieldVersions) latest.set(key, change.version);
-        acknowledged.push(change.uuid);
-        accepted.push(change);
-        record.add(change);
-        if (change.version !== sent.version) altered.push(change);
-        if (!change.fieldVersions) standing.set(key, change);
-        else if (stored.get(key)?.kind === "removed" && change.version <= stored.get(key)!.version) beaten.push(change);
+        const entry = await this.stampedAlone(change, record, standing.get(key) ?? (current ? toChange(current) : null), ctx);
+        if (!entry.fieldVersions) latest.set(key, entry.version);
+        acknowledged.push(entry.uuid);
+        accepted.push(entry);
+        record.add(entry);
+        if (entry.version !== sent.version) altered.push(entry);
+        if (!entry.fieldVersions) standing.set(key, entry);
+        else if (stored.get(key)?.kind === "removed" && entry.version <= stored.get(key)!.version) beaten.push(entry);
       } else {
         // Beaten by the stored change, or by one earlier in this batch.
         const winner = current && current.version === version ? toChange(current) : [...accepted].reverse().find((a) => `${a.model}\u0000${a.uuid}` === key)!;
-        if (winner.version === change.version) {
+        const stamped = this.stamp && winner.version === hlcInPlace(change.version, this.nodeId);
+        if (stamped || winner.version === change.version) {
           // The very change, from a push whose answer was lost: nothing beat it, nor the others of an all-or-nothing push.
           acknowledged.push(change.uuid);
           known.push(change);
+          if (stamped) altered.push(winner);
         } else conflicts.push(winner);
       }
     }
@@ -847,6 +852,29 @@ export class BackendSyncTarget implements SyncTarget {
     const old = long.flatMap((read) => read.rows.filter(({ version }) => version !== read.record.removed?.version).map(({ uuid }) => uuid));
     if (old.length) await this.removeRows(old).catch(() => undefined);
     notifyAll(this.listeners, accepted);
+  }
+
+  /**
+   * A change that names no base, as it is stored: with what the server sets (`stamp`). Its device has to take that over what
+   * it holds, so it goes under a version just past the change's; the fields set, past any version they have.
+   */
+  private async stampedAlone(change: SyncChange, logged: LoggedRecord, current: SyncChange | null, ctx: Context): Promise<SyncChange> {
+    if (!this.stamp || change.kind !== "saved" || !change.record) return change;
+    const { fieldVersions } = change;
+    const stands = fieldVersions ? new LoggedRecord(logged.parts()).standing : current;
+    const made = fieldVersions ? logged.made(change)! : change.record;
+    const record = await this.stamp({ ours: change, record: structuredClone(made), current: stands, ctx });
+    const differs = (name: string): boolean => !sameValue(fieldOf(made, name) ?? null, fieldOf(record, name) ?? null);
+    const set = [...new Set([...Object.keys(made), ...Object.keys(record)])].filter((name) => isData(name) && differs(name));
+    if (!set.length) return change;
+    const before = fieldVersions ? Object.values(versionsOf(made)) : [];
+    const highest = before.reduce((a, b) => (b > a ? b : a), change.version);
+    const version = (highest > change.version && hlcPast(highest, this.nodeId)) || hlcInPlace(highest, this.nodeId);
+    if (!fieldVersions) return { ...change, version, record: { ...record, uuid: change.uuid, [VERSION_FIELD]: version } };
+    const versions = { ...fieldVersions, ...Object.fromEntries(set.map((name) => [name, version])) };
+    const kept = Object.entries(change.record).filter(([name]) => !set.includes(name));
+    const own = Object.fromEntries([...kept, ...Object.entries(record).filter(([name]) => set.includes(name))]);
+    return { ...change, version, fieldVersions: versions, record: { ...own, [VERSION_FIELD]: version, [FIELD_VERSIONS_FIELD]: versions } };
   }
 
   /**

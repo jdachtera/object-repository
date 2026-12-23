@@ -143,8 +143,10 @@ People keep editing while a sync runs:
 A compare-and-set target also offers:
 
 - `stamp({ ours, record, current, ctx })`: the record to store, for what only the server may set (who
-  wrote it, when, a revision number). The client gets the stamped record back as `merged`. Only changes that name a
-  base are stamped: what a client without `based` pushes is stored as it is, whatever it says in those fields.
+  wrote it, when, a revision number). The client gets the stamped record back as `merged`. What a client without `based`
+  pushes is stamped as well (also on a target without `compareAndSet`): it is stored under a version just past the pushed
+  one and answered in `conflicts`, so the client takes it in place of its own. For a field-level change `record` is what
+  the change makes of the stored record, and what the hook changes of that is set.
 - `beforeCommit(accepted, ctx)`: writes it queues on the same backend go out in the same commit as the
   log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
@@ -237,7 +239,7 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   before a whole-record change or a removal that stands, and a field-level change each field of which later ones
   hold as new or newer. What a record comes to is kept, a removal too. Run it from a scheduled job; pulls and
   pushes can go on meanwhile. A record synced field by field that has more than 200 changes in the log is seen to at its
-  next push, where there is a policy: its changes are put together as one, and those before go, also
+  next push, where there is a policy or a `stamp` hook: its changes are put together as one, and those before go, also
   from its `history()`. (All of them are read for each push and pull of the record, and whoever may write it could make
   that take any time.)
 - **Old removals.** `target.compact({ keepRemovalsMs: 90 * 86_400_000 })` also drops removals older than that.
