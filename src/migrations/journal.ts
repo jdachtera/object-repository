@@ -34,6 +34,7 @@ export const SCHEMA_STATE_ID = "__schema__";
  * `status` is the whole state machine: an `applied` row means the work is done, a `pending` contract
  * row means the ops in `ops` are owed but withheld by the gate, and a `pending` expand row means an
  * expand was interrupted part-way — `cursor` says where, so the next run resumes instead of restarting.
+ * On an `applied` row `cursor` notes work that goes on after it: a portable index's fill, or a rollback.
  */
 export interface JournalRow {
   name: string;

@@ -77,6 +77,15 @@ function runSuite(name: string, makeBackend: () => Backend) {
       expect((await counters.all().list()).map((r) => r.uuid)).toEqual(["dup"]);
     });
 
+    it("stores the data as they are given, though the caller goes on with the object", async () => {
+      const counters = setup();
+      const data = { label: "", n: 0 };
+      const creating = [1, 2, 3].map((n) => counters.create(Object.assign(data, { label: `r${n}`, n })));
+      data.label = "later";
+      await Promise.all(creating);
+      expect((await counters.all().sort("n").list()).map((r) => [r.label, r.n])).toEqual([["r1", 1], ["r2", 2], ["r3", 3]]);
+    });
+
     it("repeated ignore-creates of one uuid insert exactly once", async () => {
       const counters = setup();
       const results = [];
@@ -91,3 +100,17 @@ runSuite("InMemoryBackend", () => new InMemoryBackend());
 runSuite("SQLiteBackend", () => new SQLiteBackend(new DatabaseSync(":memory:")));
 // PolicyBackend holds writes until persist (to check the stored row): the insert mode must ride along.
 runSuite("PolicyBackend(InMemoryBackend)", () => new PolicyBackend(new InMemoryBackend(), { read: () => null, write: () => true }));
+
+it("an insert names no changed fields, though a record of its uuid was known: the store is to write all of it", async () => {
+  const store = new InMemoryBackend();
+  const sent: unknown[] = [];
+  const save = store.save.bind(store);
+  store.save = (model, record, ctx, dirty, insert) => {
+    sent.push([dirty, insert]);
+    save(model, record, ctx, dirty, insert);
+  };
+  const counters = new RepositoryManager({ backend: store }).define({ name: "Counter", properties: { label: text(), n: integer() } });
+  await counters.create({ uuid: "c1", label: "first", n: 1 });
+  await counters.create({ uuid: "c1", label: "second", n: 1 }, { onConflict: "ignore" });
+  expect(sent).toEqual([[undefined, "fail"], [undefined, "ignore"]]);
+});

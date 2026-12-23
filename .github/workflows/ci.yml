@@ -27,9 +27,9 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
@@ -44,7 +44,13 @@ jobs:
       # The package as a consumer installs it: every export resolves (types under node16 and bundler
       # resolution) and loads, and publint finds nothing wrong with package.json.
       - run: node scripts/check-package.mjs
-      - run: pnpm dlx publint@0.3.12
+      - run: pnpm exec publint
+      # The sources as JSR takes them: it refuses an exported name without a type of its own, which would be
+      # found out only once the version is on npm. (Deno by its version, as in release.yml.)
+      - run: npm install --prefix "$RUNNER_TEMP/deno" --ignore-scripts --no-audit --no-fund @deno/linux-x64-glibc@2.9.9
+      - env:
+          DENO_BIN_PATH: ${{ runner.temp }}/deno/node_modules/@deno/linux-x64-glibc/deno
+        run: pnpm exec jsr publish --dry-run --allow-dirty
       - run: pnpm run docs:api
 
   # The full suite, live engines included, in three jobs of about the same length: the applications replayed
@@ -101,9 +107,9 @@ jobs:
       # An unreachable server fails the run instead of silently skipping the live-engine suites.
       REQUIRE_LIVE_DBS: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
@@ -126,7 +132,7 @@ jobs:
         run: |
           { grep -aE "ERROR|Unhandled|FAIL |Error:|Counterexample|seed:" vitest.log | head -40; echo ---; tail -n 40 vitest.log; } > summary.txt || true
           echo "::error title=vitest output::$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' summary.txt | cut -c1-60000)"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: blob-${{ matrix.part }}
           path: blobs/
@@ -141,14 +147,14 @@ jobs:
     steps:
       - name: The checks and every part of the suite passed
         run: test "${{ needs.checks.result }} ${{ needs.suite.result }}" = "success success"
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: blob-*
           path: blobs
@@ -192,9 +198,9 @@ jobs:
       REQUIRE_LIVE_DBS: "1"
       PROPERTY_RUNS: "1000"
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
@@ -215,9 +221,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: pnpm
@@ -225,7 +231,7 @@ jobs:
       # Stryker runs its suite (vitest.stryker.config.ts: no live engines) once unmutated first and refuses
       # to start if any of it fails, so a test that breaks it fails this job, by name.
       - run: pnpm run test:mutation
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: mutation-report

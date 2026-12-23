@@ -76,20 +76,20 @@ describe("an upsert's insert holds only what the record is created with", () => 
 });
 
 describe("concurrent upserts on a unique key [Mongo]", () => {
-  // The server retries a duplicate key between two concurrent upserts only for a plain equality filter;
-  // a filter of paths the insert writes is sent as it is, so none of them is refused.
-  it("eight upserts of one key at once leave one record and refuse none", async (context) => {
+  // The server retries a duplicate key between two concurrent upserts only for a filter of plain equalities.
+  // The one on an embedded() field, which could hold an array, isn't one: the backend tries it again.
+  it.for(["email", "address"] as const)("eight upserts of one key at once leave one record and refuse none (%s)", async (key, context) => {
     const mongo = engines.list.find((engine) => engine.name === "Mongo")!;
     const backend = await mongo.open();
     if (!backend) return context.skip();
     const managers = Array.from({ length: 8 }, () => {
       const orm = new RepositoryManager({ backend });
-      return { orm, users: orm.define({ name: "mus_users", properties: { email: text(), n: integer() }, indexes: [{ name: "email", fields: ["email"], unique: true }] }) };
+      return { orm, users: orm.define({ name: "mus_users", properties: { email: text(), address: embedded<{ zip: string }>(), n: integer() }, indexes: [{ name: key, fields: [key], unique: true }] }) };
     });
     await Promise.all(managers.map((m) => m.orm.ready()));
     let refused = 0;
     for (let round = 0; round < 10; round++) {
-      const results = await Promise.allSettled(managers.map((m, i) => m.users.upsert(eq("email", `k${round}`), { set: { n: i } } as never)));
+      const results = await Promise.allSettled(managers.map((m, i) => m.users.upsert(key === "email" ? eq(key, `k${round}`) : eq(key, { zip: `k${round}` }), { set: { n: i } } as never)));
       refused += results.filter((r) => r.status === "rejected").length;
     }
     expect({ refused, records: await managers[0]!.users.all().count() }).toEqual({ refused: 0, records: 10 });

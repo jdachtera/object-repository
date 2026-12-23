@@ -10,16 +10,23 @@
  *
  * Fidelity: this maps the common, portable subset. Anything it can't express exactly — arbitrary
  * regexes, `$where`, unsupported operators/stages — **throws** rather than guessing, so drift is loud.
+ *
+ * An insert of a document whose uuid is stored, or whose value of a unique index is, fails as Mongo's does, with
+ * the library's own error: a `UniqueConstraintError` (`code` "UNIQUE_CONSTRAINT"), not the driver's 11000.
  */
 import type { JsonValue } from "../core/types.ts";
 import type { Repository } from "../repository/Repository.ts";
 import type { QueryCollection } from "../repository/QueryCollection.ts";
 import type { InferModel, PropertyMap } from "../properties/infer.ts";
-import { set, unset, inc, mul, push, addToSet, pull, type PatchSpec, type PatchSpecFor } from "../repository/patch.ts";
+import { set, unset, inc, mul, push, addToSet, pull, applyPatch, normalizePatch, type PatchSpec, type PatchSpecFor } from "../repository/patch.ts";
 // `parseMongoFilter` lives in the expression layer (core-reachable, no Mongo-driver dependency); this
 // facade re-exports it so `object-repository/compat/mongo` stays a one-stop surface for a Mongo-syntax migration.
 import { parseMongoFilter, isOperatorObject, type MongoFilter } from "../expressions/mongoFilter.ts";
-import { compareText } from "../expressions/nodes.ts";
+import { compareText, primitive } from "../expressions/nodes.ts";
+import type { Expression } from "../expressions/Expression.ts";
+import { and, eq } from "../expressions/builders.ts";
+import { backOff, PatchContentionError, RETURNING_ATTEMPTS } from "../repository/returning.ts";
+import { UniqueConstraintError } from "../backends/util/unique.ts";
 
 export { parseMongoFilter };
 export type { MongoFilter };
@@ -199,17 +206,63 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
   const filtered = (filter: MongoFilter) => repo.all().filter(parseMongoFilter(filter));
   const uuidOf = (doc: T) => (doc as { uuid: string }).uuid;
   const findFirst = async (filter: MongoFilter): Promise<T | undefined> => (await filtered(filter).slice(0, 1).list())[0];
+  /**
+   * Write one record that matches `filter`, as Mongo does it: in one step with the match. `write` is given the uuid of
+   * the first and a condition to write under, and resolves `null` where that no longer holds: another writer had
+   * the record, or changed it, since it was found, and the next that matches is tried. `null` when none does.
+   */
+  const writeFirst = async <R>(filter: MongoFilter, write: (uuid: string, still: Expression) => Promise<R | null>): Promise<R | null> => {
+    const matches = parseMongoFilter(filter);
+    const plan = { model: repo.modelName, where: matches.serialize(), order: [], paging: { start: 0, end: 1 } };
+    for (let attempt = 1; ; attempt++) {
+      const [uuid] = await repo.runQueryUuids(plan);
+      if (uuid === undefined) return null;
+      const written = await write(uuid, and(eq("uuid", uuid), matches));
+      if (written !== null) return written;
+      if (attempt === RETURNING_ATTEMPTS) throw new PatchContentionError(repo.modelName, RETURNING_ATTEMPTS);
+      await backOff(attempt);
+    }
+  };
   // The Mongo bridge is the untyped escape hatch: a `$set`/`$inc` parsed from an arbitrary Mongo
   // update can't be statically checked against `T`, so cross into the typed `patch` API here.
   const typedUpdate = (update: MongoUpdate): PatchSpecFor<T> => parseMongoUpdate(update) as PatchSpecFor<T>;
 
-  /** Insert the seed doc for an upsert (filter equality + $set + $setOnInsert). */
-  const insertUpsert = async (filter: MongoFilter, update: MongoUpdate): Promise<T> => {
-    const seed = { ...equalityFields(filter), ...plainObject(update.$set), ...plainObject(update.$setOnInsert) };
-    const instance = repo.createInstance(seed as Partial<T>);
-    repo.save(instance);
+  /** Store new documents, all of them or none: a `UniqueConstraintError` where the uuid of one is stored already. */
+  const insert = async (docs: Partial<T>[]): Promise<T[]> => {
+    if (repo["backend"].capabilities.insertOnly) {
+      const instances = docs.map((doc) => repo.queueCreate(doc));
+      await repo.persist();
+      return instances;
+    }
+    // A store that can only save (several written as one, a backend of the application's own): looked for first.
+    const uuids = docs.map((doc) => (doc as { uuid?: string }).uuid).filter((uuid) => uuid !== undefined);
+    const taken = await repo.getMany(uuids, { includeDeleted: true });
+    if (taken.length || new Set(uuids).size < uuids.length) throw new UniqueConstraintError(repo.modelName, ["uuid"]);
+    const instances = docs.map((doc) => repo.createInstance(doc));
+    for (const instance of instances) repo.save(instance);
     await repo.persist();
-    return instance;
+    return instances;
+  };
+
+  /**
+   * `write` what matches, or insert the document of an upsert where nothing does (`write` answers `null`): the filter's
+   * equalities and `$setOnInsert`, with the update's other operators applied, so `$inc` counts from 0 as it does in Mongo.
+   * A document that is there by the time of the insert may be the one another upsert has just inserted: it is looked for
+   * once more, and only refused if it doesn't match.
+   */
+  const writeOrInsert = async <R>(filter: MongoFilter, update: MongoUpdate, write: () => Promise<R | null>): Promise<{ written: R } | { inserted: T }> => {
+    const written = await write();
+    if (written !== null) return { written };
+    try {
+      const seed: Record<string, JsonValue> = { ...equalityFields(filter), ...plainObject(update.$setOnInsert) };
+      applyPatch(seed, normalizePatch(parseMongoUpdate(update)));
+      const [inserted] = await insert([seed as Partial<T>]);
+      return { inserted: inserted! };
+    } catch (error) {
+      const again = error instanceof UniqueConstraintError ? await write() : null;
+      if (again === null) throw error;
+      return { written: again };
+    }
   };
 
   return {
@@ -231,54 +284,61 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
     },
 
     async insertOne(doc) {
-      const instance = repo.createInstance(doc);
-      repo.save(instance);
-      await repo.persist();
-      return { acknowledged: true, insertedId: uuidOf(instance) };
+      const [instance] = await insert([doc]);
+      return { acknowledged: true, insertedId: uuidOf(instance!) };
     },
     async insertMany(docs) {
-      const instances = docs.map((doc) => repo.createInstance(doc));
-      for (const instance of instances) repo.save(instance);
-      await repo.persist();
+      let instances: T[];
+      try {
+        instances = await insert(docs);
+      } catch (error) {
+        if (!(error instanceof UniqueConstraintError) || docs.length === 1) throw error;
+        // Mongo inserts them in order and stops at the first it refuses, with those before it stored.
+        try {
+          for (const doc of docs) await insert([doc]);
+        } catch (first) {
+          if (first instanceof UniqueConstraintError) throw first;
+        }
+        throw error; // (or in a transaction that the first refusal has ended)
+      }
       return { acknowledged: true, insertedCount: instances.length, insertedIds: instances.map(uuidOf) };
     },
     async updateOne(filter, update, options = {}) {
-      const doc = await findFirst(filter);
-      if (!doc) {
-        if (!options.upsert) return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: null };
-        return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(await insertUpsert(filter, update)) };
-      }
-      await repo.patch(uuidOf(doc), typedUpdate(update));
-      return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedId: null };
+      const spec = typedUpdate(update);
+      const write = () => writeFirst(filter, (uuid, still) => repo.patch(uuid, spec, { where: still }));
+      const done = options.upsert ? await writeOrInsert(filter, update, write) : { written: await write() };
+      if ("inserted" in done) return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(done.inserted) };
+      const count = done.written ? 1 : 0;
+      return { acknowledged: true, matchedCount: count, modifiedCount: count, upsertedId: null };
     },
     async updateMany(filter, update, options = {}) {
-      const count = await repo.patchWhere(parseMongoFilter(filter), typedUpdate(update));
-      if (count === 0 && options.upsert) {
-        return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(await insertUpsert(filter, update)) };
-      }
+      const write = async () => (await repo.patchWhere(parseMongoFilter(filter), typedUpdate(update))) || null;
+      const done = options.upsert ? await writeOrInsert(filter, update, write) : { written: await write() };
+      if ("inserted" in done) return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(done.inserted) };
+      const count = done.written ?? 0;
       return { acknowledged: true, matchedCount: count, modifiedCount: count, upsertedId: null };
     },
     async findOneAndUpdate(filter, update, options = {}) {
-      const before = await findFirst(filter);
-      if (!before) {
-        if (!options.upsert) return null;
-        const inserted = await insertUpsert(filter, update);
-        return options.returnDocument === "before" ? null : inserted;
-      }
-      // The instance is the record's one cached instance, which the patch brings up to date: the "before"
-      // document is a copy taken first.
-      const snapshot = { ...before };
-      const after = await repo.patch(uuidOf(before), typedUpdate(update));
-      return options.returnDocument === "before" ? snapshot : after;
+      const spec = typedUpdate(update);
+      const write = () =>
+        writeFirst(filter, async (uuid, still) => {
+          // The instance is the record's one cached instance, which the patch brings up to date: the "before"
+          // document is a copy taken first.
+          const before = options.returnDocument === "before" ? { ...(await repo.get(uuid)) } : null;
+          const after = await repo.patch(uuid, spec, { where: still });
+          return after && ((before as T | null) ?? after);
+        });
+      if (!options.upsert) return write();
+      const done = await writeOrInsert(filter, update, write);
+      if ("written" in done) return done.written;
+      return options.returnDocument === "before" ? null : done.inserted;
     },
     async replaceOne(filter, replacement, options = {}) {
       const doc = await findFirst(filter);
       if (!doc) {
         if (!options.upsert) return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: null };
-        const created = repo.createInstance(replacement);
-        repo.save(created);
-        await repo.persist();
-        return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(created) };
+        const [created] = await insert([replacement]);
+        return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedId: uuidOf(created!) };
       }
       const replaced = repo.createInstance({ ...replacement, uuid: uuidOf(doc) } as Partial<T>);
       repo.save(replaced);
@@ -286,17 +346,11 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
       return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedId: null };
     },
     async deleteOne(filter) {
-      const doc = await findFirst(filter);
-      if (!doc) return { acknowledged: true, deletedCount: 0 };
-      repo.remove(doc);
-      await repo.persist();
-      return { acknowledged: true, deletedCount: 1 };
+      const deleted = await writeFirst(filter, async (_uuid, still) => (await repo.removeWhere(still)) || null);
+      return { acknowledged: true, deletedCount: deleted ?? 0 };
     },
     async deleteMany(filter) {
-      const docs = await filtered(filter).list();
-      for (const doc of docs) repo.remove(doc);
-      if (docs.length) await repo.persist();
-      return { acknowledged: true, deletedCount: docs.length };
+      return { acknowledged: true, deletedCount: await repo.removeWhere(parseMongoFilter(filter)) };
     }
   };
 }
@@ -413,7 +467,7 @@ function compareUnknown(a: unknown, b: unknown): number {
   if (a === undefined || a === null) return -1;
   if (b === undefined || b === null) return 1;
   if (typeof a === "string" && typeof b === "string") return compareText(a, b); // by code point, as Mongo sorts
-  return (a as number | string) < (b as number | string) ? -1 : 1;
+  return (primitive(a) as number | string) < (primitive(b) as number | string) ? -1 : 1;
 }
 
 /** Map a Mongo accumulator (`{ $sum: "$amount" }`, `{ $sum: 1 }`, `{ $avg: … }`) to an aggregator call. */

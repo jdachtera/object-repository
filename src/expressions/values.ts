@@ -1,10 +1,13 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { compareJson, foldText } from "./nodes.ts";
+import { asciiLower, compareJson, foldText, primitive } from "./nodes.ts";
+import { indexOfText, replaceText } from "./findText.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
-import { bigintKey } from "../core/bigint.ts";
+import { ValidationError } from "../properties/schema.ts";
+import { bigintKey, bigintOfKey, isBigintKey } from "../core/bigint.ts";
+import { decimalKeyText, isDecimalKey } from "../core/decimal.ts";
 
 /**
  * A scalar-valued expression (ARCHITECTURE.md §11): a field reference, a literal, or a computed
@@ -72,8 +75,10 @@ class Arith implements ValueExpr {
     readonly operands: readonly ValueExpr[]
   ) {}
   evaluate(record: JsonObject): JsonValue {
-    const numbers = this.operands.map((operand) => num(operand.evaluate(record)));
-    return numbers.reduce((acc, value) => applyArith(this.op, acc, value));
+    const values = this.operands.map((operand) => operand.evaluate(record));
+    const { op } = this;
+    if (op === "&" || op === "|" || op === "^") return Number(values.map(bits).reduce((acc, value) => bitwise(op, acc, value)));
+    return values.map(num).reduce((acc, value) => applyArith(op, acc, value));
   }
   serialize(): ValueNode {
     return { type: "arith", op: this.op, operands: this.operands.map((o) => o.serialize()) };
@@ -99,7 +104,14 @@ class Neg implements ValueExpr {
 class Concat implements ValueExpr {
   constructor(readonly operands: readonly ValueExpr[]) {}
   evaluate(record: JsonObject): JsonValue {
-    return this.operands.map((operand) => String(operand.evaluate(record) ?? "")).join("");
+    let length = 0;
+    const texts = this.operands.map((operand) => {
+      const value = operand.evaluate(record);
+      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(primitive(plain(value)) ?? "");
+      checkLength((length += text.length));
+      return text;
+    });
+    return texts.join("");
   }
   serialize(): ValueNode {
     return { type: "concat", operands: this.operands.map((o) => o.serialize()) };
@@ -117,28 +129,100 @@ export const NUMERIC_TEXT_SOURCE = "^[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+
 const NUMERIC_TEXT = new RegExp(NUMERIC_TEXT_SOURCE);
 
 /**
+ * What an expression computes with where the store keeps a sortable key: the text of a `decimal()` ("12.30"), and the
+ * number nearest to a `bigint()`. Any other value is itself.
+ */
+function plain(value: JsonValue | undefined): JsonValue | undefined {
+  if (isBigintKey(value)) return Number(bigintOfKey(value));
+  if (typeof (value as unknown) === "bigint") return Number(value); // `select()` evaluates over instances
+  return isDecimalKey(value) ? decimalKeyText(value) : value;
+}
+
+/** The longest text a value expression makes, in UTF-16 units: more than any store is asked to hold in one field. */
+const MAX_TEXT = 4 * 1024 * 1024;
+/** The most text a sort, a group or a set computes for all its records together, and holds at once. */
+const MAX_TEXTS = 256 * 1024 * 1024;
+
+function tooLong(what: string, most: number, advice: string): ValidationError {
+  return new ValidationError([{ message: `${what} more than ${most / 1024 / 1024} million characters of text: ${advice}.` }]);
+}
+
+function checkLength(length: number): void {
+  if (length > MAX_TEXT) throw tooLong("A value expression would make", MAX_TEXT, "join or replace less");
+}
+
+/** The texts one sort or grouping holds, whatever number of expressions they are of. */
+export class HeldTexts {
+  private length = 0;
+  add(length: number): void {
+    if ((this.length += length) > MAX_TEXTS) {
+      throw tooLong("The values of an expression take", MAX_TEXTS, "filter the records further, or compute shorter ones");
+    }
+  }
+}
+
+/**
+ * `node`'s value for one record after another, for who holds the values of all of them until the last is read. A text
+ * of the request in it (`concat(<1 MB>, field("uuid"))`) is there for each of them.
+ */
+export function valueReader(node: ValueNode, held: HeldTexts): (record: JsonObject) => JsonValue {
+  const expr = parseValue(node);
+  if (node.type === "field" || node.type === "lit") return (record) => expr.evaluate(record); // the record's own, or one for all
+  return (record) => {
+    const value = expr.evaluate(record);
+    if (typeof value === "string") held.add(value.length);
+    return value;
+  };
+}
+
+/** Where in `text` the character `count` further than the one at `from` begins, in code points. */
+function further(text: string, from: number, count: number): number {
+  let at = from;
+  for (; count > 0 && at < text.length; count--) at += text.codePointAt(at)! > 0xffff ? 2 : 1;
+  return at;
+}
+
+/** `text` with each `find` replaced: its length is worked out before it is made. */
+function replaced(text: string, find: string, by: string): string {
+  const more = by.length - find.length;
+  if (more > 0 && text.length * (by.length / find.length) > MAX_TEXT) {
+    let length = text.length;
+    for (let at = indexOfText(text, find); at >= 0; at = indexOfText(text, find, at + find.length)) checkLength((length += more));
+  }
+  return replaceText(text, find, by);
+}
+
+/**
  * The reference meaning of each `fn`. Text is counted and cut in code points, as every engine's own
  * functions do (`length`, `char_length`, `$strLenCP`): an emoji is one, not two UTF-16 units.
  */
-export function applyFn(name: ValueFn, value: JsonValue | undefined, args: readonly JsonValue[] = []): JsonValue {
+export function applyFn(name: ValueFn, given: JsonValue | undefined, args: readonly JsonValue[] = []): JsonValue {
+  const value = plain(given);
   switch (name) {
     case "length":
-      return typeof value === "string" ? [...value].length : null;
+      if (typeof value !== "string") return null;
+      let count = 0;
+      for (let at = 0; at < value.length; count++) at = further(value, at, 1);
+      return count;
     case "fold":
-      return typeof value === "string" ? foldText(value) : null;
+      if (typeof value !== "string") return null;
+      const folded = foldText(value); // up to 18 characters of one
+      if (folded.length > value.length) checkLength(folded.length);
+      return folded;
     case "md5":
       return typeof value === "string" ? md5Hex(value) : null;
     case "substr": {
       if (typeof value !== "string") return null;
       const [start, count] = args as [number, number | undefined];
-      return [...value].slice(start, count === undefined || count === null ? undefined : start + count).join("");
+      const from = further(value, 0, start);
+      return value.slice(from, count === undefined || count === null ? undefined : further(value, from, count));
     }
     case "replaceAll":
-      return typeof value === "string" ? value.split(args[0] as string).join(args[1] as string) : null;
+      return typeof value === "string" ? replaced(value, args[0] as string, args[1] as string) : null;
     case "lower":
-      return typeof value === "string" ? value.replace(/[A-Z]/g, (c) => c.toLowerCase()) : null;
+      return typeof value === "string" ? asciiLower(value) : null;
     case "upper":
-      return typeof value === "string" ? value.replace(/[a-z]/g, (c) => c.toUpperCase()) : null;
+      return typeof value === "string" ? value.replace(/[a-z]+/g, (run) => run.toUpperCase()) : null;
     case "toNumber":
     case "toInt": {
       const n = typeof value === "number" ? value : typeof value === "string" && NUMERIC_TEXT.test(value) ? Number(value) : NaN;
@@ -227,8 +311,8 @@ class DatePartExpr implements ValueExpr {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
-    const ms = value instanceof Date ? value.getTime() : Number(value);
-    if (!Number.isFinite(ms)) return null;
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
+    if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return zonedFields(ms, this.timezone)[this.part];
   }
   serialize(): ValueNode {
@@ -238,6 +322,9 @@ class DatePartExpr implements ValueExpr {
     return visitor.datepart(this.part, this.operand, this.timezone);
   }
 }
+
+/** The farthest a JavaScript Date reaches from 1970, in milliseconds: a number past it is no date. */
+export const MAX_DATE = 8.64e15;
 
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
@@ -250,6 +337,65 @@ export interface ZonedFields {
   hour: number;
   minute: number;
   second: number;
+}
+
+/** An offset from UTC. Mongo reads one, and so does `Intl` in newer runtimes. */
+const OFFSET = /^[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?$/;
+const timezoneNames = new Map<string, string | null>();
+
+/** The name `Intl` has for `timezone` ("Europe/Berlin" for "europe/berlin"); `null` for one it doesn't know. */
+export function timezoneName(timezone: string): string | null {
+  if (timezone.length > 100) return null; // none is as long, and a thousand of a client's would be kept below
+  let name = timezoneNames.get(timezone);
+  if (name !== undefined) return name;
+  try {
+    name = new Intl.DateTimeFormat("en-US", { timeZone: timezone }).resolvedOptions().timeZone;
+  } catch {
+    name = null;
+  }
+  keep(timezoneNames, timezone, name);
+  return name;
+}
+
+/**
+ * Refuse a timezone there is none of, whatever the records hold: evaluated in memory, a date expression would fail
+ * over the first record with a date, and answer where there is none.
+ */
+export function checkTimezone(timezone: string | null | undefined): void {
+  if (!timezone || OFFSET.test(timezone) || timezoneName(timezone) !== null) return;
+  // A runtime that knows of none (some phones' JavaScript) can still ask a server.
+  if (timezoneName("Europe/Berlin") === null) return;
+  throw new TypeError(`Unknown timezone ${JSON.stringify(String(timezone).slice(0, 60))}: name one of the IANA database ("Europe/Berlin", "UTC").`);
+}
+
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * Remembers `value` by a timezone's name. The names come from clients, too: a full map starts over, for one that took no
+ * more would leave it to whoever filled it that the timezones of everybody else are made anew for each record.
+ */
+function keep<T>(known: Map<string, T>, timezone: string, value: T): void {
+  if (known.size >= 1_000) known.clear();
+  known.set(timezone, value);
+}
+
+/** The formatter of a timezone's dates: kept, since making one takes ten times as long as using it, for each record. */
+function formatterOf(timezone: string): Intl.DateTimeFormat {
+  const kept = formatters.get(timezone);
+  if (kept) return kept;
+  checkTimezone(timezone);
+  const made = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  });
+  keep(formatters, timezone, made);
+  return made;
 }
 
 /**
@@ -271,16 +417,7 @@ export function zonedFields(ms: number, timezone?: string): ZonedFields {
     };
   }
   const parts: Record<string, string> = {};
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  });
+  const fmt = formatterOf(timezone);
   for (const p of fmt.formatToParts(new Date(ms))) if (p.type !== "literal") parts[p.type] = p.value;
   const year = Number(parts.year);
   const month = Number(parts.month);
@@ -332,8 +469,8 @@ class DateToStringExpr implements ValueExpr {
   evaluate(record: JsonObject): JsonValue {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
-    const ms = value instanceof Date ? value.getTime() : Number(value);
-    if (!Number.isFinite(ms)) return null;
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
+    if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return formatDate(new Date(ms), this.format, this.timezone);
   }
   serialize(): ValueNode {
@@ -528,7 +665,7 @@ export const replaceAll = (operand: ValueInput, find: string, replacement: strin
   new Fn("replaceAll", toValueExpr(operand), [find, replacement]);
 
 /** Refuse a function's literal arguments that no engine reads alike. */
-function checkFnArgs(name: ValueFn, args: readonly JsonValue[]): void {
+export function checkFnArgs(name: ValueFn, args: readonly JsonValue[]): void {
   const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
   if (name === "substr") {
     if (!(args.length === 1 || args.length === 2) || !args.every(count)) {
@@ -626,8 +763,23 @@ export const relatedMin = (model: string, value: ValueInput, options: RelatedOn)
 /** The greatest `value` over the records of `model` that reference this one (null where none does); see `relatedCount`. */
 export const relatedMax = (model: string, value: ValueInput, options: RelatedOn): ValueExpr => relatedAggregate("max", model, options, value);
 
+/** The node each expression was parsed from. */
+const sources = new WeakMap<ValueExpr, ValueNode>();
+
+/**
+ * `expr` as a node, the one it was parsed from where it was: `serialize()` makes a new one with all that is in it, which
+ * a compiler that asks at each level, and keeps it until it is done with the levels below, has no memory for.
+ */
+export const nodeOf = (expr: ValueExpr): ValueNode => sources.get(expr) ?? expr.serialize();
+
 /** Rehydrate a value expression from its serialized node (used by `Expression.parse`). */
 export function parseValue(node: ValueNode): ValueExpr {
+  const expr = parsed(node);
+  sources.set(expr, node);
+  return expr;
+}
+
+function parsed(node: ValueNode): ValueExpr {
   switch (node.type) {
     case "outer":
       return new Outer(node.path);
@@ -670,11 +822,11 @@ export function parseValue(node: ValueNode): ValueExpr {
 }
 
 function num(value: JsonValue): number {
-  const n = typeof value === "number" ? value : Number(value);
+  const n = typeof value === "number" ? value : Number(primitive(plain(value)));
   return Number.isFinite(n) ? n : 0;
 }
 
-function applyArith(op: ArithOp, a: number, b: number): number {
+function applyArith(op: Exclude<ArithOp, "&" | "|" | "^">, a: number, b: number): number {
   switch (op) {
     case "+":
       return a + b;
@@ -686,20 +838,20 @@ function applyArith(op: ArithOp, a: number, b: number): number {
       return b === 0 ? 0 : a / b;
     case "%":
       return b === 0 ? 0 : a % b;
-    case "&":
-    case "|":
-    case "^":
-      return bitwise(op, a, b);
+    default:
+      throw new Error(`Unknown arithmetic operator ${JSON.stringify(op)}.`); // in a plan from a client
   }
 }
 
+/** An operand of a bitwise operator: a signed 64-bit integer, a number truncated toward zero. */
+function bits(value: JsonValue): bigint {
+  return BigInt.asIntN(64, isBigintKey(value) ? bigintOfKey(value) : typeof (value as unknown) === "bigint" ? BigInt(value as never) : BigInt(Math.trunc(num(value))));
+}
+
 /**
- * A bitwise operator over two numbers as signed 64-bit integers, each truncated toward zero, as SQL's
- * `BIGINT` operators compute it (JS `&` would cut them to 32 bits). A result past ±2^53 loses precision
- * as a number, like any other arithmetic here.
+ * A bitwise operator over two signed 64-bit integers, as SQL's `BIGINT` operators compute it (JS `&` would cut
+ * them to 32 bits). A result past ±2^53 loses precision as a number, like any other arithmetic here.
  */
-function bitwise(op: "&" | "|" | "^", a: number, b: number): number {
-  const x = BigInt.asIntN(64, BigInt(Math.trunc(a)));
-  const y = BigInt.asIntN(64, BigInt(Math.trunc(b)));
-  return Number(BigInt.asIntN(64, op === "&" ? x & y : op === "|" ? x | y : x ^ y));
+function bitwise(op: "&" | "|" | "^", x: bigint, y: bigint): bigint {
+  return BigInt.asIntN(64, op === "&" ? x & y : op === "|" ? x | y : x ^ y);
 }

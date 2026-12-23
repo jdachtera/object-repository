@@ -191,8 +191,9 @@ describe("MongoBackend.persist: all or nothing", () => {
       [
         "parents",
         [
-          { replaceOne: { filter: { uuid: "p1" }, replacement: { _id: "o1", uuid: "p1", name: "before" }, upsert: true } },
-          { deleteOne: { filter: { uuid: "p2" } } }
+          // Last written first: what came later may hold a unique value the earlier one is to get back.
+          { deleteOne: { filter: { uuid: "p2" } } },
+          { replaceOne: { filter: { uuid: "p1" }, replacement: { _id: "o1", uuid: "p1", name: "before" }, upsert: true } }
         ]
       ],
       ["items", [{ deleteOne: { filter: { uuid: "i1" } } }]]

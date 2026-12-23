@@ -183,14 +183,39 @@ describe("a write committed elsewhere: relation shapes and in-progress edits (re
     expect(held.tags[0]).toBe(tagB);
   });
 
-  it("an embedded relation can't be rebuilt in place: get() loads the record again", async () => {
+  it("an embedded relation is rebuilt in place, unless it is being edited here", async () => {
     const { mine, theirs, held, theirPost } = await seeded();
     theirs.posts.save({ ...theirPost, title: "t2", address: { uuid: "ad1", city: "Bergen" } });
     await theirs.posts.persist();
-    expect(held.title).toBe("t2"); // the scalars still came across
-    const reloaded = (await mine.posts.get("p1"))!;
+    expect(held).toMatchObject({ title: "t2", address: { city: "Bergen" } });
+    expect(await mine.posts.get("p1")).toBe(held);
+    held.address!.city = "Tromsø";
+    theirs.posts.save({ ...theirPost, title: "t3", address: { uuid: "ad1", city: "Narvik" } });
+    await theirs.posts.persist();
+    expect(held).toMatchObject({ title: "t3", address: { city: "Tromsø" } });
+  });
+
+  it("an embedded relation referencing a record not read yet can't be: get() loads the whole record again", async () => {
+    const backend = engines.reference();
+    const define = () => {
+      const orm = new RepositoryManager({ backend });
+      const cities = orm.define({ name: "fw_cities", properties: { name: text() } });
+      orm.define({ name: "fw_places", properties: { street: text(), city: relationToOne<Tag>({ model: "fw_cities" }) } });
+      return { cities, people: orm.define({ name: "fw_people", properties: { name: text(), home: relationToOne<{ uuid: string; street: string; city: Tag | null }>({ model: "fw_places", storage: "embed" }) } }) };
+    };
+    const mine = define();
+    await mine.people.save(mine.people.createInstance({ uuid: "p", name: "Ann", home: { uuid: "h", street: "s", city: null } })).persist();
+    const held = (await mine.people.get("p"))!;
+    const theirs = define();
+    const oslo = theirs.cities.createInstance({ uuid: "o", name: "Oslo" });
+    await theirs.cities.save(oslo).persist();
+    const theirPerson = (await theirs.people.get("p"))!;
+    theirs.people.save({ ...theirPerson, name: "Anna", home: { uuid: "h", street: "s", city: oslo as never } });
+    await theirs.people.persist();
+    expect(held.name).toBe("Anna"); // the scalars still came across
+    const reloaded = (await mine.people.get("p"))!;
     expect(reloaded).not.toBe(held);
-    expect(reloaded.address?.city).toBe("Bergen");
+    expect(reloaded.home?.city).toMatchObject({ name: "Oslo" });
   });
 
   it("a field holding a value its codec can't encode counts as edited here, and is left alone", async () => {

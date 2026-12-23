@@ -4,14 +4,14 @@
  * overwrites an edit it never saw; a refused edit stays on its client, held, until it saves again.
  */
 import { describe, it, expect } from "vitest";
-import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { InMemoryBackend, UniqueConstraintError } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
 import type { JsonObject } from "../core/types.js";
 import { RESERVED_RECORD_FIELDS, SYSTEM_CONTEXT } from "../core/types.js";
 import type { SyncChange, SyncTarget } from "../core/SyncTarget.js";
 import { SyncBackend, type SyncConflict } from "./SyncBackend.js";
-import { BackendSyncTarget, type SyncMerge } from "./BackendSyncTarget.js";
+import { BackendSyncTarget, type BackendSyncTargetOptions, type SyncMerge } from "./BackendSyncTarget.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
@@ -236,27 +236,195 @@ describe("based sync (compare and set)", () => {
     expect(await note(a)).toMatchObject({ title: "2", rev: 2 });
   });
 
+  describe("a change that names no base", () => {
+    const by = { ...ctx, identity: { id: "otto" } };
+    const stamp: BackendSyncTargetOptions["stamp"] = ({ record, current, ctx: c }) => ({
+      ...record,
+      rev: Number(current?.record?.rev ?? 0) + 1,
+      by: String(c.identity?.id ?? "?")
+    });
+    const devices = (fieldLevel: boolean, options: BackendSyncTargetOptions = { compareAndSet: true }) => {
+      const target = new BackendSyncTarget(new InMemoryBackend(), { stamp, ...options });
+      const remote = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null })));
+      const [a, b] = ["A", "B"].map(
+        (nodeId) => new SyncBackend({ local: new InMemoryBackend(), remote, nodeId, fieldLevel })
+      ) as [SyncBackend, SyncBackend];
+      const standing = async () => (await target.standing([{ model: "Note", uuid: "n1" }], ctx)).at(-1)!.record!;
+      return { target, a, b, standing };
+    };
+
+    it.each([
+      ["as a whole", false],
+      ["field by field", true]
+    ])("is stamped as well, synced %s, and its device holds what is stored", async (_how, fieldLevel) => {
+      for (const options of [{ compareAndSet: true }, {}]) {
+        const { a, b, standing } = devices(fieldLevel, options);
+        await write(a, { uuid: "n1", title: "1", rev: 99, by: "me" });
+        await a.reconcile(by);
+        expect(await note(a)).toEqual({ uuid: "n1", title: "1", rev: 1, by: "otto" });
+        await b.reconcile(ctx);
+        await write(b, { ...(await note(b)), title: "2", by: "nobody" });
+        await b.reconcile({ ...ctx, identity: { id: "ida" } });
+        await a.reconcile(by);
+        const second = { uuid: "n1", title: "2", rev: 2, by: "ida" };
+        for (const held of [await note(a), await note(b), data(await standing())]) expect(held).toEqual(second);
+        // Two at once: what each set stays, and who wrote last.
+        await write(a, { ...(await note(a)), title: "3" });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        await write(b, { ...(await note(b)), body: "3" });
+        await a.reconcile(by);
+        await b.reconcile({ ...ctx, identity: { id: "ida" } });
+        await a.reconcile(by);
+        const last = { uuid: "n1", title: fieldLevel ? "3" : "2", body: "3", rev: 4, by: "ida" };
+        for (const held of [await note(a), await note(b), data(await standing())]) expect(held).toEqual(last);
+      }
+    });
+
+    it("can't say what the server says by a version of its own choosing", async () => {
+      const { target, standing } = devices(true);
+      const adapter = new SyncTargetAdapter({ target, models: null });
+      const at = (offset: number) => `${String(Date.now() + offset).padStart(15, "0")}:000000:x`;
+      const push = async (version: string, record: JsonObject, fieldVersions: Record<string, string>, more: Partial<SyncChange> = {}) => {
+        const change = { model: "Note", uuid: "n1", kind: "saved", version, record: { uuid: "n1", ...record }, fieldVersions, ...more };
+        const answer = await adapter.handle({ method: "push", params: { changes: [change] } as never }, by);
+        expect(answer).toMatchObject({ ok: true, result: { acknowledged: ["n1"] } });
+      };
+      const [now, soon] = [at(0), at(200_000)];
+      await push(soon, { title: "1", by: "forged", rev: 7 }, { title: now, by: soon, rev: soon });
+      expect(await standing()).toMatchObject({ title: "1", by: "otto", rev: 1 });
+      await push(soon, { title: "1", by: "forged", rev: 7 }, { title: now, by: soon, rev: soon }); // the same again
+      expect(await standing()).toMatchObject({ rev: 1 });
+      await push(at(250_000), { by: "forged" }, { by: at(250_000) }, { base: null });
+      expect(await standing()).toMatchObject({ title: "1", by: "otto" });
+      await push(at(260_000), { title: "2" }, { title: at(1), by: at(260_000) }); // left out, it isn't unset
+      expect(await standing()).toMatchObject({ title: "2", by: "otto" });
+      expect(String((await standing())._version) < at(300_000)).toBe(true);
+    });
+
+    it("is stored under a version its device's next edit goes over, also one of the same millisecond", async () => {
+      const { target } = devices(false);
+      const version = "001700000000001:000000:A";
+      const changes = [{ model: "Note", uuid: "n1", kind: "saved" as const, version, record: { uuid: "n1", by: "forged" } }];
+      const { acknowledged, conflicts } = await target.push(changes, by);
+      expect([acknowledged, conflicts.map(({ record }) => data(record))]).toEqual([["n1"], [{ uuid: "n1", by: "otto", rev: 1 }]]);
+      const inTurn = [version, conflicts[0]!.version, "001700000000001:000001:A"];
+      expect(inTurn).toEqual([...inTurn].sort());
+      // Pushed again after a lost answer, it is what is stored; beside others in an all-or-nothing push too.
+      expect(await target.push(changes, by)).toEqual({ acknowledged: ["n1"], conflicts });
+      const whole = devices(false, { compareAndSet: true, atomic: () => true }).target;
+      await whole.push(changes, by);
+      const both = await whole.push([...changes, { ...changes[0]!, uuid: "n2", record: { uuid: "n2" } }], by);
+      expect(both).toMatchObject({ acknowledged: ["n1", "n2"], conflicts: [{ uuid: "n1" }, { uuid: "n2" }] });
+      expect((await target.history("Note", "n1")).length).toBe(1);
+    });
+  });
+
   it("commits writes queued by beforeCommit with the log, and none of them when the push fails", async () => {
     const db = new DatabaseSync(":memory:");
     const store = new SQLiteBackend(db);
     store.registerModel("Head", [{ name: "title", fields: [{ path: "title" }], unique: true }]);
-    let fail = false;
+    let fail: string | bigint | null = null;
     const target = new BackendSyncTarget(store, {
       compareAndSet: true,
       beforeCommit: (accepted, c) => {
-        if (fail) store.save("Head", { uuid: "other", title: "kept" }, c); // a unique title taken: the commit fails
+        if (fail !== null) store.save("Head", { uuid: "other", title: fail as string }, c);
         for (const change of accepted) store.save("Head", { uuid: change.uuid, title: change.record?.title ?? null }, c);
       },
     });
-    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true });
+    const refused: string[] = [];
+    const a = new SyncBackend({ local: new InMemoryBackend(), remote: target, nodeId: "A", based: true, onRejected: ({ code }) => void refused.push(code) });
     await write(a, { uuid: "n1", title: "kept" });
     await a.reconcile(ctx);
     const heads = () => store.query({ model: "Head", where: all().serialize(), order: [], paging: { start: 0 } }, ctx);
     expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
-    fail = true; // a write that breaks the commit: neither the log nor the head moves
+    fail = 1n; // a write that breaks the commit: neither the log nor the head moves
     await write(a, { uuid: "n1", title: "lost" });
     await expect(a.reconcile(ctx)).rejects.toThrow();
     expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+    fail = "kept"; // a unique title that is taken: nor do they, and the change is refused
+    await a.reconcile(ctx);
+    expect(refused).toEqual(["UNIQUE_CONSTRAINT"]);
+    expect((await heads()).map((h) => h.title)).toEqual(["kept"]);
+    expect(await target.history("Note", "n1")).toHaveLength(1);
+  });
+
+  it("a small push doesn't become a large one by what it is merged with", async () => {
+    const { target } = server({ merge: byField, wire: false });
+    const v = (at: number) => `${String(1_700_000_000_000 + at).padStart(15, "0")}:000000:d${at}`;
+    const change = (at: number, base: number | null, record: JsonObject): SyncChange => ({
+      model: "Note", uuid: "n1", kind: "saved", version: v(at), base: base === null ? null : v(base), record: { uuid: "n1", ...record }
+    });
+    await target.push([change(1, null, {})], ctx);
+    await target.push([change(2, 1, { body: "x".repeat(8 * 1024 * 1024) })], ctx);
+    // Each is the whole record once it is merged: forty of them, of a hundred bytes, came to 320 MB, stored and in memory.
+    const pushed = await target.push(Array.from({ length: 40 }, (_, i) => change(10 + i, 1, { [`f${i}`]: i })), ctx);
+    expect(pushed.merged!.length).toBeLessThan(10);
+    expect(new Set(pushed.rejected!.map(({ code }) => code))).toEqual(new Set(["TOO_MANY_CHANGES"]));
+    expect(pushed.merged!.length + pushed.rejected!.length).toBe(40);
+    // What wasn't merged is pushed again.
+    const again = await target.push([change(49, 1, { f39: 39 })], ctx);
+    expect(again.merged![0]!.record).toMatchObject({ f0: 0, f39: 39 });
+  });
+
+  it("nor one a stamp hook looks at a large record for with each change", async () => {
+    let calls = 0;
+    const target = new BackendSyncTarget(new InMemoryBackend(), { stamp: ({ record }) => (calls++, { ...record, who: "server" }) });
+    const v = (at: number) => `${String(1_700_000_000_000 + at).padStart(15, "0")}:000000:d`;
+    const change = (at: number, record: JsonObject): SyncChange => ({
+      model: "Note", uuid: "n1", kind: "saved", version: v(at), record: { uuid: "n1", ...record },
+      fieldVersions: Object.fromEntries(Object.keys(record).map((name) => [name, v(at)]))
+    });
+    await target.push([change(1, { body: "x".repeat(8 * 1024 * 1024) })], ctx);
+    const pushed = await target.push(Array.from({ length: 40 }, (_, i) => change(10 + i, { [`f${i}`]: i, who: "me" })), ctx);
+    expect(calls).toBeLessThan(10);
+    expect(pushed.acknowledged.length + pushed.rejected!.length).toBe(40);
+    expect(new Set(pushed.rejected!.map(({ code }) => code))).toEqual(new Set(["TOO_MANY_CHANGES"]));
+    const [stands] = await target.standing([{ model: "Note", uuid: "n1" }], ctx);
+    expect(stands!.record).toMatchObject({ f0: 0, who: "server" });
+    // One of each record is looked at whatever it holds.
+    const each = Array.from({ length: 5 }, (_, i) => ({ ...change(60, { body: "x".repeat(4 * 1024 * 1024) }), uuid: `m${i}` }));
+    expect((await target.push(each, ctx)).rejected).toBeUndefined();
+  });
+
+  it("a push of records that hand a unique value on to each other takes no commit for each pair of them", async () => {
+    const store = new InMemoryBackend();
+    store.registerModel("Current", [{ name: "name", fields: [{ path: "name" }], unique: true }]);
+    let commits = 0;
+    const beforeCommit = (accepted: readonly SyncChange[]): void => {
+      commits++;
+      for (const { uuid, record } of accepted) store.save("Current", { uuid, name: record!.name! }, ctx);
+    };
+    const target = new BackendSyncTarget(store, { beforeCommit });
+    const names = async () => (await store.query({ ...allNotes, model: "Current" }, ctx)).map(({ name }) => Number(name)).sort((a, b) => a - b);
+    const all = Array.from({ length: 80 }, (_, i) => i);
+    const push = (order: readonly number[], by: number) =>
+      target.push(order.map((i) => ({ model: "Note", uuid: `n${i}`, kind: "saved", version: `v${by}`, record: { uuid: `n${i}`, name: i + by } })), ctx);
+    await push(all, 0);
+    for (const [by, order] of [[1, all], [2, [...all].reverse()]] as const) {
+      commits = 0;
+      const { acknowledged, rejected } = await push(order, by);
+      expect([acknowledged.length, rejected, await names()]).toEqual([80, undefined, all.map((i) => i + by)]);
+      expect(commits).toBeLessThan(400); // (6,400: with the last of them first, one more fits each time round)
+    }
+    // In an order made for it that still goes on for long: it ends all the same, and says what isn't stored.
+    const from = Date.now();
+    const zigzag = all.map((i) => (i % 2 ? (79 - i) / 2 : 79 - (79 - 1 - i) / 2));
+    const { acknowledged, rejected } = await push(zigzag, 3);
+    expect(acknowledged.length + (rejected?.length ?? 0)).toBe(80);
+    expect(Date.now() - from).toBeLessThan(15_000);
+  });
+
+  it("a push that fails for good fails at once, and holds up no other", async () => {
+    const store = new InMemoryBackend();
+    const persist = store.persist.bind(store);
+    store.persist = (context) => (blocked ? Promise.reject(new UniqueConstraintError("__sync_changes__", ["parent"])) : persist(context));
+    let blocked = false;
+    const { target } = server({ store, wire: false });
+    await target.push([{ model: "Note", uuid: "n1", kind: "saved", version: "1", record: { uuid: "n1" } }], ctx);
+    blocked = true;
+    const began = Date.now();
+    await expect(target.push([{ model: "Note", uuid: "n1", kind: "saved", version: "2", record: { uuid: "n1" } }], ctx)).rejects.toThrow("Unique constraint");
+    expect(Date.now() - began).toBeLessThan(5_000); // (it was tried for ten seconds)
   });
 
   it("compares and sets across processes: two hubs over one store never both take a change from one version", async () => {

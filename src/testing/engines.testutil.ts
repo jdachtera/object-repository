@@ -20,11 +20,12 @@ import { createConnection, createPool, type Pool as MySqlPool } from "mysql2/pro
 import { Decimal128, MongoClient, type Db } from "mongodb";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { D1Backend, type D1Database, type D1PreparedStatement } from "../backends/sqlite/D1Backend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { PostgresBackend } from "../backends/sql/PostgresBackend.js";
 import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MongoBackend } from "../backends/mongo/MongoBackend.js";
-import type { Backend } from "../core/Backend.js";
+import { isReservedModel, type Backend } from "../core/Backend.js";
 import { exclusiveLiveDbs, requireLiveDb } from "./liveDb.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
@@ -34,11 +35,13 @@ const MYSQL_URL = process.env.MYSQL_URL ?? "mysql://test:test@127.0.0.1:3306/tes
 const MONGO_URL = process.env.MONGO_URL ?? "mongodb://127.0.0.1:27017";
 
 /**
- * The library's own bookkeeping tables, emptied with the fixture's. On a run without its own schema per
- * file (no live URL set), a table left out here keeps its rows from the last run: the sequences did, so
- * a sequence started where the previous run's had stopped.
+ * The library's own bookkeeping tables, emptied with the fixture's: those of its reserved prefix, and what a replica
+ * (`SyncBackend`) and a server's log (`BackendSyncTarget`) keep in their stores. A table left out here keeps its rows from
+ * one scenario to the next, and on a run without its own schema per file (no live URL set) from the last run: the
+ * sequences did, so a sequence started where the previous run's had stopped, and so did a replica's outbox.
  */
-const RESERVED = ["_object_repository_migration_log", "_object_repository_schema_state", "_object_repository_sequences"];
+const SYNC_TABLES = ["_outbox", "_sync_state", "_sync_base", "__sync_changes__"];
+const isLibrarys = (table: string): boolean => isReservedModel(table) || SYNC_TABLES.includes(table);
 
 /**
  * A pg-mem database with the Postgres functions the backend's DDL needs and pg-mem lacks: `translate`,
@@ -138,12 +141,12 @@ export function useEngines(prefix: string): Engines {
   const pgTables = async (pool: pg.Pool): Promise<string[]> =>
     (await pool.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")).rows
       .map((row: { tablename: string }) => row.tablename)
-      .filter((name: string) => name.startsWith(prefix) || RESERVED.includes(name));
+      .filter((name: string) => name.startsWith(prefix) || isLibrarys(name));
   const myTables = async (pool: MySqlPool): Promise<string[]> => {
     const [rows] = (await pool.query("SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE()")) as unknown as [
       Array<{ name: string }>
     ];
-    return rows.map((row) => row.name).filter((name) => name.startsWith(prefix) || RESERVED.includes(name));
+    return rows.map((row) => row.name).filter((name) => name.startsWith(prefix) || isLibrarys(name));
   };
 
   const queues = new Map<string, Promise<unknown>>();
@@ -189,6 +192,61 @@ export function useEngines(prefix: string): Engines {
       }
     ]
   };
+}
+
+/** D1 over `node:sqlite`: asynchronous, a batch its only transaction, and its 100 parameters a statement. */
+class FakeD1 implements D1Database {
+  constructor(private readonly db = new DatabaseSync(":memory:")) {}
+  prepare(sql: string): D1PreparedStatement & { now(): unknown } {
+    let bound: unknown[] = [];
+    const all = () => {
+      if (bound.length > 100) throw new Error("too many SQL variables");
+      return this.db.prepare(sql).all(...(bound as never[]));
+    };
+    const statement = {
+      bind: (...params: unknown[]) => ((bound = params), statement),
+      all: async <T,>() => ({ results: all() as T[] }),
+      run: async () => statement.now(),
+      now: () => ({ success: true, results: all() })
+    };
+    return statement;
+  }
+  /** One transaction, run without yielding: as on D1, no other statement lands inside a batch. */
+  async batch(statements: D1PreparedStatement[]): Promise<unknown[]> {
+    this.db.exec("BEGIN");
+    try {
+      const out = statements.map((statement) => (statement as ReturnType<FakeD1["prepare"]>).now());
+      this.db.exec("COMMIT");
+      return out;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  async exec(sql: string): Promise<unknown> {
+    return this.db.exec(sql);
+  }
+}
+
+/** Run the file's scenarios on a (faked) D1 too: SQLite without an interactive transaction. */
+export function withD1(engines: Engines): void {
+  engines.list.push({ name: "D1", open: async () => new D1Backend(new FakeD1()) });
+}
+
+/** … and on a Mongo that runs transactions (`MONGO_RS_URL`), where a persist is one. */
+export function withReplicaSet(engines: Engines): void {
+  const url = process.env.MONGO_RS_URL;
+  if (!url) return;
+  const client = new MongoClient(url, { serverSelectionTimeoutMS: 30_000 });
+  engines.list.push({
+    name: "Mongo (replica set)",
+    open: async () => {
+      const db = client.db(`${mongoFixtureDb(engines.prefix)}_rs`);
+      await db.dropDatabase();
+      return new MongoBackend(db as never, undefined, { decimal128: Decimal128 });
+    }
+  });
+  afterAll(() => client.close());
 }
 
 /**

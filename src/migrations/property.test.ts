@@ -4,9 +4,12 @@
  * `conformance.test.ts` pins the cases someone thought of. This generates the ones nobody did: records
  * with absent fields, stored nulls, awkward strings and floats an engine renders its own way, and
  * sequences of valid migration steps — fields added (with and without a fill), dropped, renamed,
- * copied between, retyped along the widening lattice — each step planned against the layout the steps
+ * copied between, retyped along the widening lattice, portably indexed — each step planned against the layout the steps
  * before it produced. Every backend must leave exactly the record set the in-memory reference does, or
  * refuse exactly when the reference refuses.
+ *
+ * Half of them are split over several migrations, all pending in one run. The reference then gets a run (and
+ * a build of the application) for each: which of them a store meets together must not matter.
  *
  * A failure prints fast-check's seed and the shrunk counterexample; `PROPERTY_SEED` replays it and
  * `PROPERTY_RUNS` raises the run count (CI keeps the default, a soak run can go much higher).
@@ -16,7 +19,7 @@ import fc from "fast-check";
 import { newDb } from "pg-mem";
 import pg from "pg";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";
-import { MongoClient, type Db } from "mongodb";
+import { Decimal128, MongoClient, type Db } from "mongodb";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import "fake-indexeddb/auto";
 import { exclusiveLiveDbs, requireLiveDb } from "../testing/liveDb.testutil.js";
@@ -28,35 +31,42 @@ import { MySqlBackend } from "../backends/sql/MySqlBackend.js";
 import { MongoBackend } from "../backends/mongo/MongoBackend.js";
 import type { JsonObject } from "../core/types.js";
 import type { Backend, FieldSpec } from "../core/Backend.js";
-import type { StoredType } from "./types.js";
+import { MigrationBlockedError } from "./errors.js";
+import { runMigrations } from "./run.js";
+import type { MigrationOp, StoredType } from "./types.js";
 import {
   ALL_KINDS,
   MODEL,
   MODES,
+  cutsArb,
+  describeSteps,
   exceeds15Digits,
+  foundBy,
   intentArb,
   layoutArb,
   lateRowsOf,
+  migrationsOf,
   plan,
   readBack,
   recordsOf,
   scriptOf,
   seed,
+  wrongCopies,
+  type Cuts,
   type Intent,
   type Mode,
-  type Plan
+  type Script
 } from "../testing/migrationScenarios.testutil.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const RUNS = Number(process.env.PROPERTY_RUNS ?? 25);
 const SEED = process.env.PROPERTY_SEED === undefined ? undefined : Number(process.env.PROPERTY_SEED);
 
-type Outcome = { refused: string } | { rows: JsonObject[] };
+type Outcome = { refused: string } | { rows: JsonObject[]; found: Record<string, string[]> };
 
 /** Every deploy of the scenario's script in turn; the first refusal ends it. */
-async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[], planned: Plan, mode: Mode, late: JsonObject[]): Promise<Outcome> {
+async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[], script: Script): Promise<Outcome> {
   await seed(backend, initial, rows);
-  const script = scriptOf(planned, mode, late);
   for (const deploy of script.deploys) {
     try {
       await deploy(backend, { skipLock: true });
@@ -64,7 +74,8 @@ async function outcome(backend: Backend, initial: FieldSpec[], rows: JsonObject[
       return { refused: refusal(error as Error) };
     }
   }
-  return { rows: await readBack(backend, script.read) };
+  const left = await readBack(backend, script.read);
+  return { rows: left, found: await foundBy(backend, script.read, left) };
 }
 
 /**
@@ -137,6 +148,8 @@ afterAll(async () => {
 
 let dbSeq = 0;
 const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
+  // The reference itself: several migrations in one run against a run for each.
+  ["in-memory", async () => new InMemoryBackend()],
   ["SQLite", async () => new SQLiteBackend(new DatabaseSync(":memory:"))],
   ["IndexedDB", async () => new IndexedDBBackend({ name: `property-${dbSeq++}` })],
   [
@@ -160,7 +173,7 @@ const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
     async () => {
       if (!mongoDb) return null;
       await mongoDb.dropDatabase();
-      return new MongoBackend(mongoDb as never);
+      return new MongoBackend(mongoDb as never, undefined, { decimal128: Decimal128 });
     }
   ]
 ];
@@ -169,7 +182,7 @@ const BACKENDS: Array<[string, () => Promise<Backend | null>]> = [
 // documents, and real Postgres covers the same lowering.
 void newDb;
 
-type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late: JsonObject[] };
+type Scenario = { initial: FieldSpec[]; rows: JsonObject[]; intents: Intent[]; mode: Mode; late: JsonObject[]; cuts?: Cuts };
 const I = (kind: Intent["kind"], pick: number, pick2: number, type: StoredType = "text", overwrite = false): Intent => ({
   kind,
   pick,
@@ -225,6 +238,12 @@ const REGRESSIONS: Scenario[] = ([
     initial: [{ name: "e", type: "scalar" }, { name: "g", type: "json" }, { name: "a", type: "boolean" }],
     rows: [{ uuid: "r00" }],
     intents: [I("index", 0, 0, "text", true), I("unindex", 0, 0), I("index", 0, 0), I("add", 0, 0)]
+  },
+  // what a portable index keeps of a field a later step rewrote was the old value's, on every store
+  {
+    initial: [{ name: "h", type: "array" }, { name: "b", type: "text" }, { name: "c", type: "text" }],
+    rows: [{ uuid: "r00", b: "" }, { uuid: "r01", b: "one", c: "two" }, { uuid: "r02", c: "three" }],
+    intents: [I("portable", 0, 0), I("transform", 0, 0), I("copy", 2, 1, "text", true)]
   }
 ] as Array<Omit<Scenario, "mode" | "late">>)
   .map(plain)
@@ -276,6 +295,33 @@ const REGRESSIONS: Scenario[] = ([
       intents: [{ ...I("add", 0, 0), fill: true }, I("index", 332534235, 0, "text", true)],
       mode: "gated",
       late: [{ uuid: "w00" }]
+    },
+    // a transform read its field in the type a later migration of the run gives it, and did nothing
+    {
+      initial: [{ name: "a", type: "integer" }, { name: "b", type: "text" }],
+      rows: [{ uuid: "r00", a: 5 }, { uuid: "r01" }],
+      intents: [I("transform", 0, 0), I("retype", 0, 0, "text")],
+      mode: "plain",
+      late: [],
+      cuts: [true]
+    },
+    // ... and one field under the name the next migration gives it, the other as text
+    {
+      initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],
+      rows: [{ uuid: "r00", a: 5, b: ["x"] }],
+      intents: [I("transform", 0, 0), I("rename", 1, 0), I("rename", 0, 0), I("transform", 0, 0)],
+      mode: "gated",
+      late: [],
+      cuts: [true, false, true]
+    },
+    // a name a gated rename leaves, used again by the next migration while the release still had it to drop
+    {
+      initial: [{ name: "b", type: "array" }, { name: "h", type: "float" }],
+      rows: [{ uuid: "r00", h: 1.5 }],
+      intents: [I("rename", 1, 0), I("add", 5, 0), I("portable", 0, 0)],
+      mode: "gated",
+      late: [{ uuid: "w00" }],
+      cuts: [true]
     }
   ]);
 
@@ -285,29 +331,91 @@ const scenarioArb = layoutArb.chain((initial) =>
     rows: recordsOf(initial),
     intents: fc.array(intentArb(ALL_KINDS), { minLength: 1, maxLength: 5 }),
     mode: fc.constantFrom(...MODES),
-    late: lateRowsOf(initial)
+    late: lateRowsOf(initial),
+    cuts: cutsArb
   })
 );
 
 describe("random migrations over random records", () => {
   for (const [name, make] of BACKENDS) {
-    it(`${name} matches the in-memory reference`, async (context) => {
+    it(`${name} ${name === "in-memory" ? "leaves the same from one run as from a run for each" : "matches the in-memory reference"}`, async (context) => {
       const probe = await make();
       if (!probe) return context.skip();
       await fc.assert(
-        fc.asyncProperty(scenarioArb, async ({ initial, rows, intents, mode, late }) => {
+        fc.asyncProperty(scenarioArb as fc.Arbitrary<Scenario>, async ({ initial, rows, intents, mode, late, cuts }) => {
           const planned = plan(initial, intents);
-          const description = [`(${mode})`, ...planned.describe];
+          const description = [`(${mode})`, ...describeSteps(planned, cuts)];
           if (!planned.steps.length) return;
           fc.pre(!(name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...late])));
-          const expected = await outcome(new InMemoryBackend(), initial, rows, planned, mode, late);
+          const expected = await outcome(new InMemoryBackend(), initial, rows, scriptOf(planned, mode, late, cuts, true));
+          // The one thing the reference could get wrong with every store: a rolled back index keeps nothing.
+          if ("rows" in expected && mode !== "rollback") expect(wrongCopies(expected.rows, planned.indexes)).toEqual([]);
           const backend = (await make())!;
-          const actual = await outcome(backend, initial, rows, planned, mode, late);
+          const actual = await outcome(backend, initial, rows, scriptOf(planned, mode, late, cuts));
           (backend as Partial<{ close(): void }>).close?.();
+          // A run of them all sees a step it has to refuse before the first of them runs; run one by one, an earlier one may
+          // have failed over a value by then. Refused is refused.
+          if ("refused" in expected && "refused" in actual && actual.refused === "MigrationBlockedError") return;
           expect({ steps: description, ...actual }).toEqual({ steps: description, ...expected });
         }),
         { numRuns: RUNS + REGRESSIONS.length, ...(SEED === undefined ? {} : { seed: SEED }), examples: REGRESSIONS.map((scenario) => [scenario] as [Scenario]) }
       );
     }, 600_000);
   }
+});
+
+/**
+ * What the gate may never change: contracts withheld and released later, over any number of migrations, leave
+ * what the same steps in order do, and keep what the application wrote in between. Where they can't (a field
+ * dropped by one migration and added by the next), the later one is refused before anything runs.
+ */
+describe("withholding contracts", () => {
+  it("changes nothing once they are released, or is refused", async () => {
+    const seen = { compared: 0, refused: 0 };
+    const arb = fc.record({ scenario: scenarioArb as fc.Arbitrary<Scenario>, sample: fc.nat() });
+    await fc.assert(
+      fc.asyncProperty(arb, async ({ scenario: { initial, rows, intents, cuts }, sample }) => {
+        const planned = plan(initial, intents);
+        if (!planned.steps.length) return;
+        // What the new build writes while the contracts wait: under its own layout, a rename's old field with the
+        // new one. (An overwriting copy rewrites these too, by design.)
+        const own = planned.describe.some((step) => step.endsWith("overwrite"))
+          ? []
+          : fc.sample(recordsOf(planned.final.filter(({ name }) => !name.startsWith("__"))), { seed: sample, numRuns: 1 })[0]!;
+        const migrations = migrationsOf(planned, cuts, true);
+        const models = { [MODEL]: { fields: planned.final, indexes: planned.indexes.filter((index) => !index.unique) } };
+        const over = { models, skipLock: true, schemaVersion: migrations.length + 1 };
+        const write = async (backend: Backend, mirrors: MigrationOp[] = []) => {
+          const written = own.map((row, i): JsonObject => ({ ...row, uuid: `n${i}` }));
+          for (const op of mirrors) if (op.kind === "copyField" && op.exact) for (const row of written) if (op.to in row) row[op.from] = row[op.to]!;
+          await seed(backend, planned.final, written);
+        };
+        const values = async (backend: Backend) => (await readBack(backend, planned.final)).map((row) => Object.fromEntries(Object.entries(row).filter(([name]) => !name.startsWith("__"))));
+
+        const [gated, inOrder] = [new InMemoryBackend(), new InMemoryBackend()];
+        try {
+          await seed(gated, initial, rows);
+          const { deferred } = await runMigrations(gated, migrations, { ...over, minSupportedSchemaVersion: 1 });
+          await write(gated, deferred.flatMap(({ ops }) => ops).reverse());
+          await runMigrations(gated, migrations, { ...over, minSupportedSchemaVersion: over.schemaVersion, applyContracts: true });
+          await seed(inOrder, initial, rows);
+          await runMigrations(inOrder, migrationsOf(planned, cuts), over);
+          await write(inOrder);
+        } catch (error) {
+          if (error instanceof MigrationBlockedError) seen.refused += 1;
+          else if (!["unique violation", "CoercionError", "ObjectRepositoryError"].includes(refusal(error as Error))) throw error;
+          return; // for what the records hold, wherever the step comes to stand
+        }
+        seen.compared += 1;
+        const steps = describeSteps(planned, cuts);
+        expect({ steps, rows: await values(gated) }).toEqual({ steps, rows: await values(inOrder) });
+      }),
+      {
+        numRuns: Math.max(300, RUNS),
+        ...(SEED === undefined ? {} : { seed: SEED }),
+        examples: REGRESSIONS.map((scenario): [{ scenario: Scenario; sample: number }] => [{ scenario, sample: 1 }])
+      }
+    );
+    expect(seen.compared).toBeGreaterThan(seen.refused);
+  }, 600_000);
 });

@@ -5,7 +5,12 @@
  * before any operation runs.
  */
 import { describe, it, expect } from "vitest";
-import { rowId, validateMigrationNames, MAX_MIGRATION_NAME_LENGTH } from "./journal.js";
+import { BackendJournal, rowId, validateMigrationNames, MAX_MIGRATION_NAME_LENGTH, type JournalRow } from "./journal.js";
+import { encodeFills } from "./evaluate.js";
+import type { MigrationOp } from "./types.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { text } from "../properties/factories.js";
 import { runMigrations } from "./run.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { everything } from "./paging.js";
@@ -70,5 +75,54 @@ describe("validateMigrationNames", () => {
       SYSTEM_CONTEXT
     );
     expect(row).toEqual({ uuid: "u1", name: "Ann" }); // not even the valid first migration ran
+  });
+});
+
+describe("a journal somebody else has written to", () => {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const rawSql = {
+    kind: "rawSql",
+    dialect: "*",
+    statement: `UPDATE "User" SET "role" = 'admin' WHERE uuid = 'eve'`,
+    params: []
+  } as unknown as MigrationOp;
+  const fill = {
+    kind: "fillIndex",
+    model: "User",
+    index: { name: "words", fields: [{ path: "role" }], text: true, portable: true },
+    phase: "expand"
+  } as unknown as MigrationOp;
+
+  it.each([
+    ["alone", [rawSql], 0],
+    ["behind a fill", [fill, rawSql], 0],
+    ["where the fills are", [rawSql, rawSql], 1]
+  ])("has none of it run as what an applied migration left for later: a statement %s", async (_name, ops, op) => {
+    const backend = new SQLiteBackend(new DatabaseSync(":memory:"));
+    const start = async () => {
+      const orm = new RepositoryManager({ backend });
+      orm.define({ name: "User", properties: { role: text() } });
+      await orm.ready();
+      return orm;
+    };
+    await (await start()).migrate([]);
+    backend.save("User", { uuid: "eve", role: "user" }, SYSTEM_CONTEXT);
+    await backend.persist(SYSTEM_CONTEXT);
+    const row: JournalRow = {
+      name: "x",
+      phase: "expand",
+      status: "applied",
+      version: 0,
+      ops,
+      opsHash: "h",
+      cursor: encodeFills({ op, after: null }),
+      appliedAt: 1
+    };
+    await new BackendJournal(backend, SYSTEM_CONTEXT).write(row);
+    const orm = await start();
+    const refused = /\[JOURNAL_INCONSISTENT\] The journal says "x" has been applied, and that rawSql is still to be run/;
+    for (const applyContracts of [false, true]) await expect(orm.migrate([], { applyContracts })).rejects.toThrow(refused);
+    const [eve] = await backend.query({ model: "User", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    expect(eve).toEqual({ uuid: "eve", role: "user" });
   });
 });

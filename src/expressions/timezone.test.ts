@@ -4,14 +4,49 @@
  * backend that runs the reference (in-memory, IndexedDB, and the SQL backends — which reduce a zoned
  * date part in memory, since SQLite's strftime has no IANA zones).
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { date, integer } from "../properties/factories.js";
-import { dateToString, year, dayOfMonth, field } from "./values.js";
+import { checkTimezone, dateToString, year, dayOfMonth, field } from "./values.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+
+describe("a timezone there is none of", () => {
+  it("is told from a name in another case and from an offset", () => {
+    for (const known of [undefined, "", "UTC", "utc", "Europe/Berlin", "europe/berlin", "US/Pacific", "+05:30", "-0800", "+02"]) expect(() => checkTimezone(known)).not.toThrow();
+    const unknowns = ["Mars/Olympus", "Berlin", "$zone", "+5:30", "+25:00", "2", "a".repeat(1_000_000)];
+    for (const unknown of unknowns) expect(() => checkTimezone(unknown)).toThrow(TypeError);
+  });
+
+  it("doesn't take the place of a real one, however many a client names", () => {
+    for (let i = 0; i < 2_500; i++) expect(() => checkTimezone(`Mars/${i}`)).toThrow(TypeError);
+    // As many as there are to name: an offset is one.
+    for (let i = 0; i < 1_440; i++) {
+      const offset = `+${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`;
+      expect(year(field("ts"), offset).evaluate({ ts: 0 })).toBe(1970);
+    }
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    const local = dateToString(field("ts"), "%H", "Europe/Berlin");
+    for (let i = 0; i < 100; i++) expect(local.evaluate({ ts: i * 86_400_000 })).toBe("01");
+    expect(made.mock.calls.length).toBeLessThan(5); // not one for each record
+    made.mockRestore();
+  });
+
+  it("isn't for a runtime without timezones to tell: it leaves them to the store", async () => {
+    vi.stubGlobal("Intl", {});
+    vi.resetModules();
+    try {
+      const values = await import("./values.js");
+      expect(() => values.checkTimezone("Europe/Berlin")).not.toThrow();
+      expect(() => values.checkTimezone("Mars/Olympus")).not.toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+});
 
 describe("timezone-aware date parts", () => {
   it("buckets a near-midnight instant into different days by zone (in-memory reference)", async () => {

@@ -609,16 +609,11 @@ describe("Category tree (materialized path)", () => {
     return { tree, cycleRefused };
   });
 
-  // GAP — the naive port of changeParent's two counter updates (old ancestors −n, new ancestors +n), done on
-  // instances: a re-query REFRESHES identity-mapped instances from the store (Repository.materialize), so the
-  // root/default category, which is in both ancestor sets, loses its unsaved −n and ends at +n. Magento's SQL
-  // updates compose; instance edits across overlapping queries silently don't. Missing: dirty-instance protection
-  // (or a server-side `UPDATE … SET children_count = children_count ± n`, which patchWhere offers but which can't
-  // run inside a transaction on the write-batching engines). The move case above accumulates plain deltas instead.
-  // Partly closed: over a store other processes write to (Postgres, MySQL, Mongo), reads go through to the store
-  // by default and a re-read keeps a field edited here and not yet saved, so there the counters come out right
-  // (readThrough.test.ts). Pinned here with the caches on (`readThrough: false`), as every other engine runs.
-  onEveryEngine(engines, "GAP overlapping re-queries refresh unsaved edits (naive changeParent counters drift)", async (backend) => {
+  // The naive port of changeParent's two counter updates (old ancestors −n, new ancestors +n), done on instances:
+  // the root and default category are in both ancestor sets, so the second query reads them again while their −n is
+  // unsaved. A re-read keeps a field edited here and not yet saved (Repository.materialize), so the two add up, as
+  // Magento's SQL updates do. With the caches on (`readThrough: false`), as every engine but the shared ones runs.
+  onEveryEngine(engines, "SUPPORTED overlapping re-queries keep unsaved edits (naive changeParent counters add up)", async (backend) => {
     const { m } = await boot(backend, catalogModels, { readThrough: false });
     await seedTree(m);
     const moved = 3; // Tops (8) + its two children, from Men (1/2/7) to Gear (1/2/3)
@@ -629,8 +624,7 @@ describe("Category tree (materialized path)", () => {
     for (const c of new Set([...oldAncestors, ...newAncestors])) m.category.save(c);
     await m.category.persist();
     const counts = (await m.category.all().filter(inList("entity_id", [1, 2, 3, 7])).sort("entity_id").list()).map((c) => [c.entity_id, c.children_count]);
-    // correct would be [[1, 9], [2, 8], [3, 6], [7, 0]]: 1 and 2 lost their −3 to the refresh and drifted by +3
-    expect(counts).toEqual([[1, 12], [2, 11], [3, 6], [7, 0]]);
+    expect(counts).toEqual([[1, 9], [2, 8], [3, 6], [7, 0]]);
     return counts;
   });
 

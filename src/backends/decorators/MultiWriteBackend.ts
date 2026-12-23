@@ -5,8 +5,8 @@
  * `primary` *and* each secondary. Point your app at it during a cutover so live traffic keeps the new
  * store in lock-step with the old one while `copyBackend` backfills the history; once the secondary is
  * verified, flip `primary` to it (and optionally drop the old one). It's a composable decorator like
- * `observe`/`PolicyBackend`: it mirrors the *primary's* read capabilities (count/aggregate/raw come
- * from primary), and exposes a fan-out write capability (patch/patchMany/upsert) only when *every*
+ * `observe`/`PolicyBackend`: it mirrors the *primary's* read capabilities (its counts, aggregates, joins,
+ * text and vector searches, `raw`), and exposes a fan-out write capability (patch/patchMany/upsert) only when *every*
  * backend supports it, so a fanned write is always consistent across stores.
  *
  * Consistency model: this is not a two-phase commit. `persist` flushes the primary first (the source
@@ -18,10 +18,8 @@
  * served by the primary only; provision each store through its own manager.
  */
 import type {
-  AggregatingBackend,
   MigrationTargeting,
   Backend,
-  CountingBackend,
   FieldSpec,
   IndexSpec,
   MultiPatchingBackend,
@@ -29,14 +27,22 @@ import type {
   PatchingBackend,
   PendingQueue,
   PersistResult,
-  RawQueryable,
   SchemaAwareBackend,
   UpsertingBackend
 } from "../../core/Backend.ts";
-import { isAggregating, isCounting, isMultiPatching, isPatching, isRawQueryable, isSchemaAware, isUpserting } from "../../core/Backend.ts";
+import { ProvisionWarning, isMultiPatching, isPatching, isProvisionWarning, isSchemaAware, isUpserting } from "../../core/Backend.ts";
 import type { Context, JsonObject, Uuid } from "../../core/types.ts";
-import type { AggregatePlan, ExpressionNode } from "../../core/QueryPlan.ts";
+import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import { generateUuid } from "../../core/uuid.ts";
+import { queueHolder } from "../../repository/storeQueue.ts";
+import { isKeptFor, keepAlong, keptFor } from "../util/keptFlush.ts";
+import { OPTIONAL_READS, passOn } from "./passOn.ts";
+
+/** What `takePending` takes: each store's queue, the primary's first, and what the secondaries are owed. */
+interface TakenQueues {
+  queues: PendingQueue[];
+  owed: Array<Array<PendingQueue | undefined>>;
+}
 
 /** Called for a secondary write that failed, when the policy isn't `"strict"`. */
 export type SecondaryErrorHandler = (error: unknown, backend: Backend) => void;
@@ -77,37 +83,56 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     }
   };
 
-  const wrapped: Backend &
-    Partial<CountingBackend & AggregatingBackend & PatchingBackend & MultiPatchingBackend & UpsertingBackend & RawQueryable & SchemaAwareBackend> = {
+  /** The secondaries' copies of flushes the primary couldn't begin and keeps on its own queue, for the next `persist()`. */
+  let owed: Array<Array<PendingQueue | undefined>> = [];
+
+  const wrapped: Backend & Partial<PatchingBackend & MultiPatchingBackend & UpsertingBackend & SchemaAwareBackend> = {
     // Reads mirror the primary; `transactions` is off — cross-store 2PC isn't offered.
     capabilities: { ...primary.capabilities, transactions: false, insertOnly: false }, // fan-out has no single "was it inserted" answer
     query: (plan, ctx) => primary.query(plan, ctx),
     queryUuids: (plan, ctx) => primary.queryUuids(plan, ctx),
 
     save: (model, record, ctx, dirty) => {
-      // Fix the uuid once, up front, so every store keys the row identically; hand each backend its
+      // Fix the uuid once, up front, so every store keys the row identically; hand each secondary its
       // own shallow copy so one store's in-place stamping (e.g. a sync version) can't leak to another.
+      // (The primary gets the record itself, which a check may still bring up to date: `queueCheck`.)
       // Every target gets the same `dirty` hint, so a scoped write on one store never diverges from
       // a full write on another.
       if (typeof record.uuid !== "string" || record.uuid.length === 0) record.uuid = generateUuid();
-      for (const backend of targets) backend.save(model, { ...record }, ctx, dirty);
+      const copies = secondaries.map(() => ({ ...record }));
+      primary.save(model, record, ctx, dirty);
+      secondaries.forEach((backend, i) => backend.save(model, copies[i]!, ctx, dirty));
     },
-    remove: (model, record, ctx) => {
-      for (const backend of targets) backend.remove(model, { ...record }, ctx);
+    // Each store judges a condition on its own copy, as it does a patch's filter. Where the flush depends on it,
+    // the primary has judged for all: if it isn't met there, nothing reaches a secondary.
+    remove: (model, record, ctx, where, unmet) => {
+      primary.remove(model, { ...record }, ctx, where, unmet);
+      for (const backend of secondaries) backend.remove(model, { ...record }, ctx, unmet === "fail" ? undefined : where);
     },
     persist: async (ctx): Promise<PersistResult> => {
       // Every store's queue is claimed now, in the call's first step, as the primary's is: a write queued
       // while the primary flushes (or put back by a transaction's commit) waits for the next persist
       // instead of reaching a secondary ahead of the primary. If the primary refuses the batch, the
-      // secondaries' copies of it are dropped with it.
-      const claimed = secondaries.map((backend) => backend.takePending?.());
-      const result = await primary.persist(ctx); // source of truth for the change feed
+      // secondaries' copies of it are dropped with it, unless the primary keeps it (`keptFlush.ts`).
+      const claimed = [...owed, secondaries.map((backend) => backend.takePending?.())];
+      owed = [];
+      let result: PersistResult;
+      const isKept = isKeptFor(wrapped); // (with the secondaries' copies: all of it was taken off the queue here)
+      const flush = () => primary.persist(ctx);
+      try {
+        result = await (isKept ? keptFor(queueHolder(primary), flush) : flush()); // source of truth for the change feed
+      } catch (error) {
+        if (isKept) throw error;
+        const forget = () => void (owed = owed.filter((batch) => !claimed.includes(batch)));
+        if (keepAlong(error, forget)) owed = [...claimed, ...owed];
+        throw error;
+      }
       await fanSecondary((backend) => {
-        const own = claimed[secondaries.indexOf(backend)];
-        if (own === undefined || !backend.restorePending) return backend.persist(ctx);
+        const own = claimed.flatMap((batch) => batch[secondaries.indexOf(backend)] ?? []);
+        if (own.length === 0 || !backend.restorePending) return backend.persist(ctx);
         // Flush exactly what was claimed: whatever was queued since goes back after the flush took it.
         const later = backend.takePending!();
-        backend.restorePending(own);
+        for (const queue of own.reverse()) backend.restorePending(queue); // each goes ahead of what is there
         const flushing = backend.persist(ctx);
         if (later !== undefined) backend.restorePending(later);
         return flushing;
@@ -122,6 +147,7 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   // Roll back a buffered unit of work across every store that batches one.
   if (targets.some((backend) => backend.discardPending)) {
     wrapped.discardPending = () => {
+      owed = [];
       for (const backend of targets) backend.discardPending?.();
     };
   }
@@ -130,7 +156,11 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
   if (targets.every((backend) => backend.takePending && backend.restorePending)) {
     wrapped.takePending = () => {
       const taken = targets.map((backend) => backend.takePending!());
-      if (taken.every((queue) => queue !== undefined)) return taken as unknown as PendingQueue;
+      if (taken.every((queue) => queue !== undefined)) {
+        const all: TakenQueues = { queues: taken as PendingQueue[], owed };
+        owed = []; // the primary's part of it is among what was taken
+        return all as unknown as PendingQueue;
+      }
       // One store (a decorator over one that can't) couldn't: put back what the others gave.
       targets.forEach((backend, i) => {
         if (taken[i] !== undefined) backend.restorePending!(taken[i]);
@@ -138,8 +168,9 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
       return undefined;
     };
     wrapped.restorePending = (taken) => {
-      const queues = taken as unknown as PendingQueue[];
-      targets.forEach((backend, i) => backend.restorePending!(queues[i]!));
+      const all = taken as unknown as TakenQueues;
+      targets.forEach((backend, i) => backend.restorePending!(all.queues[i]!));
+      owed = [...all.owed, ...owed];
     };
   }
 
@@ -148,24 +179,23 @@ export function multiWriteBackend(options: MultiWriteOptions): Backend {
     wrapped.registerModel = (model: string, indexes: IndexSpec[], fields?: FieldSpec[]) => {
       const pending: Array<void | Promise<void>> = [];
       for (const backend of targets) if (isSchemaAware(backend)) pending.push(backend.registerModel(model, indexes, fields));
-      return Promise.all(pending).then(() => undefined);
+      return Promise.allSettled(pending).then((settled) => {
+        const errors = settled.flatMap((each) => (each.status === "rejected" ? [each.reason as unknown] : []));
+        // One store's warning (its model works) must not hide that another couldn't provision the model at all.
+        const failed = errors.find((error) => !isProvisionWarning(error));
+        if (failed !== undefined) throw failed;
+        if (errors.length === 1) throw errors[0];
+        if (errors.length) throw new ProvisionWarning(model, errors.map((error) => (error as Error).message).join("\n"));
+      });
     };
   }
 
-  // Read capabilities follow the primary (that's where reads resolve).
-  if (isCounting(primary)) {
-    const p = primary;
-    wrapped.count = (plan, ctx) => p.count(plan, ctx);
-  }
-  if (isAggregating(primary)) {
-    const p = primary;
-    wrapped.aggregate = (plan: AggregatePlan, ctx: Context) => p.aggregate(plan, ctx);
-  }
-  if (isRawQueryable(primary)) {
-    const p = primary;
-    // Opaque, backend-native — can't be fanned to a differently-shaped secondary; primary serves it.
-    wrapped.raw = (query: unknown, ctx: Context) => p.raw(query, ctx);
-  }
+  // Read capabilities follow the primary (that's where reads resolve). `raw` is opaque and
+  // backend-native: it can't be fanned to a differently-shaped secondary, so the primary serves it.
+  passOn(wrapped, primary, OPTIONAL_READS);
+  // What a `resave` changes, if anything, is between the primary and its server; and a flush the primary refuses for a check
+  // reaches no secondary.
+  passOn(wrapped, primary, ["resave", "queueCheck"]);
 
   // Write capabilities fan out — expose each only when *all* stores support it, so a fanned write can
   // never leave one store patched and another untouched (the Repository otherwise falls back to

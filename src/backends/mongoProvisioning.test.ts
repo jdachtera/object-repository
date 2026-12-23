@@ -11,7 +11,7 @@
  *   monitor is seen to expire a document (start that server with `--setParameter ttlMonitorSleepSecs=1`).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ClientSession, MongoClient, ObjectId, type Db } from "mongodb";
+import { ClientSession, MongoClient, ObjectId, type CreateIndexesOptions, type Db, type IndexSpecification } from "mongodb";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { isProvisionWarning } from "../core/Backend.ts";
 import { MongoBackend, objectIdIdentity, type MongoDatabase } from "./mongo/MongoBackend.js";
@@ -256,6 +256,34 @@ describe("MongoBackend partial indexes", () => {
 });
 
 describe("MongoBackend index builds and writes", () => {
+  it("asks for an index again that Mongo gave up while the collection was being made", async (ctx) => {
+    if (!db) return ctx.skip();
+    const lost = new Set<string>();
+    const collection = db.collection.bind(db);
+    const racing = Object.create(db, {
+      collection: {
+        value: (name: string) => {
+          const found = collection(name);
+          const createIndex = found.createIndex.bind(found);
+          // (Seen on Mongo 8: "Index build: failed because collection dropped".)
+          found.createIndex = async (keys: IndexSpecification, options?: CreateIndexesOptions) => {
+            const key = JSON.stringify(keys);
+            if (lost.has(key)) return createIndex(keys, options);
+            lost.add(key);
+            throw Object.assign(new Error("ns not found"), { code: 26, codeName: "NamespaceNotFound" });
+          };
+          return found;
+        }
+      }
+    }) as Db;
+    const errors: unknown[] = [];
+    const orm = new RepositoryManager({ backend: new MongoBackend(mongo(racing)), onProvisionError: (_model, error) => errors.push(error) });
+    orm.define({ name: "raced", properties: { a: text(), b: text() }, indexes: [{ name: "a", fields: ["a"], unique: true }, { name: "b", fields: ["b"] }] });
+    await orm.ready();
+    expect(errors).toEqual([]);
+    expect((await db.collection("raced").listIndexes().toArray()).map((ix) => ix.name).sort()).toEqual(["_id_", "a", "b", "uuid_1"]);
+  });
+
   it("fails the writes of a model whose unique index can't be built, and builds it again on the next write", async (ctx) => {
     if (!db) return ctx.skip();
     await db.collection("members").insertMany([{ uuid: "1", user_id: 2 }, { uuid: "2", user_id: 2 }]);
@@ -272,6 +300,35 @@ describe("MongoBackend index builds and writes", () => {
     members.save(members.createInstance({ uuid: "4", user_id: 3 }));
     await expect(members.persist()).rejects.toMatchObject({ cause: { message: expect.stringMatching(/E11000/) } });
     expect((await db.collection("members").listIndexes().toArray()).map((ix) => ix.name)).toContain("user_id");
+  });
+
+  it("doesn't try for it again with every write while the duplicates are there, and does for other indexes", async (ctx) => {
+    if (!db) return ctx.skip();
+    const database = db;
+    let builds = 0;
+    const collection = (name: string) =>
+      new Proxy(database.collection(name), {
+        get: (target, method) => {
+          const value = Reflect.get(target, method) as unknown;
+          if (method === "createIndex") return (...args: unknown[]) => (builds++, (value as (...args: unknown[]) => unknown).apply(target, args));
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+    await db.collection("members").insertMany([{ uuid: "1", email: "Ann@x" }, { uuid: "2", email: "ann@x" }]);
+    const backend = new MongoBackend({ collection, command: (command: object) => database.command(command) } as never);
+    const define = (unique: boolean) => {
+      const orm = new RepositoryManager({ backend, onProvisionError: () => {} });
+      const indexes = [{ name: "email", fields: [{ path: "email", caseInsensitive: true }], unique }];
+      return { orm, members: orm.define({ name: "members", properties: { email: text() }, indexes: unique ? indexes : [] }) };
+    };
+    const { orm, members } = define(true);
+    await expect(orm.ready()).rejects.toThrow(/E11000/);
+    builds = 0;
+    for (let i = 0; i < 200; i++) await expect(members.create({ email: `m${i}` })).rejects.toThrow(/E11000/);
+    expect(builds).toBeLessThan(40); // two a try: this one, and the key's
+    const plain = define(false);
+    await plain.orm.ready();
+    await plain.members.create({ uuid: "3", email: "bob@x" });
   });
 
   it("a migration's addIndex refuses a unique index over a field stored documents hold arrays in", async (ctx) => {

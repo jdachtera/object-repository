@@ -37,7 +37,7 @@ export class InProcessTransport implements Transport {
     if (!this.adapter.subscribe) {
       throw new Error("This transport adapter does not support subscriptions (no change feed).");
     }
-    return this.adapter.subscribe((event) => onEvent(this.roundTrip(event)), ctx);
+    return this.adapter.subscribe((event) => onEvent(this.roundTrip(event)), ctx, false);
   }
 
   private roundTrip<T>(value: T): T {

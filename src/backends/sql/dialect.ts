@@ -7,12 +7,15 @@
  * differ between engines: column types, identifier quoting, placeholder style, and the
  * table / index / upsert / paging DDL.
  */
-import type { VectorMetric } from "../../core/vector.ts";
+import { fnv1a } from "../../core/hash.ts";
+import { vectorDimensions, type VectorMetric } from "../../core/vector.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
+import type { AskedTerm } from "../../expressions/textSearch.ts";
+import { nestedDeeper, ValidationError } from "../../properties/schema.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -123,6 +126,12 @@ export interface SqlDialect {
    * it in `CREATE TABLE`), and its text order is already the reference's.
    */
   readonly collation?: { readonly probe: string };
+  /**
+   * `text` compared by code point, as a text column is, where it comes from none (`cond(paid, "B", "a")`): the
+   * collation of the database or of the connection may put "a" before "B", or take the two cases for one. Left out
+   * where the engine compares any text so.
+   */
+  codePoint?(text: string): string;
   /** Concatenate SQL string expressions. */
   concat(parts: string[]): string;
   /**
@@ -164,32 +173,54 @@ export interface SqlDialect {
   related?(node: Extract<ExpressionNode, { type: "related" }>): { sql: string; params: JsonValue[] } | null;
   /**
    * Full-text search over text columns (Postgres): the GIN index over their `tsvector`, and the match and
-   * rank of a `websearch_to_tsquery` (one `?` each, the query). `config` is a text search configuration
-   * name. Absent where the engine has none the library uses (MySQL's FULLTEXT under a binary collation
-   * would match case-sensitively; SQLite's FTS5 needs a table of its own).
+   * rank of a query. `config` is a text search configuration name. Absent where the engine has none the library
+   * uses (MySQL's FULLTEXT under a binary collation would match case-sensitively; SQLite's FTS5 needs a table of
+   * its own).
+   *
+   * `match` and `rank` are given the query as `parsed.query`, an expression with one `?`, whose value is made of
+   * the terms the library parsed. A dialect without `parsed`, or whose own `match` or `rank` doesn't take the
+   * expression up, has one `?` in each for the query as it was typed.
    */
   fullText?: {
     index(model: string, name: string, columns: readonly string[], config: string): string;
-    match(columns: readonly string[], config: string): string;
-    rank(columns: readonly string[], config: string): string;
+    match(columns: readonly string[], config: string, query?: string): string;
+    rank(columns: readonly string[], config: string, query?: string): string;
+    parsed?: {
+      query(config: string): string;
+      /**
+       * The value of `query`'s `?`: every term of `include` (with `any`, one of them) and none of `exclude`. `null`
+       * for more than the engine takes.
+       */
+      value(include: readonly AskedTerm[], exclude: readonly AskedTerm[], any: boolean): string | null;
+      /** Whether a query has a word left without its language's stop words. */
+      hasWords(query: string): string;
+    };
   };
   /**
-   * Nearest-vector search (Postgres with pgvector) over vectors kept as text: `distance` from `column` to a
-   * bound vector's text (smaller is nearer; `vectorScore` is made of it), and the statement of an index that
-   * serves it. `type` is the engine's: `halfvec` indexes up to 4,000 dimensions, `vector` 2,000. `schema` is
-   * the extension's, named throughout: it need not be on the connection's search path.
+   * Nearest-vector search (Postgres with pgvector) over a column of its type, or of text cast to it (a cast of
+   * a `vector(n)` column to `vector(n)` is the column itself, for an index too): the column type, the
+   * `distance` from `column` to a bound vector's text (smaller is nearer; `vectorScore` is made of it), and the
+   * statement of an index that serves it. `type` is the engine's: `halfvec` indexes up to 4,000 dimensions,
+   * `vector` 2,000. `schema` is the extension's, named throughout: it need not be on the search path.
    */
   vector?: {
+    columnType(schema: string, dimensions: number): string;
     distance(schema: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
+    /** A vector's length, summed in 64 bits. */
+    norm(schema: string, column: string, dimensions: number): string;
     index(schema: string, model: string, name: string, column: string, type: VectorColumnType, dimensions: number, metric: VectorMetric): string;
   };
   json?: {
     has(column: string, path: readonly string[]): string;
     size(column: string, length: number): string;
     contains(column: string, value: JsonValue): { sql: string; params: JsonValue[] };
+    /** `contains` for any of several texts, bound as one parameter. Without it, one `contains` each. */
+    containsAny?(column: string, texts: readonly string[]): { sql: string; params: JsonValue[] };
   };
   /** `false` where the server has no bitwise operators (pg-mem): `bitAnd`/`bitOr`/`bitXor` evaluate in memory. */
   bitwise?: boolean;
+  /** `false` for a read that is to leave to the memory what can be out of a number's range (`mayFail`). */
+  arithmetic?: boolean;
   /**
    * A **case-sensitive** `LIKE` predicate over `column` with a single bound pattern placeholder. The
    * caller guarantees the pattern's metacharacters are intentional (literal `%`/`_`/`\` searches
@@ -207,8 +238,12 @@ export interface SqlDialect {
   finalize(sql: string): string;
   /** Quoted table reference for use in a statement. */
   ref(model: string): string;
-  /** `CREATE TABLE … (uuid, <col type>, …)` if absent. */
-  createTable(model: string, fields: FieldSpec[]): string;
+  /**
+   * `CREATE TABLE … (uuid, <col type>, …)` if absent. `columnType` stands in for the dialect's own where the
+   * server has more to offer (a native vector column). Vectors come last, behind `_extra`: SQLite reads a row
+   * from its start, and would read through some 19 KB of each to reach a column behind it.
+   */
+  createTable(model: string, fields: FieldSpec[], columnType?: (type: string) => string): string;
   /**
    * `CREATE [UNIQUE] INDEX … ON <table> (<keys>)`. `columnTypes` (name → stored-type tag) lets MySQL key
    * a TEXT-backed column on a prefix, and a unique index on a hash of its whole value as well (see
@@ -241,9 +276,16 @@ export interface SqlDialect {
   columnsQuery(model: string): { sql: string; params: unknown[] };
   /** Query the names of a table's existing indexes, in the same schema as `columnsQuery`. Rows expose `name`. */
   indexesQuery(model: string): { sql: string; params: unknown[] };
-  /** Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose `column_name` and `data_type`. */
+  /**
+   * Query a table's columns with their engine types, in the same schema as `columnsQuery`. Rows expose
+   * `column_name` and `data_type`, and `numeric_precision` and `numeric_scale` where the engine tells them. (The
+   * dialects here make one query of the two: what a column is shows a vector, or one too narrow for its field.)
+   */
   columnTypesQuery(model: string): { sql: string; params: unknown[] };
-  /** `ALTER TABLE <table> ADD COLUMN <col> <type>` — add a newly-declared field to an existing table. */
+  /**
+   * `ALTER TABLE <table> ADD COLUMN <col> <type>`: add a newly declared field to an existing table. Postgres takes
+   * `IF NOT EXISTS`, since a statement that fails would end the transaction a migration runs in.
+   */
   addColumn(model: string, name: string, type: string): string;
   /** `DROP TABLE IF EXISTS <table>`. */
   dropTable(model: string): string;
@@ -278,8 +320,8 @@ export interface SqlDialect {
   paging(limit: number | null, offset: number): string;
   /**
    * Truncate-toward-zero a numeric SQL expression (for the `%` mod formula): `truncate(x, 0)` on MySQL,
-   * and on Postgres a `CAST … AS bigint` corrected toward zero (see `pgTruncate`). A plain CAST rounds on
-   * both, so it can't be shared. It may name `sql` more than once, but must bind no parameter of its own.
+   * `trunc(x)` on Postgres. A plain CAST rounds on both, so it can't be shared. It may name `sql` more than
+   * once, but must bind no parameter of its own.
    */
   truncate(sql: string): string;
   /** The `NULLS FIRST/LAST` suffix for an `ORDER BY` key so null ordering matches the in-memory
@@ -326,13 +368,13 @@ const PG_COLLATION_PROBE =
   "SELECT 1 AS ok FROM information_schema.columns WHERE table_schema = 'pg_catalog' AND table_name = 'pg_collation' AND column_name = 'collname'";
 
 /**
- * Truncate toward zero with only CAST and comparisons, which pg-mem runs too (it has no `trunc()`,
+ * Truncate toward zero with only CAST and comparisons, for pg-mem (it has no `trunc()`,
  * `floor()` or `%`). CAST rounds to one of the two neighbouring integers — half away from zero for
  * numeric, half to even for double precision, `Math.round` on pg-mem — and the CASE steps it back
  * toward zero. Same result as `trunc()` for |q| < 2^63; past that the CAST overflows ("bigint out of
  * range"), where `trunc()` would give a wrong remainder anyway: the quotient has no fraction bits left.
  */
-function pgTruncate(q: string): string {
+export function castTruncate(q: string): string {
   const cast = `CAST(${q} AS bigint)`;
   return `(${cast} - CASE WHEN ${q} >= 0 AND ${cast} > ${q} THEN 1 WHEN ${q} < 0 AND ${cast} < ${q} THEN -1 ELSE 0 END)`;
 }
@@ -400,22 +442,23 @@ export const OVERFLOW_COLUMN = "_extra";
  */
 function typeOf(types: Record<string, string>, type: string, decimal: (spec: { precision: number; scale: number }) => string): string {
   const spec = decimalSpec(type);
+  if (vectorDimensions(type) !== null) return types.text!;
   return spec ? decimal(spec) : (types[type] ?? types.scalar!);
 }
 
 const PG_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `numeric(${precision},${scale})`;
 const MYSQL_DECIMAL = ({ precision, scale }: { precision: number; scale: number }) => `decimal(${precision},${scale})`;
 
-function columnDefs(
-  fields: FieldSpec[],
-  types: Record<string, string>,
-  quote: (n: string) => string,
-  decimal: (spec: { precision: number; scale: number }) => string
-): string {
-  const cols = [`${quote("uuid")} ${types.uuid} PRIMARY KEY`];
-  for (const f of fields) cols.push(`${quote(ident(f.name))} ${typeOf(types, f.type, decimal)}`);
-  cols.push(`${quote(OVERFLOW_COLUMN)} ${types.json}`);
-  return cols.join(", ");
+/** The columns of a new table, vectors last (`SqlDialect.createTable`). */
+export function columnDefs(fields: readonly FieldSpec[], columnType: (type: string) => string, quote: (name: string) => string): string {
+  const define = (list: readonly FieldSpec[]) => list.map((field) => `${quote(ident(field.name))} ${columnType(field.type)}`);
+  const isVector = (field: FieldSpec) => vectorDimensions(field.type) !== null;
+  return [
+    `${quote("uuid")} ${columnType("uuid")} PRIMARY KEY`,
+    ...define(fields.filter((field) => !isVector(field))),
+    `${quote(OVERFLOW_COLUMN)} ${columnType("json")}`,
+    ...define(fields.filter(isVector))
+  ].join(", ");
 }
 
 /** A functional key part over the SHA-256 of a string expression: 32 bytes, NULL where it is NULL. */
@@ -526,6 +569,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       : undefined,
     columnType: (t) => typeOf(types, t, PG_DECIMAL),
     collation,
+    codePoint: collation && ((text) => `(${text} COLLATE "C")`),
     concat: (parts) => `(${parts.join(" || ")})`,
     bigintHole: "CAST(? AS bigint)",
     decimalHole: (precision, scale) => `CAST(? AS numeric(${precision},${scale}))`,
@@ -533,22 +577,25 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
     caseFold: (operand, upper, text) => (text ? `translate(${operand}, '${upper ? LOWER_ASCII : UPPER_ASCII}', '${upper ? UPPER_ASCII : LOWER_ASCII}')` : null),
     fullText: {
       index: (model, name, columns, config) => `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING GIN (${tsDocument(columns, config)})`,
-      match: (columns, config) => `${tsDocument(columns, config)} @@ websearch_to_tsquery('${tsConfig(config)}', ?)`,
-      rank: (columns, config) => `ts_rank(${tsDocument(columns, config)}, websearch_to_tsquery('${tsConfig(config)}', ?))`
+      match: (columns, config, query = webQuery(config)) => `${tsDocument(columns, config)} @@ ${query}`,
+      rank: (columns, config, query = webQuery(config)) => `ts_rank(${tsDocument(columns, config)}, ${query})`,
+      parsed: { query: (config) => `to_tsquery('${tsConfig(config)}', ?)`, value: tsQueryText, hasWords: (query) => `numnode(${query}) > 0` }
     },
     vector: {
+      columnType: (schema, dimensions) => `${pgSchema(schema)}.vector(${Number(dimensions)})`,
       distance: (schema, column, type, dimensions, metric) => {
-        const cast = `"${ident(schema)}".${type}(${Number(dimensions)})`;
-        return `(${column}::${cast} OPERATOR("${ident(schema)}".${PG_VECTOR[metric].operator}) ?::${cast})`;
+        const cast = `${pgSchema(schema)}.${type}(${Number(dimensions)})`;
+        return `(${column}::${cast} OPERATOR(${pgSchema(schema)}.${PG_VECTOR[metric].operator}) ?::${cast})`;
       },
+      norm: (schema, column, dimensions) => `${pgSchema(schema)}.vector_norm(${column}::${pgSchema(schema)}.vector(${Number(dimensions)}))`,
       index: (schema, model, name, column, type, dimensions, metric) =>
-        `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::"${ident(schema)}".${type}(${Number(dimensions)})) "${ident(schema)}".${type}_${PG_VECTOR[metric].ops}_ops)`
+        `CREATE INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(model)}" USING hnsw ((${column}::${pgSchema(schema)}.${type}(${Number(dimensions)})) ${pgSchema(schema)}.${type}_${PG_VECTOR[metric].ops}_ops)`
     },
     json: {
       has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,
       size: (column, length) => `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN jsonb_array_length((${column})::jsonb) END) = ${Number(length)}`,
       // `@>` of a one-element array: equal elements, type-exactly; the CASE keeps a non-array out.
-      contains: (column, value) => ({ sql: `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN (${column})::jsonb @> jsonb_build_array(CAST(? AS jsonb)) END)`, params: [JSON.stringify(value)] })
+      contains: (column, value) => ({ sql: `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN (${column})::jsonb @> jsonb_build_array(CAST(? AS jsonb)) END)`, params: [jsonText(value, dialect)] })
     },
     stringFn: (fn, operand, args) =>
       fn === "md5"
@@ -564,7 +611,8 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       return sql.replace(/\?/g, () => `$${++i}`);
     },
     ref: (m) => `"${ident(m)}"`,
-    createTable: (m, fields) => `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, types, (n) => `"${n}"`, PG_DECIMAL)})`,
+    createTable: (m, fields, columnType = (type) => typeOf(types, type, PG_DECIMAL)) =>
+      `CREATE TABLE IF NOT EXISTS "${ident(m)}" (${columnDefs(fields, columnType, (n) => `"${n}"`)})`,
     createIndex: (m, name, keys, unique, _columnTypes, where, keyed) => {
       const parts = keys.map((key) => {
         const part =
@@ -579,19 +627,16 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       return `CREATE ${unique ? "UNIQUE " : ""}INDEX IF NOT EXISTS "${ident(name)}" ON "${ident(m)}" (${parts.join(", ")})${partial}`;
     },
     dropIndex: (_m, name) => `DROP INDEX IF EXISTS "${ident(name)}"`,
-    columnsQuery: (m) => ({
-      sql: `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
-      params: [ident(m)]
-    }),
+    columnsQuery: (m) => dialect.columnTypesQuery(m),
     indexesQuery: (m) => ({
       sql: `SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1`,
       params: [ident(m)]
     }),
     columnTypesQuery: (m) => ({
-      sql: `SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
+      sql: `SELECT column_name, data_type, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`,
       params: [ident(m)]
     }),
-    addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN "${ident(name)}" ${type}`,
+    addColumn: (m, name, type) => `ALTER TABLE "${ident(m)}" ADD COLUMN IF NOT EXISTS "${ident(name)}" ${type}`,
     dropTable: (m) => `DROP TABLE IF EXISTS "${ident(m)}"`,
     dropColumn: (m, name) => `ALTER TABLE "${ident(m)}" DROP COLUMN "${ident(name)}"`,
     renameColumn: (m, from, to) => `ALTER TABLE "${ident(m)}" RENAME COLUMN "${ident(from)}" TO "${ident(to)}"`,
@@ -614,7 +659,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       if (limit === null) return ` OFFSET ${pageBound(offset)}`;
       return ` LIMIT ${pageBound(limit)} OFFSET ${pageBound(offset)}`;
     },
-    truncate: pgTruncate,
+    truncate: (sql) => `trunc(${sql})`,
     nullsOrder: (descending) => (descending ? " NULLS LAST" : " NULLS FIRST")
   };
   return dialect;
@@ -626,7 +671,7 @@ export const mysqlDialect: SqlDialect = {
   name: "mysql",
   maxIdentifierLength: 64,
   column: (n) => `\`${ident(n)}\``,
-  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '$.${path.map((s) => ident(s)).join(".")}')`,
+  jsonExtract: (column, path) => `JSON_EXTRACT(\`${ident(column)}\`, '${["$", ...path.map((s) => ident(s))].join(".")}')`,
   jsonValue: () => "CAST(? AS JSON)",
   jsonKey: (column, path) => {
     const value = mysqlDialect.jsonExtract(column, path);
@@ -642,7 +687,8 @@ export const mysqlDialect: SqlDialect = {
   json: {
     has: (column, path) => `JSON_CONTAINS_PATH(${column}, 'one', '$.${path.join(".")}')`,
     size: (column, length) => `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_LENGTH(${column}) = ${Number(length)})`,
-    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] })
+    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [jsonText(value, mysqlDialect)] }),
+    containsAny: (column, texts) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_OVERLAPS(${column}, CAST(? AS JSON)))`, params: [jsonText([...texts], mysqlDialect)] })
   },
   // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
   stringFn: (fn, operand, args) =>
@@ -653,26 +699,24 @@ export const mysqlDialect: SqlDialect = {
       : fn === "substr"
         ? { sql: `SUBSTRING(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
         : { sql: `REPLACE(${operand}, ?, ?)`, params: [args[0]!, args[1]!] },
+  codePoint: (text) => `(CONVERT(${text} USING utf8mb4) COLLATE ${MYSQL_COLLATION})`,
   likeMatch: (column) => `${column} LIKE BINARY ?`, // BINARY → case-sensitive (default collation isn't)
   finalize: (sql) => sql, // mysql2 uses positional `?`
   ref: (m) => `\`${ident(m)}\``,
   // The table's collation (`MYSQL_COLLATION`) is every string column's, including a column added later.
   // A table created before keeps its own: `CREATE TABLE IF NOT EXISTS` leaves it alone.
   createTable: (m, fields) =>
-    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, MYSQL_TYPES, (n) => `\`${n}\``, MYSQL_DECIMAL)}) COLLATE=${MYSQL_COLLATION}`,
+    `CREATE TABLE IF NOT EXISTS \`${ident(m)}\` (${columnDefs(fields, (type) => typeOf(MYSQL_TYPES, type, MYSQL_DECIMAL), (n) => `\`${n}\``)}) COLLATE=${MYSQL_COLLATION}`,
   createIndex: (m, name, keys, unique, columnTypes, where) =>
     `CREATE ${unique ? "UNIQUE " : ""}INDEX \`${ident(name)}\` ON \`${ident(m)}\` (${mysqlIndexColumns(keys, columnTypes, unique, where)})`,
   dropIndex: (m, name) => `DROP INDEX \`${ident(name)}\` ON \`${ident(m)}\``,
-  columnsQuery: (m) => ({
-    sql: `SELECT column_name AS column_name FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
-    params: [ident(m)]
-  }),
+  columnsQuery: (m) => mysqlDialect.columnTypesQuery(m),
   indexesQuery: (m) => ({
     sql: `SELECT DISTINCT index_name AS name FROM information_schema.statistics WHERE table_name = ? AND table_schema = DATABASE()`,
     params: [ident(m)]
   }),
   columnTypesQuery: (m) => ({
-    sql: `SELECT column_name AS column_name, data_type AS data_type FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
+    sql: `SELECT column_name AS column_name, data_type AS data_type, numeric_precision AS numeric_precision, numeric_scale AS numeric_scale FROM information_schema.columns WHERE table_name = ? AND table_schema = DATABASE()`,
     params: [ident(m)]
   }),
   addColumn: (m, name, type) => `ALTER TABLE \`${ident(m)}\` ADD COLUMN \`${ident(name)}\` ${type}`,
@@ -717,14 +761,34 @@ export function physicalIndexName(model: string, name: string, limit = 63): stri
   return full.length <= limit ? full : `${full.slice(0, limit - 9)}_${fnv1a(full)}`;
 }
 
-/** 32-bit FNV-1a, as 8 hex digits. */
-function fnv1a(text: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
+/**
+ * A schema's name as the catalog has it, quoted. Not one of the library's own names, so it can hold anything;
+ * what isn't a letter, digit or underscore goes in by its code point, which no `finalize` takes for a placeholder.
+ */
+function pgSchema(name: string): string {
+  if (IDENT.test(name)) return `"${name}"`;
+  return `U&"${[...name].map((char) => (/\w/.test(char) ? char : `\\+${char.codePointAt(0)!.toString(16).padStart(6, "0")}`)).join("")}"`;
+}
+
+/** How many levels of arrays and objects an engine reads in a JSON text. (Postgres reads more than JavaScript writes.) */
+const JSON_LEVELS: Partial<Record<SqlDialect["name"], number>> = { mysql: 100, sqlite: 1000 };
+
+/**
+ * `value` as JSON text for the engine's own JSON functions: what an `array()`, `embedded()` or overflow column
+ * holds, and what is compared with a value in one. An engine fails a statement over a text it can't read, whichever
+ * record was asked for, so one such text would keep every query from looking into the column. Half of a surrogate
+ * pair (what is left of a text cut inside an emoji) becomes U+FFFD, as in any text the drivers send; a value nested
+ * deeper than the engine reads is refused.
+ */
+export function jsonText(value: JsonValue, { name }: Pick<SqlDialect, "name">): string {
+  const levels = JSON_LEVELS[name];
+  if (levels !== undefined && nestedDeeper(value, levels)) {
+    const engine = name === "mysql" ? "MySQL" : "SQLite";
+    throw new ValidationError([{ message: `A value can't be nested deeper than ${levels} levels here: ${engine} reads no deeper JSON.` }]);
   }
-  return (hash >>> 0).toString(16).padStart(8, "0");
+  const text = JSON.stringify(value);
+  // `JSON.stringify` writes a whole pair as it is, and half of one as its escape. (`\\` first: an escaped backslash.)
+  return text.includes("\\ud") ? text.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) => (escape === "\\\\" ? escape : "\ufffd")) : text;
 }
 
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */
@@ -743,6 +807,7 @@ export function encodeValue(type: string, value: JsonValue | undefined, dialect:
       return typeof value === "string" ? value : JSON.stringify(value);
     case "array": // native array → JSON string
     case "embedded": // native subdocument → JSON string (queryable via a JSON extraction)
+      return jsonText(value, dialect);
     case "scalar": // custom stored type → JSON-encode so any JsonValue round-trips (and 5 ≠ "5");
       // a filter compares a comparand's encoding (`compileCompare`/`compileIn`), never the raw value
       return JSON.stringify(value);
@@ -768,6 +833,56 @@ export function fieldTypeOfColumn(dataType: string): string {
 function tsConfig(config: string): string {
   if (!/^[a-z_][a-z0-9_]*$/.test(config)) throw new Error(`A text index's language must be a text search configuration name such as "english"; got ${JSON.stringify(config)}.`);
   return config;
+}
+
+/** A query as it was typed, bound as the one `?`, as Postgres reads it: for a dialect that builds on `match` or `rank`. */
+const webQuery = (config: string): string => `websearch_to_tsquery('${tsConfig(config)}', ?)`;
+
+/** What a query is kept to: a `tsquery` takes 32,767 words and operators, and 1 MB of text. */
+const MAX_TS_WORDS = 5_000;
+const MAX_TS_TEXT = 300_000;
+/** The longest word a `tsvector` holds, in bytes. */
+const MAX_TS_WORD = 2_046;
+
+/** `text` as an operand of `to_tsquery`: within the quotes nothing is an operator, whatever it holds. */
+const tsOperand = (text: string): string => `'${text.replace(/['\\]/g, "$&$&")}'`;
+
+/**
+ * A tag or a character reference of HTML by itself: Postgres reads it as one, and leaves it out of the index. The tag is
+ * the one with the term's first letter (a term has one): what follows is then read once, not for each `<_>` before it.
+ */
+const MARKUP = /^[^\p{L}\p{N}\p{M}]*(?:&(?=#?\w*[\p{L}\p{N}\p{M}])#?\w+;|<(?=[^<>]*[\p{L}\p{N}\p{M}])\/?\w[^<>]*>)[^\p{L}\p{N}\p{M}]*$/u;
+/** A sign with a word right behind it: Postgres may take the two, and a word before the sign, for one. */
+const JOINED = /[^\s\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M}]/u;
+
+/**
+ * A term as `to_tsquery` reads it: its words in a row, or the term as typed where Postgres may have kept that whole in
+ * the index ("example.com", "/usr/bin", "+5", "ice-cream" beside its parts).
+ */
+function tsTerm({ text, words }: AskedTerm): string {
+  if (MARKUP.test(text)) return tsOperand(text);
+  const row = words.map((word) => tsOperand(indexable(word))).join(" <-> ");
+  if (!JOINED.test(text)) return words.length === 1 ? row : `(${row})`;
+  // "~/notes" is one word at the start of a text, "/notes" one behind a blank.
+  const typed = text.startsWith("~") ? [text, ` ${text}`] : [text];
+  return `(${[row, ...typed.map(tsOperand)].join(" | ")})`;
+}
+
+/**
+ * `word`, or as much of it as the index holds of a word, which none in it is equal to then: Postgres would drop
+ * a longer one from the query, and find the records without it.
+ */
+function indexable(word: string): string {
+  if (word.length * 3 <= MAX_TS_WORD) return word;
+  return new TextDecoder().decode(new TextEncoder().encode(word).subarray(0, MAX_TS_WORD));
+}
+
+function tsQueryText(include: readonly AskedTerm[], exclude: readonly AskedTerm[], any: boolean): string | null {
+  if ([...include, ...exclude].reduce((sum, { words }) => sum + words.length, 0) > MAX_TS_WORDS) return null;
+  const included = include.map(tsTerm).join(any ? " | " : " & ");
+  const excluded = exclude.length ? `!(${exclude.map(tsTerm).join(" | ")})` : "";
+  const query = included && excluded ? `(${included}) & ${excluded}` : included || excluded;
+  return query.length > MAX_TS_TEXT ? null : query;
 }
 
 /** The `tsvector` of text columns (already quoted), the expression the GIN index is built over and matched against. */

@@ -14,12 +14,15 @@
 import { SqlBackend, type SqlBackendOptions, type SqlExecutor } from "./SqlBackend.ts";
 import { mysqlDialect } from "./dialect.ts";
 import { resilientExecutor, type ResilienceOptions } from "./resilience.ts";
+import { executorOf, SAVEPOINT, sharedTransactions } from "./sharedConnection.ts";
 
 /** The slice of a `mysql2/promise` connection/pool this backend needs. */
 export interface MySqlConnection {
   query(sql: string, params: unknown[]): Promise<[Record<string, unknown>[], unknown]>;
   /** `mysql2` pool `getConnection()` — checked out so a transaction runs on one connection. */
-  getConnection?(): Promise<MySqlConnection & { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release?(): void }>;
+  getConnection?(): Promise<
+    MySqlConnection & { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release?(): void; destroy?(): void }
+  >;
   beginTransaction?(): Promise<void>;
   commit?(): Promise<void>;
   rollback?(): Promise<void>;
@@ -53,33 +56,60 @@ function query(target: Pick<MySqlConnection, "query">, sql: string, params: unkn
   return target.query(sql, params);
 }
 
+/** Over a pool: each transaction has a connection to itself. */
+function pooledExecutor(pool: MySqlConnection): SqlExecutor {
+  return {
+    run: async (sql, params) => (await query(pool, sql, params))[0],
+    transaction: async (fn) => {
+      const connection = await pool.getConnection!();
+      let isStuck = false;
+      try {
+        await connection.beginTransaction();
+        const result = await fn({ run: async (sql, params) => (await query(connection, sql, params))[0] });
+        await connection.commit();
+        return result;
+      } catch (error) {
+        await connection.rollback().catch(() => (isStuck = true));
+        throw error;
+      } finally {
+        // (With its transaction still open, what the next caller writes there would be part of it: not for the pool.)
+        if (isStuck && connection.destroy) connection.destroy();
+        else connection.release?.();
+      }
+    }
+  };
+}
+
+/** Over one connection, shared with the application, which may have a transaction of its own open on it. */
+function sharedExecutor(connection: MySqlConnection): SqlExecutor {
+  const run: SqlExecutor["run"] = async (sql, params) => (await query(connection, sql, params))[0];
+  // Only advertise transactions when the driver can start one: a bare `{ query }` shim just gets a non-atomic
+  // persist.
+  if (typeof connection.beginTransaction !== "function") return { run };
+  const inTurn = sharedTransactions({
+    run: (sql) => run(sql, []),
+    begin: () => connection.beginTransaction!(), // it would commit one that is open
+    commit: () => connection.commit!(),
+    rollback: () => connection.rollback!(),
+    join: async (known) => {
+      await run(`SAVEPOINT ${SAVEPOINT}`, []);
+      if (known) return true;
+      // Outside a transaction the savepoint is gone with its statement, and there is none to go back to.
+      return run(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`, []).then(
+        () => true,
+        () => false
+      );
+    }
+  });
+  return { run, transaction: (fn, options) => inTurn(() => fn({ run }), options) };
+}
+
 export class MySqlBackend extends SqlBackend {
   /** `resilience` adds a per-call timeout + safe retry-with-backoff (reads/transactions) — see `resilientExecutor`.
    *  `options` carries backend-level flags such as `uniquePreCheck`. */
   constructor(connection: MySqlConnection, resilience?: ResilienceOptions, options?: SqlBackendOptions) {
-    // Only advertise transactions when the driver can start one (mysql2 pool or connection); a bare
-    // `{ query }` shim just gets a non-atomic persist.
-    const canTransact = typeof connection.getConnection === "function" || typeof connection.beginTransaction === "function";
-    const executor: SqlExecutor = {
-      run: async (sql, params) => (await query(connection, sql, params))[0],
-      transaction: canTransact
-        ? async (fn) => {
-            const pooled = typeof connection.getConnection === "function";
-            const conn = pooled ? await connection.getConnection!() : connection;
-            try {
-              await conn.beginTransaction!();
-              const result = await fn({ run: async (sql, params) => (await query(conn, sql, params))[0] });
-              await conn.commit!();
-              return result;
-            } catch (error) {
-              await conn.rollback!().catch(() => {});
-              throw error;
-            } finally {
-              if (pooled) (conn as { release?: () => void }).release?.();
-            }
-          }
-        : undefined
-    };
+    const pooled = typeof connection.getConnection === "function";
+    const executor = pooled ? pooledExecutor(connection) : executorOf(connection, () => sharedExecutor(connection));
     super(mysqlDialect, resilience ? resilientExecutor(executor, resilience) : executor, options);
   }
 }

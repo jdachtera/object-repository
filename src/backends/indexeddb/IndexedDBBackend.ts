@@ -1,13 +1,16 @@
-import { derivedFieldName, WORDS_RECORDED } from "../../repository/derived.ts";
+import { derivedFieldNames, WORDS_RECORDED } from "../../repository/derived.ts";
 import type {
   Backend,
   LeasingBackend,
   ChangeEvent,
   ChangeListener,
+  CheckingBackend,
   CountingBackend,
   IndexSpec,
   PersistResult,
   PersistedChange,
+  RewritingBackend,
+  Rewritten,
   SchemaAwareBackend,
   Unsubscribe, PendingQueue
 } from "../../core/Backend.ts";
@@ -18,11 +21,17 @@ import type { Expression } from "../../expressions/Expression.ts";
 import type { MigrationOp } from "../../migrations/types.ts";
 import type { ExpressionVisitor } from "../../expressions/visitor.ts";
 import { parse } from "../../expressions/parse.ts";
-import { scan } from "../util/scan.ts";
+import {
+  queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
+} from "../util/rewrites.ts";
+import { scan, uuidsNamed } from "../util/scan.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
-import type { InsertMode, PatchOp } from "../../core/Backend.ts";
+import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
+import { isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
+import { asStored, namesFields, ontoStored } from "../util/ontoStored.ts";
+import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
 
@@ -35,6 +44,9 @@ const CAPABILITIES: Capabilities = {
   changeFeed: true,
   insertOnly: true
 };
+
+/** Up to so many records are read one by one whatever the store holds (`byKey`). */
+const FEW_KEYS = 20;
 
 /** `DOMStringList` predates the iteration protocol and isn't spreadable under this package's lib set. */
 function nameList(list: DOMStringList): string[] {
@@ -78,7 +90,7 @@ export interface IndexedDBBackendOptions {
  * paging via the shared `scan()` helper. Object stores and indexes are provisioned from the
  * `registerModel` calls the RepositoryManager makes during `define`.
  */
-export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend {
+export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBackend, LeasingBackend, RewritingBackend, CheckingBackend {
   readonly capabilities = CAPABILITIES;
 
   private readonly name: string;
@@ -89,10 +101,13 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   private db: IDBDatabase | null = null;
   /** Indexes a migration dropped (`model\0name`): deleted at the next upgrade, never re-created. */
   private readonly droppedIndexes = new Set<string>();
+  /** Models a `dropIndex` ran on: their word-list indexes that no declared index asks for are deleted too. */
+  private readonly staleWords = new Set<string>();
   /**
    * Unique indexes an upgrade failed to build (`model\0name\0signature`) — most often because the data
    * already holds duplicates. Demanding them again would re-run the same failing upgrade on every
-   * operation, on every model; so the failure is reported once and they are no longer required.
+   * operation, on every model; so the failure is reported once and they are no longer required, until one is
+   * registered again with the duplicates gone (`retryUnique`).
    */
   private readonly unbuildable = new Set<string>();
   private openingPromise: Promise<IDBDatabase> | null = null;
@@ -120,7 +135,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return this.models.get(model);
   }
 
-  registerModel(model: string, indexes: IndexSpec[]): void {
+  registerModel(model: string, indexes: IndexSpec[]): void | Promise<void> {
     // Declaring an index again is asking for it back, after a migration dropped it.
     for (const index of indexes) this.droppedIndexes.delete(`${model}\0${index.name}`);
     const existing = this.models.get(model);
@@ -132,6 +147,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const byName = new Map(existing.map((index) => [index.name, index]));
     for (const index of indexes) byName.set(index.name, index);
     this.models.set(model, [...byName.values()]);
+    const failed = indexes.map((index) => builtIndex(model, index)).filter(({ key }) => this.unbuildable.has(key));
+    if (failed.length) return this.retryUnique(failed);
+  }
+
+  /** Have the unique indexes that failed to build built after all, those whose duplicates a migration has removed since. */
+  private async retryUnique(failed: BuiltIndex[]): Promise<void> {
+    const blamed = await this.duplicated(failed).catch(() => failed);
+    for (const index of failed) if (!blamed.includes(index)) this.unbuildable.delete(index.key);
   }
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
@@ -141,18 +164,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
 
     const tx = db.transaction(plan.model, "readonly");
     const store = tx.objectStore(plan.model);
-    if (!hint) {
-      const listed = await this.byWord(store, plan.where);
-      if (listed) {
-        await transactionDone(tx);
-        const result = scan(listed, plan);
-        return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
-      }
-    }
-    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
-    const candidates = await requestResult<JsonObject[]>(
-      hint ? source.getAll(hint.range) : store.getAll()
-    );
+    const narrowed = (await this.byKey(store, plan.where)) ?? (hint ? null : await this.byWord(store, plan.where));
+    const candidates = narrowed ?? (await this.inRange(store, hint));
     await transactionDone(tx);
 
     // Push-down only narrows; re-apply the full filter, then order + page.
@@ -160,22 +173,43 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return plan.project ? result.map((record) => pickFields(record, plan.project!)) : result;
   }
 
+  private inRange(store: IDBObjectStore, hint: IndexHint | null): Promise<JsonObject[]> {
+    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
+    return requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+  }
+
+  /**
+   * The records of the uuids a filter names, each read by its key, in the order `getAll()` has them in. `null` for any
+   * other filter, and for a list so long beside the store that reading that at once takes less.
+   */
+  private async byKey(store: IDBObjectStore, where: ExpressionNode): Promise<JsonObject[] | null> {
+    const named = uuidsNamed(where);
+    if (!named || (named.length > FEW_KEYS && named.length * 4 > (await requestResult<number>(store.count())))) return null;
+    const found = await Promise.all(named.sort().map((uuid) => requestResult<JsonObject | undefined>(store.get(uuid))));
+    return found.filter((record) => record !== undefined);
+  }
+
   /**
    * The records a `portable` text search has to look at (`QueryCollection.search`: no word list yet, or every
-   * word of the query in it), through the multi-entry index over the lists. An index holds no entry for a
-   * record without a list, so it answers only once every record has one, which counting tells: each list
-   * holds `WORDS_RECORDED`. `null` for any other filter, or before then.
+   * word of the query in one of its lists), through the multi-entry indexes over the lists. An index holds no
+   * entry for a record without a list, so they answer only once every record has all of them, which counting
+   * tells: each list holds `WORDS_RECORDED`. `null` for any other filter, or before then.
    */
   private async byWord(store: IDBObjectStore, where: ExpressionNode): Promise<JsonObject[] | null> {
     const search = wordSearch(where);
-    if (!search || !store.indexNames.contains(search.field) || !store.index(search.field).multiEntry) return null;
-    const index = store.index(search.field);
-    const [all, listed, ...counts] = await Promise.all(
-      [store.count(), index.count(this.keyRange.only(WORDS_RECORDED)), ...search.words.map((word) => index.count(this.keyRange.only(word)))].map((request) => requestResult<number>(request))
-    );
-    if (all !== listed) return null;
+    if (!search?.fields.every((field) => store.indexNames.contains(field) && store.index(field).multiEntry)) return null;
+    const lists = search.fields.map((field) => store.index(field));
+    const count = (list: IDBIndex, word: string) => requestResult<number>(list.count(this.keyRange.only(word)));
+    const total = async (word: string) => (await Promise.all(lists.map((list) => count(list, word)))).reduce((sum, n) => sum + n, 0);
+    const [all, listed, ...counts] = await Promise.all([
+      requestResult<number>(store.count()),
+      Promise.all(lists.map((list) => count(list, WORDS_RECORDED))),
+      ...search.words.map(total)
+    ] as [Promise<number>, Promise<number[]>, ...Array<Promise<number>>]);
+    if (listed.some((records) => records !== all)) return null;
     const rarest = search.words[counts.indexOf(Math.min(...counts))]!;
-    return requestResult<JsonObject[]>(index.getAll(this.keyRange.only(rarest)));
+    const holding = await Promise.all(lists.map((list) => requestResult<JsonObject[]>(list.getAll(this.keyRange.only(rarest)))));
+    return [...new Map(holding.flat().map((record) => [record.uuid, record])).values()];
   }
 
   async queryUuids(plan: QueryPlan, ctx: Context): Promise<Uuid[]> {
@@ -222,16 +256,27 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     this.saveQueue.push({ model, record, dirty, insert });
   }
 
-  remove(model: string, record: JsonObject, _ctx: Context): void {
+  remove(model: string, record: JsonObject, _ctx: Context, where?: ExpressionNode, unmet?: UnmetRemoval): void {
     this.registerModel(model, []);
-    this.removeQueue.push({ model, record });
+    this.removeQueue.push(where ? { model, record, where, unmet } : { model, record });
+  }
+
+  queueRewrite(model: string, uuid: Uuid, change: (stored: JsonObject) => Rewritten, _ctx: Context): void {
+    this.registerModel(model, []);
+    this.saveQueue.push(queuedRewrite(model, uuid, change));
+  }
+
+  queueCheck(model: string, uuid: Uuid, check: (stored: JsonObject | undefined) => void, _ctx: Context): void {
+    this.registerModel(model, []);
+    this.saveQueue.push(queuedCheck(model, uuid, check));
   }
 
   async persist(_ctx: Context): Promise<PersistResult> {
     let saved = this.saveQueue;
-    const removed = this.removeQueue;
+    let removed = this.removeQueue;
     this.saveQueue = [];
     this.removeQueue = [];
+    const isKept = isKeptFor(this);
 
     for (const change of saved) {
       if (typeof change.record.uuid !== "string" || change.record.uuid.length === 0) {
@@ -246,11 +291,30 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         const db = await this.ensureOpen(...models);
         const tx = db.transaction(models, "readwrite");
         writing = true;
+        const { checks, rewrites, saves } = splitQueue(saved);
+        saved = saves;
+        if (checks.length || rewrites.length) {
+          const rewritten = await this.applyRewrites(tx, checks, rewrites);
+          saved = [...rewritten.saved, ...saves];
+          removed = [...rewritten.removed, ...removed];
+        }
         // Insert-only writes, decided inside the write transaction (which IndexedDB serializes against every
-        // other writer of these stores): against the store and the batch's earlier inserts, before anything
+        // other writer of these stores): against the store and the batch's earlier writes, before anything
         // is written, so "fail" aborts the lot and "ignore" drops the write.
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
-        // Only a batch a unique index has to be checked for in JS awaits anything before its writes are issued.
+        // A record is put whole, but a save of some of its fields writes those alone: into the record as it is now.
+        const partial = saved.filter(namesFields);
+        if (partial.length) {
+          const read = ({ model, record }: PersistedChange) =>
+            requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+          const stored = await Promise.all(partial.map(read));
+          const before = new Map(partial.map((change, i) => [change, stored[i]]));
+          saved = ontoStored(saved, (change) => before.get(change));
+        }
+        // Judged inside the write transaction too, so what they are judged on is what is removed.
+        if (removed.some((change) => change.where)) removed = await this.metRemovals(tx, removed, saved);
+        // (Only a batch of whole records, without checks, conditions or a unique index to be checked in JS, awaits nothing
+        // before its writes are issued.)
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);
@@ -267,10 +331,16 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         // conflict, an invalid key; closing a connection never aborts a running transaction), and
         // requeued it would fail the same way every time, sinking every later persist with it.
         if (!writing) {
+          if (isKept) throw notBegun(error);
           this.saveQueue = [...saved, ...this.saveQueue];
           this.removeQueue = [...removed, ...this.removeQueue];
+          const batch = new Set([...saved, ...removed]);
+          throw keepingFlush(error, () => {
+            this.saveQueue = this.saveQueue.filter((change) => !batch.has(change));
+            this.removeQueue = this.removeQueue.filter((change) => !batch.has(change));
+          });
         }
-        if (writing && (error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
+        if ((error as { name?: unknown } | null)?.name === "ConstraintError") throw await this.blameUnique(saved, error);
         throw error;
       }
     }
@@ -280,7 +350,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         model: change.model,
         uuid: String(change.record.uuid),
         kind: "saved",
-        record: structuredClone(change.record)
+        record: asStored(structuredClone(change.record))
       });
     }
     for (const change of removed) {
@@ -330,14 +400,31 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     }
   }
 
+  /**
+   * The saves and removals a persist's rewrites come to, from the records as its own readwrite transaction reads
+   * them: IndexedDB lets no other writer of these stores in until it ends. Its checks are made on the same records first.
+   */
+  private async applyRewrites(tx: IDBTransaction, checks: QueuedCheck[], rewrites: QueuedRewrite[]): Promise<Resolved> {
+    const read = ({ model, record }: PersistedChange) =>
+      requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+    const [checked, stored] = await Promise.all([Promise.all(checks.map(read)), Promise.all(rewrites.map(read))]);
+    try {
+      checks.forEach(({ check }, i) => check(checked[i]));
+      return resolveRewrites(rewrites, stored);
+    } catch (error) {
+      tx.abort();
+      throw error;
+    }
+  }
+
   /** The batch's saves without the insert-only ones the store (or an earlier insert in it) already holds. */
   private async applyInsertModes(tx: IDBTransaction, queued: PersistedChange[]): Promise<PersistedChange[]> {
     const claimed = new Set<string>();
     const kept: PersistedChange[] = [];
     for (const change of queued) {
+      const uuid = String(change.record.uuid);
+      const key = `${change.model}\u0000${uuid}`;
       if (change.insert) {
-        const uuid = String(change.record.uuid);
-        const key = `${change.model}\u0000${uuid}`;
         const taken = claimed.has(key) || (await requestResult<number>(tx.objectStore(change.model).count(uuid))) > 0;
         if (taken) {
           if (change.insert === "fail") {
@@ -346,11 +433,23 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           }
           continue;
         }
-        claimed.add(key);
       }
+      claimed.add(key);
       kept.push(change);
     }
     return kept;
+  }
+
+  /** The batch's removals without the conditional ones whose record doesn't match (`Backend.remove`). */
+  private async metRemovals(tx: IDBTransaction, removed: PersistedChange[], saved: PersistedChange[]): Promise<PersistedChange[]> {
+    const stored = await Promise.all(removed.map((change) => (change.where ? requestResult<JsonObject | undefined>(tx.objectStore(change.model).get(String(change.record.uuid))) : undefined)));
+    const conditions = new RemovalConditions(saved);
+    try {
+      return removed.filter((change, i) => conditions.isMet(change, stored[i]));
+    } catch (error) {
+      tx.abort(); // nothing of the flush is stored
+      throw error;
+    }
   }
 
   /**
@@ -461,7 +560,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     if (op.kind !== "dropIndex") return null;
     this.models.set(op.model, (this.models.get(op.model) ?? []).filter((index) => index.name !== op.index));
     this.droppedIndexes.add(`${op.model}\0${op.index}`);
-    this.droppedIndexes.add(`${op.model}\0${derivedFieldName({ name: op.index, text: true, portable: true })}`);
+    this.staleWords.add(op.model); // the ones no index left asks for go with it
     await this.ensureOpen(op.model);
     return { rows: 0 };
   }
@@ -483,8 +582,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const hint = parse(where).compile(new IndexHintVisitor(this.indexedProperties(model), this.keyRange));
     const tx = db.transaction(model, "readwrite");
     const store = tx.objectStore(model);
-    const source: IDBObjectStore | IDBIndex = hint && hint.index ? store.index(hint.index) : store;
-    const candidates = await requestResult<JsonObject[]>(hint ? source.getAll(hint.range) : store.getAll());
+    const candidates = (await this.byKey(store, where)) ?? (await this.inRange(store, hint));
     const saved: PersistedChange[] = scan(candidates, plan).map((record) => {
       applyPatch(record, ops);
       return { model, record };
@@ -498,7 +596,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       throw error;
     }
     for (const change of saved) {
-      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: structuredClone(change.record) });
+      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: asStored(structuredClone(change.record)) });
     }
     return saved.length;
   }
@@ -559,9 +657,11 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       return Promise.resolve(this.db);
     }
     if (!this.openingPromise) {
-      this.openingPromise = this.reopen().finally(() => {
-        this.openingPromise = null;
-      });
+      this.openingPromise = this.reopen()
+        .catch((error: unknown) => Promise.reject(notBegun(error)))
+        .finally(() => {
+          this.openingPromise = null;
+        });
     }
     return this.openingPromise;
   }
@@ -584,8 +684,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
         // A definition changed under the same name (`unique` switched on) counts as missing, so the
         // index is rebuilt rather than left enforcing the old definition.
-        const signature = indexSignature(indexKeyPath(index), nativeUnique(index));
-        if (this.unbuildable.has(`${model}\0${index.name}\0${signature}`)) continue;
+        const { signature, key } = builtIndex(model, index);
+        if (this.unbuildable.has(key)) continue;
         if (present?.get(index.name) !== signature) return false;
       }
     }
@@ -683,7 +783,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       const request =
         version === undefined ? this.factory.open(this.name) : this.factory.open(this.name, version);
 
-      const attempted: Array<{ key: string; model: string; name: string; keyPath: string | string[] }> = [];
+      const attempted: BuiltIndex[] = [];
       request.onupgradeneeded = () => {
         const db = request.result;
         const tx = request.transaction;
@@ -691,17 +791,17 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           const created = !db.objectStoreNames.contains(model);
           const store = created ? db.createObjectStore(model, { keyPath: "uuid" }) : tx!.objectStore(model);
           for (const name of nameList(store.indexNames)) {
-            if (this.droppedIndexes.has(`${model}\0${name}`)) store.deleteIndex(name);
+            const unused = this.staleWords.has(model) && isWordList(name) && !wordIndexes(indexes).some((list) => list.name === name);
+            if (unused || this.droppedIndexes.has(`${model}\0${name}`)) store.deleteIndex(name);
           }
           for (const { name } of wordIndexes(indexes)) {
             if (!store.indexNames.contains(name)) store.createIndex(name, name, { multiEntry: true });
           }
           for (const index of indexes) {
             if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
-            const keyPath = indexKeyPath(index);
-            const signature = indexSignature(keyPath, nativeUnique(index));
-            const key = `${model}\0${index.name}\0${signature}`;
-            if (this.unbuildable.has(key)) continue; // failed before: leave whatever is there alone
+            const built = builtIndex(model, index);
+            const { keyPath, signature } = built;
+            if (this.unbuildable.has(built.key)) continue; // failed before: leave whatever is there alone
             if (store.indexNames.contains(index.name)) {
               const existing = store.index(index.name);
               if (indexSignature(existing.keyPath, existing.unique) === signature) continue;
@@ -709,7 +809,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
             }
             store.createIndex(index.name, keyPath, { unique: nativeUnique(index) });
             // A new store is empty, so its unique indexes can't be what failed.
-            if (nativeUnique(index) && !created) attempted.push({ key, model, name: index.name, keyPath });
+            if (nativeUnique(index) && !created) attempted.push(built);
           }
         }
       };
@@ -833,13 +933,11 @@ class IndexHintVisitor implements ExpressionVisitor<IndexHint | null> {
     return null;
   }
 
-  // For AND, any one indexable conjunct narrows the candidate set; the rest is refined in memory.
+  // For AND, any one indexable conjunct narrows the candidate set; the rest is refined in memory. One on the
+  // key narrows it most, wherever it stands (an access policy's read filter comes first).
   and(expressions: readonly Expression[]): IndexHint | null {
-    for (const expression of expressions) {
-      const hint = expression.compile(this);
-      if (hint) return hint;
-    }
-    return null;
+    const hints = expressions.map((expression) => expression.compile(this)).filter((hint) => hint !== null);
+    return hints.find((hint) => hint.index === null) ?? hints[0] ?? null;
   }
 }
 
@@ -913,9 +1011,13 @@ function exactRangeFor(comparator: Comparator, value: JsonValue, keyRange: typeo
   if (typeof value !== "number" && typeof value !== "string") return null;
   const [low, high] = typeClass(value);
   const open = comparator === ">" || comparator === "<";
-  return comparator === ">" || comparator === ">="
-    ? keyRange.bound(value, high, open, typeof value === "string")
-    : keyRange.bound(low, value, false, open);
+  try {
+    return comparator === ">" || comparator === ">="
+      ? keyRange.bound(value, high, open, typeof value === "string")
+      : keyRange.bound(low, value, false, open);
+  } catch {
+    return null; // no key is below "", nor above Infinity: an empty range, as in `boundRange`
+  }
 }
 
 /** `boundRange`, clamped as `exactRangeFor` is: both ends must be numbers, or both strings. */
@@ -981,15 +1083,35 @@ function nativeUnique(index: IndexSpec): boolean {
   return !!index.unique && uniqueScope(index) === undefined && !index.fields.some((field) => field.caseInsensitive);
 }
 
-/** The multi-entry indexes over the word lists of `portable` text indexes, each named as its field. */
-function wordIndexes(indexes: readonly IndexSpec[]): Array<{ name: string }> {
-  return indexes.flatMap((index) => (index.text && index.portable ? [{ name: derivedFieldName(index)! }] : []));
+/** A declared index as this database builds it. `key`: its name and definition, for `unbuildable`. */
+interface BuiltIndex {
+  model: string;
+  name: string;
+  keyPath: string | string[];
+  signature: string;
+  key: string;
 }
+
+function builtIndex(model: string, index: IndexSpec): BuiltIndex {
+  const keyPath = indexKeyPath(index);
+  const signature = indexSignature(keyPath, nativeUnique(index));
+  return { model, name: index.name, keyPath, signature, key: `${model}\0${index.name}\0${signature}` };
+}
+
+/** The multi-entry indexes over the word lists of `portable` text indexes, each named as its list. */
+function wordIndexes(indexes: readonly IndexSpec[]): Array<{ name: string }> {
+  return [...new Set(indexes.flatMap((index) => (index.text ? derivedFieldNames(index) : [])))].map((name) => ({ name }));
+}
+
+const isWordList = (name: string): boolean => name.startsWith("__words_");
 
 const WORD_SIGNATURE = "words";
 
-/** The word list and words an `or(isNull(list), contains(list, word)…)` among a filter's conjuncts asks for. */
-function wordSearch(node: ExpressionNode): { field: string; words: string[] } | null {
+/**
+ * The word lists and words that an `or(isNull(list)…, and(or(contains(list, word)…)…))` among a filter's
+ * conjuncts asks for: every word in one of the lists.
+ */
+function wordSearch(node: ExpressionNode): { fields: string[]; words: string[] } | null {
   if (node.type === "and") {
     for (const child of node.expressions) {
       const found = wordSearch(child);
@@ -997,15 +1119,19 @@ function wordSearch(node: ExpressionNode): { field: string; words: string[] } | 
     }
     return null;
   }
-  if (node.type !== "or" || node.expressions.length !== 2) return null;
-  const [missing, holds] = node.expressions as [ExpressionNode, ExpressionNode];
-  if (missing.type !== "isNull" || missing.negated) return null;
+  if (node.type !== "or" || node.expressions.length < 2) return null;
+  const missing = node.expressions.slice(0, -1);
+  const holds = node.expressions[node.expressions.length - 1]!;
+  const fields = missing.flatMap((child) => (child.type === "isNull" && !child.negated ? [child.property] : []));
+  if (fields.length !== missing.length || !fields.every(isWordList)) return null;
   const words: string[] = [];
   for (const child of holds.type === "and" ? holds.expressions : [holds]) {
-    if (child.type !== "contains" || child.property !== missing.property || typeof child.value !== "string") return null;
-    words.push(child.value);
+    const parts = child.type === "or" ? child.expressions : [child];
+    const word = parts[0]?.type === "contains" ? parts[0].value : undefined;
+    if (typeof word !== "string" || !parts.every((part) => part.type === "contains" && part.value === word && fields.includes(part.property))) return null;
+    words.push(word);
   }
-  return words.length ? { field: missing.property, words } : null;
+  return words.length ? { fields, words } : null;
 }
 
 /** What makes two index definitions the same index: the key path and uniqueness. */

@@ -108,6 +108,25 @@ describe("SyncBackend (backend level)", () => {
   });
 });
 
+describe("InMemorySyncTarget", () => {
+  it("takes a push without going through its log for each change", async () => {
+    const server = new InMemorySyncTarget();
+    let read = 0;
+    const change = (n: number, version: string) => {
+      const uuid = `n${n}`;
+      return { model: "Note", uuid, kind: "saved" as const, version, record: { uuid, version } };
+    };
+    await server.push([Object.defineProperty(change(0, "1"), "uuid", { get: () => (read++, "n0"), enumerable: true })], ctx);
+    read = 0;
+    await server.push(Array.from({ length: 50 }, (_, i) => change(i + 1, "1")), ctx);
+    expect(read).toBeLessThan(5);
+    // By the highest version it has of the record, whichever came last.
+    const field = (version: string) => ({ ...change(1, version), fieldVersions: { version } });
+    expect((await server.push([field("3"), field("2"), change(1, "3")], ctx)).conflicts.map((each) => each.version)).toEqual(["3"]);
+    expect((await server.latest("Note", "n1", ctx))?.version).toBe("3");
+  });
+});
+
 describe("SyncBackend (durable outbox)", () => {
   it("recovers and pushes pending changes from the local store after a restart", async () => {
     const server = new InMemorySyncTarget();

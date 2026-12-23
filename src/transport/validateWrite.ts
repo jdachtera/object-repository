@@ -1,9 +1,9 @@
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
-import { applyDerived, isDerivedName, type DerivedField } from "../repository/derived.ts";
+import { isDerivedName, type DerivedField } from "../repository/derived.ts";
 import type { AnyProperty } from "../properties/infer.ts";
 import type { PropertyMap } from "../properties/infer.ts";
-import { ValidationError } from "../properties/schema.ts";
+import { jsonNulIssue, nestedDeeper, ValidationError } from "../properties/schema.ts";
 
 /** Looks up a model's declared properties by name (a `RepositoryManager`'s repositories). */
 export type ModelLookup = (model: string) => PropertyMap | undefined;
@@ -23,8 +23,39 @@ function isUuid(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\u0000");
 }
 
+/**
+ * How deep a client may nest a value. A store or a transport that comes to one nested too deep for it fails, and
+ * so does every read that has it among its records, whoever asks.
+ */
+const MAX_LEVELS = 500;
+
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether a value holds a number past what a double holds (`1e999`), which JSON's own reader takes for infinity. No client of
+ * this library writes one: JSON has none, and the SQL stores would keep null for it. Where one is kept, a cursor can't say it,
+ * and the pages of everybody's list go wrong behind it.
+ */
+function isInfinite(value: unknown): boolean {
+  if (typeof value === "number") return !Number.isFinite(value);
+  return typeof value === "object" && value !== null && Object.values(value).some(isInfinite);
+}
+
+const INFINITE_MESSAGE = "a number has to be finite.";
+
+/** Whether a client may name a field its model doesn't declare `key`: not reserved, a path, an operator or a method. */
+export function isFieldName(key: string): boolean {
+  return !(
+    STORE_KEYS.has(key) ||
+    key.startsWith("_") ||
+    key.startsWith("$") ||
+    key.includes(".") ||
+    key.includes("\u0000") ||
+    key === "" ||
+    key in Object.prototype // `constructor`, `toString`, `hasOwnProperty`, …: it would shadow a method
+  );
 }
 
 /**
@@ -40,7 +71,8 @@ function isPlainObject(value: unknown): value is JsonObject {
  * - a computed field is refused (it is never stored);
  * - a field the model doesn't declare is kept, as a local save keeps it (two builds can share a store),
  *   unless it names a store's internals or can't be a plain field name (`.`, a leading `$` or `_`, NUL,
- *   or a name `Object.prototype` defines, such as `constructor` or `toString`).
+ *   or a name `Object.prototype` defines, such as `constructor` or `toString`), or holds NUL or a number that isn't
+ *   finite, which a declared one can't either.
  */
 export function validateWireRecord(
   lookup: ModelLookup,
@@ -50,11 +82,18 @@ export function validateWireRecord(
   /** Fields hidden from the writer: neither required nor defaulted when absent (the store keeps them). */
   hidden?: ReadonlySet<string>,
   /** What the server's `portable` indexes keep: computed here, whatever the client sent. */
-  derived?: readonly DerivedField[]
+  derived?: readonly DerivedField[],
+  /**
+   * The fields that are the client's doing, where that isn't the whole record (a patch): the others are as they were stored,
+   * by whoever and before whichever change of the model, and aren't in the result.
+   */
+  only?: ReadonlySet<string>
 ): JsonObject {
   const properties = lookup(model);
   if (!properties) refuse(model, path, "this model is not defined on the server.");
   if (!isPlainObject(record)) refuse(model, path, "a record must be an object.");
+  const given = Object.entries(record).filter(([key]) => !only || key === "uuid" || only.has(key));
+  if (!path.length && given.some(([, value]) => nestedDeeper(value, MAX_LEVELS))) refuse(model, path, `a value can't be nested deeper than ${MAX_LEVELS} levels.`);
   const out: JsonObject = {};
   // Fields the model doesn't declare: kept apart and turned into an object with `Object.fromEntries`,
   // which defines each key as an own property, so no client-chosen name ever runs a prototype setter.
@@ -65,7 +104,7 @@ export function validateWireRecord(
     if (property.kind === "scalar" && property.mirrors) legacyOf.set(property.mirrors, name);
   }
   const holds = (name: string) => record[name] !== undefined && record[name] !== null;
-  for (const [key, value] of Object.entries(record)) {
+  for (const [key, value] of given) {
     if (key === "uuid") {
       if (value === null || value === "") continue; // a fresh insert: the store assigns one
       if (!isUuid(value)) refuse(model, [...path, key], "a uuid must be a non-empty string without NUL.");
@@ -75,20 +114,15 @@ export function validateWireRecord(
     if (Object.prototype.hasOwnProperty.call(properties, key)) continue; // declared: checked below
     // What a portable index keeps: the client's own copy is never taken.
     if (isDerivedName(key)) continue;
-    if (
-      STORE_KEYS.has(key) ||
-      key.startsWith("_") ||
-      key.startsWith("$") ||
-      key.includes(".") ||
-      key.includes("\u0000") ||
-      key === "" ||
-      key in Object.prototype // `constructor`, `toString`, `hasOwnProperty`, …: it would shadow a method
-    ) {
+    if (!isFieldName(key)) {
       refuse(model, [...path, key], "this field name is reserved or can't be written.");
     }
+    const issue = jsonNulIssue(value) ?? (isInfinite(value) ? INFINITE_MESSAGE : null); // as in a declared field
+    if (issue) refuse(model, [...path, key], issue);
     undeclared.push([key, value as JsonValue]);
   }
   for (const [name, property] of Object.entries(properties) as [string, AnyProperty][]) {
+    if (only && !only.has(name)) continue;
     const at = [...path, name];
     const present = Object.prototype.hasOwnProperty.call(record, name);
     const value = present ? (record[name] as JsonValue) : undefined;
@@ -133,19 +167,25 @@ export function validateWireRecord(
     }
   }
   const checked: JsonObject = { ...Object.fromEntries(undeclared), ...out };
-  for (const field of derived ?? []) if (!hidden?.has(field.name)) applyDerived(checked, field);
+  for (const field of derived ?? []) {
+    if (hidden?.has(field.name)) continue;
+    const value = field.compute(only ? { ...record, ...checked } : checked);
+    if (value !== null) checked[field.name] = value;
+  }
   return checked;
 }
 
 /** Decode, validate and re-encode one stored scalar; any failure is the client's input, refused. */
 function canonical(model: string, path: (string | number)[], property: Extract<AnyProperty, { kind: "scalar" }>, stored: JsonValue): JsonValue {
+  let encoded: JsonValue | undefined;
   try {
-    const encoded = property.encode(property.validate(property.decode(stored as never)) as never) as JsonValue;
-    return encoded === undefined ? refuse(model, path, "invalid value.") : encoded;
+    encoded = property.encode(property.validate(property.decode(stored as never)) as never) as JsonValue;
   } catch (error) {
     if (error instanceof ValidationError) {
       throw new ValidationError(error.issues.map((issue) => ({ ...issue, message: `${model}.${path.join(".")}: ${issue.message}`, path })));
     }
     return refuse(model, path, "invalid value.");
   }
+  if (encoded === undefined) return refuse(model, path, "invalid value.");
+  return isInfinite(encoded) ? refuse(model, path, INFINITE_MESSAGE) : encoded;
 }

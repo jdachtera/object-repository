@@ -31,6 +31,28 @@ function setup() {
 }
 
 describe("incremental result-cache invalidation", () => {
+  it("keeps the results asked for last, not one for everything anybody ever searched for", async () => {
+    const { backend, tasks } = setup();
+    await tasks.save(tasks.createInstance({ status: "open", n: 1 })).persist();
+    const cache = (tasks as unknown as { cache: { resultCount: number } }).cache;
+    const find = (status: string) => tasks.all().filter(eq("status", status)).list();
+    for (let i = 0; i < 1_500; i++) {
+      await find(`searched for ${i}`);
+      if (i % 500 === 0) await find("open"); // asked for all the time
+    }
+    expect(cache.resultCount).toBeLessThanOrEqual(1_000);
+    const before = backend.reads;
+    expect(await find("open")).toHaveLength(1);
+    await find("searched for 1499");
+    expect(backend.reads).toBe(before); // still kept
+    await find("searched for 0");
+    expect(backend.reads).toBe(before + 1);
+    // Nor a megabyte of text for each.
+    const kept = cache.resultCount;
+    await find("x".repeat(1_000_000));
+    expect(cache.resultCount).toBe(kept);
+  });
+
   it("keeps a cached result the write can't affect, and drops the ones it can", async () => {
     const { backend, tasks } = setup();
     await tasks.save(tasks.createInstance({ status: "open", n: 1 })).persist();

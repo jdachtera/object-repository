@@ -46,13 +46,19 @@ await orm.transaction(async () => {
 });
 ```
 
-`orm.transaction()` is a database transaction on Postgres, MySQL and a Mongo replica set, and one
-flush of its own unit of work elsewhere; concurrent requests' writes never join it. On Postgres and
-MySQL the callback can read its own uncommitted writes through `tx.repository("User")`. `create`,
-`patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine: natively in a database
-transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
-writes, and all of them commit or roll back together (a concurrent writer outside the transaction can
-still change a record between the read and the commit; use a unique key to catch a racing insert).
+`orm.transaction()` is a database transaction on Postgres and MySQL, and elsewhere one flush of its own unit
+of work, all or nothing (on a Mongo replica set, a multi-document transaction made at the end); concurrent
+requests' writes never join it. On Postgres and MySQL the callback can read its own uncommitted writes through
+`tx.repository("User")`. `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine:
+natively in a database transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
+writes, and all of them commit or roll back together. **Elsewhere than on Postgres and MySQL, a concurrent writer
+can still change a record between the read and the commit**, a second request of the same process too: two transactions
+that each `inc` one counter may count once, and a guard (`patchWhere(gte("credits", 10), { credits: inc(-10) })`) may let
+both through. A `patch()` or `patchWhere()` by itself counts both, and lets one through. Use a unique key to catch a
+racing insert.
+An `orm.transaction()` inside another is a transaction of its own: it commits even if the outer one rolls back, and with
+a connection pool it waits for rows the outer one has written, which never ends if the outer one waits for it. (On a
+single Postgres or MySQL connection it is a savepoint of the outer one.)
 
 The instance type is inferred from the property map, so `createInstance`, filters and results are
 type-checked without codegen. `type User = Model<typeof users>` names it.
@@ -95,9 +101,13 @@ orm.define({
 });
 ```
 
+A default that is an array or a plain object is copied for each record; one that holds a class instance edited in
+place (a `Set`, say) should be a function. A property's `unique: true` holds for every record: an index over the same
+field for some of them (`where`), or a TTL index, takes another name.
+
 Values follow the same rules on every engine: `integer()` holds a safe integer, text can't contain
 U+0000, and computed writes are validated like literals. `define()` refuses reserved names (`uuid`,
-`_id`, `_extra`, …) and names containing `.` or starting with `$`.
+`_id`, `_extra`, …), names starting with `__` or `$`, and names containing `.`.
 
 Also available: `softDelete: true` (a `deletedAt` marker that queries skip; `includeDeleted()`,
 `get(uuid, { includeDeleted: true })`, a relation's `includeDeleted: true`, `restore()`), `computed()` fields, and `defineFactory` / `sequence` for seed data.
@@ -134,7 +144,9 @@ await users.all().join(orders.all(), { uuid: "buyer" }, { left: true });       /
 await comments.all().filter(eq("uuid", rootId)).recurse({ uuid: "parent" });   // a thread, with depths
 await posts.all().search('creme -"no bread"', { fields: { title: 3, body: 1 }, limit: 20 }); // folded, ranked
 await posts.all().search("running", { fields: ["title", "body"], index: "posts_text" });    // tsvector / $text
-await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 });  // [{ record, score }]
+await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 });  // see below
+mergeRanked([await chunks.all().search(question, { fields: ["content"], index: "content_text", match: "any" }),
+  await chunks.all().nearest("embedding", queryVector)], { limit: 10 });                     // text and vectors, by rank
 
 // server-side writes
 await orders.patch(id, { total: mul(field("price"), field("qty")) });          // computed
@@ -145,11 +157,15 @@ await sessions.removeWhere(lt("expiresAt", Date.now()));
 await users.patchWhere(eq("active", false), { archived: true });               // returns the count changed
 ```
 
+An op comes from its builder: an object that only has the shape of one, as a request's JSON may (`{ kind: "inc", by: 1000 }`),
+is refused, and `set(value)` stores any value as it is.
+
 `patch(…, { returning: true })` resolves the record's scalar fields just before and just after *this*
 write (detached snapshots), so of two concurrent `inc(1)`s each gets its own value. `orm.sequence(name,
 { start, step })` builds on it: `next()` and `reserve(n)` never hand out a number twice, across processes.
 Like a database sequence it is not transactional — a number taken in a transaction that rolls back is not
-given back.
+given back. `removeWhere` removes only what still matches when it is removed: a session another request has just
+extended stays, and isn't counted.
 
 Filters, sorts, paging, counts and aggregates compile to native SQL or Mongo queries where the
 backend supports them, and run in memory otherwise, with the same results. Group keys come back as
@@ -158,11 +174,13 @@ same way. For what the builder can't express, `orm.raw()` runs `{ sql, params }`
 `{ collection, pipeline }` (Mongo) through the ORM's own connection. The full surface is in
 [docs/QUERY_SURFACE.md](docs/QUERY_SURFACE.md).
 
-A conditional `patch(id, spec, { where })` is atomic on every built-in store with a native
-`patchMany` (one statement on SQLite and Mongo, locked rows on Postgres/MySQL, one transaction on
-IndexedDB and in memory) when each computed op's result is provably valid for its field's type.
-Other computed writes are read, checked and written back, which is correct but not atomic against
-another writer.
+A `patch`, with or without `{ where }`, is atomic on every built-in store: one statement on SQLite and
+Mongo, locked rows on Postgres and MySQL, one transaction on IndexedDB and in memory. What the store can't
+compute itself is computed here, on the record as it stands in the write. A client of a server, or one behind a
+`PolicyBackend`, writes it only while the record is still as it was read, else tries again; there, and on D1, a
+`patchWhere` that fails part-way leaves the records before patched, and the error says how many (`patched`).
+Through a backend without `patchMany`, such as a `SyncBackend` or a `HooksBackend`, a patch is a read
+and a save.
 
 ### Typed `where`
 
@@ -175,6 +193,10 @@ users.all().where({ $or: [{ name: "bo" }, { age: { $gt: 35 } }] });
 users.all().where({ age: "old" });        // compile error: age is a number
 await users.patch(id, { age: "old" });    // compile error: patches are typed too
 ```
+
+The object is a program: a value taken from a request unchecked may be an operator (`{ "$ne": "" }`). Check that it is a
+string, or use `filter(eq(…))`; [docs/deployment.md](docs/deployment.md#route-handlers-of-your-own) has the rest of what a
+route handler has to see to.
 
 ### Live queries
 
@@ -190,6 +212,26 @@ const stop = live.subscribe(() => render(live.getSnapshot())); // { data, error,
 
 The shape fits React's `useSyncExternalStore` and Solid's `from`; [docs/reactive.md](docs/reactive.md)
 has `useQuery` / `createQuery` hooks to copy. `collection.subscribe(rows => …)` is the short form.
+
+### Vector search
+
+`nearest()` finds the records whose embedding is closest to a query vector, under the collection's filter and
+read rules, on every engine. The application computes the embeddings.
+
+```ts
+import { eq, text, vector } from "object-repository";
+
+const chunks = orm.define({
+  name: "Chunk",
+  properties: { doc: text(), content: text(), embedding: vector({ dimensions: 1536 }) },
+  indexes: [{ fields: ["embedding"], vector: { metric: "cosine", portable: "compact" } }]
+});
+const hits = await chunks.all().filter(eq("doc", id)).nearest("embedding", queryVector, { limit: 10 }); // [{ record, score }]
+```
+
+Postgres with pgvector searches in the database, through an HNSW index. Elsewhere the library compares the
+matching records itself, up to a limit it enforces, and with `portable: "compact"` through a small copy of each
+vector. See [docs/VECTOR_SEARCH.md](docs/VECTOR_SEARCH.md).
 
 ## Relations
 
@@ -231,8 +273,13 @@ tags:    relationToMany<Tag>({ model: "Tag", onDelete: "setNull" }),   // drop t
 
 It is resolved when the removal is persisted (`remove()` + `persist()`, `removeWhere()`, or a
 transaction's commit) and written in the same batch, so it is atomic wherever the persist is. A
-`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. Only a hard removal
+`restrict` refusal throws `ReferenceRestrictError` and writes nothing of that persist. A record that another writer, or
+the same persist, has moved to another parent isn't cascaded to. Only a hard removal
 triggers it: soft-deleting keeps the references, since the record can be restored.
+
+A repository applies it over the records it can read, and a remote client is one: its server doesn't check what the
+client removes against its own `onDelete`. Where that has to hold, see
+[Authorization](docs/deployment.md#authorization).
 
 ## Backends, decorators, transports
 
@@ -261,13 +308,15 @@ new RepositoryManager({ backend: new PostgresBackend(pool, { timeoutMs: 5000, re
 // row- and field-level access control around any backend
 const secured = new PolicyBackend(new InMemoryBackend(), {
   read:  (model, ctx) => eq("owner", ctx.identity!.id),
-  write: (model, record, ctx) => record.owner === ctx.identity?.id,
+  write: (model, record, ctx) => ctx.identity !== null && record.owner === ctx.identity.id,
   hide:  (model, ctx) => (model === "User" && !isAdmin(ctx) ? ["email", "passwordHash"] : null)
 });
 
-// server: define the same models, then serve the store
+// server: define the same models, then serve the store. `context` says who a request is from, and throws
+// for one it can't tell (401); without it every request runs without an identity
 const serverOrm = new RepositoryManager({ backend: secured });
-createServer(createRequestListener(new BackendAdapter({ backend: secured, models: serverOrm })));
+const adapter = new BackendAdapter({ backend: secured, models: serverOrm });
+createServer(createRequestListener(adapter, { context: async (req) => ({ identity: await userOf(req.headers.authorization) }) }));
 
 // client: the same ORM over HTTP
 const transport = new HttpTransport("http://localhost:3000", {
@@ -286,11 +335,13 @@ ObjectId-keyed collections with `objectIdIdentity`. `observe()` from `object-rep
 wraps any backend to time each operation (`onOperation`, `onSlowQuery`) without losing push-down.
 
 `BackendAdapter` validates every write a client sends against the server's models, exposes only
-those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) so
-clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
-server runs atomically, checked against its models and policy. Authorization lives in `PolicyBackend`;
-authentication sets the `ctx` the transport passes in. Errors keep their class across the wire: every library error extends
-`ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
+those models (`expose` narrows further), and refuses results over `maxRows` (default 10,000) or
+`maxResultBytes` (64 MiB) so clients page. After `remote.handshake(…)`, a `patch`, `patchWhere` or `upsert` is one request that the
+server runs atomically, checked against its models and policy, and a `nearest()` or an indexed `search()`
+one that it answers with the hits. Authorization lives in `PolicyBackend`:
+`read` is part of every query, and `write` judges a save by the record sent and the stored one it
+replaces, a removal by the stored one. Authentication sets the `ctx` the transport passes in. Errors keep
+their class across the wire: every library error extends `ObjectRepositoryError` with a stable `code`, and `RemoteBackend` rebuilds it, so
 `e instanceof UniqueConstraintError` works locally and remotely. To put a server on the network, read
 [docs/deployment.md](docs/deployment.md). Sync is covered in [docs/sync.md](docs/sync.md), and running
 the WebSocket server in a Cloudflare Durable Object in
@@ -303,11 +354,13 @@ const { inserted } = await counters.create({ uuid: "c1", n: 0 }, { onConflict: "
 counters.queueCreate({ uuid: "c2" });  // batched with other writes until persist()
 ```
 
+`create` stores its record by itself: another call's writes neither fail with it nor fail it.
 `create` / `queueCreate` never overwrite an existing uuid: `onConflict: "fail"` (default) throws,
 `"ignore"` resolves `{ inserted: false }`, on every engine (`capabilities.insertOnly`; a
 `MultiWriteBackend` fan-out has no single answer and refuses them). A unique index's violation is a `UniqueConstraintError` on every engine too —
 `model` and `fields` name the index (`["uuid"]` for the primary key), the driver's error is its `cause` —
-exported from the core entry.
+exported from the core entry. Over a `SyncBackend`, the first of two creates of one uuid stands on every
+device, and any edit beats both.
 
 SQLite and D1 store a column per scalar field, as Postgres and MySQL do ([docs/sqlite.md](docs/sqlite.md)).
 `new SQLiteBackend(db, { ensureSchema: false })` issues no `CREATE TABLE`/`CREATE INDEX`, for when your
@@ -318,8 +371,9 @@ prints.
 
 ### Moving data between stores
 
-`copyBackend(source, target, { models, batchSize })` from `object-repository/decorators` copies
-records between any two stores in batches. For a cutover, back-fill with it, then run on
+`copyBackend(source, target, { models, batchSize, transform })` from `object-repository/decorators`
+copies records between any two stores in batches, and computes what the target's `portable` indexes keep
+from the records as `transform` leaves them. For a cutover, back-fill with it, then run on
 `multiWriteBackend({ primary, secondaries })`, which reads from the primary and writes to all of them,
 until the new store can become the primary. It is not a two-phase commit: a secondary failure rejects
 after the primary has committed (re-run `copyBackend` to reconcile) unless you pass `onSecondaryError`.
@@ -336,8 +390,8 @@ Results are meant to match across engines. The exceptions that can affect applic
 
 ## Migrations
 
-> **Experimental.** Back up first and read the `plan()`; see
-> [Running a migration safely](docs/MIGRATIONS.md#running-a-migration-safely).
+Back up first and read the `plan()`; see
+[Running a migration safely](docs/MIGRATIONS.md#running-a-migration-safely).
 
 Migrations run on every backend: a rename is `ALTER TABLE … RENAME COLUMN` on Postgres and a record
 rewrite on Mongo, IndexedDB or in memory. Each runs once and is journalled in the store;
@@ -381,7 +435,9 @@ const receiptId = await rpc.checkout({ cartId });
 ```
 
 A handler refuses with `throw new CommandError("CONFLICT", "changed meanwhile", { conflicts })`: the
-client's call rejects with a `CommandError` of that `code`, and `details` arrive with it.
+client's call rejects with a `CommandError` of that `code`, and `details` arrive with it. A handler that writes does so
+best with a manager of its own, for its caller: `new RepositoryManager({ backend: secured, context: ctx })`. Then what it
+saves before it refuses isn't stored ([docs/deployment.md](docs/deployment.md#authorization)).
 
 The change events from a command's writes come back with its reply, so live queries and caches on the
 client update as they would for a local write.
@@ -399,6 +455,14 @@ const people = mongoCollection(repo);
 await people.find({ age: { $gte: 30 }, $or: [{ city: "eu" }, { vip: true }] }).sort({ age: -1 }).limit(20).toArray();
 await people.updateOne({ email }, { $setOnInsert: { email }, $set: { name } }, { upsert: true });
 ```
+
+A filter or an update from a request is code, as it is to Mongo: `{ email: req.body.email }` matches any record if that is
+`{ "$ne": "" }`. Check the types of what goes into one.
+
+As in Mongo, `updateOne`, `findOneAndUpdate`, `deleteOne` and the `…Many` write a document only while it still matches, so
+of several workers that claim jobs with one filter each gets a job of its own. `replaceOne` finds and then saves.
+An insert of a document whose `uuid` is stored is refused, with a `UniqueConstraintError` (`code: "UNIQUE_CONSTRAINT"`) rather
+than the driver's 11000; `insertMany` keeps those before it, as Mongo's ordered one does.
 
 ## Packaging
 
@@ -424,7 +488,7 @@ ESM with `"sideEffects": false`. The core entry contains no driver code, and no 
 ## Status
 
 Version 3. The six backends, transports, policy and sync layers are implemented and tested with
-the same scenarios on every engine. Migrations are experimental. Open work is listed in
+the same scenarios on every engine, and so are migrations. Open work is listed in
 [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md) and [docs/REAL_WORLD_GAPS.md](docs/REAL_WORLD_GAPS.md);
 [docs/UPGRADING.md](docs/UPGRADING.md) lists what an application on 2.x changes, and
 [docs/STABILITY.md](docs/STABILITY.md) what later 3.x releases may change. See also [docs/CLOUD_DATABASES.md](docs/CLOUD_DATABASES.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
@@ -450,5 +514,7 @@ pnpm demo:web:verify    # check the web demos in headless Chromium
 ```
 
 `pnpm install` sets up the git hooks in `.githooks/`: a commit runs both type-checks; a push also runs
-the test suite with the coverage gate. The tests that need Postgres, MySQL or Mongo run when
+the test suite with the coverage gate. A clone from before 3.0.0-rc.10 needs one `pnpm install` more: until
+then, checking out somebody else's branch runs whatever hooks that branch brings. Installing or committing
+on a branch runs its code in any case, so read it first. The tests that need Postgres, MySQL or Mongo run when
 `PG_URL` / `MYSQL_URL` / `MONGO_URL` point at a server and skip otherwise. The demos are described in [examples/README.md](examples/README.md).

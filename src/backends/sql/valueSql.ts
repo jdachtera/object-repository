@@ -11,6 +11,7 @@
  */
 import type { JsonValue } from "../../core/types.ts";
 import type { ArithOp, Comparator, ValueNode } from "../../core/QueryPlan.ts";
+import type { SqlDialect } from "./dialect.ts";
 
 /** Stored-type tags whose values are always numbers (a `date` is stored as epoch milliseconds). */
 const NUMERIC_TYPES: ReadonlySet<string> = new Set(["integer", "float", "date"]);
@@ -53,66 +54,144 @@ export function numericOperand(node: ValueNode, fieldType: (path: string) => str
   }
 }
 
+/** What a value expression is on every row where it isn't null: `mixed` where that depends on the row. */
+export type ValueKind = "number" | "text" | "boolean" | "null" | "mixed";
+
+/**
+ * The kind of value `node` has, as far as the stored types of the fields it reads show; `undefined` where they
+ * don't (a field with no declared type, a type of a dialect's own). A typed column holds one kind, and an
+ * operator over operands of another is either refused by the engine (Postgres: `COALESCE(count, 'none')`) or
+ * reads them as it sees fit (MySQL: `'12' = 12`), where the reference takes each value for what it is.
+ */
+export function valueKind(node: ValueNode, fieldType: (path: string) => string | undefined): ValueKind | undefined {
+  const common = (nodes: readonly ValueNode[]): ValueKind | undefined => {
+    const kinds = new Set(nodes.map((n) => valueKind(n, fieldType)));
+    kinds.delete("null");
+    if (kinds.size > 1) return kinds.has(undefined) ? undefined : "mixed";
+    return kinds.size ? [...kinds][0] : "null";
+  };
+  switch (node.type) {
+    case "field": {
+      const type = node.path === "uuid" ? "text" : fieldType(node.path);
+      if (type === "text" || type === "json") return "text"; // a json() column holds the text the reference reads
+      return type === "boolean" ? "boolean" : NUMERIC_TYPES.has(type ?? "") ? "number" : undefined;
+    }
+    case "lit":
+      if (node.value === null) return "null";
+      return typeof node.value === "number" ? "number" : typeof node.value === "string" ? "text" : typeof node.value === "boolean" ? "boolean" : undefined;
+    case "arith":
+    case "neg":
+    case "datepart":
+      return "number";
+    case "concat":
+    case "datestring":
+      return "text";
+    case "fn":
+      return node.fn === "toNumber" || node.fn === "toInt" || node.fn === "length" ? "number" : "text";
+    case "vcompare":
+    case "vand":
+    case "vor":
+    case "vnot":
+      return "boolean";
+    case "coalesce":
+      return common(node.operands);
+    case "cond":
+      return common([node.then, node.otherwise]);
+    case "switch":
+      return common([...node.branches.map((branch) => branch.then), node.otherwise]);
+    default:
+      return undefined;
+  }
+}
+
 export interface SqlFragment {
   sql: string;
   params: JsonValue[];
 }
 
-const zero = (part: SqlFragment): string => `COALESCE(${part.sql}, 0)`;
-
-/** Truncate-toward-zero for the mod formula. SQLite's default (`CAST … AS INTEGER`) truncates; the SQL
- *  engines pass their own (a corrected CAST / `truncate(x,0)`) because CAST *rounds* there. */
-const defaultTruncate = (sql: string): string => `CAST(${sql} AS INTEGER)`;
-
 /** Stands for the operand while a dialect's truncation is rendered; never valid SQL, so never a clash. */
 const OPERAND = "\u0000operand\u0000";
 
-/**
- * `truncate(q)`, with q's params bound once for every place the truncation names it: Postgres's builds
- * on CAST and comparisons and repeats its argument (see `SqlDialect.truncate`).
- */
+/** `sql`, rendered around `OPERAND`, with `operand` in its place: its params bound once for each time it is there. */
+function withOperand(sql: string, operand: SqlFragment): SqlFragment {
+  const pieces = sql.split(OPERAND);
+  return { sql: pieces.join(operand.sql), params: pieces.slice(1).flatMap(() => operand.params) };
+}
+
+/** `truncate(q)`, with q's params bound once for every place the truncation names it (see `SqlDialect.truncate`). */
 export function truncated(q: SqlFragment, truncate: (sql: string) => string): SqlFragment {
-  const pieces = truncate(OPERAND).split(OPERAND);
-  return { sql: pieces.join(q.sql), params: pieces.slice(1).flatMap(() => q.params) };
+  return withOperand(truncate(OPERAND), q);
+}
+
+/**
+ * What `call`, a dialect's rendering of a function, makes of `operand`: with the operand's params once for every
+ * place it is named in, and the function's own (`replaceAll`'s texts) where its placeholders are. `call` is given
+ * a stand-in, for an operand that is a bare `?` can't be told from those. `null` where the dialect has no such
+ * function, or its placeholders and params don't pair up.
+ */
+export function applied(operand: SqlFragment, call: (sql: string) => SqlFragment | string | null | undefined): SqlFragment | null {
+  const rendered = call(OPERAND);
+  if (!rendered) return null;
+  const { sql, params } = typeof rendered === "string" ? { sql: rendered, params: [] } : rendered;
+  const pieces = sql.split(OPERAND);
+  const bound: JsonValue[] = [];
+  let own = 0;
+  pieces.forEach((piece, i) => {
+    if (i > 0) bound.push(...operand.params);
+    const holes = piece.split("?").length - 1;
+    bound.push(...params.slice(own, own + holes));
+    own += holes;
+  });
+  return own === params.length ? { sql: pieces.join(operand.sql), params: bound } : null;
+}
+
+/** SQL around compiled operands, each with its params where it stands. */
+function sqlOf(texts: TemplateStringsArray, ...parts: SqlFragment[]): SqlFragment {
+  return { sql: parts.reduce((sql, part, i) => sql + part.sql + texts[i + 1]!, texts[0]!), params: parts.flatMap((part) => part.params) };
+}
+
+/** What the arithmetic of a SQL dialect goes by. */
+export type Arithmetic = Pick<SqlDialect, "name" | "truncate" | "bitwise">;
+
+/**
+ * An operand as the double the reference computes with. Postgres and MySQL compute whole numbers in 64 bits, and
+ * fail the statement over a product past them: one record with a large number would fail everybody's query. SQLite
+ * goes on in doubles by itself.
+ */
+export function double(part: SqlFragment, d: Pick<SqlDialect, "name">): SqlFragment {
+  return d.name === "postgres" ? sqlOf`${part}::double precision` : d.name === "mysql" ? sqlOf`(${part} * 1e0)` : part;
 }
 
 /**
  * Arithmetic over already-compiled operands. Each operand is `COALESCE`d to 0 because the in-memory
  * reference coerces a null/missing operand to 0 (`num()`) — a bare `a + b` would NULL-propagate. The
  * reference is JS arithmetic, so:
- *  - `/` is **float** division (`b === 0 ? 0 : a / b`); a bare `a / b` truncates on Postgres and SQLite
- *    for integer operands, so force float with `* 1.0`
- *    (`* 1e0` on MySQL, where `1.0` is a DECIMAL that keeps only four more digits than its operands: 1/3 is 0.3333).
- *  - `%` is the JS remainder (`b === 0 ? 0 : a % b`), truncated toward zero — `a - b * trunc(a / b)`.
- *    A bare `%` errors on Postgres for floats and truncates to integer on SQLite; this formula matches
- *    the reference on every engine. `truncate` is dialect-supplied (see `defaultTruncate`), and may
- *    name its argument more than once (see `truncated`).
- * Both are wrapped in a `CASE` that returns 0 for a zero divisor. Division/modulo are binary here.
+ *  - it is in doubles: the first operand is one (`double`), and so is what is computed with it.
+ *  - `/` is **float** division (`b === 0 ? 0 : a / b`); a bare `a / b` truncates on SQLite for integer operands.
+ *  - `%` is the JS remainder (`b === 0 ? 0 : a % b`), truncated toward zero. Of two `whole` numbers it is the
+ *    engine's own `%`, which is exact. Otherwise it is `a - b * trunc(a / b)`: a bare `%` errors on Postgres for
+ *    floats and truncates to integer on SQLite. (MySQL's is the remainder of doubles, too; pg-mem has none.)
+ *    `truncate` is dialect-supplied, and may name its argument more than once (see `truncated`).
+ * Both are wrapped in a `CASE` that returns 0 for a zero divisor. Division/modulo are binary here. An operand named
+ * twice is there twice with all it is computed from: see `compileValue` for what keeps that in bounds.
  */
-export function arithFragment(
-  op: ArithOp,
-  parts: SqlFragment[],
-  truncate: (sql: string) => string = defaultTruncate,
-  one = "1.0"
-): SqlFragment {
-  if ((op === "/" || op === "%") && parts.length === 2) {
-    const [a, b] = parts as [SqlFragment, SqlFragment];
-    const A = zero(a);
-    const B = zero(b);
-    if (op === "/") {
-      return {
-        sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} * ${one} / ${B}) END)`,
-        params: [...b.params, ...a.params, ...b.params] // WHEN(b), then a, b in the ELSE
-      };
-    }
-    const t = truncated({ sql: `${A} * ${one} / ${B}`, params: [...a.params, ...b.params] }, truncate);
-    return {
-      sql: `(CASE WHEN ${B} = 0 THEN 0 ELSE (${A} - ${B} * ${t.sql}) END)`,
-      params: [...b.params, ...a.params, ...b.params, ...t.params] // WHEN(b), a, b, then the truncation's
-    };
+export function arithFragment(op: ArithOp, parts: SqlFragment[], d: Arithmetic, whole = false): SqlFragment {
+  // Written into the statement as it is, from a plan that may come from a client: only a known one.
+  if (!ARITH_OPS.has(op)) throw new Error(`Unknown arithmetic operator ${JSON.stringify(op)}.`);
+  const [a, ...rest] = parts.map((part) => sqlOf`COALESCE(${part}, 0)`) as [SqlFragment, ...SqlFragment[]];
+  const b = rest[0];
+  if (b && op === "%" && whole && d.bitwise !== false) return sqlOf`(CASE WHEN ${b} = 0 THEN 0 ELSE ${a} % ${b} END)`;
+  const A = double(a, d);
+  if (b && op === "%" && d.name === "mysql") return sqlOf`(CASE WHEN ${b} = 0 THEN 0 ELSE ${A} % ${b} END)`;
+  if (b && (op === "/" || op === "%")) {
+    const quotient = d.name === "sqlite" ? sqlOf`${A} * 1.0 / ${b}` : sqlOf`${A} / ${b}`;
+    const result = op === "/" ? quotient : sqlOf`${A} - ${b} * ${truncated(quotient, d.truncate)}`;
+    return sqlOf`(CASE WHEN ${b} = 0 THEN 0 ELSE (${result}) END)`;
   }
-  return { sql: `(${parts.map(zero).join(` ${op} `)})`, params: parts.flatMap((part) => part.params) };
+  return { sql: `(${[A, ...rest].map((part) => part.sql).join(` ${op} `)})`, params: parts.flatMap((part) => part.params) };
 }
+
+const ARITH_OPS: ReadonlySet<string> = new Set<ArithOp>(["+", "-", "*", "/", "%", "&", "|", "^"]);
 
 /** Negation, with the operand coerced to 0 (so `-null` is 0, not NULL) — matches `-num(x)`. */
 export function negFragment(inner: SqlFragment): SqlFragment {

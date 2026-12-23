@@ -8,7 +8,8 @@
  * memory, so every query stays correct). Pushed down: `all`, comparators, `in`/`nin`,
  * `between`, `and`/`or`/`not`, computed `expr`, case-sensitive `textmatch` over a text column (to
  * `LIKE`), and the arithmetic/`coalesce`/`cond`/`switch` value ops. Not pushed down: `exists`/`size`/
- * `contains`/`any`, case-insensitive or metacharacter text search, and date parts (they scan-fallback).
+ * `contains`/`any`, case-insensitive or metacharacter text search, date parts, and a value expression over
+ * operands of another kind than its operator takes (`valueKind`): they scan-fallback.
  *
  * A column holding a JSON encoding of its value (`scalar()`, arrays, embedded subdocuments) is compared
  * by `=`/IN on that encoding and never ordered, read by a value expression or ranged over (see
@@ -21,9 +22,16 @@ import type { JsonValue, SortKey } from "../../core/types.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
-import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
+import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
-import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
+import { applyFn, parseValue } from "../../expressions/values.ts";
+import { hasNode, holdsData } from "../../expressions/names.ts";
+import { swells, textGrowth } from "../../expressions/textGrowth.ts";
+import { conjuncts } from "../util/scan.ts";
+import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
+import { applied, arithFragment, coalesceFragment, compareFragment, concatFragment, double, negFragment, truncated } from "./valueSql.ts";
+import { nullability, numericOperand, valueKind } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -54,7 +62,7 @@ export function sortableColumn(property: string, columns?: ReadonlyMap<string, s
   if (!TOP.test(property)) return false;
   if (!columns) return true;
   const type = columns.get(property);
-  return type !== undefined && !JSON_ENCODED.has(type);
+  return type !== undefined && !JSON_ENCODED.has(type) && vectorDimensions(type) === null; // a vector's text orders by its digits
 }
 
 /**
@@ -96,7 +104,9 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "and":
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
-      const parts = node.expressions.map((e) => compileWhere(e, d, columns));
+      if (node.type === "and" && mayFail(node, d)) return guarded(node, d, columns);
+      const { merged, others } = textsInOneArray(node, d, columns);
+      const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
       const join = node.type === "and" ? " AND " : " OR ";
       return { sql: `(${parts.map((p) => p!.sql).join(join)})`, params: parts.flatMap((p) => p!.params) };
@@ -165,6 +175,41 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
 }
 
 /**
+ * The branches of an `or` that look for a text each in the same array, as one condition per array with one parameter
+ * (`json.containsAny`), and the other branches. A text search asks for each of its words so: more than D1 binds
+ * parameters, and SQLite would take the list apart again for every one. The conditions of an `and` that each want a
+ * text not to be there (`notInList` on an array) are the negation of one such condition.
+ */
+function textsInOneArray(
+  node: Extract<ExpressionNode, { type: "and" | "or" }>,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>
+): { merged: SqlFrag[]; others: ExpressionNode[] } {
+  const containsAny = d.json?.containsAny;
+  if (!containsAny) return { merged: [], others: node.expressions };
+  const negated = node.type === "and";
+  const textOf = (child: ExpressionNode): { property: string; value: string } | null => {
+    const test = !negated ? child : child.type === "not" ? child.expression : null;
+    if (test?.type !== "contains" || typeof test.value !== "string") return null;
+    return TOP.test(test.property) && columns?.get(test.property) === "array" ? { property: test.property, value: test.value } : null;
+  };
+  const texts = new Map<string, Set<string>>();
+  for (const child of node.expressions) {
+    const text = textOf(child);
+    if (text) texts.set(text.property, (texts.get(text.property) ?? new Set()).add(text.value));
+  }
+  const several = [...texts].filter(([, values]) => values.size > 1);
+  const names = new Set(several.map(([name]) => name));
+  return {
+    merged: several.map(([name, values]) => {
+      const any = containsAny(d.column(name), [...values]);
+      return negated ? { sql: `NOT COALESCE(${any.sql}, FALSE)`, params: any.params } : any;
+    }),
+    others: node.expressions.filter((child) => !names.has(textOf(child)?.property ?? ""))
+  };
+}
+
+/**
  * A presence test, as the reference has it: present means not absent, a stored JSON `null` included. A
  * declared column stores an absent field as SQL `NULL` and reads `NULL` back as absent, so it is
  * `IS NOT NULL`; a path into an embedded column or the `_extra` overflow is a JSON path test.
@@ -181,6 +226,47 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
   return { sql: shouldExist ? `COALESCE((${present}), FALSE)` : `NOT COALESCE((${present}), FALSE)`, params: [] };
 }
 
+/** Whether a condition computes a number, which Postgres and MySQL refuse, with the whole statement, where it is out of range. */
+function canFail(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(canFail);
+  if (typeof node !== "object" || node === null) return false;
+  let known = failing.get(node);
+  if (known === undefined) {
+    const { type, fn } = node as { type?: unknown; fn?: unknown };
+    known =
+      type === "arith" ||
+      (type === "fn" && fn === "toInt") ||
+      Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+    failing.set(node, known);
+  }
+  return known;
+}
+
+/** What `canFail` said of a node. It is asked at each level a condition is nested in, of all that is beneath. */
+const failing = new WeakMap<object, boolean>();
+
+/**
+ * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
+ * stops at the first condition that doesn't hold. A database is free to test them in any order, so a
+ * computation beside an access policy's read filter would otherwise fail over a row the filter leaves out, and
+ * tell of it. `CASE` is evaluated in order; the others stand beside it, too, for the indexes that serve them,
+ * and a semi-join only there: within, it would be a query for every row.
+ */
+function guarded(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const all = (nodes: ExpressionNode[]): SqlFrag | null => {
+    const parts = nodes.map((child) => compileWhere(child, d, columns));
+    if (parts.some((part) => part === null)) return null;
+    return { sql: parts.map((part) => part!.sql).join(" AND "), params: parts.flatMap((part) => part!.params) };
+  };
+  const conditions = conjuncts(node);
+  const safe = conditions.filter((child) => !canFail(child));
+  const [beside, first, failing] = [all(safe), all(safe.filter((child) => !hasNode(child, "related"))), all(conditions.filter(canFail))];
+  if (!beside || !first || !failing) return null;
+  const computed = first.sql ? { sql: `CASE WHEN ${first.sql} THEN ${failing.sql} ELSE FALSE END`, params: [...first.params, ...failing.params] } : failing;
+  if (!beside.sql) return { sql: `(${computed.sql})`, params: computed.params };
+  return { sql: `(${beside.sql} AND ${computed.sql})`, params: [...beside.params, ...computed.params] };
+}
+
 /** Whether a value expression holds a numeric literal past 1e300 (see the `expr` case of `compileWhere`). */
 function hasHugeLiteral(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(hasHugeLiteral);
@@ -191,26 +277,70 @@ function hasHugeLiteral(node: unknown): boolean {
 }
 
 /**
- * A `WHERE` that matches at least the rows `node` matches, for a filter `compileWhere` can't compile
+ * A filter that compiles and matches at least the rows `node` matches, for one `compileWhere` can't compile
  * whole: each conjunct that can't be compiled is left out (read as "all"), and the rows it returns are
  * filtered again in memory by the reference. So one uncompilable condition (a `LIKE` with `_` in the
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
+ *
+ * A condition that can fail is left out with it: the database would compute it on rows the uncompilable one
+ * leaves out, an access policy's read filter say, and its failure tell of them (see `guarded`).
  */
-export function compileSuperset(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+export function supersetOf(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode | null {
   if (node.type === "and") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns)).filter((p): p is SqlFrag => p !== null);
-    if (parts.length === 0) return null;
-    return { sql: `(${parts.map((p) => p.sql).join(" AND ")})`, params: parts.flatMap((p) => p.params) };
+    const left = new Set(leftToMemory(node, d, columns, known));
+    const kept = conjuncts(node).flatMap((part) => {
+      if (!left.has(part)) return part;
+      return mayFail(part, d) ? [] : (supersetOf(part, d, columns, known) ?? []);
+    });
+    return kept.length ? { type: "and", expressions: kept } : null;
   }
-  if (node.type === "or") {
-    const parts = node.expressions.map((e) => compileSuperset(e, d, columns));
-    if (parts.length === 0 || parts.some((p) => p === null)) return null;
-    return { sql: `(${parts.map((p) => p!.sql).join(" OR ")})`, params: parts.flatMap((p) => p!.params) };
-  }
-  return compileWhere(node, d, columns);
+  // An `or()` of none says something too: that no record matches.
+  if (node.type !== "or" || !node.expressions.length) return compiles(node, d, columns, known) ? node : null;
+  const parts = node.expressions.map((e) => supersetOf(e, d, columns, known));
+  if (parts.some((part) => part === null)) return null;
+  return { type: "or", expressions: parts as ExpressionNode[] };
 }
+
+/** The conditions of `node` that rows read by `supersetOf(node)` have yet to be held to. */
+export function leftToMemory(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode[] {
+  const parts = conjuncts(node);
+  const whole = new Set(parts.filter((part) => compiles(part, d, columns, known)));
+  return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
+}
+
+/** By node, whether it compiles. */
+type Compiles = Map<ExpressionNode, boolean>;
+
+/**
+ * Whether `compileWhere` can compile `node`: an `and`, an `or` and a `not` where it can what they are made of. Asked at
+ * each level of a filter, so each node is compiled once: compiled anew at every level, one a thousand levels deep, 60 KB
+ * of a request, took a minute with no record in the table.
+ */
+function compiles(node: ExpressionNode, d: SqlDialect, columns: ReadonlyMap<string, string> | undefined, known: Compiles): boolean {
+  let answer = known.get(node);
+  if (answer === undefined) {
+    if (node.type === "and" || node.type === "or") answer = node.expressions.every((child) => compiles(child, d, columns, known));
+    else if (node.type === "not") answer = compiles(node.expression, d, columns, known);
+    else answer = compileWhere(node, d, columns) !== null;
+    known.set(node, answer);
+  }
+  return answer;
+}
+
+/** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
+export const mayFail = (node: ExpressionNode, d: SqlDialect): boolean => d.name !== "sqlite" && canFail(node);
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
 function isJsonScalar(value: JsonValue): value is string | number | boolean {
@@ -265,6 +395,7 @@ function compileTextMatch(
   columns?: ReadonlyMap<string, string>
 ): SqlFrag | null {
   if (!TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  if (node.mode !== "prefix" && node.value.length > LONGEST_FOUND_BY_STORE) return null;
   // An engine with its own exact matching (SQLite: `instr`/`substr`) takes every case, folded ones too.
   if (d.textMatch) {
     // Only a string matches, as in the reference: a text column can still hold another type on SQLite.
@@ -282,9 +413,11 @@ function compileTextMatch(
 function compileCompare(property: string, op: Comparator, value: JsonValue, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const json = jsonSource(property, columns);
   if (json) {
-    // Only equality of a scalar pushes down type-exactly; other comparators keep the scan fallback.
-    if (op !== "=" || !isJsonScalar(value)) return null;
-    return { sql: `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`, params: [JSON.stringify(value)] };
+    // Only equality of a scalar pushes down type-exactly, and its negation, which a field that is absent
+    // (SQL NULL) or of another type matches; other comparators keep the scan fallback.
+    if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
+    const equal = `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`;
+    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [jsonText(value, d)] };
   }
   if (!TOP.test(property)) return null;
   // An array or subdocument column holds JSON text; ordering it would order the text, where the
@@ -310,6 +443,12 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     if (op === "!=") return { sql: `(${col} <> ${d.bigintHole} OR ${col} IS NULL)`, params: [digits] };
     return { sql: `${col} ${OP[op]} ${d.bigintHole}`, params: [digits] };
   }
+  if (vectorDimensions(kind) !== null) {
+    const numbers = vectorNumbers(value);
+    if (numbers === null || (op !== "=" && op !== "!=")) return null;
+    const col = `${d.column(property)}::real[]`;
+    return op === "=" ? { sql: `${col} = ?::real[]`, params: [numbers] } : { sql: `(${col} <> ?::real[] OR ${d.column(property)} IS NULL)`, params: [numbers] };
+  }
   if (kind === "scalar") {
     // A `scalar()` column holds its stored value JSON-encoded (`encodeValue`: the string 5 as `"5"`,
     // quotes included), so compare the comparand's encoding: equal values encode equal, and `5` and
@@ -329,6 +468,16 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     return { sql: `${col} ${OP[op]} ${hole}`, params: [value] };
   }
   return null; // boolean / null → scan fallback (rare; per-dialect boolean binding differs)
+}
+
+/**
+ * A comparand of a native vector column (pgvector's type), whose value elsewhere is the text `[0.1,0.2]`: the
+ * numbers as a Postgres array literal. Arrays have operators of their own on every server, while pgvector's
+ * would have to be named with its schema. `null` for a text no stored vector has.
+ */
+function vectorNumbers(value: JsonValue): string | null {
+  const vector = parseVector(value);
+  return vector && formatVector(vector) === value ? `{${(value as string).slice(1, -1)}}` : null;
 }
 
 /**
@@ -357,7 +506,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     if (values.length === 0) return { sql: "0=1", params: [] };
     if (!values.every(isJsonScalar)) return null;
     const extract = d.jsonExtract(json.column, json.path);
-    const encoded = values.map((v) => JSON.stringify(v));
+    const encoded = values.map((v) => jsonText(v, d));
     if (d.anyOf && encoded.length > (d.inlineListMax ?? INLINE_LIST_MAX)) return d.anyOf(extract, encoded, "jsonb");
     return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
@@ -370,8 +519,17 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     const type = columns!.get(property)!;
     const params = values.map((value) => encodeValue(type, value, d) as JsonValue);
     const col = d.column(property);
-    const member = `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`;
-    return kind === "in" ? { sql: member, params } : { sql: `(${col} IS NULL OR NOT (${member}))`, params };
+    const member = decimalMember(col, params, d) ?? {
+      sql: `${col} IN (${params.map(() => d.decimalHole(decimal.precision, decimal.scale)).join(", ")})`,
+      params
+    };
+    return kind === "in" ? member : { sql: `(${col} IS NULL OR NOT (${member.sql}))`, params: member.params };
+  }
+  if (vectorDimensions(columns?.get(property)) !== null) {
+    const params = values.map(vectorNumbers);
+    if (params.includes(null)) return null;
+    const member = `${d.column(property)}::real[] IN (${params.map(() => "?::real[]").join(", ")})`;
+    return { sql: kind === "in" ? member : `(${d.column(property)} IS NULL OR NOT (${member}))`, params };
   }
   if (columns?.get(property) === "scalar") {
     // Compare the JSON encoding a `scalar()` column holds, as `compileCompare` does — a uniform list of
@@ -413,14 +571,79 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
  * is taken as a column.
  */
 export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const outermost = allowed === 0;
+  if (outermost) {
+    if (textGrowth(node) > MAX_GROWTH) return null;
+    allowed = allowance(node);
+  }
+  try {
+    const compiled = compileNode(node, d, columns);
+    return compiled && sizeOf(compiled) <= allowed ? compiled : null;
+  } finally {
+    if (outermost) allowed = 0;
+  }
+}
+
+/**
+ * How large the SQL of the value expression that is being compiled may get, its parameters included; 0 while none is.
+ * A fragment that names its operand twice (a divisor, both sides of a comparison) is there twice with everything
+ * the operand is computed from, so that a dozen of them in one another, a few hundred bytes, made a statement that
+ * no database gets through. So each fragment is measured as it is put together, and one that has grown far beyond
+ * the expression isn't sent: the records are read and the expression is computed here, once for each.
+ */
+let allowed = 0;
+
+/**
+ * How many times as long as what it is made of a database may make a text (`textGrowth`). It has no bound of its own for
+ * one, SQLite makes it within this process, and in memory there is one (`applyFn`).
+ */
+const MAX_GROWTH = 20;
+
+/** What any expression may take, and what each of its nodes adds. (MySQL folds case with 26 `REPLACE`s.) */
+const BASE_SIZE = 10_000;
+const NODE_SIZE = 700;
+
+function allowance(node: ValueNode): number {
+  let size = BASE_SIZE;
+  const add = (part: unknown): void => {
+    if (typeof part === "string") size += 3 * part.length;
+    else if (Array.isArray(part)) part.forEach(add);
+    else if (typeof part === "object" && part !== null) {
+      size += NODE_SIZE;
+      Object.values(part).forEach(add);
+    }
+  };
+  add(node);
+  return size;
+}
+
+const sizeOf = ({ sql, params }: SqlFrag): number =>
+  params.reduce<number>((size, param) => size + (typeof param === "string" ? param.length : 1), sql.length);
+
+/** The operands compiled, or `null` where one can't be, or they are too large together (`allowed`). */
+function compileAll(nodes: readonly ValueNode[], compile: (node: ValueNode) => SqlFrag | null): SqlFrag[] | null {
+  const parts: SqlFrag[] = [];
+  let size = 0;
+  for (const node of nodes) {
+    const part = compile(node);
+    if (!part || (size += sizeOf(part)) > allowed) return null;
+    parts.push(part);
+  }
+  return parts;
+}
+
+function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const value = (operand: ValueNode) => compileValue(operand, d, columns);
+  // A column, and what is computed from it, has one type: a value that is now a number and now text has none.
+  if (valueKind(node, (path) => columns?.get(path)) === "mixed") return null;
   switch (node.type) {
     case "field": {
       if (!TOP.test(node.path)) return null;
       if (columns && node.path !== "uuid") {
         const type = columns.get(node.path);
-        // A bigint() column holds the integer, where the expression would compare its stored key.
-        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type)) return null;
+        // A bigint() column holds the integer, where the expression would compare its stored key; so with a
+        // decimal's amount and a native vector's numbers.
+        if (type === undefined || JSON_ENCODED.has(type) || type === "bigint" || decimalSpec(type) || vectorDimensions(type) !== null) return null;
       }
       return { sql: d.column(node.path), params: [] };
     }
@@ -431,40 +654,41 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       if (typeof node.value === "number") return { sql: String(node.value), params: [] };
       if (typeof node.value === "boolean") return { sql: node.value ? "TRUE" : "FALSE", params: [] };
       if (node.value === null) return { sql: "NULL", params: [] };
+      if (isBigintKey(node.value as unknown) || isDecimalKey(node.value as unknown)) return null; // no column holds a key
       return { sql: "?", params: [node.value] };
     case "arith": {
-      const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
+      if (d.arithmetic === false) return null;
+      const ps = compileAll(node.operands, (operand) => numberValue(operand, d, columns));
+      if (!ps?.length) return null;
       // Only a binary division/modulo pushes down (the shared assembler guards a zero divisor); a
       // longer chain scans (rare). Null-coercion + the divide guard live in `valueSql` so this stays
       // in exact parity with the SQLite compiler and the in-memory reference.
       if ((node.op === "/" || node.op === "%") && ps.length !== 2) return null;
-      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps as SqlFrag[], d);
-      return arithFragment(node.op, ps as SqlFrag[], d.truncate, d.name === "mysql" ? "1e0" : "1.0");
+      const whole = node.operands.map((operand) => isWhole(operand, columns));
+      if (node.op === "&" || node.op === "|" || node.op === "^") return d.bitwise === false ? null : bitwiseFragment(node.op, ps, whole, d);
+      return arithFragment(node.op, ps, d, whole.every(Boolean));
     }
     case "neg": {
-      const i = value(node.operand);
+      const i = numberValue(node.operand, d, columns);
       return i && negFragment(i);
     }
     case "concat": {
-      const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
-      return concatFragment(ps as SqlFrag[], (sqls) => d.concat(sqls));
+      const ps = compileAll(node.operands, (operand) => textValue(operand, d, columns));
+      return ps && concatFragment(ps, (sqls) => d.concat(sqls));
     }
     case "coalesce": {
-      const ps = node.operands.map(value);
-      if (ps.some((p) => !p)) return null;
-      return coalesceFragment(ps as SqlFrag[]);
+      const ps = compileAll(node.operands, value);
+      return ps && coalesceFragment(ps);
     }
     case "vcompare":
       return compileComparison(node.op, node.left, node.right, d, columns);
     case "vand":
     case "vor": {
-      const ps = node.operands.map((operand) => compileTruth(operand, d, columns));
-      if (ps.some((p) => !p)) return null;
+      const ps = compileAll(node.operands, (operand) => compileTruth(operand, d, columns));
+      if (!ps) return null;
       if (ps.length === 0) return { sql: node.type === "vand" ? "TRUE" : "FALSE", params: [] };
       const join = node.type === "vand" ? " AND " : " OR ";
-      return { sql: `(${ps.map((p) => p!.sql).join(join)})`, params: ps.flatMap((p) => p!.params) };
+      return { sql: `(${ps.map((p) => p.sql).join(join)})`, params: ps.flatMap((p) => p.params) };
     }
     case "vnot": {
       const i = compileTruth(node.operand, d, columns);
@@ -479,49 +703,108 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
       };
     }
     case "switch": {
-      const params: JsonValue[] = [];
-      const whens: string[] = [];
-      for (const branch of node.branches) {
-        const w = compileTruth(branch.when, d, columns);
-        const t = value(branch.then);
-        if (!w || !t) return null;
-        params.push(...w.params, ...t.params);
-        whens.push(`WHEN ${w.sql} THEN ${t.sql}`);
-      }
-      const e = value(node.otherwise);
-      if (!e) return null;
-      params.push(...e.params);
-      return { sql: `CASE ${whens.join(" ")} ELSE ${e.sql} END`, params };
+      const tests = compileAll(node.branches.map((branch) => branch.when), (when) => compileTruth(when, d, columns));
+      const values = tests && compileAll(node.branches.map((branch) => branch.then), value);
+      const e = values && value(node.otherwise);
+      if (!tests || !values || !e) return null;
+      return {
+        sql: `CASE ${tests.map((test, i) => `WHEN ${test.sql} THEN ${values[i]!.sql}`).join(" ")} ELSE ${e.sql} END`,
+        params: [...tests.flatMap((test, i) => [...test.params, ...values[i]!.params]), ...e.params]
+      };
     }
     case "fn": {
-      const operand = value(node.operand);
-      if (!operand) return null;
-      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
-        if (!textOperand(node.operand, columns)) return null;
-        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
-        if (!compiled) return null;
-        // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
-        const uses = compiled.sql.split(operand.sql).length - 1;
-        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+      if (node.fn === "toInt" && d.arithmetic === false) return null;
+      if (node.operand.type === "lit") {
+        const constant = workedOut(node);
+        return constant.type === "lit" && constant.value === null ? null : value(constant); // Postgres sums no bare NULL
       }
-      if (node.fn === "lower" || node.fn === "upper") {
-        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
-        if (!sql) return null;
-        // The operand may appear more than once in the folded SQL: bind its params for each.
-        const uses = sql.split(operand.sql).length - 1;
-        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+      let operand = value(node.operand);
+      if (!operand) return null;
+      const { fn } = node;
+      // A text column can still hold another type on SQLite, whose `length(5)` is 1 and `lower(5)` '5'.
+      if (d.name === "sqlite" && node.operand.type === "field" && textOperand(node.operand, columns)) {
+        operand = { sql: `CASE typeof(${operand.sql}) WHEN 'text' THEN ${operand.sql} END`, params: [] };
+      }
+      if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
+        if (!textOperand(node.operand, columns)) return null;
+        if (fn === "replaceAll" && String(node.args?.[0]).length > LONGEST_FOUND_BY_STORE) return null;
+        return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
+      }
+      if (fn === "lower" || fn === "upper") {
+        return applied(operand, (sql) => d.caseFold?.(sql, fn === "upper", textOperand(node.operand, columns)));
       }
       // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
       // already numeric on every row compiles; text casts run in memory.
       if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
-      if (node.fn === "toNumber") return operand;
-      const truncated = d.truncate(operand.sql);
-      const uses = truncated.split(operand.sql).length - 1;
-      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+      if (fn === "toNumber") return operand;
+      return applied(operand, (sql) => `(${d.truncate(sql)} + 0)`);
     }
     default:
       return null; // datepart / datestring → scan fallback
   }
+}
+
+/** A function of a literal as the literal it gives: its parameter can't be told from those of the function's arguments. */
+const workedOut = (node: ValueNode): ValueNode =>
+  node.type === "fn" && node.operand.type === "lit" ? { type: "lit", value: applyFn(node.fn, node.operand.value, node.args) } : node;
+
+/**
+ * An operand of arithmetic. The reference reads each with `Number()`: true is 1, and text is the number it
+ * spells, which the engines each read by rules of their own, or refuse: computed in memory.
+ */
+function numberValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const kind = valueKind(node, (path) => columns?.get(path));
+  if (kind === "text") return null;
+  const compiled = compileValue(node, d, columns);
+  return compiled && kind === "boolean" ? { sql: `(CASE WHEN ${compiled.sql} THEN 1 ELSE 0 END)`, params: compiled.params } : compiled;
+}
+
+/**
+ * An operand of a concatenation, as text. Only a whole number is written alike everywhere: a fraction or a large
+ * number, and true, are what each engine prints (`1e15`, `1000000000000000.0`, `1`), so they join in memory. So
+ * does any number on Postgres, which takes the text of `COALESCE(count, '')` for one, and whose cast to text
+ * sorts by the database's collation.
+ */
+function textValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  if (node.type === "lit" && node.value !== null && typeof node.value !== "string") return { sql: "?", params: [String(node.value)] };
+  const kind = valueKind(node, (path) => columns?.get(path));
+  if (kind === "boolean" || (kind === "number" && (d.name === "postgres" || numericKind(node, columns) !== "integer"))) return null;
+  return compileValue(node, d, columns);
+}
+
+/** Whether a value expression is a 64-bit integer (or null) on every row, to the engine as well. */
+function isWhole(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
+  if (node.type === "arith" && node.op === "%") return node.operands.every((operand) => isWhole(operand, columns));
+  if (node.type === "arith") return "&|^".includes(node.op);
+  if ((node.type === "fn" && node.fn === "length") || (node.type === "lit" && node.value === null)) return true;
+  return numericKind(node, columns) === "integer";
+}
+
+/** Whether the text `node` gives comes from a text column, whose collation it is then compared by. */
+function readsText(node: ValueNode, columns?: ReadonlyMap<string, string>): boolean {
+  const reads = (value: ValueNode): boolean => readsText(value, columns);
+  switch (node.type) {
+    case "field":
+      return node.path === "uuid" || ["text", "json"].includes(columns?.get(node.path) ?? ""); // a json() column is a text
+    case "concat":
+    case "coalesce":
+      return node.operands.some(reads);
+    case "cond":
+      return reads(node.then) || reads(node.otherwise);
+    case "switch":
+      return reads(node.otherwise) || node.branches.some((branch) => reads(branch.then));
+    case "fn":
+      return node.fn !== "md5" && reads(node.operand);
+    default:
+      return false;
+  }
+}
+
+/** `compileValue` for a value that is compared, sorted or grouped by: a text from no column by code point (`SqlDialect.codePoint`). */
+function byCodePoint(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
+  const value = compileValue(node, d, columns);
+  if (!value || !d.codePoint || readsText(node, columns) || valueKind(node, (path) => columns?.get(path)) !== "text") return value;
+  return { sql: d.codePoint(value.sql), params: value.params };
 }
 
 /** Whether a value expression is text (or null) on every row: a text column, a string, a concatenation. */
@@ -540,6 +823,8 @@ function textOperand(node: ValueNode, columns?: ReadonlyMap<string, string>): bo
       return node.operands.every((operand) => textOperand(operand, columns));
     case "cond":
       return textOperand(node.then, columns) && textOperand(node.otherwise, columns);
+    case "switch":
+      return node.branches.every((branch) => textOperand(branch.then, columns)) && textOperand(node.otherwise, columns);
     default:
       return false;
   }
@@ -574,8 +859,17 @@ function compileTruth(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<stri
  * SQLite compiler shares): a null or absent column equals null, differs from 5, and orders nowhere.
  */
 function compileComparison(op: Comparator, left: ValueNode, right: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
-  const l = compileValue(left, d, columns);
-  const r = compileValue(right, d, columns);
+  // Values of two kinds are never equal and have no order, where an engine reads one as the other: in memory.
+  const [leftKind, rightKind] = [left, right].map((node) => valueKind(node, (path) => columns?.get(path)));
+  if (leftKind && rightKind && leftKind !== rightKind && leftKind !== "null" && rightKind !== "null") return null;
+  if (isConstant(left) && isConstant(right)) {
+    return { sql: parseValue({ type: "vcompare", op, left, right }).evaluate({}) === true ? "TRUE" : "FALSE", params: [] };
+  }
+  [left, right] = [workedOut(left), workedOut(right)];
+  // The collation of one side is that of the comparison.
+  const bare = readsText(left, columns) || readsText(right, columns);
+  const l = bare || isConstant(left) ? compileValue(left, d, columns) : byCodePoint(left, d, columns);
+  const r = bare || isConstant(right) ? compileValue(right, d, columns) : byCodePoint(right, d, columns);
   return l && r ? compareFragment(op, l, nullability(left), r, nullability(right)) : null;
 }
 
@@ -607,7 +901,7 @@ export interface AggregateSql {
 function compileGroupKey(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): SqlFrag | null {
   const json = node.type === "field" ? jsonSource(node.path, columns) : null;
   if (json && json.path.length > 0) return { sql: d.jsonKey(json.column, json.path), params: [] };
-  return compileValue(node, d, columns);
+  return isConstant(node) ? compileValue(node, d, columns) : byCodePoint(node, d, columns);
 }
 
 /**
@@ -668,6 +962,8 @@ export function compileAggregate(
   repeatKeys = false
 ): AggregateSql | null {
   const fieldType = (path: string) => columns?.get(path);
+  const most = plan.aggregates.flatMap(({ op, value }) => (value && (op === "minText" || op === "maxText") ? [value] : []));
+  if (swells([...plan.groupBy, ...most].filter((node) => mayBeText(node, columns)))) return null;
   const keyParams: JsonValue[] = [];
   const groupParams: JsonValue[] = [];
   const groupExprs: string[] = [];
@@ -682,9 +978,10 @@ export function compileAggregate(
     keyParams.push(...g.params);
     groupCols.push(`${g.sql} AS g${i}`);
     // A constant key (a comparison the repository folded to its answer) splits nothing, and Postgres
-    // refuses a constant in GROUP BY: it is selected only. pg-mem (asked for `repeatKeys`) crashes on
-    // such a select, so there the aggregate is reduced in memory.
-    if (plan.groupBy[i]!.type === "lit") {
+    // refuses a constant in GROUP BY (or takes a whole number for a position): it is selected only. pg-mem (asked for `repeatKeys`) crashes on
+    // such a select, so there the aggregate is reduced in memory. (So is one an operator makes of its operands: an
+    // ordering against null never holds.)
+    if (isConstant(plan.groupBy[i]!) || g.sql === "TRUE" || g.sql === "FALSE") {
       if (repeatKeys) return null;
       continue;
     }
@@ -721,7 +1018,7 @@ export function compileAggregate(
       continue;
     }
     if (agg.op !== "countDistinct" && !numericOperand(agg.value!, fieldType)) return null;
-    const v = compileValue(agg.value!, d, columns);
+    const v = byCodePoint(agg.value!, d, columns);
     if (!v) return null;
     aggParams.push(...v.params);
     if (agg.op === "countDistinct") {
@@ -747,6 +1044,7 @@ export function compileAggregate(
     }
     aggCols.push(`COALESCE(${agg.op === "sum" ? SUM : AGG[agg.op as keyof typeof AGG]}(${v.sql}), 0) AS a${i}`);
   }
+  if (finish.filter((how) => how === "values").length > MAX_LISTS) return null;
   // Every key constant: one group, and none at all when no row matches (as the reference has it), not
   // the single row an aggregate with no GROUP BY returns.
   const groupBy = groupExprs.length ? ` GROUP BY ${groupExprs.join(", ")}` : plan.groupBy.length ? " HAVING COUNT(*) > 0" : "";
@@ -760,6 +1058,16 @@ export function compileAggregate(
   return finish.length ? { ...sql, finish } : sql;
 }
 
+/** Whether `node` gives a text, or something kept as JSON, for all that is known of the columns. */
+const mayBeText = (node: ValueNode, columns?: ReadonlyMap<string, string>): boolean =>
+  !["number", "boolean", "null"].includes(valueKind(node, (path) => columns?.get(path)) ?? "");
+
+/** The most sums whose every value the database hands over: with more, the records themselves are read once. */
+const MAX_LISTS = 20;
+
+/** Whether a value expression has one value for all records: it reads no field. */
+const isConstant = (node: ValueNode): boolean => !hasNode(node, "field");
+
 const WINDOW_FN: Record<WindowFnKind, string> = { rowNumber: "ROW_NUMBER()", rank: "RANK()", denseRank: "DENSE_RANK()" };
 
 /**
@@ -772,24 +1080,24 @@ export function compileWindow(
   d: SqlDialect,
   columns?: ReadonlyMap<string, string>
 ): { columns: string; params: JsonValue[] } | null {
-  const params: JsonValue[] = [];
+  const bound: JsonValue[] = [];
   const partitionParts: string[] = [];
   for (const node of plan.partitionBy) {
-    const c = compileValue(node, d, columns);
+    const c = byCodePoint(node, d, columns);
     if (!c) return null;
-    params.push(...c.params);
+    bound.push(...c.params);
     partitionParts.push(c.sql);
   }
   // Over a real column holding the value, or a computed value of one type (see `compileOrder`).
   const order = compileOrder(plan.order, d, columns);
   if (!order) return null;
-  params.push(...order.params);
+  bound.push(...order.params);
   const orderParts = order.keys;
   const over = `OVER (${partitionParts.length ? `PARTITION BY ${partitionParts.join(", ")}` : ""}${
     partitionParts.length && orderParts.length ? " " : ""
   }${orderParts.length ? `ORDER BY ${orderParts.join(", ")}` : ""})`;
   const cols = plan.functions.map((fn, i) => `${WINDOW_FN[fn.kind]} ${over} AS w${i}`).join(", ");
-  return { columns: cols, params };
+  return { columns: cols, params: plan.functions.flatMap(() => bound) }; // the window is written out for each function
 }
 
 /**
@@ -806,11 +1114,14 @@ export function compileOrder(
 ): { sql: string; params: JsonValue[]; keys: string[] } | null {
   const keys: string[] = [];
   const params: JsonValue[] = [];
+  if (swells(order.flatMap(({ expr }) => (expr && mayBeText(expr, columns) ? [expr] : [])))) return null;
   for (const key of order) {
     let value: SqlFrag;
+    // A constant orders nothing, and one that is a whole number would name a column by its position.
+    if (key.expr && isConstant(key.expr)) continue;
     if (key.expr) {
       const typed = textOperand(key.expr, columns) || numericOperand(key.expr, (path) => columns?.get(path));
-      const compiled = typed ? compileValue(key.expr, d, columns) : null;
+      const compiled = typed ? byCodePoint(key.expr, d, columns) : null;
       if (!compiled) return null;
       value = compiled;
     } else {
@@ -831,6 +1142,13 @@ export function compileOrder(
     }
   }
   return { sql: keys.length ? ` ORDER BY ${keys.join(", ")}` : "", params, keys };
+}
+
+/** A long list of `decimal()` values as one parameter, where the dialect binds one: as text on SQLite, whose column is text. */
+function decimalMember(col: string, values: JsonValue[], d: SqlDialect): SqlFrag | null {
+  if (!d.anyOf || values.length <= (d.inlineListMax ?? INLINE_LIST_MAX)) return null;
+  if (d.name === "sqlite") return d.anyOf(col, values as string[]);
+  return d.name === "postgres" ? { sql: `${col} = ANY(CAST(? AS numeric[]))`, params: [`{${values.join(",")}}`] } : null;
 }
 
 /**
@@ -856,25 +1174,29 @@ function compileBigintIn(kind: "in" | "nin", property: string, values: JsonValue
 
 /**
  * A bitwise operator over operands as signed 64-bit integers, folded left — the reference's `bitwise`.
- * Each operand is coalesced to 0 and truncated toward zero, then cast: Postgres's operators need
- * `bigint` (XOR is `#` there), MySQL's return `BIGINT UNSIGNED` (cast back to signed), and SQLite has no
- * XOR (`(a | b) - (a & b)`).
+ * Each operand is coalesced to 0 and cast: Postgres's operators need `bigint` (XOR is `#` there), MySQL's return
+ * `BIGINT UNSIGNED` (cast back to signed), and SQLite has no XOR (`(a | b) - (a & b)`). One that isn't a `whole` number
+ * is truncated toward zero, and past 64 bits wrapped as the reference wraps it, where the cast would fail the
+ * statement on Postgres: less 2^64 as often as it takes (exact in doubles, which are multiples of it out there).
  */
-function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], d: SqlDialect): SqlFrag {
-  const int = (part: SqlFrag): SqlFrag => {
+function bitwiseFragment(op: "&" | "|" | "^", parts: SqlFrag[], whole: boolean[], d: SqlDialect): SqlFrag | null {
+  const type = d.name === "postgres" ? "bigint" : d.name === "mysql" ? "SIGNED" : "INTEGER";
+  const int = (part: SqlFrag, i: number): SqlFrag => {
     const coalesced = { sql: `COALESCE(${part.sql}, 0)`, params: part.params };
-    // Postgres: the dialect's truncation is already a bigint (and pg-mem has no `trunc(integer)`).
-    if (d.name === "postgres") return truncated(coalesced, d.truncate);
-    if (d.name === "mysql") return { sql: `CAST(truncate(${coalesced.sql}, 0) AS SIGNED)`, params: coalesced.params };
-    return { sql: `CAST(${coalesced.sql} AS INTEGER)`, params: coalesced.params };
+    if (whole[i] || d.name === "sqlite") return { sql: `CAST(${coalesced.sql} AS ${type})`, params: part.params };
+    const wrap = (x: string) => `${x} - 18446744073709551616e0 * ceil(floor(${x} / 9223372036854775808e0) / 2)`;
+    const wrapped = truncated(truncated(double(coalesced, d), wrap), d.truncate);
+    return { sql: `CAST(${wrapped.sql} AS ${type})`, params: wrapped.params };
   };
-  const pair = (a: SqlFrag, b: SqlFrag): SqlFrag => {
-    const params = [...a.params, ...b.params];
-    if (d.name === "postgres") return { sql: `(${a.sql} ${op === "^" ? "#" : op} ${b.sql})`, params };
-    if (d.name === "mysql") return { sql: `CAST((${a.sql} ${op} ${b.sql}) AS SIGNED)`, params };
-    if (op !== "^") return { sql: `(${a.sql} ${op} ${b.sql})`, params };
-    return { sql: `((${a.sql} | ${b.sql}) - (${a.sql} & ${b.sql}))`, params: [...params, ...params] };
-  };
-  const [first, ...rest] = parts.map(int);
-  return rest.reduce(pair, first!);
+  let result = int(parts[0]!, 0);
+  for (let i = 1; i < parts.length; i++) {
+    const next = int(parts[i]!, i);
+    const params = [...result.params, ...next.params];
+    if (d.name === "postgres") result = { sql: `(${result.sql} ${op === "^" ? "#" : op} ${next.sql})`, params };
+    else if (d.name === "mysql") result = { sql: `CAST((${result.sql} ${op} ${next.sql}) AS SIGNED)`, params };
+    else if (op !== "^") result = { sql: `(${result.sql} ${op} ${next.sql})`, params };
+    else result = { sql: `((${result.sql} | ${next.sql}) - (${result.sql} & ${next.sql}))`, params: [...params, ...params] };
+    if (sizeOf(result) > allowed) return null;
+  }
+  return result;
 }

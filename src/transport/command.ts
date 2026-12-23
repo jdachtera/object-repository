@@ -1,5 +1,5 @@
 import type { SchemaAdvertisement } from "../core/schema.ts";
-import { ObjectRepositoryError } from "../core/errors.ts";
+import { isRefusal, ObjectRepositoryError } from "../core/errors.ts";
 /**
  * Typed commands — the task-based RPC seam that rides the existing transport (ARCHITECTURE.md §10).
  *
@@ -27,9 +27,10 @@ import { validateAsync, ValidationError } from "../properties/schema.ts";
 
 /**
  * Command middleware — the command-plane analogue of `PolicyBackend`. Runs before the handler with
- * `(input, ctx)`; **throw** to deny (a plain throw becomes `FORBIDDEN`; throw a `CommandError` to pick
- * the code), or **return a `Context`** to augment what the rest of the chain and the handler see (e.g.
- * attach the loaded principal). Chained in declaration order.
+ * `(input, ctx)`; **throw** to deny, or **return a `Context`** to augment what the rest of the chain and the
+ * handler see (e.g. attach the loaded principal). A plain `new Error("…")` becomes `FORBIDDEN` with its text, and a
+ * `CommandError` picks the code; what else is thrown (by a store, a driver) is `FORBIDDEN` without its text and goes
+ * to `onError`. Chained in declaration order.
  */
 export type CommandMiddleware<In = unknown> = (input: In, ctx: Context) => void | Context | Promise<void | Context>;
 
@@ -152,9 +153,16 @@ export function commandClient<M extends CommandMap>(transport: Transport, option
 /**
  * Server-side: look up the command, validate its input, and run the handler — returning the handler's
  * value or throwing a `CommandError` (unknown command / invalid input) or the handler's own error. The
- * `BackendAdapter` wraps this with change capture and wire encoding.
+ * `BackendAdapter` wraps this with change capture and wire encoding. `report` hears of an error in the input
+ * check or a guard whose text isn't for the client (`forClient`).
  */
-export async function executeCommand(commands: CommandMap, name: unknown, input: unknown, ctx: Context): Promise<unknown> {
+export async function executeCommand(
+  commands: CommandMap,
+  name: unknown,
+  input: unknown,
+  ctx: Context,
+  report?: (error: unknown) => void
+): Promise<unknown> {
   if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(commands, name)) {
     throw new CommandError("UNKNOWN_COMMAND", `No command named ${JSON.stringify(name)}.`);
   }
@@ -164,7 +172,9 @@ export async function executeCommand(commands: CommandMap, name: unknown, input:
     try {
       validated = await validateAsync(cmd.input, input);
     } catch (error) {
-      throw new CommandError("INVALID_INPUT", error instanceof ValidationError ? error.message : String(error));
+      if (forClient(error)) throw new CommandError("INVALID_INPUT", error instanceof ValidationError ? error.message : String(error));
+      report?.(error);
+      throw new CommandError("INVALID_INPUT", "The input could not be checked.");
     }
   }
   // Middleware chain: each may deny (throw) or augment the context passed downstream.
@@ -174,12 +184,25 @@ export async function executeCommand(commands: CommandMap, name: unknown, input:
       const augmented = await middleware(validated, ctxForHandler);
       if (augmented) ctxForHandler = augmented;
     } catch (error) {
-      // A plain throw from a guard reads as a denial; a CommandError keeps its explicit code.
+      // A throw from a guard reads as a denial; a CommandError keeps its explicit code.
       if (error instanceof CommandError) throw error;
-      throw new CommandError("FORBIDDEN", error instanceof Error ? error.message : String(error));
+      if (forClient(error)) throw new CommandError("FORBIDDEN", error instanceof Error ? error.message : String(error));
+      report?.(error);
+      throw new CommandError("FORBIDDEN", "The command was refused.");
     }
   }
   return cmd.handler(validated, ctxForHandler);
+}
+
+/**
+ * Whether an error from a guard or an input check was written for the client: the library's refusals, what a
+ * validator throws to describe the input (`issues`), and a plain `new Error("…")`. A store's or a driver's names
+ * tables and hosts; it has a class of its own, or a code or a cause.
+ */
+function forClient(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if (error instanceof CommandError || isRefusal(error) || Array.isArray((error as { issues?: unknown }).issues)) return true;
+  return Object.getPrototypeOf(error) === Error.prototype && !("code" in error || "errno" in error || "cause" in error);
 }
 
 /** Middleware: require an authenticated principal (`ctx.identity`). */

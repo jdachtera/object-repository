@@ -221,8 +221,8 @@ it("pg-mem gets its ALTER TABLE statements without the collation it refuses ther
   // CREATE TABLE takes it (pg-mem accepts and ignores it there); ADD COLUMN doesn't
   expect(seen.find((sql) => sql.startsWith("CREATE TABLE IF NOT EXISTS \"pgd_spy\""))).toContain(`"uuid" text COLLATE "C" PRIMARY KEY`);
   expect(seen.filter((sql) => sql.startsWith("ALTER TABLE"))).toEqual([
-    `ALTER TABLE "pgd_spy" ADD COLUMN "name" text`,
-    `ALTER TABLE "pgd_spy" ADD COLUMN "tag" text`
+    `ALTER TABLE "pgd_spy" ADD COLUMN IF NOT EXISTS "name" text`,
+    `ALTER TABLE "pgd_spy" ADD COLUMN IF NOT EXISTS "tag" text`
   ]);
   expect(seen.filter((sql) => sql.includes("pg_collation"))).toHaveLength(1);
 });

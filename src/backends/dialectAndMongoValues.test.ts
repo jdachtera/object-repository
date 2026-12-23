@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { postgresDialect as pg, mysqlDialect as my } from "./sql/dialect.js";
+import { castTruncate, postgresDialect as pg, mysqlDialect as my } from "./sql/dialect.js";
 import { compileMongoFilter } from "./mongo/MongoBackend.js";
 import { eq, field, cond, cmp, allOf, anyOf, negate, neg, switchExpr, month, dateToString, concat, coalesce, div, mod } from "../expressions/index.js";
 import type { ValueExpr } from "../expressions/index.js";
@@ -32,8 +32,9 @@ describe("SQL dialect statement builders", () => {
       " LIMIT 18446744073709551615 OFFSET 5",
       " LIMIT 10 OFFSET 5"
     ]);
+    expect(pg.truncate("x")).toBe("trunc(x)");
     // CAST rounds; the CASE steps it back toward zero (pg-mem has no trunc()).
-    expect(pg.truncate("x")).toBe(
+    expect(castTruncate("x")).toBe(
       "(CAST(x AS bigint) - CASE WHEN x >= 0 AND CAST(x AS bigint) > x THEN 1 WHEN x < 0 AND CAST(x AS bigint) < x THEN -1 ELSE 0 END)"
     );
     expect(my.truncate("x")).toBe("truncate(x, 0)");
@@ -45,7 +46,7 @@ describe("SQL dialect statement builders", () => {
     expect(pg.dropColumn("T", "c")).toBe('ALTER TABLE "T" DROP COLUMN "c"');
     expect(pg.renameColumn("T", "a", "b")).toBe('ALTER TABLE "T" RENAME COLUMN "a" TO "b"');
     expect(pg.alterColumnType("T", "a", "X")).toBe('ALTER TABLE "T" ALTER COLUMN "a" TYPE X');
-    expect(pg.addColumn("T", "c", "X")).toBe('ALTER TABLE "T" ADD COLUMN "c" X');
+    expect(pg.addColumn("T", "c", "X")).toBe('ALTER TABLE "T" ADD COLUMN IF NOT EXISTS "c" X');
     expect(pg.dropTable("T")).toBe('DROP TABLE IF EXISTS "T"');
     expect(pg.dropIndex("T", "i")).toBe('DROP INDEX IF EXISTS "i"');
     expect(my.dropColumn("T", "c")).toBe("ALTER TABLE `T` DROP COLUMN `c`");
@@ -74,7 +75,7 @@ describe("Mongo value-expression compilation", () => {
   it("coerces unary minus, concat and coalesce for null parity", () => {
     expect(compile(neg(field("a")))).toEqual({ $multiply: [{ $ifNull: ["$a", 0] }, -1] });
     expect(compile(concat(field("a"), "x"))).toEqual({
-      $concat: [{ $ifNull: ["$a", ""] }, { $ifNull: [{ $literal: "x" }, ""] }]
+      $concat: [{ $ifNull: ["$a", ""] }, { $literal: "x" }]
     });
     expect(compile(coalesce(field("a"), field("b"), 3))).toEqual({ $ifNull: ["$a", { $ifNull: ["$b", { $literal: 3 }] }] });
   });
@@ -91,6 +92,12 @@ describe("Mongo value-expression compilation", () => {
     expect(compile(dateToString(field("t"), "%Y", "UTC"))).toEqual({
       $dateToString: { format: "%Y", date: { $toDate: { $convert: { input: { $convert: { input: { $cond: [{ $eq: [{ $type: "$t" }, "string"] }, { $cond: [{ $eq: [{ $trim: { input: "$t" } }, ""] }, 0, { $trim: { input: "$t" } }] }, "$t"] }, to: "double", onError: null, onNull: null } }, to: "long", onError: null, onNull: null } } }, timezone: "UTC" }
     });
+  });
+
+  it("takes a format or a timezone that reads like a field for the text it is", () => {
+    const { $dateToString } = compile(dateToString(field("t"), "$secret", "$zone")) as { $dateToString: { format: unknown; timezone: unknown } };
+    expect([$dateToString.format, $dateToString.timezone]).toEqual([{ $literal: "$secret" }, { $literal: "$zone" }]);
+    expect(compile(month(field("t"), "$zone"))).toMatchObject({ $month: { timezone: { $literal: "$zone" } } });
   });
 
   it("compiles boolean combinators, cond and switch", () => {

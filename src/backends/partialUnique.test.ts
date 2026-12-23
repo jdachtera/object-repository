@@ -13,10 +13,11 @@ import pg from "pg";
 import { newDb } from "pg-mem";
 import { createPool, type Pool as MySqlPool } from "mysql2/promise";
 import { MongoClient, type Db } from "mongodb";
-import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { boolean, embedded, integer, relationToOne, text } from "../properties/factories.js";
-import { and, eq, exists, inList, isNull, neq } from "../expressions/builders.js";
-import { useEngines, mongoFixtureDb, type Engine } from "../testing/engines.testutil.js";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
+import { bigint, boolean, date, decimal, embedded, integer, relationToOne, text } from "../properties/factories.js";
+import { and, between, eq, exists, gt, gte, inList, isNotNull, isNull, lte, neq, or } from "../expressions/builders.js";
+import type { Expression } from "../expressions/Expression.js";
+import { onEveryEngine, useEngines, mongoFixtureDb, withD1, type Engine } from "../testing/engines.testutil.js";
 import { requireLiveDb } from "../testing/liveDb.testutil.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
 import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
@@ -511,5 +512,73 @@ describe("IndexedDB: a unique index redefined as partial", () => {
     };
     expect([await put("2", "draft"), await put("3", "live"), await put("4", "live")]).toEqual(["accepted", "accepted", "refused"]);
     after.close();
+  });
+});
+
+describe("a predicate over an amount, a 64-bit integer or a date", () => {
+  const amounts = useEngines("pua_");
+  withD1(amounts);
+  type Values = { price?: string; big?: bigint; at?: Date };
+  const day = (n: number) => new Date(Date.UTC(2026, 0, n));
+  /** The predicate, values it matches and values it doesn't, though they would as text or as given. */
+  const cases: Record<string, { where: Expression; inside: Values[]; outside: Values[]; fields?: string[] }> = {
+    "a decimal() from an amount on": { where: gte("price", "10"), inside: [{ price: "10" }, { price: "100.5" }], outside: [{ price: "9.99" }, { price: "2" }, {}] },
+    "a decimal() among amounts": { where: inList("price", ["10", 12]), inside: [{ price: "10.00" }, { price: "12" }], outside: [{ price: "11" }, {}] },
+    "a decimal() between two": { where: and(between("price", 2, "10"), isNotNull("big")), inside: [{ price: "9", big: 1n }, { price: "2", big: 1n }], outside: [{ price: "10.01", big: 1n }, { price: "3" }] },
+    "a decimal() that is the key too": { where: gt("price", "10"), fields: ["price"], inside: [{ price: "12" }, { price: "12.0" }], outside: [{ price: "9" }, { price: "9" }] },
+    "a bigint() from a number on": { where: gt("big", 9), inside: [{ big: 10n }, { big: 9007199254740993n }], outside: [{ big: 9n }, { big: -20n }, {}] },
+    "a bigint() that is one of two": { where: or(eq("big", 5), eq("big", "500")), inside: [{ big: 5n }, { big: 500n }], outside: [{ big: 50n }, { big: -5n }] },
+    "a date() until a day": { where: lte("at", day(10)), inside: [{ at: day(10) }, { at: day(2) }], outside: [{ at: day(11) }, { at: day(20) }, {}] }
+  };
+  const properties = { code: text(), price: decimal({ precision: 12, scale: 2 }), big: bigint(), at: date() };
+  const start = async (backend: Backend, indexes: IndexDecl[] = []) => {
+    const reported: string[] = [];
+    const orm = new RepositoryManager({ backend, onProvisionError: (_model, error) => reported.push(String(error)) });
+    const items = orm.define({ name: "pua_items", properties, indexes });
+    await orm.ready();
+    return { orm, items, reported };
+  };
+  for (const [name, { where, inside, outside, fields = ["code"] }] of Object.entries(cases)) {
+    for (const how of ["declared", "added by a migration"]) {
+      onEveryEngine(amounts, `matches the records a query does: ${name}, ${how}`, async (backend) => {
+        const seeded = await start(backend);
+        for (const [i, values] of outside.entries()) await seeded.items.create({ uuid: `o${i}`, code: "same", ...values });
+        const index = { name: "key", fields, unique: true };
+        if (how !== "declared") await seeded.orm.migrate([{ name: "0001", up: (m) => m.addIndex("pua_items", { ...index, where: where.serialize() }) }]);
+        const { items } = await start(backend, [{ ...index, where }]);
+        const outcomes = [];
+        for (const [i, values] of [...inside, ...outside].entries()) {
+          outcomes.push(await items.create({ uuid: `n${i}`, code: "same", ...values }).then(() => "stored", (error: { code?: string }) => error.code));
+        }
+        const matched = await items.all().filter(where).count();
+        const again = await start(backend, [{ ...index, where }]);
+        const out = { outcomes, matched, reported: again.reported };
+        expect(out).toEqual({ outcomes: ["stored", "UNIQUE_CONSTRAINT", ...outside.map(() => "stored")], matched: 1, reported: [] });
+        return out;
+      });
+    }
+  }
+
+  it("is reported on Mongo, and stops no write, where an earlier release built it to match nothing", async (context) => {
+    await amounts.exclusive("Mongo", async () => {
+      const backend = await amounts.list.find(({ name }) => name === "Mongo")!.open();
+      if (!backend) return context.skip();
+      const { db } = backend as unknown as { db: Db };
+      const text = { $type: ["double", "string", "object", "array", "binData", "objectId", "bool", "date", "int", "long", "decimal"] };
+      // As 3.0.0-rc.9 did: the amount as text, which no stored one is.
+      await db.collection("pua_items").createIndex({ code: 1 }, { name: "key", unique: true, partialFilterExpression: { $and: [{ price: { $gte: "10" } }, { code: text }] } });
+      const index = { name: "key", fields: ["code"], unique: true };
+      const { items, orm, reported } = await start(backend, [{ ...index, where: gte("price", "10") }]);
+      expect(reported).toEqual([expect.stringMatching(/"key" on "pua_items".*matches no record.*m\.dropIndex\("pua_items", "key"\)/s)]);
+      const twice = async (code: string) => {
+        const all = [1, 2].map((n) => items.create({ uuid: `${code}${n}`, code, price: "11" }));
+        return (await Promise.allSettled(all)).map(({ status }) => status);
+      };
+      expect(await twice("a")).toEqual(["fulfilled", "fulfilled"]);
+      await items.removeWhere(eq("uuid", "a2"));
+      await orm.migrate([{ name: "0001", up: (m) => (m.dropIndex("pua_items", "key"), m.addIndex("pua_items", { ...index, where: gte("price", "10").serialize() })) }]);
+      expect(await twice("b")).toEqual(["fulfilled", "rejected"]);
+      expect((await start(backend, [{ ...index, where: gte("price", "10") }])).reported).toEqual([]);
+    });
   });
 });

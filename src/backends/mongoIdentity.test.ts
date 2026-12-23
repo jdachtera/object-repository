@@ -68,13 +68,16 @@ class Coll implements MongoCollection {
     return { modifiedCount: 0 };
   }
   async bulkWrite(ops: object[]): Promise<unknown> {
-    for (const op of ops as Array<Record<string, { filter: MongoFilter; update?: { $set: Record<string, unknown> } }>>) {
+    for (const op of ops as Array<Record<string, { filter: MongoFilter; update?: { $set: Record<string, unknown> }; replacement?: Record<string, unknown> }>>) {
       const upd = op.updateOne;
+      const whole = op.replaceOne;
       const del = op.deleteOne;
       if (upd) {
         const doc = this.docs.find((d) => matches(d, upd.filter));
         if (doc) Object.assign(doc, upd.update!.$set);
         else this.docs.push({ ...upd.update!.$set });
+      } else if (whole) {
+        this.docs = [...this.docs.filter((d) => !matches(d, whole.filter)), { ...whole.replacement }];
       } else if (del) {
         const i = this.docs.findIndex((d) => matches(d, del.filter));
         if (i >= 0) this.docs.splice(i, 1);

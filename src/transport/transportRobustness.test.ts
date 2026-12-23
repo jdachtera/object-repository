@@ -3,19 +3,23 @@
  * reads, turns a gateway's error page into an error, and reopens a dropped change feed;
  * `WebSocketTransport` reconnects its feed after a drop and pings to find a dead connection.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createServer, type Server } from "node:http";
+import { connect, createServer as createStreamServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket as WsClient } from "ws";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { HttpTransport } from "./http/HttpTransport.js";
+import { RemoteBackend } from "./RemoteBackend.js";
+import { StreamTransport } from "./stream/StreamTransport.js";
 import { WebSocketTransport } from "./ws/WebSocketTransport.js";
 import { attachWebSocketServer } from "./ws/attachWebSocketServer.js";
 import { RemoteError } from "../core/errors.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
 import { all } from "../expressions/builders.js";
-import type { WireRequest } from "../core/Transport.js";
+import type { ChangeEvent } from "../core/Backend.js";
+import type { Transport, WireRequest } from "../core/Transport.js";
 
 const ctx = SYSTEM_CONTEXT;
 const query: WireRequest = { method: "query", params: { plan: { model: "U", where: all().serialize(), order: [], paging: { start: 0 } } } as never };
@@ -145,6 +149,61 @@ describe("WebSocketTransport", () => {
     }
   });
 
+  it("backs off from a server that closes each connection at once, until one has stayed up a while", async () => {
+    vi.useFakeTimers();
+    const opened: number[] = [];
+    let last!: { emit(type: string): void };
+    let stays = false;
+    class Socket {
+      readyState = 0;
+      private readonly on = new Map<string, Array<(event: object) => void>>();
+      constructor() {
+        last = this;
+        setTimeout(() => {
+          opened.push(Date.now());
+          this.readyState = 1;
+          this.emit("open");
+          if (!stays) this.close();
+        }, 1);
+      }
+      addEventListener(type: string, listener: (event: object) => void) {
+        this.on.set(type, [...(this.on.get(type) ?? []), listener]);
+      }
+      emit(type: string) {
+        for (const listener of this.on.get(type) ?? []) listener({});
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+        this.emit("close");
+      }
+    }
+    const reconnect = { initialDelayMs: 100, maxDelayMs: 1_000 };
+    const transport = new WebSocketTransport("ws://x", { WebSocket: Socket as unknown as never, reconnect });
+    try {
+      transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
+      await vi.advanceTimersByTimeAsync(4_000);
+      const gaps = () => opened.slice(1).map((at, index) => at - opened[index]!);
+      expect(gaps()).toEqual([101, 201, 401, 801, 1_001, 1_001]);
+      // One that stays up for a while, and is dropped then, comes back after the first delay again …
+      stays = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      const before = opened.length;
+      last.emit("close");
+      await vi.advanceTimersByTimeAsync(102);
+      expect(opened).toHaveLength(before + 1);
+      // … and one dropped right after that later.
+      last.emit("close");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(opened).toHaveLength(before + 1);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(opened).toHaveLength(before + 2);
+    } finally {
+      transport.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("the server answers its heartbeat", async () => {
     const { wss, url } = await start();
     const socket = new WsClient(url);
@@ -231,6 +290,66 @@ describe("transport review regressions", () => {
     expect(gaps[gaps.length - 1]!).toBeGreaterThan(gaps[0]! * 2);
   });
 
+  it("a feed passes over an event that isn't JSON, and doesn't ask for it again", async () => {
+    const last = `caf\u00e9/${"3".repeat(900)}`; // an application's own adapter may name its events as it likes
+    const good = { model: "U", uuid: "good", kind: "saved" };
+    const asked: Array<string | undefined> = [];
+    const { impl } = fakeFetch((_url, init) => {
+      asked.push((init.headers as Record<string, string>)["last-event-id"]);
+      const events = [`id: s.1\ndata: {"model":"U","uuid":`, `id: s.2\ndata: ${JSON.stringify(good)}`, `id: ${last}\ndata: <html>`];
+      return new Response(events.map((event) => `${event}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    });
+    const seen: unknown[] = [];
+    const transport = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx);
+    await vi.waitFor(() => expect(asked.length).toBeGreaterThan(1));
+    stop();
+    expect(seen[0]).toEqual(good);
+    expect(asked.slice(0, 2)).toEqual([undefined, last]);
+  });
+
+  it("a feed reads a large event that comes in many pieces, without going over what it has again for each", async () => {
+    const note = `${"\u00e9".repeat(20_001)}${"x".repeat(12_000_000)}`; // of the first, two bytes each, some piece ends within one
+    const events = [{ model: "U", uuid: "big", kind: "saved", record: { note } }, { model: "U", uuid: "next", kind: "removed" }];
+    const bytes = new TextEncoder().encode(`:ok\n\n${events.map((event, n) => `id: s.${n}\ndata: ${JSON.stringify(event)}\n\n`).join("")}`);
+    let at = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (at >= bytes.length) controller.close();
+        else controller.enqueue(bytes.subarray(at, (at += 8_000)));
+      }
+    });
+    const { impl } = fakeFetch(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const seen: unknown[] = [];
+    const start = performance.now();
+    await new Promise<void>((resolve) => {
+      const transport = new HttpTransport("http://x", { fetch: impl, reconnect: false });
+      transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx, resolve);
+    });
+    expect(performance.now() - start).toBeLessThan(2_500); // some 0.1 s; over 5 s where each piece has all of it searched
+    expect(JSON.stringify(seen) === JSON.stringify(events)).toBe(true);
+  });
+
+  it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed", async (id) => {
+    let asked = 0;
+    const server: Server = createServer((_request, response) => {
+      asked++;
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(`id: ${id}\ndata: {}\n\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const transport = new HttpTransport(url, { reconnect: { initialDelayMs: 5, maxDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
+    try {
+      await vi.waitFor(() => expect(asked).toBeGreaterThan(2));
+    } finally {
+      stop();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
   it("the heartbeat doesn't drop a connection to a server that never answered a ping (an older one)", async () => {
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((resolve) => wss.on("listening", resolve));
@@ -247,6 +366,77 @@ describe("transport review regressions", () => {
     } finally {
       transport.close();
       wss.close();
+    }
+  });
+});
+
+describe("a client survives whatever JSON its server sends", () => {
+  const NONSENSE = [
+    null, 7, "text", true, [], [null], {}, { type: null }, { type: "event" }, { type: "event", event: null, id: 5 }, { type: "event", event: "text" },
+    { type: "event", event: {} }, { type: "event", event: { model: 1, uuid: null, kind: "saved", record: null } }, { type: "event", event: { model: "U", uuid: "x", kind: "saved", record: 5 } },
+    { type: "response" }, { type: "response", id: null }, { type: "error" }, { type: "error", error: null }, { type: "error", error: { message: { toString: 1, valueOf: 1 } } }, { type: "subscribed" }, { type: "hello" }
+  ];
+  const good = { model: "U", uuid: "good", kind: "saved", record: { uuid: "good" } };
+
+  /** A server that sends `frames` to whoever connects, and a transport connected to it. */
+  const servers: Record<string, (frames: unknown[]) => Promise<{ transport: Transport; close(): void }>> = {
+    WebSocketTransport: async (frames) => {
+      const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      wss.on("connection", (socket) => {
+        for (const frame of frames) socket.send(JSON.stringify(frame));
+      });
+      await new Promise<void>((resolve) => wss.on("listening", resolve));
+      const transport = new WebSocketTransport(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}`, { WebSocket: WsClient as unknown as never });
+      return { transport, close: () => (transport.close(), wss.close()) };
+    },
+    StreamTransport: async (frames) => {
+      const server = createStreamServer((socket) => socket.write(frames.map((frame) => `${JSON.stringify(frame)}\n`).join("")));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const transport = new StreamTransport(() => connect((server.address() as AddressInfo).port, "127.0.0.1"));
+      return { transport, close: () => (transport.close(), server.close()) };
+    },
+    HttpTransport: async (frames) => {
+      // Over SSE a frame is the event alone.
+      const events = (frames as Array<{ event?: unknown } | null>).map((frame, index) => `id: ${index}\ndata: ${JSON.stringify(frame?.event ?? null)}\n\n`);
+      const { impl } = fakeFetch((_url, _init, call) => (call > 1 ? new Promise<Response>(() => {}) : new Response(events.join(""), { headers: { "content-type": "text/event-stream" } })));
+      return { transport: new HttpTransport("http://x", { fetch: impl }), close: () => {} };
+    }
+  };
+
+  it.each(Object.keys(servers))("%s: it goes on to deliver the events that are ones", async (name) => {
+    const uncaught: unknown[] = [];
+    const caught = (error: unknown) => uncaught.push(error);
+    process.on("uncaughtException", caught);
+    const { transport, close } = await servers[name]!([...NONSENSE, { type: "event", event: good }]);
+    const seen: ChangeEvent[] = [];
+    const stop = new RemoteBackend(transport, new InMemoryBackend().capabilities).changes((event) => seen.push(event), ctx);
+    try {
+      for (let i = 0; i < 100 && seen.at(-1)?.uuid !== "good"; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen.map((event) => event.uuid)).toEqual(["x", "good"]);
+      expect(uncaught).toEqual([]);
+    } finally {
+      stop();
+      close();
+      process.off("uncaughtException", caught);
+    }
+  });
+
+  it.each(Object.keys(servers))("%s: a listener that throws is reported, and the feed goes on", async (name) => {
+    const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { transport, close } = await servers[name]!([{ type: "event", event: good }, { type: "event", event: { ...good, uuid: "next" } }]);
+    const seen: string[] = [];
+    const stop = transport.subscribe!({ method: "changes", params: {} }, (event) => {
+      seen.push((event as ChangeEvent).uuid);
+      throw new Error("the application's own");
+    }, ctx);
+    try {
+      for (let i = 0; i < 100 && seen.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen).toEqual(["good", "next"]);
+      expect(reported).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      close();
+      reported.mockRestore();
     }
   });
 });

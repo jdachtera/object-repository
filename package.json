@@ -109,7 +109,7 @@
   ],
   "packageManager": "pnpm@10.33.0",
   "scripts": {
-    "prepare": "git config core.hooksPath .githooks || true",
+    "prepare": "node scripts/install-hooks.mjs",
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "typecheck:fixtures": "tsc --noEmit -p tsconfig.fixtures.json",
@@ -125,7 +125,7 @@
     "demo:web": "pnpm run build && node examples/web/server.mjs",
     "demo:web:verify": "pnpm run build && node examples/web/verify.mjs",
     "test:mutation": "stryker run",
-    "check:package": "pnpm build && node scripts/check-package.mjs && pnpm dlx publint@0.3.12"
+    "check:package": "pnpm build && node scripts/check-package.mjs && pnpm exec publint"
   },
   "devDependencies": {
     "@stryker-mutator/core": "^10.1.1",
@@ -136,12 +136,14 @@
     "@vitest/coverage-v8": "5.1.2",
     "fake-indexeddb": "^6.2.5",
     "fast-check": "^4.10.2",
+    "jsr": "0.13.4",
     "mongodb": "^7.10.0",
     "mongodb-memory-server": "^12.0.0",
     "mysql2": "^3.24.5",
     "pg": "^8.23.1",
     "pg-mem": "^3.0.14",
     "playwright-core": "^1.63.0",
+    "publint": "0.3.12",
     "tsup": "^9.0.0",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.13.1",

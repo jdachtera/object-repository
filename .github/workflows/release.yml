@@ -31,7 +31,7 @@ jobs:
       release: ${{ steps.plan.outputs.release }}
       dist-tag: ${{ steps.plan.outputs.dist-tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       # A tag on any other branch stops here.
@@ -53,41 +53,90 @@ jobs:
     if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
-  publish:
+  # What is published, built and checked where no token can publish: everything here runs the dev tooling's
+  # code. No cache either, which other runs on main write.
+  build:
     needs: [plan, ci]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write # npm trusted publishing (with provenance) and JSR's tokenless publish
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
-      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
-      - run: npm install -g npm@11
       - run: pnpm run typecheck
       - run: pnpm run typecheck:fixtures
       - run: pnpm run build
       - run: node scripts/check-package.mjs
-      - run: pnpm dlx publint@0.3.12
+      - run: pnpm exec publint
+      - run: npm pack --ignore-scripts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package
+          path: object-repository-*.tgz
+          if-no-files-found: error
+
+  # Any step of a job with `id-token: write` can publish in this repository's name. So this one installs
+  # nothing but npm itself, by its exact version (npm brings its dependencies along in its tarball).
+  npm:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing, with provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: package
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@11.21.3
       # No token: npm trusts this workflow (package settings on npmjs.com -> Trusted Publisher ->
       # GitHub Actions, repository jdachtera/object-repository, workflow release.yml). It goes by this
       # file's name.
       - name: npm publish (a prerelease under `next`, a release under `latest`)
         env:
           DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
-        run: node scripts/release.mjs published npm || npm publish --provenance --access public --tag "$DIST_TAG"
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node scripts/release.mjs published npm || npm publish "./object-repository-$VERSION.tgz" --provenance --access public --tag "$DIST_TAG"
+
+  # JSR publishes the sources of a checkout, not the tarball. After npm, so nothing it runs can reach the
+  # tarball that goes there. (The token it can ask for would do for npm too, as npm goes by this file's name:
+  # what runs here is locked, or named by its exact version, as in the job before.)
+  jsr:
+    needs: [plan, npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # JSR's tokenless publish
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      # jsr runs Deno, and fetches the latest there is on the day, unchecked, unless it is told of one.
+      - run: npm install --prefix "$RUNNER_TEMP/deno" --ignore-scripts --no-audit --no-fund @deno/linux-x64-glibc@2.9.9
       - name: jsr publish
-        run: node scripts/release.mjs published jsr || pnpm dlx jsr@0.13.4 publish
+        env:
+          DENO_BIN_PATH: ${{ runner.temp }}/deno/node_modules/@deno/linux-x64-glibc/deno
+        run: node scripts/release.mjs published jsr || pnpm exec jsr publish
 
   # The tag of a release from main. (A tag this token pushes starts no workflow.)
   tag:
-    needs: [plan, publish]
+    needs: [plan, npm, jsr]
     runs-on: ubuntu-latest
     permissions:
       contents: write
