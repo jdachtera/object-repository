@@ -1,6 +1,7 @@
 import type { Context } from "../../core/types.ts";
 import { SCHEMA_HEADER, type Transport, type WireRequest, type WireResponse, type WireUnsubscribe } from "../../core/Transport.ts";
 import { ObjectRepositoryError, RemoteError } from "../../core/errors.ts";
+import { TextGatherer } from "../bytes.ts";
 import { deliverEvent } from "../deliverEvent.ts";
 
 export interface HttpTransportOptions {
@@ -186,32 +187,49 @@ export class HttpTransport implements Transport {
       };
 
       const reader = body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+      const line = new TextGatherer(Infinity);
+      let frame: string[] = [];
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (value) buffer += decoder.decode(value, { stream: true });
-
-        let boundary: number;
-        while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          announce(frame.trim() === ":resumed");
+        for (let start = 0; start < value.byteLength; ) {
+          const newline = value.indexOf(0x0a, start);
+          line.add(value.subarray(start, newline < 0 ? undefined : newline));
+          if (newline < 0) break;
+          start = newline + 1;
+          const text = line.take();
+          if (text) {
+            frame.push(text);
+            continue;
+          }
+          // An empty line ends the frame. One the connection drops in the middle of was not delivered.
+          announce(frame.length === 1 && frame[0] === ":resumed");
           let id: string | undefined;
-          for (const line of frame.split("\n")) {
-            if (line.startsWith("id:")) id = line.slice(3).trim();
-            else if (line.startsWith("data:")) {
-              deliverEvent(JSON.parse(line.slice(5).trim()), [onEvent]);
-              if (id) feed.lastId = id;
+          for (const field of frame) {
+            if (field.startsWith("id:")) id = field.slice(3).trim();
+            else if (field.startsWith("data:")) {
+              deliverEvent(parsed(field.slice(5)), [onEvent]);
+              // Also past one that can't be read: asked for again, it would come again. An id no header can hold
+              // would fail every request from here on.
+              if (id && /^[\x20-\x7e\x80-\xff]{1,1000}$/.test(id)) feed.lastId = id;
             }
           }
+          frame = [];
         }
       }
     } catch {
       // Aborted by the caller, or the connection dropped.
     }
     return "ended";
+  }
+}
+
+/** An event's text as JSON; `undefined` where it isn't any. */
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }
 

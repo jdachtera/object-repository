@@ -3126,7 +3126,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const baseline = this.cache.getBaseline(instance.uuid as Uuid);
     if (baseline) {
       for (const key of Object.keys(baseline)) {
-        if (key === "uuid" || key in this.properties || RESERVED_RECORD_FIELDS.has(key)) continue;
+        if (key === "uuid" || Object.prototype.hasOwnProperty.call(this.properties, key) || RESERVED_RECORD_FIELDS.has(key)) continue;
         if (this.derived.some((field) => field.name === key)) continue; // computed afresh (`storedRecord`)
         json[key] = baseline[key] as JsonValue;
       }

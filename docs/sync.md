@@ -77,6 +77,16 @@ await backend.reconcile(ctx);
 `InMemoryBackend` (ephemeral). `fieldLevel: true` gives per-field last-write-wins, so concurrent edits to
 different fields of one record both survive. **Set it the same on every client.**
 
+**A local store belongs to one account.** It holds what the server let that user read and the edits still to be
+pushed, which go out as whoever reconciles next. Emptying it for the next user isn't enough: a reconcile under way
+when they signed out goes on, storing its answer and pushing, also after the function `watch()` returned was called.
+Open a database for each account, `new IndexedDBBackend({ name: "app-" + userId })`, with a `SyncBackend` and a
+transport of its own, one that keeps sending that account's token.
+
+**And it is the server's to write to.** A replica stores whatever models the server sends, so that a later build finds
+the records of one this build doesn't declare. Only the library's own bookkeeping is out of its reach. What an
+application keeps on the device without syncing it goes into another database.
+
 Reads are the local store's: filters, sorting, paging and counting run in it, and so do `search(…, { index })`
 and `nearest(…)` where it has a text or vector search of its own. A portable index's word lists and compact
 vectors are kept by each replica for itself and never sent.

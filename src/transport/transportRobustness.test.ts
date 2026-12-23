@@ -149,6 +149,61 @@ describe("WebSocketTransport", () => {
     }
   });
 
+  it("backs off from a server that closes each connection at once, until one has stayed up a while", async () => {
+    vi.useFakeTimers();
+    const opened: number[] = [];
+    let last!: { emit(type: string): void };
+    let stays = false;
+    class Socket {
+      readyState = 0;
+      private readonly on = new Map<string, Array<(event: object) => void>>();
+      constructor() {
+        last = this;
+        setTimeout(() => {
+          opened.push(Date.now());
+          this.readyState = 1;
+          this.emit("open");
+          if (!stays) this.close();
+        }, 1);
+      }
+      addEventListener(type: string, listener: (event: object) => void) {
+        this.on.set(type, [...(this.on.get(type) ?? []), listener]);
+      }
+      emit(type: string) {
+        for (const listener of this.on.get(type) ?? []) listener({});
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+        this.emit("close");
+      }
+    }
+    const reconnect = { initialDelayMs: 100, maxDelayMs: 1_000 };
+    const transport = new WebSocketTransport("ws://x", { WebSocket: Socket as unknown as never, reconnect });
+    try {
+      transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
+      await vi.advanceTimersByTimeAsync(4_000);
+      const gaps = () => opened.slice(1).map((at, index) => at - opened[index]!);
+      expect(gaps()).toEqual([101, 201, 401, 801, 1_001, 1_001]);
+      // One that stays up for a while, and is dropped then, comes back after the first delay again …
+      stays = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      const before = opened.length;
+      last.emit("close");
+      await vi.advanceTimersByTimeAsync(102);
+      expect(opened).toHaveLength(before + 1);
+      // … and one dropped right after that later.
+      last.emit("close");
+      await vi.advanceTimersByTimeAsync(200);
+      expect(opened).toHaveLength(before + 1);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(opened).toHaveLength(before + 2);
+    } finally {
+      transport.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("the server answers its heartbeat", async () => {
     const { wss, url } = await start();
     const socket = new WsClient(url);
@@ -233,6 +288,66 @@ describe("transport review regressions", () => {
     const gaps = at.slice(1).map((t, i) => t - at[i]!);
     expect(gaps.length).toBeGreaterThan(2);
     expect(gaps[gaps.length - 1]!).toBeGreaterThan(gaps[0]! * 2);
+  });
+
+  it("a feed passes over an event that isn't JSON, and doesn't ask for it again", async () => {
+    const last = `caf\u00e9/${"3".repeat(900)}`; // an application's own adapter may name its events as it likes
+    const good = { model: "U", uuid: "good", kind: "saved" };
+    const asked: Array<string | undefined> = [];
+    const { impl } = fakeFetch((_url, init) => {
+      asked.push((init.headers as Record<string, string>)["last-event-id"]);
+      const events = [`id: s.1\ndata: {"model":"U","uuid":`, `id: s.2\ndata: ${JSON.stringify(good)}`, `id: ${last}\ndata: <html>`];
+      return new Response(events.map((event) => `${event}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    });
+    const seen: unknown[] = [];
+    const transport = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx);
+    await vi.waitFor(() => expect(asked.length).toBeGreaterThan(1));
+    stop();
+    expect(seen[0]).toEqual(good);
+    expect(asked.slice(0, 2)).toEqual([undefined, last]);
+  });
+
+  it("a feed reads a large event that comes in many pieces, without going over what it has again for each", async () => {
+    const note = `${"\u00e9".repeat(20_001)}${"x".repeat(12_000_000)}`; // of the first, two bytes each, some piece ends within one
+    const events = [{ model: "U", uuid: "big", kind: "saved", record: { note } }, { model: "U", uuid: "next", kind: "removed" }];
+    const bytes = new TextEncoder().encode(`:ok\n\n${events.map((event, n) => `id: s.${n}\ndata: ${JSON.stringify(event)}\n\n`).join("")}`);
+    let at = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (at >= bytes.length) controller.close();
+        else controller.enqueue(bytes.subarray(at, (at += 8_000)));
+      }
+    });
+    const { impl } = fakeFetch(() => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+    const seen: unknown[] = [];
+    const start = performance.now();
+    await new Promise<void>((resolve) => {
+      const transport = new HttpTransport("http://x", { fetch: impl, reconnect: false });
+      transport.subscribe({ method: "changes", params: {} }, (event) => seen.push(event), ctx, resolve);
+    });
+    expect(performance.now() - start).toBeLessThan(2_500); // some 0.1 s; over 5 s where each piece has all of it searched
+    expect(JSON.stringify(seen) === JSON.stringify(events)).toBe(true);
+  });
+
+  it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed", async (id) => {
+    let asked = 0;
+    const server: Server = createServer((_request, response) => {
+      asked++;
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(`id: ${id}\ndata: {}\n\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const transport = new HttpTransport(url, { reconnect: { initialDelayMs: 5, maxDelayMs: 5 } });
+    const stop = transport.subscribe({ method: "changes", params: {} }, () => {}, ctx);
+    try {
+      await vi.waitFor(() => expect(asked).toBeGreaterThan(2));
+    } finally {
+      stop();
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   it("the heartbeat doesn't drop a connection to a server that never answered a ping (an older one)", async () => {
