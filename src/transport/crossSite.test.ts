@@ -1,0 +1,249 @@
+/**
+ * A page of another origin in the browser of a signed-in user: the browser sends the user's cookie with what the
+ * page sends, so a host has to tell by other means whether the page may use it. A bearer token is no such thing:
+ * only a page that knows it can send it.
+ */
+import { describe, it, expect } from "vitest";
+import { createServer } from "node:http";
+import net, { type AddressInfo } from "node:net";
+import { WebSocketServer, WebSocket } from "ws";
+import { createRequestListener } from "./http/createRequestListener.js";
+import { createFetchHandler } from "./http/createFetchHandler.js";
+import { HttpTransport } from "./http/HttpTransport.js";
+import { attachWebSocketServer, type UpgradeRequest } from "./ws/attachWebSocketServer.js";
+import { attachStreamServer } from "./stream/attachStreamServer.js";
+import { DurableObjectSocketHost, type HibernatableSocket } from "./ws/DurableObjectSocketHost.js";
+import type { AllowedOrigins } from "./crossSite.js";
+import type { TransportAdapter } from "../core/Transport.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
+
+const port = (server: { address(): unknown }) => (server.address() as AddressInfo).port;
+const body = `{"method":"command","params":{"name":"transfer"}}`;
+
+/** An adapter that notes what reached it. */
+function noting() {
+  const reached: string[] = [];
+  const adapter: TransportAdapter = { handle: async ({ method }) => (reached.push(method), { ok: true }) };
+  const context = () => (reached.push("context"), SYSTEM_CONTEXT);
+  return { reached, adapter, context };
+}
+
+describe("POST /rpc takes JSON alone, which a page of another origin can't send unasked", () => {
+  type Post = (init: RequestInit) => Promise<Response>;
+  const hosts: Record<string, (run: (post: Post, reached: string[]) => Promise<void>) => Promise<void>> = {
+    "the HTTP listener": async (run) => {
+      const { reached, adapter, context } = noting();
+      const server = createServer(createRequestListener(adapter, { context }));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        await run((init) => fetch(`http://127.0.0.1:${port(server)}/rpc`, { method: "POST", ...init }), reached);
+      } finally {
+        server.closeAllConnections();
+        server.close();
+      }
+    },
+    "the fetch handler": async (run) => {
+      const { reached, adapter, context } = noting();
+      const handle = createFetchHandler(adapter, { context });
+      await run((init) => handle(new Request("http://worker.example/rpc", { method: "POST", ...init })), reached);
+    }
+  };
+
+  describe.each(Object.entries(hosts))("%s", (_name, withHost) => {
+    it("refuses every other content type with 415, before it asks who sent it", async () => {
+      await withHost(async (post, reached) => {
+        for (const type of [
+          "text/plain",
+          "text/plain;charset=UTF-8",
+          "text/plain; x=application/json",
+          "text/plain, application/json",
+          "application/x-www-form-urlencoded",
+          "multipart/form-data; boundary=application/json",
+          "application/jsonp",
+          "application/x+jsonx",
+          "json",
+          "+json"
+        ]) {
+          const res = await post({ body, headers: { "content-type": type } });
+          expect([type, res.status]).toEqual([type, 415]);
+          expect(await res.json()).toEqual({
+            ok: false,
+            error: { code: "UNSUPPORTED_MEDIA_TYPE", message: "Send the request with the header content-type: application/json." }
+          });
+        }
+        // A Blob without a type is sent without the header, and without asking first.
+        expect((await post({ body: new Blob([body]) })).status).toBe(415);
+        expect((await post({ body: new TextEncoder().encode(body) })).status).toBe(415);
+        expect(reached).toEqual([]);
+      });
+    });
+
+    it("takes JSON however it is written, and what every HttpTransport sends", async () => {
+      await withHost(async (post, reached) => {
+        for (const type of ["application/json", "application/json; charset=utf-8", "Application/JSON ;charset=utf-8", "application/vnd.api+json", "application/problem+json; v=1"]) {
+          expect([type, (await post({ body, headers: { "content-type": type } })).status]).toEqual([type, 200]);
+        }
+        // A client that names the header itself, in another spelling, sends both.
+        const transport = new HttpTransport("", { fetch: (_url, init) => post(init!), headers: { "Content-Type": "application/json" } });
+        expect(await transport.request({ method: "count", params: {} }, SYSTEM_CONTEXT)).toEqual({ ok: true });
+        expect(reached.filter((what) => what !== "context")).toEqual([...Array<string>(5).fill("command"), "count"]);
+      });
+    });
+  });
+});
+
+describe("a WebSocket upgrade from a page of another origin", () => {
+  /** Whether an upgrade with these headers is let in, and what the host said otherwise. */
+  type Dial = (headers: Record<string, string>) => Promise<{ admitted: boolean; code: number; says: string }>;
+  const HOST = "app.example.com";
+
+  const hosts: Record<string, (options: { allowedOrigins?: AllowedOrigins }, run: (dial: Dial, reached: string[]) => Promise<void>) => Promise<void>> = {
+    "the WebSocket server": async (options, run) => {
+      const { reached, adapter, context } = noting();
+      const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+      attachWebSocketServer(server, adapter, { ...options, context });
+      await new Promise<void>((resolve) => server.on("listening", resolve));
+      const dial: Dial = (headers) =>
+        new Promise((resolve) => {
+          const socket = new WebSocket(`ws://127.0.0.1:${port(server)}`, { headers: { host: HOST, ...headers } });
+          socket.on("error", () => {});
+          socket.on("open", () => socket.send(`{"type":"request","id":1,"op":{"method":"query"}}`));
+          socket.on("message", () => (resolve({ admitted: true, code: 0, says: "" }), socket.close()));
+          socket.on("close", (code, reason) => resolve({ admitted: false, code, says: String(reason) }));
+        });
+      try {
+        await run(dial, reached);
+      } finally {
+        server.close();
+      }
+    },
+    "the Durable Object host": async (options, run) => {
+      const { reached, adapter, context } = noting();
+      const Pair = class {
+        0 = {};
+        1: HibernatableSocket = { send: () => {}, close: () => {}, serializeAttachment: () => {}, deserializeAttachment: () => null };
+      };
+      const host = new DurableObjectSocketHost({ acceptWebSocket: () => void reached.push("accepted"), getWebSockets: () => [] }, adapter, { ...options, context, WebSocketPair: Pair });
+      await run(async (headers) => {
+        reached.length = 0;
+        // Node's Response has no status 101: past the pair is let in.
+        const response = await host.upgrade(new Request("https://room.internal/", { headers: { upgrade: "websocket", host: HOST, ...headers } })).catch(() => null);
+        return { admitted: reached.includes("accepted"), code: response?.status ?? 101, says: response ? await response.text() : "" };
+      }, reached);
+    }
+  };
+
+  const cookie = "session=alice";
+
+  describe.each(Object.entries(hosts))("%s", (name, withHost) => {
+    it("is refused where it brings the user's cookie, before `context` runs, and told what to set", async () => {
+      await withHost({}, async (dial, reached) => {
+        for (const headers of [
+          { cookie, origin: "https://evil.example" },
+          { cookie, origin: "https://blog.example.com" }, // a sibling, to which SameSite=Strict makes no difference
+          { cookie, origin: `https://${HOST}.evil.example` },
+          { cookie, origin: `https://evil.example/${HOST}` },
+          { cookie, origin: `https://${HOST}@evil.example` },
+          { cookie, origin: `https://${HOST}:8443` }, // another port is another origin
+          { cookie, origin: "null" }, // a sandboxed frame
+          { cookie, origin: "file://" },
+          { cookie, origin: "not an origin" },
+          { cookie, origin: "https://evil.example", "sec-fetch-site": "same-site" },
+          { cookie, origin: "https://evil.example", "sec-fetch-site": "cross-site", authorization: "Bearer t" },
+          { cookie, origin: "https://evil.example", "x-forwarded-host": "app.internal" },
+          // A browser adds the user's password for the server as it adds the cookie.
+          { authorization: "Basic dTpw", origin: "https://evil.example" },
+          { authorization: "Negotiate abc", origin: "https://evil.example" }
+        ] as Record<string, string>[]) {
+          const answer = await dial(headers);
+          expect([headers, answer.admitted]).toEqual([headers, false]);
+          expect(answer.code).toBe(name.includes("Durable") ? 403 : 1008);
+          expect(answer.says).toContain("allowedOrigins");
+        }
+        expect(reached).toEqual([]);
+      });
+    });
+
+    it("is let in from the server's own origin, whatever a proxy in front of it calls the server", async () => {
+      await withHost({}, async (dial) => {
+        for (const headers of [
+          { cookie, origin: `https://${HOST}` },
+          { cookie, origin: `http://${HOST.toUpperCase()}` },
+          { cookie, origin: `https://${HOST}`, host: `${HOST}:443` },
+          { cookie, origin: "http://localhost:5173", host: "localhost:5173" },
+          { cookie, origin: `https://${HOST}`, host: "127.0.0.1:8080", "x-forwarded-host": HOST },
+          { cookie, origin: `https://${HOST}`, host: "127.0.0.1:8080", "x-forwarded-host": `${HOST}, inner.proxy` },
+          { cookie, origin: `https://${HOST}`, host: "127.0.0.1:8080", "sec-fetch-site": "same-origin" }
+        ] as Record<string, string>[]) {
+          expect([headers, (await dial(headers)).admitted]).toEqual([headers, true]);
+        }
+      });
+    });
+
+    it("is let in where it brings nothing of the user's: a token of the page's own, or no page at all", async () => {
+      await withHost({}, async (dial) => {
+        for (const headers of [
+          { origin: "https://front.example" }, // a ticket in the URL
+          { origin: "https://front.example", authorization: "Bearer t" },
+          { cookie }, // a Node client
+          { authorization: "Basic dTpw" },
+          {}
+        ] as Record<string, string>[]) {
+          expect([headers, (await dial(headers)).admitted]).toEqual([headers, true]);
+        }
+      });
+    });
+
+    it("is let in from the origins the server names, and no others", async () => {
+      await withHost({ allowedOrigins: ["https://front.example/", "http://localhost:5173", "capacitor://localhost", "HTTPS://Shop.Example:443"] }, async (dial) => {
+        for (const origin of ["https://front.example", "http://localhost:5173", "capacitor://localhost", "https://shop.example", `https://${HOST}`]) {
+          expect([origin, (await dial({ cookie, origin })).admitted]).toEqual([origin, true]);
+        }
+        for (const origin of ["http://front.example", "https://front.example:8443", "http://localhost:5174", "https://a.front.example", "ionic://localhost", "null"]) {
+          expect([origin, (await dial({ cookie, origin })).admitted]).toEqual([origin, false]);
+        }
+      });
+      await withHost({ allowedOrigins: (origin) => origin.endsWith(".preview.example") || origin === "null" }, async (dial) => {
+        expect((await dial({ cookie, origin: "https://pr-7.preview.example" })).admitted).toBe(true);
+        expect((await dial({ cookie, origin: "null" })).admitted).toBe(true);
+        expect((await dial({ cookie, origin: "https://evil.example" })).admitted).toBe(false);
+      });
+    });
+
+    it("needs the origins written as origins", async () => {
+      for (const allowed of ["front.example", "*", "null", ""]) {
+        await expect(withHost({ allowedOrigins: [allowed] }, async () => {})).rejects.toThrow(`allowedOrigins: ${JSON.stringify(allowed)} is no origin`);
+      }
+    });
+  });
+
+  it("compares with the URL where a Worker hands on a request without its Host", async () => {
+    const host = new DurableObjectSocketHost({ acceptWebSocket: () => {}, getWebSockets: () => [] }, noting().adapter);
+    const upgrade = (origin: string) => host.upgrade(new Request(`https://${HOST}/room`, { headers: { upgrade: "websocket", cookie, origin } }));
+    await expect(upgrade(`https://${HOST}`)).rejects.toThrow("WebSocketPair"); // let in, as far as Node goes
+    expect((await upgrade("https://evil.example")).status).toBe(403);
+  });
+
+  it("asks nothing of a server that hands on no upgrade request", () => {
+    let connected!: (socket: never, request: UpgradeRequest) => void;
+    attachWebSocketServer({ on: (_event, listener) => void (connected = listener as never) }, noting().adapter);
+    expect(() => connected({ on: () => {}, send: () => {}, close: () => {} } as never, undefined as never)).not.toThrow();
+  });
+});
+
+describe("the stream server on a TCP port", () => {
+  it("closes on a browser's request, whose body would be read as frames", async () => {
+    const { reached, adapter } = noting();
+    const server = net.createServer();
+    attachStreamServer(server, adapter);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      // What `fetch(url, { method: "POST", mode: "no-cors", body })` puts on the wire.
+      const answer = fetch(`http://127.0.0.1:${port(server)}/`, { method: "POST", body: `\n{"type":"request","id":1,"op":{"method":"persist"}}\n` });
+      await answer.then((res) => res.text()).catch(() => {});
+      expect(reached).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+});

@@ -23,7 +23,8 @@ const withServer = async (adapter: TransportAdapter, options: HttpServerOptions 
   }
 };
 
-const post = (url: string, body: string) => fetch(`${url}/rpc`, { method: "POST", body });
+const JSON_TYPE = { "content-type": "application/json" };
+const post = (url: string, body: string) => fetch(`${url}/rpc`, { method: "POST", headers: JSON_TYPE, body });
 
 describe("createRequestListener", () => {
   it("answers 401 UNAUTHORIZED when the context hook throws or rejects", async () => {
@@ -99,8 +100,8 @@ describe("createRequestListener", () => {
   it("serves RPC and the change feed on custom paths", async () => {
     const adapter = new BackendAdapter({ backend: new InMemoryBackend(), models: null });
     await withServer(adapter, { rpcPath: "/api/call", changesPath: "/api/stream" }, async (url) => {
-      expect((await fetch(`${url}/rpc`, { method: "POST", body: "{}" })).status).toBe(404);
-      expect((await fetch(`${url}/api/call`, { method: "POST", body: "nope" })).status).toBe(400);
+      expect((await fetch(`${url}/rpc`, { method: "POST", headers: JSON_TYPE, body: "{}" })).status).toBe(404);
+      expect((await fetch(`${url}/api/call`, { method: "POST", headers: JSON_TYPE, body: "nope" })).status).toBe(400);
       const stream = await fetch(`${url}/api/stream`);
       expect(stream.status).toBe(200);
       expect(stream.headers.get("content-type")).toBe("text/event-stream");

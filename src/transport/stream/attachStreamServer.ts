@@ -131,6 +131,13 @@ export function attachStreamServer(
     attachLineReader(socket, {
       maxFrameBytes,
       onLine: (line) => {
+        if (closed) return;
+        // A page in any browser can send a POST to a TCP port it can reach, and each line of its body would be a frame.
+        if (/^[A-Z]+ \S+ HTTP\/\d/.test(line)) {
+          closeWithError(socket, { code: "BAD_FRAME", message: "This is no HTTP server." });
+          closed = true;
+          return;
+        }
         if (ctx) {
           handleAuthedLine(line, ctx);
           return;

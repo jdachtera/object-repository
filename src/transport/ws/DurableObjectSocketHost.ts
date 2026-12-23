@@ -5,6 +5,7 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import { generateUuid } from "../../core/uuid.ts";
 import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
+import { FOREIGN_ORIGIN, foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /**
@@ -33,6 +34,11 @@ export interface DurableObjectSocketHostOptions {
    * `ws` host). A throw rejects the upgrade with 401. Defaults to the anonymous `SYSTEM_CONTEXT`.
    */
   context?: (request: Request) => Context | Promise<Context>;
+  /**
+   * The other origins whose pages may connect with the user's cookie, as on the `ws` host: `upgrade()` answers any
+   * other 403, before `context` runs.
+   */
+  allowedOrigins?: AllowedOrigins;
   /**
    * Gate for events handed to `publish()`. Feed events from the adapter are already filtered by any
    * `PolicyBackend` below it; published events bypass the backend, so this is their only filter.
@@ -86,12 +92,14 @@ const closeCodeFor = (code: number): number => (code === 1000 || (code >= 3000 &
 export class DurableObjectSocketHost<S extends HibernatableSocket> {
   /** Change-feed subscription per socket id, so each socket gets the events its own context may see. */
   private readonly feeds = new Map<string, Unsubscribe>();
+  private readonly foreign: ReturnType<typeof foreignUpgrade>;
 
   constructor(
     private readonly state: DurableObjectStateLike<S>,
     private readonly adapter: TransportAdapter,
     private readonly options: DurableObjectSocketHostOptions = {}
   ) {
+    this.foreign = foreignUpgrade(options.allowedOrigins);
     for (const socket of state.getWebSockets()) this.tryFeed(socket);
   }
 
@@ -100,6 +108,8 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected a WebSocket upgrade.", { status: 426, headers: { Upgrade: "websocket" } });
     }
+    const header = (name: string) => request.headers.get(name) ?? (name === "host" ? new URL(request.url).host : null);
+    if (this.foreign(header)) return new Response(FOREIGN_ORIGIN, { status: 403 });
     let ctx: Context;
     try {
       ctx = await (this.options.context ?? ((): Context => SYSTEM_CONTEXT))(request);
@@ -116,7 +126,10 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
     return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
   }
 
-  /** Accept an already-created server socket under `ctx` (for callers that build the pair themselves). */
+  /**
+   * Accept an already-created server socket under `ctx`, for callers that build the pair themselves. They also
+   * judge its request themselves: whom it is from and, if a cookie says so, its `Origin` (`allowedOrigins`).
+   */
   accept(socket: S, ctx: Context): void {
     this.state.acceptWebSocket(socket);
     socket.serializeAttachment({ host: "object-repository", id: generateUuid(), ctx } satisfies Attachment);

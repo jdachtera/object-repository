@@ -5,6 +5,7 @@ import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter, type WireError } from "../../core/Transport.ts";
 import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { TextGatherer } from "../bytes.ts";
+import { isJson, NOT_JSON } from "../crossSite.ts";
 
 export interface HttpServerOptions {
   /**
@@ -21,6 +22,8 @@ export interface HttpServerOptions {
 /**
  * A `node:http`-compatible request listener that exposes a `BackendAdapter` over HTTP
  * (ARCHITECTURE.md §10): `POST /rpc` for request/response, `GET /changes` for the SSE change feed.
+ * A request that isn't sent as `content-type: application/json` is refused (415): without it, a page of
+ * another origin could send one with the user's cookie.
  * Only `node:http` *types* are imported (erased at build), so this stays free of a runtime Node
  * dependency; mount it with `http.createServer(listener)` or adapt it to any framework.
  */
@@ -35,6 +38,7 @@ export function createRequestListener(
 
   return (req, res) => {
     if (req.method === "POST" && req.url === rpcPath) {
+      if (!isJson(req.headers["content-type"])) return refuse(res, 415, NOT_JSON);
       const body = new TextGatherer(maxBodyBytes);
       let aborted = false;
       // Stop buffering and reject before the process runs out of memory.

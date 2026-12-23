@@ -2,12 +2,13 @@ import type { Context } from "../../core/types.ts";
 import { SYSTEM_CONTEXT } from "../../core/types.ts";
 import type { TransportAdapter, WireError, WireRequest } from "../../core/Transport.ts";
 import { CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
+import { FOREIGN_ORIGIN, foreignUpgrade, type AllowedOrigins } from "../crossSite.ts";
 import { errorFrame, eventFrame, replyToFrame, subscribeMessage, subscribedFrame } from "./frames.ts";
 
 /** Minimal `ws`-style socket/server surfaces, so this stays free of a runtime `ws` dependency. */
 interface SocketLike {
   send(data: string): void;
-  close(): void;
+  close(code?: number, reason?: string): void;
   on(event: "message", listener: (data: unknown) => void): void;
   on(event: "close", listener: () => void): void;
   on(event: "error", listener: (error: unknown) => void): void;
@@ -29,6 +30,13 @@ export interface WebSocketServerOptions {
    * (parity with the HTTP listener). May be async. Defaults to the anonymous `SYSTEM_CONTEXT`.
    */
   context?: (request: UpgradeRequest) => Context | Promise<Context>;
+  /**
+   * The other origins whose pages may connect with the user's cookie: a list (`["https://app.example.com"]`), or a
+   * function that judges one. A browser sends the cookie whichever page connects, so a connection with a cookie
+   * from an origin that is neither the server's own (`Host`, `X-Forwarded-Host`) nor allowed here is closed
+   * (1008), before `context` runs. One without a cookie (a token, a client that is no browser) isn't judged.
+   */
+  allowedOrigins?: AllowedOrigins;
 }
 
 /**
@@ -43,11 +51,13 @@ export function attachWebSocketServer(
   options: WebSocketServerOptions = {}
 ): void {
   const contextFor = options.context ?? ((): Context => SYSTEM_CONTEXT);
+  const foreign = foreignUpgrade(options.allowedOrigins);
 
   server.on("connection", (socket, request) => {
     // A socket emits `error` for a malformed frame or a broken connection, and an `error` event with no
     // listener is thrown — one bad client would crash the process and drop every other connection.
     socket.on("error", () => socket.close());
+    if (foreign((name) => request?.headers?.[name]?.toString())) return socket.close(1008, FOREIGN_ORIGIN);
 
     // Listen from the start: frames that arrive while an async `context()` is still resolving are
     // held and answered once it has, rather than dropped, which would leave that client hanging.

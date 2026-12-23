@@ -31,7 +31,9 @@ function transportFor(handler: (request: Request) => Promise<Response>, options:
   return new HttpTransport(BASE, { ...options, fetch: (input, init) => handler(new Request(input, init)) });
 }
 
-const call = (handler: (request: Request) => Promise<Response>, path: string, init?: RequestInit) => handler(new Request(`${BASE}${path}`, init));
+const JSON_TYPE = { "content-type": "application/json" };
+const call = (handler: (request: Request) => Promise<Response>, path: string, init?: RequestInit) =>
+  handler(new Request(`${BASE}${path}`, { ...init, headers: { ...(init?.method === "POST" ? JSON_TYPE : {}), ...(init?.headers as Record<string, string>) } }));
 const code = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
 
 describe("createFetchHandler", () => {
@@ -129,7 +131,7 @@ describe("createFetchHandler", () => {
         controller.enqueue(new Uint8Array(8));
       }
     });
-    const streamed = await handler(new Request(`${BASE}/rpc`, { method: "POST", body, duplex: "half" } as RequestInit));
+    const streamed = await handler(new Request(`${BASE}/rpc`, { method: "POST", headers: JSON_TYPE, body, duplex: "half" } as RequestInit));
     expect(streamed.status).toBe(413);
     expect(pulled).toBeLessThan(10);
   });

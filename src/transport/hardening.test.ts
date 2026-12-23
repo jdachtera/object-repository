@@ -233,7 +233,7 @@ describe("HTTP body size cap", () => {
   it("rejects an oversized body with 413 instead of buffering it", async () => {
     const { server, url } = await start(1000);
     try {
-      const res = await fetch(url, { method: "POST", body: "x".repeat(5000) });
+      const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: "x".repeat(5000) });
       expect(res.status).toBe(413);
       const json = (await res.json()) as { error: { code: string } };
       expect(json.error.code).toBe("PAYLOAD_TOO_LARGE");
@@ -247,6 +247,7 @@ describe("HTTP body size cap", () => {
     try {
       const res = await fetch(url, {
         method: "POST",
+        headers: { "content-type": "application/json" },
         body: JSON.stringify({ method: "query", params: { plan: { model: "X", where: { type: "all" }, order: [], paging: { start: 0 } } } })
       });
       expect(res.status).toBe(200);

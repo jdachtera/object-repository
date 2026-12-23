@@ -67,6 +67,22 @@ as the system context**, which a `PolicyBackend` typically lets do anything. A f
 refuses the request (HTTP) or closes the connection (WebSocket). For a WebSocket, the context is
 resolved once per connection from the upgrade request: short-lived tokens need a reconnect to refresh.
 
+**Cookies.** A browser sends a cookie with every request to its server, whichever page made the request, so a
+session cookie alone doesn't say that your own page did. Set it `HttpOnly; Secure; SameSite=Lax` (or
+`Strict`), which keeps other sites' pages from using it, though not those of another subdomain. The hosts do the
+rest: `POST /rpc` takes `content-type: application/json` alone (415 otherwise), which a page of another origin can
+send only once your server has allowed it (CORS: name your own front ends there, never every origin with
+credentials), and a WebSocket is refused when it brings a cookie from a page whose origin isn't the server's own.
+That is told by `Host`, or by the `X-Forwarded-Host` of a proxy. A front end on another origin (another
+subdomain or port included) that connects to `attachWebSocketServer` or `DurableObjectSocketHost` has to be
+named, even where the cookie is not the one you sign users in by:
+
+```ts
+attachWebSocketServer(wss, adapter, { context: authenticate, allowedOrigins: ["https://app.example.com"] });
+```
+
+A bearer token, or a ticket in the WebSocket's URL, is only sent by a page that has it, and needs none of this.
+
 On the client, `HttpTransport`'s `headers` option sends the token, from a function when it is refreshed:
 `headers: async () => ({ authorization: `Bearer ${await token()}` })`.
 

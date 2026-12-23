@@ -4,6 +4,7 @@ import type { WireRequest } from "../../core/Transport.ts";
 import { SCHEMA_HEADER, type TransportAdapter } from "../../core/Transport.ts";
 import { answer, CHANGES, INTERNAL, subscribeSafely, tell } from "../answer.ts";
 import { TextGatherer } from "../bytes.ts";
+import { isJson, NOT_JSON } from "../crossSite.ts";
 
 export interface FetchHandlerOptions {
   /**
@@ -43,6 +44,7 @@ export function createFetchHandler(adapter: TransportAdapter, options: FetchHand
     const path = new URL(request.url).pathname;
 
     if (request.method === "POST" && path === rpcPath) {
+      if (!isJson(request.headers.get("content-type"))) return json(415, { ok: false, error: NOT_JSON });
       const body = await readBody(request, maxBodyBytes);
       if (body === null) {
         return json(413, { ok: false, error: { code: "PAYLOAD_TOO_LARGE", message: `Body exceeds ${maxBodyBytes} bytes.` } });
