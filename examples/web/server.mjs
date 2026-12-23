@@ -218,7 +218,8 @@ const server = createServer(async (req, res) => {
     return send(res, 200, body, TYPES[extname(file)] ?? "application/octet-stream");
   } catch (err) {
     if (err.code === "ENOENT") return send(res, 404, "Not found", "text/plain");
-    return json(res, 500, { error: String(err?.message ?? err) });
+    console.error(err);
+    return json(res, 500, { error: "Internal error" });
   }
 });
 
