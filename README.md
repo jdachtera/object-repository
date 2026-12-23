@@ -46,13 +46,16 @@ await orm.transaction(async () => {
 });
 ```
 
-`orm.transaction()` is a database transaction on Postgres, MySQL and a Mongo replica set, and one
-flush of its own unit of work elsewhere; concurrent requests' writes never join it. On Postgres and
-MySQL the callback can read its own uncommitted writes through `tx.repository("User")`. `create`,
-`patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine: natively in a database
-transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
-writes, and all of them commit or roll back together (a concurrent writer outside the transaction can
-still change a record between the read and the commit; use a unique key to catch a racing insert).
+`orm.transaction()` is a database transaction on Postgres and MySQL, and elsewhere one flush of its own unit
+of work, all or nothing (on a Mongo replica set, a multi-document transaction made at the end); concurrent
+requests' writes never join it. On Postgres and MySQL the callback can read its own uncommitted writes through
+`tx.repository("User")`. `create`, `patch`, `patchWhere`, `upsert` and `removeWhere` work inside it on every engine:
+natively in a database transaction, and elsewhere as read-then-write into the unit of work — each sees the transaction's earlier
+writes, and all of them commit or roll back together. **Elsewhere than on Postgres and MySQL, a concurrent writer
+can still change a record between the read and the commit**, a second request of the same process too: two transactions
+that each `inc` one counter may count once, and a guard (`patchWhere(gte("credits", 10), { credits: inc(-10) })`) may let
+both through. A `patch()` or `patchWhere()` by itself counts both, and lets one through. Use a unique key to catch a
+racing insert.
 An `orm.transaction()` inside another is a transaction of its own: it commits even if the outer one rolls back, and with
 a connection pool it waits for rows the outer one has written, which never ends if the outer one waits for it. (On a
 single Postgres or MySQL connection it is a savepoint of the outer one.)

@@ -261,6 +261,9 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   are retried; single writes only time out. The database goes on with such a statement: set a limit there as
   well (`statement_timeout` on Postgres, `max_execution_time` on MySQL), so that nobody's costly filter or sort
   keeps it from the others.
+- **Guards.** What must hold however many requests come at once (credits, stock, one coupon a customer) is a guarded
+  `patch()`/`patchWhere()` made by itself, or a unique key. In an `orm.transaction` the guard holds on Postgres and MySQL
+  alone: on the other stores a transaction reads first and writes at its end, and two at once may both have passed it.
 - **Memory.** A repository keeps each record it has read, so that it is one instance, for as long as the repository
   lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose
   `get()` and `list()` read whatever clients ask for, comes to hold all of it. Read for a request with `select()`, which
