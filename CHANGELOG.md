@@ -77,8 +77,9 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   it can reach and see.
 - A small request could hold the server up for seconds or minutes, or take its memory: a crafted `decimal()` or
   `bigint()` value, nested text functions and arithmetic, groups, sorts and joins over long texts, search terms of odd
-  characters, many changes of one record in a push (3.0.0-rc.9; the arithmetic on 2.0.0 too). These cost what their
-  size suggests now, and an expression that can make a text more than 100 times as long is refused
+  characters, many changes of one record in a push, thousands of group keys, a long text to look for in a long one, a
+  persist of very many records (3.0.0-rc.9; the arithmetic on 2.0.0 too). These cost what their size suggests now, and an
+  expression that can make a text more than 100 times as long is refused
   (`INVALID_REQUEST`).
 - A server that hands values of a request to `patch()` itself: a plain object shaped like an operation was carried out
   as one, so a user could copy a hidden field into a visible one (2.0.0 and 3.0.0-rc.9), and a key like
@@ -86,6 +87,36 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   alone now, and such a key is refused.
 - A sync server a device doesn't trust could write into the device's outbox and sync state, or have its later edits
   lose to everybody else's by a version from the far future (3.0.0-rc.9).
+- While a field was being renamed, a client could read the old field of a hidden one, and keep reading and writing a record
+  that an older build had handed to somebody else, where the server's `RepositoryManager` was defined over the store and
+  the `PolicyBackend` served clients alone (3.0.0-rc.9).
+- A command that saved through a manager of its own over a `PolicyBackend` and then refused had what it saved stored by the
+  next `persist()` of anybody, though its client was told of the refusal (3.0.0-rc.9). Its writes are its own now, and go
+  with it. Nor does a command the rules refuse fail another user's, or a job, that persists at the same moment.
+- `AccessPolicy.hide` with a path into a field (`"profile.phone"`) hid nothing (3.0.0-rc.9). It is an error now, told to
+  `onError`: name the whole field.
+- The change feed copied a record for each reader from whom something is hidden, and the server kept every manager that a
+  command made, with all it had read: some hundred feeds, or some thousand commands, could stop it (3.0.0-rc.9).
+- A record inside another one (a relation with `storage: "embed"`) took the place of the record whose uuid it carried, in
+  the process that read it (2.0.0 and 3.0.0-rc.9). A user who may write the outer record could so give one of another
+  model other values, for the server's own code too.
+- A value that a client had stored under a name before the model declared it failed every query that came to the record,
+  or was shown again after the field had been cleared (3.0.0-rc.9). So did an object with a `toString` of its own in a
+  sort or an expression, a text longer than MySQL's `sort_buffer_size`, or a number whose product no double holds.
+- On Postgres and MySQL, a pooled connection whose rollback had timed out went back to the pool with its transaction
+  open, and the writes of whoever got it next were answered and lost (3.0.0-rc.9). It is closed.
+- With sync, one user could fail or hold up everybody's (3.0.0-rc.9): by versions, node ids and uuids that databases keep or
+  sort otherwise than clients, or that are too long for a key; by many small changes of one large record; by a record that
+  makes a `read` rule throw, or that other devices' stores can't take. A `merge` hook was given bases its user may not
+  see, and a pushed `baseRecord` reached other readers with what is hidden from them.
+- An `attachWebSocketServer` without a `context`, on a developer's own machine say, served every web page its user opened
+  (3.0.0-rc.9). It refuses pages of another host now, unless `allowedOrigins` names them.
+- An `async` `onError`, `onOperation`, `onSlowQuery` or `onScan` that failed ended the process (3.0.0-rc.9).
+- For servers that hand values of a request to a repository themselves (2.0.0 and 3.0.0-rc.9): a uuid that is no text named
+  a record (`remove({ uuid: ["a"] })`, on Mongo `patch({ $ne: "" }, …)`); a uuid in a patch, or in an `upsert()` that found
+  nothing, wrote over the record that has it; a `__proto__` in a JSON body gave `create()` fields it doesn't list; a list
+  or a number for a Mongo filter matched every record. All are refused now, or ignored.
+  [deployment.md](docs/deployment.md) says what such a handler has to check itself.
 - Two samples in the docs left a server open, so look at what you copied. With README's, anyone could store
   records without an owner (2.0.0 and 3.0.0-rc.9): its write rule refuses a caller without an identity now, and
   it passes a `context`. With the Durable Object's, anyone who reached the object could publish events to every
@@ -98,6 +129,10 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   `maxFeedBacklogBytes` (every host, 16 MiB: a client further behind on the change feed is disconnected), and
   `feedResume.maxBytes` and `feedResume.maxDropped`. See [docs/deployment.md](docs/deployment.md). For adapters
   of one's own, optional: `TransportAdapter.published(event, ctx)` and `report(error, request, ctx)`.
+- `RepositoryManager.dispose()`: for a manager made for one request or job outside a client's command, so that the backend
+  forgets it.
+- `reconcile()` rejects with the code `NOT_STORED`, once a session, where the device's store can't take a record of the
+  server's. Everything else is synced; before, nothing was from then on.
 - Vector search on every engine: a `vector({ dimensions })` property and
   `nearest(field, vector, { limit, metric })`, under the collection's filter and read rules. Postgres with
   pgvector searches in the database, through HNSW with a declared `vector` index
@@ -330,6 +365,25 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 
 ### Changed
 
+- A list sorted by a field with values of several kinds (one the model doesn't declare, a path into an `embedded()` field)
+  is in one order on every engine: numbers, texts, arrays and objects, booleans.
+- Comparisons with `NaN` or `undefined` match nothing on every engine (`neq` and `notInList` everything); `inc()` and `mul()`
+  need a finite number. A client can't store a number that isn't finite, and its patch is checked by the fields it writes.
+- `push`, `addToSet` and `pull` are refused on a field that holds no list. On a `json()` field they made the record
+  unreadable.
+- `get(uuid)` no longer answers with an instance made by `createInstance({ uuid })` that hasn't been saved, or whose save was
+  refused. Records embedded in others aren't in the identity map.
+- A patch of a relation stores the reference, whatever object is given, and `{ uuid }` alone is refused for a relation that
+  is kept on both sides: it emptied the related record.
+- An `async` `beforeSave` or `beforeRemove` hook is an error: its refusal came too late, and ended the process. What an
+  `async` after hook fails with is logged. A client's removal reaches `beforeRemove` as `{ uuid }`.
+- Over the wire, an aggregate takes at most 200 group keys and reductions together, a sort 200 keys, and a field's path 100
+  names (`INVALID_REQUEST`).
+- A text of more than 200 characters looked for within others, or at their end, is looked for in memory (`onScan` hears of
+  it).
+- Postgres ranks a search of more than eight words by how often a record has each; by nearness it took seconds for each
+  long text.
+- `Expression.hash()` of `and`, `or` and `not` is another text: as long as the filter, where it doubled with each level.
 - Value expressions over operands of another kind have one answer on every engine, the reference's: arithmetic
   reads text and booleans as numbers, `concat` writes numbers and booleans as JavaScript does, and values of two
   kinds are never equal. Postgres and Mongo refused such queries, and one record could fail them for all; SQLite

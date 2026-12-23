@@ -14,9 +14,12 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `nested-transaction`, probed: an `orm.transaction()` inside another is a transaction of its own. It stays committed when the outer one rolls back, on every engine, and with a pool it waits without end on a row the outer one has written (Postgres). Only on a single Postgres or MySQL connection is it a savepoint of the outer one. Needs a decision on what it should be.
 - `refused-transaction-takes-others`, probed in memory and on IndexedDB: where there is no `AsyncLocalStorage`, as in a browser, what was saved and not persisted before a transaction is stored with its commit. If the commit is refused (a unique key, say), those writes are dropped with it, and their own `persist()` resolves.
 
+- `guard-in-a-batching-transaction`, probed, on rc.9 too: inside `orm.transaction()` on every store but Postgres and MySQL, a patch reads first and is written at the commit. Ten transactions at once that each spend the last ten credits behind a guard all succeed in memory, on SQLite and IndexedDB, and nine on Mongo, a replica set among them; increments are lost the same way. Outside a transaction, a guarded patch holds everywhere ([deployment.md](deployment.md)). It needs the patched records held to what was read, at the commit.
+- `cascade-of-a-request`, probed, by design: a related object with fields of its own, given to `create()` or `save()` for a relation with a `remoteProperty`, is written to its own model. Taken from a request, it writes there what the request says ([deployment.md](deployment.md#route-handlers-of-your-own)).
+- `work-per-record`, probed: the cost of an expression in memory is its size times the records. 1,000 case-folded matches over 5,000 records take 3.5 s of the process, 100 date keys in timezones 4.4 s. Bound a client's requests with `maxRows` and the filters its rules allow.
+- `result-bytes-after-the-read`, read: `maxResultBytes` is checked once the store has handed over all rows of a query, and a sync pull reads up to `maxChanges` changes before it looks at their size. Set `maxRows` and `maxChanges` lower where records are large.
 - `restrict-swept-along`, probed, on rc.9 too: a hard removal that `onDelete: "restrict"` forbids, queued by one manager and taken along by the `persist()` of another over the same store, is stored without the check. The first manager's own `persist()` then rejects with `ReferenceRestrictError` although the record is gone.
 - `lost-commit-outside-instance`, probed: an instance held outside a transaction is saved in it through `tx.repository()`, and the commit's answer is lost. Setting the field back to its old value and saving writes nothing, and the store keeps the transaction's value.
-- `float-overflow`, read: arithmetic over `float()` fields whose result passes 1.8e308 fails the whole statement on Postgres and MySQL.
 
 ### Sync
 
@@ -30,6 +33,11 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Queries
 
+- `overflow-unseen-by-filters`, probed on the SQL engines: a value written before its field had a column is shown by reads, while filters, sorts and counts take the field for null. A `dropField` leaves that copy, so it shows again if the field is declared once more.
+- `infinite-aggregates`, probed: `max` and `sum` over a computed value past what a double holds are Infinity on SQLite and Mongo, where the reference leaves such numbers out. Inside `orm.transaction()` on Postgres, a statement that computes one ends the transaction.
+- `mongo-year-of-odd-text`, probed: a date part of U+2028 or of `[]` in an undeclared field is null on Mongo and 1970 in the reference.
+- `odd-comparands`, probed: a filter on an undeclared field with U+0000 is an error on Postgres, `inList(path, [{ "$gt": "" }])` one on Mongo, `exists()` with something other than a boolean differs between engines, and `eq("__proto__", {})` matches every record in memory.
+- `mongo-long-sort`, probed: a client's sort by more than 32 keys on Mongo, like arithmetic without operands, is a `BACKEND_ERROR` and not an `INVALID_REQUEST`.
 - `null-in-order-comparison`, probed on SQLite, D1, Postgres and MySQL: `gte`, `lte` and `between` with `null` on a `nullable()` field find nothing, where the reference finds the stored nulls.
 - `exists-of-null`, probed on the same four: `exists()` of a `nullable()` field that holds null is false, on the reference it is true.
 - `mongo-null-in-array`, probed: on Mongo, `isNull` and `isNotNull` take an array holding a null for a null on a field nobody declared, and on a path that a declared index names (there the test that reads the index is kept). On other `embedded()` fields they no longer do.
@@ -39,7 +47,6 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `infinity`, probed: `Infinity` as a comparand or literal isn't bound as a value. On SQLite and D1, `notInList(floatField, [Infinity])` finds nothing. On MySQL every filter with it fails, and so does an aggregate or a group key over such a literal on every SQL engine.
 - `bigint-comparand-on-integer`, probed on every engine: `eq("i", 5n)`, and the other comparisons with a bigint, never match an `integer()` field.
 - `zoned-date-before-100`, probed: a date part with a timezone gives the wrong day of the week for the years 0 to 99, and the year without its era before the year 1, wherever the reference computes it.
-- `mixed-type-sort`, probed: a sort by an expression whose values are of several types (a date or else a boolean) has another order on Mongo than elsewhere.
 - `postgres-field-named-null`, probed: on Postgres, `exists("null")` of an undeclared field of that name, or of `embedded.null`, is always false.
 - `wire-text-against-number`, probed: a filter that compares text with a number, sent by a client that isn't this library's (which folds it first), is answered by the engine's own rules on MySQL and Postgres. On MySQL `uuid = 0` matches every uuid that doesn't start with a digit. Only records the caller may read come back.
 - `d1-long-number-list`, probed: on D1, a list of more than about 100 numbers against an `array()` field fails with "too many SQL variables". Lists of texts are one parameter.
@@ -55,6 +62,12 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Writes and stores
 
+- `dotted-key-nobody-declares`, probed: a patch of an undeclared dotted key writes a path on Mongo, and a key with a dot in it elsewhere.
+- `unvalidated-save`, probed: `save()` doesn't validate, nor does `create()` the content of an embedded relation: an object in a `text()` field is stored in memory, on IndexedDB and Mongo.
+- `deadlock-not-retried`, probed: a flush that a database gives up for a deadlock fails with that error, unless the backend was given `resilience` options. Of requests to a server that is about one in several thousand under heavy contention.
+- `indexeddb-conflict-at-once`, probed: two saves that conflict on a unique key at the same moment on IndexedDB can fail with a `ConstraintError` instead of a `UniqueConstraintError`.
+- `upsert-race`, read: outside Mongo, a record that another process creates under an `upsert()`'s own uuid between its read and its write is written over.
+- `embed-patched-on-rc9`, probed: a relation that rc.9 patched with a whole object still holds it. Patch it again ([UPGRADING.md](UPGRADING.md)).
 - `unique-value-after-whole-save`, probed on the SQL engines: a record saved whole under a stored uuid that was never read (`createInstance({ uuid })`) gives up a unique value, and an insert in the same `persist()` takes it: refused with `UNIQUE_CONSTRAINT`, as the insert goes first.
 - `read-while-written`, probed: a `get()` or `list()` under way while a write of the same record is told of puts the older record back into the repository until the next event. Saving the old value may then write nothing. What is stored stays right.
 - `cascade-hook-lines`, probed: where an `onDelete` cascade has to be worked out again, a hook's lines of the attempt before are told to be stored though they aren't.
@@ -73,6 +86,8 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Migrations
 
+- `index-over-a-copied-field`, probed on Postgres, on rc.9 too: `define()` with an index over a field that a `copyField` has just made on the same backend logs "column … does not exist" once, then succeeds.
+- `unique-over-long-text`, probed: a text of some kilobytes in a field that a later release makes `unique` fails the start of the model on Postgres, as duplicates do. A migration's `addIndex` over one fails its run.
 - `mysql-rename-window`, read: where a rename moves values into a column that is there already, MySQL runs the `UPDATE` and the `DROP COLUMN` as two statements. What an older build writes to the old field in between is lost.
 - `postgres-retype-under-partial-index`, probed: retyping a number field that a partial index's `where` compares fails on Postgres ("operator does not exist: text > integer"). In a versioned migration a `dropIndex` before it is withheld with the contract, so it doesn't help there.
 - `sqlite-copied-number`, probed: a number copied into a new `text()` field and retyped in the same run is stored as "5.0" where the field's column already holds text, or with `ensureSchema: false`.
@@ -85,7 +100,10 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 ### Sync
 
 - `record-grows`, read: a record's size and number of fields aren't bounded over many pushes by someone who may write it, nor is the log of a record saved whole until `compact()` runs.
-- `merge-hook-copies`, read: a `compareAndSet` target with a `merge` hook stores and answers one merged copy for each based change of a push.
+- `clocks-follow-the-log`, probed: a device's clock follows the versions it pulls, up to `maxClockSkewMs` ahead. A user who pushes such versions can so make the earlier of two edits another user makes on two devices at about the same time win.
+- `compact-behind-late-stamps`, probed: `compact({ keepRemovalsMs })` stops at removals with a creation stamp of the coming years, which a user may push, and later ones are kept. Only the log grows.
+- `conflict-from-a-strangers-removal`, probed: where `compact()` has left a record's removal alone, another user's newer removal takes its place, and a based client that settles a conflict from it gets another. No edit is lost.
+- `nul-in-a-field-name`, probed: with `models: null` on the server, U+0000 in the name of a field nobody declares is stored by a device on Postgres and fails its reads of that record.
 - `pull-without-end`, probed: `reconcile()` goes on for as long as the server says there is more, also over empty pages.
 - `compact-window-across-processes`, read: if `compact()` runs in another process and an edit revives a removed record within the few milliseconds between its last read and its delete, a field value from before the removal can stay on a device that pulled in that moment. The condition a removal can carry doesn't close it: the deleted rows don't change, a newer one appears beside them. It needs a condition over the log's other rows, or a lock.
 - `sync-sends-whole-record`, gap: every pushed edit carries the whole record, its vector included ([PRODUCTION_ROADMAP.md](PRODUCTION_ROADMAP.md)).
@@ -103,6 +121,10 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Transports
 
+- `frame-per-reader`, probed: each open feed's events are written as JSON for itself. A record of 50,000 fields to 30 sockets takes 0.7 s.
+- `bad-frames-cost`, probed, on rc.9 too: 250 KB of short lines that aren't JSON keep a stream server busy for more than a second, and each request that is none reaches `onError`.
+- `command-reply-changes`, read: a command's reply collects every change its caller may see for as long as it runs.
+- `shared-remote-backend`, probed: a `RemoteBackend` that several users share in one process tells every listener all changes, in the context of whoever listened first.
 - `held-feed-not-resumed`, read: while the server hasn't noticed that an old connection is dead (a sleeping laptop), a client that reconnects can't resume its feed and reads again.
 - `client-answer-size`, probed: `HttpTransport` and `WebSocketTransport` don't bound what they read, so a server can fill a client's memory. `StreamTransport` has `maxFrameBytes`.
 - `client-redirects`, read: `HttpTransport` follows redirects, and `fetch` sends custom headers, an API key say, along to another host.

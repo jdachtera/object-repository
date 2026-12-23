@@ -256,7 +256,7 @@ app.patch("/posts/:id", async (req, res) => {
 
 A repository keeps the records it has read for as long as it lives: they are one object each, for everybody who asks. So treat
 an instance that you change and don't save as changed for all, `patch()` where you can, and give a job that reads a whole
-table a `RepositoryManager` of its own, and `dispose()` its repositories when it is done.
+table a `RepositoryManager` of its own, and `dispose()` it when it is done.
 
 ## Patches
 
@@ -334,7 +334,7 @@ See [MIGRATIONS.md](MIGRATIONS.md).
   lives. (`BackendAdapter` and `SyncTargetAdapter` read past it.) A manager that lives as long as the server, and whose
   `get()` and `list()` read whatever clients ask for, comes to hold all of it. Read for a request with `select()`, which
   keeps nothing, inside `orm.transaction`, whose repositories end with it, or through a manager made for the request, and
-  then `dispose()` each of its repositories: without, the backend goes on telling them of every write.
+  then `dispose()` that: without, the backend goes on telling its repositories of every write, and keeps them.
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.

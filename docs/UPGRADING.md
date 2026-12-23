@@ -143,8 +143,30 @@ What an application on 3.0.0-rc.9 meets:
   with that write or not at all. rc.9 kept such a line when the `create()` or transaction was refused. To log refused
   attempts too, write the line with `create()`: it is made after the write, whatever became of that. The hook's
   `persist()` is told what became of the write, and needn't be caught where nobody waits for it.
+- **`async` before hooks** (`beforeSave`, `beforeRemove`) are an error: their refusal came too late to stop the write. Look
+  up what they need before the write, or in the store the hook sits on.
+- **Hooks of `observe()`**, `onScan` and `onError` that throw or reject are ignored. If a throwing one stopped an operation,
+  use a policy or a `HooksBackend` for it.
 - **Patch operations come from their builders.** If your code writes them as plain objects (`{ kind: "inc", by: 1 }`),
   `patch()` refuses them: use `inc(1)`, `push(...)` and so on, or `set(value)` to store a value that looks like one.
+- **A uuid is text.** `get()`, `getMany()` and `patch()` find nothing by a number, an array or an object, and `save()` and
+  `remove()` refuse one; `remove({ uuid: 1 })` removed the record `"1"`. (An id object of a driver's still works.) A patch may
+  not change the uuid, and an `upsert()` that finds no match and would insert under a taken one is a
+  `UniqueConstraintError`: both wrote over the record that had it.
+- **`createInstance({ uuid })`** makes an instance that `get(uuid)` and queries answer with only once it is saved.
+- **Records embedded in others** (`storage: "embed"`) are each their outer record's own. `children.get(uuid)` reads the
+  child's own table alone, and two parents that embed one uuid have an instance each.
+- **Relations in patches and new records:** a patch stores the reference, whatever object it is given; rc.9 stored the
+  whole related record, with fields its readers may not be meant to see. Look for relations patched that way, and patch them
+  again. `create()` and `save()` refuse `{ uuid }` alone for a relation with a `remoteProperty`, which emptied that record:
+  give the record from `get()`.
+- **`push`, `addToSet` and `pull`** need an `array()`, `embedded()` or `scalar()` field, and **`inc()` and `mul()`** a finite
+  number: `null`, a boolean and `NaN` are refused.
+- **A value that was stored under a field's name before you declared it**, by an older build or by a client, is there when you
+  do. Where a `date()`, `json()`, `bigint()`, `decimal()` or `vector()` can't hold it, it reads as absent until the field is written,
+  and the console names the field once; rc.9 failed every query that came to the record. One the field can hold is taken
+  for its own: before you go by a new field that grants something, write it for the records that are there
+  (`users.patchWhere(all(), { role: "member" })`).
 - **Records that are there already:** on Mongo, `create()` is refused, or tells that it gave way, where another
   process inserted the uuid at the same moment, and `insertOne` and `insertMany` of `compat/mongo` are refused
   for a stored `uuid`, which they overwrote.
@@ -171,12 +193,25 @@ What an application on 3.0.0-rc.9 meets:
   new text.
 - **Filters on a `decimal()` with more digits than the field:** `lte("price", "9.995")` on a field of scale 2 no
   longer finds 10.00, and `lt("price", 1000000)` on a `decimal(8,2)` finds every amount.
+- **Sorts by values of several kinds** (a field the model doesn't declare, a path into an `embedded()` one) put numbers first,
+  then texts, then arrays and objects, then booleans, on every engine. On Mongo such a sort uses an index only if the
+  model declares it.
+- **Comparisons with `NaN` or `undefined`** match nothing, and `neq` and `notInList` everything, on every engine.
+- **A Mongo filter** that is a list, a number or a text, or `$options` without `$regex`, is refused. It matched every record.
+- **Long texts:** one of more than 200 characters looked for with `contains` or `endsWith`, a group or sort key that spells
+  out more than 10,000, and an aggregate with more than twenty text keys are computed in memory. `onScan` reports them, and
+  a backend that refuses scans refuses them.
+- **`Expression.hash()`** returns another text for `and`, `or` and `not`: drop hashes you stored.
 - **Expressions over values of another kind:** arithmetic over text, `concat` of a number or a boolean, and a computed
   number compared with text have the reference's answer everywhere ([QUERY_SURFACE.md](QUERY_SURFACE.md)). SQLite and
   MySQL had their own, so a filter that relied on one (`concat` of `true` was `"1"`) finds other records.
 - **Timezones:** a name that doesn't exist is refused with a `TypeError` before anything is read.
 - **Cursors:** one of `page()` taken before the upgrade is refused where the sort is an expression that compares
   values, or falls back from a `decimal()` or `bigint()` field. Start such a listing again.
+- **Paging behind a load balancer:** a cursor of 3.0 can hold a count, which rc.9 passes over. Upgrade the processes that
+  serve one paged list together.
+- **Long searches on Postgres:** a query of more than eight words is ranked by how often a record has each, not by how
+  near they are to one another.
 - **Searches through a layer:** behind `PolicyBackend`, `HooksBackend`, `multiWriteBackend`, `SyncBackend` or a
   `RemoteBackend`, `search(query, { index })` goes through the store's own text index now, as it always did on the
   store itself. It finds whole words there and no longer parts of them: "refund" doesn't find "refunds" on SQLite, nor
@@ -253,6 +288,15 @@ What an application on 3.0.0-rc.9 meets:
   push from other processes passes `{ judge: (change) => change }` to take part in that.
 - **Saves that aren't persisted when a sync runs** are stored by its `reconcile()`. If that is refused, the next
   `persist()` of the manager that saved them is refused with the same error, where it resolved before.
+- **`reconcile()`** may reject with the code `NOT_STORED`, once a session: the device's store can't take a record the server
+  has, or a model's name. Everything else was synced. Report it, and go on.
+- **Node ids and versions:** the sync server refuses versions of more than 512 bytes, or with U+0000 or a character from
+  U+E000 to U+FFFF (full-width letters, for example). A version ends in the client's `nodeId`: if yours has such characters, give
+  the device another before you update the server. Its edits stay on the device until then. It also refuses uuids of
+  more than 1,800 bytes and model names of more than 255.
+- **A client of your own that pushes** many changes of one record at once may have the last of them refused
+  (`TOO_MANY_CHANGES`), where they make the server store or look at far more than was sent. Push the latest only, as
+  `SyncBackend` does.
 - **Offline data:** use one local database, `SyncBackend` and transport for each signed-in account, and keep data you
   don't sync in a database of its own ([sync.md](sync.md)).
 - **Clients over `StreamTransport`:** update them before you give the server a schema version. One on rc.9 or before
@@ -405,6 +449,21 @@ list says so.
   name are refused with `FORBIDDEN_MODEL`; every other table can still be named.
 - **Server code has to call `persist()` for what it saves.** A client's request handled by a `BackendAdapter` used to
   store what server code had saved on the same backend; it stores the client's writes alone now.
+- **Commands that write as their caller** make a manager for that, `new RepositoryManager({ backend: secured, context: ctx })`,
+  and call its `persist()`. Its writes are the command's alone now, and are dropped if the handler throws first. It no
+  longer stores what the server's own code has queued on the same `PolicyBackend`. Commands that share one manager, or write
+  to a store without a `PolicyBackend`, use `orm.transaction()`.
+- **A manager made for each request** outside of commands, in a route handler of your own: call its `dispose()` when the
+  request is done. The backend keeps it, with every record it has read, otherwise.
+- **`hide` names whole fields.** A path into one (`profile.phone`) never hid anything, and is an error now: requests for the
+  model fail with `BACKEND_ERROR`, and `onError` says which rule it was. Name the field itself (`profile`).
+- **`softDelete` is applied by the client**, as `onDelete` and `timestamps` are. To keep soft-deleted records from clients, add
+  `isNull("deletedAt")` to the model's `read` rule.
+- **WebSocket servers without a `context`** close connections of pages from another host name (code 1008). If your front
+  end is served from elsewhere, name it: `attachWebSocketServer(wss, adapter, { allowedOrigins: ["https://demo.example.com"] })`.
+  A dev server on another port of the same host, and clients that are no browser, connect as before.
+- **Route handlers that pass a request's values on** to a repository themselves:
+  [deployment.md](deployment.md#route-handlers-of-your-own) says what they have to check.
 - **Expressions of clients** that could make a text more than 100 times as long as its parts are refused
   (`INVALID_REQUEST`). Set `statement_timeout` (Postgres) or `max_execution_time` (MySQL) in the database besides: the
   library's own timeout stops waiting, not the statement.
@@ -417,6 +476,9 @@ list says so.
   | The result of one read or patch, as JSON | `maxResultBytes` on `BackendAdapter`, 64 MiB | `TOO_MANY_ROWS`; a patch is refused before it writes |
   | Nesting of a request | 1,000 levels | `INVALID_REQUEST` |
   | Nesting of a value in a record, and U+0000 in a field the model doesn't declare | 500 levels | `VALIDATION_FAILED` |
+  | Group keys and reductions of an aggregate together; keys of a sort; names in a field's path | 200; 200; 100 | `INVALID_REQUEST` |
+  | Saves of one record in one request, between saves of others that change unique values | 64 | `INVALID_REQUEST` |
+  | A number that isn't finite (`1e999`) | in any field | `VALIDATION_FAILED` |
   | Requests of one WebSocket or stream under way | `maxConcurrentRequests`, 32 | The others wait |
   | How far a client may be behind on the change feed | `maxFeedBacklogBytes`, 16 MiB | It is disconnected, reconnects, and resumes or reads again |
   | What is kept for a dropped feed | `feedResume.maxBytes`, 4 MiB; `feedResume.maxDropped`, 2,000 feeds, 20 of one identity | The feed starts over (`onReconnect`) |

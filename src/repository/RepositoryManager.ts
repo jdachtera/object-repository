@@ -575,6 +575,15 @@ export class RepositoryManager {
   }
 
   /**
+   * Have the backend tell none of this manager's repositories of writes any more: for one made for a single request or job,
+   * once that is done. Without it, the backend keeps the manager, with every record it has read, for as long as it lives itself.
+   * (Nobody has to call it for a manager made in a client's command.)
+   */
+  dispose(): void {
+    for (const repository of this.registry.values()) repository.dispose();
+  }
+
+  /**
    * Escape hatch to the backend's native query language for what the compiler can't express — a
    * SQL string + params on the SQL backends, an aggregation pipeline on Mongo. Runs through the
    * backend's own connection and decorator stack (so it still reaches the real store the same way
