@@ -102,7 +102,11 @@ const [MAX_MODEL, MAX_UUID, MAX_VERSION] = [255, 1_800, 512];
 
 /** What a database has no place for in a text, or stores as another: NUL, and half a character. */
 const NO_TEXT = /\u0000|\p{Cs}/u;
-/** … or sorts otherwise than a client: also the characters whose UTF-16 is above that of those past U+FFFF. */
+/**
+ * … or sorts otherwise than a client: also the characters whose UTF-16 is above that of those past U+FFFF. (Not asked of the
+ * versions of fields, by which no database sorts. A device sends those of a whole record, also of fields that another one set
+ * under a version a server up to 3.0.0-rc.9 took.)
+ */
 const SORTS_OTHERWISE = /[\u0000\uE000-\uFFFF]|\p{Cs}/u;
 
 interface Subscriber {
@@ -600,7 +604,7 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (change.base !== undefined && change.base !== null && typeof change.base !== "string") {
         throw new ValidationError([{ message: "A change's base must be a version string or null." }]);
       }
-      for (const stamp of Object.values(change.fieldVersions ?? {})) this.checkVersion(stamp);
+      for (const stamp of Object.values(change.fieldVersions ?? {})) this.checkVersion(stamp, NO_TEXT);
       if (change.fieldVersions !== undefined && !isVersionMap(change.fieldVersions)) {
         throw new ValidationError([{ message: "A change's fieldVersions must map field names to versions." }]);
       }
@@ -667,8 +671,8 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
   /** Refuse a version the server can't place in time, one too far ahead of its clock, or one a store can't keep in its place. */
-  private checkVersion(version: string): void {
-    if (typeof version === "string" && (isLonger(version, MAX_VERSION) || SORTS_OTHERWISE.test(version))) {
+  private checkVersion(version: string, unfit = SORTS_OTHERWISE): void {
+    if (typeof version === "string" && (isLonger(version, MAX_VERSION) || unfit.test(version))) {
       const why = `at most ${MAX_VERSION} bytes long, without NUL or a character from U+E000 to U+FFFF`;
       throw new VersionAheadError(`A change's version has to be ${why}: give the device another nodeId.`);
     }
