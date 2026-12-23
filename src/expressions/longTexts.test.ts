@@ -5,13 +5,17 @@
  */
 import { describe, expect, it } from "vitest";
 import { reduceAggregatePlan } from "./aggregateReduce.js";
-import { compareText } from "./nodes.js";
+import { compareText, In } from "./nodes.js";
 import { orderComparator } from "./order.js";
-import { TextKeys } from "./textKeys.js";
+import { TextKeys, TextMap } from "./textKeys.js";
 import { computeWindow } from "./windowReduce.js";
 import type { ValueNode } from "../core/QueryPlan.js";
-import type { JsonObject } from "../core/types.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
+import { sameBatchConflict, UniqueConstraintError } from "../backends/util/unique.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { addToSet, applyPatch, pull } from "../repository/patch.js";
+import { text } from "../properties/factories.js";
 import { seededRandom } from "../testing/random.testutil.js";
 
 const records: JsonObject[] = Array.from({ length: 1_500 }, (_, i) => ({ uuid: `u${String(i).padStart(5, "0")}`, half: i >> 1 }));
@@ -79,6 +83,65 @@ describe("long texts that begin alike", () => {
     expect(new Set(values.map((value) => keys.of(value))).size).toBe(values.length);
     expect(values.map((value) => keys.of(value))).toEqual(values.map((value) => keys.of(structuredClone(value))));
   });
+});
+
+describe("long texts of records, which begin alike", () => {
+  const titled = records.slice(0, 1_000).map(({ uuid }) => ({ uuid: uuid as string, title: `${"x".repeat(56 * 1024)}${String(uuid)}` }));
+
+  it("are looked for in a list of them", () => {
+    const listed = new In("title", ["a", ...titled.slice(100).map(({ title }) => title)]);
+    expect(within(1_500, () => titled.filter((record) => listed.match(record)))).toEqual(titled.slice(100));
+    const short: JsonObject[] = [{ title: "a" }, { title: "b" }, {}];
+    expect(short.filter((record) => listed.match(record))).toEqual([{ title: "a" }]);
+  });
+
+  it("are held apart by a unique index, a write at a time and within a batch", async () => {
+    const backend = new InMemoryBackend();
+    backend.registerModel("doc", [{ name: "title", fields: [{ path: "title" }], unique: true }]);
+    const save = async (record: JsonObject) => {
+      backend.save("doc", record, SYSTEM_CONTEXT);
+      await backend.persist(SYSTEM_CONTEXT);
+    };
+    const start = performance.now();
+    for (const record of titled) await save(record);
+    expect(performance.now() - start).toBeLessThan(2_500);
+    await expect(save({ uuid: "other", title: titled[7]!.title })).rejects.toThrow(UniqueConstraintError);
+    await save({ uuid: titled[7]!.uuid, title: "short" }); // gives its title up
+    await save({ uuid: "other", title: titled[7]!.title });
+    await expect(save(titled[7]!)).rejects.toThrow(UniqueConstraintError);
+
+    const changes = titled.map((record) => ({ model: "doc", record }) as never);
+    expect(within(1_500, () => sameBatchConflict(changes, [["title"]]))).toBeNull();
+    const twice = [...changes, { model: "doc", record: { uuid: "other", title: titled[7]!.title } } as never];
+    expect(sameBatchConflict(twice, [["title"]])).toEqual(["title"]);
+  });
+
+  it("are joined on", async () => {
+    const orm = new RepositoryManager({ backend: new InMemoryBackend() });
+    const [docs, notes] = ["Doc", "Note"].map((name) => orm.define({ name, properties: { title: text() } }));
+    await orm.ready();
+    for (const { uuid, title } of titled.slice(0, 600)) for (const model of [docs!, notes!]) model.queueCreate({ uuid, title } as never);
+    await docs!.persist();
+    const start = performance.now();
+    const joined = await docs!.all().join(notes!.all(), { title: "title" });
+    expect(joined).toHaveLength(600);
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+});
+
+it("a map by text finds what a Map finds, and keeps nothing of a key given up", () => {
+  const random = seededRandom(5);
+  const one = () => ["a", "b"][Math.floor(random() * 2)]!.repeat([1, 9_999, 10_000, 10_001][Math.floor(random() * 4)]!);
+  const [map, plain] = [new TextMap<string, number>(), new Map<string, number>()];
+  for (let i = 0; i < 3_000; i++) {
+    const key = one() + (random() < 0.7 ? one() : "") + (random() < 0.3 ? one() : "");
+    if (random() < 0.5) expect(map.delete(key)).toBe(plain.delete(key));
+    else map.set(key, i) && plain.set(key, i);
+    expect([map.has(key), map.get(key)]).toEqual([plain.has(key), plain.get(key)]);
+  }
+  for (const [key, value] of [...plain]) expect([map.get(key), map.delete(key), map.has(key)]).toEqual([value, true, false]);
+  const { values, longer } = map as unknown as { values: Map<string, number>; longer: Map<string, unknown> };
+  expect([values.size, longer.size]).toEqual([0, 0]);
 });
 
 it("a patch adds to a long array, and takes from it, without comparing each value with each", () => {

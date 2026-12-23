@@ -4,6 +4,7 @@ import type { Expression } from "./Expression.ts";
 import type { ExpressionVisitor } from "./visitor.ts";
 import type { ValueExpr } from "./values.ts";
 import { getPath } from "./path.ts";
+import { TextMap } from "./textKeys.ts";
 
 /** Compare two evaluated JSON values with a comparator (shared by Compare and Expr). */
 export function compareJson(left: JsonValue | undefined, comparator: Comparator, right: JsonValue): boolean {
@@ -209,14 +210,17 @@ function isRecord(value: unknown): value is JsonObject {
 }
 
 /** The members of each list a record was held to, to look a value up in. */
-const members = new WeakMap<In | Nin, ReadonlySet<JsonValue | undefined>>();
+const members = new WeakMap<In | Nin, TextMap<JsonValue | undefined, true>>();
 
 /** Whether a list has a member equal to `value`. A scan asks for each of its records, and a list may be long (a push's uuids). */
 function isListed(value: JsonValue | undefined, list: In | Nin): boolean {
   // An array or object is compared with each; a scalar is equal to the same scalar alone (and NaN not even to that).
   if (typeof value === "object" || Number.isNaN(value)) return list.values.some((member) => jsonEqual(value, member));
   let known = members.get(list);
-  if (!known) members.set(list, (known = new Set(list.values)));
+  if (!known) {
+    members.set(list, (known = new TextMap()));
+    for (const member of list.values) known.set(member, true);
+  }
   return known.has(value);
 }
 

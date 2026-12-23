@@ -23,6 +23,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
+import { TextMap } from "../../expressions/textKeys.ts";
 
 // Re-exported for importers of this module (`backends/index.ts` and consumers); it lives in `util/unique.ts`.
 export { UniqueConstraintError } from "../util/unique.ts";
@@ -62,7 +63,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   private readonly indexSpecs = new Map<string, IndexSpec[]>();
   /** Live value→uuid index per unique key-set (`uniqueIndex[model][keySetIndex]`), maintained on
    *  persist so `checkUnique` is an O(batch) lookup instead of an O(store) rescan every flush. */
-  private readonly uniqueIndex = new Map<string, Map<number, Map<string, Uuid>>>();
+  private readonly uniqueIndex = new Map<string, Map<number, TextMap<string, Uuid>>>();
   private saveQueue: PersistedChange[] = [];
   private removeQueue: PersistedChange[] = [];
   private readonly listeners = new Set<ChangeListener>();
@@ -77,8 +78,8 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     const keys = uniqueKeySpecs(indexes);
     this.uniqueKeys.set(model, keys);
     // (Re)build the value→uuid index from whatever is already stored (usually empty at define time).
-    const perKeySet = new Map<number, Map<string, Uuid>>();
-    keys.forEach((_, ki) => perKeySet.set(ki, new Map()));
+    const perKeySet = new Map<number, TextMap<string, Uuid>>();
+    keys.forEach((_, ki) => perKeySet.set(ki, new TextMap()));
     for (const [uuid, record] of this.modelStore(model)) {
       keys.forEach((spec, ki) => {
         const key = uniqueKey(record, spec);
@@ -296,7 +297,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       const store = this.modelStore(model);
       keySets.forEach((spec, ki) => {
         const stored = index.get(ki)!; // key → uuid for records already in the store
-        const owners = new Map<string, Uuid | null>(); // key → uuid as the batch has left it (null: given up)
+        const owners = new TextMap<string, Uuid | null>(); // key → uuid as the batch has left it (null: given up)
         const holding = new Map<Uuid, string | null>(); // uuid → the key it holds as the batch has left it
         const ownerOf = (key: string) => (owners.has(key) ? owners.get(key)! : stored.get(key));
         const keyOf = (uuid: Uuid): string | null => {
