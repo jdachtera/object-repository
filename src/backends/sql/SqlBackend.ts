@@ -530,14 +530,15 @@ export class SqlBackend
     const kind = vectors?.has(op.from) ? kinds.get(op.from) : columnKindOf(this.dialect.columnType(op.type));
     const declared = this.fields(op.model).find((field) => field.name === op.to)?.type;
     if (kinds.get(op.from) !== kind) return null;
-    // (A text column alone holds values of several types, each in a form of its own.)
-    const otherForm = kind === "text" && declared !== undefined && declared !== op.type;
-    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to) || otherForm) {
+    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to)) {
       if (!this.ensureSchema || (await this.holdsValues(op.model, op.to))) return null;
       await this.dropColumnOnly(op.model, op.to, ctx);
       present.delete(op.to);
       return "clear";
     }
+    // A text column alone holds values of several types, each in a form of its own: not to be mixed in one.
+    const otherForm = kind === "text" && declared !== undefined && declared !== op.type;
+    if (otherForm && (await this.holdsValues(op.model, op.to))) return null;
     const move = this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`);
     // (One transaction on SQLite, or what another process writes to the old column in between goes with it.)
     const together = this.dialect.name === "sqlite";

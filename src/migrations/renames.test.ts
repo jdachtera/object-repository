@@ -168,6 +168,25 @@ describe("a field renamed aside, and a new one under its name", () => {
     return [(await docs.all().list()).map(({ enabled, active }: any) => [enabled, active]), reported];
   });
 
+  onEveryEngine(engines, "a text index declared under the old name of a renamed amount is over the new field", async (backend) => {
+    const old = await start(backend, "rnm_amount", { note: decimal({ precision: 12, scale: 2 }), n: integer() });
+    await old.docs.create({ uuid: "x", note: "1.50", n: 1 });
+    const next = () => ({ fee: decimal({ precision: 12, scale: 2 }), note: text(), n: integer() });
+    const words = { name: "words", fields: ["note"], text: true };
+    const { orm } = await start(backend, "rnm_amount", next(), undefined, [words]);
+    const up = (m: MigrationBuilder) => {
+      m.transform("rnm_amount", "double", ["n"]); // a pass over the records, which goes by the columns there are
+      m.renameField("rnm_amount", "note", "fee", "decimal(12,2)");
+      m.addField("rnm_amount", "note", "text", { fill: "paid late" });
+      m.addIndex("rnm_amount", words);
+    };
+    await orm.migrate([{ name: "amount", up, transforms: { double: (row) => ({ ...row, n: Number(row.n) * 2 }) } }]);
+    const reported: string[] = [];
+    const { docs } = await start(backend, "rnm_amount", next(), undefined, [words], reported);
+    const hits = await docs.all().search("late", { fields: ["note"], index: "words" });
+    return [reported, hits.map(({ record }: any) => [record.fee, record.note, record.n])];
+  });
+
   onEveryEngine(engines, "a whole history runs on a new store whose models are defined first", async (backend) => {
     const next = { priceCents: integer(), price: decimal({ precision: 10, scale: 2 }), size: text() };
     const { orm, docs } = await start(backend, "rnm_history", next);
