@@ -472,6 +472,14 @@ const REGRESSIONS: Scenario[] = [
     intents: [I("retype", 0), I("retype", 1), I("retype", 2), { ...I("retype", 3), type: "decimal(30,6)" }],
     mode: "plain"
   },
+  // A portable index filled beside the old half of a renamed amount, which nothing declares any more: read as a number, the
+  // largest there is was rounded past its column, and Postgres refused the write though it leaves that column alone
+  {
+    initial: [{ name: "f", type: "text" }, { name: "g", type: "decimal(30,6)" }],
+    rows: [{ uuid: "r00", f: "one", g: decimalKey(-(10n ** 30n - 1n), 30, 6) }],
+    intents: [I("rename", 1), I("portable", 0)],
+    mode: "gated"
+  },
   // Two migrations in one run, stopped anywhere: the retry sees the field in the type it has by then
   {
     initial: [{ name: "a", type: "integer" }, { name: "b", type: "array" }],

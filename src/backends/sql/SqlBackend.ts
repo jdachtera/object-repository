@@ -2442,7 +2442,7 @@ export class SqlBackend
         applyPatch(row, ops);
         return { model, record: row, dirty: Object.keys(ops) };
       });
-      if (changes.length) await this.writeChanges(exec, changes, []);
+      if (changes.length) await this.writeChanges(exec, changes, [], !!this.exec.transaction);
       return changes;
     };
     let written: PersistedChange[];
