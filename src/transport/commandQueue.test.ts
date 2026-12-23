@@ -3,18 +3,19 @@
  * and then refuses has stored nothing, whoever persists meanwhile or after it, and one user's refused writes don't fail
  * another's command that persists at the same moment.
  */
-import { expect } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
+import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { observe } from "../backends/decorators/ObservabilityBackend.js";
 import { PolicyBackend, type AccessPolicy } from "../backends/decorators/PolicyBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendAdapter } from "./BackendAdapter.js";
 import { CommandError, type CommandMap, type CommandReply } from "./command.js";
-import { integer, text } from "../properties/factories.js";
+import { integer, relationToOne, text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
 import type { Backend } from "../core/Backend.js";
-import { SYSTEM_CONTEXT as system, type Context } from "../core/types.js";
+import { SYSTEM_CONTEXT as system, type Context, type JsonObject } from "../core/types.js";
 
 const engines = useEngines("cmq_");
 withD1(engines);
@@ -178,3 +179,167 @@ for (const [name, stack] of Object.entries(stacks)) {
     return seen;
   });
 }
+
+const nobodys = "a removal that a refused command has made takes nothing with it, whoever writes with its manager next";
+onEveryEngine(engines, nobodys, async (store) => {
+  const secured = new PolicyBackend(store, policy);
+  const all = (backend: Backend) => {
+    const { orm, accounts } = define(backend, system);
+    const account = relationToOne({ model, onDelete: "cascade" });
+    return { orm, accounts, cards: orm.define({ name: "cmq_card", properties: { name: text(), account } }) };
+  };
+  const server = all(secured);
+  await server.orm.ready();
+  await server.accounts.create({ uuid: "a1", tenant: "a", balance: 0 });
+  await server.cards.create({ uuid: "a1's", name: "a1's", account: (await server.accounts.get("a1"))! });
+  let kept: ReturnType<typeof all> | undefined; // by the application: made for the first command that needs it
+  const commands: CommandMap = {
+    close: {
+      handler: async (uuid: string) => {
+        const { accounts } = (kept ??= all(secured));
+        accounts.remove((await accounts.get(uuid))!);
+        throw new CommandError("IN_USE", "There are cards for it.");
+      }
+    },
+    order: {
+      handler: async (name: string) => {
+        const { cards } = (kept ??= all(secured));
+        await cards.save(cards.createInstance({ uuid: name, name })).persist();
+      }
+    }
+  };
+  const adapter = new BackendAdapter({ backend: secured, models: server.orm, commands });
+  const call = (name: string, input: string) => adapter.handle({ method: "command", params: { name, input } } as never, system);
+  expect([(await call("close", "a1")).error?.code, (await call("order", "new")).ok]).toEqual(["IN_USE", true]);
+  const every = (name: string) => ({ model: name, where: { type: "all" as const }, order: [], paging: { start: 0 } });
+  const uuids = async (name: string) => (await store.queryUuids(every(name), system)).sort();
+  const left = [await uuids(model), await uuids("cmq_card")];
+  expect(left).toEqual([["a1"], ["a1's", "new"]]);
+  return left;
+});
+
+describe("what a refused command has saved", () => {
+  it("is dropped from another policy than the one that clients go through, too", async () => {
+    const store = new InMemoryBackend();
+    const [secured, admin] = [new PolicyBackend(store, policy), new PolicyBackend(store, {})];
+    const commands: CommandMap = {
+      open: {
+        handler: async (uuid: string) => {
+          const { accounts } = define(admin, system);
+          accounts.save(accounts.createInstance({ uuid, tenant: "a", balance: 0 }));
+          if (uuid === "refused") throw new CommandError("NO", "No.");
+          await accounts.persist();
+        }
+      }
+    };
+    const adapter = new BackendAdapter({ backend: secured, models: define(secured, system).orm, commands });
+    const call = (input: string) => adapter.handle({ method: "command", params: { name: "open", input } } as never, as("a"));
+    expect([(await call("refused")).ok, (await call("opened")).ok]).toEqual([false, true]);
+    expect(admin.takePending()).toEqual([]);
+    expect(await store.queryUuids({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).toEqual(["opened"]);
+  });
+
+  it("isn't said to be stored to what still runs of it, nor held against who uses its manager next", async () => {
+    const store = new InMemoryBackend();
+    const secured = new PolicyBackend(store, policy);
+    let kept: ReturnType<typeof define> | undefined;
+    let late: Promise<string> | undefined;
+    const refuse = gate();
+    const commands: CommandMap = {
+      half: {
+        handler: async () => {
+          const { accounts } = define(secured, system);
+          accounts.save(accounts.createInstance({ uuid: "half", tenant: "a", balance: 0 }));
+          late = refuse.wait().then(() => accounts.persist()).then(() => "stored", (error: Error) => error.message);
+          throw new CommandError("NO", "No.");
+        }
+      },
+      open: {
+        handler: async (uuid: string) => {
+          const { accounts } = (kept ??= define(secured, system));
+          accounts.save(accounts.createInstance({ uuid, tenant: "a", balance: 0 }));
+          if (uuid === "refused") throw new CommandError("NO", "No.");
+          await accounts.persist();
+        }
+      }
+    };
+    const adapter = new BackendAdapter({ backend: secured, models: define(secured, system).orm, commands });
+    const call = (name: string, input = "") => adapter.handle({ method: "command", params: { name, input } } as never, as("a"));
+    expect((await call("half")).ok).toBe(false);
+    refuse.go();
+    expect(await late).toBe("No.");
+    expect([(await call("open", "refused")).ok, (await call("open", "opened")).ok]).toEqual([false, true]);
+    expect(await store.queryUuids({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).toEqual(["opened"]);
+  });
+
+  it("is its worker's to store that runs on for long, though another command fails meanwhile", async () => {
+    const store = new InMemoryBackend();
+    const secured = new PolicyBackend(store, policy);
+    let work = () => Promise.resolve();
+    const [begin, saved] = [gate(), gate()];
+    const commands: CommandMap = {
+      first: {
+        handler: async () => {
+          const worker = begin.wait().then(async () => {
+            const { accounts } = define(secured, system);
+            accounts.save(accounts.createInstance({ uuid: "job", tenant: "a", balance: 0 }));
+            await saved.wait();
+            await accounts.persist();
+          });
+          work = () => worker;
+          throw new CommandError("NO", "Sign in first.");
+        }
+      },
+      other: { handler: () => Promise.reject(new CommandError("NO_FUNDS", "Not enough money.")) }
+    };
+    const adapter = new BackendAdapter({ backend: secured, models: define(secured, system).orm, commands });
+    const call = (name: string) => adapter.handle({ method: "command", params: { name, input: null } } as never, as("a"));
+    expect((await call("first")).ok).toBe(false);
+    const { now } = Date;
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now() + 3_600_000);
+    try {
+      begin.go();
+      await saved.reached;
+      expect((await call("other")).ok).toBe(false);
+      saved.go();
+      await work();
+    } finally {
+      later.mockRestore();
+    }
+    expect(await store.queryUuids({ model, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).toEqual(["job"]);
+  });
+
+  it("takes along what a hook has written for it, but not what the hook was told is stored", async () => {
+    const store = new InMemoryBackend();
+    const secured = new PolicyBackend(store, policy);
+    const log = new RepositoryManager({ backend: secured }).define({ name: "cmq_line", properties: { text: text() } });
+    const told: Array<Promise<string>> = [];
+    const beforeSave = (_model: string, { uuid, balance }: JsonObject) => {
+      if (_model !== model) return;
+      const line = `${String(uuid)}, ${balance ? "and stored" : "for this alone"}`;
+      log.save(log.createInstance({ uuid: line, text: "" }));
+      if (balance) told.push(log.persist().then(() => line));
+    };
+    const top = new HooksBackend(secured, { beforeSave });
+    const commands: CommandMap = {
+      open: {
+        handler: async ({ uuid, balance }: { uuid: string; balance: number }) => {
+          const { accounts } = define(top, system);
+          accounts.save(accounts.createInstance({ uuid, tenant: "a", balance }));
+          if (uuid.startsWith("no")) throw new CommandError("NO", "No.");
+          await accounts.persist();
+        }
+      }
+    };
+    const adapter = new BackendAdapter({ backend: top, models: define(top, system).orm, commands });
+    const call = (uuid: string, balance: number) =>
+      adapter.handle({ method: "command", params: { name: "open", input: { uuid, balance } } } as never, as("a"));
+    await Promise.all([call("no 1", 0), call("no 2", 1), call("a", 0), call("b", 1)]);
+    await log.persist(); // has nothing left
+    const stored = async (name: string) =>
+      (await store.queryUuids({ model: name, where: { type: "all" }, order: [], paging: { start: 0 } }, system)).sort();
+    expect(await Promise.all(told)).toEqual(["no 2, and stored", "b, and stored"]);
+    expect(await stored(model)).toEqual(["a", "b"]);
+    expect(await stored("cmq_line")).toEqual(["a, for this alone", "b, and stored", "no 2, and stored"]);
+  });
+});

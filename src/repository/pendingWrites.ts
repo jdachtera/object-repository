@@ -59,22 +59,31 @@ export class PendingWrites {
   /** The flushes of this queue that haven't settled (`exclusive`), and what settles, whatever they come to, once the last has. */
   private readonly flushes = new Set<Promise<unknown>>();
   private tail: Promise<unknown> = Promise.resolve();
-  /** See `refuse`. */
-  private refused?: { reason: unknown };
+  /** See `refuse`. `isOfCommand`: what the manager's command has left was dropped with it (`abandon`). */
+  private refused?: { reason: unknown; isOfCommand?: boolean };
   /** The last time what was asked for was queued again, for the store couldn't begin its flush (`StoreQueue.requeue`). */
   requeued?: { reason: unknown };
   /** The queue the writes are on; a transaction's is its own. */
   readonly store: StoreQueue;
   /** The client's command that the manager was made in and that alone writes with it: what it queues is that command's (`claim`). */
   command = runningCommand();
+  /** When what still runs of that command, since it has failed, wrote here last. */
+  lateAt = 0;
 
   constructor(backend?: Backend, readonly inTransaction = false) {
     this.store = backend ? StoreQueue.of(backend) : new StoreQueue();
+    if (backend) this.command?.queues.set(this.store, backend);
   }
 
   /** It is written with here: from another command than its own, it is one that the application shares. */
   used(): void {
-    if (this.command && runningCommand() !== this.command) this.command = undefined;
+    if (!this.command) return;
+    if (runningCommand() === this.command) {
+      if (this.command.failedAt !== undefined) this.lateAt = Date.now();
+      return;
+    }
+    this.command = undefined;
+    if (this.refused?.isOfCommand) this.refused = undefined; // nothing of the others'
   }
 
   /** A hard removal of `model`'s `uuid` was queued. */
@@ -226,6 +235,18 @@ export class PendingWrites {
       });
     });
     return part;
+  }
+
+  /**
+   * What is queued here is nobody's to store any more, for `reason` (`StoreQueue.dropOf`): drop it, and what isn't on the
+   * queue as well. A removal that isn't made mustn't have the next flush here cascade from it. What still runs of the command
+   * may call `persist()` yet, which would say that it is stored: it is refused.
+   */
+  abandon(reason: unknown): void {
+    const { isQueued, current } = this;
+    this.current = new Batch(this);
+    current.drop(reason);
+    if (isQueued && this.command) this.refused ??= { reason, isOfCommand: true };
   }
 
   /** What another's flush was to carry (or one asked for here) is queued again, ahead of what has been since: see `StoreQueue.requeue`. */

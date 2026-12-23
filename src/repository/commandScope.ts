@@ -1,3 +1,5 @@
+import type { Backend } from "../core/Backend.ts";
+import type { StoreQueue } from "./storeQueue.ts";
 import { findStorage } from "./txContext.ts";
 
 /** A command a client has called, from its start on (`BackendAdapter`). */
@@ -6,6 +8,8 @@ export interface RunningCommand {
   isDone?: boolean;
   /** It was refused, or has failed (when): nobody is to store what it has left queued, or what of it still runs queues yet. */
   failedAt?: number;
+  /** The queues that the managers made in it write to, each with the backend of one of them. */
+  readonly queues: Map<StoreQueue, Backend>;
 }
 
 const Found = findStorage();

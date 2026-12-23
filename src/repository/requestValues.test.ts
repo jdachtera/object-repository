@@ -243,6 +243,11 @@ describe("a record from a request", () => {
       }
     }
     expect((await users.create(new Draft())).instance.name).toBe("from a getter");
+    // So are the methods of a prototype the application has written out, as no JSON can: an object that is saved keeps them.
+    const methods = { greet(this: { name: string }): string { return `hi ${this.name}`; } };
+    const ann = Object.assign(Object.create(methods) as typeof methods, { uuid: "ann", name: "ann", role: "user" });
+    await users.save(ann as never).persist();
+    expect(ann.greet()).toBe("hi ann");
   });
 
   it("assigned to a stored one gives it no field from a key __proto__", async () => {

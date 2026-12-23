@@ -25,7 +25,7 @@ import { declaredModel } from "../backends/util/declaredModels.ts";
 import { registeredAs, registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
-import { flushAlone, StoreQueue } from "../repository/storeQueue.ts";
+import { dropOf, flushAlone, StoreQueue } from "../repository/storeQueue.ts";
 import { asCommand, type RunningCommand } from "../repository/commandScope.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import type { MigrationOp } from "../migrations/types.ts";
@@ -666,13 +666,13 @@ export class BackendAdapter implements TransportAdapter {
       if (this.modelAllowed(event.model)) changes.push(event);
     }, ctx);
     const { commands } = this;
-    const running: RunningCommand = {};
+    const running: RunningCommand = { queues: new Map([[StoreQueue.of(this.backend), this.backend]]) };
     try {
       const value = await asCommand(running, () => executeCommand(commands, name, input, ctx, report));
       running.isDone = true;
       return ok({ value, changes } satisfies CommandReply);
     } catch (error) {
-      StoreQueue.of(this.backend).dropOf(running, this.backend, error);
+      dropOf(running, error);
       if (error instanceof CommandError) return err(error.code, error.message, error.details);
       return safeError("COMMAND_ERROR", error, report);
     } finally {

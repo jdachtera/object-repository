@@ -50,8 +50,15 @@ import { PendingWrites } from "./pendingWrites.ts";
 import { changesWhileHeld } from "./changesWhileHeld.ts";
 import { txContext, type ActiveTransaction } from "./txContext.ts";
 
-/** The repositories with live queries on them, which nobody else need hold (`changesWhileHeld`). */
+/** The repositories with live queries on them that the change feed doesn't hold (`changesWhileHeld`), and perhaps nobody else. */
 const LISTENING = new Set<object>();
+
+/**
+ * The instances of records that are stored by themselves: read or saved as such. One that isn't among them is the own of the
+ * record that embeds it (`embeddedInstance`). That of a command's manager with its repository, which so goes on bringing it up
+ * to what others store (`adoptCommitted`) where the instance is all that is held of the manager (`changesWhileHeld`).
+ */
+const RECORDS = new WeakMap<object, object | undefined>();
 
 /** How many rows `reloadBaselines` asks the store for at once. */
 const RELOAD_CHUNK = 500;
@@ -122,13 +129,13 @@ function refuseUuid(uuid: unknown): void {
 
 /**
  * Whether a record has a plain object for a prototype. `Object.assign(record, body)` makes one of a key `__proto__` in a
- * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (An instance of a
- * class has a prototype that says of which.)
+ * request's JSON, and its fields would be the record's, past whoever has gone through those of `body`. (That of a class, or
+ * another one the application has made for its records, has a function in it, its `constructor` or a method: no JSON has.)
  */
 function hasGivenPrototype(record: Record_): boolean {
-  const prototype = Object.getPrototypeOf(record) as { constructor?: unknown } | null;
+  const prototype = Object.getPrototypeOf(record) as object | null;
   if (prototype === null || prototype === Object.prototype) return false;
-  return !(Object.prototype.hasOwnProperty.call(prototype, "constructor") && typeof prototype.constructor === "function");
+  return !Object.values(Object.getOwnPropertyDescriptors(prototype)).some(({ value, get }) => get || typeof value === "function");
 }
 
 /** A record that is about to be stored has nothing from such a prototype any more. */
@@ -207,6 +214,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly unsubscribe: () => void;
   /** What becomes of an event of the change feed. (Kept here for `changesWhileHeld`.) */
   private readonly heard: ChangeListener;
+  /** Whether its manager was made for a client's command: the change feed doesn't hold it then. */
+  private readonly isOfCommand: boolean;
   /**
    * Live-query listeners notified after a *relevant* committed change to this model. Each carries the
    * query's compiled filter (`matcher`); a change fires a listener only if the changed record matches
@@ -245,7 +254,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly adopted = new WeakMap<Record_, Map<string, JsonValue>>();
   /**
    * The instances of records of this model that were read inside another record (`storage: "embed"`), each with the record it
-   * was read from. They are that record's own, whatever uuid they carry, and never in the identity map: whoever may write
+   * was read from. They are that record's own, whatever uuid they carry, and not in the identity map: whoever may write
    * the record around one writes what it says, and would otherwise change what this process has of the record of that uuid.
    */
   private readonly embedded = new WeakMap<Record_, JsonObject>();
@@ -380,7 +389,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (isForgotten || listener.affects(previous, next)) listener.notify();
       }
     };
-    this.unsubscribe = this.pending.command ? changesWhileHeld(backend, this.heard, ctx) : backend.changes(this.heard, ctx);
+    this.isOfCommand = this.pending.command !== undefined;
+    this.unsubscribe = this.isOfCommand ? changesWhileHeld(backend, this.heard, ctx) : backend.changes(this.heard, ctx);
   }
 
   /**
@@ -594,12 +604,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * The instance of a record that another one embeds, without its relations: that of the same uuid among those `held` there
-   * from the last read (and taken out of them), brought up to `row`, or a new one.
+   * (and taken out of them), brought up to `row`, or a new one. One the application has made for it, and may go on to edit,
+   * is such a one as well; a record of its own that was embedded isn't: that shows what is stored under its uuid.
    */
   private embeddedInstance(row: JsonObject, held: Record_[]): Record_ {
-    const at = held.findIndex((item) => item.uuid === row.uuid && this.embedded.has(item));
+    const at = held.findIndex((item) => item.uuid === row.uuid && !RECORDS.has(item));
     const instance = at < 0 ? { uuid: row.uuid } : held.splice(at, 1)[0]!;
     this.embedded.set(instance, row);
+    if (this.cache.getInstance(instance.uuid as Uuid) === instance) this.cache.deleteInstance(instance.uuid as Uuid); // (`createInstance`)
     for (const name of Object.keys(this.properties)) {
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar") {
@@ -675,7 +687,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     };
     const entry = { notify: listener, affects };
     this.liveListeners.add(entry);
-    LISTENING.add(this);
+    if (this.isOfCommand) LISTENING.add(this);
 
     const unsubscribes: Array<() => void> = [
       () => {
@@ -3114,6 +3126,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       instance = { uuid };
       this.cache.setInstance(uuid, instance as InferModel<P>);
     }
+    this.noteRecord(instance);
     // A freshly-loaded row is confirmed backend truth — record it as the write baseline (§12) even
     // when no change event fired for it (e.g. its first-ever load in this process).
     this.cache.setBaseline(uuid, row);
@@ -3141,6 +3154,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     this.applyComputed(instance);
     return instance;
+  }
+
+  /** `instance` is of a record that is stored by itself (`RECORDS`). */
+  private noteRecord(instance: Record_): void {
+    if (!RECORDS.has(instance)) RECORDS.set(instance, this.isOfCommand && !this.scoped ? this : undefined);
   }
 
   /**
@@ -3606,6 +3624,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     if (known !== instance) replaced.push(() => (known ? this.cache.setInstance(uuid, known) : this.cache.deleteInstance(uuid)));
     this.made.delete(uuid);
     this.cache.setInstance(uuid, instance as InferModel<P>);
+    this.noteRecord(instance);
     this.maintainInverse(instance, visited, writes, only, replaced);
     // Until the journal is read, which windows are open isn't known: hold the write for `persist`, and
     // serialize it then — serialized now, it would still write a legacy field whose window has closed.
