@@ -653,6 +653,14 @@ export class BackendAdapter implements TransportAdapter {
     }, ctx);
   }
 
+  /** A change told of from outside, as the feed would deliver it to `ctx`: no other models, no hidden fields. */
+  published(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    if (!this.modelAllowed(event.model)) return null;
+    const hidden = event.record && this.hiddenFrom(event.model, ctx);
+    if (!hidden) return event;
+    return { ...event, record: Object.fromEntries(Object.entries(event.record!).filter(([name]) => !hidden.has(name))) };
+  }
+
   /** Stop the change-feed sessions kept for subscribers to resume. */
   close(): void {
     this.feeds?.close();

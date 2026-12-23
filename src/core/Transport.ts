@@ -1,3 +1,4 @@
+import type { ChangeEvent } from "./Backend.ts";
 import type { SchemaAdvertisement } from "./schema.ts";
 import type { Context } from "./types.ts";
 
@@ -116,6 +117,12 @@ export interface TransportAdapter {
    * refused on requests must not keep receiving them as events.
    */
   admitSubscriber?(schema: SchemaAdvertisement | undefined): WireError | null;
+  /**
+   * What a subscriber with `ctx` gets of a change this adapter's own feed doesn't carry, one an application
+   * tells a host about (`DurableObjectSocketHost.publish`): the event without what the feed would keep from
+   * it, or `null` for nothing. Whether `ctx` may see the record is for the application to say.
+   */
+  published?(event: ChangeEvent, ctx: Context): unknown;
 }
 
 /** The header an HTTP change-feed request carries the client's schema advertisement in (JSON). */

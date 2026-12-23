@@ -15,7 +15,7 @@ import { SYSTEM_CONTEXT } from "../core/types.js";
 import { generateUuid } from "../core/uuid.js";
 import type { TransportAdapter } from "../core/Transport.js";
 import type { SyncTarget } from "../core/SyncTarget.js";
-import { SyncTargetAdapter } from "./SyncTargetAdapter.js";
+import { SyncTargetAdapter, SYNC_NOTICE } from "./SyncTargetAdapter.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
@@ -452,6 +452,44 @@ describe("DurableObjectSocketHost", () => {
     room.host.dispose();
   });
 
+  it("publishes nothing the feed would keep back: a field hidden from the reader, a model that isn't exposed or is the library's own", async () => {
+    const inner = new InMemoryBackend();
+    const secured = new PolicyBackend(inner, { hide: (model, ctx) => (model === "User" && ctx.identity?.id !== "admin" ? ["passwordHash"] : null) });
+    const judged: unknown[] = [];
+    const room = new FakeRoom(new BackendAdapter({ backend: secured, models: null, commands, expose: ["User"] }), {
+      context: identityFromUrl,
+      visible: (event, ctx) => (judged.push([ctx.identity?.id, event.record?.passwordHash]), true)
+    });
+    const [admin, ann] = [connect(room, "admin"), connect(room, "ann")];
+    const seen = [listen(admin), listen(ann)];
+    await Promise.all([opened(admin), opened(ann)]);
+    const stored: ChangeEvent = { model: "User", uuid: "u1", kind: "saved", record: { uuid: "u1", name: "Bob", passwordHash: "HASH" } };
+    room.host.publish([
+      stored,
+      { model: "Audit", uuid: "a1", kind: "saved", record: { uuid: "a1" } },
+      { model: "_migrations", uuid: "m1", kind: "saved", record: { uuid: "m1" } },
+      { model: "User", uuid: "u2", kind: "removed" },
+      { model: "User", uuid: "u3", kind: "saved" }
+    ]);
+    const rest = [
+      { model: "User", uuid: "u2", kind: "removed" },
+      { model: "User", uuid: "u3", kind: "saved" }
+    ];
+    expect(seen[0]).toEqual([stored, ...rest]);
+    expect(seen[1]).toEqual([{ ...stored, record: { uuid: "u1", name: "Bob" } }, ...rest]);
+    expect(judged).toContainEqual(["ann", "HASH"]); // the gate judges the record as it is stored
+    expect(stored.record).toHaveProperty("passwordHash");
+  });
+
+  it("publishes nothing about the library's own models over an adapter that doesn't say what it would keep back", async () => {
+    const room = new FakeRoom({ handle: async () => ({ ok: true }), subscribe: () => () => {} });
+    const transport = new WebSocketTransport("http://room.test/", { WebSocket: room.dialer() as never });
+    const events = listen(transport);
+    await opened(transport);
+    room.host.publish([{ model: "_outbox", uuid: "o1", kind: "saved" }, { model: "Note", uuid: "n1", kind: "saved" }]);
+    expect(events.map((event) => event.uuid)).toEqual(["n1"]);
+  });
+
   it("stops feeding a socket once it closes, and completes the close with a legal code", async () => {
     const inner = new InMemoryBackend();
     const room = roomOver(inner);
@@ -552,6 +590,27 @@ describe("DurableObjectSocketHost serving a SyncTargetAdapter", () => {
     }
     return false;
   }
+
+  it("publishes to a replica that there is something to pull, never the record", async () => {
+    const adapter = new SyncTargetAdapter({
+      target: new InMemorySyncTarget(),
+      models: null,
+      expose: ["Note"],
+      policy: { read: (_model, ctx) => eq("owner", ctx.identity?.id ?? "-") }
+    });
+    const room = new FakeRoom(adapter, { context: identityFromUrl });
+    const transport = connect(room, "ann");
+    const events = listen(transport) as unknown[];
+    await opened(transport);
+    await settle();
+    events.length = 0;
+    room.host.publish([
+      { model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", owner: "bob" } },
+      { model: "Audit", uuid: "a1", kind: "saved", record: { uuid: "a1", owner: "ann" } },
+      { model: "Note", uuid: "n2", kind: "saved", record: { uuid: "n2", owner: "ann" } }
+    ]);
+    expect(events).toEqual([SYNC_NOTICE]);
+  });
 
   it("tells a watching replica about a push, and about a write another Worker reports with notify()", async () => {
     const shared = new InMemorySyncTarget();

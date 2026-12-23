@@ -36,9 +36,10 @@ export interface DurableObjectSocketHostOptions extends ConnectionLimits {
    */
   context?: (request: Request) => Context | Promise<Context>;
   /**
-   * Gate for events handed to `publish()`. Feed events from the adapter are already filtered by any
-   * `PolicyBackend` below it; published events bypass the backend, so this is their only filter.
-   * Defaults to delivering every published event to every socket.
+   * Gate for events handed to `publish()`: whether `ctx` may see the record. Feed events from the adapter
+   * are already filtered by any `PolicyBackend` below it; published events bypass the backend, so this is
+   * the only thing to choose their readers. (The fields the policy hides from a reader are taken out all
+   * the same.) Defaults to delivering every published event to every socket.
    */
   visible?: (event: ChangeEvent, ctx: Context) => boolean;
   /** `WebSocketPair` constructor; defaults to the Workers global. Inject it in tests. */
@@ -198,7 +199,9 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
 
   /**
    * Push change events that did not come through this host's backend (e.g. a Pages Function wrote
-   * D1 and notified the Durable Object) to every connected socket that `options.visible` allows.
+   * D1 and notified the Durable Object) to every connected socket that `options.visible` allows. As with
+   * the feed, models the adapter doesn't expose aren't told of, and a reader doesn't get the fields the
+   * policy hides from it.
    */
   publish(events: readonly ChangeEvent[]): void {
     for (const socket of this.state.getWebSockets()) {
@@ -207,9 +210,20 @@ export class DurableObjectSocketHost<S extends HibernatableSocket> {
       const connection = this.clients.get(attachment.id)?.connection;
       if (!connection) continue; // closed, though the runtime may still list it
       for (const event of events) {
-        if (this.options.visible && !this.options.visible(event, attachment.ctx)) continue;
-        if (!connection.event(eventFrame(event))) break;
+        const told = this.published(event, attachment.ctx);
+        if (told && !connection.event(eventFrame(told))) break;
       }
+    }
+  }
+
+  /** What `ctx` gets of a published event; nothing if one of the policy's rules throws, as in the feed. */
+  private published(event: ChangeEvent, ctx: Context): unknown {
+    if (this.options.visible && !this.options.visible(event, ctx)) return null;
+    try {
+      // An adapter of the application's own may not say; the library's own models are nobody's business.
+      return this.adapter.published ? this.adapter.published(event, ctx) : event.model.startsWith("_") ? null : event;
+    } catch {
+      return null;
     }
   }
 
