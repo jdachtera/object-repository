@@ -19,7 +19,7 @@
  */
 import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
-import { parseValue, type ValueExpr } from "./values.ts";
+import { parseValue, valueReader, type ValueExpr } from "./values.ts";
 import { compareText } from "./nodes.ts";
 import { TextKeys } from "./textKeys.ts";
 import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
@@ -29,7 +29,7 @@ import { decimalOfKey, decimalText, isDecimalKey } from "../core/decimal.ts";
  * The amounts a reduction sees when its values are `decimal()` keys (`core/decimal.ts`), in smallest units
  * at their scale, or `undefined` where none is a key.
  */
-function decimalValues(rows: readonly JsonObject[], value: ValueExpr): { units: bigint[]; scale: number } | undefined {
+function decimalValues(rows: readonly JsonObject[], value: Pick<ValueExpr, "evaluate">): { units: bigint[]; scale: number } | undefined {
   const units: bigint[] = [];
   let scale: number | undefined;
   for (const row of rows) {
@@ -60,7 +60,7 @@ function reduceDecimals(op: Exclude<AggregateOp, "count" | "countDistinct" | "mi
  * The 64-bit integers a reduction sees when its values are `bigint()` keys (`core/bigint.ts`) — with
  * any integer numbers among them — or `undefined` where none is a key.
  */
-function bigintValues(rows: readonly JsonObject[], value: ValueExpr): bigint[] | undefined {
+function bigintValues(rows: readonly JsonObject[], value: Pick<ValueExpr, "evaluate">): bigint[] | undefined {
   const out: bigint[] = [];
   let keyed = false;
   for (const row of rows) {
@@ -89,7 +89,7 @@ function reduceBigints(op: Exclude<AggregateOp, "count" | "countDistinct" | "min
 }
 
 /** The finite numbers a reduction sees, after dropping null / missing / non-numeric values. */
-function numericValues(rows: readonly JsonObject[], value: ValueExpr): number[] {
+function numericValues(rows: readonly JsonObject[], value: Pick<ValueExpr, "evaluate">): number[] {
   const out: number[] = [];
   for (const row of rows) {
     const v = value.evaluate(row);
@@ -117,7 +117,7 @@ export function compensatedSum(nums: readonly number[]): number {
 }
 
 /** Apply one reduction over a row set. `value` is undefined for `count`. */
-export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, rows: readonly JsonObject[]): number | string | null | JsonValue[] {
+export function reduceWithExpr(op: AggregateOp, value: Pick<ValueExpr, "evaluate"> | undefined, rows: readonly JsonObject[]): number | string | null | JsonValue[] {
   if (op === "count") return rows.length;
   if (op === "minText" || op === "maxText") {
     // The least (greatest) text in code-point order, as each engine's MIN/MAX over its text collation;
@@ -191,18 +191,22 @@ export function collectValues(values: readonly unknown[]): JsonValue[] {
  * backends' `GROUP BY` / `$group` dedupe keys — and each bucket reduced independently.
  */
 export function reduceAggregatePlan(plan: AggregatePlan, rows: readonly JsonObject[]): AggregateResultRow[] {
-  const keyExprs = plan.groupBy.map(parseValue);
-  const stages = plan.aggregates.map((agg) => ({ name: agg.name, op: agg.op, value: agg.value ? parseValue(agg.value) : undefined }));
+  const keyReaders = plan.groupBy.map(valueReader);
+  const stages = plan.aggregates.map(({ name, op, value }) => ({
+    name,
+    op,
+    value: value && (op === "collect" || op === "countDistinct" ? { evaluate: valueReader(value) } : parseValue(value))
+  }));
   const reduce = (group: readonly JsonObject[]) =>
     Object.fromEntries(stages.map((s) => [s.name, reduceWithExpr(s.op, s.value, group)]));
 
   // A global aggregate is one row even over an empty set (COUNT(*) = 0), matching native backends.
-  if (keyExprs.length === 0) return [{ key: [], values: reduce(rows) }];
+  if (keyReaders.length === 0) return [{ key: [], values: reduce(rows) }];
 
   const buckets = new Map<string, { key: JsonValue[]; rows: JsonObject[] }>();
   const keys = new TextKeys();
   for (const row of rows) {
-    const key = keyExprs.map((keyExpr) => keyExpr.evaluate(row));
+    const key = keyReaders.map((read) => read(row));
     const hash = key.map((value) => keys.of(value)).join();
     const bucket = buckets.get(hash) ?? { key, rows: [] };
     bucket.rows.push(row);

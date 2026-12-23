@@ -27,6 +27,7 @@ import type {
 } from "../core/QueryPlan.ts";
 import type { PatchOp } from "../core/Backend.ts";
 import type { JsonValue, Paging, SortKey } from "../core/types.ts";
+import { textGrowth } from "./textGrowth.ts";
 import { checkFnArgs, checkTimezone } from "./values.ts";
 
 /** Not a plan, a node or a patch op: the mistake of whoever sent it. */
@@ -157,11 +158,24 @@ function refusing(check: () => void): void {
   }
 }
 
+/** How many times as long as what it is made of a client may ask for a text to be made (`textGrowth`). */
+const MAX_GROWTH = 100;
+
+/**
+ * A value expression, all of it. One whose texts could grow far beyond what they are made of is refused: it is
+ * computed for every record a store reads.
+ */
 export function canonicalValue(node: unknown, names: Names = []): ValueNode {
+  const value = valueNode(node, names);
+  if (textGrowth(value) > MAX_GROWTH) throw new MalformedNode(`A value expression can't make a text more than ${MAX_GROWTH} times as long as what it is made of: join or replace less.`);
+  return value;
+}
+
+function valueNode(node: unknown, names: Names): ValueNode {
   const source = object(node, "A value expression");
   const type = source.type as ValueNode["type"];
-  const operand = () => canonicalValue(source.operand, names);
-  const operands = () => list(source.operands, `The operands of "${type}"`, (child) => canonicalValue(child, names));
+  const operand = () => valueNode(source.operand, names);
+  const operands = () => list(source.operands, `The operands of "${type}"`, (child) => valueNode(child, names));
   const timezone = () => {
     if (absent(source.timezone)) return {};
     const zone = text(source.timezone, "A timezone");
@@ -184,17 +198,17 @@ export function canonicalValue(node: unknown, names: Names = []): ValueNode {
     case "vor":
       return { type, operands: operands() };
     case "vcompare":
-      return { type, op: comparator(source.op), left: canonicalValue(source.left, names), right: canonicalValue(source.right, names) };
+      return { type, op: comparator(source.op), left: valueNode(source.left, names), right: valueNode(source.right, names) };
     case "cond":
-      return { type, test: canonicalValue(source.test, names), then: canonicalValue(source.then, names), otherwise: canonicalValue(source.otherwise, names) };
+      return { type, test: valueNode(source.test, names), then: valueNode(source.then, names), otherwise: valueNode(source.otherwise, names) };
     case "switch":
       return {
         type,
         branches: list(source.branches, "The branches of a switch", (entry) => {
           const branch = object(entry, "A branch");
-          return { when: canonicalValue(branch.when, names), then: canonicalValue(branch.then, names) };
+          return { when: valueNode(branch.when, names), then: valueNode(branch.then, names) };
         }),
-        otherwise: canonicalValue(source.otherwise, names)
+        otherwise: valueNode(source.otherwise, names)
       };
     case "datepart":
       return { type, part: datePart(source.part), operand: operand(), ...timezone() };

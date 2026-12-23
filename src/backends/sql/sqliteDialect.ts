@@ -81,8 +81,12 @@ export const sqliteDialect: SqlDialect = {
   bigintHole: "CAST(? AS INTEGER)",
   // A decimal is TEXT here: the key's fixed-width digits, compared as text.
   decimalHole: () => "?",
-  // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5').
-  caseFold: (operand, upper) => `CASE typeof(${operand}) WHEN 'text' THEN ${upper ? "upper" : "lower"}(${operand}) END`,
+  // Stock `lower`/`upper` fold ASCII only; `typeof` makes anything but text NULL (lower(5) would be '5'). Not where the
+  // operand is known to be text: named twice there, it would double at each function around it.
+  caseFold: (operand, upper, text) => {
+    const call = `${upper ? "upper" : "lower"}(${operand})`;
+    return text ? call : `CASE typeof(${operand}) WHEN 'text' THEN ${call} END`;
+  },
   json: {
     // `json_type` is 'null' for a JSON null and SQL NULL only where the path is missing.
     has: (column, path) => `json_type(${column}, '$.${path.join(".")}') IS NOT NULL`,
@@ -104,16 +108,11 @@ export const sqliteDialect: SqlDialect = {
       params: [jsonText([...texts], sqliteDialect)]
     })
   },
-  // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.
   stringFn: (fn, operand, args) => {
     if (fn === "md5") return null; // no md5 in SQLite: computed in memory
-    const call =
-      fn === "length"
-        ? { sql: `length(${operand})`, params: [] }
-        : fn === "substr"
-          ? { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] }
-          : { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
-    return { sql: `CASE typeof(${operand}) WHEN 'text' THEN ${call.sql} END`, params: call.params };
+    if (fn === "length") return { sql: `length(${operand})`, params: [] };
+    if (fn === "substr") return { sql: `substr(${operand}, ${Number(args[0]) + 1}${args[1] === undefined ? "" : `, ${Number(args[1])}`})`, params: [] };
+    return { sql: `replace(${operand}, ?, ?)`, params: [args[0]!, args[1]!] };
   },
   // Not used: `textMatch` below takes text matching over. Kept exact all the same (GLOB is case-sensitive).
   likeMatch: (column) => `${column} LIKE ?`,

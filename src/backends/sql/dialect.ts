@@ -318,8 +318,8 @@ export interface SqlDialect {
   paging(limit: number | null, offset: number): string;
   /**
    * Truncate-toward-zero a numeric SQL expression (for the `%` mod formula): `truncate(x, 0)` on MySQL,
-   * and on Postgres a `CAST … AS bigint` corrected toward zero (see `pgTruncate`). A plain CAST rounds on
-   * both, so it can't be shared. It may name `sql` more than once, but must bind no parameter of its own.
+   * `trunc(x)` on Postgres. A plain CAST rounds on both, so it can't be shared. It may name `sql` more than
+   * once, but must bind no parameter of its own.
    */
   truncate(sql: string): string;
   /** The `NULLS FIRST/LAST` suffix for an `ORDER BY` key so null ordering matches the in-memory
@@ -366,13 +366,13 @@ const PG_COLLATION_PROBE =
   "SELECT 1 AS ok FROM information_schema.columns WHERE table_schema = 'pg_catalog' AND table_name = 'pg_collation' AND column_name = 'collname'";
 
 /**
- * Truncate toward zero with only CAST and comparisons, which pg-mem runs too (it has no `trunc()`,
+ * Truncate toward zero with only CAST and comparisons, for pg-mem (it has no `trunc()`,
  * `floor()` or `%`). CAST rounds to one of the two neighbouring integers — half away from zero for
  * numeric, half to even for double precision, `Math.round` on pg-mem — and the CASE steps it back
  * toward zero. Same result as `trunc()` for |q| < 2^63; past that the CAST overflows ("bigint out of
  * range"), where `trunc()` would give a wrong remainder anyway: the quotient has no fraction bits left.
  */
-function pgTruncate(q: string): string {
+export function castTruncate(q: string): string {
   const cast = `CAST(${q} AS bigint)`;
   return `(${cast} - CASE WHEN ${q} >= 0 AND ${cast} > ${q} THEN 1 WHEN ${q} < 0 AND ${cast} < ${q} THEN -1 ELSE 0 END)`;
 }
@@ -657,7 +657,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       if (limit === null) return ` OFFSET ${pageBound(offset)}`;
       return ` LIMIT ${pageBound(limit)} OFFSET ${pageBound(offset)}`;
     },
-    truncate: pgTruncate,
+    truncate: (sql) => `trunc(${sql})`,
     nullsOrder: (descending) => (descending ? " NULLS LAST" : " NULLS FIRST")
   };
   return dialect;

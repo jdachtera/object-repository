@@ -1,0 +1,106 @@
+/**
+ * How far the texts a value expression makes can outgrow what it is made of. A few hundred bytes can ask for a text
+ * without end, for every record: `replaceAll` eight deep, each of an "a" by ten of them, makes a hundred million
+ * characters of one, and a field joined to itself a thousand times as much of a longer one. Judged from the
+ * expression alone, before any store computes it.
+ */
+import type { ValueNode } from "../core/QueryPlan.ts";
+
+/** From how many times over on it doesn't matter how many. */
+const ENDLESS = 1_000;
+/** The most characters of one that NFKD makes: `fold` of "ﷺ" has 18. */
+const FOLD_GROWTH = 18;
+
+/** How often, at most, a text holds each field it is made of, by path; and, under "", a text the expression spells out. */
+type Held = Map<string, number>;
+
+/**
+ * How many times as long as what it is made of a text may get that `node` makes, on the way to its value too: 1 for a
+ * full name, six for a text escaped for HTML.
+ */
+export function textGrowth(node: ValueNode): number {
+  let most = 1;
+  const times = (held: Held, factor: number): Held => {
+    const grown = new Map([...held].map(([source, count]): [string, number] => [source, count * factor]));
+    most = Math.max(most, ...grown.values());
+    return grown;
+  };
+  const either = (texts: Held[], join: (a: number, b: number) => number = Math.max): Held => {
+    const all: Held = new Map();
+    // What is spelled out is as long as the expression is: joined, it is no longer.
+    for (const held of texts) for (const [source, count] of held) all.set(source, (source === "" ? Math.max : join)(all.get(source) ?? 0, count));
+    return all;
+  };
+  const textOf = (value: ValueNode): Held => {
+    switch (value.type) {
+      case "field":
+        return new Map([[value.path, 1]]);
+      case "concat":
+        return times(either(value.operands.map(textOf), (a, b) => a + b), 1);
+      case "coalesce":
+        return either(value.operands.map(textOf));
+      case "cond":
+        textOf(value.test);
+        return either([textOf(value.then), textOf(value.otherwise)]);
+      case "switch":
+        for (const branch of value.branches) textOf(branch.when);
+        return either([...value.branches.map((branch) => textOf(branch.then)), textOf(value.otherwise)]);
+      case "fn": {
+        const steps: Array<[find: string, by: string]> = [];
+        let operand: ValueNode = value;
+        for (; operand.type === "fn" && operand.fn === "replaceAll"; operand = operand.operand) steps.unshift(operand.args as [string, string]);
+        if (steps.length) return times(textOf(operand), replacing(steps));
+        const held = textOf(value.operand);
+        if (value.fn === "fold") return times(held, FOLD_GROWTH);
+        if (value.fn === "lower" || value.fn === "upper" || value.fn === "substr") return held;
+        break;
+      }
+      case "vcompare":
+        textOf(value.left);
+        textOf(value.right);
+        break;
+      case "arith":
+      case "vand":
+      case "vor":
+        value.operands.forEach(textOf);
+        break;
+      case "neg":
+      case "vnot":
+      case "datepart":
+      case "datestring":
+        textOf(value.operand);
+        break;
+      default: // reads nothing it could make longer
+    }
+    return new Map([["", 1]]);
+  };
+  textOf(node);
+  return most;
+}
+
+/**
+ * How many times longer `steps`, one `replaceAll` after another, can make a text. One that looks for a single
+ * character makes the same of it wherever it stands, so a row of them is known by what it makes of each character they
+ * look for: the five that escape HTML make six of one at most, not the product of what each makes.
+ */
+function replacing(steps: ReadonlyArray<readonly [find: string, by: string]>): number {
+  const single = [...new Set(steps.flatMap(([find]) => (find.length === 1 ? [find] : [])))];
+  let before = 1;
+  let made = single;
+  const longest = () => made.reduce((most, text) => Math.max(most, text.length), 1);
+  for (const [find, by] of steps) {
+    if (find.length > 1) {
+      before *= longest() * Math.max(1, by.length / find.length);
+      made = single;
+      continue;
+    }
+    const next: string[] = [];
+    for (const text of made) {
+      const pieces = text.split(find);
+      if (before * (text.length + (pieces.length - 1) * (by.length - 1)) > ENDLESS) return Infinity;
+      next.push(pieces.join(by));
+    }
+    made = next;
+  }
+  return before * longest();
+}

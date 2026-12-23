@@ -92,7 +92,8 @@ describe("Mongo compilation — cross-backend edge parity", () => {
             $cond: [
               { $eq: [{ $ifNull: ["$b", 0] }, 0] },
               0,
-              { $divide: [{ $ifNull: ["$a", 0] }, { $ifNull: ["$b", 0] }] }
+              // (Guarded in itself, too: a divisor Mongo finds to be constant is divided by while it plans.)
+              { $divide: [{ $ifNull: ["$a", 0] }, { $cond: [{ $eq: [{ $ifNull: ["$b", 0] }, 0] }, 1, { $ifNull: ["$b", 0] }] }] }
             ]
           },
           { $literal: 1 }

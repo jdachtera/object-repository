@@ -12,7 +12,7 @@
  */
 import type { SortKey, JsonObject, JsonValue } from "../core/types.ts";
 import type { WindowPlan, WindowFn } from "../core/QueryPlan.ts";
-import { parseValue } from "./values.ts";
+import { valueReader } from "./values.ts";
 import { compareText } from "./nodes.ts";
 import { TextKeys } from "./textKeys.ts";
 import { orderComparator } from "./order.ts";
@@ -53,14 +53,14 @@ function assign(fn: WindowFn, cmp: (a: JsonObject, b: JsonObject) => number, ord
  * merged in. `rows` are the already-filtered set; the plan's own `order` defines the ranking order.
  */
 export function computeWindow(plan: WindowPlan, rows: readonly JsonObject[]): JsonObject[] {
-  const partitionExprs = plan.partitionBy.map(parseValue);
+  const partitionKeys = plan.partitionBy.map(valueReader);
   const order = plan.order;
 
   // Partition by the evaluated key tuple (hashed the way GROUP BY / $setWindowFields dedupe keys).
   const partitions = new Map<string, JsonObject[]>();
   const keys = new TextKeys();
   for (const row of rows) {
-    const hash = partitionExprs.map((expr) => keys.of(expr.evaluate(row))).join();
+    const hash = partitionKeys.map((read) => keys.of(read(row))).join();
     (partitions.get(hash) ?? partitions.set(hash, []).get(hash)!).push(row);
   }
 

@@ -88,6 +88,17 @@ describe("an answer's size", () => {
     expect(await values()).toEqual(new Set(["y"]));
   });
 
+  it("refuses one whose answer an expression makes larger, too", async () => {
+    const { backend, request } = await served(20, "x".repeat(2_000), { maxResultBytes: 200_000 });
+    const patch = (by: string) =>
+      request("patchMany", { ...all, ops: { v: { kind: "setExpr", value: { type: "fn", fn: "replaceAll", operand: { type: "field", path: "v" }, args: ["x", by] } } } });
+    expect(await patch("y".repeat(20))).toMatchObject({ ok: false, error: { code: "TOO_MANY_ROWS" } });
+    const values = async () => new Set((await backend.query({ ...all, order: [], paging: { start: 0 } } as never, ctx)).map((row) => row.v));
+    expect(await values()).toEqual(new Set(["x".repeat(2_000)]));
+    expect(await patch("yy")).toMatchObject({ ok: true, result: { count: 20 } });
+    expect(await values()).toEqual(new Set(["y".repeat(4_000)]));
+  });
+
   it("makes a client that says how many records it takes ask for fewer at a time", async () => {
     const { adapter } = await served(20, "x".repeat(1_000), { maxResultBytes: 5_000 });
     const orm = new RepositoryManager({ backend: new RemoteBackend(new InProcessTransport(adapter), new InMemoryBackend().capabilities) });

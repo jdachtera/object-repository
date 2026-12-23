@@ -228,7 +228,9 @@ See [MIGRATIONS.md](MIGRATIONS.md).
 
 - **Connections.** Give the SQL backends a pool, and `resilientExecutor` options (`timeoutMs`,
   `retries`) so a stalled statement fails instead of hanging a request. Reads and whole transactions
-  are retried; single writes only time out.
+  are retried; single writes only time out. The database goes on with such a statement: set a limit there as
+  well (`statement_timeout` on Postgres, `max_execution_time` on MySQL), so that nobody's costly filter or sort
+  keeps it from the others.
 - **Observability.** `observe(backend, { onOperation, slowThresholdMs, onSlowQuery })` times every
   operation. `onScan` on the SQL backends reports queries answered by filtering rows in memory: the
   ones to index or rewrite.

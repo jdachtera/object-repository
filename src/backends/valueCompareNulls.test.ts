@@ -18,7 +18,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { ScalarProperty } from "../properties/ScalarProperty.js";
 import { float, integer, text } from "../properties/factories.js";
 import { eq, neq, lt, lte, gt, gte, not, type Expression } from "../expressions/index.js";
-import { cmp, cond, field, lit, negate } from "../expressions/values.js";
+import { cmp, cond, field, lit, mul, neg, negate } from "../expressions/values.js";
 import { compileValue, compileWhere } from "./sql/compile.js";
 import { mysqlDialect, postgresDialect } from "./sql/dialect.js";
 import type { Backend } from "../core/Backend.js";
@@ -117,7 +117,8 @@ describe("the comparison SQL the columnar dialects build", () => {
     expect(sql(neq(field("qty"), null))).toEqual({ sql: `(NOT ("qty" IS NULL))`, params: [] });
     expect(sql(lt(field("qty"), null))).toEqual({ sql: "FALSE", params: [] });
     expect(sql(eq(lit(null), lit(null)))).toEqual({ sql: "TRUE", params: [] });
-    expect(sql(lt(lit(1), lit(2)))).toEqual({ sql: "(1 < 2)", params: [] });
+    expect(sql(lt(lit(1), lit(2)))).toEqual({ sql: "TRUE", params: [] }); // of constants alone: worked out here
+    expect(sql(lt(mul(field("qty"), 2), neg(field("qty"))))).toEqual({ sql: `((COALESCE("qty", 0)::double precision * COALESCE(2, 0)) < (-COALESCE("qty", 0)))`, params: [] });
   });
 
   it("coalesces a comparison with a value that may be null to the reference's answer", () => {

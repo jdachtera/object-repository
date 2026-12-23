@@ -215,9 +215,9 @@ export class BackendAdapter implements TransportAdapter {
     return ok(rows);
   }
 
-  /** Refuse to answer with more than `maxResultBytes`. */
-  private bounded(rows: readonly unknown[]): void {
-    const maxRows = this.maxResultBytes === Infinity ? rows.length : fitting(rows, this.maxResultBytes);
+  /** Refuse to answer with more than `maxResultBytes`; `sent` as in `fitting`. */
+  private bounded<T>(rows: readonly T[], sent?: (row: T) => unknown): void {
+    const maxRows = this.maxResultBytes === Infinity ? rows.length : fitting(rows, this.maxResultBytes, sent);
     if (maxRows === rows.length) return;
     const size = this.maxResultBytes >= MIB ? `${Math.round(this.maxResultBytes / MIB)} MiB` : `${this.maxResultBytes} bytes`;
     const message = `The result is larger than ${size} (\`maxResultBytes\`); page through it (limit / page()).`;
@@ -510,7 +510,12 @@ export class BackendAdapter implements TransportAdapter {
     const filter = parse(where);
     const saved: PersistedChange[] = [];
     let rows = await backend.query({ model, where, order: [], paging: { start: 0 } }, ctx);
-    this.bounded(rows.map((row) => [row, ops])); // the answer: each record, with what is set in it
+    // The answer: each record as patched, which an expression can make larger than it is.
+    this.bounded(rows, (row) => {
+      const after = { ...row };
+      applyPatch(after, ops);
+      return after;
+    });
     for (let attempt = 0; rows.length > 0; attempt++) {
       if (attempt === PATCH_ATTEMPTS) throw new Error(`patch on "${model}": the records kept changing under it.`);
       const moved: string[] = [];

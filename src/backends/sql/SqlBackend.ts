@@ -60,6 +60,7 @@ import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
+  castTruncate,
   encodeValue,
   jsonText,
   fieldTypeOfColumn,
@@ -71,6 +72,7 @@ import {
   MYSQL_PREFIXED_TYPES,
   OVERFLOW_COLUMN,
   physicalIndexName,
+  postgresDialect,
   type IndexKey,
   type VectorColumnType,
   type SqlDialect
@@ -2994,7 +2996,7 @@ export class SqlBackend
     const serialized = JSON.stringify(plan);
     // Nor `substr` (the string functions).
     const foldsCase = !!this.dialect.collation && (!!this.dialect.caseFold || !!this.dialect.stringFn) && FOLDS_CASE.test(serialized);
-    // Nor bitwise operators, nor `jsonb_typeof` / `#>` (the JSON tests).
+    // Nor bitwise operators and `trunc`, nor `jsonb_typeof` / `#>` (the JSON tests).
     const bitwise = !!this.dialect.collation && BITWISE.test(serialized);
     const json = !!this.dialect.collation && !!this.dialect.json && JSON_TEST.test(serialized);
     // Nor a collation in an expression.
@@ -3825,6 +3827,7 @@ function withoutCollation(dialect: SqlDialect): SqlDialect {
     fullText: undefined, // no `tsvector`: search is the portable one
     vector: undefined, // no pgvector
     bitwise: false,
+    truncate: dialect.truncate === postgresDialect.truncate ? castTruncate : dialect.truncate, // no `trunc`
     collation: undefined
   };
 }
@@ -3924,8 +3927,8 @@ const TEXT_LITERAL = /"type":"lit","value":"/;
 /** A serialized plan that folds case or cuts text (`lower`/`upper`, the string functions). */
 const FOLDS_CASE = /"type":"fn","fn":"(lower|upper|length|substr|replaceAll|md5)"/;
 
-/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`). */
-const BITWISE = /"type":"arith","op":"[&|^]"/;
+/** A serialized plan with a bitwise operator (`bitAnd`/`bitOr`/`bitXor`), or one that cuts a number's fraction off (`mod`, `toInt`). */
+const BITWISE = /"type":"arith","op":"[&|^%]"|"fn":"toInt"/;
 
 /** A serialized plan with a JSON test (`exists`/`size`/`contains`). */
 const JSON_TEST = /"type":"(exists|size|contains)"/;
