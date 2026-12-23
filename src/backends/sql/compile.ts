@@ -8,7 +8,8 @@
  * memory, so every query stays correct). Pushed down: `all`, comparators, `in`/`nin`,
  * `between`, `and`/`or`/`not`, computed `expr`, case-sensitive `textmatch` over a text column (to
  * `LIKE`), and the arithmetic/`coalesce`/`cond`/`switch` value ops. Not pushed down: `exists`/`size`/
- * `contains`/`any`, case-insensitive or metacharacter text search, and date parts (they scan-fallback).
+ * `contains`/`any`, case-insensitive or metacharacter text search, date parts, and a value expression over
+ * operands of another kind than its operator takes (`valueKind`): they scan-fallback.
  *
  * A column holding a JSON encoding of its value (`scalar()`, arrays, embedded subdocuments) is compared
  * by `=`/IN on that encoding and never ordered, read by a value expression or ranged over (see
