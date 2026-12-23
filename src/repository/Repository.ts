@@ -829,7 +829,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     return this;
   }
 
-  /** Internal, for the manager: store what is queued together with what `queue` queues on the backend, whatever transaction the caller is in. */
+  /**
+   * Internal, for the manager: store what is queued together with what `queue` queues on the backend, whatever transaction
+   * the caller is in.
+   */
   persistWith(queue: () => void): Promise<PersistResult> {
     const target: WriteTarget = { backend: this.backend, pending: this.pending };
     return target.pending.exclusive(() => {
@@ -3530,8 +3533,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     let changed = false;
     for (const key of new Set([baseline, record, ...outstanding.map((write) => write.record)].flatMap(Object.keys))) {
       const same = (other: JsonObject) => this.sameStored(key, other[key], record[key]);
-      const known = only && !only.has(key);
-      if (key === "uuid" || (same(baseline) && (known || outstanding.every((write) => !writes(write, key) || same(write.record))))) continue;
+      const isSaved = () => (only && !only.has(key)) || outstanding.every((write) => !writes(write, key) || same(write.record));
+      if (key === "uuid" || (same(baseline) && isSaved())) continue;
       dirty.push(key);
       // Written along with a change, but none of the application's: what a layer below keeps for itself; what an
       // index keeps of a field hidden here; a renamed field's copy, whose old field decides while its window is

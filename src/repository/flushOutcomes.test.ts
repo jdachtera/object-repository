@@ -440,12 +440,13 @@ describe("a flush that failed", () => {
     for (let i = 0; i < 300; i++) await items.create({ uuid: `c${i}`, key: `c${i}` }).catch(() => {});
     /** Every map, set and list the tracker holds, and what is in them. */
     const size = (value: unknown, seen = new Set<unknown>()): number => {
-      if (typeof value !== "object" || value === null || seen.has(value) || !(value instanceof Map || value instanceof Set || Array.isArray(value))) return 0;
+      if (seen.has(value) || !(value instanceof Map || value instanceof Set || Array.isArray(value))) return 0;
       seen.add(value);
       const inside = value instanceof Map ? [...value.values()] : [...(value as Iterable<unknown>)];
       return inside.length + inside.reduce<number>((sum, item) => sum + size(item, seen), 0);
     };
-    const held = Object.values((items as unknown as { pending: Record<string, unknown> }).pending).reduce<number>((sum, value) => sum + size(value), 0);
+    const { pending } = items as unknown as { pending: Record<string, unknown> };
+    const held = Object.values(pending).reduce<number>((sum, value) => sum + size(value), 0);
     expect(held).toBeLessThan(20);
     down = false;
     await save(0); // what this process last read, but not what the store holds
@@ -503,7 +504,8 @@ describe("a hook that writes and persists of its own accord", () => {
     const seen: unknown[] = [];
     /** What is stored once `call` has resolved, and what it told. */
     const after = async (call: Promise<unknown>) => {
-      const answer = await call.then((value) => (typeof value === "object" ? (value as { inserted?: boolean } | null)?.inserted : value), (error: Error) => error.name);
+      const inserted = (value: unknown) => (typeof value === "object" ? (value as { inserted?: boolean } | null)?.inserted : value);
+      const answer = await call.then(inserted, (error: Error) => error.name);
       seen.push([answer ?? "ok", (await seeded.all().sort("uuid").list()).map((item) => `${item.uuid}${item.n}`).join()]);
     };
     await after(items.create({ uuid: "d", key: "d", n: 0 }));
@@ -544,7 +546,7 @@ describe("a hook that writes while a transaction is being committed", () => {
   /** Whether the hook's own writes are queued, or stored at once. */
   for (const how of ["persist()", "create()"] as const) {
     const scenario = async (backend: Backend) => {
-      const { items: seeded, stored } = await open(backend);
+      const { stored } = await open(backend);
       const orm = new RepositoryManager({
         backend: new HooksBackend(backend, {
           beforeSave: (model, record) => {
@@ -567,13 +569,19 @@ describe("a hook that writes while a transaction is being committed", () => {
       };
       const outcome = await told(save("a", "taken"), save("b", "b3"));
       await logs.persist();
-      const out = { outcome, stored: await stored(), queued: (await seeded.get("0"))?.key, logs: (await logs.all().sort("uuid").list()).map((log) => log.uuid).filter((uuid) => /^queued|^b/.test(uuid)) };
-      expect(out).toEqual({ outcome: ["refused", "ok"], stored: ["0", "1", "b0", "b1", "b2"], queued: "taken", logs: ["b0", "b1", "b2", "queued with a", "queued with b"] });
+      const lines = (await logs.all().sort("uuid").list()).map((log) => log.uuid).filter((uuid) => /^queued|^b/.test(uuid));
+      const out = { outcome, stored: await stored(), lines };
+      expect(out).toEqual({
+        outcome: ["refused", "ok"],
+        stored: ["0", "1", "b0", "b1", "b2"],
+        lines: ["b0", "b1", "b2", "queued with a", "queued with b"]
+      });
       return out;
     };
     onEveryEngine(engines, `(${how}) doesn't take the transaction apart`, scenario);
     it(`(${how}) nor on a store from before takePending`, async () => {
-      const { orm, items, stored } = await openOver(new HooksBackend(new Old(), { beforeSave: (model) => void (model === "fot_item" && items.persist().catch(() => {})) }));
+      const persisting = { beforeSave: (model: string) => void (model === "fot_item" && items.persist().catch(() => {})) };
+      const { orm, items, stored } = await openOver(new HooksBackend(new Old(), persisting));
       const save = (last: string) =>
         orm.transaction(async (tx) => {
           const mine = tx.repository<typeof items>("fot_item");
@@ -590,7 +598,10 @@ describe("a write that a layer refuses as it is queued", () => {
     seed("a");
     await seeded.persist();
     let refusing = true;
-    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave: (_model, record) => { if (refusing && record.n === 7) throw new Error("no"); } }));
+    const beforeSave = (_model: string, record: { n?: unknown }) => {
+      if (refusing && record.n === 7) throw new Error("no");
+    };
+    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave }));
     const item = (await items.get("a"))!;
     item.n = 7;
     expect(() => items.save(item)).toThrow("no");

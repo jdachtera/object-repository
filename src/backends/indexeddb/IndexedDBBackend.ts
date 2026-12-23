@@ -286,7 +286,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         // A record is put whole, but a save of some of its fields writes those alone: into the record as it is now.
         const partial = saved.filter(namesFields);
         if (partial.length) {
-          const stored = await Promise.all(partial.map((change) => requestResult<JsonObject | undefined>(tx.objectStore(change.model).get(String(change.record.uuid)))));
+          const read = ({ model, record }: PersistedChange) =>
+            requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+          const stored = await Promise.all(partial.map(read));
           const before = new Map(partial.map((change, i) => [change, stored[i]]));
           saved = ontoStored(saved, (change) => before.get(change));
         }

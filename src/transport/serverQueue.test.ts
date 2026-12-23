@@ -33,7 +33,12 @@ const define = (backend: Backend) => {
   return { orm, items: orm.define({ name: "Item", properties: { key: text({ unique: true }), n: integer() } }) };
 };
 
-for (const [name, over] of [["a store", (store: Backend) => store], ["a PolicyBackend", (store: Backend) => new PolicyBackend(store, {})]] as const) {
+const layers: Record<string, (store: Backend) => Backend> = {
+  "a store": (store) => store,
+  "a PolicyBackend": (store) => new PolicyBackend(store, {})
+};
+
+for (const [name, over] of Object.entries(layers)) {
   describe(`what a server has queued on ${name} while a client writes`, () => {
     const open = async () => {
       const store = new Distant();
@@ -50,14 +55,17 @@ for (const [name, over] of [["a store", (store: Backend) => store], ["a PolicyBa
       };
       const remote = new RemoteBackend(new InProcessTransport(adapter), backend.capabilities);
       await remote.handshake(orm.fingerprint(), ctx);
-      const stored = async () => (await store.query({ model: "Item", where: { type: "all" }, order: [], paging: { start: 0 } }, ctx)).map((row) => row.key);
-      return { items, client: define(remote).items, answers, stored, save: (key: string) => void items.save(items.createInstance({ uuid: key, key, n: 0 })) };
+      const all = { model: "Item", where: { type: "all" as const }, order: [], paging: { start: 0 } };
+      const stored = async () => (await store.query(all, ctx)).map((row) => row.key);
+      const save = (key: string) => void items.save(items.createInstance({ uuid: key, key, n: 0 }));
+      return { items, client: define(remote).items, answers, stored, save };
     };
 
     it("stays queued beside a persist(), refused or not", async () => {
       const { items, client, answers, stored, save } = await open();
       save("mine");
-      await expect(client.save(client.createInstance({ uuid: "c", key: "taken", n: 0 })).persist()).rejects.toBeInstanceOf(UniqueConstraintError);
+      const refused = client.save(client.createInstance({ uuid: "c", key: "taken", n: 0 })).persist();
+      await expect(refused).rejects.toBeInstanceOf(UniqueConstraintError);
       await client.save(client.createInstance({ uuid: "d", key: "theirs", n: 0 })).persist();
       expect(await stored()).toEqual(["taken", "theirs"]);
       expect(JSON.stringify(answers)).not.toContain("mine");

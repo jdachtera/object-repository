@@ -78,14 +78,20 @@ describe("a record removed in a transaction and made again in it", () => {
     const orm = new RepositoryManager({ backend });
     const tags = orm.define({ name: "btx_tags", properties: { post: text(), label: text(), n: integer() } });
     await orm.ready();
-    const stored = async () => (await new RepositoryManager({ backend }).define({ name: "btx_tags", properties: { post: text(), label: text(), n: integer() } })
-      .all().sort("uuid").list()).map((tag) => [tag.uuid, tag.post, tag.label ?? null, tag.n]);
+    const stored = async () => {
+      const properties = { post: text(), label: text(), n: integer() };
+      const theirs = new RepositoryManager({ backend }).define({ name: "btx_tags", properties });
+      return (await theirs.all().sort("uuid").list()).map((tag) => [tag.uuid, tag.post, tag.label ?? null, tag.n]);
+    };
+    type Row = { uuid: string; post: string; label?: string; n: number };
     /** A post's tags replaced by others, each with a uuid of its own that is made from the two. */
-    const replace = (labels: string[], make: (repo: typeof tags, row: { uuid: string; post: string; label?: string; n: number }) => unknown, after?: (repo: typeof tags) => unknown) =>
+    const replace = (labels: string[], make: (repo: typeof tags, row: Row) => unknown, after?: (repo: typeof tags) => unknown) =>
       orm.transaction(async (tx) => {
         const repo = tx.repository<typeof tags>("btx_tags");
         const removed = await repo.removeWhere(eq("post", "p"));
-        for (const [n, label] of labels.entries()) await make(repo, { uuid: `p:${label}`, post: "p", n, ...(label === "b" ? {} : { label }) });
+        for (const [n, label] of labels.entries()) {
+          await make(repo, { uuid: `p:${label}`, post: "p", n, ...(label === "b" ? {} : { label }) });
+        }
         await after?.(repo);
         return removed;
       });
@@ -94,7 +100,8 @@ describe("a record removed in a transaction and made again in it", () => {
     out.push(await replace(["b", "c"], async (repo, row) => (await repo.create(row)).inserted), await stored());
     out.push(await replace(["c", "a"], async (repo, row) => (await repo.create(row, { onConflict: "ignore" })).inserted), await stored());
     out.push(await replace(["a", "c"], (repo, row) => repo.save(repo.createInstance(row))), await stored());
-    out.push(await replace(["b", "a"], (repo, row) => repo.upsert(eq("uuid", row.uuid), { set: row }), (repo) => repo.patch("p:a", { n: inc(5) })), await stored());
+    const upsert = (repo: typeof tags, row: Row) => repo.upsert(eq("uuid", row.uuid), { set: row });
+    out.push(await replace(["b", "a"], upsert, (repo) => repo.patch("p:a", { n: inc(5) })), await stored());
     // Removed once more, it is gone; and nothing of it is left to turn up later.
     out.push(await replace(["a", "b"], (repo, row) => repo.create(row), (repo) => repo.removeWhere(eq("uuid", "p:a"))), await stored());
     await tags.persist();
@@ -105,8 +112,11 @@ describe("a record removed in a transaction and made again in it", () => {
   onEveryEngine(engines, "so is what hung on it, and one that can't be removed refuses the call", async (backend) => {
     const orm = new RepositoryManager({ backend });
     const albums = orm.define({ name: "btx_albums", properties: { title: text() } });
-    const songs = orm.define({ name: "btx_songs", properties: { title: text(), album: relationToOne<{ uuid: string }>({ model: "btx_albums", onDelete: "cascade" }) } });
-    const loans = orm.define({ name: "btx_loans", properties: { album: relationToOne<{ uuid: string }>({ model: "btx_albums", onDelete: "restrict" }) } });
+    type Ref = { uuid: string };
+    const cascading = relationToOne<Ref>({ model: "btx_albums", onDelete: "cascade" });
+    const songs = orm.define({ name: "btx_songs", properties: { title: text(), album: cascading } });
+    const restricting = relationToOne<Ref>({ model: "btx_albums", onDelete: "restrict" });
+    const loans = orm.define({ name: "btx_loans", properties: { album: restricting } });
     await orm.ready();
     const [first, lent] = ["first", "lent"].map((uuid) => albums.createInstance({ uuid, title: "one" }));
     albums.save(first!).save(lent!);
@@ -121,8 +131,8 @@ describe("a record removed in a transaction and made again in it", () => {
       await its.create({ uuid: "s2", title: "two", album: instance });
       outcome.push(await mine.removeWhere(eq("uuid", "lent")).catch((error: Error) => error.name));
     });
-    const list = async (repo: { all(): { sort(by: "uuid"): { list(): Promise<Array<{ uuid: string; title?: string }>> } } }) => (await repo.all().sort("uuid").list()).map((one) => [one.uuid, one.title]);
-    const out = { outcome, albums: await list(albums), songs: await list(songs) };
+    const titles = (records: Array<{ uuid: string; title: string }>) => records.map((one) => [one.uuid, one.title]);
+    const out = { outcome, albums: titles(await albums.all().sort("uuid").list()), songs: titles(await songs.all().sort("uuid").list()) };
     expect(out).toEqual({ outcome: [1, "ReferenceRestrictError"], albums: [["first", "two"], ["lent", "one"]], songs: [["s2", "two"]] });
     return out;
   }, undefined, skip);
@@ -132,7 +142,8 @@ describe("a write that is made at once in a transaction", () => {
   onEveryEngine(engines, "stays when a later persist() is refused and the callback goes on", async (backend) => {
     const orm = new RepositoryManager({ backend });
     const users = orm.define({ name: "btx_users", properties: { name: text(), n: integer() } });
-    const orders = orm.define({ name: "btx_orders", properties: { user: relationToOne<{ uuid: string }>({ model: "btx_users", onDelete: "restrict" }) } });
+    const user = relationToOne<{ uuid: string }>({ model: "btx_users", onDelete: "restrict" });
+    const orders = orm.define({ name: "btx_orders", properties: { user } });
     await orm.ready();
     const [ann, bob, cid] = ["ann", "bob", "cid"].map((uuid) => users.createInstance({ uuid, name: uuid, n: 0 }));
     users.save(ann!).save(bob!).save(cid!);
@@ -179,8 +190,11 @@ describe("a record read in a transaction after a patch of it", () => {
       seen.push(await repo.get("d"));
       return seen;
     };
-    const stored = async () => (await new RepositoryManager({ backend }).define({ name: "btx_stocks", properties: { label: text(), n: integer(), m: integer() } })
-      .all().sort("uuid").list()).map((stock) => [stock.uuid, stock.label, stock.n, stock.m]);
+    const stored = async () => {
+      const properties = { label: text(), n: integer(), m: integer() };
+      const theirs = new RepositoryManager({ backend }).define({ name: "btx_stocks", properties });
+      return (await theirs.all().sort("uuid").list()).map((stock) => [stock.uuid, stock.label, stock.n, stock.m]);
+    };
     // Rolled back, nothing of it is left on what the manager holds.
     const held = (await stocks.get("a"))!;
     await orm.transaction(async (tx) => {

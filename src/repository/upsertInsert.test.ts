@@ -160,7 +160,12 @@ describe("a write of some fields of a record that is held with edits not saved y
     const authors = orm.define({ name: "ups_authors", properties: { name: text() } });
     const books = orm.define({
       name: "ups_books",
-      properties: { title: text({ required: true }), stock: integer(), on: date(), author: relationToOne<{ uuid: string; name?: string }>({ model: "ups_authors" }) },
+      properties: {
+        title: text({ required: true }),
+        stock: integer(),
+        on: date(),
+        author: relationToOne<{ uuid: string; name?: string }>({ model: "ups_authors" })
+      },
       softDelete: true
     });
     await orm.ready();
@@ -170,7 +175,8 @@ describe("a write of some fields of a record that is held with edits not saved y
     await books.save(book).persist();
     const edit = () => Object.assign(book, { title: "Draft", author: bob, on: new Date(0) });
     const stored = async () => {
-      const [row] = await backend.query({ model: "ups_books", where: eq("uuid", "b").serialize(), order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+      const plan = { model: "ups_books", where: eq("uuid", "b").serialize(), order: [], paging: { start: 0 } };
+      const [row] = await backend.query(plan, SYSTEM_CONTEXT);
       return [row!.title, row!.stock, row!.author, row!.on ?? null, row!.deletedAt ?? null];
     };
     return { orm, books, book, edit, stored };

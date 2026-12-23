@@ -489,6 +489,6 @@ function together(first: QueuedWrite | undefined, then: QueuedWrite | undefined)
  * the first one's value: that isn't the baseline's (or it wouldn't have been written), as the second one's can be.
  */
 function eitherOf(first: QueuedWrite, then: QueuedWrite): QueuedWrite {
-  const fields = first.dirty ?? Object.keys(first.record);
-  return { ...together(first, then)!, record: { ...then.record, ...Object.fromEntries(fields.map((field) => [field, first.record[field]!])) } };
+  const written = Object.fromEntries((first.dirty ?? Object.keys(first.record)).map((field) => [field, first.record[field]!]));
+  return { ...together(first, then)!, record: { ...then.record, ...written } };
 }

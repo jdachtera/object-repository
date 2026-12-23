@@ -44,7 +44,9 @@ function unreliable(store: Backend, pick: (below: number) => number, failing: { 
   };
   return new Proxy(store, {
     get(target, name) {
-      if (name === "changes") return (listener: ChangeListener, ctx: Context) => target.changes((event) => void (untold.has(event.uuid) || listener(event)), ctx);
+      if (name === "changes") {
+        return (listener: ChangeListener, ctx: Context) => target.changes((event) => void (untold.has(event.uuid) || listener(event)), ctx);
+      }
       if (name !== "persist") {
         const value = Reflect.get(target, name, target) as unknown;
         return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
@@ -105,19 +107,35 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
         const item = (await repo.get(uuid)) ?? repo.createInstance({ uuid, ...fresh });
         const { n, price } = shown(item)!;
         // (Of another field a save writes nothing: what a patch whose answer was lost has made of it stays.)
-        return { name: `save ${key} ${tag}`, run: () => repo.save(Object.assign(item, { key, tag })).persist(), makes: (state) => check({ key, tag, n: state?.n ?? n, price: state?.price ?? price }) };
+        return {
+          name: `save ${key} ${tag}`,
+          run: () => repo.save(Object.assign(item, { key, tag })).persist(),
+          makes: (state) => check({ key, tag, n: state?.n ?? n, price: state?.price ?? price })
+        };
       }
       case 1:
       case 2: {
         const onConflict = pick(2) ? "fail" : "ignore";
-        return { name: `create ${key} ${tag} ${onConflict}`, run: () => repo.create({ uuid, ...fresh }, { onConflict }), makes: (state) => (!state ? check(fresh) : onConflict === "fail" ? "refused" : state) };
+        return {
+          name: `create ${key} ${tag} ${onConflict}`,
+          run: () => repo.create({ uuid, ...fresh }, { onConflict }),
+          makes: (state) => (!state ? check(fresh) : onConflict === "fail" ? "refused" : state)
+        };
       }
       case 3:
-        return { name: `upsert ${key} ${tag}`, run: () => repo.upsert(eq("uuid", uuid), { set: { key, tag }, setOnInsert: { n: 0, price: "0" } }), makes: (state) => check(state ? { ...state, key, tag } : fresh) };
+        return {
+          name: `upsert ${key} ${tag}`,
+          run: () => repo.upsert(eq("uuid", uuid), { set: { key, tag }, setOnInsert: { n: 0, price: "0" } }),
+          makes: (state) => check(state ? { ...state, key, tag } : fresh)
+        };
       case 4:
         return { name: "patch n", run: () => repo.patch(uuid, { n: inc(1) }), makes: (state) => state && { ...state, n: state.n + 1 } };
       case 5:
-        return { name: "patch price", run: () => repo.patch(uuid, { price: inc("1") }, { returning: true }), makes: (state) => state && { ...state, price: String(Number(state.price) + 1) } };
+        return {
+          name: "patch price",
+          run: () => repo.patch(uuid, { price: inc("1") }, { returning: true }),
+          makes: (state) => state && { ...state, price: String(Number(state.price) + 1) }
+        };
       case 6:
         return { name: "removeWhere", run: () => repo.removeWhere(eq("uuid", uuid)), makes: () => null };
       case 7: {
@@ -131,14 +149,20 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
         const whole = { ...shown(item)!, tag };
         if (!known) leftNew.add(uuid);
         const isNew = leftNew.has(uuid);
-        return { name: `leave ${tag}`, run: async () => void repo.save(Object.assign(item, { tag })), makes: (state) => state, left: (state) => (state && !isNew ? { ...state, tag } : whole) };
+        return {
+          name: `leave ${tag}`,
+          run: async () => void repo.save(Object.assign(item, { tag })),
+          makes: (state) => state,
+          left: (state) => (state && !isNew ? { ...state, tag } : whole)
+        };
       }
     }
   };
   /** What there may be once a save that waits has been stored too. */
   const withLeft = (uuid: string, states: State[]) => distinct([...states, ...(left.get(uuid) ?? []).flatMap((save) => states.map(save))]);
-  const outcome = (call: Promise<unknown>) =>
-    call.then(() => "ok" as const, (error: unknown) => (error instanceof UniqueConstraintError ? "refused" : error instanceof Error && error.message.startsWith("the ") ? "lost" : Promise.reject(error)));
+  const failure = (error: Error) =>
+    error instanceof UniqueConstraintError ? "refused" : error.message.startsWith("the ") ? "lost" : Promise.reject(error);
+  const outcome = (call: Promise<unknown>) => call.then(() => "ok" as const, failure);
   const apply = (states: State[], { makes }: Op, how: "ok" | "refused" | "lost"): State[] => {
     const made = states.map(makes).filter((state): state is State => state !== "refused");
     return how === "ok" ? distinct(made) : how === "refused" ? states : distinct([...states, ...made]);
@@ -165,7 +189,10 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
           })
         );
         log.push(`transaction (${names.join("; ")}) ${how}`);
-        for (const one of mine) if (how !== "refused") possible.set(one, withLeft(one, how === "ok" ? inside.get(one)! : distinct([...possible.get(one)!, ...inside.get(one)!])));
+        for (const one of how === "refused" ? [] : mine) {
+          const before = how === "lost" ? possible.get(one)! : [];
+          possible.set(one, withLeft(one, distinct([...before, ...inside.get(one)!])));
+        }
       } else {
         const write = await op(items, uuid, true);
         const how = await outcome(write.run());
@@ -189,7 +216,8 @@ async function history(store: Backend, seed: number, callers: number, fails: boo
     const stored = shown(await others.get(uuid));
     const held = shown(await items.get(uuid));
     if (states.some((state) => same(state, stored)) && (fails || same(held, stored))) continue;
-    return [`seed ${seed}: ${uuid} is ${JSON.stringify(stored)}, held as ${JSON.stringify(held)}, and could be ${JSON.stringify(states)}`, ...log].join("\n  ");
+    const [is, heldAs, couldBe] = [stored, held, states].map((value) => JSON.stringify(value));
+    return [`seed ${seed}: ${uuid} is ${is}, held as ${heldAs}, and could be ${couldBe}`, ...log].join("\n  ");
   }
   return undefined;
 }

@@ -78,7 +78,8 @@ async function open(over: (store: Backend) => Backend) {
       notes: await notes.all().count()
     };
   };
-  return { items, notes, parts, theirs, stored, down, downAfterNextRead: () => void (afterNextRead = true), up: () => void (isDown = false) };
+  const downAfterNextRead = () => void (afterNextRead = true);
+  return { items, notes, parts, theirs, stored, down, downAfterNextRead, up: () => void (isDown = false) };
 }
 
 const failure = (call: Promise<unknown>) => call.then(() => "none", (error: Error) => error.message);
@@ -90,7 +91,8 @@ for (const [layer, over] of Object.entries(layers)) {
       const { items, notes, stored, down, up } = await open(over);
       const row = { set: { name: "c", n: 1, price: "1.0" } };
       const writes: Record<string, () => Promise<unknown>> = {
-        create: () => (layer === "a multiWriteBackend" ? items.upsert(eq("uuid", "c"), row) : items.create({ uuid: "c", ...row.set })), // (it has no create())
+        // (A multiWriteBackend has no create().)
+        create: () => (layer === "a multiWriteBackend" ? items.upsert(eq("uuid", "c"), row) : items.create({ uuid: "c", ...row.set })),
         upsert: () => items.upsert(eq("uuid", "d"), { set: { name: "d", n: 1, price: "1.0" } }),
         patch: () => items.patch("a", { price: inc("1.5") }),
         patchWhere: () => items.patchWhere(eq("uuid", "b"), { price: inc("1.5"), name: set("bb") }),
@@ -107,7 +109,8 @@ for (const [layer, over] of Object.entries(layers)) {
       expect(failed).toEqual(Object.fromEntries(Object.keys(writes).map((name) => [name, "another tab has it"])));
       expect(await stored()).toEqual({ items: [...seeded, "x restore 1 1.0"], parts: ["a"], notes: 0 });
       for (const write of Object.values(writes)) await write();
-      expect(await stored()).toEqual({ items: ["a a 1 2.5", "b bb 1 2.5", "c c 1 1.0", "d d 1 1.0", "x restore 1 1.0"], parts: ["a"], notes: 1 });
+      const made = ["a a 1 2.5", "b bb 1 2.5", "c c 1 1.0", "d d 1 1.0", "x restore 1 1.0"];
+      expect(await stored()).toEqual({ items: made, parts: ["a"], notes: 1 });
     });
 
     it("what a persist() was to store waits for the next one, which tells what becomes of it", async () => {
@@ -117,7 +120,8 @@ for (const [layer, over] of Object.entries(layers)) {
       save("c");
       expect(await failure(items.persist())).toBe("another tab has it");
       save("d");
-      expect(await failure(items.upsert(eq("uuid", "x"), { set: { name: "x" } }))).toBe("another tab has it"); // "c" and "d" went ahead of it
+      const upserting = items.upsert(eq("uuid", "x"), { set: { name: "x" } }); // "c" and "d" go ahead of it
+      expect(await failure(upserting)).toBe("another tab has it");
       expect(await failure(items.persist())).toBe("another tab has it");
       up();
       save("e");

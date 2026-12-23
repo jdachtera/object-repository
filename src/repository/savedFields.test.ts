@@ -22,7 +22,14 @@ async function open(backend: Backend) {
   const orm = new RepositoryManager({ backend });
   const items = orm.define({
     name: "sfi_item",
-    properties: { tag: text(), n: integer(), price: decimal({ scale: 1 }), place: text(), shelf: integer(), info: embedded<{ a: number; b?: number }>() },
+    properties: {
+      tag: text(),
+      n: integer(),
+      price: decimal({ scale: 1 }),
+      place: text(),
+      shelf: integer(),
+      info: embedded<{ a: number; b?: number }>()
+    },
     indexes: [{ name: "spot", fields: ["place", "shelf"], unique: true }]
   });
   await orm.ready();

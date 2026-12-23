@@ -502,8 +502,9 @@ export class RepositoryManager {
       // without the async context, where the writes the outer repositories made inside `fn` are among them.
       const [repository] = this.registry.values();
       const alone = !repository || (scoped && canSetApart(this.backend));
-      const commit = () => unit.replay();
-      active.pending.settle(taken, await (alone ? this.pending.flushAlone(this.backend, this.ctx, commit) : repository.persistWith(commit)), true);
+      const queue = () => unit.replay();
+      const result = await (alone ? this.pending.flushAlone(this.backend, this.ctx, queue) : repository.persistWith(queue));
+      active.pending.settle(taken, result, true);
     } catch (error) {
       forgetFlush(error); // rolled back: nothing of it is left for a later persist
       active.pending.drop(taken, error);

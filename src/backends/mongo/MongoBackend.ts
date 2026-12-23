@@ -2172,7 +2172,10 @@ export class MongoBackend
         await session.withTransaction(async () => {
           kept.clear(); // (tried again)
           for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
-          for (const [model, collection] of batches) giveWay(collection, notInserted(collection, await this.db.collection(model).bulkWrite(collection.ops, { session })));
+          for (const [model, collection] of batches) {
+            const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
+            giveWay(collection, notInserted(collection, result));
+          }
         });
       } finally {
         await session.endSession().catch(() => {});

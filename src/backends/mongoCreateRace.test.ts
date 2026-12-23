@@ -46,7 +46,8 @@ for (const [server, url] of Object.entries(servers)) {
         const identity = adopted ? objectIdIdentity(ObjectId as never) : undefined;
         const theirs = define(new MongoBackend(db as never, identity));
         await theirs.orm.ready();
-        const [first, second, third, beside] = Array.from({ length: 4 }, (_, i) => (adopted ? new ObjectId().toHexString() : `t${i}`)) as [string, string, string, string];
+        const uuid = (name: string) => (adopted ? new ObjectId().toHexString() : name);
+        const [first, second, third, beside] = [uuid("t1"), uuid("t2"), uuid("t3"), uuid("t4")];
 
         /** What the other process does once this one has found the uuid free, after `reads` reads of it. */
         let meanwhile: (() => Promise<unknown>) | undefined;
@@ -57,8 +58,8 @@ for (const [server, url] of Object.entries(servers)) {
           collection: (name: string) =>
             new Proxy(db.collection(name), {
               get(collection, member) {
-                const value = Reflect.get(collection, member) as unknown;
-                if (member !== "find") return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(collection) : value;
+                const value = Reflect.get(collection, member) as (...args: unknown[]) => unknown;
+                if (member !== "find") return typeof value === "function" ? value.bind(collection) : value;
                 return (...args: Parameters<typeof collection.find>) => ({
                   toArray: async () => {
                     const found = await collection.find(...args).toArray();
@@ -75,7 +76,10 @@ for (const [server, url] of Object.entries(servers)) {
         };
         const mine = define(new MongoBackend(raced as never, identity));
         await mine.orm.ready();
-        const stored = async () => (await define(new MongoBackend(db as never, identity)).tags.all().sort("label").list()).map((tag) => [tag.uuid, tag.label, tag.n]);
+        const stored = async () => {
+          const { tags } = define(new MongoBackend(db as never, identity));
+          return (await tags.all().sort("label").list()).map((tag) => [tag.uuid, tag.label, tag.n]);
+        };
 
         meanwhile = () => theirs.tags.create({ uuid: first, label: "a theirs", n: 1 });
         await expect(mine.tags.create({ uuid: first, label: "mine", n: 2 })).rejects.toBeInstanceOf(UniqueConstraintError);
