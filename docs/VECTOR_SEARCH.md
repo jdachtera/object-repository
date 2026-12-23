@@ -265,6 +265,10 @@ Creating embeddings is not a migration: it calls a paid, rate-limited service. U
   computes its own for what it receives.
 - HNSW filters after it searches, so a strict filter can leave too few hits. The search widens (iterative
   scan, pgvector 0.8+) and, if it still returns fewer than `limit`, runs again exactly.
+- No score, and no hit, tells of a record the caller can't read. But which of the caller's own records an approximate search
+  misses, and how long it takes, depends on all the vectors around the query, others' included: many of them there show as a
+  near record left out that an `exact` search finds. Where even that may not be known, declare no vector index
+  on the model, or keep each tenant's vectors in a table of their own.
 - SQLite's `bm25` weighs a word by how rare it is in the whole table, which would let one tenant's scores
   reveal another's words. Under a read filter the portable search runs instead.
 
