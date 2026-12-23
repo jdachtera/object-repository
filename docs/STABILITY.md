@@ -32,8 +32,9 @@ that covers.
   in-memory reference is the spec), and it says so in the changelog.
 - **Minor** (`3.x.0`): additions. That includes new exports, new optional members of an options
   object, new optional `Backend` capabilities (a backend without one keeps working, through the
-  Repository's fallback) and new wire methods (listed in the handshake). Nothing that worked stops
-  working.
+  Repository's fallback) and new wire methods (listed in the handshake). A new member of an exported union
+  (`MigrationOp`, `WireMethod`, …) is an addition too: an exhaustive `switch` over one has to name it before it
+  compiles again. Nothing that worked stops working.
 - **Major** (`x.0.0`): anything else, listed in [UPGRADING.md](UPGRADING.md) with what to change.
 
 ## Deprecation

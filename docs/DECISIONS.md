@@ -12,7 +12,8 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
   their immediate writes while a transaction was open.
 - For users: writes through the outer repositories inside the callback join the transaction; writes
   from elsewhere are untouched. Where `AsyncLocalStorage` is unavailable (IndexedDB in a browser), the
-  scope falls back to the whole manager.
+  scope falls back to the whole manager: what was saved and not persisted before the transaction goes with its
+  commit, so call `persist()` first.
 
 ## 2. `patch()` and the identity map
 
@@ -136,10 +137,10 @@ one persist is refused on every engine, the reference included.
   server's `RepositoryManager` as `models` and check each record as a local `save` would. Undeclared
   plain fields are kept, so two builds can share a store during a rolling deploy; fields that name a
   store's internals are refused. Fields hidden from the writer are neither required nor defaulted.
-- **Oversized results are refused, not truncated.** `maxRows` (default 10,000) answers
+- **Oversized results are refused, not truncated.** `maxRows` (default 10,000) and `maxResultBytes` (64 MiB) answer
   `TOO_MANY_ROWS`, because a silently truncated `list()` looks complete. A client's read that says how
-  many rows it takes, in no order of its own, is asked for again in parts by uuid. Counts and uuid lists aren't
-  capped, and `count` is a wire method so counting never moves rows.
+  many rows it takes, in no order of its own, is asked for again in parts by uuid. Counts aren't capped, nor uuid lists by
+  `maxRows`, and `count` is a wire method so counting never moves rows.
 - **Field-level hiding is part of the access policy** (`AccessPolicy.hide`). It applies to reads, the
   change feed, persist results and sync. Filtering or sorting on a hidden field is refused (it would
   reveal the value), and so is writing one; a save without the field keeps its stored value.

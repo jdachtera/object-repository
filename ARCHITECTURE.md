@@ -247,8 +247,8 @@ Geo indexes and advisory planner hints are not built.
 Invariants and limits:
 
 - A fallback aggregation or sort over an unbounded set fetches everything. In-memory aggregation warns
-  above 50,000 rows, and `BackendAdapter` refuses a result over `maxRows` (default 10,000) with
-  `TOO_MANY_ROWS`. Stages don't stream: an in-memory fallback materializes the whole set.
+  above 50,000 rows, and `BackendAdapter` refuses a result over `maxRows` (default 10,000) or `maxResultBytes`
+  (64 MiB) with `TOO_MANY_ROWS`. Stages don't stream: an in-memory fallback materializes the whole set.
 - The reference pins down ordering, null-ordering and collation, and every backend matches it
   exactly. Strings order by code point (`compareText`, the UTF-8 byte order): SQLite's BINARY, MySQL's
   `utf8mb4_0900_bin`, Mongo, and Postgres through column-level `COLLATE "C"`. IndexedDB orders keys by
@@ -275,10 +275,9 @@ that want to know).
 
 Open, tracked in [docs/PRODUCTION_ROADMAP.md](docs/PRODUCTION_ROADMAP.md):
 
-- `exists`/`size`/`any`, nested comparators and `json()` columns still evaluate in memory on
-  Postgres/MySQL, where a present-null value would otherwise diverge from the reference. The
-  compilable part of the filter still narrows the rows read (`compileSuperset` in
-  `src/backends/sql/compile.ts`). They push down on SQLite and Mongo.
+- `any` over arrays of objects, ordering comparisons on a path into a JSON value and `contains` of an object
+  evaluate in memory on the SQL engines. The compilable part of the filter still narrows the rows read
+  (`supersetOf` in `src/backends/sql/compile.ts`).
 - A to-one relation filter's stitch sub-query is not collapsed into one correlated `EXISTS`/`JOIN`.
 
 ## 13. Schema migrations: portable operations, gated destruction

@@ -53,8 +53,9 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 
 ### Migrations
 
-- [ ] **Outbox transforms (S).** A client migration's `transform` doesn't reach the changes queued
-      in the outbox (renames, copies and drops do): the server converts what it receives instead.
+- [ ] **Migrating the sync log (M).** A server's migration doesn't reach the records in its sync log, which keeps
+      them as they were pushed. A device that starts empty after a rename reads them through the old field, as long
+      as the clients declare it with `mirrors` ([OPEN_BUGS.md](OPEN_BUGS.md)).
 
 ### Queries and storage
 
@@ -95,7 +96,7 @@ Details are in the README, [ARCHITECTURE.md](../ARCHITECTURE.md) and the guides 
 - [ ] **Broader CI (M).** A Node version matrix, lint and running the examples,
       IndexedDB in a real browser (not only fake-indexeddb), D1 under workerd, Bun and Deno smoke
       tests, and the Mongo replica-set suite (TTL expiry and multi-document transactions run locally
-      only). Pin actions by SHA.
+      only).
 - [ ] **Benchmarks (M, in part).** `pnpm bench` times inserts, reads, paging, counts, aggregates,
       patches, joins, nearest-vector and text searches and sync (push, pull, a round trip of edits, with each engine as the server's store)
       on every engine it can reach (run locally, not in CI; [backends.md](backends.md#measuring)). Left:

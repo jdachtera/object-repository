@@ -34,7 +34,8 @@ for application-level gaps.
   number it spells, true is 1, anything else 0), `concat` writes each as `String()` does, and values of two
   kinds are never equal and have no order. What an engine would compute otherwise, or refuse, is computed in
   memory over the rows the rest of the filter reads: arithmetic over a `text()` field, a `float()` in a
-  `concat`, `coalesce(field("count"), "none")`.
+  `concat`, `coalesce(field("count"), "none")`. A date part or `dateToString` of a number no JavaScript Date
+  reaches is null.
 - **Case folding and casts in value expressions:** `lower`/`upper` (ASCII only, as
   `includesText(…, { caseInsensitive })`) and `toNumber`/`toInt` (strict: `" 12"` and `"12abc"` are null),
   in filters, group keys, projections, aggregates and computed patches. Case folding pushes down on every
@@ -45,9 +46,6 @@ for application-level gaps.
   computed in doubles, on SQL in memory; `inc`, `mul` by an integer, and `sum`/`min`/`max` of the field itself are
   exact. A computed patch into such a field is refused where a double doesn't hold the result exactly. In a plain
   filter, a comparand with more digits than the field takes is compared as the number it is (`lt("price", "9.995")`).
-- **Values of another type in an expression:** a number or a boolean is its text in `concat`, as JavaScript writes it,
-  and text that writes out a number is that number in arithmetic, on every engine. A date part or `dateToString` of a
-  number no JavaScript Date reaches is null.
 - **Folded text:** `fold(value)` and `includesText`/`startsWith`/`endsWith` with `{ fold: true }` drop case,
   accents and compatibility forms across Unicode ("Zoë", "ZOE" and "Ｚｏｅ" all match "zoe"). No engine
   computes that alike, so the folded condition runs in memory over the rows the rest of the filter reads
@@ -117,8 +115,9 @@ arrays and subdocuments exactly, in order and type-exactly, on every engine. `co
 value matches an element equal to it, never the whole field.
 
 In a field nobody declared, or an `embedded()` one, an array is one value on every engine, Mongo included: no
-scalar equals it, so `neq` and `notInList` match it. Look for an element with `contains` or `any`. (`isNull`
-and `isNotNull` are the exception: on Mongo they take such an array holding a null for a null.)
+scalar equals it, so `neq` and `notInList` match it. Look for an element with `contains` or `any`. (One exception:
+on Mongo `isNull` and `isNotNull` take an array holding a null for a null in a field nobody declared, and on a path that
+a declared index names.)
 
 ### 3. Nested filters into a subdocument (supported via `embedded()`)
 A `json()` field is stored as an opaque string, so a dotted path can't traverse it. Declare the field
@@ -129,9 +128,9 @@ dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` w
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,
 in a filter or a sort, with an error pointing to `any("items", …)`. Through an `embedded()` value it is
-not refused: a comparison finds no such field, on any engine. **`exists`, `isNull`, `isNotNull` and a sort
-still look into the array on Mongo**, `doc.items.sku` in every element and `doc.xs.0` as the first. Use
-`any("doc.items", eq("sku", …))` for "some element".
+not refused: a filter finds no such field, on any engine. **A sort still looks into the array on Mongo**,
+`doc.items.sku` in every element and `doc.xs.0` as the first, and so do `isNull`, `isNotNull` and `exists(path, false)`
+on a path that a declared index names. Use `any("doc.items", eq("sku", …))` for "some element".
 
 ### 5. Update operators the facade rejects
 Positional `$` updates and dot-path `$set` into nested documents.

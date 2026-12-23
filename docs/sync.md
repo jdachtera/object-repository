@@ -158,6 +158,7 @@ A compare-and-set target also offers:
   rule; scope the adapter's policy as well. Up to 3.0.0-rc.9 `of` was given only the tombstone of a removal, so those in
   a log from then mostly have no partition. The first start gives each the one its record was last saved in, and a
   client hears of them with its next session. Where `compact()` left nothing but the removal, it stays without one.
+  Give a log its `partition` from the start: records it took without one have none, and scoped clients don't get them.
 - A first pull (no cursor) gets each record's current change, not its history, in pages as any pull.
 - `atomic(ctx)`: pushes it answers `true` for are all or nothing: where one change is refused or beaten, or the
   adapter's policy or model refuses it, none is stored and the others come back `NOT_APPLIED`. It is meant for a
