@@ -41,5 +41,5 @@ export function replaceText(text: string, find: string, by: string): string {
   return pieces.length ? [...pieces, text.slice(from)].join(by) : text;
 }
 
-/** The longest text a store is asked to look for within others, or to replace in them: each compares as the engine's own does. */
+/** The longest text a store is asked to look for within others: each compares as the engine's own does, or more slowly. */
 export const LONGEST_FOUND_BY_STORE = 200;

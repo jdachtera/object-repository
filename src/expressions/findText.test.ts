@@ -60,5 +60,7 @@ onEveryEngine(engines, "a long text is found, and replaced, in a stored one, whi
     await found(eq(replaceAll(field("t"), end, "!"), "x!"))
   ];
   expect(performance.now() - start).toBeLessThan(4_000);
-  return answers;
+  await notes.patch("middle", { t: replaceAll(field("t"), middle, "y") });
+  await notes.upsert(endsWith("t", end), { set: { t: `z${end}` } });
+  return [...answers, (await notes.get("middle"))?.t, (await notes.get("end"))?.t === `z${end}`];
 });

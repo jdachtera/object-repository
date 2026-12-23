@@ -855,7 +855,7 @@ export class MongoBackend
   }
 
   private filter(model: string, where: ExpressionNode): MongoFilter {
-    return compileMongoFilter(where, this.identityFor(model), model, this.natives(model));
+    return compileFilter(where, this.identityFor(model), model, this.natives(model), LONGEST_FOUND_BY_STORE);
   }
 
   /**
@@ -1876,7 +1876,8 @@ export class MongoBackend
     if (Object.keys(mappedInsert).length) update.$setOnInsert = mappedInsert;
     if (Object.keys(unsetCopies).length) update.$unset = unsetCopies;
     const collection = this.db.collection(model);
-    const filter = this.filter(model, where);
+    // Whole, as one operation of the server's: a long text it has to look for, too.
+    const filter = compileFilter(where, this.identityFor(model), model, this.natives(model));
     // The key of the document an update would land on, read first: `set` may change the very fields
     // `where` matches, so the written document is read back by its key, not by `where`.
     const field = this.identityFor(model).field;
@@ -2805,7 +2806,9 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
      */
     private readonly topLevel: boolean = true,
     /** The model's `bigint()` fields: a comparand there is a stored key, compared as the NumberLong it names. */
-    private readonly natives: NativeFields = NO_NATIVES
+    private readonly natives: NativeFields = NO_NATIVES,
+    /** The longest text looked for in others, or at their end, by a regular expression: tried anew at every place of each. */
+    private readonly longest: number = Infinity
   ) {}
 
   /** Whether an array may be stored at `property` or on the way to it: not in the key, nor in an id-typed reference. */
@@ -2887,7 +2890,8 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
     // The predicate's field conditions are matched against each array element via $elemMatch. The
     // sub-predicate is element-scoped, so it compiles with a plain visitor (no key/FK remapping).
     const prop = this.prop(property);
-    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false, this.natives.declared ? UNDECLARED : NO_NATIVES));
+    const natives = this.natives.declared ? UNDECLARED : NO_NATIVES;
+    const compiled = predicate.compile(new MongoVisitor(UUID_IDENTITY, new Set(), false, natives, this.longest));
     // A predicate every element meets (`all()`, an empty `and()`) compiles to `{}`, and `$elemMatch: {}`
     // matches only an element that is itself a document. Any element will do, so: a non-empty array.
     if (Object.keys(compiled).length === 0) return this.outsideArrays(property, { [prop]: { $type: "array", $not: { $size: 0 } } });
@@ -2965,7 +2969,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   textmatch(property: string, value: string, mode: TextMode, caseInsensitive: boolean, fold?: boolean): MongoFilter {
     if (fold) throw new NotPushable(`A folded text match on "${property}" has no Mongo operator.`);
     if (value === "") return this.value(property, { $type: "string" }); // empty matches any string
-    if (mode !== "prefix" && value.length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is looked for in memory.");
+    if (mode !== "prefix" && value.length > this.longest) throw new NotPushable("A long text is looked for in memory.");
     // Case folding is baked into the pattern (ASCII char classes), not `$options: "i"` (Unicode) —
     // so it matches the in-memory / SQL ASCII-only semantics exactly.
     return this.value(property, { $regex: textRegexSource(value, mode, caseInsensitive) });
@@ -3037,8 +3041,18 @@ export function compileMongoFilter(
   model?: string,
   natives: NativeFields = NO_NATIVES
 ): MongoFilter {
+  return compileFilter(where, identity, model, natives);
+}
+
+function compileFilter(
+  where: QueryPlan["where"],
+  identity: MongoIdentity,
+  model: string | undefined,
+  natives: NativeFields,
+  longest?: number
+): MongoFilter {
   const refs = new Set(model ? (identity.references?.[model] ?? []) : []);
-  return parse(where).compile(new MongoVisitor(identity, refs, true, natives));
+  return parse(where).compile(new MongoVisitor(identity, refs, true, natives, longest));
 }
 
 /**
@@ -3841,7 +3855,6 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
           return { $cond: [isString, { $substrCP: [text, start, count] }, null] };
         }
         if (name === "replaceAll") {
-          if (String(args[0]).length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is replaced in memory.");
           const replaced = { $replaceAll: { input: text, find: { $literal: args[0] }, replacement: { $literal: args[1] } } };
           return { $cond: [isString, replaced, null] };
         }
