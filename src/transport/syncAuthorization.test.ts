@@ -119,6 +119,27 @@ describe("SyncTargetAdapter options form: pushes", () => {
     expect((await target.latest!("Note", "a1", admin))!.record).toMatchObject({ text: "edited", secret: "s" });
   });
 
+  it("judges a change by what a push that comes at the same time leaves", async () => {
+    const { target, adapter } = serve(new BackendSyncTarget(new InMemoryBackend()));
+    const admin: Context = { identity: { id: "admin" } };
+    const all: AccessPolicy = { hide: policy.hide! };
+    const office = new SyncTargetAdapter({ target, models: models(), policy: { ...all, read: () => null } });
+    await push(office, [change("n1", { owner: "alice", text: "a", secret: "old" }, "v1")], admin);
+    // Two pushes for one record, and two for a uuid nobody has yet.
+    const answers = await Promise.all([
+      push(adapter, [change("n1", { owner: "alice", text: "a2" }, "v5"), change("n2", { owner: "alice", text: "a" }, "v5")], alice),
+      push(adapter, [change("n1", { owner: "alice", text: "a3" }, "v6"), change("n2", { owner: "bob", text: "b" }, "v6")], bob)
+    ]);
+    expect(answers.map(refusals)).toEqual([[], ["FORBIDDEN", "FORBIDDEN"]]);
+    expect((await target.latest!("Note", "n2", alice))!.record).toMatchObject({ owner: "alice", text: "a" });
+    const [first] = await Promise.all([
+      push(office, [change("n1", { owner: "alice", text: "a2", secret: "new" }, "v7")], admin),
+      push(office, [change("n1", { owner: "alice", text: "a4" }, "v8")], alice)
+    ]);
+    expect(refusals(first!)).toEqual([]);
+    expect((await target.latest!("Note", "n1", alice))!.record).toMatchObject({ text: "a4", secret: "new" });
+  });
+
   it("returns conflicts scoped like a pull", async () => {
     const { target, adapter } = serve();
     await target.push([change("a1", { owner: "alice", text: "new", secret: "s" }, "v5")], alice);

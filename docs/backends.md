@@ -73,8 +73,9 @@ const orm = new RepositoryManager({ backend: new IndexedDBBackend({ name: "app" 
   range; the rest of the filter, the sort and the paging run in memory over what was read.
 - **Search:** a `portable` text index is a multi-entry index over each record's words, so `search(query, {
   index })` reads only the records holding them. `nearest()` compares in the browser.
-- **Limits:** the browser's storage quota. A tab cannot see another tab's writes until it reads again,
-  so use `liveQuery` or `SyncBackend` for that ([reactive.md](reactive.md), [sync.md](sync.md)).
+- **Limits:** the browser's storage quota. A tab cannot see another tab's writes until it reads again, and
+  its live queries don't hear of them. With a `SyncBackend` in each tab they do, once a write has been synced
+  ([sync.md](sync.md#guarantees--limits)).
 
 ## SQLite and D1
 

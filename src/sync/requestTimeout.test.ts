@@ -119,6 +119,38 @@ describe.each(MODES)("a request that gets no answer [%s]", (mode) => {
     }
   });
 
+  it("nor does it stand in the way of a later one where it arrives just before that", async () => {
+    for (const other of [false, true]) {
+      const { remote } = serving(mode);
+      const { how, target } = dying(remote);
+      /** The push that got no answer reaches the server between the next reconcile's pull and its push. */
+      const slow: SyncTarget = {
+        ...target,
+        push: async (changes, c, options) => {
+          if (how.hang === null) await how.letGo();
+          return target.push(changes, c, options);
+        }
+      };
+      const a = open(slow, "A", mode, { sync: { requestTimeoutMs: LIMIT } });
+      const b = open(remote, "B", mode);
+      await a.notes.create({ uuid: "n1", title: "0", body: "0" });
+      await settle([a, b], 1);
+      await a.edit("n1", { title: "1" });
+      if (other) {
+        await later(2); // the later edit, by the clock too
+        await b.edit("n1", { body: "B's" });
+        await b.sync();
+      }
+      Object.assign(how, { hang: "push", arrives: "late" });
+      await expect(a.sync()).rejects.toMatchObject({ code: "TIMEOUT" });
+      await a.edit("n1", { title: "0", tag: "taken back" }); // as it was before
+      await settle([a, b]);
+      const now = [{ uuid: "n1", title: "0", body: other ? "B's" : "0", tag: "taken back" }];
+      expect([other, await a.rows(), await b.rows()]).toEqual([other, now, now]);
+      expect([...a.heard, ...b.heard]).toEqual([]);
+    }
+  });
+
   it("asks for less, and waits longer, where a pull takes too long", async () => {
     const { remote } = serving(mode);
     const b = open(remote, "B", mode);

@@ -23,6 +23,7 @@ import type { Backend, FieldSpec, IndexSpec, MultiPatchingBackend, PatchOp, Rewr
 import { isMigrationLowering, isModelProbing, isMultiPatching, isProvisionWarning, isRewriting, isSchemaAware } from "../core/Backend.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpec, type UniqueKeySpec } from "../backends/util/unique.ts";
 import type { Context, JsonObject, JsonValue } from "../core/types.ts";
+import { TOMBSTONE_FIELD } from "../core/types.ts";
 import { copyStored } from "../core/copy.ts";
 import { decimalSpec } from "../core/decimal.ts";
 import { sameValue } from "../repository/patch.ts";
@@ -363,6 +364,8 @@ async function rewrite(
   let after = options.after ?? null;
 
   const writeOf = (row: JsonObject): Rewritten => {
+    // On a device that syncs, the note that a record was removed: it has none of the fields a transform reads.
+    if (op.kind === "transform" && row[TOMBSTONE_FIELD] === true) return null;
     // A transform gets its own copy: one that edits a nested value in place would otherwise edit
     // `row` too, and the diff against it — what a store that writes only changed fields relies
     // on — would find nothing to write.

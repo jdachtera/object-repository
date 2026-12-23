@@ -6,7 +6,7 @@
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
-import type { SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
+import type { SyncChange, SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
 import { InMemorySyncTarget } from "./InMemorySyncTarget.js";
 import type { SyncRejectedChange } from "./SyncBackend.js";
 import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
@@ -182,6 +182,26 @@ describe.each(MODES)("sync histories [%s]", (mode) => {
       ["FORBIDDEN", "n2", { uuid: "n2", title: "new", tag: "bad" }, null]
     ]);
     expect(await a.rows()).toEqual([{ uuid: "n1", title: "t0", body: "b0" }]);
+  });
+
+  it("a change the server fails on doesn't hold up the edit that sets it right", async () => {
+    for (const made of [true, false]) {
+      const beforeCommit = (changes: readonly SyncChange[]) => {
+        if (changes.some((change) => change.record?.title === "too much")) throw new Error("the table doesn't take it");
+      };
+      const { remote } = serve(mode, { target: { beforeCommit } });
+      const a = open(remote, "A", mode);
+      const b = open(remote, "B", mode);
+      await a.notes.create({ uuid: "n1", title: made ? "too much" : "fine" });
+      if (!made) {
+        await a.sync();
+        await a.edit("n1", { title: "too much" });
+      }
+      await expect(a.sync()).rejects.toMatchObject({ code: "SYNC_ERROR" });
+      await a.edit("n1", { title: "less" });
+      await settle([a, b], 1);
+      expect([await b.rows(), await a.outbox()]).toEqual([[{ uuid: "n1", title: "less" }], []]);
+    }
   });
 
   it("a refused edit leaves a newer one of the same record alone", async () => {

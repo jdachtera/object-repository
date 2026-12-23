@@ -536,7 +536,8 @@ describe("a client's own edits are no conflict", () => {
     await write(a, { uuid: "n1", title: "last", body: "b" });
     await a.reconcile(ctx);
     const said = (await target.history("Note", "n1")).map(({ record }) => `${String(data(record).title)}, ${String(data(record).body)}`);
-    expect(said).toEqual(["last, by B", "loses the answer, by B", "loses the answer, b", "0, b"]);
+    // The first may have been on its way still as the second was made, so the server was asked for that one first.
+    expect(said).toEqual(["last, by B", "is down, by B", "is down, b", "0, b"]);
   });
 
   it("nor is one the server stored only after the client had given up on that push", async () => {

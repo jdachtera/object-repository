@@ -135,14 +135,16 @@ People keep editing while a sync runs:
 - An edit made while a pull is stored keeps the version it was made from.
 - A push whose answer got lost is recognized in the log when it is pushed again, or pulled, so a client
   never gets a conflict with its own edit for that, also where the server stored it merged with another or under a
-  stamp of its own. One case is left: where the server merged it, and the app was restarted and the record edited again
-  before the next sync, that edit is merged from the version before both, or asked about.
+  stamp of its own. An edit made since goes after it, from that change. One case is left: where the server merged it, and
+  the app was restarted and the record edited again before the next sync, that edit is merged from the version before
+  both, or asked about.
 - `onConflict` may call `reconcile()`.
 
 A compare-and-set target also offers:
 
 - `stamp({ ours, record, current, ctx })`: the record to store, for what only the server may set (who
-  wrote it, when, a revision number). The client gets the stamped record back as `merged`.
+  wrote it, when, a revision number). The client gets the stamped record back as `merged`. Only changes that name a
+  base are stamped: what a client without `based` pushes is stored as it is, whatever it says in those fields.
 - `beforeCommit(accepted, ctx)`: writes it queues on the same backend go out in the same commit as the
   log, so a table kept from the log (current records, one row per push) never disagrees with it. If it
   throws, the push is refused and those writes are dropped. A hook that throws after an `await` drops all
@@ -243,6 +245,17 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   goes. Clients up to 3.0.0-rc.9 don't know of starting over and keep their copies, so set it once those are gone.
   A device that is updated from one of those doesn't know what it was refused then: what it has of a model of which
   the log names no record stays for good, though the server may have served and lost all of it.
+- **Several tabs** over one IndexedDB may each have a `SyncBackend`, under one `nodeId` or under their own. A tab
+  finds the others' edits in the store, pushes them as its own, and in based mode keeps the version each was made
+  from. Its loaded records and live queries hear of what another tab wrote once that has been synced, with its own
+  next `reconcile()`: `watch()` in each. `onConflict` is called in each tab whose push is refused. In based mode
+  milliseconds are left in which two tabs can miss each other: an edit stored just while another tab puts the
+  server's version of that very record in its place counts as made from that version. Where that must not be, edit
+  and sync in one tab at a time.
+- **Migrations.** Each device migrates its own store, with the edits it hasn't pushed
+  ([MIGRATIONS.md](MIGRATIONS.md#decorated-and-synced-stacks)). The server's log keeps every record as it was pushed,
+  so a device that starts with an empty store gets those nobody has saved since in the old shape. For a renamed
+  field, go on declaring the old name (`text({ deprecatedSince, mirrors })`) on the clients: it is read from there.
 - **What is pushed.** One change per record, the latest, however often it was edited offline. Each carries the
   whole record: where only a title changes often beside a large field (an embedding, a document's text), keep
   the large field in a model of its own.
@@ -261,12 +274,13 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,
-  so a client can't take over another's record by pushing under its uuid. A pushed record without its
-  hidden fields keeps their stored values; one that sets them is refused. While a field is being renamed, a rule
-  that names the new field goes by the old one, which holds the value until the window closes, and hides both. The
-  library's own fields (`__…`) are dropped in both directions. A record that stops matching the read filter (its
-  owner changed) stays on the clients that already had it. A removal of a record the log doesn't know is taken from
-  anyone who may push, there being no record for `write` to judge, and it outranks a change of that uuid made before
+  so a client can't take over another's record by pushing under its uuid. (Pushes of one record that reach a
+  server process at once are judged one after the other; between processes, by what each found in the log.) A
+  pushed record without its hidden fields keeps their stored values; one that sets them is refused. While a field is
+  being renamed, a rule that names the new field goes by the old one, which holds the value until the window closes, and
+  hides both. The library's own fields (`__…`) are dropped in both directions. A record that stops matching the read
+  filter (its owner changed) stays on the clients that already had it. A removal of a record the log doesn't know is taken
+  from anyone who may push, there being no record for `write` to judge, and it outranks a change of that uuid made before
   it: where a record's uuid can be guessed before the record is there, let those who may write nothing only pull.
 - **Auth, field by field.** A `fieldLevel` change carries its device's values of the fields it didn't set, so the
   latest change isn't what the record is. The policy judges the record that all the log's changes of it come to:
