@@ -78,8 +78,8 @@ for application-level gaps.
   and accents folded) search through it with their own matching and ranking (stemming by `language` on
   Postgres and Mongo), whole words only, ties by uuid, under the collection's filter and a `PolicyBackend`'s
   read rule. Each is asked for the words, phrases and exclusions of the query, in its own syntax, never for the
-  text as typed. An excluded word takes no part in the ranking. An empty query finds every record, and one of
-  punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
+  text as typed. A phrase stands within one field. An excluded word takes no part in the ranking. An empty query
+  finds every record, and one of punctuation alone none. Results then differ by engine: in stemming and stop words, in the ranking, in accents
   (Postgres compares them), and in what a stored text's words are, so that Postgres has `-19` for a word of
   "covid-19" and Mongo `5€` for one. On MySQL, IndexedDB, and SQLite under a read rule, it is the portable
   search, as for a query of more than 5,000 words. An

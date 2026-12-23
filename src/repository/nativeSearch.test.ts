@@ -5,7 +5,7 @@
  * every engine. What only the engine's search does — stemming by the index's language — is pinned on
  * the two engines that have it.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useEngines, onEveryEngine } from "../testing/engines.testutil.js";
 import { RepositoryManager } from "./RepositoryManager.js";
 import { integer, text, vector } from "../properties/factories.js";
@@ -15,6 +15,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend, TextSearchingBackend } from "../core/Backend.js";
 import { SYSTEM_CONTEXT } from "../core/types.js";
+import type { SqlExecutor } from "../backends/sql/SqlBackend.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -198,6 +199,47 @@ describe("a search through an index", () => {
     out.any = [await search("cream soup", { match: "any" }), await search("cream soup", { match: "any", limit: 3 })];
     expect(out["cream soup"]).toEqual([["a", "b", "c", "d", "e", "f"], ["a", "b", "c"]]);
     return out;
+  });
+
+  onEveryEngine(engines, "finds a phrase within one field, never across the end of one and the start of the next", async (backend) => {
+    const { docs, search } = await open(backend, { inBody: "a cream soup" }, { portable: true });
+    for (const [uuid, title, body] of [["inTitle", "Cream soup", "bread"], ["across", "Cream", "SOUP"], ["both", "Ice cream", "soup of ice-cream soup"], ["none", "soup", "cream"]] as const) {
+      await docs.create({ uuid, title, body });
+    }
+    const out: Record<string, string[]> = {};
+    for (const match of ["all", "any"] as const) {
+      for (const query of ['"cream soup"', "cream-soup", '"cream soup" bread', '"cream soup" "ice cream"', 'cream -"cream soup"', '-"cream soup"', 'soup -"cream soup" -bread', '"cream soup" -bread', '-"cream soup" -bread', 'absent "cream soup"']) {
+        out[`${match} ${query}`] = (await search(query, { match })).sort();
+      }
+    }
+    expect(out['all "cream soup"']).toEqual(["both", "inBody", "inTitle"]);
+    expect(out['all cream -"cream soup"']).toEqual(["across", "none"]);
+    return out;
+  });
+
+  // The same, asked of the engine itself: it goes on finding the records by the index it has.
+  on(["Postgres"], "finds a phrase within one field by the index over the fields together", async (backend) => {
+    const { docs } = await open(backend, { inBody: "the cream soups" }, { language: "english" });
+    for (const [uuid, title, body] of [["across", "Cream", "SOUP"], ["inTitle", "creamed soup", ""]] as const) await docs.create({ uuid, title, body });
+    const native = async (query: string, match: "all" | "any" = "all") => {
+      const plan = { model: "nts_docs", where: gte("uuid", "").serialize(), order: [], paging: { start: 0, end: 10 } };
+      return (await (backend as unknown as TextSearchingBackend).textSearch(plan, "words", query, SYSTEM_CONTEXT, { match }))?.map((hit) => hit.row.uuid).sort();
+    };
+    expect(await native('"cream soup"')).toEqual(["inBody", "inTitle"]);
+    expect(await native('cream -"cream soup"')).toEqual(["across"]);
+    expect(await native('-"cream soup"')).toEqual(["across"]);
+    expect(await native('"cream soup" the', "any")).toEqual(["inBody", "inTitle"]);
+    expect(await native('"cream soup" soup', "any")).toEqual(["across", "inBody", "inTitle"]);
+    // A phrase of stop words alone asks for nothing, and excludes nothing.
+    expect(await native('cream "of the"')).toEqual(["across", "inBody", "inTitle"]);
+    expect(await native('cream -"of the"')).toEqual(["across", "inBody", "inTitle"]);
+    expect(await native('"of the"')).toEqual([]);
+    const { exec } = backend as unknown as { exec: SqlExecutor };
+    const asked = vi.spyOn(exec, "run");
+    await native('"cream soup" -"soup cream"');
+    const [sql, params] = asked.mock.lastCall!;
+    const plan = await exec.runWith!({ enable_seqscan: "off" }, `EXPLAIN ${sql}`, params);
+    expect(plan.map((line) => line["QUERY PLAN"]).join("\n")).toContain("Bitmap Index Scan on nts_docs_words");
   });
 
   on(["Postgres", "Mongo"], "takes each of several words in any form of the index's language, without its stop words", async (backend) => {
