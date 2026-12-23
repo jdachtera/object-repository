@@ -180,9 +180,9 @@ function replaced(text: string, find: string, by: string): string {
   const more = by.length - find.length;
   if (more > 0 && text.length * (by.length / find.length) > MAX_TEXT) {
     let length = text.length;
-    for (let at = text.indexOf(find); at >= 0; at = text.indexOf(find, at + find.length)) checkLength((length += more));
+    for (let at = indexOfText(text, find); at >= 0; at = indexOfText(text, find, at + find.length)) checkLength((length += more));
   }
-  return text.split(find).join(by);
+  return replaceText(text, find, by);
 }
 
 /**

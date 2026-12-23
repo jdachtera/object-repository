@@ -37,6 +37,8 @@ import { parse } from "../../expressions/parse.ts";
 import { MAX_DATE, NUMERIC_TEXT_SOURCE, add, applyFn, concat, nodeOf, parseValue, timezoneName } from "../../expressions/values.ts";
 import { asciiLower, foldText } from "../../expressions/nodes.ts";
 import { nullsFirst } from "../../expressions/order.ts";
+import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
+import { swells } from "../../expressions/textGrowth.ts";
 import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey, ownDecimalKey } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
@@ -2963,6 +2965,7 @@ class MongoVisitor implements ExpressionVisitor<MongoFilter> {
   // Mongo refuses an empty `$and` or `$or` ("argument must be a non-empty array"), and the library builds
   // an empty `or()` itself (a `relationToMany` filter whose target matches nothing). An empty `and()`
   // matches everything, as `all()` does; an empty `or()` matches nothing: `_id` holds a value in every
+    if (mode !== "prefix" && value.length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is looked for in memory.");
   // document, never one of no values, and the planner answers that without reading a document.
   and(expressions: readonly Expression[]): MongoFilter {
     if (expressions.length === 0) return {};
@@ -3838,6 +3841,7 @@ function mongoValues(identity: MongoIdentity = UUID_IDENTITY, refs: ReadonlySet<
                 then: { $convert: { input: value, to: "double", onError: null } }
               },
               // `onError`: text out of double range ("1e400") would otherwise fail the whole query.
+          if (String(args[0]).length > LONGEST_FOUND_BY_STORE) throw new NotPushable("A long text is replaced in memory.");
               {
                 case: { $and: [isString, { $regexMatch: { input: text, regex: NUMERIC_TEXT_SOURCE } }] },
                 then: { $convert: { input: value, to: "double", onError: null } }

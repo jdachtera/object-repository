@@ -24,6 +24,7 @@ import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
+import { LONGEST_FOUND_BY_STORE } from "../../expressions/findText.ts";
 import { applyFn, parseValue } from "../../expressions/values.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { textGrowth } from "../../expressions/textGrowth.ts";
@@ -394,6 +395,7 @@ function compileTextMatch(
   columns?: ReadonlyMap<string, string>
 ): SqlFrag | null {
   if (!TOP.test(node.property) || columns?.get(node.property) !== "text") return null;
+  if (node.mode !== "prefix" && node.value.length > LONGEST_FOUND_BY_STORE) return null;
   // An engine with its own exact matching (SQLite: `instr`/`substr`) takes every case, folded ones too.
   if (d.textMatch) {
     // Only a string matches, as in the reference: a text column can still hold another type on SQLite.
@@ -723,6 +725,7 @@ function compileNode(node: ValueNode, d: SqlDialect, columns?: ReadonlyMap<strin
       }
       if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
+        if (fn === "replaceAll" && String(node.args?.[0]).length > LONGEST_FOUND_BY_STORE) return null;
         return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
       }
       if (fn === "lower" || fn === "upper") {

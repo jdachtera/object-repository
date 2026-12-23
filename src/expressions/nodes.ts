@@ -3,6 +3,7 @@ import type { Comparator, ExpressionNode, TextMode } from "../core/QueryPlan.ts"
 import type { Expression } from "./Expression.ts";
 import type { ExpressionVisitor } from "./visitor.ts";
 import type { ValueExpr } from "./values.ts";
+import { indexOfText } from "./findText.ts";
 import { getPath } from "./path.ts";
 import { TextMap } from "./textKeys.ts";
 
@@ -425,7 +426,7 @@ export class TextMatch implements Expression {
       case "suffix":
         return haystack.endsWith(needle);
       case "substring":
-        return haystack.includes(needle);
+        return indexOfText(haystack, needle) >= 0;
     }
   }
   serialize(): ExpressionNode {
