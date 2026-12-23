@@ -1121,12 +1121,13 @@ export class MongoBackend
     }
   }
 
-  /** Drop an index, unless it has gone already. */
+  /** Drop an index, unless it has gone already, or there is no collection yet. */
   private async dropIndexNamed(model: string, name: string): Promise<void> {
     try {
       await this.db.collection(model).dropIndex!(name);
     } catch (error) {
-      if ((error as { codeName?: unknown } | null)?.codeName !== "IndexNotFound") throw error;
+      const { code, codeName } = (error ?? {}) as { code?: unknown; codeName?: unknown };
+      if (codeName !== "IndexNotFound" && code !== 26) throw error;
     }
   }
 

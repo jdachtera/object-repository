@@ -55,6 +55,7 @@ import { compareText } from "../../expressions/nodes.ts";
 import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, lengthOf } from "../util/batches.ts";
+import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
@@ -423,7 +424,8 @@ export class SqlBackend
   private async lowerRecorded(
     op: MigrationOp,
     ctx: Context,
-    record: ((tx: Backend) => Promise<void>) | null
+    record: ((tx: Backend) => Promise<void>) | null,
+    ahead: Statement[] = []
   ): Promise<Lowered | null> {
     const present = "model" in op ? await this.liveColumns(op.model) : new Set<string>();
     let result: Lowered | null;
@@ -440,6 +442,13 @@ export class SqlBackend
         // Safe to repeat, so it needs no place in the transaction below; what is left of the op is its fill.
         await this.addColumn(op.model, op.field, op.type);
         present.add(op.field);
+      }
+      // A table that `define()` has made as it is in the end lacks what later steps of the history take away again.
+      if (op.kind === "createModel" && present.size && this.ensureSchema) {
+        for (const { name, type } of op.fields.filter((field) => !present.has(field.name))) {
+          await this.addColumn(op.model, name, type);
+          present.add(name);
+        }
       }
       if (op.kind === "retypeField" && this.dialect.name === "sqlite") await this.resumeRetype(op, present);
       const dialect = await this.columnDialect(typesOf(op), true);
@@ -459,6 +468,7 @@ export class SqlBackend
       if ((op.kind === "dropField" || op.kind === "renameField") && this.dialect.name === "mysql") {
         statements = await this.withoutFunctionalDependents(op, statements);
       }
+      if (ahead.length) statements = [...ahead, ...statements];
       if (retypeThenRewrite(op)) {
         // Convert the column natively, then decline: the reference pass rewrites each value into
         // `coerce()`'s text form (safe to repeat, so no journalling needed here). SQLite rebuilds the column in
@@ -522,14 +532,20 @@ export class SqlBackend
     const kind = vectors?.has(op.from) ? kinds.get(op.from) : columnKindOf(this.dialect.columnType(op.type));
     const declared = this.fields(op.model).find((field) => field.name === op.to)?.type;
     if (kinds.get(op.from) !== kind) return null;
-    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to) || (declared !== undefined && declared !== op.type)) {
+    if (kinds.get(op.to) !== kind || vectors?.get(op.from) !== vectors?.get(op.to)) {
       if (!this.ensureSchema || (await this.holdsValues(op.model, op.to))) return null;
       await this.dropColumnOnly(op.model, op.to, ctx);
       present.delete(op.to);
       return "clear";
     }
-    await this.exec.run(this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`), []);
-    await this.dropColumnOnly(op.model, op.from, ctx);
+    // A text column alone holds values of several types, each in a form of its own: not to be mixed in one.
+    const otherForm = kind === "text" && declared !== undefined && declared !== op.type;
+    if (otherForm && (await this.holdsValues(op.model, op.to))) return null;
+    const move = this.dialect.finalize(`UPDATE ${table} SET ${to} = ${from}, ${from} = NULL WHERE ${from} IS NOT NULL`);
+    // (One transaction on SQLite, or what another process writes to the old column in between goes with it.)
+    const together = this.dialect.name === "sqlite";
+    if (!together) await this.exec.run(move, []);
+    await this.dropColumnOnly(op.model, op.from, ctx, together ? [{ sql: move, params: [] }] : []);
     const restore = this.refreshModel(op);
     if (record) await (this.dialect.name === "sqlite" ? this.inTransaction(record, ctx, false) : this.transaction(record, ctx));
     return { rows: 0, restore };
@@ -544,13 +560,18 @@ export class SqlBackend
    * defined the model or by an interrupted run, is of the field's type, or of the one the application declares it
    * with (`declared`), which later steps lead to. One of another is what a field of that name left behind. It is
    * dropped if it holds nothing; otherwise the step fails, rather than leave the field in a column that rounds or
-   * refuses its values.
+   * refuses its values. On SQLite an empty one that later steps lead to makes way as well, and they convert the column.
    */
   async clearForField(op: Extract<MigrationOp, { kind: "addField" }>, declared: string | undefined, ctx: Context): Promise<void> {
     await this.liveColumns(op.model);
     const there = this.engineColumns.get(op.model)?.get(op.field);
-    if (!there || [op.type, declared ?? op.type].some((type) => canHold(this.dialect.name, there, type, this.dialect.columnType(type)))) return;
+    const fits = (type: string) => canHold(this.dialect.name, there!, type, this.dialect.columnType(type));
+    if (!there || fits(op.type)) return;
+    const leads = declared !== undefined && fits(declared);
+    // (SQLite's driver binds every number as a REAL: copied into a column of text, 5 would be "5.0" ever after.)
+    if (leads && !(this.dialect.name === "sqlite" && this.ensureSchema)) return;
     if (!this.ensureSchema || (await this.holdsValues(op.model, op.field))) {
+      if (leads) return;
       throw new Error(
         `Can't add "${op.field}" to "${op.model}" as ${op.type}: the table has a column of that name for ${engineTypeName(there)} values, which another field left there. ` +
           `Rename that field first (renameField) to keep them, or drop it (dropField).`
@@ -559,10 +580,31 @@ export class SqlBackend
     await this.dropColumnOnly(op.model, op.field, ctx);
   }
 
-  /** Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. */
-  private async dropColumnOnly(model: string, field: string, ctx: Context): Promise<void> {
+  /**
+   * Before a migration renames a field whose name the application declares another one under: `define()` has found the
+   * old column in the place of that later field's, and built these indexes over it or left them there. They would be
+   * renamed with it, so they go, as they do with a column whose values move (`renameOnto`), and are built again once the later
+   * field is there. (Not where the schema is left to migrations: what they built over the old field is that field's.)
+   * Whether there was one.
+   */
+  async clearForRename(model: string, field: string, indexes: readonly IndexSpec[]): Promise<boolean> {
+    if (!this.ensureSchema) return false;
+    const [stored, fts5] = [await this.storedIndexes(model), this.dialect.name === "sqlite" ? await this.storedFts5(model) : []];
+    const over = indexes.filter(({ name }) => {
+      const found = stored?.get(physicalIndexName(model, name, this.dialect.maxIdentifierLength));
+      return (found && readsColumn(found.sql, field)) || fts5.some((index) => index.name === name && index.fields.includes(field));
+    });
+    for (const { name } of over) await this.dropIndexNamed(model, name);
+    return over.length > 0;
+  }
+
+  /**
+   * Drop a column, and the indexes over it with it, leaving the layout the model is registered with as it is. `ahead`:
+   * what to run before it, in the same transaction.
+   */
+  private async dropColumnOnly(model: string, field: string, ctx: Context, ahead: Statement[] = []): Promise<void> {
     const [fields, indexes] = [this.schemas.get(model), this.indexes.get(model)];
-    await this.lowerRecorded({ kind: "dropField", model, field }, ctx, null);
+    await this.lowerRecorded({ kind: "dropField", model, field }, ctx, null, ahead);
     if (fields) this.schemas.set(model, fields);
     if (indexes) this.indexes.set(model, indexes);
   }
@@ -589,17 +631,16 @@ export class SqlBackend
   private async sqliteKeepingIndexes(op: Extract<MigrationOp, { kind: "retypeField" | "dropField" }>, statements: Statement[]): Promise<Statement[]> {
     if (!statements.some((statement) => /\bDROP COLUMN\b/i.test(statement.sql))) return statements;
     const rows = await this.exec.run(`SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL`, [op.model]);
-    const field = op.field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    // Quoted as this backend writes it, or bare (a schema written by hand, or by a migration file).
-    const reads = new RegExp(`"${field}"|\\b${field}\\b`);
-    const covering = rows.filter((row) => reads.test(String(row.sql)));
+    const covering = rows.filter((row) => readsColumn(String(row.sql), op.field));
     if (!covering.length) return statements;
     // An amount is stored as digits of its own, which the number in a predicate doesn't compare with.
-    const over = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find((row) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "")) : undefined;
-    if (over) {
+    const inPredicate = (row: Record<string, unknown>) => columnPattern(op.field).test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "");
+    const compares = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find(inPredicate) : undefined;
+    if (compares) {
       throw new Error(
-        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(over.name)}" is over the records where that field compares with a number, ` +
-          `and would be over others once it holds amounts. Drop the index in the migration first (dropIndex), and declare it anew after.`
+        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(compares.name)}" is over the records where ` +
+          `that field compares with a number, and would be over others once it holds amounts. Drop the index in the migration ` +
+          `first (dropIndex), and declare it anew after.`
       );
     }
     const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
@@ -692,7 +733,8 @@ export class SqlBackend
    * (`mysqlIndexColumns`). So the DROP COLUMN or RENAME COLUMN becomes one ALTER that also drops each
    * index such a part of which reads the column — as Postgres drops an index over a dropped column — and,
    * for a rename, adds it back over the new name. One statement, so a crash can't leave it half done.
-   * (An index over the column with no functional part is left for MySQL to adjust.)
+   * An index with no functional part goes with a dropped column too: MySQL would leave it over its other columns,
+   * and a unique one would refuse records that share those. A renamed column MySQL follows in it by itself.
    */
   private async withoutFunctionalDependents(
     op: Extract<MigrationOp, { kind: "dropField" | "renameField" }>,
@@ -704,7 +746,8 @@ export class SqlBackend
     );
     if (!statements.some((statement) => statement.sql === ddl)) return statements;
     const quoted = this.dialect.column(column);
-    const dependents = [...(await this.mysqlIndexes(op.model))].filter(([, index]) => index.parts.some((part) => part.expr?.includes(quoted)));
+    const depends = (part: MySqlIndex["parts"][number]) => part.expr?.includes(quoted) || (op.kind === "dropField" && part.name === column);
+    const dependents = [...(await this.mysqlIndexes(op.model))].filter(([, index]) => index.parts.some(depends));
     if (!dependents.length) return statements;
     const change =
       op.kind === "dropField"
@@ -1222,8 +1265,7 @@ export class SqlBackend
         // old one, which has no column until a later step adds it: nor can what is declared over it be built yet.
         if (fields?.some((field) => field.name === op.to)) {
           this.schemas.set(op.model, fields.filter((field) => field.name !== op.from));
-          const over = (index: IndexSpec) => [...index.fields.map((field) => field.path), ...fieldPathsOf(index.where)].some((path) => path.split(".")[0] === op.from);
-          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !over(index)));
+          this.indexes.set(op.model, (this.indexes.get(op.model) ?? []).filter((index) => !isOver(index, op.from)));
           return true;
         }
         if (fields) {
@@ -1238,6 +1280,8 @@ export class SqlBackend
           const indexes = this.indexes.get(op.model);
           if (indexes) this.indexes.set(op.model, indexes.map((index) => renameInIndex(index, op.from, op.to)));
         }
+        // Registered with neither name (an earlier step dropped the field the new one had): its column isn't known here yet.
+        if (fields && !fields.some((field) => field.name === op.from)) return true;
         break;
       case "retypeField":
         if (fields) {
@@ -2518,7 +2562,12 @@ export class SqlBackend
               else await this.writeMySqlChunk(exec, model, columns, updateColumns, chunk);
               continue;
             }
-            const params = chunk.flatMap((c) => this.encodeRow(model, c.record));
+            // A row that is there takes `updateColumns` alone, but the server looks at every value. One of a field nobody
+            // declares is read as a number, and rounded past 2^53 it may be out of its own column's range.
+            const kept = (i: number) => locked && updateColumns !== undefined && !updateColumns.includes(columns[i]!);
+            const passes = (value: unknown, i: number) =>
+              typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER && kept(i) ? 0 : value;
+            const params = chunk.flatMap((c) => this.encodeRow(model, c.record).map(passes));
             await exec.run(this.dialect.upsertMany(model, columns, chunk.length, updateColumns), params);
           }
         }
@@ -3556,6 +3605,16 @@ function columnKind(columnType: string): string | undefined {
   return kind !== "text" || /^(text|longtext|varchar|character varying)$/i.test(name) ? kind : undefined;
 }
 
+/** `field` in the SQL of an index: quoted as this backend and the catalogs write it, or bare. */
+const columnPattern = (field: string): RegExp => {
+  const name = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`["\`]${name}["\`]|\\b${name}\\b`);
+};
+
+/** Whether the index `sql` (`StoredIndex`) defines is over a column: not its own name, its table's, or a value in its predicate. */
+const readsColumn = (sql: string, field: string): boolean =>
+  columnPattern(field).test(sql.replace(/^.*?\bON\s+(?:(?:"(?:[^"]|"")*"|[^\s("]+)){0,3}/is, "").replace(/'(?:[^']|'')*'/g, "''"));
+
 /** Whether an index guards nothing: a plain one, or a unique one that was never finished. */
 const isPlain = (index: StoredIndex): boolean => !index.unique || !index.valid;
 
@@ -3605,28 +3664,6 @@ function indexKeys(index: IndexSpec, types: ReadonlyMap<string, string>, physica
   return keys;
 }
 
-/** An index spec with field `from` (and paths under it) read as `to`, in its key and its predicate. */
-function renameInIndex(index: IndexSpec, from: string, to: string): IndexSpec {
-  const renamed = (path: string) => (path === from ? to : path.startsWith(`${from}.`) ? to + path.slice(from.length) : path);
-  const walk = (node: unknown, inElement: boolean): unknown => {
-    if (Array.isArray(node)) return node.map((item) => walk(item, inElement));
-    if (typeof node !== "object" || node === null) return node;
-    const source = node as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.entries(source).map(([key, value]) => {
-        if (!inElement && (key === "property" || key === "path") && typeof value === "string") return [key, renamed(value)];
-        // `any(items, pred)`: the predicate names fields of each element, not of this model.
-        return [key, walk(value, inElement || (source.type === "any" && key === "predicate"))];
-      })
-    );
-  };
-  return {
-    ...index,
-    fields: index.fields.map((field) => ({ ...field, path: renamed(field.path) })),
-    ...(index.where !== undefined ? { where: walk(index.where, false) as IndexSpec["where"] } : {})
-  };
-}
-
 /**
  * Whether a MySQL expression key part keys on `column` — so retyping it changes the key's type. A
  * partial index's part (`case when <where> then <key> end`) keys on what follows `then`: a column in the
@@ -3639,22 +3676,6 @@ function keyReads(expr: string, column: string): boolean {
   const partial = /case when .* then (.*?) end/is.exec(expr);
   if (partial) return partial[1]!.includes(column);
   return expr.includes(column) && !expr.includes(`sha2(${column},256)`);
-}
-
-/** The field paths a predicate names (its `property` / `path` keys, outside an `any` element predicate). */
-function fieldPathsOf(node: unknown): string[] {
-  const paths: string[] = [];
-  const walk = (value: unknown, inElement: boolean): void => {
-    if (Array.isArray(value)) return value.forEach((item) => walk(item, inElement));
-    if (typeof value !== "object" || value === null) return;
-    const source = value as Record<string, unknown>;
-    for (const [key, child] of Object.entries(source)) {
-      if (!inElement && (key === "property" || key === "path") && typeof child === "string") paths.push(child);
-      else walk(child, inElement || (source.type === "any" && key === "predicate"));
-    }
-  };
-  walk(node, false);
-  return paths;
 }
 
 /** A MySQL index whose expression parts can only be rebuilt from its declaration, which isn't registered. */

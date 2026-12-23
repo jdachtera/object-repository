@@ -223,7 +223,10 @@ Withheld by the version gate (1):
 - `addIndex` where an index of that name is already there: the same one is left as it is, and a unique one takes
   the place of a plain one. Any other fails the run with `IndexConflictError` (`INDEX_CONFLICT`), since a
   store keeps one index a name: write a `dropIndex` before it. The step is passed over where a later one of the
-  run drops the index, as on a new database, which `define()` has given the last definition already.
+  run drops or replaces the index (on SQL also where one drops or renames a field it is over), as on a new database,
+  which `define()` has given the last definition already.
+- `createModel` on a table that is there, as on such a new database, adds the columns it lacks: later steps may rename
+  or drop them. (Not with `ensureSchema: false`.)
 - A unique index the model also declares at `define()` waits for that contract: on a manager with
   `schema`, provisioning leaves out a unique index a pending (withheld) contract still owes, and so do the
   runs and rollbacks that meanwhile rewrite the model, so an older build still running isn't refused writes
@@ -425,8 +428,12 @@ A migration runs on the store beneath every decorator (`migrationTarget()`):
     written into a field retyped to `json` is stored as raw text. An older build reads
     a wider decimal column, but one of a release before 3.0.0 fails on the digits it doesn't expect. Retype
     after every older build is gone, or add a new field of the new type behind a rename window.
-13. **Renaming an indexed field.** On IndexedDB and Mongo an index stays on the old field path
-    (on SQL it follows the column, SQLite's text index too). Drop the index before the rename and add it on the new name after. What
+13. **Renaming or dropping an indexed field.** On IndexedDB and Mongo an index stays on the old field path
+    (on SQL it follows the column, SQLite's text index too, and a dropped column takes every index over it along, one
+    over several fields included; an index over a relation's stays, and is for a `dropIndex`). Drop the index before
+    the rename and add it on the new name after. An index the model declares over a name that the run gives to another
+    field once the old one is renamed is taken for that field's: on SQL the rename drops it, and it is built over the
+    new field by the end of the run (not with `ensureSchema: false`). What
     a `portable` index kept of the old field stays under the old name: drop it too
     (`m.dropField(model, name)` for each of `derivedFieldNames(oldIndex)`). While the window is open,
     `search(…, { index })` leaves a text index over the renamed field out and reads the records instead.

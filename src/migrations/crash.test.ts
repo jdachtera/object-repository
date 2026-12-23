@@ -139,8 +139,6 @@ function operatorAnswer(crasher: Crasher): "reapply" | "skip" {
 
 interface Store {
   name: string;
-  /** Steps left out on this store, whose own tests cover what a crash between their statements leaves. */
-  without?: Intent["kind"];
   /** Answers `MigrationInterruptedError` for a store that can raise it. */
   answer?: (crasher: Crasher) => "reapply" | "skip";
   /** Fresh storage for one case. */
@@ -247,10 +245,9 @@ const STORES: Store[] = [
     }
   },
   {
-    // Between any two statements: a retype there is several (`alterColumnTypeSteps`). (Not those that build a
-    // text index: a table of its own, its triggers and what fills it, `provisionFts5`.)
+    // Between any two statements: a retype there is several (`alterColumnTypeSteps`), and a text index a table of its
+    // own, its triggers and what fills it (`provisionFts5`).
     name: "SQLite, statement by statement",
-    without: "portable",
     open: async () => {
       const db = new DatabaseSync(":memory:");
       return {
@@ -523,7 +520,7 @@ describe("a migration interrupted anywhere, then run again", () => {
         await fc.assert(
           fc.asyncProperty(scenarioArb, async (scenario) => {
             const { initial, rows, intents, mode, crashAt, after } = scenario;
-            const planned = plan(initial, intents.filter(({ kind }) => kind !== store.without));
+            const planned = plan(initial, intents);
             if (!planned.steps.length) return;
             fc.pre(!(store.name === "MySQL (real)" && mariaDb && exceeds15Digits([...rows, ...scenario.late])));
             const expected = await reference(scenario, planned);
@@ -546,7 +543,6 @@ describe("a migration interrupted anywhere, then run again", () => {
         if (!probe) return context.skip() as never;
         await probe.close();
         for (const scenario of [...REGRESSIONS, ...(store.name.includes("real") ? [] : LONGER)]) {
-          if (scenario.intents.some(({ kind }) => kind === store.without)) continue;
           const planned = plan(scenario.initial, scenario.intents);
           const expected = await reference(scenario, planned);
           const count = await writesOf(store, scenario, planned);

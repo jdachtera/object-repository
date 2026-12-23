@@ -3,7 +3,7 @@
  * under its new name, whatever type it is of, and a new field under its old name is of its own type.
  */
 import { describe, expect, it } from "vitest";
-import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { RepositoryManager, type IndexDecl } from "../repository/RepositoryManager.js";
 import { bigint, boolean, decimal, float, integer, text, vector } from "../properties/factories.js";
 import { eq } from "../expressions/builders.js";
 import type { Backend } from "../core/Backend.js";
@@ -18,10 +18,18 @@ const PG_MEM = { "Postgres (pg-mem)": "pg-mem reads an integer past 2^53 as a ro
 const plain = (value: unknown): unknown => (typeof value === "bigint" ? `${value}n` : (value ?? null));
 
 /** A manager as a process that starts now has it, its model defined; `version`: of its schema and the oldest it supports. */
-async function start(backend: Backend, name: string, properties: Record<string, unknown>, version?: [number, number]) {
+async function start(
+  backend: Backend,
+  name: string,
+  properties: Record<string, unknown>,
+  version?: [number, number],
+  indexes: IndexDecl[] = [],
+  reported?: string[]
+) {
   const schema = version && { schemaVersion: version[0], minSupportedSchemaVersion: version[1] };
-  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}) });
-  const docs = orm.define({ name, properties } as never) as any;
+  const report = reported && { onProvisionError: (_model: string, error: unknown) => void reported.push((error as Error).message) };
+  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}), ...report });
+  const docs = orm.define({ name, properties, indexes } as never) as any;
   await orm.ready();
   return { orm, docs };
 }
@@ -143,6 +151,94 @@ describe("a field renamed aside, and a new one under its name", () => {
     return (await docs.all().sort("uuid").list()).map(({ label, flag, n }: any) => [label, flag, n]);
   });
 
+  onEveryEngine(engines, "a name that passes to another field takes its declared index along", async (backend) => {
+    const old = await start(backend, "rnm_taken", { active: boolean(), score: float() });
+    await old.docs.create({ uuid: "x", active: true, score: 1.5 });
+    const next = () => ({ enabled: boolean(), active: float({ index: true }) });
+    const { orm } = await start(backend, "rnm_taken", next());
+    const up = (m: MigrationBuilder) => {
+      m.transform("rnm_taken", "double", ["score"]); // a pass over the records, which goes by the columns there are
+      m.renameField("rnm_taken", "active", "enabled", "boolean");
+      m.renameField("rnm_taken", "score", "active", "float");
+      m.addIndex("rnm_taken", { name: "active", fields: ["active"] });
+    };
+    await orm.migrate([{ name: "taken", up, transforms: { double: (row) => ({ ...row, score: Number(row.score) * 2 }) } }]);
+    const reported: string[] = [];
+    const { docs } = await start(backend, "rnm_taken", next(), undefined, [], reported);
+    return [(await docs.all().list()).map(({ enabled, active }: any) => [enabled, active]), reported];
+  });
+
+  for (const adds of [true, false]) {
+    const how = adds ? "added by a step" : "declared only";
+    const title = `an index is over the later field of a name that two renames have passed on, ${how}`;
+    onEveryEngine(engines, title, async (backend) => {
+      const old = await start(backend, "rnm_chain", { nick: text(), login: text(), n: integer() });
+      await old.docs.create({ uuid: "x", nick: "ann", login: "a@b.c", n: 1 });
+      const next = () => ({ name: text(), nick: text(), login: text(), n: integer() });
+      const [key, words] = [{ name: "key", fields: ["name", "login"], unique: true }, { name: "words", fields: ["login"], text: true }];
+      const { orm } = await start(backend, "rnm_chain", next(), undefined, [key, words]);
+      const up = (m: MigrationBuilder) => {
+        m.renameField("rnm_chain", "nick", "name", "text");
+        m.renameField("rnm_chain", "login", "nick", "text");
+        m.transform("rnm_chain", "double", ["n"]);
+        m.addField("rnm_chain", "login", "text", { fill: "late arrival" });
+        if (adds) (m.addIndex("rnm_chain", key), m.addIndex("rnm_chain", words));
+      };
+      await orm.migrate([{ name: "chain", up, transforms: { double: (row) => ({ ...row, n: Number(row.n) * 2 }) } }]);
+      const reported: string[] = [];
+      const { docs } = await start(backend, "rnm_chain", next(), undefined, [key, words], reported);
+      const write = (record: object) => docs.create(record).then(() => "stored", (error: Error) => error.name);
+      const writes = [
+        await write({ uuid: "y", name: "ann", login: "b", nick: "a@b.c" }),
+        await write({ uuid: "z", name: "ann", login: "late arrival" })
+      ];
+      const hits = await docs.all().search("arrival", { fields: ["login"], index: "words" });
+      return [reported, writes, hits.map(({ record }: any) => [record.uuid, record.name, record.nick, record.login, record.n])];
+    }, 120_000, { "Postgres (pg-mem)": "it reads a renamed column by its old place" });
+  }
+
+  for (const adds of [true, false]) {
+    const how = adds ? "added by a step" : "declared only";
+    const title = `an index is over the later field of a name whose number went aside and became text, ${how}`;
+    onEveryEngine(engines, title, async (backend) => {
+      const old = await start(backend, "rnm_code", { code: integer(), k: text() });
+      await old.docs.create({ uuid: "x", code: 5, k: "k" });
+      const [next, key] = [{ oldCode: text(), code: integer(), k: text() }, { name: "key", fields: ["code"], unique: true }];
+      const { orm } = await start(backend, "rnm_code", next, undefined, [key]);
+      const up = (m: MigrationBuilder) => {
+        m.renameField("rnm_code", "code", "oldCode", "integer");
+        m.retypeField("rnm_code", "oldCode", "integer", "text");
+        m.addField("rnm_code", "code", "integer");
+        if (adds) m.addIndex("rnm_code", key);
+      };
+      await orm.migrate([{ name: "code", up }]);
+      const reported: string[] = [];
+      const { docs } = await start(backend, "rnm_code", next, undefined, [key], reported);
+      const write = (record: object) => docs.create(record).then(() => "stored", (error: Error) => error.name);
+      const writes = [await write({ uuid: "y", code: 7, oldCode: "b" }), await write({ uuid: "z", code: 7, oldCode: "c" })];
+      return [reported, writes, plain((await docs.get("x")).oldCode)];
+    }, 120_000, { "Postgres (pg-mem)": "it reads a renamed column by its old place" });
+  }
+
+  onEveryEngine(engines, "a text index declared under the old name of a renamed amount is over the new field", async (backend) => {
+    const old = await start(backend, "rnm_amount", { note: decimal({ precision: 12, scale: 2 }), n: integer() });
+    await old.docs.create({ uuid: "x", note: "1.50", n: 1 });
+    const next = () => ({ fee: decimal({ precision: 12, scale: 2 }), note: text(), n: integer() });
+    const words = { name: "words", fields: ["note"], text: true };
+    const { orm } = await start(backend, "rnm_amount", next(), undefined, [words]);
+    const up = (m: MigrationBuilder) => {
+      m.transform("rnm_amount", "double", ["n"]); // a pass over the records, which goes by the columns there are
+      m.renameField("rnm_amount", "note", "fee", "decimal(12,2)");
+      m.addField("rnm_amount", "note", "text", { fill: "paid late" });
+      m.addIndex("rnm_amount", words);
+    };
+    await orm.migrate([{ name: "amount", up, transforms: { double: (row) => ({ ...row, n: Number(row.n) * 2 }) } }]);
+    const reported: string[] = [];
+    const { docs } = await start(backend, "rnm_amount", next(), undefined, [words], reported);
+    const hits = await docs.all().search("late", { fields: ["note"], index: "words" });
+    return [reported, hits.map(({ record }: any) => [record.fee, record.note, record.n])];
+  });
+
   onEveryEngine(engines, "a whole history runs on a new store whose models are defined first", async (backend) => {
     const next = { priceCents: integer(), price: decimal({ precision: 10, scale: 2 }), size: text() };
     const { orm, docs } = await start(backend, "rnm_history", next);
@@ -156,6 +252,78 @@ describe("a field renamed aside, and a new one under its name", () => {
     const seen = await start(backend, "rnm_history", next);
     return (await seen.docs.all().sort("uuid").list()).map(({ priceCents, price, size }: any) => [plain(priceCents), plain(price), size]);
   }, 120_000, { "Postgres (pg-mem)": "pg-mem can't plan CREATE TABLE IF NOT EXISTS over an existing table" });
+});
+
+describe("a rename onto the column that is there, while a build before it still writes the old field", () => {
+  for (const name of ["SQLite", "Postgres"]) {
+    it(`doesn't lose what that one is told is stored [${name}]`, async (context) => {
+      const backend = await engines.list.find((engine) => engine.name === name)!.open();
+      if (!backend) return context.skip();
+      const old = await start(backend, "rnm_live", { email: text() });
+      await old.docs.create({ uuid: "a", email: "before" });
+      const { orm } = await start(backend, "rnm_live", { address: text() });
+      // Right after the statement that moves the values, or in vain where the table is locked until the rename is through.
+      let written: Promise<unknown> | undefined;
+      type Exec = {
+        run(sql: string, params: unknown[]): Promise<unknown>;
+        transaction?(fn: (tx: Exec) => Promise<unknown>, options?: unknown): Promise<unknown>;
+      };
+      const write = () => old.docs.patch("a", { email: "during" }).then(() => "stored", () => "refused");
+      const watch = (exec: Exec): Exec => {
+        const run = exec.run.bind(exec);
+        return Object.assign(exec, {
+          run: async (sql: string, params: unknown[]) => {
+            const rows = await run(sql, params);
+            if (/^UPDATE "rnm_live" SET "address" = "email"/.test(sql)) written ??= write();
+            await new Promise((resolve) => setTimeout(resolve, written ? 20 : 0));
+            return rows;
+          }
+        });
+      };
+      const { exec } = (orm as unknown as { backend: { exec: Exec } }).backend;
+      const transaction = exec.transaction!.bind(exec);
+      watch(exec).transaction = (fn, options) => transaction((tx) => fn(watch(tx)), options);
+      await orm.migrate([{ name: "rename", up: (m) => m.renameField("rnm_live", "email", "address", "text") }]);
+      const { docs } = await start(backend, "rnm_live", { address: text() });
+      expect([await written, (await docs.get("a")).address]).toEqual(["refused", "before"]);
+    });
+  }
+});
+
+describe("an index over several fields, one of which goes", () => {
+  const seat = { name: "seat", fields: ["row", "nr"], unique: true };
+  const seated = async (backend: Backend, name: string) => {
+    const old = await start(backend, name, { row: integer(), nr: integer() }, undefined, [seat, { name: "line", fields: ["row", "nr"] }]);
+    for (const nr of [1, 2]) await old.docs.create({ uuid: `s${nr}`, row: 7, nr });
+  };
+  const outcome = (write: Promise<unknown>) => write.then(() => "stored", (error: Error) => error.name);
+
+  onEveryEngine(engines, "a dropped field takes it along, rather than leave it over the others", async (backend) => {
+    await seated(backend, "rnm_drop");
+    const { orm, docs } = await start(backend, "rnm_drop", { row: integer() });
+    await orm.migrate([{ name: "drop", up: (m) => m.dropField("rnm_drop", "nr") }]);
+    return [await outcome(docs.create({ uuid: "s3", row: 7 })), (await docs.all().sort("uuid").list()).map(({ row }: any) => row)];
+  });
+
+  onEveryEngine(engines, "a field renamed onto the column that is there is in it under its new name", async (backend) => {
+    await seated(backend, "rnm_seat");
+    const indexes = [{ ...seat, fields: ["row", "number"] }, { name: "line", fields: ["row", "number"] }];
+    const { orm } = await start(backend, "rnm_seat", { row: integer(), number: integer() });
+    const steps = (m: MigrationBuilder) => {
+      for (const { name } of indexes) m.dropIndex("rnm_seat", name); // a document store's index stays on the old field
+      m.renameField("rnm_seat", "nr", "number", "integer");
+      for (const index of indexes) m.addIndex("rnm_seat", index);
+    };
+    const follows = "columnar" in backend && backend.columnar === true;
+    await orm.migrate([{ name: "rename", up: (m) => (follows ? m.renameField("rnm_seat", "nr", "number", "integer") : steps(m)) }]);
+    const reported: string[] = [];
+    const { docs } = await start(backend, "rnm_seat", { row: integer(), number: integer() }, undefined, indexes, reported);
+    const writes = [
+      await outcome(docs.create({ uuid: "s3", row: 7, number: 3 })),
+      await outcome(docs.create({ uuid: "s4", row: 7, number: 2 }))
+    ];
+    return [writes, reported, (await docs.all().sort("uuid").list()).map(({ row, number }: any) => [row, number])];
+  });
 });
 
 describe("a new field whose column another one left", () => {

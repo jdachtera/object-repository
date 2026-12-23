@@ -375,6 +375,33 @@ describe("a unique index the gate withholds", () => {
   });
 });
 
+describe("an index step beside a unique index the application declares", () => {
+  const props = { email: text(), n: integer(), bio: text() };
+  onEveryEngine(engines, "doesn't build that one over the duplicates a later step removes", async (backend) => {
+    await seed(backend, props, [
+      { uuid: "a", email: "z@x", n: 1, bio: "one" },
+      { uuid: "b", email: "z@x", n: 2 }
+    ]);
+    const { orm, items } = build(backend, props, undefined, [
+      { name: "by_email", fields: ["email"], unique: true },
+      { name: "words", fields: ["bio"], text: true }
+    ]);
+    await orm.ready().catch(() => {}); // the database refuses the unique index, until the migration has run
+    await orm.migrate([
+      {
+        name: "0001",
+        transforms: { dedupe: (row) => (row.uuid === "b" ? null : row) },
+        up: (m) => {
+          m.addIndex(MODEL, { name: "words", fields: ["bio"], text: true });
+          m.transform(MODEL, "dedupe", ["email"]);
+        }
+      }
+    ]);
+    const twice = await outcome(async () => void (await items.create({ uuid: "c", email: "z@x", n: 3 } as never)));
+    return [twice, await read(backend, props)];
+  }, 120_000, { "Postgres (pg-mem)": "it takes an index it failed to build for one that is there" });
+});
+
 describe("a contract still owed when a migration on the same field arrives", () => {
   interface Pair {
     label: string;

@@ -16,7 +16,16 @@ import { isMigrationLowering, isMigrationObserving, isModelProbing, isSchemaAwar
 import type { Context } from "../core/types.ts";
 import { SYSTEM_CONTEXT } from "../core/types.ts";
 import { generateUuid } from "../core/uuid.ts";
-import { applyOp, assertUniqueBuildable, clearForField, isColumnar, liveFields, reappliesSafely, type ExecuteOptions } from "./execute.ts";
+import {
+  applyOp,
+  assertUniqueBuildable,
+  clearForField,
+  clearForRename,
+  isColumnar,
+  liveFields,
+  reappliesSafely,
+  type ExecuteOptions
+} from "./execute.ts";
 import { MigrationBlockedError, MigrationInterruptedError, SchemaVersionError } from "./errors.ts";
 import {
   acquireLock,
@@ -31,6 +40,7 @@ import {
 } from "./journal.ts";
 import { downOps, isWidening, withFills } from "./ops.ts";
 import { everything, pageByUuid } from "./paging.ts";
+import { isOver, renameInIndex } from "../backends/util/indexFields.ts";
 import {
   decodeRollback,
   destroysInWholePass,
@@ -97,7 +107,7 @@ export async function runMigrations(
   // The backend itself (a sync layer over the store) hears about each phase applied to the store.
   const observer = backend !== store && isMigrationObserving(backend) ? backend : undefined;
   return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
-    applyAll(store, migrations, { ...options, models, ctx, now, journal, lease, ...registrations, observer })
+    applyAll(store, migrations, { ...options, models, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations, observer })
   );
 }
 
@@ -140,7 +150,7 @@ async function withLease<T>(
   }
 
   let failed = false;
-  const registrations: Registrations = { registered: new Set(), built: new Set(), withheld: new Set() };
+  const registrations: Registrations = { declared: { ...options.models }, registered: new Set(), built: new Set(), withheld: new Set() };
   // Renewed on a timer as well as between pages: one long statement must not let the lease lapse.
   const stopKeepAlive = lease?.keepAlive() ?? (() => {});
   try {
@@ -319,7 +329,7 @@ export async function rollbackMigrations(
   // a deploy's migrate would otherwise interleave with it.
   const models = { ...(options.models ?? {}) };
   return withLease(store, ctx, now, { ...options, models }, (lease, registrations) =>
-    rollbackAll(store, migrations, count, { ...options, models, ctx, now, journal, lease, ...registrations })
+    rollbackAll(store, migrations, count, { ...options, models, columnar: isColumnar(store), ctx, now, journal, lease, ...registrations })
   );
 }
 
@@ -410,6 +420,8 @@ function rollbackRefusal(
 
 /** What a run did to the store's registrations, for `restoreRegistrations`. Indexes are named `model\0name`. */
 interface Registrations {
+  /** The layouts as the application declares them (the run's `models` follow the ops as they run). */
+  declared: Readonly<NonNullable<RunnerOptions["models"]>>;
   /** The models a pass registered with a reduced index set. */
   registered: Set<string>;
   /** Unique indexes an op of this run has built: see `ExecuteOptions.built`. */
@@ -441,6 +453,8 @@ type Running = RunnerOptions & Registrations & {
   now: () => number;
   journal: MigrationJournal;
   lease: Lease | null;
+  /** Whether an index goes and is renamed with its column (`isColumnar`). */
+  columnar: boolean;
   /** The ops of the phases still to run after this one (`MigrationDecision.later`). */
   later?: readonly MigrationOp[];
   /** Told of each phase once it is applied (`MigrationObservingBackend`). */
@@ -466,15 +480,23 @@ async function restoreRegistrations(backend: Backend, registrations: Registratio
     const schema = options.models?.[model];
     if (!schema) continue;
     try {
-      let fields = schema.fields;
+      let { fields, indexes } = schema;
       if (failed && backend.columnar) {
         const live = await liveFields(backend, model);
         if (!live) continue; // can't tell what exists: leave the registration as the run left it
         const present = new Set(live.map((field) => field.name));
+        const declared = registrations.declared[model];
+        const missing = [...fields, ...(declared?.fields ?? [])].filter((field) => !present.has(field.name));
         fields = fields.filter((field) => present.has(field.name));
+        // Nor an index over a field without a column: a unique one would be built over the overflow, and be in the
+        // way of the one that is meant. (The application's own may be over what is kept there, a relation.)
+        const onColumns = (index: IndexSpec) => index.fields.every(({ path }) => path === "uuid" || present.has(path.split(".")[0]!));
+        indexes = indexes.filter((index) =>
+          declared?.indexes.includes(index) ? !missing.some(({ name }) => isOver(index, name)) : onColumns(index)
+        );
       }
       const waits = ({ name }: IndexSpec) => withheld.has(`${model}\0${name}`) && !built.has(`${model}\0${name}`);
-      await backend.registerModel(model, schema.indexes.filter((index) => !(index.unique && waits(index))), fields);
+      await backend.registerModel(model, indexes.filter((index) => !(index.unique && waits(index))), fields);
     } catch {
       // see above
     }
@@ -733,6 +755,13 @@ async function executeOps(
     await holdLease?.();
     if (op.kind === "addIndex" && op.index.unique) await assertUniqueBuildable(backend, op, executing);
     if (op.kind === "addField") await clearForField(backend, op, executing);
+    if (op.kind === "renameField") {
+      const others = ofLaterField(options, op, remaining(options, ops, index));
+      if (await clearForRename(backend, op.model, op.from, others)) options.registered.add(op.model);
+    }
+    // Ahead of the step: were it to fail with the index gone already, the model would be registered with it again, and
+    // a run that goes on from here find it built.
+    if (op.kind === "dropIndex") followLayout(options, op);
     const lower = async () => {
       if (!isMigrationLowering(backend)) return null;
       return recordLowered && backend.lowerMigrationOpRecorded
@@ -741,12 +770,15 @@ async function executeOps(
     };
     const lowered = await lower().catch((error: unknown) => {
       if (error instanceof AlreadyJournalled) return { rows: 0, restore: true };
-      if ((error as { code?: unknown } | null)?.code === "INDEX_CONFLICT" && isDroppedLater(op, remaining(options, ops, index))) return { rows: 0 };
+      const conflict = (error as { code?: unknown } | null)?.code === "INDEX_CONFLICT";
+      if (conflict && isChangedLater(op, remaining(options, ops, index), options.columnar)) return { rows: 0 };
       throw error;
     });
     if (lowered) {
       // The store left out what the application declares under a renamed field's old name: registered again at the end.
       if ("restore" in lowered && lowered.restore && "model" in op) options.registered.add(op.model);
+      // Nor does it know a model whose table has gone, if a later step makes it anew.
+      if (op.kind === "dropModel") options.registered.add(op.model);
       followOp(options, op);
       continue; // the backend did it natively — same effect, lower cost
     }
@@ -803,13 +835,31 @@ function typesAfter(options: Running, ops: MigrationOp[], index: number, model: 
 }
 
 /**
- * Whether a later step drops the index `op` adds. On a new database `define()` has built it as it is in the end by
- * now, ahead of the migrations that lead there, so one of its name that is in the way isn't left over.
+ * Whether a later step drops or replaces the index `op` adds, or changes what it is over: on a table it goes with a
+ * column and is renamed with it. On a new database `define()` has built it as it is in the end by now, ahead of the
+ * migrations that lead there, so one of its name that is in the way isn't left over.
  */
-function isDroppedLater(op: MigrationOp, later: readonly MigrationOp[]): boolean {
-  return (
-    op.kind === "addIndex" && later.some((step) => step.kind === "dropIndex" && step.model === op.model && step.index === op.index.name)
-  );
+function isChangedLater(op: MigrationOp, later: readonly MigrationOp[], columnar: boolean): boolean {
+  if (op.kind !== "addIndex") return false;
+  return later.some((step) => {
+    if (!("model" in step) || step.model !== op.model) return false;
+    if (step.kind === "dropIndex") return step.index === op.index.name;
+    if (step.kind === "addIndex") return step.index.name === op.index.name; // a unique one, in the place of a plain one
+    if (step.kind === "dropModel") return true;
+    const moved = step.kind === "dropField" ? step.field : step.kind === "renameField" ? step.from : undefined;
+    return columnar && moved !== undefined && isOver(op.index, moved);
+  });
+}
+
+/** The indexes the application declares over the name a rename frees, where a later step gives it to another field: that one's. */
+function ofLaterField(options: Running, op: Extract<MigrationOp, { kind: "renameField" }>, later: readonly MigrationOp[]): IndexSpec[] {
+  const taken = later.some((step) => {
+    if (!("model" in step) || step.model !== op.model) return false;
+    if (step.kind === "addField") return step.field === op.from;
+    return (step.kind === "renameField" || step.kind === "copyField") && step.to === op.from;
+  });
+  const own = options.declared[op.model]?.indexes ?? [];
+  return taken ? (options.models?.[op.model]?.indexes ?? []).filter((index) => own.includes(index) && isOver(index, op.from)) : [];
 }
 
 /**
@@ -843,12 +893,14 @@ function followOp(options: Running, op: MigrationOp): void {
 function followLayout(options: Running, op: MigrationOp): void {
   // A model the migration itself creates has no definition to come from: its layout is the one it
   // was created with, so later ops on it in the same run can register and write it.
+  // (One made anew after it was dropped is again what the application declares.)
   if (op.kind === "createModel" && options.models && !options.models[op.model]) {
-    options.models[op.model] = { fields: [...op.fields], indexes: [...(op.indexes ?? [])] };
+    options.models[op.model] = options.declared[op.model] ?? { fields: [...op.fields], indexes: [...(op.indexes ?? [])] };
     return;
   }
   if (!("model" in op) || !options.models?.[op.model]) return;
   const layout = options.models[op.model]!;
+  const own = options.declared[op.model]?.indexes ?? [];
   if (op.kind === "retypeField") {
     // The field now holds the new type: a later registration under the old one would encode and decode
     // it wrongly against a column that has already changed.
@@ -858,7 +910,11 @@ function followLayout(options: Running, op: MigrationOp): void {
   } else if (op.kind === "dropModel") {
     delete options.models[op.model];
   } else if (op.kind === "dropField") {
-    options.models[op.model] = { ...layout, fields: layout.fields.filter((field) => field.name !== op.field) };
+    // An index an earlier step of the run has added goes with its column. (Registered again at the end, a unique one
+    // would be built over the overflow, or fail the model.) The application's own of that name is for what is there by then.
+    const goes = (index: IndexSpec) => options.columnar && !own.includes(index) && isOver(index, op.field);
+    const indexes = layout.indexes.flatMap((index) => (goes(index) ? own.filter(({ name }) => name === index.name) : [index]));
+    options.models[op.model] = { fields: layout.fields.filter((field) => field.name !== op.field), indexes };
   } else if (op.kind === "addIndex") {
     options.models[op.model] = { ...layout, fields: withDerivedFields(layout.fields, [op.index]), indexes: [...layout.indexes.filter((i) => i.name !== op.index.name), op.index] };
   } else if (op.kind === "dropIndex") {
@@ -866,18 +922,24 @@ function followLayout(options: Running, op: MigrationOp): void {
   } else if (op.kind === "renameField") {
     // The field ends up as `to`, of the rename's type. The application usually declares `to` already
     // (it defines the model as it is after the migration): keep that entry rather than drop it.
-    // Neither name in the layout: the field lives in the JSON overflow (a relation, or never declared),
+    // Neither name in the layout, nor declared: the field lives in the JSON overflow (a relation, or never declared),
     // and a column for it would stand empty beside the values the overflow still holds.
+    const application = (name: string) => options.declared[op.model]?.fields.find((field) => field.name === name);
     const at = layout.fields.findIndex((field) => field.name === op.to || field.name === op.from);
-    if (at >= 0) {
+    let { fields } = layout;
+    if (at >= 0 || application(op.to)) {
       const renamed = { name: op.to, type: op.type };
-      // Declared beside it, the old name is another field's by now, unless it is the older half of a window.
-      const declared = layout.fields.find((field) => field.name === op.to);
-      const reused = declared !== undefined && declared.mirroredBy !== op.from;
-      const fields = layout.fields.filter((field) => (field.name !== op.from || reused) && field.name !== op.to);
-      fields.splice(Math.min(at, fields.length), 0, renamed);
-      options.models[op.model] = { ...layout, fields };
+      // Declared beside it, the old name is another field's by now, unless it is the older half of a window. (Not one
+      // an earlier step of the run has added: that is the field itself.)
+      const target = layout.fields.find((field) => field.name === op.to);
+      const reused = target !== undefined && target.mirroredBy !== op.from ? application(op.from) : undefined;
+      fields = layout.fields.flatMap((field) => (field.name === op.from ? (reused ?? []) : field.name === op.to ? [] : [field]));
+      fields.splice(at < 0 ? fields.length : Math.min(at, fields.length), 0, renamed);
     }
+    // Whether or not the application declares the field any more.
+    const follows = (index: IndexSpec) => options.columnar && !own.includes(index) && isOver(index, op.from);
+    const indexes = layout.indexes.map((index) => (follows(index) ? renameInIndex(index, op.from, op.to) : index));
+    options.models[op.model] = { fields: withDerivedFields(fields, indexes), indexes };
   }
 }
 

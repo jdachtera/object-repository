@@ -123,6 +123,8 @@ export function reappliesSafely(op: MigrationOp): boolean {
 export async function applyOp(backend: Backend, op: MigrationOp, options: ExecuteOptions): Promise<OpResult> {
   switch (op.kind) {
     case "createModel":
+      // The model as this step makes it, which a document store takes for all there is of one that is defined already.
+      options.registered?.add(op.model);
       await register(backend, op.model, op.fields, op.indexes ?? []);
       return { rows: 0 };
 
@@ -232,7 +234,7 @@ export async function applyOp(backend: Backend, op: MigrationOp, options: Execut
         await register(backend, op.model, [], op.kind === "addIndex" ? [...kept, op.index] : kept);
         return { rows: 0 };
       }
-      const kept = (options.indexesNow ?? schema.indexes).filter((index) => index.name !== named);
+      const kept = standing(options.indexesNow ?? schema.indexes, op.model, options).filter((index) => index.name !== named);
       options.registered?.add(op.model);
       const added = op.kind === "addIndex" ? [op.index] : [];
       await register(backend, op.model, withDerivedFields(await fieldsNow(backend, op.model, options, []), added), [...kept, ...added]);
@@ -551,15 +553,21 @@ async function reregister(
     if (fields && hints.length) await register(backend, model, firstOfEach([...hints, ...fields]), backend.registeredIndexes?.(model) ?? []);
     return;
   }
-  // A record pass registers the model so a columnar store knows its columns, but leaves its unique
-  // indexes out. A unique index is a contract, created by an explicit `addIndex` behind the gate;
-  // building it here, over data the migration may be about to de-duplicate, would block the very
-  // migration that makes it valid. The runner restores the full registration when the run ends.
   const current = options.indexesNow ?? schema.indexes;
-  const indexes = withUnique ? current : current.filter((index) => !index.unique || options.built?.has(`${model}\0${index.name}`));
+  const indexes = withUnique ? current : standing(current, model, options);
   options.registered?.add(model);
   await register(backend, model, await fieldsNow(backend, model, options, hints), [...indexes]);
 }
+
+/**
+ * What a step registers of a model's indexes: all but the unique ones that this run hasn't built. A record pass
+ * registers the model so a columnar store knows its columns, and an `addIndex` to have its own index built. A
+ * unique index is a contract, created by an explicit `addIndex` behind the gate; building it here, over data the
+ * migration may be about to de-duplicate or a field it has yet to rename, would block the very migration that makes
+ * it valid. The runner restores the full registration when the run ends.
+ */
+const standing = (indexes: readonly IndexSpec[], model: string, options: ExecuteOptions): IndexSpec[] =>
+  indexes.filter((index) => !index.unique || options.built?.has(`${model}\0${index.name}`));
 
 /** The fields `model` is registered with at this op; `hints`: the types the op itself knows (see `reregister`). */
 async function fieldsNow(backend: Backend, model: string, options: ExecuteOptions, hints: FieldSpec[]): Promise<FieldSpec[]> {
@@ -626,6 +634,13 @@ export async function clearForField(backend: Backend, op: MigrationOp & { kind: 
   const { clearForField: clear } = backend as Partial<{ clearForField(op: MigrationOp, declared: string | undefined, ctx: Context): Promise<void> }>;
   const declared = options.models[op.model]?.fields.find(({ name }) => name === op.field)?.type;
   if (typeof clear === "function") await clear.call(backend, op, declared, options.ctx);
+}
+
+/** Before a rename on a store with columns: take off what is built there for another field (`SqlBackend.clearForRename`). */
+export async function clearForRename(backend: Backend, model: string, field: string, indexes: IndexSpec[]): Promise<boolean> {
+  type Clear = (model: string, field: string, indexes: IndexSpec[]) => Promise<boolean>;
+  const { clearForRename: clear } = backend as Partial<{ clearForRename: Clear }>;
+  return indexes.length > 0 && typeof clear === "function" && (await clear.call(backend, model, field, indexes));
 }
 
 async function register(backend: Backend, model: string, fields: FieldSpec[], indexes: IndexSpec[]): Promise<void> {

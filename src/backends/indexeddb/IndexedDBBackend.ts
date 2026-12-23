@@ -102,7 +102,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
   /**
    * Unique indexes an upgrade failed to build (`model\0name\0signature`) — most often because the data
    * already holds duplicates. Demanding them again would re-run the same failing upgrade on every
-   * operation, on every model; so the failure is reported once and they are no longer required.
+   * operation, on every model; so the failure is reported once and they are no longer required, until one is
+   * registered again with the duplicates gone (`retryUnique`).
    */
   private readonly unbuildable = new Set<string>();
   private openingPromise: Promise<IDBDatabase> | null = null;
@@ -130,7 +131,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     return this.models.get(model);
   }
 
-  registerModel(model: string, indexes: IndexSpec[]): void {
+  registerModel(model: string, indexes: IndexSpec[]): void | Promise<void> {
     // Declaring an index again is asking for it back, after a migration dropped it.
     for (const index of indexes) this.droppedIndexes.delete(`${model}\0${index.name}`);
     const existing = this.models.get(model);
@@ -142,6 +143,14 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const byName = new Map(existing.map((index) => [index.name, index]));
     for (const index of indexes) byName.set(index.name, index);
     this.models.set(model, [...byName.values()]);
+    const failed = indexes.map((index) => builtIndex(model, index)).filter(({ key }) => this.unbuildable.has(key));
+    if (failed.length) return this.retryUnique(failed);
+  }
+
+  /** Have the unique indexes that failed to build built after all, those whose duplicates a migration has removed since. */
+  private async retryUnique(failed: BuiltIndex[]): Promise<void> {
+    const blamed = await this.duplicated(failed).catch(() => failed);
+    for (const index of failed) if (!blamed.includes(index)) this.unbuildable.delete(index.key);
   }
 
   async query(plan: QueryPlan, _ctx: Context): Promise<JsonObject[]> {
@@ -652,8 +661,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
         // A definition changed under the same name (`unique` switched on) counts as missing, so the
         // index is rebuilt rather than left enforcing the old definition.
-        const signature = indexSignature(indexKeyPath(index), nativeUnique(index));
-        if (this.unbuildable.has(`${model}\0${index.name}\0${signature}`)) continue;
+        const { signature, key } = builtIndex(model, index);
+        if (this.unbuildable.has(key)) continue;
         if (present?.get(index.name) !== signature) return false;
       }
     }
@@ -751,7 +760,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       const request =
         version === undefined ? this.factory.open(this.name) : this.factory.open(this.name, version);
 
-      const attempted: Array<{ key: string; model: string; name: string; keyPath: string | string[] }> = [];
+      const attempted: BuiltIndex[] = [];
       request.onupgradeneeded = () => {
         const db = request.result;
         const tx = request.transaction;
@@ -767,10 +776,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           }
           for (const index of indexes) {
             if (index.text || index.vector || index.ttlSeconds !== undefined) continue; // not expressible in IndexedDB
-            const keyPath = indexKeyPath(index);
-            const signature = indexSignature(keyPath, nativeUnique(index));
-            const key = `${model}\0${index.name}\0${signature}`;
-            if (this.unbuildable.has(key)) continue; // failed before: leave whatever is there alone
+            const built = builtIndex(model, index);
+            const { keyPath, signature } = built;
+            if (this.unbuildable.has(built.key)) continue; // failed before: leave whatever is there alone
             if (store.indexNames.contains(index.name)) {
               const existing = store.index(index.name);
               if (indexSignature(existing.keyPath, existing.unique) === signature) continue;
@@ -778,7 +786,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
             }
             store.createIndex(index.name, keyPath, { unique: nativeUnique(index) });
             // A new store is empty, so its unique indexes can't be what failed.
-            if (nativeUnique(index) && !created) attempted.push({ key, model, name: index.name, keyPath });
+            if (nativeUnique(index) && !created) attempted.push(built);
           }
         }
       };
@@ -1046,6 +1054,21 @@ function indexKeyPath(index: IndexSpec): string | string[] {
 function nativeUnique(index: IndexSpec): boolean {
   // A case-insensitive key is checked in JS (`checkUniqueInJs`): the native index holds raw values.
   return !!index.unique && uniqueScope(index) === undefined && !index.fields.some((field) => field.caseInsensitive);
+}
+
+/** A declared index as this database builds it. `key`: its name and definition, for `unbuildable`. */
+interface BuiltIndex {
+  model: string;
+  name: string;
+  keyPath: string | string[];
+  signature: string;
+  key: string;
+}
+
+function builtIndex(model: string, index: IndexSpec): BuiltIndex {
+  const keyPath = indexKeyPath(index);
+  const signature = indexSignature(keyPath, nativeUnique(index));
+  return { model, name: index.name, keyPath, signature, key: `${model}\0${index.name}\0${signature}` };
 }
 
 /** The multi-entry indexes over the word lists of `portable` text indexes, each named as its list. */
