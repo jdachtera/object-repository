@@ -229,12 +229,22 @@ function compileExists(property: string, shouldExist: boolean, d: SqlDialect, co
 function canFail(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(canFail);
   if (typeof node !== "object" || node === null) return false;
-  const { type, fn } = node as { type?: unknown; fn?: unknown };
-  if (type === "arith" || (type === "fn" && fn === "toInt")) return true;
-  return Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+  let known = failing.get(node);
+  if (known === undefined) {
+    const { type, fn } = node as { type?: unknown; fn?: unknown };
+    known =
+      type === "arith" ||
+      (type === "fn" && fn === "toInt") ||
+      Object.entries(node).some(([key, child]) => !holdsData(node, key) && canFail(child));
+    failing.set(node, known);
+  }
+  return known;
 }
 
 /**
+/** What `canFail` said of a node. It is asked at each level a condition is nested in, of all that is beneath. */
+const failing = new WeakMap<object, boolean>();
+
  * An `and` with conditions that can fail: they are tested only on the rows the others keep, as the reference
  * stops at the first condition that doesn't hold. A database is free to test them in any order, so a
  * computation beside an access policy's read filter would otherwise fail over a row the filter leaves out, and
@@ -276,30 +286,59 @@ function hasHugeLiteral(node: unknown): boolean {
  * A condition that can fail is left out with it: the database would compute it on rows the uncompilable one
  * leaves out, an access policy's read filter say, and its failure tell of them (see `guarded`).
  */
-export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
+export function supersetOf(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode | null {
   if (node.type === "and") {
-    const left = new Set(leftToMemory(node, d, columns));
+    const left = new Set(leftToMemory(node, d, columns, known));
     const kept = conjuncts(node).flatMap((part) => {
       if (!left.has(part)) return part;
-      return mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? []);
+      return mayFail(part, d) ? [] : (supersetOf(part, d, columns, known) ?? []);
     });
     return kept.length ? { type: "and", expressions: kept } : null;
   }
   // An `or()` of none says something too: that no record matches.
-  if (node.type !== "or" || !node.expressions.length) return compileWhere(node, d, columns) && node;
-  const parts = node.expressions.map((e) => supersetOf(e, d, columns));
+  if (node.type !== "or" || !node.expressions.length) return compiles(node, d, columns, known) ? node : null;
+  const parts = node.expressions.map((e) => supersetOf(e, d, columns, known));
   if (parts.some((part) => part === null)) return null;
   return { type: "or", expressions: parts as ExpressionNode[] };
 }
 
 /** The conditions of `node` that rows read by `supersetOf(node)` have yet to be held to. */
-export function leftToMemory(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode[] {
+export function leftToMemory(
+  node: ExpressionNode,
+  d: SqlDialect,
+  columns?: ReadonlyMap<string, string>,
+  known: Compiles = new Map()
+): ExpressionNode[] {
   const parts = conjuncts(node);
-  const whole = new Set(parts.filter((part) => compileWhere(part, d, columns)));
+  const whole = new Set(parts.filter((part) => compiles(part, d, columns, known)));
   return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
 }
 
 /** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
+/** By node, whether it compiles. */
+type Compiles = Map<ExpressionNode, boolean>;
+
+/**
+ * Whether `compileWhere` can compile `node`: an `and`, an `or` and a `not` where it can what they are made of. Asked at
+ * each level of a filter, so each node is compiled once: compiled anew at every level, one a thousand levels deep, 60 KB
+ * of a request, took a minute with no record in the table.
+ */
+function compiles(node: ExpressionNode, d: SqlDialect, columns: ReadonlyMap<string, string> | undefined, known: Compiles): boolean {
+  let answer = known.get(node);
+  if (answer === undefined) {
+    if (node.type === "and" || node.type === "or") answer = node.expressions.every((child) => compiles(child, d, columns, known));
+    else if (node.type === "not") answer = compiles(node.expression, d, columns, known);
+    else answer = compileWhere(node, d, columns) !== null;
+    known.set(node, answer);
+  }
+  return answer;
+}
+
 export const mayFail = (node: ExpressionNode, d: SqlDialect): boolean => d.name !== "sqlite" && canFail(node);
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
