@@ -181,7 +181,8 @@ describe("a new database whose models are defined before the migrations run", ()
       { name: "0004_drop", up: (m) => m.dropField(MODEL, "remark") }
     ]);
     expect(await stored(users.create({ uuid: "b", email: "y", n: 1 }))).toBe("stored");
-    expect((await start(backend, { email: text(), n: integer() }, [{ name: "words", fields: ["email"], text: true }])).reported).toEqual([]);
+    const words: IndexDecl = { name: "words", fields: ["email"], text: true };
+    expect((await start(backend, { email: text(), n: integer() }, [words])).reported).toEqual([]);
   });
 
   onEveryEngine(engines, "a migration that drops an index is through before the models are defined, too", async (backend) => {

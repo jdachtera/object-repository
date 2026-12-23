@@ -258,7 +258,8 @@ onEverySqlEngine("a copy from a field nothing declares any more keeps every digi
   expect(await (await defined(backend, "rty_copy", next)).docs.get("a")).toMatchObject(copied);
 });
 
-onEveryEngine(engines, "a pass over records leaves the 64-bit integers of a field that isn't declared any more as they are", async (backend) => {
+const undeclared = "a pass over records leaves the 64-bit integers of a field that isn't declared any more as they are";
+onEveryEngine(engines, undeclared, async (backend) => {
   const ids = [-(2n ** 63n), 9007199254740995n, 2n ** 63n - 1n];
   const old = await defined(backend, "rty_edge", { id: bigint(), note: text() });
   for (const [i, id] of ids.entries()) await old.docs.create({ uuid: `r${i}`, id, note: "n" });
@@ -285,12 +286,13 @@ onEveryEngine(engines, "a rollback that would narrow a type is refused, and chan
 });
 
 for (const defineFirst of [true, false]) {
-  const title = `a field added, copied into and retyped in one run holds the values' own text, the model defined ${defineFirst ? "before" : "after"} the migration`;
+  const order = defineFirst ? "before" : "after";
+  const title = `a field added, copied into and retyped in one run holds the values' own text, the model defined ${order} the migration`;
   onEveryEngine(engines, title, async (backend) => {
     const old = { n: integer(), ok: boolean(), at: date() };
     await (await defined(backend, "rty_added", old)).docs.create({ uuid: "a", n: 5, ok: true, at: new Date(1_700_000_000_000) });
     const next = { ...old, label: text({ index: true }), flag: text(), stamp: text() };
-    const { orm } = defineFirst ? await defined(backend, "rty_added", next) : { orm: new RepositoryManager({ backend: restarted(backend) }) };
+    const orm = defineFirst ? (await defined(backend, "rty_added", next)).orm : new RepositoryManager({ backend: restarted(backend) });
     const FIELDS = [["n", "label", "integer"], ["ok", "flag", "boolean"], ["at", "stamp", "date"]] as const;
     const up = (m: MigrationBuilder) => {
       for (const [from, to, type] of FIELDS) {
