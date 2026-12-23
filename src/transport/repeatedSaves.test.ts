@@ -87,6 +87,16 @@ onEveryEngine(engines, "many saves of one record in one persist come to what the
   return out;
 });
 
+it("many saves of one record stay behind an insert of it that comes in between", async () => {
+  const store = new InMemoryBackend();
+  const adapter = new BackendAdapter({ backend: store, models: null });
+  const often = Array.from({ length: 20 }, () => ({ model, record: note("a"), dirty: ["n"] }));
+  const insert = { model, record: note("a", { n: 100 }), insert: "ignore" };
+  const saves = [...often, insert, { model, record: note("a", { n: 3 }), dirty: ["n"] }];
+  expect((await adapter.handle({ method: "persist", params: { saves, removes: [] } } as never, ann)).ok).toBe(true);
+  expect(await store.query(everything, ann)).toEqual([note("a", { n: 3 })]);
+});
+
 describe("one request that asks for much", () => {
   /** Far from what it takes, and far from what it took. */
   const SOON = 6_000;

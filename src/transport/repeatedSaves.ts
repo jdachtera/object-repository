@@ -10,7 +10,8 @@ const MOST = 64;
 
 /** Saves of one record that are taken as one, the how-manieth of its saves that is, and what they make of its unique fields. */
 interface Saves {
-  saves: PersistedChange[];
+  /** (None, where an insert of the record has come since: what is saved after that stays behind it.) */
+  saves?: PersistedChange[];
   times: number;
   values: Map<string, JsonValue>;
 }
@@ -43,13 +44,14 @@ export function fewSavesEach(
   for (const change of saves) {
     const { model, record, insert } = change;
     const own = [change];
-    if (record.uuid && !insert) { // (else a new record, or none)
-      const key = `${model}\0${String(record.uuid)}`;
+    const key = `${model}\0${String(record.uuid)}`;
+    if (insert) delete last.get(key)?.saves;
+    else if (record.uuid) { // (else a new record)
       const named = change.dirty && new Set(change.dirty);
       const values = fieldsOf(model).filter((field) => !named || named.has(field)).map((field) => [field, record[field] ?? null] as const);
       const before = last.get(key);
       const moves = values.some(([field, value]) => !before?.values.has(field) || !sameValue(before.values.get(field)!, value));
-      if (before && before.times >= FEW && (before.saves === latest.get(model) || !moves)) {
+      if (before?.saves && before.times >= FEW && (before.saves === latest.get(model) || !moves)) {
         before.saves.push(change);
         for (const [field, value] of values) before.values.set(field, value);
         continue;
