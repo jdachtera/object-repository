@@ -202,16 +202,14 @@ export function objectIdIdentity(
 /**
  * The stored key `read` makes of what a document holds in a bigint() or decimal() field. A newer build may have
  * written the type a migration has yet to give the field: an amount is the key it has at its own scale then, and
- * text stays text, as in the in-memory store. Refusing them would stop every pass over the model's records.
+ * anything else stays what it is, as in the in-memory store: a client may have stored it there before the field was
+ * declared (`decodeStored`). Refusing them would stop every query and every pass over the model's records.
  */
 function heldKey(value: unknown, read: (value: unknown) => string | null): unknown {
   try {
     return read(value);
-  } catch (error) {
-    if (typeof value === "string") return value;
-    const key = (value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null;
-    if (key === null) throw error;
-    return key;
+  } catch {
+    return ((value as { _bsontype?: unknown })._bsontype === "Decimal128" ? ownDecimalKey(String(value)) : null) ?? value;
   }
 }
 
@@ -369,10 +367,13 @@ function decimalKeyExpr(stored: string, { precision, scale }: { precision: numbe
 
 function bigintKeyExpr(stored: string): MongoExpr {
   const digits = { $toString: { $add: [{ $toDecimal: stored }, { $toDecimal: "9223372036854775808" }] } };
+  const key = { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] };
+  // A number that is none of the field's (`heldKey`): a fraction, or one out of the range.
+  const isWhole = { $and: [{ $gte: [stored, -(2 ** 63)] }, { $lt: [stored, 2 ** 63] }, { $eq: [{ $trunc: [stored, 0] }, stored] }] };
   return {
     $cond: [
       { $in: [{ $type: stored }, ["int", "long", "double", "decimal"]] },
-      { $let: { vars: { d: digits }, in: { $concat: ["\u0000", { $substrCP: ["00000000000000000000", 0, { $subtract: [20, { $strLenCP: "$$d" }] }] }, "$$d"] } } },
+      { $cond: [isWhole, { $let: { vars: { d: digits }, in: key } }, null] },
       null
     ]
   };

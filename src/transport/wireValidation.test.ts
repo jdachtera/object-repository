@@ -76,6 +76,10 @@ describe("BackendAdapter options form: writes are validated against the server's
     ["the sync layer's bookkeeping", { uuid: "p1", title: "x", _version: "9" }],
     ["a field named after an Object.prototype method", { uuid: "p1", title: "x", hasOwnProperty: 1 }],
     ["a constructor field", { uuid: "p1", title: "x", constructor: "x" }],
+    // (JSON's own reader makes infinity of `1e999`, which nothing can write again)
+    ["a number past what a double holds", { uuid: "p1", title: "x", views: JSON.parse("1e999") }],
+    ["one in an embedded() field", { uuid: "p1", title: "x", meta: JSON.parse('{"list":[1,{"n":-1e999}]}') }],
+    ["one in a field nobody declared", { uuid: "p1", title: "x", rank: JSON.parse("1e999") }],
     ["a uuid that isn't a string", { uuid: ["p1"], title: "x" }],
     ["a record that isn't an object", ["p1"]]
   ])("refuses %s with VALIDATION_FAILED and writes nothing", async (_label, record) => {

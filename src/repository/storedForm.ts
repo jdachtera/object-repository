@@ -26,6 +26,51 @@ const STORED_JSON_TYPE: ReadonlyMap<string, StoredJsonType> = new Map([
   ["boolean", "boolean"]
 ]);
 
+type Scalar = Extract<AnyProperty, { kind: "scalar" }>;
+
+/** Whether a field's values are stored in a form of the library's own, which `read` refuses anything else as. */
+const hasOwnForm = ({ type, dimensions }: Scalar): boolean =>
+  type === "bigint" || type === "json" || type === "date" || dimensions !== undefined || decimalSpec(type) !== null;
+
+function read(property: Scalar, stored: JsonValue): unknown {
+  const value: unknown = property.decode(stored as never);
+  if (value instanceof Date && Number.isNaN(value.getTime())) throw new TypeError("Not a stored date");
+  return value;
+}
+
+/** The fields `decodeStored` has told of. */
+const told = new Set<string>();
+
+/**
+ * What an instance holds for a stored value of the field `path` (its model's name and its own): nothing, as for a field that
+ * isn't there, where it is no value of the field. A client can have stored anything under a name before its model declared it,
+ * and read as an error, that one record would fail every query that comes to it. The store keeps it (`isForeign`).
+ */
+export function decodeStored(property: Scalar, stored: JsonValue, path: string): unknown {
+  try {
+    return read(property, stored);
+  } catch (error) {
+    if (!hasOwnForm(property)) throw error; // the application's own codec
+    if (!told.has(path)) {
+      told.add(path);
+      const value = JSON.stringify(stored).slice(0, 60);
+      console.warn(`[object-repository] "${path}" is stored as something its ${property.type} field can't hold (${value}): it reads as absent, and is kept until the field is set.`);
+    }
+    return undefined;
+  }
+}
+
+/** Whether `stored` is no value of the field (`decodeStored`). */
+export function isForeign(property: Scalar, stored: JsonValue): boolean {
+  if (!hasOwnForm(property)) return false;
+  try {
+    read(property, stored);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * The JSON type every stored value of the top-level field `path` has: the uuid, or a declared scalar of
  * a built-in type. `undefined` where it isn't fixed — an `array()`/`embedded()`/custom `scalar()`
@@ -283,7 +328,7 @@ export function foldNulComparand(node: NulFoldable, properties: PropertyMap): Ex
 }
 
 /** The JS type a value expression yields on the reference, where it is fixed. */
-function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
+export function keyType(node: ValueNode, properties: PropertyMap): StoredJsonType | undefined {
   const common = (nodes: readonly ValueNode[]): StoredJsonType | undefined => {
     const types = new Set(nodes.filter((n) => !(n.type === "lit" && n.value === null)).map((n) => keyType(n, properties)));
     return types.size === 1 ? [...types][0] : undefined;
@@ -354,7 +399,7 @@ export function decodeGroupKey(node: ValueNode, raw: JsonValue | undefined, prop
   if (raw === null || raw === undefined) return null;
   if (node.type === "field") {
     const property = properties[node.path] as AnyProperty | undefined;
-    if (property?.kind === "scalar") return property.decode(asStored(storedJsonType(properties, node.path), raw));
+    if (property?.kind === "scalar") return decodeStored(property, asStored(storedJsonType(properties, node.path), raw), node.path) ?? null;
     if (property?.kind === "relationToOne") return relatedUuid(raw);
     if (property?.kind === "relationToMany") return Array.isArray(raw) ? raw.map(relatedUuid) : raw;
   }

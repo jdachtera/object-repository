@@ -9,7 +9,7 @@ import { nearestRows, type NearestOptions } from "./nearest.ts";
 import { wordSearchRows, type WordSearch } from "./wordSearch.ts";
 import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec, type PatchSpecFor, type ValueKind } from "./patch.ts";
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
-import { checkTimezones, computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
+import { checkTimezones, computedNumber, decodeGroupKey, decodeStored, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, isForeign, keyedComparand, keyType, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
 import { TextKeys } from "../expressions/textKeys.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
@@ -387,13 +387,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const before = this.storedValue(was, name) ?? empty;
       const after = this.storedValue(now, name) ?? empty;
       if (this.sameStored(name, after, before)) continue; // not changed by that write
-      let current: JsonValue;
-      try {
-        current = this.currentStoredValue(instance, name, property) ?? empty;
-      } catch {
-        continue; // not encodable: an edit in progress — leave it
-      }
-      if (!this.sameStored(name, current, before)) continue; // edited here: the local edit wins
+      if (this.editedSince(instance, was, name, property)) continue; // edited here: the local edit wins
       try {
         if (property.kind !== "scalar") {
           const related = this.relationOf(name, property, after);
@@ -402,7 +396,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
             continue;
           }
           this.relate(instance, name, related);
-        } else if (after !== null) instance[name] = property.decode(after);
+        } else if (after !== null) this.take(instance, name, property, after);
         else if (property.nullable) instance[name] = null; // a nullable field reads null as null
         else delete instance[name];
         changed = true;
@@ -455,11 +449,22 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** Whether `instance` holds something other than the stored record `was` in field `name`: an unsaved edit. */
   private editedSince(instance: Record_, was: JsonObject, name: string, property: AnyProperty): boolean {
+    const empty: JsonValue = property.kind === "relationToMany" ? [] : null; // an absent list of references is an empty one
+    const stored = this.storedValue(was, name) ?? empty;
+    if (property.kind === "scalar" && stored !== null && (instance[name] ?? null) === null && isForeign(property, stored)) return false;
     try {
-      return !this.sameStored(name, this.currentStoredValue(instance, name, property), this.storedValue(was, name));
+      return !this.sameStored(name, this.currentStoredValue(instance, name, property) ?? empty, stored);
     } catch {
       return true; // not encodable: an edit in progress
     }
+  }
+
+  /** Have `instance` hold what is stored of a scalar field (`decodeStored`). */
+  private take(instance: Record_, name: string, property: Extract<AnyProperty, { kind: "scalar" }>, stored: JsonValue): void {
+    const value = decodeStored(property, stored, `${this.modelName}.${name}`);
+    if (value !== undefined) instance[name] = value;
+    else if (property.nullable) instance[name] = null;
+    else delete instance[name];
   }
 
   /** A field of an instance in its stored form, for comparing against stored records. Null for absent. */
@@ -1162,7 +1167,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     for (const [name, property] of Object.entries(this.properties) as Array<[string, AnyProperty]>) {
       if (property.kind !== "scalar") continue;
       const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
-      if (value !== undefined) out[name] = property.decode(value);
+      if (value !== undefined) this.take(out, name, property, value);
     }
     return out as Snapshot<P>;
   }
@@ -2903,12 +2908,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (was && sameValue(value ?? null, this.storedValue(was, name) ?? null)) continue;
         // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
         // stores null as absent.)
-        if (before && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, before, name, property)) {
+        if (was && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, was, name, property)) {
           delete instance[name];
           continue;
         }
         if (was && this.editedSince(instance, was, name, property)) continue;
-        if (value !== undefined) instance[name] = property.decode(value);
+        if (value !== undefined) this.take(instance, name, property, value);
       } else if (property.kind === "computed") {
         continue; // derived below, after all scalars are decoded
       } else if (!(name in instance)) {
@@ -2938,7 +2943,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const property = this.properties[name] as AnyProperty;
       if (property.kind === "scalar") {
         const value = this.storedValue(row, name) ?? (property.nullable ? null : undefined);
-        if (value !== undefined) instance[name] = property.decode(value);
+        if (value !== undefined) this.take(instance, name, property, value);
       }
     }
     return instance;
@@ -3039,7 +3044,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (!sameValue(current[name], was[name]) || sameValue(now[name], was[name])) continue; // edited, or unchanged
         const stored = now[name];
         if (stored === undefined || stored === null) delete record[name];
-        else record[name] = property.decode(stored);
+        else this.take(record, name, property, stored);
       }
     }
   }
@@ -3264,7 +3269,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       } else if (property.kind === "scalar") {
         if (property.mirrors && !this.mirrors.has(property.mirrors)) continue; // retired: its window closed
         const value = instance[name];
-        if (value !== undefined) json[name] = property.encode(value);
+        const stored = value === undefined || value === null ? baseline && this.storedValue(baseline, name) : null;
+        // (What isn't shown for it can't be edited: kept, as a field the model doesn't declare is.)
+        if (stored !== undefined && stored !== null && isForeign(property, stored)) json[name] = stored;
+        else if (value !== undefined) json[name] = property.encode(value);
       } else json[name] = this.storedRelation(instance, name, property);
     }
     // Write through to the legacy half of an open compatibility window. It stays authoritative for as

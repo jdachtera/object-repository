@@ -142,9 +142,13 @@ Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (se
 
 With `models`, the adapter checks every record a client persists against the server's definitions
 (types, `required`, defaults, relation shapes; no computed fields, no store internals) and refuses the
-rest with `VALIDATION_FAILED`. A field the model doesn't declare is kept, but for U+0000 in it, and no value
+rest with `VALIDATION_FAILED`. A patch is checked by the fields it writes, whatever else the record holds.
+A field the model doesn't declare is kept, but for U+0000 and a number that isn't finite (`1e999`) in it, and no value
 may be nested deeper than 500 levels: a store that can't read one record fails every query that comes to
-it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
+it. So by the time a release declares a field, a client can have stored anything under its name. What the field
+can't hold reads as if it weren't there, with one warning on the console, and stays stored until somebody writes the
+field. What it can hold reads as the field's value: when you declare one that grants something (a role, a limit), write
+it for the records that are there (`users.patchWhere(all(), { role: "member" })`) before you go by it. Keep the server's definitions the source of truth: a client build can be old, modified or hostile.
 `expose` keeps internal models off the wire, in requests, the change feed and what a client is told of your
 migrations. With `models: null` (a backend that validates on its own), it is the only thing that says which models
 there are, so set it: without, a client may name any table, and one that SQLite or MySQL reads under another spelling,

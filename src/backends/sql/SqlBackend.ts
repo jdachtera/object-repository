@@ -65,6 +65,7 @@ import { PatchContentionError } from "../../repository/returning.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   castTruncate,
+  columnTakes,
   encodeValue,
   jsonText,
   fieldTypeOfColumn,
@@ -345,6 +346,12 @@ export class SqlBackend
   private readonly engineColumns = new Map<string, ReadonlyMap<string, EngineColumn>>();
   /** The physical names of vector indexes seen in the catalog as they are declared (`vectorIndexState`). */
   private readonly vectorIndexes = new Set<string>();
+  /** By model, the declared fields that a record read here holds in the overflow too, from before they were declared. */
+  private overflown = new Map<string, Set<string>>();
+  /** Whether this is the backend of one transaction (`forTransaction`). */
+  private isScoped = false;
+  /** The physical names of the declared indexes a stored value is too long for (`buildIndex`). */
+  private unbuilt = new Set<string>();
   /** What provisioning found for the operator about a model's indexes and vector columns (`ProvisionWarning`). */
   private readonly notices = new Map<string, string[]>();
   /** On a transaction's scoped backend: its events, held for the outer backend's listeners until commit. */
@@ -2478,7 +2485,8 @@ export class SqlBackend
       const type = types.get(name);
       if (!type || !ARITHMETIC_COLUMNS.has(type)) return null;
       const column = this.dialect.column(name);
-      if (op.kind === "set") assignments.push({ sql: `${column} = ?`, params: [encodeValue(type, op.value, this.dialect)] });
+      if (op.kind === "set" && columnTakes(type, op.value))
+        assignments.push({ sql: `${column} = ?`, params: [encodeValue(type, op.value, this.dialect)] });
       else if (op.kind === "unset") assignments.push({ sql: `${column} = NULL`, params: [] });
       else if ((op.kind === "inc" || op.kind === "mul") && typeof op.by === "number" && (type === "integer" || type === "float")) {
         assignments.push({ sql: `${column} = COALESCE(${column}, 0) ${op.kind === "inc" ? "+" : "*"} ?`, params: [op.by] });
@@ -2949,6 +2957,9 @@ export class SqlBackend
     this.vectorColumns.forEach((columns, model) => scoped.vectorColumns.set(model, columns));
     this.otherColumns.forEach((columns, model) => scoped.otherColumns.set(model, columns));
     this.vectorIndexes.forEach((name) => scoped.vectorIndexes.add(name));
+    scoped.unbuilt = this.unbuilt;
+    scoped.overflown = this.overflown;
+    scoped.isScoped = true;
     scoped.nativePartial = this.nativePartial; // asked of the pool, not inside the transaction
     this.schemas.forEach((fields, model) => scoped.schemas.set(model, fields));
     this.indexes.forEach((specs, model) => scoped.indexes.set(model, specs));
@@ -3001,13 +3012,20 @@ export class SqlBackend
     model: string,
     changes: PersistedChange[]
   ): { updateColumns: string[] | undefined; items: PersistedChange[] }[] {
-    const scalarNames = new Set(this.fields(model).map((f) => f.name));
+    const types = new Map(this.fields(model).map((f) => [f.name, f.type]));
+    const columnsOf = (name: string, value: JsonValue | undefined): string[] => {
+      const type = types.get(name);
+      if (type === undefined) return [OVERFLOW_COLUMN];
+      // As `encodeRow` has it. A field that is cleared goes from there too, or what it held before it had a column were back.
+      const isElsewhere = (value === null || value === undefined) && this.overflown.get(model)?.has(name);
+      return columnTakes(type, value) && !isElsewhere ? [name] : [name, OVERFLOW_COLUMN];
+    };
     // Runs of consecutive changes, not one bucket per column set: the batch is written in the order it
     // was queued, which a unique index sees — a save may take a value an earlier one gave up.
     const runs: { signature: string; updateColumns: string[] | undefined; items: PersistedChange[] }[] = [];
     for (const change of changes) {
       const columns = change.dirty
-        ? [...new Set(change.dirty.map((f) => (scalarNames.has(f) ? f : OVERFLOW_COLUMN)))].sort()
+        ? [...new Set(change.dirty.flatMap((name) => columnsOf(name, change.record[name])))].sort()
         : undefined;
       const signature = columns ? columns.join(",") : "*";
       const last = runs[runs.length - 1];
@@ -3526,13 +3544,21 @@ export class SqlBackend
     }
   }
 
-  /** Decompose a record into column values (scalars typed, everything else JSON in `_extra`). */
+  /**
+   * Decompose a record into column values: scalars typed, everything else JSON in `_extra`, a declared field's value that is
+   * none of its column's among it (`columnTakes`).
+   */
   private encodeRow(model: string, record: JsonObject): unknown[] {
     const fields = this.fields(model);
     const known = new Set(["uuid", ...fields.map((f) => f.name)]);
     const values: unknown[] = [String(record.uuid)];
-    for (const f of fields) values.push(encodeValue(f.type, record[f.name] as JsonValue | undefined, this.dialect));
     const extra: JsonObject = {};
+    for (const f of fields) {
+      const value = record[f.name] as JsonValue | undefined;
+      const isTaken = columnTakes(f.type, value);
+      values.push(isTaken ? encodeValue(f.type, value, this.dialect) : null);
+      if (!isTaken) extra[f.name] = value!;
+    }
     for (const [key, value] of Object.entries(record)) if (!known.has(key)) extra[key] = value;
     values.push(Object.keys(extra).length ? jsonText(extra, this.dialect) : null);
     return values;
@@ -3571,7 +3597,10 @@ export class SqlBackend
       // A field written before it was declared stays in the overflow when its column is added, and a
       // save writes only the columns it changed: where the column holds a value, it is the current one.
       const overflow = typeof extra === "string" ? (JSON.parse(extra) as JsonObject) : (extra as JsonObject);
-      for (const [key, value] of Object.entries(overflow)) if (!(key in out)) out[key] = value;
+      for (const [key, value] of Object.entries(overflow)) {
+        if (!(key in out)) out[key] = value;
+        if (this.fields(model).some((field) => field.name === key)) this.overflown.set(model, (this.overflown.get(model) ?? new Set()).add(key));
+      }
     }
     return out;
   }
