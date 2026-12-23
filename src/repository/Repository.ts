@@ -35,9 +35,12 @@ import type { ExpressionNode } from "../core/QueryPlan.ts";
 import { inList, contains, or, not, isNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { getPath } from "../expressions/path.ts";
+import { columnTakes } from "../core/columnTakes.ts";
+import { vectorType } from "../core/vector.ts";
+import { orderKind, type OrderKind } from "../expressions/order.ts";
 import { QueryCache } from "./QueryCache.ts";
 import { QueryCollection, warnIfUnbounded, type GroupedRow, type Queryable, type ReadOptions } from "./QueryCollection.ts";
-import { storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
+import { authoritative, storedPath, substitutePlan, substituteAggregate, substituteWindow, substituteNode, substituteValue, type Mirrors } from "./mirror.ts";
 import type { WindowState } from "./windowState.ts";
 import type { FieldHiding } from "../backends/decorators/passOn.ts";
 import type { MigrationOp } from "../migrations/types.ts";
@@ -2211,6 +2214,29 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   foldSortValue(value: ValueNode): ValueNode {
     return foldSortValue(value, this.properties);
+  }
+
+  readForm(instance: InferModel<P>): Readonly<JsonObject> | undefined {
+    const baseline = this.cache.getBaseline((instance as Record_).uuid as Uuid);
+    return baseline && authoritative(baseline, this.mirrors);
+  }
+
+  keyKind(key: SortKey): OrderKind | undefined {
+    return keyType(key.expr ?? { type: "field", path: key.property }, this.properties);
+  }
+
+  declares(property: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.properties, property);
+  }
+
+  isCursorValue(key: SortKey, value: JsonValue): boolean {
+    const kind = orderKind(value);
+    if (kind !== (this.keyKind(key) ?? kind) || kind === "composite" || value === Infinity || value === -Infinity) return false;
+    const property = key.expr ? undefined : (this.properties[key.property] as AnyProperty | undefined);
+    if (property?.kind !== "scalar") return true;
+    // (What its column doesn't take, an SQL store sorts as null.)
+    const type = property.dimensions === undefined ? property.type : vectorType(property.dimensions);
+    return !isForeign(property, value) && columnTakes(type, value);
   }
 
   /** Encode a field's runtime value to its stored, comparable form (uuid/unknown pass through). */

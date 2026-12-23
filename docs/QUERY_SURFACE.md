@@ -18,8 +18,10 @@ for application-level gaps.
   `groupBy`, which pushes down to SQL `GROUP BY`), plus `$sort`/`$skip`/`$limit`/`$count` stages:
   pushed onto the query before a `$group`, applied in memory after one.
 - **Sorting:** by fields or computed values (`sort(lower(field("name")))`), with nulls placed first or last.
-  SQL orders by a value that is text or a number on every row; Mongo through an aggregation.
-- **Pagination:** keyset/cursor (`page()`, over nullable and computed keys too), skip/limit.
+  SQL orders by a value that is text or a number on every row; Mongo through an aggregation. Where a field can hold
+  values of several kinds (one the model doesn't declare, a path into an `embedded()` one), numbers come first, then
+  texts, then arrays and objects, which have no order among themselves, then booleans.
+- **Pagination:** keyset/cursor (`page()`, over nullable and computed keys too, and values of several kinds), skip/limit.
 - **Schema:** unique / compound / TTL / partial / text indexes, including indexes over dotted paths into
   `embedded()` (a `jsonb` expression index on Postgres, a functional key part on MySQL, a
   `json_extract` index on SQLite), with unique ones enforced on every engine; and case-insensitive unique
@@ -138,9 +140,9 @@ dotted patch key: `patch(id, { "paymentMethod.details.status": set("void") })` w
 ### 4. Array-index and array-of-subdocs paths
 `'items.0'` and `'items.sku'` don't resolve. Through a declared `array()` field such a path is refused,
 in a filter or a sort, with an error pointing to `any("items", …)`. Through an `embedded()` value it is
-not refused: a filter finds no such field, on any engine. **A sort still looks into the array on Mongo**,
-`doc.items.sku` in every element and `doc.xs.0` as the first, and so do `isNull`, `isNotNull` and `exists(path, false)`
-on a path that a declared index names. Use `any("doc.items", eq("sku", …))` for "some element".
+not refused: a filter and a sort find no such field, on any engine. **On a path that a declared index names, Mongo
+still looks into the array**, `doc.items.sku` in every element and `doc.xs.0` as the first, in a sort and in `isNull`,
+`isNotNull` and `exists(path, false)`. Use `any("doc.items", eq("sku", …))` for "some element".
 
 ### 5. Update operators the facade rejects
 Positional `$` updates and dot-path `$set` into nested documents.

@@ -53,7 +53,7 @@ describe("long texts that begin alike", () => {
     const windows = within(3_000, () => computeWindow(numbered, records));
     expect(windows.every((record) => record.r === 1)).toBe(true);
     const sorted = within(3_000, () => [...records].reverse().sort(
-      orderComparator([{ property: "", descending: false, expr: long }], (a, b) => compareText(a as string, b as string))
+      orderComparator([{ property: "", descending: false, expr: long }])
     ));
     expect(sorted).toEqual(records);
   });

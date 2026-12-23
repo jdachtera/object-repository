@@ -62,10 +62,10 @@ import { batches, lengthOf } from "../util/batches.ts";
 import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
+import { columnTakes } from "../../core/columnTakes.ts";
 import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   castTruncate,
-  columnTakes,
   encodeValue,
   jsonText,
   fieldTypeOfColumn,

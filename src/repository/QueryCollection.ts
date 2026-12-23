@@ -1,13 +1,13 @@
 import type { QueryPlan, AggregatePlan, WindowPlan, WindowFn, WindowFnKind, ExpressionNode, ValueNode } from "../core/QueryPlan.ts";
 import type { JsonObject, JsonValue, Paging, SortKey, Uuid } from "../core/types.ts";
 import type { Expression } from "../expressions/Expression.ts";
-import { all, and, or, not, eq, gt, lt, isNull, inList, type Comparand } from "../expressions/builders.ts";
+import { all, and, or, not, eq, gt, gte, lt, lte, isNull, inList, type Comparand } from "../expressions/builders.ts";
 import type { IndexSpec, TextSearchOptions } from "../core/Backend.ts";
 import { holdWords, parseTextQuery, scoreRecords, textSearch, typedTextQuery, type TextFields } from "../expressions/textSearch.ts";
 import type { WordSearch } from "./wordSearch.ts";
 import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
-import { nullsFirst } from "../expressions/order.ts";
+import { nullsFirst, orderKind, ORDER_KINDS, sortKeyReader, type OrderKind } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
 import { TextKeys, TextMap } from "../expressions/textKeys.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
@@ -106,8 +106,19 @@ export interface Queryable<T> {
   readonly indexes?: readonly IndexSpec[];
   /** A sort key's value as every engine and the reference compute it alike. */
   foldSortValue?(value: ValueNode): ValueNode;
-  /** Encode a scalar property's runtime value to its stored (comparable) form — for keyset cursors. */
+  /** Encode a scalar property's runtime value to its stored (comparable) form. */
   encodeKey(property: string, value: unknown): JsonValue;
+  /**
+   * The record of an instance that has just been read, as it is stored: for keyset cursors. The instance can show less (a
+   * relation whose record is gone, a field the model doesn't declare), or an edit.
+   */
+  readForm?(instance: T): Readonly<JsonObject> | undefined;
+  /** The one kind of value a sort key has in every record, where there is one. */
+  keyKind?(key: SortKey): OrderKind | undefined;
+  /** Whether the model has a field of that name. */
+  declares?(property: string): boolean;
+  /** Whether a cursor can go on from a value of a sort key: not from an array or object, nor from one its field doesn't take. */
+  isCursorValue?(key: SortKey, value: JsonValue): boolean;
   /**
    * Register a listener fired after a committed change to this model. `options.where` scopes it: the
    * listener fires only when the changed record matches that filter before or after the write (omit to
@@ -242,11 +253,14 @@ export class QueryCollection<T> {
       .map((k) => `${k.expr ? JSON.stringify(k.expr) : k.property}:${k.descending ? "desc" : "asc"}${k.nulls ? `:nulls-${k.nulls}` : ""}`)
       .join(",");
 
+    // After the record whose keys are `v` (the first there is, without), and `s` more that no cursor can name.
+    const cursor = options.after ? (JSON.parse(options.after) as { o: string; v: JsonValue[] | null; s?: number }) : null;
+    const start = cursor?.s ?? 0;
     let where = this.expression;
-    if (options.after) {
-      const cursor = JSON.parse(options.after) as { o: string; v: JsonValue[] };
-      if (cursor.o !== signature) throw new Error("page(): cursor does not match this query's ordering");
-      const seek = keysetAfter(keys, cursor.v);
+    if (cursor && (cursor.o !== signature || !Number.isSafeInteger(start) || start < 0)) throw new Error("page(): cursor does not match this query's ordering");
+    if (cursor?.v) {
+      const kinds = keys.map((key) => (key.property === "uuid" && !key.expr ? "string" : this.source.keyKind?.(key)));
+      const seek = keysetAfter(keys, cursor.v, kinds, (property) => property === "uuid" || (this.source.declares?.(property) ?? true));
       where = where.serialize().type === "all" ? seek : and(where, seek);
     }
 
@@ -255,16 +269,18 @@ export class QueryCollection<T> {
       model: this.source.modelName,
       where: where.serialize(),
       order: keys,
-      paging: { start: 0, end: limit + 1 }
+      paging: { start, end: start + limit + 1 }
     }, this.opts());
     const hasMore = fetched.length > limit;
     const items = hasMore ? fetched.slice(0, limit) : fetched;
     const last = items[items.length - 1];
-    const nextCursor =
-      hasMore && last !== undefined
-        ? JSON.stringify({ o: signature, v: keys.map((k) => this.keyValue(last, k)) })
-        : null;
-    return { items, nextCursor, hasMore };
+    if (!hasMore || last === undefined) return { items, nextCursor: null, hasMore };
+    const values = keys.map((key) => this.keyValue(last, key));
+    // One record can hold anything under a name that its model didn't declare when it was stored. Where a store sorts that, no
+    // filter could tell, and everybody's pages would go round, or end there: they go on by counting instead.
+    const isNamed = keys.every((key, i) => values[i] === null || (this.source.isCursorValue?.(key, values[i]!) ?? true));
+    const next = isNamed ? { o: signature, v: values } : { o: signature, v: cursor?.v ?? null, s: start + items.length };
+    return { items, nextCursor: JSON.stringify(next), hasMore };
   }
 
   /**
@@ -272,6 +288,8 @@ export class QueryCollection<T> {
    * computed key's evaluated over the stored values of the fields it reads. `null` for no value.
    */
   private keyValue(row: T, key: SortKey): JsonValue {
+    const read = this.source.readForm?.(row);
+    if (read) return sortKeyReader(key)(read) ?? null;
     const fields = row as Record<string, unknown>;
     const stored = (property: string): JsonValue => {
       const value = fields[property];
@@ -289,6 +307,8 @@ export class QueryCollection<T> {
 
   /** The fields `heads` of `row` as the store holds them, without those that have no value. */
   private storedPart(row: T, heads: ReadonlySet<string>): JsonObject {
+    const read = this.source.readForm?.(row);
+    if (read) return Object.fromEntries(Object.entries(read).filter(([name]) => heads.has(name)));
     const part: JsonObject = {};
     for (const head of heads) {
       const value = (row as Record<string, unknown>)[head];
@@ -755,6 +775,27 @@ const isRecordLike = (value: unknown): boolean => typeof (value as { uuid?: unkn
 /** The fields that these values read. */
 const storedHeads = (nodes: readonly ValueNode[]): Set<string> => new Set(nodes.flatMap(valueNodePaths).map((path) => path.split(".")[0]!));
 
+/** The kinds of values that come after `kind` in a sort (`compareForOrder`). */
+function afterKind(kind: OrderKind, descending: boolean): readonly OrderKind[] {
+  const at = ORDER_KINDS.indexOf(kind);
+  return descending ? ORDER_KINDS.slice(0, at) : ORDER_KINDS.slice(at + 1);
+}
+
+/** Whether a sort key's value is of a kind; `isNullKey`: whether it has none. */
+function isOfKind(subject: string | ValueExpr, isNullKey: Expression, kind: OrderKind): Expression {
+  const of = subject as string;
+  switch (kind) {
+    case "number":
+      return or(lt(of, 0), gte(of, 0));
+    case "string":
+      return gte(of, "");
+    case "boolean":
+      return or(lt(of, true), gte(of, true));
+    default:
+      return not(or(isNullKey, ...ORDER_KINDS.filter((other) => other !== kind).map((other) => isOfKind(subject, isNullKey, other))));
+  }
+}
+
 /**
  * The strict "row is after the cursor" predicate for a lexicographic keyset order — expands
  * `(k1, k2, …) > (v1, v2, …)` to `k1 ▷ v1 OR (k1 = v1 AND (k2 ▷ v2 OR …))`, where `▷` is `>` for an
@@ -762,15 +803,25 @@ const storedHeads = (nodes: readonly ValueNode[]): Set<string> => new Set(nodes.
  *
  * A key's nulls sit together at one end (`nullsFirst`). After a null bound come the key's non-null values
  * when nulls are first, and nothing when they are last; after a value come the further values, and the
- * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out.
+ * nulls too when they are last. A comparison never matches a null, so `▷` alone leaves them out. Nor does it match a
+ * value of another kind: a key that isn't of one kind (`kinds`) in every record names those that follow, or a single
+ * record with a text among the numbers would end everybody's list.
  */
-function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Expression {
+function keysetAfter(
+  keys: readonly SortKey[],
+  bounds: readonly JsonValue[],
+  kinds: ReadonlyArray<OrderKind | undefined>,
+  isDeclared: (property: string) => boolean
+): Expression {
   const build = (i: number): Expression => {
     const key = keys[i]!;
     const bound = bounds[i] ?? null;
-    const subject = key.expr ? parseValue(key.expr) : key.property;
-    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null.
-    const isNullKey = key.expr ? eq(subject as string, null) : isNull(key.property);
+    const path = key.expr?.type === "field" ? key.expr.path : key.expr ? undefined : key.property;
+    const subject = path ?? parseValue(key.expr!);
+    // "No value": `isNull` on a field (null or absent, whatever its type); a computed value compared with null, and so one
+    // the model doesn't declare, where `isNull` looks into an array on Mongo.
+    const isAsked = path !== undefined && (isDeclared(path) || path.includes("."));
+    const isNullKey = isAsked ? isNull(path) : eq((path === undefined ? subject : field(path)) as string, null);
     const first = nullsFirst(key);
     let strict: Expression;
     let tie: Expression;
@@ -778,9 +829,13 @@ function keysetAfter(keys: readonly SortKey[], bounds: readonly JsonValue[]): Ex
       strict = first ? not(isNullKey) : or(); // `or()` matches nothing
       tie = isNullKey;
     } else {
-      const beyond = key.descending ? lt(subject as string, bound) : gt(subject as string, bound);
-      strict = first ? beyond : or(beyond, isNullKey);
-      tie = eq(subject as string, bound);
+      const further: Expression[] = [key.descending ? lt(subject as string, bound) : gt(subject as string, bound)];
+      // A comparison holds between two values of one kind. Where the records may have others, those that come after it follow.
+      if (!kinds[i]) further.push(...afterKind(orderKind(bound), key.descending).map((other) => isOfKind(subject, isNullKey, other)));
+      if (!first) further.push(isNullKey);
+      strict = or(...further);
+      // (Of a field that can hold a list, `eq` would ask for an element.)
+      tie = kinds[i] ? eq(subject as string, bound) : and(gte(subject as string, bound), lte(subject as string, bound));
     }
     if (i === keys.length - 1) return strict;
     return or(strict, and(tie, build(i + 1)));

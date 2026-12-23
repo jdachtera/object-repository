@@ -8,9 +8,9 @@
  * table / index / upsert / paging DDL.
  */
 import { fnv1a } from "../../core/hash.ts";
-import { parseVector, vectorDimensions, type VectorMetric } from "../../core/vector.ts";
-import { bigintKeyOf, bigintOfKey, isBigintKey } from "../../core/bigint.ts";
-import { decimalKeyOf, decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
+import { vectorDimensions, type VectorMetric } from "../../core/vector.ts";
+import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
+import { decimalKeyText, decimalSpec, isDecimalKey } from "../../core/decimal.ts";
 import type { FieldSpec } from "../../core/Backend.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
@@ -790,32 +790,6 @@ export function jsonText(value: JsonValue, { name }: Pick<SqlDialect, "name">): 
   // `JSON.stringify` writes a whole pair as it is, and half of one as its escape. (`\\` first: an escaped backslash.)
   return text.includes("\\ud") ? text.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) => (escape === "\\\\" ? escape : "\ufffd")) : text;
 }
-
-/**
- * Whether the column of a field of `type` can take `value`. A record can hold any value under a name its model declares:
- * a client stored it there before the model did, and the server kept it as one of a field it didn't know. The database
- * would refuse it, with the whole statement and every other record in it, or make another value of it.
- */
-export function columnTakes(type: string, value: JsonValue | undefined): boolean {
-  if (value === null || value === undefined) return true;
-  const decimal = decimalSpec(type);
-  if (typeof value === "object") return !decimal && vectorDimensions(type) === null && !PLAIN_COLUMNS.has(type);
-  try {
-    if (decimal) return decimalKeyOf(value, decimal.precision, decimal.scale) !== null;
-    if (type === "bigint") return bigintKeyOf(value) !== null;
-  } catch {
-    return false;
-  }
-  const dimensions = vectorDimensions(type);
-  if (dimensions !== null) return parseVector(value)?.length === dimensions;
-  if (type !== "integer" && type !== "date" && type !== "float") return true;
-  if (typeof value === "boolean") return false; // (Postgres has no number of one)
-  const number = typeof value === "string" && value.trim() === "" ? NaN : Number(value);
-  return type === "float" ? !Number.isNaN(number) : Number.isInteger(number) && Math.abs(number) < 2 ** 63;
-}
-
-/** The types whose columns hold the value itself, never the JSON of one. */
-const PLAIN_COLUMNS: ReadonlySet<string> = new Set(["text", "integer", "bigint", "float", "boolean", "date"]);
 
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */
 export function encodeValue(type: string, value: JsonValue | undefined, dialect: SqlDialect): unknown {
