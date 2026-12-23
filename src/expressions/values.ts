@@ -1,7 +1,8 @@
 import type { Expression } from "./Expression.ts";
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import type { ArithOp, Comparator, DatePart, ValueFn, ValueNode } from "../core/QueryPlan.ts";
-import { asciiLower, compareJson, foldText } from "./nodes.ts";
+import { asciiLower, compareJson, foldText, primitive } from "./nodes.ts";
+import { indexOfText, replaceText } from "./findText.ts";
 import { md5Hex } from "./md5.ts";
 import { getPath } from "./path.ts";
 import { ValidationError } from "../properties/schema.ts";
@@ -106,7 +107,7 @@ class Concat implements ValueExpr {
     let length = 0;
     const texts = this.operands.map((operand) => {
       const value = operand.evaluate(record);
-      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(plain(value) ?? "");
+      const text = isBigintKey(value) ? bigintOfKey(value).toString() : String(primitive(plain(value)) ?? "");
       checkLength((length += text.length));
       return text;
     });
@@ -303,7 +304,7 @@ class DatePartExpr implements ValueExpr {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null; // absent/null → null (not epoch 0)
     // Dates are stored as epoch ms; over a hydrated instance the value may be a Date — coerce both.
-    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
     if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return zonedFields(ms, this.timezone)[this.part];
   }
@@ -452,7 +453,7 @@ class DateToStringExpr implements ValueExpr {
   evaluate(record: JsonObject): JsonValue {
     const value = this.operand.evaluate(record);
     if (value === null || value === undefined) return null;
-    const ms = value instanceof Date ? value.getTime() : Number(plain(value));
+    const ms = value instanceof Date ? value.getTime() : Number(primitive(plain(value)));
     if (!(Math.abs(ms) <= MAX_DATE)) return null;
     return formatDate(new Date(ms), this.format, this.timezone);
   }
@@ -805,7 +806,7 @@ function parsed(node: ValueNode): ValueExpr {
 }
 
 function num(value: JsonValue): number {
-  const n = typeof value === "number" ? value : Number(plain(value));
+  const n = typeof value === "number" ? value : Number(primitive(plain(value)));
   return Number.isFinite(n) ? n : 0;
 }
 

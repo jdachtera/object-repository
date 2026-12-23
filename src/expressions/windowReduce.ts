@@ -12,8 +12,8 @@
  */
 import type { SortKey, JsonObject, JsonValue } from "../core/types.ts";
 import type { WindowPlan, WindowFn } from "../core/QueryPlan.ts";
-import { valueReader } from "./values.ts";
-import { compareText } from "./nodes.ts";
+import { HeldTexts, valueReader } from "./values.ts";
+import { compareText, primitive } from "./nodes.ts";
 import { TextKeys } from "./textKeys.ts";
 import { orderComparator } from "./order.ts";
 
@@ -27,7 +27,8 @@ function compareForRank(a: JsonValue | undefined, b: JsonValue | undefined): num
   if (an || bn) return an === bn ? 0 : an ? -1 : 1;
   if (typeof a !== typeof b) return 0;
   if (typeof a === "string") return compareText(a, b as string); // by code point, as the stores rank
-  return a < b ? -1 : a > b ? 1 : 0;
+  const [x, y] = [primitive(a), primitive(b)];
+  return x < y ? -1 : x > y ? 1 : 0;
 }
 
 /**

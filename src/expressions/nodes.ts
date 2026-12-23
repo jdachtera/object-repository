@@ -101,6 +101,16 @@ export function compareText(a: string, b: string): number {
 }
 
 /** How many characters `compareText` looks at one by one. */
+/**
+ * What JavaScript makes of an array or an object of a record's data where it wants a text or a number ("1,2",
+ * "[object Object]"). By itself it asks the object, and throws over one with a "toString" of its own: one record that
+ * holds `{ "toString": 1 }` would fail every query that sorts by the field, or computes with it, for everybody.
+ */
+export function primitive<T>(value: T): T | string {
+  if (Array.isArray(value)) return value.map((item) => String(primitive(item) ?? "")).join();
+  return typeof value === "object" && value !== null && isPlain(value) ? "[object Object]" : value;
+}
+
 const ALIKE = 64;
 
 /**
