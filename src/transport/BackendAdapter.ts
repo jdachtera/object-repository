@@ -24,8 +24,7 @@ import { applyPatch } from "../repository/patch.ts";
 import { registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
-import { flushAlone } from "../backends/util/flushAlone.ts";
-import { forgetFlush } from "../backends/util/keptFlush.ts";
+import { flushAlone } from "../repository/storeQueue.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
 import type { AggregatePlan, QueryPlan } from "../core/QueryPlan.ts";
@@ -566,7 +565,6 @@ export class BackendAdapter implements TransportAdapter {
         const result = await flushAlone(backend, () => backend.save(model, change.record, ctx, undefined, "fail"), ctx);
         return { count: result.saved.length, saved: result.saved };
       } catch (error) {
-        forgetFlush(error);
         if (!(error instanceof UniqueConstraintError)) throw error;
         conflict = error;
       }

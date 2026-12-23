@@ -19,9 +19,9 @@ import type { ScalarProperty } from "../properties/ScalarProperty.ts";
 import { schemaFingerprint } from "../properties/fingerprint.ts";
 import { date, softDeleteMarker } from "../properties/factories.ts";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.ts";
-import { forgetFlush } from "../backends/util/keptFlush.ts";
 import { Repository, TIMESTAMP_FIELDS, type SoftDeleteConfig, type TimestampFields, type TransactionMode, type TransactionState } from "./Repository.ts";
-import { PendingWrites, canSetApart } from "./pendingWrites.ts";
+import { PendingWrites } from "./pendingWrites.ts";
+import { canSetApart, flushAlone, rejected } from "./storeQueue.ts";
 import { HELD, UnitOfWork } from "./unitOfWork.ts";
 import { closedAfter, txContext, type ActiveTransaction } from "./txContext.ts";
 import { foldMistypedFilter } from "./storedForm.ts";
@@ -381,9 +381,9 @@ export class RepositoryManager {
    *
    * Every other backend (in-memory, IndexedDB, SQLite / D1, Mongo) **batches**: the `tx` repositories
    * queue their writes in a unit of work of the transaction's own, and it commits as one flush when `fn`
-   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query doesn't see the
-   * transaction's own writes; `patch`/`patchWhere`/`upsert`/`create` read, with those writes applied, and
-   * queue what they change.
+   * returns. There a `tx` repository's `persist()` writes nothing yet, and a query finds the records that
+   * matched before the transaction's own writes, though each as those have left it; `get`, `patch`/`patchWhere`/`upsert`/
+   * `create` read with those writes applied, and the latter queue what they change.
    * (On Mongo that flush is a multi-document transaction on a replica set, and its writes are undone on
    * failure elsewhere — see `MongoBackend.persist`.)
    *
@@ -468,7 +468,8 @@ export class RepositoryManager {
       mode: "batching",
       backend: unit.view,
       pending: this.pending.begin(),
-      heldRows: (model) => unit.heldRows(model)
+      heldRows: (model) => unit.heldRows(model),
+      atOnce: (queue) => unit.atOnce(queue)
     };
     const scope = this.scopeOver(closedAfter(unit.view, active), active.pending);
     this.enterTransaction("batching");
@@ -487,9 +488,8 @@ export class RepositoryManager {
         // backend's queue: discard it, and stop serving the instances it carried.
         const outer = this.pending.take();
         this.backend.discardPending();
-        this.pending.drop(outer, error);
-        outer.outcome = Promise.reject(error);
-        outer.outcome.catch(() => {});
+        outer.drop(error);
+        outer.outcome = rejected(error);
       }
       throw error;
     } finally {
@@ -502,35 +502,16 @@ export class RepositoryManager {
       // without the async context, where the writes the outer repositories made inside `fn` are among them.
       const [repository] = this.registry.values();
       const alone = !repository || (scoped && canSetApart(this.backend));
-      active.pending.settle(taken, await (alone ? this.commit(unit) : repository.persistWith(() => unit.replay())), true);
+      const queue = () => unit.replay();
+      const result = await (alone ? flushAlone(this.backend, queue, this.ctx) : repository.persistWith(queue));
+      active.pending.settle(taken, result, true);
     } catch (error) {
-      forgetFlush(error); // rolled back: nothing of it is left for a later persist
       active.pending.drop(taken, error);
       throw error;
     } finally {
       this.pending.end(active.pending);
     }
     return result;
-  }
-
-  /**
-   * Store a unit of work by itself. What other callers have queued is taken off the queue as it is (nothing runs
-   * again: see `Backend.takePending`), and put back in the same synchronous turn as the flush starts: it takes the
-   * queue in its first step.
-   */
-  private async commit(unit: UnitOfWork): Promise<PersistResult> {
-    const others = this.backend.takePending?.();
-    try {
-      unit.replay();
-      return this.backend.persist(this.ctx);
-    } catch (error) {
-      // A layer refused one of the writes as it was queued (a policy, a hook): the transaction fails
-      // whole, so drop what was queued already.
-      this.backend.discardPending!();
-      throw error;
-    } finally {
-      if (others !== undefined) this.backend.restorePending?.(others);
-    }
   }
 
   /**

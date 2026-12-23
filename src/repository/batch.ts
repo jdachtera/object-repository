@@ -1,0 +1,128 @@
+import type { InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
+import type { JsonObject, Uuid } from "../core/types.ts";
+import type { PendingWrites } from "./pendingWrites.ts";
+
+/** A save as a repository queued it. */
+export interface QueuedWrite {
+  /** The record as it was then: a copy, since a layer below may change the one it is given. */
+  record: JsonObject;
+  /** The fields it writes; all of them where that isn't said. */
+  dirty?: readonly string[];
+  insert?: InsertMode;
+  /** The repository's write baseline before it (of several, before the first). */
+  baseline: JsonObject | undefined;
+}
+
+/** An identity map the tracker keeps in step with its writes (one per repository). */
+export interface InstanceHolder {
+  readonly model: string;
+  /** Whether it is of a transaction's own repositories, which read what the transaction wrote and end with it. */
+  readonly scoped: boolean;
+  /** Stop serving `uuid` from the identity map, so the next read goes to the store. */
+  forget(uuid: Uuid): void;
+  /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
+  settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
+}
+
+/** What one flush carried: per identity map, the uuids it held a queued write for. */
+export type TakenWrites = Map<InstanceHolder, Map<Uuid, QueuedWrite | undefined>>;
+
+/** Whether `write` names `field` among those it writes. */
+export const writes = (write: QueuedWrite, field: string): boolean => !write.dirty || write.dirty.includes(field);
+
+/** A hard removal, to be settled against the relations' `onDelete` before the flush that carries it. */
+export interface Removal {
+  model: string;
+  uuid: Uuid;
+}
+
+/** What one flush is to carry: the writes of one manager (`tracker`), and with them what others had on the queue (`carried`). */
+export class Batch {
+  /** (None: it is of a caller that keeps no instances, as a server is that stores what a client sent.) */
+  constructor(readonly tracker?: PendingWrites) {}
+
+  readonly writes: TakenWrites = new Map();
+  /** How many writes have been queued for it. */
+  size = 0;
+  readonly removals: Removal[] = [];
+  /** The models of both. */
+  readonly models = new Set<string>();
+  /**
+   * Saves made while the journal was being read (`WindowState.known`), in order, each ready to write itself once it
+   * has been. Of every repository of the manager: a save cascades across models, and one `persist` writes them all.
+   */
+  readonly held = new Map<object, () => void>();
+  /**
+   * Whether it is set apart from what others queue: then its part of the backend's queue is in `queue` while it isn't being
+   * queued to. Else it is what is on the queue, all of it, and grows until it is flushed.
+   */
+  isApart = false;
+  queue?: PendingQueue;
+  /** What its flush comes to, once begun: for every `persist()` that waits for this batch. */
+  outcome?: Promise<PersistResult>;
+  /** Why it can't be stored any more: something of it went ahead, and was refused (`PendingWrites.refuse`). */
+  refused?: { reason: unknown };
+  /** Whether what it carried is queued again, since the store couldn't begin the flush (`StoreQueue.requeue`). */
+  isRequeued = false;
+  /** Up to which failed flush this one takes along what they may have left on the backend's queue (`PendingWrites.failures`). */
+  retried = 0;
+  /** What others had on the queue it was taken from, or wrote as it was queued to: stored or refused with it. */
+  readonly carried: Batch[] = [];
+  /** Of a part that another's flush carries: its turn among the flushes of its own manager has come. */
+  turn?: Promise<void>;
+  /** Of such a part: have its manager told what became of it. */
+  tell?: (refused?: { reason: unknown }) => void;
+
+  /** Write the held saves. The batch has to be the current one (`StoreQueue.within`). */
+  release(): void {
+    const writes = [...this.held.values()];
+    this.held.clear();
+    for (const write of writes) write();
+  }
+
+  /** Whether nothing is in it that a flush would store. */
+  get isEmpty(): boolean {
+    return this.removals.length === 0 && [...this.writes.values()].every((writes) => writes.size === 0);
+  }
+
+  /** Have it carry what `later` does too, which was queued after it. */
+  join(later: Batch): void {
+    for (const [holder, writes] of later.writes) for (const [uuid, write] of writes) note(this.writes, holder, uuid, write);
+    this.size += later.size;
+    this.removals.push(...later.removals);
+    for (const model of later.models) this.models.add(model);
+    for (const [instance, write] of later.held) if (!this.held.has(instance)) this.held.set(instance, write);
+  }
+
+  /** Once the flushes that carry earlier writes of the same managers have settled. (Of its own manager's: `PendingWrites.exclusive`.) */
+  async ready(): Promise<void> {
+    await Promise.all(this.carried.map((part) => part.turn));
+  }
+
+  /** Its flush succeeded with `result`: every manager with writes in it takes what the store has made of them, and is told. */
+  settle(result: PersistResult): void {
+    this.tracker?.settle(this, result);
+    for (const part of this.carried.splice(0)) part.settle(result);
+    this.tell?.();
+  }
+
+  /** It isn't stored, for `reason`: every manager with writes in it drops them, and is told. */
+  drop(reason: unknown): void {
+    this.tracker?.drop(this, reason);
+    for (const part of this.carried.splice(0)) part.drop(reason);
+    this.tell?.({ reason });
+  }
+}
+
+/** Note in `writes` that `holder` has written `uuid`, on top of what is noted of it already. */
+export function note(writes: TakenWrites, holder: InstanceHolder, uuid: Uuid, write: QueuedWrite | undefined): void {
+  const queued = writes.get(holder) ?? new Map<Uuid, QueuedWrite | undefined>();
+  writes.set(holder, queued);
+  queued.set(uuid, together(queued.get(uuid), write));
+}
+
+/** Two saves of one record queued one after the other, as one. */
+export function together(first: QueuedWrite | undefined, then: QueuedWrite | undefined): QueuedWrite | undefined {
+  if (!first || !then) return then ?? first;
+  return { ...then, dirty: first.dirty && then.dirty && [...new Set([...first.dirty, ...then.dirty])], baseline: first.baseline };
+}

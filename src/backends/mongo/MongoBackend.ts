@@ -556,14 +556,17 @@ interface CollectionWrites {
   ids: string[];
   /** Set for removals the flush depends on (`Backend.remove`, `unmet: "fail"`): these, one per op. */
   depended?: PersistedChange[];
-  /** The inserts that give way to a document of their key (`InsertMode`), each with the place of its op. */
-  yielding?: Array<[number, PersistedChange]>;
+  /** The inserts that give way to a document of their key (`InsertMode`), by the place of their op. */
+  yielding?: Map<number, PersistedChange>;
 }
 
-/** Which of these writes' inserts gave way, by the driver's `BulkWriteResult`: those of which it names no document they made. */
-function gaveWay({ yielding = [] }: CollectionWrites, result: unknown): PersistedChange[] {
-  const made = (result as { upsertedIds?: Record<number, unknown> } | null | undefined)?.upsertedIds;
-  return made ? yielding.filter(([place]) => !(place in made)).map(([, change]) => change) : [];
+/**
+ * The places of the inserts that gave way, by what the driver says of the bulk write (`answer`: its result, or the error it
+ * stopped with): those of which it names no document they made. None where it doesn't say.
+ */
+function gaveWay({ yielding }: CollectionWrites, answer: unknown): number[] {
+  const made = (answer as { upsertedIds?: Record<number, unknown> } | null | undefined)?.upsertedIds;
+  return yielding && made ? [...yielding.keys()].filter((place) => !(place in made)) : [];
 }
 
 /**
@@ -2040,7 +2043,7 @@ export class MongoBackend
         update.$setOnInsert = Object.fromEntries(Object.entries(rest).filter(([path]) => !written.some((one) => overlaps(one, path))));
       }
       const collection = push(change.model, id, { updateOne: { filter, update, upsert: true } });
-      if (change.insert) (collection.yielding ??= []).push([collection.ops.length - 1, change]);
+      if (change.insert) (collection.yielding ??= new Map()).set(collection.ops.length - 1, change);
     }
     for (const change of removed) {
       const id = String(change.record.uuid);
@@ -2075,19 +2078,18 @@ export class MongoBackend
    * What a save sets and unsets in its document. Without a `dirty` hint the record replaces the document
    * (`whole`), but for its `_id`: a field it doesn't hold is gone. With one (§12), only the fields that actually
    * changed are written: `record` always carries the complete row regardless, but a field absent from `dirty`
-   * keeps the value the document has by now.
+   * keeps the value the document has by now. An insert has none: there is no document that it changes.
    */
   private storedChange(change: PersistedChange): { stored: Record<string, unknown>; unset: Record<string, string>; whole: boolean } {
-    const fields = change.dirty
-      ? Object.fromEntries(change.dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]]))
-      : change.record;
-    const removed = change.dirty?.filter((f) => change.record[f] === undefined) ?? [];
+    const dirty = change.insert ? undefined : change.dirty;
+    const fields = dirty ? Object.fromEntries(dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]])) : change.record;
+    const removed = dirty?.filter((f) => change.record[f] === undefined) ?? [];
     const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
     const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
     // The BSON date copy of each TTL field this write sets (or clears).
-    const whole = !change.dirty && !change.insert;
+    const whole = !dirty && !change.insert;
     for (const copy of this.copies(change.model)) {
-      if (change.dirty && !change.dirty.some((f) => overlaps(f, copy.path))) continue;
+      if (dirty && !dirty.some((f) => overlaps(f, copy.path))) continue;
       const value = copyValue(copy, getPath(change.record, copy.path));
       if (value === null) unset[copyShadow(copy)] = "";
       else if (whole) setPath(stored, copyShadow(copy), value);
@@ -2318,8 +2320,8 @@ export class MongoBackend
    *   the store may hold part of the persist.
    * The documents are read and the undo sent only for a persist of more than one write.
    *
-   * Resolves the writes that weren't made: the inserts that gave way to another's (`gaveWay`), and which of the
-   * `conditional` deletes found nothing to delete. A bulk write tells only how many did:
+   * Resolves which of the writes weren't made: the inserts that gave way to another client's (`gaveWay`), and the
+   * `conditional` deletes that found nothing to delete. Of those a bulk write tells only how many did:
    * inside a transaction those that match are read first, which holds until it commits; elsewhere they are what
    * was there before and is gone after (of a record two clients remove at the same moment, both may say they did).
    * Removals the flush depends on come first in `batches`: if one's record has changed, nothing else is written.
@@ -2327,13 +2329,16 @@ export class MongoBackend
   private async flush(batches: ReadonlyArray<[model: string, writes: CollectionWrites]>, conditional: ReadonlyMap<PersistedChange, MongoFilter>): Promise<Set<PersistedChange>> {
     const kept = new Set<PersistedChange>();
     const settle = (change: PersistedChange, met: boolean | undefined) => void (met || unmet(change) || kept.add(change));
+    const giveWay = ({ yielding }: CollectionWrites, places: readonly number[]) => {
+      for (const place of places) kept.add(yielding!.get(place)!);
+    };
     const count = batches.reduce((total, [, collection]) => total + collection.ops.length, 0);
     if (count === 0) return kept;
     if (count === 1) {
-      const [model, collection] = batches[0]!;
+      const [[model, collection]] = batches as [[string, CollectionWrites]];
       const result = (await this.db.collection(model).bulkWrite(collection.ops)) as { deletedCount?: number } | undefined;
+      giveWay(collection, gaveWay(collection, result));
       for (const change of conditional.keys()) settle(change, result?.deletedCount !== 0);
-      for (const change of gaveWay(collection, result)) kept.add(change);
       return kept;
     }
     const session = await this.transactionSession();
@@ -2344,7 +2349,7 @@ export class MongoBackend
           for (const [change, met] of await this.matching(conditional, session)) settle(change, met);
           for (const [model, collection] of batches) {
             const result = await this.db.collection(model).bulkWrite(collection.ops, { session });
-            for (const change of gaveWay(collection, result)) kept.add(change);
+            giveWay(collection, gaveWay(collection, result));
           }
         });
       } finally {
@@ -2366,15 +2371,21 @@ export class MongoBackend
     try {
       for (const [model, collection] of batches) {
         written.push([model, collection.ids]);
+        /** Of these writes, `applied` were made but for the inserts that gave way: their records are another client's. */
+        const made = (applied: number, answer: unknown): number[] => {
+          const places = gaveWay(collection, answer).filter((place) => place < applied);
+          written[written.length - 1] = [model, collection.ids.slice(0, applied).filter((_id, place) => !places.includes(place))];
+          return places;
+        };
+        let result: unknown;
         try {
-          const result = await this.db.collection(model).bulkWrite(collection.ops);
-          for (const change of gaveWay(collection, result)) kept.add(change);
+          result = await this.db.collection(model).bulkWrite(collection.ops);
         } catch (error) {
           // Ordered: the writes before the failed one were applied, the rest weren't.
-          const applied = appliedBefore(error);
-          if (applied !== undefined) written[written.length - 1] = [model, collection.ids.slice(0, applied)];
+          made(appliedBefore(error) ?? collection.ops.length, error);
           throw error;
         }
+        giveWay(collection, made(collection.ops.length, result));
         if (collection.depended) await judge(model, collection.depended);
       }
       for (const model of before.keys()) {

@@ -27,6 +27,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { keepingFlush, notBegun } from "../util/keptFlush.ts";
+import { namesFields, ontoStored } from "../util/ontoStored.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -291,10 +292,19 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         // other writer of these stores): against the store and the batch's earlier inserts, before anything
         // is written, so "fail" aborts the lot and "ignore" drops the write.
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
+        // A record is put whole, but a save of some of its fields writes those alone: into the record as it is now.
+        const partial = saved.filter(namesFields);
+        if (partial.length) {
+          const read = ({ model, record }: PersistedChange) =>
+            requestResult<JsonObject | undefined>(tx.objectStore(model).get(String(record.uuid)));
+          const stored = await Promise.all(partial.map(read));
+          const before = new Map(partial.map((change, i) => [change, stored[i]]));
+          saved = ontoStored(saved, (change) => before.get(change));
+        }
         // Judged inside the write transaction too, so what they are judged on is what is removed.
         if (removed.some((change) => change.where)) removed = await this.metRemovals(tx, removed, saved);
-        // Only a batch with a rewrite or a conditional removal, or one a unique index has to be checked for in JS, awaits
-        // anything before its writes are issued.
+        // (Only a batch of whole records, without conditions or a unique index to be checked in JS, awaits nothing before
+        // its writes are issued.)
         if (saved.some((change) => this.needsUniqueCheck(change))) await this.checkUniqueInJs(tx, saved);
         for (const change of saved) {
           tx.objectStore(change.model).put(change.record);

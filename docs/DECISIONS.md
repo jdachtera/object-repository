@@ -20,11 +20,15 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
 instead of evicting it.
 
 - Reason: every other committed write updates cached instances in place.
-- For users: an instance held before a `patch()` shows the patched values afterwards.
+- For users: an instance held before a `patch()` shows the patched values afterwards. An `upsert()` of a record that is
+  there, and `restore()`, are held to the same: they store the fields they were given, and an edit made on the instance
+  stays one until it is saved.
 
 ## 2a. What a `save()` writes
 
-The fields that changed since the record was last read or stored. When none did, `save()` writes nothing,
+The fields that changed since the record was last read or stored. What else of the record has been written since, by
+another process or by a `patch()` made before the save was flushed, stays: the stores that keep whole records (in
+memory, IndexedDB) put the fields into the record as it is by then. When none did, `save()` writes nothing,
 and the related records it cascades to are held to the same. A store may keep something else than it was
 given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
 resolves, except where it has been edited since `save()`.
@@ -59,6 +63,7 @@ was queued when it was called: not what is queued while an earlier flush is stil
 `persist()` it was queued for. A write that is stored at once (`create`, `upsert`, `removeWhere`, `restore`, a `patch`
 where the backend has none of its own) goes by itself. What was queued before it goes ahead in a flush of its
 own; if that is refused, the next `persist()` fails with it, as it would have without the other call in between.
+An `upsert()` and a `removeWhere()` read the records only after that, so they find what was saved before them.
 
 - Reason: one flush for all told each caller of the others' conflicts, or of none: a `persist()` resolved though its
   records had gone down with somebody else's `create()`.
@@ -72,6 +77,9 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
+- A flush a store couldn't begin (IndexedDB, while another tab holds up its upgrade) fails too. What a `persist()` was
+  to store is then queued for the next one, whose consequences for other records are worked out again; a write that is
+  stored at once is forgotten with its error, so that making it again doesn't make it twice.
 
 ## 3. Caches over a shared database
 
