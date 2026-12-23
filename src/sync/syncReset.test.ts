@@ -12,6 +12,7 @@ import { neq } from "../expressions/index.js";
 import { text } from "../properties/factories.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { BackendSyncTarget } from "./BackendSyncTarget.js";
+import { standingChange } from "./merge.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { MODES, open, serve, settle, withClock, type Mode, type Replica } from "./replicas.testutil.js";
 
@@ -465,6 +466,35 @@ describe("compacting a field-level log", () => {
     await fresh.sync();
     for (const replica of [a, b, fresh]) expect(await replica.rows()).toEqual([{ uuid: "n1", title: "t5", body: "from B" }]);
   });
+});
+
+it("compacting leaves each record what it was, whoever saved it as a whole or field by field, removed it and brought it back", async () => {
+  let state = 11;
+  const random = (n: number): number => (state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0) % 65_536 % n;
+  const stamp = (at: number, node: string) => `${String(1_700_000_000_000 + at).padStart(15, "0")}:000000:${node}`;
+  let live = 0;
+  for (let round = 0; round < 150; round++) {
+    const { target } = serve(round % 3 ? "field" : "plain");
+    const standing = async () => standingChange(await target.standing([{ model: "Note", uuid: "n1" }], ctx))!;
+    for (let i = 0; i < 25; i++) {
+      const [at, node] = [i * 3 + random(20), `d${i}`];
+      const version = stamp(at, node);
+      const names = ["title", "body", "tag"].filter(() => random(2) === 0);
+      const record = { uuid: "n1", ...Object.fromEntries(names.map((name) => [name, `${name}${i}`])), _version: version };
+      const kind = random(4);
+      const fieldVersions = Object.fromEntries(names.map((name) => [name, stamp(at - random(3), node)]));
+      const change = { model: "Note", uuid: "n1", kind: kind ? ("saved" as const) : ("removed" as const), version };
+      if (kind === 0) await target.push([{ ...change, record: { uuid: "n1", _version: version, _deleted: true } }], ctx);
+      else if (kind === 1) await target.push([{ ...change, record }], ctx);
+      else await target.push([{ ...change, record: { ...record, _fieldVersions: fieldVersions }, fieldVersions }], ctx);
+      if (random(6)) continue;
+      const before = await standing();
+      await target.compact();
+      expect(await standing(), `round ${round}, ${i}`).toEqual(before);
+      if (before.kind === "saved") live++;
+    }
+  }
+  expect(live).toBeGreaterThan(200);
 });
 
 describe("removals whose version claims a time of its own", () => {

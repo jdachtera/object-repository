@@ -13,6 +13,7 @@ import { text } from "../properties/factories.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { BackendSyncTarget } from "../sync/BackendSyncTarget.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
+import { standingChange } from "../sync/merge.js";
 import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
 import { InProcessTransport } from "./InProcessTransport.js";
@@ -147,6 +148,142 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
     expect(changes.filter(({ kind }) => kind === "saved").map(({ record }) => [record!.title, record!.body])).toEqual([["new", undefined]]);
   });
 
+  describe("of a removed record", () => {
+    const secrets = { owner: "alice", title: "bank", body: "my PIN is 4711" };
+    /** Alice's note, synced to both of her devices and removed on the first; on the second she edits it later, and is offline. */
+    async function removed() {
+      const served = serve();
+      const [a1, a2] = [device(served.remote, alice), device(served.remote, alice)];
+      await a1.notes.create({ uuid: "n1", ...secrets });
+      for (const each of [a1, a2]) await each.sync();
+      await tick();
+      await a1.notes.remove({ uuid: "n1" } as never);
+      await a1.notes.persist();
+      await a1.sync();
+      await tick();
+      await a2.notes.patch("n1", { title: "bank, new" });
+      const at = (offset: number): string => `${String(Date.now() + offset).padStart(15, "0")}:000000:bob`;
+      const change = (record: JsonObject, version: string, fieldVersions?: Record<string, string>): SyncChange => ({
+        model: "Note", uuid: "n1", kind: "saved", record: { uuid: "n1", owner: "bob", ...record }, version,
+        ...(fieldVersions ? { fieldVersions } : {})
+      });
+      const seen = async (ctx: Context) => JSON.stringify((await served.pull(ctx)).changes);
+      const removal = async () => (await served.pull(bob)).changes.find(({ kind }) => kind === "removed")!.version;
+      return { ...served, a1, a2, at, change, seen, removal };
+    }
+    const long = "001600000000000:000000:bob";
+    type Attack = (note: Awaited<ReturnType<typeof removed>>, soon: string, later: string) => SyncChange[] | Promise<SyncChange[]>;
+
+    const attacks: Array<[string, Attack]> = [
+      ["brings it back as his", ({ change }, soon) => [change({}, soon, { owner: soon })]],
+      ["brings it back as his, and says he knew of a removal", ({ change }, soon) => [change({}, soon, { owner: soon, _deleted: long })]],
+      ["sets its owner first, and brings it back then", ({ change }, soon, later) => [
+        change({}, long, { owner: soon }),
+        change({}, later, { other: later })
+      ]],
+      ["writes into it what comes back with it", ({ change }, soon) => [change({ body: "EVIL" }, long, { body: soon })]],
+      ["empties it for when it comes back", async ({ change, removal: gone }, soon) => [
+        change({}, long, { body: soon, _deleted: await gone() })
+      ]],
+      ["empties it for good", ({ change }, soon) => [change({}, long, { _deleted: soon })]],
+      ["removes it again, later", (_note, soon) => [{ model: "Note", uuid: "n1", kind: "removed", version: soon }]]
+    ];
+    it.each(attacks)("one who may not write it gets nothing of it and changes nothing where he %s", async (_what, attack) => {
+      const note = await removed();
+      for (const change of await attack(note, note.at(60_000), note.at(120_000))) {
+        expect(await note.push(change, bob)).not.toContain("taken");
+      }
+      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      for (const each of [note.a2, note.a1]) await each.sync();
+      const back = [{ uuid: "n1", ...secrets, title: "bank, new" }];
+      expect([await note.a1.rows(), await note.a2.rows()]).toEqual([back, back]);
+      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+    });
+
+    it("another's record under its uuid has nothing of it, whichever way it was made, and is that user's alone", async () => {
+      const note = await removed();
+      const { at, change, push, pull } = note;
+      // Made as a whole, removed, and brought back field by field.
+      const his: SyncChange[] = [
+        change({ title: "his" }, at(1_000)),
+        { model: "Note", uuid: "n1", kind: "removed", version: at(2_000) },
+        change({}, at(3_000), { owner: at(3_000) })
+      ];
+      expect(await push(his, bob)).toEqual(["taken", "taken", "taken"]);
+      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      if (note.target instanceof BackendSyncTarget) await note.target.compact();
+      expect(await note.seen(bob)).not.toMatch(/bank|4711/);
+      expect((await pull(bob)).changes.at(-1)!.record).toMatchObject({ owner: "bob" });
+      expect(await note.seen(alice)).not.toContain('"owner"');
+      const b = device(note.remote, bob);
+      await b.sync();
+      await b.notes.patch("n1", { body: "his" });
+      await b.sync();
+      expect((await b.rows()).map(({ body }) => body)).toEqual(["his"]);
+    });
+
+    it("a device that knows of the removal makes a record of its own under the uuid, and so does one that doesn't", async () => {
+      for (const knows of [true, false]) {
+        const { remote, seen } = await removed();
+        const refused: string[] = [];
+        const b = device(remote, bob, (code) => refused.push(code));
+        if (knows) await b.sync();
+        await b.notes.create({ uuid: "n1", owner: "bob", title: "his" });
+        for (let i = 0; i < 3; i++) await b.sync();
+        expect(refused).toEqual([]);
+        expect(await b.rows()).toEqual([{ uuid: "n1", owner: "bob", title: "his" }]);
+        const other = device(remote, bob);
+        await other.sync();
+        expect(await other.rows()).toEqual([{ uuid: "n1", owner: "bob", title: "his" }]);
+        expect(await seen(bob)).not.toMatch(/bank|4711/);
+      }
+    });
+
+    it("the fields hidden from the one who brings it back are as they were", async () => {
+      const { push, pull } = serve();
+      await push(put({ owner: "alice", title: "t0", secret: "s0" }, { owner: 1, title: 1, secret: 1 }), admin);
+      await push(removal(5), alice);
+      expect(await push(put({ owner: "alice", title: "t7", secret: "none" }, { title: 7 }), alice)).toEqual(["FORBIDDEN"]);
+      expect(await push(put({ owner: "alice", title: "t7" }, { title: 7 }), alice)).toEqual(["taken"]);
+      expect((await pull(admin)).changes.at(-1)!.record).toMatchObject({ owner: "alice", title: "t7", secret: "s0" });
+      expect((await pull(alice)).changes.at(-1)!.record).not.toHaveProperty("secret");
+    });
+  });
+
+  describe("of a record nobody can say whose it was", () => {
+    it("a removal holds back its own user's record, and nobody else's made before it", async () => {
+      for (const byField of [true, false]) {
+        const { push, pull } = serve();
+        const made = (owner: string, at: number): SyncChange => {
+          const { fieldVersions, ...change } = put({ owner, title: `${owner}'s` }, { owner: at, title: at });
+          return byField ? { ...change, fieldVersions } : change;
+        };
+        expect(await push(removal(9), bob)).toEqual(["taken"]); // a guess of his, or a record he made and removed offline
+        const tombstone = { uuid: "n1", _version: v(9), _deleted: true };
+        expect((await pull(alice)).changes.map(({ kind, record }) => [kind, record])).toEqual([["removed", tombstone]]);
+        await push(made("bob", 2), bob);
+        expect((await pull(bob)).changes.filter(({ kind }) => kind === "saved")).toEqual([]);
+        expect(await push(made("alice", 3), alice)).toEqual(["taken"]);
+        expect((await pull(alice)).changes.at(-1)!).toMatchObject({ kind: "saved", record: { owner: "alice", title: "alice's" } });
+        expect(await push(removal(10), bob)).toEqual(["FORBIDDEN"]);
+      }
+    });
+
+    it("its device is told under which version it is stored, and edits it from there", async () => {
+      const { push, remote } = serve();
+      const ahead = `${String(Date.now() + 60_000).padStart(15, "0")}:000000:bob`;
+      await push({ ...removal(0), version: ahead }, bob);
+      const [a, b] = [device(remote, alice), device(remote, alice)];
+      a.notes.save(a.notes.createInstance({ uuid: "n1", owner: "alice", title: "t0" }));
+      await a.notes.persist();
+      await a.sync();
+      expect(await a.rows()).toEqual([{ uuid: "n1", owner: "alice", title: "t0" }]);
+      await a.notes.patch("n1", { title: "t1" });
+      for (const each of [a, b]) await each.sync();
+      expect(await b.rows()).toEqual([{ uuid: "n1", owner: "alice", title: "t1" }]);
+    });
+  });
+
   it("each change of one push is judged by what the ones before it left, those that were refused aside", async () => {
     const { push } = serve();
     await push(put({ owner: "bob", title: "bob's" }, { owner: 1, title: 1 }), bob);
@@ -177,6 +314,17 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
     expect([code, current!.record!.title, "secret" in current!.record!]).toEqual(["FORBIDDEN", "t6", false]);
   });
 
+  it("nothing of a removed record gets into the one that is made anew in its place, by a version ahead of the change's", async () => {
+    const { push, pull } = serve();
+    const his = put({ owner: "bob", title: "his" }, { owner: 1, title: 20 }, 1);
+    expect(await push(his, bob)).toEqual(["VALIDATION_FAILED"]);
+    expect(await push({ ...his, version: v(20) }, bob)).toEqual(["taken"]);
+    expect(await push([removal(5), removal(21)], bob)).toEqual(["taken"]); // the first is beaten
+    expect(await push(put({ owner: "alice", body: "hers" }, { owner: 22, body: 22, _deleted: 21 }), alice)).toEqual(["taken"]);
+    expect((await pull(alice)).changes.at(-1)!.record).toMatchObject({ owner: "alice", body: "hers" });
+    expect((await pull(alice)).changes.at(-1)!.record).not.toHaveProperty("title");
+  });
+
   it("refuses versions of names every object answers to, as in the record", async () => {
     const { push, pull } = serve();
     for (const name of ["toString", "constructor", "__proto__", "a\u0000b"]) {
@@ -191,6 +339,43 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
     const { record, fieldVersions } = (await pull(alice)).changes[0]!;
     expect(fieldVersions).toMatchObject(stamps({ owner: 1, title: 1, _deleted: 0 }));
     expect(Object.keys(record!).sort()).toEqual(["_fieldVersions", "_version", "owner", "title", "uuid"]);
+  });
+
+  it("a push of many changes of one record holds up nobody longer than one of many records, however often it was edited", async () => {
+    const took = async (one: boolean): Promise<number> => {
+      const { push, pull } = serve();
+      const from = performance.now();
+      for (let round = 0; round < 3; round++) {
+        const changes = Array.from({ length: 1_000 }, (_, i): SyncChange => {
+          const change = put({ owner: "alice", title: `t${round}.${i}` }, { owner: 1, title: 1 + round * 1_000 + i });
+          return one ? change : { ...change, uuid: `n${i}`, record: { ...change.record, uuid: `n${i}` } };
+        });
+        expect(await push(changes, alice)).toEqual(changes.map(() => "taken"));
+      }
+      let last: SyncChange | undefined;
+      for (let cursor: string | null = null, more = true; more; ) {
+        const page = await pull(alice, cursor);
+        [cursor, more, last] = [page.cursor, page.hasMore ?? false, page.changes.at(-1) ?? last];
+      }
+      expect(last!.record).toMatchObject({ title: "t2.999" });
+      return performance.now() - from;
+    };
+    await took(false); // warm
+    const many = await took(false);
+    expect(await took(true)).toBeLessThan(400 + 10 * many);
+  });
+
+  it("nor does what the record holds count for each of them", async () => {
+    const { push, pull } = serve();
+    const names = Array.from({ length: 5_000 }, (_, i) => `f${i}`);
+    const filled = <T,>(value: T) => Object.fromEntries(names.map((name) => [name, value]));
+    await push(put({ owner: "alice", ...filled("x") }, { owner: 1, ...filled(1) }), alice);
+    const from = performance.now();
+    const changes = Array.from({ length: 200 }, (_, i) => put({ owner: "alice", title: `t${i}` }, { owner: 1, title: 2 + i }));
+    expect(await push(changes, alice)).toEqual(changes.map(() => "taken"));
+    expect(performance.now() - from).toBeLessThan(1_500);
+    const record = (await pull(alice)).changes.at(-1)!.record!;
+    expect([Object.keys(record).length, record.title, record.f4999]).toEqual([5_005, "t199", "x"]);
   });
 
   it("those who may see the record as it stands are told of a change to it", async () => {
@@ -209,6 +394,60 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
     expect(told).toEqual(["bob"]);
     stops.forEach((stop) => stop());
   });
+});
+
+it("what is pushed of a removed record the log has compacted doesn't lie in wait for whoever brings it back", async () => {
+  const later = `${String(Date.now() + 60_000).padStart(15, "0")}:000000:bob`;
+  const his = put({ owner: "bob", title: "EVIL" }, { title: 3 });
+  const pushes: SyncChange[] = [
+    { ...his, fieldVersions: { title: later } },
+    { ...his, fieldVersions: { title: v(3), _deleted: later } },
+    { ...removal(0), version: later },
+    { ...removal(6), base: v(5) }
+  ];
+  for (const compareAndSet of [false, true]) for (const pushed of pushes) {
+    const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet });
+    const remote = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, policy })));
+    await remote.push([put({ owner: "alice", title: "t0", body: "b0" }, { owner: 1, title: 1, body: 1 })], alice);
+    await remote.push([removal(5)], alice);
+    expect(await target.compact()).toBe(1);
+    await remote.push([pushed], bob);
+    // Her other device's edit, later than her removal.
+    const hers = await remote.push([put({ owner: "alice", title: "t7", body: "b0" }, { owner: 1, title: 7, body: 1 })], alice);
+    expect(hers.rejected).toBeUndefined();
+    const pulled = (await remote.pull(null, alice)).changes.filter(({ kind }) => kind === "saved").map(({ record }) => record);
+    expect(pulled).toEqual([expect.objectContaining({ owner: "alice", title: "t7", body: "b0" })]);
+  }
+});
+
+it("the changes of a record that is edited without end are put together, and everybody still has all of them", async () => {
+  const partition = { of: ({ record }: SyncChange) => String(record?.owner), scope: () => "alice" };
+  const target = new BackendSyncTarget(new InMemoryBackend(), { partition });
+  const remote = new RemoteSyncTarget(new InProcessTransport(new SyncTargetAdapter({ target, models: null, policy })));
+  const heard: number[] = [];
+  target.subscribe((changes) => heard.push(changes.length), alice);
+  const { cursor } = await remote.pull(null, alice);
+  const fields = ["title", "body", "tag"];
+  const values: Record<string, string> = {};
+  let removals = 0;
+  for (let i = 0; i < 1_500; i += 10) {
+    const changes = Array.from({ length: 10 }, (_, n) => {
+      const field = fields[(i + n) % 3]!;
+      values[field] = `${field}${i + n}`;
+      return put({ owner: "alice", [field]: values[field]! }, { ...(i + n ? {} : { owner: 1 }), [field]: 10 + i + n });
+    });
+    // Removed on another device, and brought back by the next edit.
+    if (i % 300 === 0 && i) await remote.push([{ ...removal(9 + i), version: `${v(9 + i)}~` }], alice).then(() => removals++);
+    expect((await remote.push(changes, alice)).acknowledged).toHaveLength(10);
+  }
+  const all = { owner: "alice", ...values };
+  expect((await target.history("Note", "n1")).length).toBeLessThan(300);
+  expect(heard.reduce((a, b) => a + b, 0)).toBe(1_500 + removals); // what was pushed, and nothing else
+  for (const from of [null, cursor]) {
+    expect((await remote.pull(from, alice)).changes.at(-1)!.record).toMatchObject(all);
+    const raw = (await target.pull(from, alice)).changes; // as without a read rule: the device merges them
+    expect(standingChange(raw)!.record).toMatchObject(all);
+  }
 });
 
 it("a change the target refuses is answered with the record as it stands without it", async () => {

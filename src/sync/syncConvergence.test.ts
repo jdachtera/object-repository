@@ -19,7 +19,7 @@ import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { SyncTargetAdapter } from "../transport/SyncTargetAdapter.js";
 import { BackendSyncTarget, type SyncMerge } from "./BackendSyncTarget.js";
-import { byRecord, standingChange } from "./merge.js";
+import { loggedRecords } from "./merge.js";
 import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncBackend } from "./SyncBackend.js";
 import { MODES, type Mode } from "./replicas.testutil.js";
@@ -273,8 +273,8 @@ async function run(mode: Mode, seed: number, options: { sqlite: boolean; forget:
     expect(Object.fromEntries(states.map((s, i) => ["ABCF"[i], s])), where).toEqual({ A: want, B: want, C: want, F: want });
     for (const d of devices) expect(await d.local.query(plan("_outbox"), ctx), where).toEqual([]);
     // What the server takes a record to be, where a policy asks, is what they hold.
-    const logged = byRecord(await target.standing(UUIDS.map((uuid) => ({ model: "Note", uuid })), ctx));
-    const standing = [...logged.values()].map((changes) => standingChange(changes)!).filter(({ kind }) => kind === "saved");
+    const logged = loggedRecords(await target.standing(UUIDS.map((uuid) => ({ model: "Note", uuid })), ctx));
+    const standing = [...logged.values()].map((record) => record.standing!).filter(({ kind }) => kind === "saved");
     expect(Object.fromEntries(standing.map(({ uuid, record }) => [uuid, data(record)])), `the server, ${where}`).toEqual(want);
     // (The row below 0 says up to which removal the log has forgotten.)
     const has = new Set((await store.query(plan("__sync_changes__"), ctx)).filter((row) => Number(row.seq) > 0).map((row) => String(row.version)));

@@ -36,7 +36,8 @@ export class RemoteSyncTarget implements SyncTarget {
   }
 
   async push(changes: SyncChange[], ctx: Context, options?: SyncPushOptions): Promise<SyncPushResult> {
-    return expect(await this.send({ method: "push", params: { changes, ...options } }, ctx), "Sync push failed.") as SyncPushResult;
+    const params = { changes, ...(options?.part ? { part: true } : {}) };
+    return expect(await this.send({ method: "push", params }, ctx), "Sync push failed.") as SyncPushResult;
   }
 
   /**

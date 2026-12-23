@@ -167,7 +167,8 @@ A compare-and-set target also offers:
 - `history(model, uuid, { limit, before })`: a record's logged changes, newest first.
 - Hubs in several processes over one store: a unique key on (record, replaced version) lets only one of
   two changes from the same version commit; the other push is read again and merged or refused, as often as
-  others get there first (for ten seconds at most: it then fails, and the client pushes again). A
+  others get there first (for ten seconds at most: it then fails, and the client pushes again). Under a
+  `SyncTargetAdapter`'s policy that holds for every push, with or without a base, on any target. A
   changelog written before (3.0.0-rc.8) gets its two new columns and this key when the target is opened.
 
 ## Unique indexes on a replica
@@ -230,12 +231,15 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   (`orm.sequence`), so processes sharing one store never hand out the same one, and a restart carries
   on. One process can commit a later number before another commits an earlier one: a pull cursor
   remembers the numbers below it it hasn't seen and asks for them again until they turn up, or for
-  `gapTimeoutMs` (default 60 s), so no change is skipped. Two processes may both accept a push of the
-  same record; every client still ends on the higher version.
+  `gapTimeoutMs` (default 60 s), so no change is skipped. Without a policy, two processes may both accept a push of
+  the same record; every client still ends on the higher version.
 - **Compaction.** `target.compact()` removes the changes later ones of the same record make obsolete: those
   before a whole-record change or a removal that stands, and a field-level change each field of which later ones
   hold as new or newer. What a record comes to is kept, a removal too. Run it from a scheduled job; pulls and
-  pushes can go on meanwhile.
+  pushes can go on meanwhile. A record synced field by field that has more than 200 changes in the log is seen to at its
+  next push, where there is a policy: its changes are put together as one, and those before go, also
+  from its `history()`. (All of them are read for each push and pull of the record, and whoever may write it could make
+  that take any time.)
 - **Old removals.** `target.compact({ keepRemovalsMs: 90 * 86_400_000 })` also drops removals older than that.
   A device that was away for longer is told to start over (`SyncPullResult.reset`): it pulls the log from the
   beginning and then drops the records it holds that the server had and no longer has, also of models the app
@@ -274,14 +278,24 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
 - **Auth.** The transport supplies the `Context`; the adapter's `policy` authorizes. A pull leaves out
   changes whose record the caller can't `read` (a removal passes: it reveals only a uuid) and strips
   `hide`'s fields. A push is refused unless every change, and the record it replaces, passes `write`,
-  so a client can't take over another's record by pushing under its uuid. (Pushes of one record that reach a
-  server process at once are judged one after the other; between processes, by what each found in the log.) A
+  so a client can't take over another's record by pushing under its uuid. Each change is judged by what its record is
+  at the moment it is stored, whatever else is pushed at that time, here or by another process, and so is what
+  `merge` makes of it (what `stamp` sets on it is the server's own, and isn't). Two things are past that: a target of your
+  own that doesn't ask (`SyncTarget.judges`), whose adapter judges the pushes that come through it one after the other, and
+  what a server's own code pushes into the target in another process at that very moment: pass
+  `target.push(changes, ctx, { judge: (change) => change })` there, which takes everything and is waited for. A
   pushed record without its hidden fields keeps their stored values; one that sets them is refused. While a field is
   being renamed, a rule that names the new field goes by the old one, which holds the value until the window closes, and
   hides both. The library's own fields (`__…`) are dropped in both directions. A record that stops matching the read
-  filter (its owner changed) stays on the clients that already had it. A removal of a record the log doesn't know is taken
-  from anyone who may push, there being no record for `write` to judge, and it outranks a change of that uuid made before
-  it: where a record's uuid can be guessed before the record is there, let those who may write nothing only pull.
+  filter (its owner changed) stays on the clients that already had it.
+- **Auth, removed records.** Every client hears of a removal, and so of the uuid. The record stays that of whoever could
+  write it: only they can bring it back by a later edit, remove it once more, or add to what comes back. Anybody else's
+  field-level edit of it is refused, or comes to nothing where it is older than the removal. The uuid is free, though: who
+  may create records can make one anew under it, which has nothing of the one before, nor of what was hidden in it: where a
+  hidden field has to outlast its user's changes, don't let them remove the record. Where the log knows no record (a guessed
+  uuid, or one removed before it was ever pushed) or `compact()` has left only its removal, there is nothing to judge by. A
+  removal is taken then, but counts for the user it is from alone (`ctx.identity.id`): another's record of that uuid, made
+  before it, is stored past it.
 - **Auth, field by field.** A `fieldLevel` change carries its device's values of the fields it didn't set, so the
   latest change isn't what the record is. The policy judges the record that all the log's changes of it come to:
   a pull answers with that record, once, rather than with its changes; a push must be allowed to write it as it
@@ -295,7 +309,7 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.
 - **Refusals are per change.** A change the policy or the model refuses, or that doesn't fit a unique key of a
   table the server keeps in `beforeCommit` (`UNIQUE_CONSTRAINT`), comes back in the push result's
-  `rejected` with the server's current version of the record; the rest of the push goes
+  `rejected` with the server's current version of the record (once for each record); the rest of the push goes
   through. `SyncBackend` drops the refused change from its outbox, takes the server's version (or drops
   its copy if the server has none it may see), and calls `onRejected`, whose `local` is the refused record as the
   user had it: the place to keep it for them. Earlier edits of the record still queued
