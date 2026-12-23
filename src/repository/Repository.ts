@@ -215,6 +215,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private readonly pending: PendingWrites;
   /** This repository's identity map, as the pending-write tracker keeps it in step. */
   private readonly holder: InstanceHolder;
+  /** Each record of this model that was read inside another one (`embeddedInstance`), by its instance: as it was stored there. */
+  private readonly embedded = new WeakMap<Record_, JsonObject>();
   /**
    * Per loaded instance, its reference relations some of whose targets weren't found (removed, or not to be
    * read here): what it shows, for what is stored. As long as it shows that, it is unchanged.
@@ -495,7 +497,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** A relation of an instance as it is stored: the records themselves where it embeds them, else their uuids. */
   private storedRelation(instance: Record_, name: string, property: RelationToOneProperty | RelationToManyProperty): JsonValue {
     const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
-    const of = (related: Record_): JsonValue => (embed ? embed.serialize(related) : (related.uuid as JsonValue));
+    const of = (related: Record_): JsonValue => (embed ? embed.serializeEmbedded(related) : (related.uuid as JsonValue));
     const value = instance[name];
     const stored = property.kind === "relationToMany" ? (Array.isArray(value) ? (value as Record_[]) : []).map(of) : value ? of(value as Record_) : null;
     const gap = this.unresolved.get(instance)?.get(name);
@@ -503,8 +505,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   }
 
   /**
-   * A stored relation as an instance holds it, built from the identity maps: the targets' cached instances, or
-   * the embedded records'. `undefined` when one it references isn't cached.
+   * A stored relation as an instance holds it: the targets' cached instances, or instances of the embedded records.
+   * `undefined` when one it references isn't cached.
    */
   private relationOf(name: string, property: RelationToOneProperty | RelationToManyProperty, stored: JsonValue): Record_ | Record_[] | null | undefined {
     const target = this.targetFor(property.targetModel, name);
@@ -519,7 +521,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /** An embedded record as an instance, its own relations too; `undefined` as for `relationOf`. */
   private embeddedOf(record: JsonObject): Record_ | undefined {
-    const instance = this.materialize(record);
+    const instance = this.embeddedInstance(record);
     for (const [name, property] of Object.entries(this.properties) as Array<[string, AnyProperty]>) {
       if (property.kind !== "relationToOne" && property.kind !== "relationToMany") continue;
       const related = this.relationOf(name, property, record[name] ?? null);
@@ -1913,7 +1915,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     const embed = property.storage === "embed" ? this.targetFor(property.targetModel, name) : null;
     const stored = (value: JsonValue): JsonValue => {
       if (value === null) return null;
-      if (isRecord(value) && embed) return embed.serialize(value);
+      if (isRecord(value) && embed) return embed.serializeEmbedded(value);
       const uuid = uuidOf(isRecord(value) && value.uuid !== undefined ? value.uuid : value);
       if (uuid !== undefined) return uuid;
       throw new ValidationError([{ message: `${name}: a patch of a relation takes the related record, or its uuid`, path: [name] }]);
@@ -2412,7 +2414,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     // Two phases so every result is in the identity map before any relation loading begins —
     // that is what makes the eager cross-repository loading below cycle-safe.
     rows = this.asWritten(rows);
-    const instances = rows.map((row) => this.materialize(row, true));
+    const instances = rows.map((row) => this.materialize(row));
     try {
       await this.loadRelationsForBatch(instances, rows);
     } finally {
@@ -2945,7 +2947,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const where = this.liveWhere(inList("uuid", missing).serialize(), options?.includeDeleted);
       const plan: QueryPlan = { model: this.modelName, where, order: [], paging: { start: 0 } };
       const rows = this.asWritten(await (this.batching() ? this.rowsInTransaction(plan) : this.backend.query(plan, this.ctx)));
-      const created = rows.map((row) => this.materialize(row, true));
+      const created = rows.map((row) => this.materialize(row));
       try {
         await this.loadRelationsForBatch(created, rows);
       } finally {
@@ -2969,16 +2971,14 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /**
    * Build (or refresh) an instance's scalar fields and cache it, without loading relations.
    *
-   * `merge` (a record of a query or a `get`): read again into a cached instance, a field edited here
-   * and not yet saved keeps the edit, as for a write committed elsewhere (`adoptCommitted`): it no
-   * longer holds what the store held when last read (the baseline). Every other field takes the stored
-   * value. Without it (a record embedded in one that is read), every field takes the stored value.
+   * Read again into a cached instance, a field edited here and not yet saved keeps the edit, as for a write
+   * committed elsewhere (`adoptCommitted`): it no longer holds what the store held when last read (the
+   * baseline). Every other field takes the stored value. (A record embedded in the one that is read: `embeddedInstance`.)
    */
-  private materialize(row: JsonObject, merge = false): Record_ {
+  private materialize(row: JsonObject): Record_ {
     const uuid = String(row.uuid);
     let instance = this.cache.getInstance(uuid) as Record_ | undefined;
-    const before = instance && this.cache.getBaseline(uuid);
-    const was = merge ? before : undefined;
+    const was = instance && this.cache.getBaseline(uuid);
     if (instance && was) this.mergeBase.set(instance, was);
     if (!instance) {
       instance = { uuid };
@@ -2997,7 +2997,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         if (was && sameValue(value ?? null, this.storedValue(was, name) ?? null)) continue;
         // Gone from the store: cleared elsewhere. (A field the instance holds as null stays null: SQL
         // stores null as absent.)
-        if (before && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, before, name, property)) {
+        if (was && value === undefined && instance[name] !== undefined && instance[name] !== null && !this.editedSince(instance, was, name, property)) {
           delete instance[name];
           continue;
         }
@@ -3011,6 +3011,31 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     }
     this.applyComputed(instance);
     return instance;
+  }
+
+  /**
+   * A record of this model embedded in one that is read, as an instance: `held`, the one the outer instance has of it, or a
+   * new one. Never that of the identity map. The uuid in there is for whoever writes the outer record to choose, and what
+   * is written beside it would be what the record of that uuid shows, or another copy of it, and is saved with.
+   */
+  private embeddedInstance(row: JsonObject, held?: Record_): Record_ {
+    const instance = held ?? {};
+    const read = this.decodeScalars(row);
+    for (const name of Object.keys(this.properties)) {
+      const { kind } = this.properties[name] as AnyProperty;
+      if (kind === "scalar" && !(name in read)) delete instance[name];
+      else if ((kind === "relationToOne" || kind === "relationToMany") && !(name in instance)) instance[name] = kind === "relationToMany" ? [] : null;
+    }
+    Object.assign(instance, read);
+    this.applyComputed(instance);
+    this.embedded.set(instance, row);
+    return instance;
+  }
+
+  /** The records embedded in a field of `instance`, as they are read now (`embeddedInstance`). */
+  private embeddedIn(instance: Record_, name: string, rows: JsonObject[]): Record_[] {
+    const held = ([instance[name] ?? []].flat() as Record_[]).map((child, i) => (child.uuid === String(rows[i]?.uuid) && this.embedded.has(child) ? child : undefined));
+    return rows.map((row, i) => this.embeddedInstance(row, held[i]));
   }
 
   /**
@@ -3254,7 +3279,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
           if (this.keepsEdit(instance, name, property)) return;
           const nested = rows[i]![name];
           if (isRecord(nested)) {
-            const child = target.materialize(nested);
+            const child = target.embeddedIn(instance, name, [nested])[0]!;
             instance[name] = child;
             children.push(child);
             childRows.push(nested);
@@ -3284,12 +3309,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       instances.forEach((instance, i) => {
         if (this.keepsEdit(instance, name, property)) return;
         const nested = Array.isArray(rows[i]![name]) ? (rows[i]![name] as JsonObject[]) : [];
-        instance[name] = nested.map((child) => {
-          const built = target.materialize(child);
-          children.push(built);
-          childRows.push(child);
-          return built;
-        });
+        const built = target.embeddedIn(instance, name, nested);
+        children.push(...built);
+        childRows.push(...nested);
+        instance[name] = built;
       });
       await target.loadRelationsForBatch(children, childRows);
     } else {
@@ -3338,9 +3361,8 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    *
    * With `only`, the other fields are as the baseline has them, whatever the instance holds.
    */
-  private serialize(instance: Record_, only?: ReadonlySet<string>): JsonObject {
+  private serialize(instance: Record_, only?: ReadonlySet<string>, baseline = this.cache.getBaseline(instance.uuid as Uuid)): JsonObject {
     const json: JsonObject = { uuid: instance.uuid as JsonValue };
-    const baseline = this.cache.getBaseline(instance.uuid as Uuid);
     if (baseline) {
       for (const key of Object.keys(baseline)) {
         if (key === "uuid" || Object.prototype.hasOwnProperty.call(this.properties, key) || RESERVED_RECORD_FIELDS.has(key)) continue;
@@ -3368,6 +3390,15 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (canonical in json) json[legacy] = json[canonical] as JsonValue;
     }
     return json;
+  }
+
+  /**
+   * `serialize` for an instance another record embeds, with the undeclared fields it was read with: of the record that has
+   * its uuid only where it is that one.
+   */
+  private serializeEmbedded(instance: Record_): JsonObject {
+    const uuid = instance.uuid as Uuid;
+    return this.serialize(instance, undefined, this.embedded.get(instance) ?? (this.cache.getInstance(uuid) === instance ? this.cache.getBaseline(uuid) : {}));
   }
 
   /** `serialize` as a record of this model is written: with the fields its portable indexes keep. */
@@ -3740,7 +3771,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   /** Instances for stored rows, through the identity map, with their relations loaded (as `execute`). */
   private async instancesOf(rows: JsonObject[]): Promise<Record_[]> {
     for (const row of rows) this.keepBaseline(String(row.uuid), this.writeTarget().pending);
-    const instances = rows.map((row) => this.materialize(row, true));
+    const instances = rows.map((row) => this.materialize(row));
     try {
       await this.loadRelationsForBatch(instances, rows);
     } finally {

@@ -4,6 +4,7 @@ import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { text, integer, relationToMany, relationToOne } from "../properties/factories.js";
 import type { Backend } from "../core/Backend.js";
+import { SYSTEM_CONTEXT } from "../core/types.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -69,6 +70,46 @@ function runEmbedSuite(name: string, makeBackend: () => Backend) {
       expect(loaded!.items.map((i) => i.sku)).toEqual(["X", "Y"]);
       expect(loaded!.items[1]!.price).toBe(20);
     });
+
+    for (const readThrough of [false, true]) {
+      it(`shows, and saves, no embedded record with what another holds under its uuid${readThrough ? ", read through" : ""}`, async () => {
+        const backend = makeBackend();
+        const orm = new RepositoryManager({ backend, readThrough });
+        const { orders, addresses } = defineOrders(orm);
+        await addresses.create({ uuid: "home", city: "Berlin" });
+        // As two clients store them: the uuids in a record are for whoever writes it to choose.
+        backend.save("Order", { uuid: "anns", ref: "A", shipTo: { uuid: "home", city: "Berlin" }, items: [{ uuid: "i1", sku: "X", price: 10 }] }, SYSTEM_CONTEXT);
+        backend.save("Order", { uuid: "eves", ref: "E", shipTo: { uuid: "home", city: "Nowhere" }, items: [{ uuid: "i1", sku: "X", price: 0 }] }, SYSTEM_CONTEXT);
+        await backend.persist(SYSTEM_CONTEXT);
+        const get = async (uuid: string) => (await orders.get(uuid)) as unknown as Order;
+        const show = (order: Order) => [order.shipTo?.city, order.items.map(({ price }) => price)];
+
+        const anns = await get("anns");
+        const eves = await get("eves");
+        expect([show(anns), show(eves)]).toEqual([["Berlin", [10]], ["Nowhere", [0]]]);
+        expect((await addresses.get("home"))?.city).toBe("Berlin");
+        expect((await addresses.all().list()).map(({ city }) => city)).toEqual(["Berlin"]);
+        anns.ref = "A, paid";
+        orders.save(anns as never);
+        await orders.persist();
+        const reader = defineOrders(new RepositoryManager({ backend })).orders;
+        expect(show((await reader.get("anns")) as unknown as Order)).toEqual(["Berlin", [10]]);
+
+        // They stay the order's own objects, read again or changed by another process, and an edit of one is saved.
+        const [shipTo, item] = [anns.shipTo!, anns.items[0]!];
+        await orders.all().list();
+        backend.save("Order", { uuid: "anns", ref: "A, paid", shipTo: { uuid: "home", city: "Bonn" }, items: [{ uuid: "i1", sku: "X", price: 11 }] }, SYSTEM_CONTEXT);
+        await backend.persist(SYSTEM_CONTEXT);
+        const again = await get("anns");
+        expect([again, show(again)]).toEqual([anns, ["Bonn", [11]]]);
+        expect(item.price === 11 || again.items[0] !== item).toBe(true);
+        again.items[0]!.price = 12;
+        orders.save(again as never);
+        await orders.persist();
+        expect(show((await reader.get("anns")) as unknown as Order)).toEqual(["Bonn", [12]]);
+        expect(shipTo.uuid).toBe("home");
+      });
+    }
 
     it("removing the parent removes the embedded children with it", async () => {
       const backend = makeBackend();
