@@ -75,7 +75,18 @@ function isPlain(v: object): boolean {
 export function compareText(a: string, b: string): number {
   if (a === b) return 0;
   const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
+  let i = 0;
+  // Of texts that are alike for long, the first difference is in the one of two halves that isn't equal, and so on:
+  // the engine compares texts far faster than a loop does.
+  if (n > ALIKE && a.slice(0, ALIKE) === b.slice(0, ALIKE)) {
+    i = ALIKE;
+    for (let end = n; end - i > ALIKE; ) {
+      const half = (i + end) >> 1;
+      if (a.slice(i, half) === b.slice(i, half)) i = half;
+      else end = half;
+    }
+  }
+  for (; i < n; i++) {
     let x = a.charCodeAt(i);
     let y = b.charCodeAt(i);
     if (x === y) continue;
@@ -87,6 +98,9 @@ export function compareText(a: string, b: string): number {
   }
   return a.length < b.length ? -1 : 1;
 }
+
+/** How many characters `compareText` looks at one by one. */
+const ALIKE = 64;
 
 /**
  * Relational comparison over JSON scalars for ordering (`<`, `<=`, `>`, `>=`). Returns `NaN` when the

@@ -113,14 +113,21 @@ export function applyPatch(record: JsonObject, ops: Record<string, PatchOp>): vo
         record[field] = [...asArray(before[field]), ...op.values];
         break;
       case "addToSet": {
+        // Told apart by what `sameValue` compares, so that many values onto a long array aren't each held to each.
         const next = asArray(before[field]);
-        for (const value of op.values) if (!next.some((e) => sameValue(e, value))) next.push(value);
+        const held = new Set(next.map(comparable));
+        for (const value of op.values) {
+          if (!held.has(comparable(value))) next.push(value);
+          held.add(comparable(value));
+        }
         record[field] = next;
         break;
       }
-      case "pull":
-        record[field] = asArray(before[field]).filter((e) => !op.values.some((value) => sameValue(e, value)));
+      case "pull": {
+        const pulled = new Set(op.values.map(comparable));
+        record[field] = asArray(before[field]).filter((value) => !pulled.has(comparable(value)));
         break;
+      }
     }
   }
 }

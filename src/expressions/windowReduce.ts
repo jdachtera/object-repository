@@ -14,6 +14,7 @@ import type { SortKey, JsonObject, JsonValue } from "../core/types.ts";
 import type { WindowPlan, WindowFn } from "../core/QueryPlan.ts";
 import { parseValue } from "./values.ts";
 import { compareText } from "./nodes.ts";
+import { TextKeys } from "./textKeys.ts";
 import { orderComparator } from "./order.ts";
 
 /** Compare two rows by the plan's order keys (null placement as `scan.ts` orders). Returns -1/0/1. */
@@ -57,9 +58,9 @@ export function computeWindow(plan: WindowPlan, rows: readonly JsonObject[]): Js
 
   // Partition by the evaluated key tuple (hashed the way GROUP BY / $setWindowFields dedupe keys).
   const partitions = new Map<string, JsonObject[]>();
+  const keys = new TextKeys();
   for (const row of rows) {
-    const key = partitionExprs.map((expr) => expr.evaluate(row) ?? null);
-    const hash = JSON.stringify(key);
+    const hash = partitionExprs.map((expr) => keys.of(expr.evaluate(row))).join();
     (partitions.get(hash) ?? partitions.set(hash, []).get(hash)!).push(row);
   }
 

@@ -9,6 +9,7 @@ import type { NearestOptions } from "./nearest.ts";
 import { field, parseValue, type ValueExpr } from "../expressions/values.ts";
 import { nullsFirst } from "../expressions/order.ts";
 import { computeWindow } from "../expressions/windowReduce.ts";
+import { TextKeys } from "../expressions/textKeys.ts";
 import { parseMongoFilter, type MongoFilter } from "../expressions/mongoFilter.ts";
 import { liveQuery } from "./liveQuery.ts";
 import { AGGREGATORS, type AggregateExpr, type Aggregators } from "./aggregate.ts";
@@ -380,11 +381,12 @@ export class QueryCollection<T> {
   /** Distinct values of a field, in first-seen order. */
   async distinct<K extends keyof T>(key: K): Promise<T[K][]> {
     const seen = new Set<unknown>();
+    const keys = new TextKeys();
     const values: T[K][] = [];
     for (const row of await this.fetchAll()) {
       const value = row[key];
       // A Date, an array or an object is an instance of its own in each record: told apart by what it holds.
-      const same = isValueObject(value) ? `\0${JSON.stringify(value)}` : value;
+      const same = isValueObject(value) ? `\0${keys.of(JSON.stringify(value))}` : typeof value === "string" ? keys.of(value) : value;
       if (!seen.has(same)) {
         seen.add(same);
         values.push(value);

@@ -11,6 +11,7 @@ import { applyPatch, normalizePatch, patchValueKinds, sameValue, type PatchSpec,
 import { neededFields, allScalarsSelection, valueNodePaths, type Selection } from "./projection.ts";
 import { checkTimezones, computedNumber, decodeGroupKey, foldMistypedComparand, foldMistypedExpr, foldMistypedValue, foldNulComparand, foldSortValue, foldUnorderedComparand, keyedComparand, pushableGroupKey, storedJsonType, unkeyed } from "./storedForm.ts";
 import { reduceAggregatePlan } from "../expressions/aggregateReduce.ts";
+import { TextKeys } from "../expressions/textKeys.ts";
 import { cmp, field, isValueExpr, lit, parseValue, switchExpr, type ValueExpr } from "../expressions/values.ts";
 import { and, eq } from "../expressions/builders.ts";
 import type { Context, JsonObject, JsonValue, SortKey, Uuid } from "../core/types.ts";
@@ -2623,11 +2624,12 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
   private async storedValues(where: ExpressionNode, field: string): Promise<JsonValue[]> {
     const rows = await this.storedRows(where, [field]);
     const seen = new Map<string, JsonValue>();
+    const keys = new TextKeys();
     for (const row of rows) {
       const value = getPath(row, field);
       for (const item of Array.isArray(value) ? value : [value]) {
         if (item === undefined || item === null) continue;
-        seen.set(JSON.stringify(item), item as JsonValue);
+        seen.set(keys.of(item as JsonValue), item as JsonValue);
       }
     }
     return [...seen.values()];

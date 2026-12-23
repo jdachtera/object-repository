@@ -21,6 +21,7 @@ import type { AggregateOp, AggregatePlan, AggregateResultRow } from "../core/Que
 import type { JsonObject, JsonValue } from "../core/types.ts";
 import { parseValue, type ValueExpr } from "./values.ts";
 import { compareText } from "./nodes.ts";
+import { TextKeys } from "./textKeys.ts";
 import { bigintOfKey, isBigintKey } from "../core/bigint.ts";
 import { decimalOfKey, decimalText, isDecimalKey } from "../core/decimal.ts";
 
@@ -133,10 +134,11 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
   if (op === "countDistinct") {
     // Distinct count of present (non-null) values — Mongo's `$size` of `$addToSet`, and SQL's
     // `COUNT(DISTINCT x)` (which likewise skips NULL). Objects/arrays compare by structure.
-    const seen = new Set<string>();
+    const seen = new Set<unknown>();
+    const keys = new TextKeys();
     for (const row of rows) {
       const v = value!.evaluate(row);
-      if (v !== null && v !== undefined) seen.add(typeof v === "object" ? JSON.stringify(v) : `${typeof v}:${String(v)}`);
+      if (v !== null && v !== undefined) seen.add(typeof v === "object" || typeof v === "string" ? keys.of(v) : v);
     }
     return seen.size;
   }
@@ -171,9 +173,11 @@ export function reduceWithExpr(op: AggregateOp, value: ValueExpr | undefined, ro
  * Null, absent, object and array values are left out.
  */
 export function collectValues(values: readonly unknown[]): JsonValue[] {
-  const seen = new Map<string, number | string | boolean>();
+  const seen = new Map<unknown, number | string | boolean>();
+  const keys = new TextKeys();
   for (const v of values) {
-    if (typeof v === "number" ? Number.isFinite(v) : typeof v === "string" || typeof v === "boolean") seen.set(`${typeof v}:${String(v)}`, v as number | string | boolean);
+    if (typeof v === "string") seen.set(keys.of(v), v);
+    else if (typeof v === "number" ? Number.isFinite(v) : typeof v === "boolean") seen.set(v, v as number | boolean);
   }
   const rank = (v: unknown) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : 2);
   return [...seen.values()].sort((a, b) =>
@@ -196,9 +200,10 @@ export function reduceAggregatePlan(plan: AggregatePlan, rows: readonly JsonObje
   if (keyExprs.length === 0) return [{ key: [], values: reduce(rows) }];
 
   const buckets = new Map<string, { key: JsonValue[]; rows: JsonObject[] }>();
+  const keys = new TextKeys();
   for (const row of rows) {
     const key = keyExprs.map((keyExpr) => keyExpr.evaluate(row));
-    const hash = JSON.stringify(key.map((value) => value ?? null));
+    const hash = key.map((value) => keys.of(value)).join();
     const bucket = buckets.get(hash) ?? { key, rows: [] };
     bucket.rows.push(row);
     buckets.set(hash, bucket);
