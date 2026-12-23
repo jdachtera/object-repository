@@ -17,7 +17,7 @@ vendors' current documentation, so confirm them before relying on them.
 | Neon | Works | `PostgresBackend` + `pg` or Neon's WebSocket `Pool` | Don't wrap the HTTP `neon()` function: transactions would silently lose atomicity. |
 | Supabase | Works, with care | `PostgresBackend` | Tables are created without Row Level Security. |
 | Cloudflare D1 | Works | `D1Backend` | No interactive transactions; `upsert()` is read-then-write. |
-| CockroachDB | Works; migrations need care | `PostgresBackend` | The library assumes transactional DDL. Retry on SQLSTATE 40001. |
+| CockroachDB | Needs a library option | `PostgresBackend` | v24.3 refuses the tables the library makes: it doesn't know their `COLLATE "C"`. |
 | PlanetScale (Vitess MySQL) | Works, with caveats | `MySqlBackend` + `mysql2` over TLS | Filters that don't push down read the whole table and hit Vitess's row cap. |
 | Turso / libSQL | Needs a small adapter | `SQLiteBackend` | Map `rowsAffected` to `changes`; supply `batchWrite`. |
 | Amazon DocumentDB, Firestore with MongoDB compatibility | Needs a library option | `MongoBackend` | Unique indexes use a `$type` partial filter these services reject. |
@@ -63,7 +63,9 @@ aggregates push down to SQL.
   `ER_LOCK_WAIT_TIMEOUT`. They do not include 40001.
 - **Supabase.** Tables are created with plain SQL and RLS off. On projects that expose `public` to the
   Data API, they are readable and writable with the anon key until you enable RLS or revoke the grants.
-- **CockroachDB.** `transactionalDdl` is `true` for every non-MySQL dialect, and the migration runner
+- **CockroachDB.** Tried with v24.3: it refuses the library's own `CREATE TABLE` (`invalid locale C`), because text columns
+  are declared `COLLATE "C"` and there is no option to leave that out. What else is to be known once there is one:
+  `transactionalDdl` is `true` for every non-MySQL dialect, and the migration runner
   puts DDL and the journal insert in one transaction; CockroachDB doesn't make schema changes in
   explicit transactions fully atomic. Keep one schema change per migration. Column type changes need
   an experimental setting and can't run in a transaction, so `retypeField` may fail. Pass an
@@ -118,7 +120,7 @@ aggregates push down to SQL.
 | Turso / libSQL | An adapter onto `@libsql/client`: map `rowsAffected` to `changes` (otherwise `insert: 'ignore'` reports nothing saved and `patchMany` returns 0), and supply `batchWrite` via `client.batch(stmts, 'write')` (otherwise BEGIN and COMMIT are separate calls). `upsert()` stays non-atomic, as on D1. | about 1 day |
 | DocumentDB, Firestore with MongoDB compatibility, Azure DocumentDB, Cosmos DB for MongoDB | A `MongoBackend` option to turn off the automatic partial filter on unique indexes | about 1 day |
 | the same services | A suite that checks each service's error codes (11000, 85, 86, `IndexNotFound`) and the aggregation operators the backend uses (`$expr`, `$toDate`, `$dateToString` with a time zone, `$switch`, `$split` and `$replaceAll` for a number in a `concat`, pipeline updates). An unsupported operator throws; it doesn't fall back. | 1–2 days per service |
-| CockroachDB | Let callers override `capabilities.transactionalDdl` | under 1 day |
+| CockroachDB | An option to leave out `COLLATE "C"` (its texts are in byte order anyway), and to override `capabilities.transactionalDdl` | about 1 day |
 | PlanetScale serverless driver | A `SqlExecutor` around `@planetscale/database` that maps its errors to mysql2 `errno` values | 1–2 days |
 
 **MongoDB-compatible services.** `MongoBackend` gives every unique, non-sparse index without an

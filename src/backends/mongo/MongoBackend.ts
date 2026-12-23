@@ -2372,7 +2372,7 @@ export class MongoBackend
   }
 
   /**
-   * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier insert
+   * The batch's saves without the insert-only ones (`InsertMode`) whose key the store, or an earlier write
    * in the batch, already holds: "ignore" drops such a write, "fail" refuses the whole persist before
    * anything is written. Read before the write, so a concurrent insert of the same key in between is not
    * seen here: the write tells of it, a plain insert for "fail", a `$setOnInsert` for "ignore" (`gaveWay`).
@@ -2386,15 +2386,15 @@ export class MongoBackend
     const claimed = new Set<string>();
     const kept: PersistedChange[] = [];
     for (const change of queued) {
+      const uuid = String(change.record.uuid);
+      const key = `${change.model}\u0000${uuid}`;
       if (change.insert) {
-        const uuid = String(change.record.uuid);
-        const key = `${change.model}\u0000${uuid}`;
         if (claimed.has(key) || existing.get(change.model)!.has(uuid)) {
           if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
           continue;
         }
-        claimed.add(key);
       }
+      claimed.add(key);
       kept.push(change);
     }
     return kept;

@@ -596,7 +596,7 @@ export class QueryCollection<T> {
 
   /**
    * A tree or thread walked from this collection's records: each record with its depth (0 for the
-   * collection's own), breadth first, each level in the collection's order (per
+   * collection's own), breadth first, each level in the collection's order, then by uuid (per
    * 1000 keys of the level before). `on` names the step, as in
    * `join`: `{ uuid: "parent" }` goes down to the children (records whose `parent` is a record of the
    * level before), `{ parent: "uuid" }` up to the ancestors. A record is visited once, so a cycle ends
@@ -614,11 +614,13 @@ export class QueryCollection<T> {
       const walked = await this.source.runRecurse(this.toPlan(), step, this.opts());
       if (walked) return walked;
     }
-    const step = new QueryCollection(this.source, options.where ?? all(), this.order, { start: 0 }, this.includeDeletedFlag);
+    const order = [...this.order, { property: "uuid", descending: false }]; // as the store's own walk has it
+    const start = new QueryCollection(this.source, this.expression, order, this.paging, this.includeDeletedFlag);
+    const step = new QueryCollection(this.source, options.where ?? all(), order, { start: 0 }, this.includeDeletedFlag);
     const out: Array<{ record: T; depth: number }> = [];
     const visited = new Set<string>();
     const uuidOf = (row: T) => String((row as { uuid?: unknown }).uuid);
-    let frontier = (await this.list()).filter((row) => !visited.has(uuidOf(row)) && visited.add(uuidOf(row)));
+    let frontier = (await start.list()).filter((row) => !visited.has(uuidOf(row)) && visited.add(uuidOf(row)));
     for (let depth = 0; frontier.length > 0; depth++) {
       for (const record of frontier) out.push({ record, depth });
       if (depth >= maxDepth) break;

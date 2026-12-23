@@ -299,7 +299,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           removed = [...rewritten.removed, ...removed];
         }
         // Insert-only writes, decided inside the write transaction (which IndexedDB serializes against every
-        // other writer of these stores): against the store and the batch's earlier inserts, before anything
+        // other writer of these stores): against the store and the batch's earlier writes, before anything
         // is written, so "fail" aborts the lot and "ignore" drops the write.
         if (saved.some((change) => change.insert)) saved = await this.applyInsertModes(tx, saved);
         // A record is put whole, but a save of some of its fields writes those alone: into the record as it is now.
@@ -422,9 +422,9 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
     const claimed = new Set<string>();
     const kept: PersistedChange[] = [];
     for (const change of queued) {
+      const uuid = String(change.record.uuid);
+      const key = `${change.model}\u0000${uuid}`;
       if (change.insert) {
-        const uuid = String(change.record.uuid);
-        const key = `${change.model}\u0000${uuid}`;
         const taken = claimed.has(key) || (await requestResult<number>(tx.objectStore(change.model).count(uuid))) > 0;
         if (taken) {
           if (change.insert === "fail") {
@@ -433,8 +433,8 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
           }
           continue;
         }
-        claimed.add(key);
       }
+      claimed.add(key);
       kept.push(change);
     }
     return kept;

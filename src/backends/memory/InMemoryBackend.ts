@@ -151,7 +151,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
         change.record.uuid = generateUuid();
       }
     }
-    // Insert-only writes: decide against the store *and* earlier inserts in this batch, before
+    // Insert-only writes: decide against the store *and* the earlier writes of this batch, before
     // anything is mutated, so "fail" leaves the store untouched and "ignore" drops the write.
     const saved = ontoStored(this.applyInsertModes(queued), ({ model, record }) => this.modelStore(model).get(String(record.uuid)));
     const conditions = new RemovalConditions(saved);
@@ -189,17 +189,18 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
   }
 
   private applyInsertModes(queued: PersistedChange[]): PersistedChange[] {
+    if (!queued.some((change) => change.insert)) return queued;
     const claimed = new Set<string>();
     const kept: PersistedChange[] = [];
     for (const change of queued) {
+      const key = `${change.model}\u0000${String(change.record.uuid)}`;
       if (change.insert) {
-        const key = `${change.model}\u0000${String(change.record.uuid)}`;
         if (claimed.has(key) || this.modelStore(change.model).has(change.record.uuid as Uuid)) {
           if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
           continue;
         }
-        claimed.add(key);
       }
+      claimed.add(key);
       kept.push(change);
     }
     return kept;

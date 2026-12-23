@@ -594,6 +594,28 @@ describe("SyncTargetAdapter options form: refusals are per change", () => {
     await device.reconcile(alice); // nothing left in the outbox to refuse again
     expect(heard).toHaveLength(2);
   });
+
+  it("goes on where the application fails to take the news of it, at once or later", async () => {
+    const { remote } = serve();
+    const unhandled: unknown[] = [];
+    const note = (error: unknown) => void unhandled.push(error);
+    process.on("unhandledRejection", note);
+    try {
+      let heard = 0;
+      const onRejected = (() => {
+        if (++heard === 1) throw new Error("the log is down");
+        return Promise.reject(new Error("the log is down"));
+      }) as () => void;
+      const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A", onRejected });
+      for (const uuid of ["n1", "n2"]) device.save("Note", { uuid, owner: "bob", text: "for bob" }, alice);
+      await device.persist(alice);
+      await device.reconcile(alice);
+      await new Promise((resolve) => setTimeout(resolve));
+      expect([heard, unhandled]).toEqual([2, []]);
+    } finally {
+      process.off("unhandledRejection", note);
+    }
+  });
 });
 
 describe("sync review regressions", () => {

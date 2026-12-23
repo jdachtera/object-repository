@@ -2200,9 +2200,10 @@ export class SqlBackend
           break;
         } catch (error) {
           // Another manager has defined one of the models with other fields since: the write named columns that are only being
-          // made. It was taken back, and is made again once they are there.
+          // made. It was taken back, and is made again once they are there. (After any other error it isn't: where a COMMIT's
+          // answer is lost, say, it may be stored.)
           const isTakenBack = this.exec.batchOnly || (this.exec.transaction && !partOfAnother.has(error as object));
-          if (isTakenBack && attempt < PATCH_ATTEMPTS && models.some((model, i) => !sameFields(fields[i]!, this.fields(model)))) {
+          if (isTakenBack && isOfAnotherShape(error) && attempt < PATCH_ATTEMPTS && models.some((model, i) => !sameFields(fields[i]!, this.fields(model)))) {
             fields = await this.ensureAll(models);
             rewritten = { saved: [], removed: [] };
             continue;
@@ -2248,7 +2249,7 @@ export class SqlBackend
    * does an insert after a save that may have given one up. `there`: the records known to be stored.
    */
   private writeRuns(queued: readonly PersistedChange[], there: ReadonlySet<string>): WriteRun[] {
-    const inserts = new Set(claimInserts(queued.filter((change) => change.insert)));
+    const inserts = new Set(claimInserts(queued));
     const keys = new Map<string, UniqueKeySpec[]>();
     const keysOf = (model: string) => keys.get(model) ?? keys.set(model, uniqueKeySpecs(this.indexes.get(model) ?? [])).get(model)!;
     const newRun = () => ({
@@ -2263,11 +2264,11 @@ export class SqlBackend
     const savedYet = new Set<string>();
     queued.forEach((change, at) => {
       const { model, record } = change;
+      if (change.insert && !inserts.has(change)) return;
       const key = `${model}\0${String(record.uuid)}`;
       const before = queuedAs.get(key);
       queuedAs.set(key, record);
       if (change.insert) {
-        if (!inserts.has(change)) return;
         if (run.moved.has(model) && !savedYet.has(key)) run = start();
         run.inserts.push(change);
         return;
@@ -3861,18 +3862,30 @@ function coerce(params: JsonValue[]): unknown[] {
  * One change per record: the last save of each, with the fields any of its saves changed (a save with
  * no dirty hint makes the whole record dirty).
  */
+/** A statement was refused, before anything of it was stored, because the table isn't (or no longer) of the shape it was written for. */
+function isOfAnotherShape(error: unknown): boolean {
+  for (let one = error as { code?: unknown; errno?: unknown; cause?: unknown } | null | undefined, depth = 0; one && depth < 5; one = one.cause as typeof one, depth++) {
+    // Postgres: undefined_column, a cached plan of another result, deadlock. MySQL: ER_BAD_FIELD_ERROR, ER_TABLE_DEF_CHANGED, deadlock.
+    if (["42703", "0A000", "40P01"].includes(String(one.code)) || [1054, 1412, MYSQL_DEADLOCK].includes(Number(one.errno))) return true;
+    if (/no such column|has no column named|column .+ does not exist/i.test(String((one as { message?: unknown }).message))) return true;
+  }
+  return false;
+}
+
 /**
- * Insert-only writes as the reference takes them: the first of a batch to claim a uuid goes on; a later
- * one of the same uuid fails the persist (`"fail"`) or is dropped (`"ignore"`).
+ * Insert-only writes as the reference takes them: the first of a batch to claim a uuid goes on; one whose uuid an
+ * earlier insert or save of the batch has fails the persist (`"fail"`) or is dropped (`"ignore"`).
  */
-function claimInserts(changes: PersistedChange[]): PersistedChange[] {
+function claimInserts(queued: readonly PersistedChange[]): PersistedChange[] {
+  if (!queued.some((change) => change.insert)) return [];
   const claimed = new Set<string>();
-  return changes.filter((change) => {
+  return queued.filter((change) => {
     const key = `${change.model}\0${String(change.record.uuid)}`;
     if (!claimed.has(key)) {
       claimed.add(key);
-      return true;
+      return change.insert !== undefined;
     }
+    if (!change.insert) return false;
     if (change.insert === "fail") throw new UniqueConstraintError(change.model, ["uuid"]);
     return false;
   });

@@ -33,6 +33,7 @@ import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.ts";
 import { SYNC_FEATURES } from "../core/SyncTarget.ts";
 import type { ConflictPolicy, SyncChange, SyncCursor, SyncPullResult, SyncPushResult, SyncRejection, SyncTarget } from "../core/SyncTarget.ts";
 import { generateUuid } from "../core/uuid.ts";
+import { notify } from "../core/notify.ts";
 import { eq, not, and, all, exists, inList, isNotNull } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { applyDerived, derivedFields, withDerivedDirty, withoutDerived, type DerivedField } from "../repository/derived.ts";
@@ -1983,11 +1984,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       // Field by field, the server's latest change isn't all it has of the record.
       this.startOver ||= this.fieldLevel;
     }
-    try {
-      this.onRejected?.({ ...rejection, local: change.kind === "saved" ? { ...change.record } : null });
-    } catch {
-      // a notification hook must not stop the sync
-    }
+    notify(() => this.onRejected?.({ ...rejection, local: change.kind === "saved" ? { ...change.record } : null }));
   }
 
   /** Queue `next` (`null`: none), which `theirs` makes of the local record, in place of what is there; `over`: see `Aside`. */

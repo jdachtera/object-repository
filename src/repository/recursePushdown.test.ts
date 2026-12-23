@@ -54,6 +54,15 @@ describe("recurse in one statement", () => {
     });
   }
 
+  it("has those of one rank by uuid, on whatever way they are walked", async () => {
+    for (const backend of [new SQLiteBackend(new DatabaseSync(":memory:")), new InMemoryBackend(), new PolicyBackend(new SQLiteBackend(new DatabaseSync(":memory:")), { read: () => all() })]) {
+      const { nodes } = await setup(backend);
+      for (const uuid of ["n3", "n1", "n2"]) nodes.save(nodes.createInstance({ uuid, parent: "y", rank: 1 } as never));
+      await nodes.persist();
+      expect((await nodes.all().filter(eq("uuid", "y")).sort("rank").recurse({ uuid: "parent" })).map(({ record }) => record.uuid)).toEqual(["y", "n1", "n2", "n3"]);
+    }
+  });
+
   it("goes round a cycle once, however large the table: a record that is its own parent is for anybody to write", async () => {
     const db = new DatabaseSync(":memory:");
     const walked: number[] = [];

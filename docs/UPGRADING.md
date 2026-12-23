@@ -132,6 +132,12 @@ What an application on 3.0.0-rc.9 meets:
   refused and took these writes along: they had been lost without a word.
 - **Saves in memory and on IndexedDB** write only the fields that changed. Code that relied on a save to put back the
   whole record has to set the fields.
+- **Two managers over one store:** `create()`, `upsert()` and `removeWhere()` of one no longer store what another has saved
+  and not persisted. Call `persist()` on the manager that saved it.
+- **A removal that a `write` rule refuses** is told by `persist()`, not by `remove()`: the rule is asked about the stored
+  record. rc.9 asked it about `{ uuid }` alone, so most rules refused every removal of a repository.
+- **An insert after a save** of the same new record, in one flush (`InsertMode` of `Backend.save`), gives way or is refused
+  on every engine. rc.9 wrote it over the save in memory and on IndexedDB.
 - **`upsert()` and `restore()`** leave edits on a held instance unsaved. Call `save()` for them.
 - **While IndexedDB is blocked** by another tab, `persist()` rejects with `SchemaUpgradeBlockedError`, and so do the calls
   that wait behind it. Saves and removals stay queued, and the next `persist()` stores them in order; make a `create()`,
@@ -155,7 +161,10 @@ What an application on 3.0.0-rc.9 meets:
   `UniqueConstraintError`: both wrote over the record that had it.
 - **`createInstance({ uuid })`** makes an instance that `get(uuid)` and queries answer with only once it is saved.
 - **Records embedded in others** (`storage: "embed"`) are each their outer record's own. `children.get(uuid)` reads the
-  child's own table alone, and two parents that embed one uuid have an instance each.
+  child's own table alone, and two parents that embed one uuid have an instance each. Where a record stored by itself is
+  put into an embedding relation, a copy takes its place at the next read of the outer record: from then on, change the
+  copy. A patch of such a relation takes the child's values as its model has them (a `date()` as a `Date`), and a patch by
+  a path into any relation (`"shipTo.city"`) is refused: it was stored in a field of that name beside it.
 - **Relations in patches and new records:** a patch stores the reference, whatever object it is given; rc.9 stored the
   whole related record, with fields its readers may not be meant to see. Look for relations patched that way, and patch them
   again. `create()` and `save()` refuse `{ uuid }` alone for a relation with a `remoteProperty`, which emptied that record:
@@ -176,12 +185,19 @@ What an application on 3.0.0-rc.9 meets:
   with that error. Postgres had rolled all of it back, without a word.
 - **Unsaved edits** survive a query that reads the instance again on every engine. Code that relied on a
   query to throw them away on SQLite, IndexedDB or in memory has to do that itself.
+- **Access rules that compare with nothing:** `eq("owner", ctx.identity?.id)` for somebody who isn't signed in gave out the
+  records without an owner. It matches none now, and `neq()` all. To show those records to everybody, say so:
+  `or(isNull("owner"), …)`.
 - **Access policy:** where a `PolicyBackend` rule applies, a filter node of your own type is refused with
   `PolicyError`. Express it with the library's nodes, or read the model through the backend beneath the
   policy. A patch that sets the uuid is refused too.
 - **Searches:** a query has words, "phrases" and -exclusions and no other operator on any engine. On
   Postgres `or` was one: use `search(query, { match: "any" })`. Scores of Postgres searches with an
   exclusion or a hyphenated word differ from before, and a phrase stands within one field there.
+- **`updateOne` with `upsert` in `compat/mongo`** refuses an operator it doesn't know (`$min`, `$max`, `$rename`) when it
+  inserts too; rc.9 dropped it without a word. `$mul` gives 0 there and `$currentDate` the date.
+- **Where a column can't be added**, `orm.migrate()` rejects with an error that names it and the model. The driver's error,
+  with its `code`, is its `cause`.
 - **Computed values over `decimal()` and `bigint()`:** in a release candidate, `set(add(field("price"), 1))` and other
   expressions over such a field computed with 0 in its place. Records patched that way hold wrong amounts, which
   3.0 can't restore: look for such patches in your code, and correct the records from another source. Filters,
@@ -288,6 +304,8 @@ What an application on 3.0.0-rc.9 meets:
   push from other processes passes `{ judge: (change) => change }` to take part in that.
 - **Saves that aren't persisted when a sync runs** are stored by its `reconcile()`. If that is refused, the next
   `persist()` of the manager that saved them is refused with the same error, where it resolved before.
+- **In based mode with a SQLite store on the device**, edits made on rc.9 and not pushed when the device was updated come to
+  `onConflict` once, as they did after every restart of rc.9. They are kept.
 - **`reconcile()`** may reject with the code `NOT_STORED`, once a session: the device's store can't take a record the server
   has, or a model's name. Everything else was synced. Report it, and go on.
 - **Node ids and versions:** the sync server refuses versions of more than 512 bytes, or with U+0000 or a character from

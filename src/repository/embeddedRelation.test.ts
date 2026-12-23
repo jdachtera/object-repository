@@ -259,6 +259,16 @@ function runEmbedSuite(name: string, makeBackend: () => Backend) {
         expect(row).toEqual({ uuid: "p", title: "hi", author: { uuid: "a", name: "B", role: "x", badge: 1 }, likes: [like("one"), like("two")] });
       });
     });
+
+    it("refuses a patch by a path into one, which would be stored beside it", async () => {
+      const { orders } = defineOrders(new RepositoryManager({ backend: makeBackend() }));
+      await orders.create({ uuid: "o", ref: "A1", shipTo: { uuid: "a", city: "Berlin" }, items: [] });
+      for (const path of ["shipTo.city", "items.0.sku"]) {
+        await expect(orders.patch("o", { [path]: "x" } as never)).rejects.toThrow(`"${path}" can't be patched: a relation is set whole`);
+      }
+      await orders.patch("o", { shipTo: { uuid: "a", city: "Bonn" } });
+      expect((await orders.get("o"))!.shipTo).toMatchObject({ city: "Bonn" });
+    });
   });
 }
 

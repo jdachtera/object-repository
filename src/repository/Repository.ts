@@ -452,6 +452,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const before = this.storedValue(was, name) ?? empty;
       const after = this.storedValue(now, name) ?? empty;
       if (this.sameStored(name, after, before)) continue; // not changed by that write
+      changed = true; // (An edit that is stored now, too: what is computed from it hasn't been since.)
       if (this.editedSince(instance, was, name, property)) continue; // edited here: the local edit wins
       try {
         if (property.kind !== "scalar") {
@@ -464,7 +465,6 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         } else if (after !== null) this.take(instance, name, property, after);
         else if (property.nullable) instance[name] = null; // a nullable field reads null as null
         else delete instance[name];
-        changed = true;
         if (this.pending.has(this.holder, instance.uuid as Uuid)) {
           const adopted = this.adopted.get(instance) ?? new Map<string, JsonValue>();
           this.adopted.set(instance, adopted.set(name, after));
@@ -2059,6 +2059,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if ((op.kind === "push" || op.kind === "addToSet" || op.kind === "pull") && storedJsonType(this.properties, name) !== undefined) {
         const type = (property as { type: string }).type;
         throw new ValidationError([{ message: `${op.kind} on a ${type} field, which holds no list: set it whole, or declare an array()`, path: [name] }]);
+      }
+      const head = this.properties[name.split(".")[0]!] as AnyProperty | undefined;
+      if (!property && (head?.kind === "relationToOne" || head?.kind === "relationToMany")) {
+        throw new ValidationError([{ message: `"${name}" can't be patched: a relation is set whole, or its record is patched by itself.`, path: [name] }]);
       }
       if (property?.kind === "relationToOne" || property?.kind === "relationToMany") {
         ops[name] = this.relationOp(op, name, property);

@@ -391,7 +391,7 @@ describe("addIndex with portable where migrations own the schema", () => {
       PostgresBackend: "SELECT indexname AS name FROM pg_indexes WHERE schemaname = current_schema()",
       SQLiteBackend: "SELECT name FROM sqlite_master WHERE type = 'table'"
     }[backend.constructor.name];
-    const built = async () => ((catalog ? await orm.raw({ sql: catalog }) : []) as Array<{ name: string }>).map(({ name }) => name).filter((name) => /words|near/.test(name));
+    const built = async () => ((catalog ? await orm.raw({ sql: catalog }) : []) as Array<{ name: string }>).map(({ name }) => name).filter((name) => /^pi_.*(words|near)/.test(name));
     const add: Migration = {
       name: "0001_portable",
       up: (m) => {
@@ -401,7 +401,10 @@ describe("addIndex with portable where migrations own the schema", () => {
     };
     await orm.migrate([add]);
     const names = await built();
-    if (backend.constructor.name === "PostgresBackend") expect(names.sort()).toEqual(["pi_docs_near", "pi_docs_words", "pi_new_near", "pi_new_words"]);
+    if (backend.constructor.name === "PostgresBackend") {
+      const vectors = ((await orm.raw({ sql: "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'" })) as unknown[]).length > 0;
+      expect(names.sort()).toEqual(vectors ? ["pi_docs_near", "pi_docs_words", "pi_new_near", "pi_new_words"] : ["pi_docs_words", "pi_new_words"]);
+    }
     if (backend.constructor.name === "SQLiteBackend") expect(names).toEqual(expect.arrayContaining(["pi_docs__fts_words", "pi_new__fts_words"]));
     await build(backend, []).orm.migrate([add, { name: "0002_drop", up: (m) => SPECS.forEach(({ name }) => m.dropIndex(MODEL, name)) }]);
     expect((await built()).filter((name) => name.startsWith(MODEL))).toEqual([]);

@@ -117,6 +117,8 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
   nothing, wrote over the record that has it; a `__proto__` in a JSON body gave `create()` fields it doesn't list; a list
   or a number for a Mongo filter matched every record. All are refused now, or ignored.
   [deployment.md](docs/deployment.md) says what such a handler has to check itself.
+- An access rule that compares with something the context doesn't hold (`eq("owner", ctx.identity?.id)` for somebody who
+  isn't signed in) gave out the records without a value in that field (3.0.0-rc.9). It matches nothing now.
 - Two samples in the docs left a server open, so look at what you copied. With README's, anyone could store
   records without an owner (2.0.0 and 3.0.0-rc.9): its write rule refuses a caller without an identity now, and
   it passes a `context`. With the Durable Object's, anyone who reached the object could publish events to every
@@ -898,3 +900,19 @@ candidates here: earlier ones weren't tried one by one. Upgrade servers first; w
 - `RemoteBackend` reports its own writes once.
 - A repository no longer caches a query result read while a write to its model landed; that stale
   result was served to every later read of the same query.
+- SQL stores: a write of a relation, or of a field the model doesn't declare, dropped what the record held under other
+  fields from before they were declared. On D1 such a patch failed ("the row kept changing"), and `unset()` left the
+  value.
+- One stored float near the end of its range (1e308) made sorts by a path or list, searches and `recurse()` beside
+  arithmetic fail for everybody on Postgres and MySQL. They are worked out in memory then.
+- Mongo: `sum`, `min` and `max` of a `bigint()` field are exact past 64 bits, where they failed.
+- A value stored in another form than its field writes (a number in a `decimal()`, a text in a `date()`) hid a later
+  patch of the field from the instance at hand, whose next save then wrote the old value back.
+- A report no column has been picked for (`aggregate(() => ({}))`, `groupByMany([], …)`, `windowed(…, () => ({}))`) is
+  empty on SQL, not a syntax error.
+- A `computed()` field of a held instance follows its saved edits, not only patches.
+- `recurse()` has records of one rank by uuid on every engine and through a policy.
+- A patch by a path into a relation (`"shipTo.city"`) is refused. It was stored beside the relation, which kept its value.
+- An `onRejected` of `SyncBackend` that rejects no longer ends the process.
+- `WebSocketTransport`: a request that fails because the server closed the connection says why, with the server's close
+  reason.

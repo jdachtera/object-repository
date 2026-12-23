@@ -297,7 +297,9 @@ describe("sync hubs in several processes, on live servers", () => {
             const loops = [1, 2, 1, 2].map(async (hub, n) => {
               for (let round = 0; !done; round++) if (await push(hub, mallory, uuid, { title: `m${n}.${round}`, locked: "no" })) taken++;
             });
-            await new Promise((resolve) => setTimeout(resolve, 30));
+            // (On a busy machine it takes longer until the first is.)
+            do await new Promise((resolve) => setTimeout(resolve, 30));
+            while (!taken);
             const closing = i % 2 ? { locked: "yes", suspended: "no" } : { locked: "no", suspended: "yes" };
             const standing = async () => {
               const { locked, suspended } = standingChange(await hubs[0]!.standing([{ model: "Note", uuid }], ctx))!.record!;
@@ -318,7 +320,7 @@ describe("sync hubs in several processes, on live servers", () => {
       } finally {
         await engine.end();
       }
-    }, 60_000);
+    }, 120_000);
 
     it(`compare and set: a push another process beats to the record many times over is still merged in [${name}]`, async (context) => {
       const engine = await setup();

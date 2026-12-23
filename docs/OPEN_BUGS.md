@@ -17,6 +17,8 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `guard-in-a-batching-transaction`, probed, on rc.9 too: inside `orm.transaction()` on every store but Postgres and MySQL, a patch reads first and is written at the commit. Ten transactions at once that each spend the last ten credits behind a guard all succeed in memory, on SQLite and IndexedDB, and nine on Mongo, a replica set among them; increments are lost the same way. Outside a transaction, a guarded patch holds everywhere ([deployment.md](deployment.md)). It needs the patched records held to what was read, at the commit.
 - `cascade-of-a-request`, probed, by design: a related object with fields of its own, given to `create()` or `save()` for a relation with a `remoteProperty`, is written to its own model. Taken from a request, it writes there what the request says ([deployment.md](deployment.md#route-handlers-of-your-own)).
 - `work-per-record`, probed: the cost of an expression in memory is its size times the records. 1,000 case-folded matches over 5,000 records take 3.5 s of the process, 100 date keys in timezones 4.4 s. Bound a client's requests with `maxRows` and the filters its rules allow.
+- `large-record-save`, probed: saving one changed field of a record that holds a document of 80 KB takes about 3 ms of the process, 0.3 ms on rc.9: every field is compared with what was read, and SQL encodes the whole record. `patch()` writes the field alone.
+- `patch-where-per-record`, probed, on rc.9 too, by design: `patchWhere` through a server or behind a policy takes 6 to 9 statements a record, for each is judged. 2,100 records on Postgres take 4 to 5 s. Give a job of the server's own the backend beneath the policy.
 - `result-bytes-after-the-read`, read: `maxResultBytes` is checked once the store has handed over all rows of a query, and a sync pull reads up to `maxChanges` changes before it looks at their size. Set `maxRows` and `maxChanges` lower where records are large.
 - `restrict-swept-along`, probed, on rc.9 too: a hard removal that `onDelete: "restrict"` forbids, queued by one manager and taken along by the `persist()` of another over the same store, is stored without the check. The first manager's own `persist()` then rejects with `ReferenceRestrictError` although the record is gone.
 - `lost-commit-outside-instance`, probed: an instance held outside a transaction is saved in it through `tx.repository()`, and the commit's answer is lost. Setting the field back to its old value and saving writes nothing, and the store keeps the transaction's value.
@@ -33,7 +35,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 
 ### Queries
 
-- `overflow-unseen-by-filters`, probed on the SQL engines: a value written before its field had a column is shown by reads, while filters, sorts and counts take the field for null. A `dropField` leaves that copy, so it shows again if the field is declared once more.
+- `overflow-unseen-by-filters`, probed on the SQL engines: a value written before its field had a column is shown by reads, while filters, sorts and counts take the field for null. A `dropField` leaves that copy, so it shows again if the field is declared once more. The first write of a record that touches the overflow (a relation, an undeclared field, a field that is cleared) moves the value into its column. A unique index doesn't hold a value that stands only there against others, and it never moves.
 - `infinite-aggregates`, probed: `max` and `sum` over a computed value past what a double holds are Infinity on SQLite and Mongo, where the reference leaves such numbers out. Inside `orm.transaction()` on Postgres, a statement that computes one ends the transaction.
 - `mongo-year-of-odd-text`, probed: a date part of U+2028 or of `[]` in an undeclared field is null on Mongo and 1970 in the reference.
 - `odd-comparands`, probed: a filter on an undeclared field with U+0000 is an error on Postgres, `inList(path, [{ "$gt": "" }])` one on Mongo, `exists()` with something other than a boolean differs between engines, and `eq("__proto__", {})` matches every record in memory.
@@ -43,7 +45,6 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `mongo-null-in-array`, probed: on Mongo, `isNull` and `isNotNull` take an array holding a null for a null on a field nobody declared, and on a path that a declared index names (there the test that reads the index is kept). On other `embedded()` fields they no longer do.
 - `mongo-between-nulls`, probed: on Mongo, `between(path, null, null)` on a path into an `embedded()` field also matches records without the path.
 - `mongo-ends-with-newline`, probed: on Mongo, `endsWith(field, "abc")` also matches "abc" followed by a newline.
-- `mongo-bigint-sum`, probed: on Mongo, a `sum` over a `bigint()` field that passes 2^63 throws "outside the 64-bit integer range", where the others add on.
 - `infinity`, probed: `Infinity` as a comparand or literal isn't bound as a value. On SQLite and D1, `notInList(floatField, [Infinity])` finds nothing. On MySQL every filter with it fails, and so does an aggregate or a group key over such a literal on every SQL engine.
 - `bigint-comparand-on-integer`, probed on every engine: `eq("i", 5n)`, and the other comparisons with a bigint, never match an `integer()` field.
 - `zoned-date-before-100`, probed: a date part with a timezone gives the wrong day of the week for the years 0 to 99, and the year without its era before the year 1, wherever the reference computes it.
@@ -77,6 +78,7 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `multiwrite-old-secondary`, probed: a secondary of `multiWriteBackend` that has no `takePending` (a backend of one's own from before it) keeps a batch the primary refused, and flushes it with the next `persist()`.
 - `object-in-text-column`, probed: with `models: null` on a server, an object or array sent for a `text()` column is stored as `[object Object]` on MySQL or as an array literal on Postgres, and fails on SQLite.
 - `mongo-text-index-remembered`, read: `MongoBackend` notes at the start which text index a collection has. If another process replaces it during a rolling deploy, searches run against the new one until a restart.
+- `undeclared-models-by-case`, read: on SQLite, two models that nobody declared (`models: null` on a server) and whose names differ only in the case of their letters share one table. A clash with a declared one is refused.
 - `older-dialect-whole-embedded`, probed: a filter on a whole `embedded()` field through a `SqlDialect` written for 3.0.0-rc.9 fails on SQLite with "bad JSON path". It does on rc.9 too.
 
 - `changes-unwritten-fields`, probed: an event of `changes()` on SQL and Mongo gives the fields a save didn't write as the saver knew them. Repositories correct that for themselves, a subscriber of the raw feed can't.
@@ -128,3 +130,5 @@ feature fails in ordinary use. medium: a plausible edge case. low: the rest.
 - `held-feed-not-resumed`, read: while the server hasn't noticed that an old connection is dead (a sleeping laptop), a client that reconnects can't resume its feed and reads again.
 - `client-answer-size`, probed: `HttpTransport` and `WebSocketTransport` don't bound what they read, so a server can fill a client's memory. `StreamTransport` has `maxFrameBytes`.
 - `client-redirects`, read: `HttpTransport` follows redirects, and `fetch` sends custom headers, an API key say, along to another host.
+- `durable-object-any-page`, read: a `DurableObjectSocketHost` without a `context` doesn't refuse pages of other hosts, as `attachWebSocketServer` does. Deployed, anybody reaches it anyway; under `wrangler dev` every page the developer opens does.
+- `listener-untold`, probed: a `WebSocketTransport` that only listens isn't told why the server closed its connection. A request that fails says it.

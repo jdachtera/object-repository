@@ -143,6 +143,8 @@ describe("a replica's store answers itself", () => {
     await engines.exclusive(engine.name, async () => {
       const store = await engine.open();
       if (!store) return test.skip();
+      const raw = (store as unknown as { raw(query: unknown, ctx: unknown): Promise<unknown[]> }).raw.bind(store);
+      if (!(await raw({ sql: "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'", params: [] }, ctx)).length) return test.skip("the server has no pgvector");
       const { backend } = await replica(store);
       expect(isVectorSearching(backend)).toBe(true);
       const search = { field: "near", vector: [1, 0, 0.1], metric: "cosine" as const, limit: 3 };
