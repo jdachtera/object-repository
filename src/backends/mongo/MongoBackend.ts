@@ -2141,8 +2141,9 @@ export class MongoBackend
    */
   private storedChange(change: PersistedChange): { stored: Record<string, unknown>; unset: Record<string, string>; whole: boolean } {
     const dirty = change.insert ? undefined : change.dirty;
-    const fields = dirty ? Object.fromEntries(dirty.filter((f) => f in change.record).map((f) => [f, change.record[f]])) : change.record;
-    const removed = dirty?.filter((f) => change.record[f] === undefined) ?? [];
+    const given = new Map(Object.entries(change.record)); // (a field may be called what every object has, `constructor`)
+    const fields = dirty ? Object.fromEntries(dirty.filter((f) => given.has(f)).map((f) => [f, given.get(f)!])) : change.record;
+    const removed = dirty?.filter((f) => given.get(f) === undefined) ?? [];
     const stored = toStoredFields(fields, change.model, this.identityFor(change.model), this.natives(change.model));
     const unset: Record<string, string> = Object.fromEntries(removed.map((f) => [f, ""]));
     // The BSON date copy of each TTL field this write sets (or clears).

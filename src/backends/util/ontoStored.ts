@@ -48,10 +48,13 @@ export const isAsStored = (record: JsonObject): boolean => exact.has(record);
 export const namesFields = (change: PersistedChange): boolean => change.dirty !== undefined && !change.insert;
 
 function withFields(record: JsonObject, from: JsonObject, fields: readonly string[]): JsonObject {
-  const next = { ...record };
+  // (As entries: a field may be called what every object has, `constructor`.)
+  const next = new Map(Object.entries(record));
+  const given = new Map(Object.entries(from));
   for (const field of fields) {
-    if (from[field] === undefined) delete next[field];
-    else next[field] = from[field];
+    const value = given.get(field);
+    if (value === undefined) next.delete(field);
+    else next.set(field, value);
   }
-  return next;
+  return Object.fromEntries(next);
 }

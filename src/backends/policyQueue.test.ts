@@ -128,7 +128,7 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
 
 /**
  * A flush that is judged again because someone wrote in between is one flush to everybody else. The hook beneath runs once
- * more, and its first line goes with what it was for.
+ * more, and is told of each of its lines what became of what it was for.
  */
 for (const alone of [true, false]) {
   const how = alone ? "a client's, alone" : "the application's, with what is queued beneath";
@@ -140,10 +140,12 @@ for (const alone of [true, false]) {
     const job = define(store, system);
     await job.orm.ready();
     await job.posts.create({ uuid: "p", tenant: "b", title: "first", note: "0" });
-    let lines = 0;
+    const lines: Promise<string>[] = [];
     const log = define(store, system);
     const beforeSave = (_model: string, record: JsonObject) => {
-      if (record.uuid === "p") log.posts.save(log.posts.createInstance({ uuid: `line ${++lines}`, tenant: "a", title: "" }));
+      if (record.uuid !== "p") return;
+      const line = log.posts.save(log.posts.createInstance({ uuid: `line ${lines.length + 1}`, tenant: "a", title: "" })).persist();
+      lines.push(line.then(() => "stored", () => "not stored"));
     };
     // (A hidden value that has changed has a save of the whole record made again: it is to be kept.)
     const hide = (_model: string, ctx: Context) => (ctx === system ? null : ["note"]);
@@ -174,7 +176,8 @@ for (const alone of [true, false]) {
     store.query = query;
     const uuids = async () => (await job.posts.all().listUuids()).sort();
     const before = await uuids();
-    expect([lines, before.filter((uuid) => uuid.startsWith("line"))]).toEqual([3, ["line 3"]]);
+    expect(before.filter((uuid) => uuid.startsWith("line"))).toEqual(["line 3"]);
+    expect(await Promise.all(lines)).toEqual(["not stored", "not stored", "stored"]);
     expect(before.includes("report")).toBe(!alone);
     await job.posts.persist();
     await log.posts.persist(); // has nothing left

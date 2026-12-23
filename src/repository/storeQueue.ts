@@ -296,7 +296,7 @@ export type Again = (error: unknown) => Promise<(() => void) | undefined>;
 /**
  * `flush` what `queue` queues for `own`, and then what `again` has it queue instead, until it is stored or has failed. For
  * everybody else it is one flush: what goes along with it is told what became of the last. `carried`: how much `own` carried
- * before; what it carries besides are writes of hooks, which run again.
+ * before; what it carries besides are writes of hooks, which run again: each is told of the flush it wrote for (`outcome`).
  */
 async function repeatedly(
   own: Batch,
@@ -307,7 +307,7 @@ async function repeatedly(
 ): Promise<PersistResult> {
   for (;;) {
     try {
-      return await flush(queue);
+      return await (own.outcome = flush(queue));
     } catch (error) {
       const next = await again?.(error);
       if (!next) throw error;
@@ -339,8 +339,7 @@ export async function flushAlone(
     return store.flush(own, backend, ctx);
   });
   try {
-    own.outcome = repeatedly(own, queue, flush, again, own.carried.length);
-    const result = await own.outcome;
+    const result = await repeatedly(own, queue, flush, again, own.carried.length);
     own.settle(result);
     return result;
   } catch (error) {
@@ -373,32 +372,30 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
   const along = new Batch();
   waiting.claim(along, store);
   waiting.waiting.add(along);
-  own.outcome = (async () => {
-    try {
+  const flush = async (now: () => void): Promise<PersistResult> => {
+    if (now === queue) {
       if (along.carried.length && !(waiting.isInOrder && waiting.waiting.size === 1)) await along.ready();
       if (along.isRequeued) await along.outcome!.catch((error: unknown) => Promise.reject(notBegun(error))); // with one before it
-      const flush = (now: () => void) => {
-        if (now !== queue) {
-          own.queue = undefined;
-          waiting.within(own, store, now);
-        }
-        return waiting.within(own, store, () => {
-          store.restorePending!(along.queue!);
-          waiting.launch(along);
-          return waiting.flush(own, store, ctx);
-        });
-      };
-      const result = await repeatedly(own, queue, flush, again);
-      along.settle(result);
-      own.settle(result);
-      return result;
-    } catch (error) {
-      const isKept = forgetFlush(error);
-      if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
-      else along.drop(error);
-      own.drop(error);
-      throw isKept ? notBegun(error) : error;
+    } else {
+      own.queue = undefined;
+      waiting.within(own, store, now);
     }
-  })();
-  return own.outcome;
+    return waiting.within(own, store, () => {
+      store.restorePending!(along.queue!);
+      waiting.launch(along);
+      return waiting.flush(own, store, ctx);
+    });
+  };
+  try {
+    const result = await repeatedly(own, queue, flush, again);
+    along.settle(result);
+    own.settle(result);
+    return result;
+  } catch (error) {
+    const isKept = forgetFlush(error);
+    if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
+    else along.drop(error);
+    own.drop(error);
+    throw isKept ? notBegun(error) : error;
+  }
 }
