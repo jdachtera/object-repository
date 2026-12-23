@@ -128,6 +128,11 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
 - With hooks as well, wrap the store in them and the policy around both: `new PolicyBackend(new HooksBackend(store,
   hooks), rules)`. A hook then sees each record as it will be stored, and may set a field the caller can't.
 - `orm.raw()` is not covered by any policy: don't expose it to callers.
+- **`onDelete` isn't enforced on what a client removes.** A remote client applies it itself, over the records it can
+  see: `restrict` doesn't hold where what references the record is hidden from it (another tenant's invoice, say),
+  `cascade` and `setNull` leave such records as they are, and a modified client needn't apply any of it. A server
+  that relies on a relation's `onDelete` refuses such removals in `write`, does them in a command through a manager
+  that sees every record, or has a foreign key in the database.
 
 Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (see [sync.md](sync.md)).
 
