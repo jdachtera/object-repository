@@ -618,11 +618,13 @@ export class SqlBackend
     const covering = rows.filter((row) => reads.test(over(String(row.sql))));
     if (!covering.length) return statements;
     // An amount is stored as digits of its own, which the number in a predicate doesn't compare with.
-    const compares = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find((row) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "")) : undefined;
+    const inPredicate = (row: Record<string, unknown>) => reads.test(/ WHERE (.*)$/is.exec(String(row.sql))?.[1] ?? "");
+    const compares = op.kind === "retypeField" && decimalSpec(op.to) ? covering.find(inPredicate) : undefined;
     if (compares) {
       throw new Error(
-        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(compares.name)}" is over the records where that field compares with a number, ` +
-          `and would be over others once it holds amounts. Drop the index in the migration first (dropIndex), and declare it anew after.`
+        `Can't retype "${op.field}" on "${op.model}" on SQLite: the index "${String(compares.name)}" is over the records where ` +
+          `that field compares with a number, and would be over others once it holds amounts. Drop the index in the migration ` +
+          `first (dropIndex), and declare it anew after.`
       );
     }
     const drops = covering.map((row) => ({ sql: this.dialect.dropIndex(op.model, String(row.name)), params: [] }));
@@ -2528,8 +2530,9 @@ export class SqlBackend
             }
             // A row that is there takes `updateColumns` alone, but the server looks at every value. One of a field nobody
             // declares is read as a number, and rounded past 2^53 it may be out of its own column's range.
+            const kept = (i: number) => locked && updateColumns !== undefined && !updateColumns.includes(columns[i]!);
             const passes = (value: unknown, i: number) =>
-              locked && typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER && updateColumns && !updateColumns.includes(columns[i]!) ? 0 : value;
+              typeof value === "number" && Math.abs(value) > Number.MAX_SAFE_INTEGER && kept(i) ? 0 : value;
             const params = chunk.flatMap((c) => this.encodeRow(model, c.record).map(passes));
             await exec.run(this.dialect.upsertMany(model, columns, chunk.length, updateColumns), params);
           }

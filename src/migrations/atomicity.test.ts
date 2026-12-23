@@ -491,8 +491,12 @@ describe("an interrupted record pass", () => {
 
 describe("a run that fails part-way on a table", () => {
   const login = { name: "login", unique: true };
-  const layout = { fields: [{ name: "address", type: "text" }, { name: "n", type: "integer" }], indexes: [{ ...login, fields: [{ path: "address" }] }] };
-  const indexes = (db: InstanceType<typeof DatabaseSync>) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'Doc_login'").all().map((row) => row.sql);
+  const layout = {
+    fields: [{ name: "address", type: "text" }, { name: "n", type: "integer" }],
+    indexes: [{ ...login, fields: [{ path: "address" }] }]
+  };
+  const indexes = (db: InstanceType<typeof DatabaseSync>) =>
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'Doc_login'").all().map((row) => row.sql);
   const started = async (fields = [{ name: "email", type: "text" }, { name: "n", type: "integer" }]) => {
     const db = new DatabaseSync(":memory:");
     const backend = new SQLiteBackend(db);
@@ -530,7 +534,11 @@ describe("a run that fails part-way on a table", () => {
     const db = await started();
     const backend = new SQLiteBackend(db);
     const fields = [{ name: "email", type: "text" }, { name: "n", type: "integer" }];
-    const up: Migration["up"] = (m) => (m.addIndex("Doc", { ...login, fields: ["email"] }), m.dropIndex("Doc", "login"), m.addIndex("Doc", { name: "login", fields: ["email"] }));
+    const up: Migration["up"] = (m) => {
+      m.addIndex("Doc", { ...login, fields: ["email"] });
+      m.dropIndex("Doc", "login");
+      m.addIndex("Doc", { name: "login", fields: ["email"] });
+    };
     const options = { models: { Doc: { fields, indexes: [{ name: "login", fields: [{ path: "email" }] }] } } };
     // The index is gone, and the answer is lost.
     const { exec } = backend as unknown as { exec: { run(sql: string, params: unknown[]): Promise<unknown> } };

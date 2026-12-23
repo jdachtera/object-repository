@@ -27,8 +27,8 @@ async function start(
   reported?: string[]
 ) {
   const schema = version && { schemaVersion: version[0], minSupportedSchemaVersion: version[1] };
-  const onProvisionError = (_model: string, error: unknown) => void reported?.push((error as Error).message);
-  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}), ...(reported ? { onProvisionError } : {}) });
+  const report = reported && { onProvisionError: (_model: string, error: unknown) => void reported.push((error as Error).message) };
+  const orm = new RepositoryManager({ backend: restarted(backend), ...(schema ? { schema } : {}), ...report });
   const docs = orm.define({ name, properties, indexes } as never) as any;
   await orm.ready();
   return { orm, docs };
@@ -164,9 +164,7 @@ describe("a field renamed aside, and a new one under its name", () => {
     };
     await orm.migrate([{ name: "taken", up, transforms: { double: (row) => ({ ...row, score: Number(row.score) * 2 }) } }]);
     const reported: string[] = [];
-    const again = new RepositoryManager({ backend: restarted(backend), onProvisionError: (_model, error) => reported.push((error as Error).message) });
-    const docs = again.define({ name: "rnm_taken", properties: next() } as never) as any;
-    await again.ready();
+    const { docs } = await start(backend, "rnm_taken", next(), undefined, [], reported);
     return [(await docs.all().list()).map(({ enabled, active }: any) => [enabled, active]), reported];
   });
 
@@ -195,13 +193,17 @@ describe("a rename onto the column that is there, while a build before it still 
       const { orm } = await start(backend, "rnm_live", { address: text() });
       // Right after the statement that moves the values, or in vain where the table is locked until the rename is through.
       let written: Promise<unknown> | undefined;
-      type Exec = { run(sql: string, params: unknown[]): Promise<unknown>; transaction?(fn: (tx: Exec) => Promise<unknown>, options?: unknown): Promise<unknown> };
+      type Exec = {
+        run(sql: string, params: unknown[]): Promise<unknown>;
+        transaction?(fn: (tx: Exec) => Promise<unknown>, options?: unknown): Promise<unknown>;
+      };
+      const write = () => old.docs.patch("a", { email: "during" }).then(() => "stored", () => "refused");
       const watch = (exec: Exec): Exec => {
         const run = exec.run.bind(exec);
         return Object.assign(exec, {
           run: async (sql: string, params: unknown[]) => {
             const rows = await run(sql, params);
-            if (/^UPDATE "rnm_live" SET "address" = "email"/.test(sql)) written ??= old.docs.patch("a", { email: "during" }).then(() => "stored", () => "refused");
+            if (/^UPDATE "rnm_live" SET "address" = "email"/.test(sql)) written ??= write();
             await new Promise((resolve) => setTimeout(resolve, written ? 20 : 0));
             return rows;
           }
@@ -211,7 +213,8 @@ describe("a rename onto the column that is there, while a build before it still 
       const transaction = exec.transaction!.bind(exec);
       watch(exec).transaction = (fn, options) => transaction((tx) => fn(watch(tx)), options);
       await orm.migrate([{ name: "rename", up: (m) => m.renameField("rnm_live", "email", "address", "text") }]);
-      expect([await written, (await (await start(backend, "rnm_live", { address: text() })).docs.get("a")).address]).toEqual(["refused", "before"]);
+      const { docs } = await start(backend, "rnm_live", { address: text() });
+      expect([await written, (await docs.get("a")).address]).toEqual(["refused", "before"]);
     });
   }
 });
@@ -244,7 +247,10 @@ describe("an index over several fields, one of which goes", () => {
     await orm.migrate([{ name: "rename", up: (m) => (follows ? m.renameField("rnm_seat", "nr", "number", "integer") : steps(m)) }]);
     const reported: string[] = [];
     const { docs } = await start(backend, "rnm_seat", { row: integer(), number: integer() }, undefined, indexes, reported);
-    const writes = [await outcome(docs.create({ uuid: "s3", row: 7, number: 3 })), await outcome(docs.create({ uuid: "s4", row: 7, number: 2 }))];
+    const writes = [
+      await outcome(docs.create({ uuid: "s3", row: 7, number: 3 })),
+      await outcome(docs.create({ uuid: "s4", row: 7, number: 2 }))
+    ];
     return [writes, reported, (await docs.all().sort("uuid").list()).map(({ row, number }: any) => [row, number])];
   });
 });

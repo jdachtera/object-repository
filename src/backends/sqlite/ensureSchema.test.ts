@@ -68,7 +68,10 @@ describe("ensureSchema: false", () => {
     const contacts = orm.define({ name: "email", properties: { kind: text(), value: text() }, indexes: [kinds] });
     const fields = ["kind", "value", "email"].map((name) => ({ name, type: "text" }));
     await orm.migrate([
-      { name: "1", up: (m) => m.createModel("email", fields, [{ ...kinds, where: kinds.where.serialize() }, { name: "mail", fields: ["email"] }]) },
+      {
+        name: "1",
+        up: (m) => m.createModel("email", fields, [{ ...kinds, where: kinds.where.serialize() }, { name: "mail", fields: ["email"] }])
+      },
       { name: "2", up: (m) => m.dropField("email", "email") }
     ]);
     expect(raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all()).toEqual([{ name: "email_kind" }]);

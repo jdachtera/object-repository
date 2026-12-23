@@ -382,7 +382,10 @@ describe("an index step beside a unique index the application declares", () => {
       { uuid: "a", email: "z@x", n: 1, bio: "one" },
       { uuid: "b", email: "z@x", n: 2 }
     ]);
-    const { orm, items } = build(backend, props, undefined, [{ name: "by_email", fields: ["email"], unique: true }, { name: "words", fields: ["bio"], text: true }]);
+    const { orm, items } = build(backend, props, undefined, [
+      { name: "by_email", fields: ["email"], unique: true },
+      { name: "words", fields: ["bio"], text: true }
+    ]);
     await orm.ready().catch(() => {}); // the database refuses the unique index, until the migration has run
     await orm.migrate([
       {

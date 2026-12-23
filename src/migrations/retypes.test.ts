@@ -263,9 +263,10 @@ onEveryEngine(engines, "a pass over records leaves the 64-bit integers of a fiel
   const old = await defined(backend, "rty_edge", { id: bigint(), note: text() });
   for (const [i, id] of ids.entries()) await old.docs.create({ uuid: `r${i}`, id, note: "n" });
   const { orm } = await defined(backend, "rty_edge", { note: text() });
-  const note: Migration = { name: "note", up: (m) => m.transform("rty_edge", "note", ["note"]), transforms: { note: (row) => ({ ...row, note: "seen" }) } };
-  await orm.migrate([note]);
-  return (await (await defined(backend, "rty_edge", { id: bigint(), note: text() })).docs.all().sort("uuid").list()).map(({ id, note }: any) => [String(id), note]);
+  const transforms: Migration["transforms"] = { note: (row) => ({ ...row, note: "seen" }) };
+  await orm.migrate([{ name: "note", up: (m) => m.transform("rty_edge", "note", ["note"]), transforms }]);
+  const { docs } = await defined(backend, "rty_edge", { id: bigint(), note: text() });
+  return (await docs.all().sort("uuid").list()).map(({ id, note }: any) => [String(id), note]);
 }, 120_000, { "Postgres (pg-mem)": "it reads an integer past 2^53 as a rounded number" });
 
 onEveryEngine(engines, "a rollback that would narrow a type is refused, and changes nothing", async (backend) => {
