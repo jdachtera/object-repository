@@ -92,7 +92,8 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
       const orm = new RepositoryManager({ backend });
       const items = orm.define({ name: "Item", properties });
       await (migrations.length ? orm.migrate(migrations) : orm.ready());
-      const rows = async () => (await items.all().sort("uuid").list()).map((item) => Object.fromEntries(Object.entries({ ...item }).filter(([, value]) => value != null)));
+      const plainly = (item: object) => Object.fromEntries(Object.entries({ ...item }).filter(([, value]) => value != null));
+      const rows = async () => (await items.all().sort("uuid").list()).map(plainly);
       const change = async (uuid: string, values: JsonObject) => {
         items.save(Object.assign((await items.get(uuid)) as object, values) as never);
         await items.persist();
@@ -125,7 +126,10 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
         m.addField("Item", "state", "text", { fill: "open" });
       }
     };
-    const schemas: [PropertyMap, PropertyMap] = [{ code: integer(), name: text() }, { code: text(), name: text(), state: text({ required: true }) }];
+    const schemas: [PropertyMap, PropertyMap] = [
+      { code: integer(), name: text() },
+      { code: text(), name: text(), state: text({ required: true }) }
+    ];
     const { heard, migrated, device, other } = await upgraded(store(), schemas, { code: 7, name: "a" }, { code: 12 }, migration);
     const expected = ["new", "old"].map((uuid) => ({ uuid, code: "12", name: "a", state: "open" }));
     expect({ heard, migrated, device, other }).toEqual({ heard: [], migrated: expected, device: expected, other: expected });
@@ -146,7 +150,10 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
         m.transform("Item", "cents", ["cents", "price"]);
       }
     };
-    const schemas: [PropertyMap, PropertyMap] = [{ price: integer({ required: true }), name: text() }, { cents: integer({ required: true }), name: text() }];
+    const schemas: [PropertyMap, PropertyMap] = [
+      { price: integer({ required: true }), name: text() },
+      { cents: integer({ required: true }), name: text() }
+    ];
     const { heard, migrated, device, other } = await upgraded(store(), schemas, { price: 7, name: "a" }, { price: 12 }, migration);
     const expected = ["new", "old"].map((uuid) => ({ uuid, cents: 1200, name: "a" }));
     expect({ heard, migrated, device, other }).toEqual({ heard: [], migrated: expected, device: expected, other: expected });
@@ -154,7 +161,11 @@ describe.each(MODES)("edits made offline before a migration [%s]", (mode) => {
   });
 
   it.each(stores)("go with a record a transform removes: %s", async (_name, store) => {
-    const migration: Migration = { name: "0001_clean", transforms: { clean: (row) => (row.code === 12 ? null : { ...row }) }, up: (m) => m.transform("Item", "clean", ["code"]) };
+    const migration: Migration = {
+      name: "0001_clean",
+      transforms: { clean: (row) => (row.code === 12 ? null : { ...row }) },
+      up: (m) => m.transform("Item", "clean", ["code"])
+    };
     const properties: PropertyMap = { code: integer(), name: text() };
     const { heard, migrated, other } = await upgraded(store(), [properties, properties], { code: 7, name: "a" }, { code: 12 }, migration);
     expect({ heard, migrated, other }).toEqual({ heard: [], migrated: [], other: [{ uuid: "old", code: 7, name: "a" }] });

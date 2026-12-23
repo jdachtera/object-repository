@@ -124,7 +124,13 @@ describe.each(MODES)("a request that gets no answer [%s]", (mode) => {
       const { remote } = serving(mode);
       const { how, target } = dying(remote);
       /** The push that got no answer reaches the server between the next reconcile's pull and its push. */
-      const slow: SyncTarget = { ...target, push: async (changes, c, o) => { if (how.hang === null) await how.letGo(); return target.push(changes, c, o); } };
+      const slow: SyncTarget = {
+        ...target,
+        push: async (changes, c, options) => {
+          if (how.hang === null) await how.letGo();
+          return target.push(changes, c, options);
+        }
+      };
       const a = open(slow, "A", mode, { sync: { requestTimeoutMs: LIMIT } });
       const b = open(remote, "B", mode);
       await a.notes.create({ uuid: "n1", title: "0", body: "0" });

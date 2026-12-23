@@ -21,7 +21,7 @@ const merge: SyncMerge = ({ uuid, base, ours, theirs }) => ({
   }))
 });
 
-/** A device with two tabs and another device, which all have a note. `during`: what happens in the second tab while the first one's next request is answered. */
+/** A device with two tabs and another device, which all have a note. `during`: what happens while a request of the first tab is answered. */
 async function devices(mode: Mode, merging = false) {
   const { remote } = serve(mode, merging ? { target: { merge } } : {});
   const during: { pull?: () => Promise<unknown>; push?: () => Promise<unknown> } = {};
@@ -62,7 +62,9 @@ describe.each(MODES)("two tabs over one local store [%s]", (mode) => {
     const heard = [...tab.heard, ...other.heard];
     if (mode === "based") {
       // Neither edit knew of the other: the server has B's, and this device its own and the question.
-      expect([heard.slice(0, 1), await tab.rows(), await b.rows()]).toEqual([["conflict n1"], [{ uuid: "n1", title: "0", body: "A's" }], [{ uuid: "n1", title: "B's", body: "0" }]]);
+      expect(heard[0]).toBe("conflict n1");
+      expect(await tab.rows()).toEqual([{ uuid: "n1", title: "0", body: "A's" }]);
+      expect(await b.rows()).toEqual([{ uuid: "n1", title: "B's", body: "0" }]);
       await other.edit("n1", { title: "B's" });
       await settle([other, tab, b]);
     }
