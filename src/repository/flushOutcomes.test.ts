@@ -636,6 +636,36 @@ describe("a write that a layer refuses as it is queued", () => {
     return out;
   });
 
+  onEveryEngine(engines, "isn't served as if it were stored, where an upsert() or a create() made it", async (backend) => {
+    const { save: seed, items: seeded } = await open(backend);
+    seed("a");
+    await seeded.persist();
+    const beforeSave = (_model: string, record: { n?: unknown }) => {
+      if (record.n === 7) throw new Error("no");
+    };
+    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave }));
+    expect((await items.get("a"))!.n).toBe(0);
+    const refused = [
+      await told(items.upsert(eq("uuid", "a"), { set: { n: 7 } })),
+      await told(items.upsert(eq("uuid", "x"), { set: { key: "x", n: 7 } })),
+      await told(items.create({ uuid: "y", key: "y", n: 7 }))
+    ];
+    const served = [(await items.get("a"))!.n, await items.get("x"), await items.get("y")];
+    // Nor is what was refused written with a later change.
+    const a = (await items.get("a"))!;
+    a.key = "other";
+    items.save(a);
+    save("b");
+    await items.persist();
+    const out = [refused, served, (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.key, one.n])];
+    expect(out).toEqual([
+      [["Error: no"], ["Error: no"], ["Error: no"]],
+      [0, null, null],
+      [["0", "taken", 0], ["1", "one", 0], ["a", "other", 0], ["b", "b", 0]]
+    ]);
+    return out;
+  });
+
   onEveryEngine(engines, "leaves nothing of it for the next persist()", async (backend) => {
     const { items: seeded, save: seed, stored } = await open(backend);
     for (const uuid of ["a", "b", "c"]) seed(uuid);

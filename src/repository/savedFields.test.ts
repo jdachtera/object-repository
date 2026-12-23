@@ -9,6 +9,7 @@ import { RepositoryManager } from "./RepositoryManager.js";
 import { decimal, embedded, integer, text } from "../properties/factories.js";
 import { eq, gt } from "../expressions/builders.js";
 import { inc, set } from "./patch.js";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
 import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { UniqueConstraintError } from "../backends/util/unique.js";
 import { SYSTEM_CONTEXT as ctx, type JsonObject } from "../core/types.js";
@@ -70,6 +71,20 @@ describe("a patch() between a save() and the flush of it", () => {
     // And it isn't taken for an edit.
     await items.save(item).persist();
     return { seen, stored: await stored(backend) };
+  });
+});
+
+describe("a patch() through a layer that reads the record and saves it", () => {
+  onEveryEngine(engines, "leaves the instance with what was saved just before it", async (backend) => {
+    const { items } = await open(new HooksBackend(backend, {}));
+    const item = items.createInstance({ uuid: "a", tag: "one", n: 1, place: "p", shelf: 1 });
+    await items.save(item).persist();
+    item.tag = "two";
+    items.save(item);
+    await items.patch("a", { n: inc(1) });
+    const seen = [item.tag, item.n, (await items.get("a"))?.tag, (await stored(backend))![0]];
+    expect(seen).toEqual(["two", 2, "two", "two"]);
+    return seen;
   });
 });
 

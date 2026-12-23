@@ -754,7 +754,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
     this.assertNotMigrating("restore()");
     const { field } = this.softDelete;
     (row as Record_)[field] = null;
-    await this.flushOwn(() => this.enqueueSave(row as Record_, undefined, new Set([field])));
+    await this.saveNow(row as Record_, new Set([field]));
     return row as InferModel<P>;
   }
 
@@ -1248,6 +1248,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         throw error;
       });
     }
+    await this.queuedFirst(); // the flush has it go ahead: read before that, the records would be told of as they were
     const rows = await this.rowsToPatch(backend, where);
     this.noteBaselines(rows.map((row) => String(row.uuid)), seen);
     for (const row of rows) this.patchRow(row, ops);
@@ -1708,7 +1709,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       const [existing] = await this.execute(plan);
       const instance = existing ?? this.createInstance(insertData as Partial<InferModel<P>>);
       if (existing) this.applyFields(existing as Record_, set);
-      await this.flushOwn(() => this.enqueueSave(instance as Record_, undefined, existing && given));
+      await this.saveNow(instance as Record_, existing && given);
     }
 
     // Return the freshly persisted instance (re-read so relations/decoding are consistent).
@@ -3268,6 +3269,17 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
       if (insert && this.cache.getInstance(uuid) === instance) this.cache.deleteInstance(uuid); // there is no such record
       throw error;
     }
+  }
+
+  /**
+   * Save `instance` at once, `only` these fields of it. Refused, it isn't served any more: it has values the store doesn't.
+   * (Not known to the flush where a layer refuses it as it is queued.)
+   */
+  private async saveNow(instance: Record_, only?: ReadonlySet<string>): Promise<void> {
+    await this.flushOwn(() => this.enqueueSave(instance, undefined, only)).catch((error: unknown) => {
+      if (this.cache.getInstance(instance.uuid as Uuid) === instance) this.holder.forget(instance.uuid as Uuid);
+      throw error;
+    });
   }
 
   /** What `enqueueSave` is to queue, the related records first; keeps declared inverse relations in sync, guarded against cycles. */
