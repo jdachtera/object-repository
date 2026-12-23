@@ -195,6 +195,11 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * read here): what it shows, for what is stored. As long as it shows that, it is unchanged.
    */
   private readonly unresolved = new WeakMap<Record_, Map<string, { shown: JsonValue; stored: JsonValue }>>();
+  /**
+   * Per instance with a save on its way: the stored values it has taken since (`adoptCommitted`). That it holds one and not
+   * what was saved is none of the application's doing.
+   */
+  private readonly adopted = new WeakMap<Record_, Map<string, JsonValue>>();
   private readonly softDelete: SoftDeleteConfig | null;
   /** Names of computed/virtual fields — never stored, so filtering/sorting by one is rejected early. */
   private readonly computedFields: ReadonlySet<string>;
@@ -325,13 +330,28 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    * The record a change event tells of, as far as that is known better here. That of a save made here has the fields the save
    * didn't write as they were known when it was made: where the baseline has moved since (a `patch()` before the flush), the
    * store holds what that says. (Of no field the event leaves out and the one who hears it doesn't know: it may be hidden.)
+   *
+   * Which save it is shows in what it has changed, and in the others being as it knew them: what somebody else has stored of
+   * the record while this save is on its way is told of as it is.
    */
-  private asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject = {}): JsonObject {
+  private asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject = {}): JsonObject | undefined {
+    // As a database tells it that writes several saves of the record as one, or each by itself; or with somebody else's, or
+    // changed by a layer: then not all of it is as it was sent.
+    const isIts = ({ record: saved, dirty = [], baseline }: QueuedWrite, how: "all" | "most" | "some") => {
+      const isTold = (name: string) => this.sameStored(name, record[name], saved[name]);
+      const others = Object.keys(saved).filter((name) => name in this.properties && !dirty.includes(name));
+      const changed = dirty.filter((name) => !this.sameStored(name, saved[name], baseline?.[name]));
+      if (!dirty.length || (how !== "some" && !others.every(isTold))) return false;
+      return how === "all" || !changed.length ? dirty.every(isTold) : changed.some(isTold);
+    };
+    const saves = [write, ...(write.saves ?? [])];
+    const save = (["all", "most", "some"] as const).flatMap((how) => saves.find((one) => isIts(one, how)) ?? [])[0];
+    if (!save) return undefined;
     const baseline = this.cache.getBaseline(uuid);
-    if (!baseline || !write.dirty || baseline === write.baseline) return record;
+    if (!baseline || baseline === save.baseline) return record;
     const now = { ...record };
     for (const name of new Set([...Object.keys(record), ...Object.keys(known)])) {
-      if (writes(write, name) || !this.sameStored(name, record[name], write.record[name])) continue; // written, or news
+      if (writes(save, name) || !this.sameStored(name, record[name], save.record[name])) continue; // written, or news
       if (baseline[name] === undefined) delete now[name];
       else now[name] = baseline[name];
     }
@@ -384,6 +404,10 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         else if (property.nullable) instance[name] = null; // a nullable field reads null as null
         else delete instance[name];
         changed = true;
+        if (this.pending.has(this.holder, instance.uuid as Uuid)) {
+          const adopted = this.adopted.get(instance) ?? new Map<string, JsonValue>();
+          this.adopted.set(instance, adopted.set(name, after));
+        }
       } catch {
         unresolved = true; // not a value of this field: for the next read to report
       }
@@ -3321,28 +3345,30 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
         target.pending.add(this.holder, uuid);
         target.pending.hold(instance, () => {
           if (this.mirrors.size > 0) this.syncMirrors(instance);
-          this.write(uuid, this.storedRecord(instance, only), target, insert, only);
+          this.write(instance, this.storedRecord(instance, only), target, insert, only);
         });
       });
       return;
     }
     const record = this.storedRecord(instance, only);
-    writes.push(() => this.write(uuid, record, target, insert, only));
+    writes.push(() => this.write(instance, record, target, insert, only));
   }
 
   /**
-   * Queue a record, with the fields that changed since the write baseline (§12) — unless none did:
+   * Queue the record of an instance, with the fields that changed since the write baseline (§12) — unless none did:
    * then there is nothing to store, and writing what was read would undo what others have written since, or
    * bring back a record they removed. Without a baseline (never loaded nor persisted here) it is written whole.
    */
-  private write(uuid: Uuid, record: JsonObject, target: WriteTarget, insert?: InsertMode, only?: ReadonlySet<string>): void {
+  private write(instance: Record_, record: JsonObject, target: WriteTarget, insert?: InsertMode, only?: ReadonlySet<string>): void {
+    const uuid = instance.uuid as Uuid;
     const baseline = this.cache.getBaseline(uuid);
-    const dirty = baseline && this.changedFields(uuid, baseline, record, only);
+    const dirty = baseline && this.changedFields(instance, baseline, record, only);
     if (dirty === null && !insert) return target.backend.resave?.(this.modelName, record, this.ctx);
     // An insert is of the whole record: the one the baseline is of is gone.
     const changed = insert ? undefined : (dirty ?? undefined);
-    const queued: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline };
+    const queued: QueuedWrite = { record: copyStored(record), dirty: changed, insert, baseline, instance };
     target.backend.save(this.modelName, record, this.ctx, changed, insert);
+    for (const name of changed ?? Object.keys(record)) this.adopted.get(instance)?.delete(name); // it is the application's again
     // (Only now: one that a layer refuses isn't queued.) Its instance is dropped from the identity map again if its flush fails.
     target.pending.add(this.holder, uuid, queued);
   }
@@ -3618,18 +3644,20 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
 
   /**
    * The top-level fields in which `record`, an instance about to be saved, differs from the write baseline
-   * (§12), or from a save of it the store may still take (`PendingWrites.outstanding`): going back to the
+   * (§12), or from a save of this instance the store may still take (`PendingWrites.outstanding`): going back to the
    * stored value after another save is a change too. `null` when the application has changed nothing. (`only`: see
    * `enqueueSave`; what others have saved of another field stands.)
    */
-  private changedFields(uuid: Uuid, baseline: JsonObject, record: JsonObject, only?: ReadonlySet<string>): string[] | null {
-    const outstanding = this.pending.outstanding(this.holder, uuid, baseline);
+  private changedFields(instance: Record_, baseline: JsonObject, record: JsonObject, only?: ReadonlySet<string>): string[] | null {
+    const outstanding = this.pending.outstanding(this.holder, instance.uuid as Uuid, baseline, only ? undefined : instance);
+    const adopted = this.adopted.get(instance);
     const hidden = this.derived.length ? (this.backend as Partial<FieldHiding>).hiddenFields?.(this.modelName, this.ctx) : null;
     const dirty: string[] = [];
     let changed = false;
     for (const key of new Set([baseline, record, ...outstanding.map((write) => write.record)].flatMap(Object.keys))) {
       const same = (other: JsonObject) => this.sameStored(key, other[key], record[key]);
-      const isSaved = () => (only && !only.has(key)) || outstanding.every((write) => !writes(write, key) || same(write.record));
+      const isLeft = () => (only ? !only.has(key) : adopted?.has(key) && this.sameStored(key, adopted.get(key), record[key]));
+      const isSaved = () => isLeft() || outstanding.every((write) => !writes(write, key) || same(write.record));
       if (key === "uuid" || (same(baseline) && isSaved())) continue;
       dirty.push(key);
       // Written along with a change, but none of the application's: what a layer below keeps for itself; what an

@@ -22,7 +22,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { RemovalConditions } from "../util/removals.ts";
-import { ontoStored } from "../util/ontoStored.ts";
+import { asStored, ontoStored } from "../util/ontoStored.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 
 // Re-exported for importers of this module (`backends/index.ts` and consumers); it lives in `util/unique.ts`.
@@ -170,7 +170,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
         model: change.model,
         uuid: String(change.record.uuid),
         kind: "saved",
-        record: clone(change.record)
+        record: asStored(clone(change.record))
       });
     }
     for (const change of removed) {
@@ -222,7 +222,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       this.put(model, clone(record));
       this.addToUniqueIndex(model, record);
     }
-    for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
+    for (const { record } of saved) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(clone(record)) });
     return saved.length;
   }
 

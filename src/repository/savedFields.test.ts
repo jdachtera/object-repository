@@ -193,3 +193,128 @@ it("two tabs over one IndexedDB keep each other's changes", async () => {
   const third = (await (await tab()).get("a"))!;
   expect([third.tag, third.n, told[0]]).toEqual(["two", 2, { tag: "two", n: 2 }]); // read for the write, and so known now
 });
+
+/** `backend`, whose flushes take as long as `waits` says, one after the other. */
+const slowly = (backend: Backend, waits: number[]): Backend =>
+  new Proxy(backend, {
+    get(target, name) {
+      if (name === "persist") {
+        return async (context: Context) => {
+          const taken = target.takePending!()!;
+          await new Promise((resolve) => setTimeout(resolve, waits.shift() ?? 0));
+          const since = target.takePending!()!;
+          target.restorePending!(taken);
+          const flushing = target.persist(context);
+          target.restorePending!(since);
+          return flushing;
+        };
+      }
+      const value = Reflect.get(target, name, target) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    }
+  });
+
+describe("several saves of one record that meet in one flush", () => {
+  onEveryEngine(engines, "each write the fields they changed, whoever made them", async (backend) => {
+    const [mine, theirs, thirds] = [(await open(backend)).items, (await open(backend)).items, (await open(backend)).items];
+    await mine.save(mine.createInstance({ uuid: "a", tag: "one", n: 1, place: "p", shelf: 1 })).persist();
+    const [a, b, c] = [(await mine.get("a"))!, (await theirs.get("a"))!, (await thirds.get("a"))!];
+    a.n = 2;
+    mine.save(a);
+    b.tag = "two";
+    theirs.save(b);
+    c.shelf = 3;
+    thirds.save(c);
+    await theirs.persist();
+    const seen = [await stored(backend), ...[a, b, c].map((item) => [item.tag, item.n, item.place, item.shelf, null])];
+    expect(seen.map((item) => item!.slice(0, 4))).toEqual([0, 1, 2, 3].map(() => ["two", 2, "p", 3]));
+    return seen[0];
+  });
+});
+
+describe("a save of an instance that doesn't show what is queued of the record", () => {
+  onEveryEngine(engines, "writes what changed on it, and not the rest as it was before", async (backend) => {
+    const waits: number[] = [];
+    const { items } = await open(slowly(backend, waits));
+    for (const uuid of ["a", "b"]) items.save(items.createInstance({ uuid, tag: "one", n: 1, place: uuid, shelf: 1 }));
+    await items.persist();
+    const first = (await items.get("a"))!;
+    first.n = 2;
+    items.save(first).save(items.createInstance({ uuid: "c", place: "b", shelf: 1 })); // refused: the spot is taken
+    waits.push(10);
+    const refused = items.persist();
+    first.n = 3;
+    items.save(first); // before that is known
+    await expect(refused).rejects.toThrow(UniqueConstraintError);
+    const again = (await items.get("a"))!; // read anew, for the one that was refused is given up
+    again.tag = "two";
+    await items.save(again).persist();
+    expect([(await stored(backend))!.slice(0, 4), again.n]).toEqual([["two", 3, "a", 1], 3]);
+    // The instance saved can be set back all the same.
+    again.n = 4;
+    items.save(again);
+    again.n = 3;
+    await items.save(again).persist();
+    return (await stored(backend))!.slice(0, 4);
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+
+  onEveryEngine(engines, "nor what it has taken from somebody else's write since", async (backend) => {
+    const waits: number[] = [];
+    const slow = slowly(backend, waits);
+    const [{ items }, { items: others }] = [await open(slow), await open(slow)];
+    await items.save(items.createInstance({ uuid: "a", tag: "one", n: 0, place: "a", shelf: 1 })).persist();
+    const [mine, theirs] = [(await items.get("a"))!, (await others.get("a"))!];
+    mine.n = 1;
+    waits.push(5, 40);
+    const first = items.save(mine).persist();
+    mine.shelf = 2;
+    const second = items.save(mine).persist(); // names n, too, for it isn't known to be stored yet
+    await first;
+    theirs.n = 7;
+    waits.push(0);
+    await others.save(theirs).persist();
+    mine.tag = "two"; // (n shows 7 here: that is none of this one's doing)
+    const third = items.save(mine).persist();
+    await second; // stores n = 1 once more
+    const between = await others.patch("a", { n: set(9) });
+    await third;
+    const n = (await stored(backend))![1];
+    expect([between!.n, n]).toEqual([9, 9]);
+    return n;
+  });
+});
+
+describe("a field patched there and back while a save of the record is on its way", () => {
+  onEveryEngine(engines, "is held as it is stored", async (backend) => {
+    const waits: number[] = [];
+    const slow = slowly(backend, waits);
+    const [{ items }, { items: others }] = [await open(slow), await open(slow)];
+    const item = items.createInstance({ uuid: "a", tag: "open", n: 0, place: "p", shelf: 1 });
+    await items.save(item).persist();
+    const theirs = (await others.get("a"))!;
+    const seen: unknown[] = [];
+    const see = async (call: Promise<unknown>) => {
+      seen.push([item.tag, theirs.tag, (await stored(backend))![0]]);
+      await call;
+      seen.push([item.tag, item.n, theirs.tag, theirs.n, ...(await stored(backend))!.slice(0, 2)]);
+    };
+    item.n = 1;
+    waits.push(30);
+    const saving = items.save(item).persist();
+    await items.patch("a", { tag: set("shut") });
+    await items.patch("a", { tag: set("open") });
+    await see(saving);
+    // By a save of somebody else's, likewise.
+    item.n = 2;
+    waits.push(40, 0, 0);
+    const again = items.save(item).persist();
+    for (const tag of ["shut", "open"]) {
+      theirs.tag = tag;
+      await others.save(theirs).persist();
+    }
+    await see(again);
+    const open3 = ["open", "open", "open"];
+    expect(seen).toEqual([open3, ["open", 1, "open", 1, "open", 1], open3, ["open", 2, "open", 2, "open", 2]]);
+    return seen;
+  });
+});

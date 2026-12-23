@@ -2,7 +2,7 @@ import type { Backend, PersistResult } from "../core/Backend.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
-import { Batch, note, together, type InstanceHolder, type QueuedWrite, type Removal, type TakenWrites } from "./batch.ts";
+import { Batch, note, saveOf, together, type InstanceHolder, type QueuedWrite, type Removal, type TakenWrites } from "./batch.ts";
 import { StoreQueue, canSetApart, type Queueing } from "./storeQueue.ts";
 import { HELD } from "./unitOfWork.ts";
 
@@ -151,13 +151,14 @@ export class PendingWrites {
     return [...this.transactions].some((tx) => tx.carries(holder, uuid));
   }
 
-  /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
-  outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
+  /** The saves of `uuid` (or of its `instance` alone) the store may still take on top of `baseline`, the record it last said to hold. */
+  outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject, instance?: object): QueuedWrite[] {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []).filter((write) => !write.isStored);
     const failed = this.failed.get(baseline);
     if (failed) found.push(failed);
-    for (const tx of this.transactions) found.push(...tx.outstanding(holder, uuid, baseline));
-    return found;
+    const known = instance ? found.flatMap((write) => saveOf(instance, write) ?? []) : found;
+    for (const tx of this.transactions) known.push(...tx.outstanding(holder, uuid, baseline, instance));
+    return known;
   }
 
   /**
@@ -413,5 +414,5 @@ export class PendingWrites {
  */
 function eitherOf(first: QueuedWrite, then: QueuedWrite): QueuedWrite {
   const written = Object.fromEntries((first.dirty ?? Object.keys(first.record)).map((field) => [field, first.record[field]!]));
-  return { ...together(first, then)!, record: { ...then.record, ...written } };
+  return { ...together(first, then)!, record: { ...then.record, ...written }, saves: undefined }; // (a store can be down for long)
 }

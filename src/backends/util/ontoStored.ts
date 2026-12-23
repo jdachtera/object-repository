@@ -19,6 +19,31 @@ export function ontoStored(saves: PersistedChange[], stored: (change: PersistedC
   });
 }
 
+/**
+ * Two saves of one record queued one after the other, as one. The later one needn't know what the earlier one writes: it may be
+ * of another caller, who has read the record before that.
+ */
+export function asOne<Save extends { record: JsonObject; dirty?: readonly string[] }>(first: Save, then: Save): Save {
+  const { dirty } = then;
+  if (!dirty) return then;
+  if (!first.dirty) return { ...then, dirty: undefined, record: withFields(first.record, then.record, dirty) };
+  const before = first.dirty.filter((field) => !dirty.includes(field));
+  return { ...then, record: withFields(then.record, first.record, before), dirty: [...before, ...dirty] };
+}
+
+const exact = new WeakSet<JsonObject>();
+
+/**
+ * `record`, for a change event: the record as it is stored. A database is sent the fields a save changed and answers nothing of
+ * the others, so the event of such a save has those as its caller knew them (`StoreQueue.told`); any other event says so here.
+ */
+export function asStored(record: JsonObject): JsonObject {
+  exact.add(record);
+  return record;
+}
+
+export const isAsStored = (record: JsonObject): boolean => exact.has(record);
+
 /** Whether a save is of some fields only. */
 export const namesFields = (change: PersistedChange): boolean => change.dirty !== undefined && !change.insert;
 

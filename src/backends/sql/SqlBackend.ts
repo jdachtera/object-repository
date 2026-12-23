@@ -53,6 +53,7 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { asOne, asStored } from "../util/ontoStored.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, lengthOf } from "../util/batches.ts";
 import { fieldPathsOf, isOver, renameInIndex } from "../util/indexFields.ts";
@@ -2130,6 +2131,7 @@ export class SqlBackend
     const place = new Map(queued.map((change, i) => [change, i]));
     for (const { last } of runs) for (const [change, at] of last) place.set(change, at);
     written.sort((a, b) => place.get(a)! - place.get(b)!);
+    for (const change of rewritten.saved) asStored(change.record);
     const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
@@ -2180,8 +2182,7 @@ export class SqlBackend
       if (moves || (change.dirty && specs.some((spec) => movesKey(change.dirty!, spec)))) run.moved.add(model);
       const previous = run.saves.get(key);
       if (!previous) return void run.saves.set(key, change);
-      const { dirty: _dropped, ...rest } = change;
-      const merged = previous.dirty && change.dirty ? { ...rest, dirty: [...new Set([...previous.dirty, ...change.dirty])] } : rest;
+      const merged = asOne(previous, change);
       run.saves.set(key, merged);
       run.last.set(merged, at);
     });
@@ -2401,7 +2402,7 @@ export class SqlBackend
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
-    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: asStored(change.record) });
     return written.length;
   }
 
@@ -2416,7 +2417,7 @@ export class SqlBackend
    */
   private async patchWithoutTransaction(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
     const written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
-    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
+    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
     return written.length;
   }
 

@@ -28,7 +28,9 @@ instead of evicting it.
 
 The fields that changed since the record was last read or stored. What else of the record has been written since, by
 another process or by a `patch()` made before the save was flushed, stays: the stores that keep whole records (in
-memory, IndexedDB) put the fields into the record as it is by then. When none did, `save()` writes nothing,
+memory, IndexedDB) put the fields into the record as it is by then. That goes for the saves of several managers that meet in
+one flush, too. (Not for a `SyncBackend` that doesn't sync field by field: there the record is what is stored, and pushed.)
+When none did, `save()` writes nothing,
 and the related records it cascades to are held to the same. A store may keep something else than it was
 given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
 resolves, except where it has been edited since `save()`.

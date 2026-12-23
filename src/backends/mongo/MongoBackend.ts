@@ -44,6 +44,7 @@ import { conjuncts, fieldsNamed, scan, scanPage } from "../util/scan.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
 import { RemovalConditions, unmet } from "../util/removals.ts";
 import { DuplicateTries } from "../util/duplicateTries.ts";
+import { asStored } from "../util/ontoStored.ts";
 import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type Resolved } from "../util/rewrites.ts";
 import { batches, bytesOf } from "../util/batches.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, uniqueKeyValue, sameBatchConflict, type UniqueKeySpec } from "../util/unique.ts";
@@ -1851,7 +1852,7 @@ export class MongoBackend
     const docs = await this.db.collection(model).find(filter).toArray();
     for (const doc of docs) {
       const record = fromStored(doc, model, this.identityFor(model), this.natives(model));
-      this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
+      this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
     }
   }
 
@@ -2124,6 +2125,7 @@ export class MongoBackend
       } finally {
         await session?.endSession().catch(() => {});
       }
+      for (const change of result.saved) asStored(change.record);
       this.announce(result);
       done.saved.push(...result.saved);
       done.removed.push(...result.removed);

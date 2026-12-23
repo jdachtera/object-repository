@@ -27,7 +27,7 @@ import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { InsertMode, PatchOp, UnmetRemoval } from "../../core/Backend.ts";
 import { pickFields } from "../memory/InMemoryBackend.ts";
 import { isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
-import { namesFields, ontoStored } from "../util/ontoStored.ts";
+import { asStored, namesFields, ontoStored } from "../util/ontoStored.ts";
 import { RemovalConditions } from "../util/removals.ts";
 import { UniqueConstraintError, sameBatchConflict, uniqueKey, uniqueKeySpec, uniqueKeyValue, uniqueScope } from "../util/unique.ts";
 import { ObjectRepositoryError } from "../../core/errors.ts";
@@ -341,7 +341,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
         model: change.model,
         uuid: String(change.record.uuid),
         kind: "saved",
-        record: structuredClone(change.record)
+        record: asStored(structuredClone(change.record))
       });
     }
     for (const change of removed) {
@@ -585,7 +585,7 @@ export class IndexedDBBackend implements Backend, SchemaAwareBackend, CountingBa
       throw error;
     }
     for (const change of saved) {
-      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: structuredClone(change.record) });
+      this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: asStored(structuredClone(change.record)) });
     }
     return saved.length;
   }

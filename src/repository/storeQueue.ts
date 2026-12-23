@@ -1,6 +1,7 @@
 import type { Backend, MigrationTargeting, PersistResult } from "../core/Backend.ts";
 import type { Context, JsonObject, Uuid } from "../core/types.ts";
 import { forgetFlush, keptFor, notBegun } from "../backends/util/keptFlush.ts";
+import { isAsStored } from "../backends/util/ontoStored.ts";
 import { Batch } from "./batch.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 
@@ -97,14 +98,17 @@ export class StoreQueue {
   }
 
   /**
-   * The record a change event tells of. That of a save has the fields the save didn't write as the manager knew them that made
-   * it, so that is asked: they may have been written since. `known` is what the one who hears it holds of the record.
+   * The record a change event tells of. That of a save may have the fields the save didn't write as the manager knew them that
+   * made it (`asStored` in ontoStored.ts), so that is asked: they may have been written since. `known` is what the one who hears
+   * it holds of the record.
    */
   told(model: string, uuid: Uuid, record: JsonObject, known: JsonObject | undefined): JsonObject {
+    if (isAsStored(record)) return record;
     for (const { writes } of this.flying) {
       for (const [holder, queued] of writes) {
         const write = holder.model === model ? queued.get(uuid) : undefined;
-        if (write) return holder.asStored(uuid, write, record, known);
+        const stored = write && holder.asStored(uuid, write, record, known);
+        if (stored) return stored;
       }
     }
     return record;

@@ -1,5 +1,6 @@
 import type { InsertMode, PendingQueue, PersistResult } from "../core/Backend.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
+import { asOne } from "../backends/util/ontoStored.ts";
 import type { PendingWrites } from "./pendingWrites.ts";
 
 /** A save as a repository queued it. */
@@ -11,6 +12,10 @@ export interface QueuedWrite {
   insert?: InsertMode;
   /** The repository's write baseline before it (of several, before the first). */
   baseline: JsonObject | undefined;
+  /** The instance that was saved; of several, where all are of that one (it is read anew after a flush that was refused). */
+  instance?: object;
+  /** Of several saves as one (`together`): each of them. */
+  saves?: QueuedWrite[];
   /** Whether the store holds just that already, by the last change event of the record (`PendingWrites.confirm`). */
   isStored?: boolean;
 }
@@ -24,8 +29,11 @@ export interface InstanceHolder {
   forget(uuid: Uuid): void;
   /** `write` is stored: `stored` is the record as the flush says it is now (`null`: removed), if it says. */
   settle(uuid: Uuid, write: QueuedWrite, stored: JsonObject | null | undefined): void;
-  /** What a change event tells of its save `write` (`record`), as far as it is known better here; `known`: by who hears it. */
-  asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject | undefined): JsonObject;
+  /**
+   * What a change event tells of its save `write` (`record`), as far as it is known better here; `known`: by who hears it.
+   * `undefined` where it is another write of the record that the event tells of.
+   */
+  asStored(uuid: Uuid, write: QueuedWrite, record: JsonObject, known: JsonObject | undefined): JsonObject | undefined;
 }
 
 /** What one flush carried: per identity map, the uuids it held a queued write for. */
@@ -147,5 +155,14 @@ export function note(writes: TakenWrites, holder: InstanceHolder, uuid: Uuid, wr
 /** Two saves of one record queued one after the other, as one. */
 export function together(first: QueuedWrite | undefined, then: QueuedWrite | undefined): QueuedWrite | undefined {
   if (!first || !then) return then ?? first;
-  return { ...then, dirty: first.dirty && then.dirty && [...new Set([...first.dirty, ...then.dirty])], baseline: first.baseline };
+  const saves = first.saves ?? [first];
+  for (const save of then.saves ?? [then]) saves.push(save);
+  return { ...asOne(first, then), baseline: first.baseline, instance: first.instance === then.instance ? then.instance : undefined, saves };
+}
+
+/** What `write` says of `instance`: another instance of the record needn't know what is saved of this one. */
+export function saveOf(instance: object, write: QueuedWrite): QueuedWrite | undefined {
+  if (write.instance === instance) return write;
+  const own = (write.saves ?? [write]).filter((save) => !save.instance || save.instance === instance);
+  return own.reduce<QueuedWrite | undefined>(together, undefined);
 }
