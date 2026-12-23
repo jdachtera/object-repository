@@ -4,6 +4,9 @@
  * author never saw, lose a change on a pull, or make a conflict of a client's own edit.
  */
 import { describe, it, expect } from "vitest";
+import "fake-indexeddb/auto";
+import { HooksBackend } from "../backends/decorators/HooksBackend.js";
+import { IndexedDBBackend } from "../backends/indexeddb/IndexedDBBackend.js";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import type { Backend } from "../core/Backend.js";
@@ -15,6 +18,8 @@ import { RemoteSyncTarget } from "./RemoteSyncTarget.js";
 import { SyncTargetAdapter, type SyncTargetAdapterOptions } from "../transport/SyncTargetAdapter.js";
 import { InProcessTransport } from "../transport/InProcessTransport.js";
 import { all, eq } from "../expressions/index.js";
+import { relationToOne, text } from "../properties/factories.js";
+import { RepositoryManager } from "../repository/RepositoryManager.js";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 
@@ -128,6 +133,43 @@ async function aheadOfB(options: { merge?: SyncMerge; local?: Backend } = {}, ad
 }
 
 describe("an edit made while a push is under way", () => {
+  it("a write that is refused on its way to the queue doesn't leave its record edited for good", async () => {
+    const { remote } = hub();
+    const conflicts: SyncConflict[] = [];
+    // (Over IndexedDB, for time to go by where a pull waits for the edit to be over.)
+    const a = device(remote, "A", { conflicts, local: new IndexedDBBackend({ name: "refused-edit", factory: indexedDB }) });
+    const b = device(remote, "B");
+    const beforeSave = (_model: string, { title }: JsonObject) => {
+      if (title === "no") throw new Error("not that");
+    };
+    const orm = new RepositoryManager({ backend: new HooksBackend(a, { beforeSave }) });
+    const notes = orm.define({ name: "Note", properties: { title: text() } });
+    const note = relationToOne<{ uuid: string }>({ model: "Note", onDelete: "restrict" });
+    const parts = orm.define({ name: "Part", properties: { note } });
+    const note1 = notes.createInstance({ uuid: "n1", title: "one" });
+    await notes.save(note1).persist();
+    await parts.save(parts.createInstance({ uuid: "p1", note: note1 })).persist();
+    await a.reconcile(ctx);
+    await b.reconcile(ctx);
+    const refused: Record<string, () => Promise<unknown>> = {
+      "by a relation": () => notes.remove(note1).persist(),
+      "by a hook, with others of a transaction": () =>
+        orm.transaction(async (tx) => {
+          const mine = tx.repository<typeof notes>("Note");
+          const held = (await mine.get("n1"))!;
+          held.title = "two";
+          mine.save(held).save(mine.createInstance({ uuid: "n2", title: "no" }));
+        })
+    };
+    for (const [how, call] of Object.entries(refused)) {
+      await expect(call()).rejects.toThrow();
+      await write(b, { uuid: "n1", title: how });
+      await b.reconcile(ctx);
+      const isDone = await Promise.race([a.reconcile(ctx).then(() => true), new Promise((resolve) => setTimeout(resolve, 2000, false))]);
+      expect([how, isDone, (await a.query(plan("Note"), ctx)).map((row) => row.title), conflicts]).toEqual([how, true, [how], []]);
+    }
+  });
+
   it("is merged with what the server merged into the pushed one", async () => {
     const { target, a, b, slow, conflicts } = await aheadOfB({ merge: byField });
     slow.during = () => write(b, { uuid: "n1", title: "t", body: "B's body, continued" });

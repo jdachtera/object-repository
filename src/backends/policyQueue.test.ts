@@ -1,7 +1,7 @@
 /**
- * Whose writes a flush under an access policy carries: the caller's own. A store has one write queue, on which a job of
- * the server's, or another caller's command, may have writes waiting. A client's request neither stores those, nor is
- * answered with them, nor drops them when it is refused; and a refused batch leaves nothing for the next one.
+ * Whose writes a client's request carries under an access policy: the client's own. A store has one write queue, on which
+ * a job of the server's, or another caller's command, may have writes waiting. A client's request neither stores those,
+ * nor is answered with them, nor drops them when it is refused; and a refused batch leaves nothing for the next one.
  */
 import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
@@ -10,6 +10,7 @@ import { HooksBackend, type Hooks } from "./decorators/HooksBackend.js";
 import { observe } from "./decorators/ObservabilityBackend.js";
 import { PolicyBackend, type AccessPolicy } from "./decorators/PolicyBackend.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
+import { flushAlone } from "../repository/storeQueue.js";
 import { BackendAdapter } from "../transport/BackendAdapter.js";
 import { text } from "../properties/factories.js";
 import { eq } from "../expressions/index.js";
@@ -76,8 +77,9 @@ for (const [stack, wrap] of Object.entries(stacks)) {
     expect(said(await send("upsert", upsert, "b"))).toEqual(stack.includes("hooks") ? "UNSUPPORTED_METHOD" : ["u1"]);
     const before = await stored();
     expect(before.filter((uuid) => uuid !== "u1")).toEqual(["b1"]);
-    expect((await top.persist(system)).saved.map(({ record }) => record.uuid)).toEqual(["draft"]);
-    expect((await store.persist(system)).saved.map(({ record }) => record.uuid)).toEqual(["report"]);
+    // The application's own flush of the policy's queue takes along what is queued beneath, as it does over any layer.
+    expect((await top.persist(system)).saved.map(({ record }) => record.uuid).sort()).toEqual(["draft", "report"]);
+    expect((await store.persist(system)).saved).toEqual([]);
     return [before, await stored()];
   });
 
@@ -124,8 +126,66 @@ for (const stack of ["the policy over hooks", "hooks over the policy"]) {
   });
 }
 
+/**
+ * A flush that is judged again because someone wrote in between is one flush to everybody else. The hook beneath runs once
+ * more, and its first line goes with what it was for.
+ */
+for (const alone of [true, false]) {
+  const how = alone ? "a client's, alone" : "the application's, with what is queued beneath";
+  onEveryEngine(engines, `a flush that has to be judged again is told of as one: ${how}`, async (store) => {
+    const define = (backend: Backend, context: Context) => {
+      const orm = new RepositoryManager({ backend, context });
+      return { orm, posts: orm.define({ name: model, properties: { tenant: text(), title: text(), note: text() } }) };
+    };
+    const job = define(store, system);
+    await job.orm.ready();
+    await job.posts.create({ uuid: "p", tenant: "b", title: "first", note: "0" });
+    let lines = 0;
+    const log = define(store, system);
+    const beforeSave = (_model: string, record: JsonObject) => {
+      if (record.uuid === "p") log.posts.save(log.posts.createInstance({ uuid: `line ${++lines}`, tenant: "a", title: "" }));
+    };
+    // (A hidden value that has changed has a save of the whole record made again: it is to be kept.)
+    const hide = (_model: string, ctx: Context) => (ctx === system ? null : ["note"]);
+    const top = new PolicyBackend(new HooksBackend(store, { beforeSave }), { ...policy, hide });
+    const { orm, posts } = define(top, tenant("b"));
+    await orm.ready();
+    // Another client writes after each read of the first two attempts (there are two reads in each).
+    const query = store.query.bind(store);
+    let between = 4;
+    store.query = async (plan, ctx) => {
+      const rows = await query(plan, ctx);
+      if (rows.some((row) => row.uuid === "p") && between-- > 0) {
+        const theirs = { uuid: "p", tenant: "b", title: "theirs", note: `${between}` };
+        await flushAlone(store, () => store.save(model, theirs, system), system);
+      }
+      return rows;
+    };
+    job.posts.save(job.posts.createInstance({ uuid: "report", tenant: "a", title: "nightly" }));
+    const mine = { uuid: "p", tenant: "b", title: "mine" };
+    if (alone) {
+      const adapter = new BackendAdapter({ backend: top, models: orm });
+      const request = { method: "persist", params: { saves: [{ model, record: mine }], removes: [] } };
+      expect(said(await adapter.handle(request as never, tenant("b")))).toEqual(["p"]);
+    } else {
+      posts.save(posts.createInstance(mine));
+      await posts.persist();
+    }
+    store.query = query;
+    const uuids = async () => (await job.posts.all().listUuids()).sort();
+    const before = await uuids();
+    expect([lines, before.filter((uuid) => uuid.startsWith("line"))]).toEqual([3, ["line 3"]]);
+    expect(before.includes("report")).toBe(!alone);
+    await job.posts.persist();
+    await log.posts.persist(); // has nothing left
+    expect(await uuids()).toEqual(["line 3", "p", "report"]);
+    const [stored] = await query({ model, where: eq("uuid", "p").serialize(), order: [], paging: { start: 0 } }, system);
+    expect(stored).toMatchObject({ title: "mine", note: "0" });
+  });
+}
+
 describe("two managers, one over the store and one over the policy", () => {
-  it("each answers for its own writes: one's refusal is not the other's", async () => {
+  it("a refusal of the one above isn't the other's, whose writes the next persist() above takes along", async () => {
     const store = new InMemoryBackend();
     const define = (backend: Backend, context: Context) =>
       new RepositoryManager({ backend, context }).define({ name: model, properties: { tenant: text(), title: text() } });
@@ -136,8 +196,8 @@ describe("two managers, one over the store and one over the policy", () => {
     await expect(client.persist()).rejects.toMatchObject({ code: "FORBIDDEN" });
     client.save(client.createInstance({ uuid: "b1", tenant: "b", title: "b's" }));
     await client.persist();
-    expect(await job.all().filter(eq("uuid", "report")).count()).toBe(0);
-    await job.persist();
+    expect(await job.all().filter(eq("uuid", "report")).count()).toBe(1);
+    await job.persist(); // told that it is stored
     expect((await job.all().listUuids()).sort()).toEqual(["b1", "report", "theirs"]);
   });
 });

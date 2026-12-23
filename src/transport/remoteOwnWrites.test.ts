@@ -15,9 +15,11 @@ import { RemoteBackend } from "./RemoteBackend.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import type { Transport } from "../core/Transport.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
-import { text } from "../properties/factories.js";
+import { integer, text } from "../properties/factories.js";
+import { inc } from "../repository/patch.js";
+import { eq } from "../expressions/builders.js";
 import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
-import type { ChangeEvent } from "../core/Backend.js";
+import type { ChangeEvent, MultiPatchingBackend } from "../core/Backend.js";
 
 async function serve(listener: RequestListener): Promise<{ server: Server; url: string }> {
   const server = createServer(listener);
@@ -176,5 +178,69 @@ describe("RemoteBackend with a feed and many records", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the answer to a patch, read before something else that this client has been told of", () => {
+  const properties = { tag: text(), n: integer() };
+  const over = (backend: RemoteBackend | InMemoryBackend) => new RepositoryManager({ backend }).define({ name: "P", properties });
+
+  /** A client that holds record "a" as it stands patches it: `between` runs once the server has read it, `after` once it has written. */
+  async function patched(isFed: boolean, how: { between?: string; after?: string }) {
+    const store = new InMemoryBackend();
+    const models = new RepositoryManager({ backend: store });
+    models.define({ name: "P", properties });
+    const direct = new InProcessTransport(new BackendAdapter({ backend: store, models }));
+    const transport: Transport = isFed ? direct : { request: (request, ctx) => direct.request(request, ctx) };
+    const connect = async () => {
+      const remote = new RemoteBackend(transport, store.capabilities);
+      await remote.handshake(models.fingerprint(), SYSTEM_CONTEXT);
+      return remote;
+    };
+    const [client, other] = [over(await connect()), over(await connect())];
+    await client.save(client.createInstance({ uuid: "a", tag: "old", n: 0 })).persist();
+    const held = (await client.get("a"))!;
+    const theirs = (await other.get("a"))!;
+    const writes: Record<string, () => Promise<unknown>> = {
+      "a save of its own": () => client.save(Object.assign(held, { tag: "new" })).persist(),
+      "a removal of its own": () => client.removeWhere(eq("uuid", "a")),
+      "another client's save": () => other.save(Object.assign(theirs, { tag: "new" })).persist(),
+      "another client's patch of it": () => other.patch("a", { n: inc(5) })
+    };
+    const run = store as MultiPatchingBackend;
+    const patchMany = run.patchMany.bind(store);
+    run.patchMany = async (...args) => {
+      run.patchMany = patchMany;
+      if (how.between) await writes[how.between]!();
+      const count = await patchMany(...args);
+      if (how.after) await writes[how.after]!();
+      return count;
+    };
+    await client.patch("a", { n: inc(1) });
+    const known = await client.get("a");
+    const [row] = await store.query({ model: "P", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    const shown = (record: { tag?: unknown; n?: unknown } | null | undefined) => record && `${String(record.tag)} ${String(record.n)}`;
+    const answer = { known: shown(known), stored: shown(row) };
+    if (!known) return answer;
+    // What it goes by as stored is right, too: a value set back to what was read before is an edit.
+    await client.save(Object.assign(known, { tag: "old" })).persist();
+    const [last] = await store.query({ model: "P", where: { type: "all" }, order: [], paging: { start: 0 } }, SYSTEM_CONTEXT);
+    expect(shown(last)).toBe(shown({ ...row, tag: "old" }));
+    return answer;
+  }
+
+  it("doesn't take a field the patch didn't write back to what it was", async () => {
+    for (const isFed of [true, false]) {
+      expect(await patched(isFed, {})).toEqual({ known: "old 1", stored: "old 1" });
+      for (const how of ["between", "after"]) {
+        expect(await patched(isFed, { [how]: "a save of its own" }), `${isFed} ${how}`).toEqual({ known: "new 1", stored: "new 1" });
+      }
+      expect(await patched(isFed, { after: "a removal of its own" }), `${isFed} removed`).toEqual({ known: null, stored: undefined });
+    }
+    for (const how of ["between", "after"]) {
+      expect(await patched(true, { [how]: "another client's save" }), how).toEqual({ known: "new 1", stored: "new 1" });
+    }
+    const both = { between: "another client's save", after: "another client's patch of it" };
+    expect(await patched(true, both)).toEqual({ known: "new 6", stored: "new 6" });
   });
 });

@@ -26,6 +26,7 @@ import { and, gt } from "../expressions/builders.ts";
 import { parse } from "../expressions/parse.ts";
 import { BY_UUID } from "../migrations/paging.ts";
 import { isDerivedName, withoutDerived } from "../repository/derived.ts";
+import { sameValue } from "../repository/patch.ts";
 
 /**
  * Client side of the transport boundary (ARCHITECTURE.md §10): a `Backend` whose every operation is
@@ -165,8 +166,16 @@ export class RemoteBackend implements Backend {
 
   /** A write the server runs whole (`patchMany`, `upsert`), its records reported as this client's own. */
   private async remoteWrite(method: WholeWrite, params: WriteParams, ctx: Context, written?: Uuid[]): Promise<number> {
-    const result = (await this.write(method, params, ctx)) as { count: number; saved: PersistedChange[] };
-    this.report(result.saved, []);
+    const since: Told = new Map();
+    this.toldSince.add(since);
+    let result: { count: number; saved: PersistedChange[] };
+    try {
+      result = (await this.write(method, params, ctx)) as typeof result;
+    } finally {
+      this.toldSince.delete(since);
+    }
+    const fields = Object.keys(params.ops ?? params.set ?? {});
+    this.report(result.saved.flatMap((change) => news(change, fields, since) ?? []), []);
     written?.push(...result.saved.map((change) => String(change.record.uuid)));
     return result.count;
   }
@@ -364,7 +373,16 @@ export class RemoteBackend implements Backend {
     for (const event of events) if (isChange(event)) this.fanout(event);
   }
 
+  /** For each patch and upsert on its way: what the listeners have been told since it was sent (`news`). */
+  private readonly toldSince = new Set<Told>();
+
   private fanout(event: ChangeEvent): void {
+    for (const told of this.toldSince) {
+      const key = recordKey(event.model, event.uuid);
+      const before = told.get(key);
+      if (before) before.push(event);
+      else told.set(key, [event]);
+    }
     for (const listener of this.listeners) listener(event);
   }
 
@@ -397,6 +415,28 @@ interface WriteParams {
   ops?: Record<string, PatchOp>;
   set?: JsonObject;
   setOnInsert?: JsonObject;
+}
+
+/** Changes told of, in order, by record (`recordKey`). */
+type Told = Map<string, ChangeEvent[]>;
+
+const recordKey = (model: string, uuid: Uuid): string => `${model}\u0000${uuid}`;
+
+/**
+ * What the answer to a patch of `fields` says that this client hasn't been told `since` it was sent. The server has read the
+ * record before it wrote: another write in between is told of on the feed, or by its own answer, and the other fields aren't
+ * to go back to what they were before that. Nothing, where something told of holds the patch already, or is the removal.
+ */
+function news(change: PersistedChange, fields: string[], since: Told): PersistedChange | undefined {
+  const { model, record } = change;
+  const told = since.get(recordKey(model, String(record.uuid)));
+  const last = told?.[told.length - 1];
+  if (!last) return change;
+  const holds = (stored: JsonObject) => fields.every((name) => sameValue(stored[name] ?? null, record[name] ?? null));
+  if (!last.record || told!.some((event) => event.record && holds(event.record))) return undefined;
+  const patched = Object.entries(record).filter(([name]) => fields.includes(name));
+  const others = Object.entries(last.record).filter(([name]) => !fields.includes(name));
+  return { ...change, record: Object.fromEntries([...others, ...patched]) };
 }
 
 /** Whether the server refused a write for a field of the library's own that is in it. */
@@ -459,12 +499,12 @@ function note<Entry extends { at: number }>(entries: Map<string, Entry[]>, key: 
 
 /** Expect `event`'s echo on the feed (`isEcho`). */
 function expectEcho(echoes: Map<string, Array<{ key: string; at: number }>>, event: ChangeEvent): void {
-  note(echoes, `${event.model}\u0000${event.uuid}`, { key: echoKey(event), at: Date.now() });
+  note(echoes, recordKey(event.model, event.uuid), { key: echoKey(event), at: Date.now() });
 }
 
 /** Whether a feed event is the next expected echo of its record; any other event for it drops the expectation. */
 function isEcho(echoes: Map<string, Array<{ key: string; at: number }>>, event: ChangeEvent): boolean {
-  const record = `${event.model}\u0000${event.uuid}`;
+  const record = recordKey(event.model, event.uuid);
   const pending = echoes.get(record);
   if (!pending) return false;
   const next = pending.shift();

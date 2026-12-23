@@ -1,4 +1,4 @@
-import type { Backend, PendingQueue } from "../core/Backend.ts";
+import type { Backend } from "../core/Backend.ts";
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject, JsonValue, SortKey } from "../core/types.ts";
 import type {
@@ -17,7 +17,8 @@ import type { Repository } from "../repository/Repository.ts";
 import { text, integer, json, nullable } from "../properties/factories.ts";
 import { all, and, endsWith, eq, gt, inList, isNotNull, isNull, lt, lte, neq, or } from "../expressions/builders.ts";
 import { UniqueConstraintError } from "../backends/memory/InMemoryBackend.ts";
-import { forgetFlush } from "../backends/util/keptFlush.ts";
+import { Batch } from "../repository/batch.ts";
+import { StoreQueue, flushAlone } from "../repository/storeQueue.ts";
 import type { Sequence } from "../repository/sequence.ts";
 import { isDerivedName } from "../repository/derived.ts";
 import { sameValue } from "../repository/patch.ts";
@@ -915,44 +916,29 @@ export class BackendSyncTarget implements SyncTarget {
    */
   private async commit(accepted: readonly SyncChange[], rows: readonly JsonObject[], ctx: Context): Promise<void> {
     const { backend } = this;
-    let hooked: PendingQueue | undefined;
-    let running: void | Promise<void> = undefined;
+    const store = StoreQueue.of(backend);
+    const own = new Batch();
     if (this.beforeCommit) {
-      // What is queued already isn't the hook's: set aside, in this turn, while it queues its own. Those are
-      // kept off the queue as long as it goes on, so no other caller's flush stores them without the log.
-      const others = backend.takePending?.();
+      // What it queues in this turn is kept off the queue as long as it goes on, so that no other caller's flush stores it
+      // without the log. What it queues after an `await` can't be told from other callers' writes: then all go together.
+      const writers = new Set(store.writers);
+      let running: void | Promise<void> = undefined;
+      const takeAll = () => store.claim(own, backend, (writer) => writers.has(writer)); // (another's may be the hook's own)
       try {
-        running = this.beforeCommit(accepted, ctx);
-        hooked = backend.takePending?.();
+        running = store.within(own, backend, () => this.beforeCommit!(accepted, ctx));
+        if (running !== undefined) await running; // (else the flush begins in this turn: see `Queueing.settled`)
       } catch (error) {
-        backend.discardPending?.();
-        throw error;
-      } finally {
-        if (others !== undefined) backend.restorePending?.(others);
-      }
-      try {
-        await running;
-      } catch (error) {
-        backend.discardPending?.();
+        if (running !== undefined) takeAll();
+        store.discard(own, backend, error);
         throw error;
       }
+      if (running !== undefined) {
+        takeAll();
+        await own.ready();
+      }
     }
-    // What a hook queued after an `await` can't be told from other callers' writes: then all go together.
-    const others = running === undefined ? backend.takePending?.() : undefined;
-    let flushing: Promise<unknown>;
-    try {
-      if (hooked !== undefined) backend.restorePending?.(hooked);
-      for (const row of rows) backend.save(this.changelogModel, row, SYSTEM_CONTEXT);
-      flushing = backend.persist(SYSTEM_CONTEXT);
-    } finally {
-      if (others !== undefined) backend.restorePending?.(others);
-    }
-    try {
-      await flushing;
-    } catch (error) {
-      forgetFlush(error); // refused as a whole: its client pushes it again
-      throw error;
-    }
+    // (Refused, it is as a whole: its client pushes it again.)
+    await flushAlone(backend, () => rows.forEach((row) => backend.save(this.changelogModel, row, SYSTEM_CONTEXT)), SYSTEM_CONTEXT, own);
   }
 
   /**

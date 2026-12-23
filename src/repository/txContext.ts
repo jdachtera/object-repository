@@ -18,6 +18,8 @@ export interface ActiveTransaction {
   pending: PendingWrites;
   /** A write-batching transaction's held writes (`UnitOfWork.heldRows`), for reading its own writes. */
   heldRows?: (model: string) => Map<string, JsonObject | null>;
+  /** Run `queue`, whose writes are the transaction's from then on (`UnitOfWork.atOnce`). */
+  atOnce?: (queue: () => void) => void;
   /**
    * Set once the callback has returned or thrown. Work it started may still run in its async context
    * (a timer, a fire-and-forget write): that work is no longer inside the transaction.

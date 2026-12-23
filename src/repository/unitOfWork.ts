@@ -2,10 +2,14 @@ import type { Backend, CheckingBackend, InsertMode, PersistResult, RewritingBack
 import type { ExpressionNode } from "../core/QueryPlan.ts";
 import type { Context, JsonObject } from "../core/types.ts";
 
-type HeldWrite =
+type HeldWrite = (
   | { kind: "save"; model: string; record: JsonObject; ctx: Context; dirty?: readonly string[]; insert?: InsertMode }
   | { kind: "resave"; model: string; record: JsonObject; ctx: Context }
-  | { kind: "remove"; model: string; record: JsonObject; ctx: Context; where?: ExpressionNode; unmet?: UnmetRemoval };
+  | { kind: "remove"; model: string; record: JsonObject; ctx: Context; where?: ExpressionNode; unmet?: UnmetRemoval }
+) & {
+  /** Made at once (`UnitOfWork.atOnce`): it has been told to be made, whatever becomes of what is queued beside it. */
+  made?: boolean;
+};
 
 /** What a unit of work's `persist()` answers: nothing is stored yet, all of it is still held. */
 export const HELD: PersistResult = Object.freeze({ saved: [], removed: [] });
@@ -34,19 +38,24 @@ export class UnitOfWork {
   private held: HeldWrite[] = [];
   /** How many of them a `persist()` has asked for: they are only dropped with the transaction. */
   private persisted = 0;
+  private making = false;
   readonly view: Backend;
 
   constructor(private readonly backend: Backend) {
+    const hold = (write: HeldWrite) => void this.held.push(this.making ? { ...write, made: true } : write);
     const overrides: Partial<Backend> = {
-      save: (model, record, ctx, dirty, insert) => void this.held.push({ kind: "save", model, record, ctx, dirty, insert }),
-      resave: backend.resave && ((model, record, ctx) => void this.held.push({ kind: "resave", model, record, ctx })),
-      remove: (model, record, ctx, where, unmet) => void this.held.push({ kind: "remove", model, record, ctx, where, unmet }),
+      save: (model, record, ctx, dirty, insert) => hold({ kind: "save", model, record, ctx, dirty, insert }),
+      resave: backend.resave && ((model, record, ctx) => hold({ kind: "resave", model, record, ctx })),
+      remove: (model, record, ctx, where, unmet) => hold({ kind: "remove", model, record, ctx, where, unmet }),
       // Held until the transaction commits: nothing it writes is in the store before then.
       persist: async (): Promise<PersistResult> => {
         this.persisted = this.held.length;
         return HELD;
       },
-      discardPending: () => void this.held.splice(this.persisted),
+      discardPending: () => {
+        this.held.push(...this.held.splice(this.persisted).filter((write) => write.made));
+        this.persisted = this.held.length;
+      },
       // (The backend's queue isn't the unit's: nothing of what others queued there may be touched here.)
       takePending: () => undefined,
       restorePending: () => {}
@@ -64,6 +73,16 @@ export class UnitOfWork {
     });
   }
 
+  /** Hold what `queue` writes as made: for a call that does so at once (`create`, `patch`), not at the next `persist()`. */
+  atOnce(queue: () => void): void {
+    this.making = true;
+    try {
+      queue();
+    } finally {
+      this.making = false;
+    }
+  }
+
   /**
    * The records of `model` the transaction has written and not committed, by uuid, as they will be
    * stored — `null` for one it removes. Lets a write inside the transaction read its own earlier writes.
@@ -77,14 +96,25 @@ export class UnitOfWork {
     return rows;
   }
 
-  /** Queue the held writes on the backend, in the order they were made. Flush it in the same turn. */
+  /**
+   * Queue the held writes on the backend, in the order they were made. Flush it in the same turn. A flush makes its
+   * removals after all of its saves, though: a record that was removed in the transaction and made again after that is only
+   * saved, whole, over the one that is there.
+   */
   replay(): void {
     const held = this.held;
     this.held = [];
-    for (const write of held) {
-      if (write.kind === "save") this.backend.save(write.model, write.record, write.ctx, write.dirty, write.insert);
-      else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
+    const keyOf = ({ model, record }: HeldWrite) => `${model}\0${String(record.uuid)}`;
+    const lastSave = new Map(held.flatMap((write, i) => (write.kind === "save" ? [[keyOf(write), i] as const] : [])));
+    const madeAgain = new Set<string>();
+    held.forEach((write, i) => {
+      const key = keyOf(write);
+      if (write.kind === "save") {
+        const { dirty, insert } = madeAgain.has(key) ? {} : (write as Partial<typeof write>);
+        this.backend.save(write.model, write.record, write.ctx, dirty, insert);
+      } else if (write.kind === "resave") this.backend.resave!(write.model, write.record, write.ctx);
+      else if (lastSave.get(key)! > i) madeAgain.add(key);
       else this.backend.remove(write.model, write.record, write.ctx, write.where, write.unmet);
-    }
+    });
   }
 }

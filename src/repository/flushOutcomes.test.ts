@@ -199,6 +199,84 @@ describe("several flushes at once on one manager", () => {
   }
 });
 
+describe("a write that is stored at once, after others that are only queued", () => {
+  onEveryEngine(engines, "finds what they make of the records, and has the last word", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    save("a");
+    const removed = await items.removeWhere(eq("key", "a"));
+    save("b");
+    const upserted = await items.upsert(eq("key", "b"), { set: { n: 1 } });
+    const one = (await items.get("1"))!;
+    one.n = 5;
+    items.save(one);
+    await items.upsert(eq("uuid", "1"), { set: { n: 6 } });
+    await items.persist();
+    const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    const out = { removed, upserted: [upserted.uuid, upserted.n], n: row!.n, stored: await stored() };
+    expect(out).toEqual({ removed: 1, upserted: ["b", 1], n: 6, stored: ["0", "1", "b"] });
+    return out;
+  });
+});
+
+describe("a write that is stored at once, while another caller's flush takes along what was queued before it", () => {
+  onEveryEngine(engines, "waits for that", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    save("a");
+    save("b");
+    save("c");
+    const theirs = items.persist();
+    const [removed, upserted] = await Promise.all([items.removeWhere(eq("key", "a")), items.upsert(eq("key", "b"), { set: { n: 1 } })]);
+    await theirs;
+    const out = { removed, upserted: [upserted.uuid, upserted.n], stored: await stored() };
+    expect(out).toEqual({ removed: 1, upserted: ["b", 1], stored: ["0", "1", "b", "c"] });
+    return out;
+  });
+});
+
+describe("a change listener that writes", () => {
+  onEveryEngine(engines, "queues for the next persist(), whichever flush it is told of", async (backend) => {
+    const { orm, items, logs, save } = await open(backend);
+    const stop = backend.changes((event) => {
+      if (event.model === "fot_item") logs.save(logs.createInstance({ uuid: event.uuid, line: event.kind }));
+    }, ctx);
+    save("a");
+    await items.persist();
+    await items.create({ uuid: "b", key: "b" });
+    await items.removeWhere(eq("key", "one"));
+    await orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      mine.save(mine.createInstance({ uuid: "c", key: "c", n: 0 }));
+    });
+    await logs.persist();
+    stop();
+    const lines = (await logs.all().sort("uuid").list()).map((log) => [log.uuid, log.line]);
+    expect(lines).toEqual([["1", "removed"], ["a", "saved"], ["b", "saved"], ["c", "saved"]]);
+    return lines;
+  });
+
+  onEveryEngine(engines, "takes back what was saved before it, and that is stored", async (backend) => {
+    const { items, save, stored } = await open(backend);
+    const one = (await items.get("1"))!;
+    const stop = backend.changes((event) => {
+      if (event.uuid !== "b") return;
+      one.n = 0;
+      items.save(one);
+    }, ctx);
+    save("a");
+    const first = items.persist();
+    save("b");
+    const second = items.persist(); // waits for the first
+    one.n = 5;
+    items.save(one); // belongs to the third
+    await Promise.all([first, second]);
+    await items.persist();
+    stop();
+    const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect(row!.n).toBe(0);
+    return stored();
+  });
+});
+
 /** A store from before `Backend.takePending`: nothing can be set apart on its queue. */
 class Old extends InMemoryBackend {
   override takePending = undefined as never;
@@ -228,6 +306,23 @@ describe("where the backend can't set a caller's writes apart", () => {
       expect((await stored()).filter((uuid) => ["x", "y", "b", "c", "t"].includes(uuid))).toEqual([]);
     });
   }
+
+  it("a transaction inside another is stored by itself all the same", async () => {
+    const { orm, items, stored } = await open(new Old());
+    const seen: unknown[] = [];
+    const outer = orm.transaction(async (tx) => {
+      const mine = tx.repository<typeof items>("fot_item");
+      mine.save(mine.createInstance({ uuid: "outer", key: "outer", n: 0 }));
+      await orm.transaction(async (inner) => {
+        const its = inner.repository<typeof items>("fot_item");
+        its.save(its.createInstance({ uuid: "inner", key: "inner", n: 0 }));
+      });
+      seen.push(await stored());
+      throw new Error("given up");
+    });
+    await expect(outer).rejects.toThrow("given up");
+    expect([seen, await stored()]).toEqual([[["0", "1", "inner"]], ["0", "1", "inner"]]);
+  });
 });
 
 describe("inside a transaction", () => {
@@ -334,6 +429,50 @@ describe("a store under several callers", () => {
 });
 
 describe("a flush that failed", () => {
+  it("is remembered once for each record, however long the store is down, and a value it may have stored is written again", async () => {
+    let down = false;
+    let landed = false;
+    const store = new InMemoryBackend();
+    const persist = store.persist.bind(store);
+    store.persist = async (context) => {
+      if (!down) return persist(context);
+      if (landed) await persist(context); // stored, and the answer lost
+      else store.discardPending();
+      throw new Error("down");
+    };
+    const { items } = await open(store);
+    const one = (await items.get("1"))!;
+    // (No event told of what landed, as from a server.)
+    const listeners = (store as unknown as { listeners: Set<unknown> }).listeners;
+    const told_ = [...listeners];
+    const save = (n: number) => {
+      one.n = n;
+      return items.save(one).persist().catch(() => {});
+    };
+    down = true;
+    landed = true;
+    listeners.clear();
+    await save(5);
+    for (const listener of told_) listeners.add(listener);
+    landed = false;
+    for (let i = 0; i <= 301; i++) await save(i % 7); // the last one of what it was
+    for (let i = 0; i < 300; i++) await items.create({ uuid: `c${i}`, key: `c${i}` }).catch(() => {});
+    /** Every map, set and list the tracker holds, and what is in them. */
+    const size = (value: unknown, seen = new Set<unknown>()): number => {
+      if (seen.has(value) || !(value instanceof Map || value instanceof Set || Array.isArray(value))) return 0;
+      seen.add(value);
+      const inside = value instanceof Map ? [...value.values()] : [...(value as Iterable<unknown>)];
+      return inside.length + inside.reduce<number>((sum, item) => sum + size(item, seen), 0);
+    };
+    const { pending } = items as unknown as { pending: Record<string, unknown> };
+    const held = Object.values(pending).reduce<number>((sum, value) => sum + size(value), 0);
+    expect(held).toBeLessThan(20);
+    down = false;
+    await save(0); // what this process last read, but not what the store holds
+    const [row] = await store.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+    expect(row!.n).toBe(0);
+  });
+
   it("is forgotten once the store has answered again, by a process that only ever creates too", async () => {
     let down = false;
     const store = new InMemoryBackend();
@@ -344,22 +483,189 @@ describe("a flush that failed", () => {
       throw new Error("down");
     };
     const { items, save, stored } = await open(store);
-    const left = () => (items as unknown as { pending: { failed: unknown[] } }).pending.failed.length;
+    const left = () => (items as unknown as { pending: { hasFailed: boolean } }).pending.hasFailed;
     for (let i = 0; i < 3; i++) await told(items.create({ uuid: `x${i}`, key: "taken" }));
-    expect(left()).toBe(0); // refused, and so not stored: nothing to remember
+    expect(left()).toBe(false); // refused, and so not stored: nothing to remember
     down = true;
     expect(await told(items.create({ uuid: "a", key: "a" }))).toEqual(["Error: down"]);
     save("b");
     expect(await told(items.create({ uuid: "c", key: "c" }))).toEqual(["Error: down"]);
-    expect(left()).toBe(3);
+    expect(left()).toBe(true);
     down = false;
     expect(await told(items.persist())).toEqual(["Error: down"]); // of "b", which nobody has been told of yet
     expect(await told(items.create({ uuid: "d", key: "d" }), items.create({ uuid: "e", key: "e" }))).toEqual(["ok", "ok"]);
-    expect([left(), await stored()]).toEqual([0, ["0", "1", "d", "e"]]);
+    expect([left(), await stored()]).toEqual([false, ["0", "1", "d", "e"]]);
   });
 });
 
+describe("a hook that writes and persists of its own accord", () => {
+  onEveryEngine(engines, "leaves the write it runs for to its caller, whatever that is", async (backend) => {
+    const { items: seeded, parts, save: seed } = await open(backend);
+    for (const uuid of ["a", "b", "c"]) seed(uuid);
+    await parts.save(parts.createInstance({ uuid: "p", item: await seeded.get("a") })).persist();
+    const persisting: Promise<unknown>[] = [];
+    const note = (what: string, model: string, uuid: unknown) => {
+      if (model !== "fot_item") return;
+      logs.save(logs.createInstance({ uuid: `${what} ${String(uuid)}`, line: "" }));
+      const call = logs.persist();
+      call.catch(() => {}); // (asked for below)
+      persisting.push(call);
+    };
+    const orm = new RepositoryManager({
+      backend: new HooksBackend(backend, {
+        beforeSave: (model, record) => note("save", model, record.uuid),
+        beforeRemove: (model, record) => note("remove", model, record.uuid)
+      })
+    });
+    const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+    const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+    await orm.ready();
+    const seen: unknown[] = [];
+    /** What is stored once `call` has resolved, and what it told. */
+    const after = async (call: Promise<unknown>) => {
+      const inserted = (value: unknown) => (typeof value === "object" ? (value as { inserted?: boolean } | null)?.inserted : value);
+      const answer = await call.then(inserted, (error: Error) => error.name);
+      seen.push([answer ?? "ok", (await seeded.all().sort("uuid").list()).map((item) => `${item.uuid}${item.n}`).join()]);
+    };
+    await after(items.create({ uuid: "d", key: "d", n: 0 }));
+    await after(items.upsert(eq("uuid", "e"), { set: { key: "e", n: 0 } }));
+    await after(items.create({ uuid: "f", key: "taken", n: 0 }));
+    await after(items.patchWhere(eq("uuid", "b"), { n: inc(2) }));
+    await after(items.removeWhere(eq("uuid", "c")));
+    await after(items.save(items.createInstance({ uuid: "g", key: "g", n: 0 })).persist());
+    await after(
+      orm.transaction(async (tx) => {
+        const mine = tx.repository<typeof items>("fot_item");
+        mine.save(mine.createInstance({ uuid: "h", key: "h", n: 0 }));
+      })
+    );
+    const told = (await Promise.allSettled(persisting)).map((call) => call.status);
+    await logs.persist();
+    const lines = (await logs.all().sort("uuid").list()).map((log) => log.uuid);
+    const out = { seen, told, lines };
+    const before = "00,10,a0,";
+    expect(out).toEqual({
+      seen: [
+        [true, `${before}b0,c0,d0`],
+        ["ok", `${before}b0,c0,d0,e0`],
+        ["UniqueConstraintError", `${before}b0,c0,d0,e0`],
+        [1, `${before}b2,c0,d0,e0`],
+        [1, `${before}b2,d0,e0`],
+        ["ok", `${before}b2,d0,e0,g0`],
+        ["ok", `${before}b2,d0,e0,g0,h0`]
+      ],
+      told: ["fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled", "fulfilled", "fulfilled"],
+      lines: ["remove c", "save b", "save d", "save e", "save g", "save h"]
+    });
+    return out;
+  });
+});
+
+describe("a hook that writes while a transaction is being committed", () => {
+  /** Whether the hook's own writes are queued, or stored at once. */
+  for (const how of ["persist()", "create()"] as const) {
+    const scenario = async (backend: Backend) => {
+      const { stored } = await open(backend);
+      const orm = new RepositoryManager({
+        backend: new HooksBackend(backend, {
+          beforeSave: (model, record) => {
+            if (model !== "fot_item") return;
+            const line = { uuid: String(record.uuid), line: "" };
+            if (how === "create()") void logs.create(line).catch(() => {});
+            else void logs.save(logs.createInstance(line)).persist().catch(() => {});
+          }
+        })
+      });
+      const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+      const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+      await orm.ready();
+      const save = (uuid: string, last: string) => {
+        logs.save(logs.createInstance({ uuid: `queued with ${uuid}`, line: "" })); // another caller's
+        return orm.transaction(async (tx) => {
+          const mine = tx.repository<typeof items>("fot_item");
+          for (const [i, key] of [uuid, `${uuid}2`, last].entries()) mine.save(mine.createInstance({ uuid: `${uuid}${i}`, key, n: 0 }));
+        });
+      };
+      const outcome = await told(save("a", "taken"), save("b", "b3"));
+      await logs.persist();
+      const lines = (await logs.all().sort("uuid").list()).map((log) => log.uuid).filter((uuid) => /^queued|^b/.test(uuid));
+      const out = { outcome, stored: await stored(), lines };
+      expect(out).toEqual({
+        outcome: ["refused", "ok"],
+        stored: ["0", "1", "b0", "b1", "b2"],
+        lines: ["b0", "b1", "b2", "queued with a", "queued with b"]
+      });
+      return out;
+    };
+    onEveryEngine(engines, `(${how}) doesn't take the transaction apart`, scenario);
+    it(`(${how}) nor on a store from before takePending`, async () => {
+      const persisting = { beforeSave: (model: string) => void (model === "fot_item" && items.persist().catch(() => {})) };
+      const { orm, items, stored } = await openOver(new HooksBackend(new Old(), persisting));
+      const save = (last: string) =>
+        orm.transaction(async (tx) => {
+          const mine = tx.repository<typeof items>("fot_item");
+          for (const key of ["a", last]) mine.save(mine.createInstance({ uuid: key, key: last === "a" ? "a" : key, n: 0 }));
+        });
+      expect([await told(save("b")), await stored()]).toEqual([["ok"], ["a", "b"]]);
+    });
+  }
+});
+
 describe("a write that a layer refuses as it is queued", () => {
+  onEveryEngine(engines, "isn't taken for stored by the next persist(), and is stored when it is made again", async (backend) => {
+    const { items: seeded, save: seed } = await open(backend);
+    seed("a");
+    await seeded.persist();
+    let refusing = true;
+    const beforeSave = (_model: string, record: { n?: unknown }) => {
+      if (refusing && record.n === 7) throw new Error("no");
+    };
+    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave }));
+    const item = (await items.get("a"))!;
+    item.n = 7;
+    expect(() => items.save(item)).toThrow("no");
+    expect(() => items.queueCreate({ uuid: "x", key: "x", n: 7 })).toThrow("no");
+    save("b");
+    await items.persist();
+    const between = (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.n]);
+    expect([await items.get("a"), await items.get("x")]).toEqual([item, null]);
+    refusing = false;
+    await items.save(item).persist();
+    const out = [between, (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.n])];
+    expect(out).toEqual([[["0", 0], ["1", 0], ["a", 0], ["b", 0]], [["0", 0], ["1", 0], ["a", 7], ["b", 0]]]);
+    return out;
+  });
+
+  onEveryEngine(engines, "isn't served as if it were stored, where an upsert() or a create() made it", async (backend) => {
+    const { save: seed, items: seeded } = await open(backend);
+    seed("a");
+    await seeded.persist();
+    const beforeSave = (_model: string, record: { n?: unknown }) => {
+      if (record.n === 7) throw new Error("no");
+    };
+    const { items, save } = await openOver(new HooksBackend(backend, { beforeSave }));
+    expect((await items.get("a"))!.n).toBe(0);
+    const refused = [
+      await told(items.upsert(eq("uuid", "a"), { set: { n: 7 } })),
+      await told(items.upsert(eq("uuid", "x"), { set: { key: "x", n: 7 } })),
+      await told(items.create({ uuid: "y", key: "y", n: 7 }))
+    ];
+    const served = [(await items.get("a"))!.n, await items.get("x"), await items.get("y")];
+    // Nor is what was refused written with a later change.
+    const a = (await items.get("a"))!;
+    a.key = "other";
+    items.save(a);
+    save("b");
+    await items.persist();
+    const out = [refused, served, (await seeded.all().sort("uuid").list()).map((one) => [one.uuid, one.key, one.n])];
+    expect(out).toEqual([
+      [["Error: no"], ["Error: no"], ["Error: no"]],
+      [0, null, null],
+      [["0", "taken", 0], ["1", "one", 0], ["a", "other", 0], ["b", "b", 0]]
+    ]);
+    return out;
+  });
+
   onEveryEngine(engines, "leaves nothing of it for the next persist()", async (backend) => {
     const { items: seeded, save: seed, stored } = await open(backend);
     for (const uuid of ["a", "b", "c"]) seed(uuid);
@@ -596,3 +902,90 @@ async function openOver(backend: Backend, store: Backend = backend) {
       (await store.query({ model: "fot_item", where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } }, ctx)).map((row) => String(row.uuid))
   };
 }
+
+describe("an upsert() of a record whose instance another caller has, too", () => {
+  onEveryEngine(engines, "stores what it was given, and nothing of what the other is to store", async (backend) => {
+    const { items } = await open(backend);
+    await items.get("1");
+    // Each is told what became of its own.
+    const outcome = await told(
+      items.upsert(eq("uuid", "1"), { set: { n: 1 } }),
+      items.upsert(eq("uuid", "1"), { set: { n: 2, key: "taken" } })
+    );
+    const read = async () => {
+      const [row] = await backend.query({ model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } }, ctx);
+      return [row!.key, row!.n];
+    };
+    const seen: unknown[] = [outcome, await read()];
+    // The object given is read as the call is made.
+    const row = { n: 3 };
+    const upserting = items.upsert(eq("uuid", "1"), { set: row });
+    row.n = 4;
+    await upserting;
+    seen.push(await read());
+    expect(seen).toEqual([["ok", "refused"], ["one", 1], ["one", 3]]);
+    // Where the record isn't there yet, the second may find the instance the first has made of it.
+    for (let moment = 0; moment < 12; moment++) {
+      const own = { uuid: `n${moment}`, key: `n${moment}` };
+      const inserting = items.upsert(eq("uuid", own.uuid), { set: { n: 1 }, setOnInsert: { key: own.key } });
+      for (let i = 0; i < moment; i++) await null;
+      const outcome = await told(inserting, items.upsert(eq("uuid", own.uuid), { set: { n: 2, key: "taken" } }));
+      const plan = { model: "fot_item", where: eq("uuid", own.uuid).serialize(), order: [], paging: { start: 0 } };
+      expect([moment, outcome, (await backend.query(plan, ctx)).map(({ n }) => n)]).toEqual([moment, ["ok", "refused"], [1]]);
+    }
+    return seen;
+  }, undefined, { "Postgres (pg-mem)": "pg-mem accepts ROLLBACK but keeps the rows (an emulator limitation)" });
+
+  it("leaves an edit made while it waits for the application to save", async () => {
+    for (let moment = 0; moment < 12; moment++) {
+      const store = new InMemoryBackend();
+      const { items } = await open(store);
+      const item = (await items.get("1"))!;
+      const upserting = items.upsert(eq("uuid", "1"), { set: { n: 1 } });
+      for (let i = 0; i < moment; i++) await null;
+      const isEdited = item.n === 1; // (before that, the upsert is the later one)
+      if (isEdited) item.n = 9;
+      await upserting;
+      const plan = { model: "fot_item", where: eq("uuid", "1").serialize(), order: [], paging: { start: 0 } };
+      const n = async () => (await store.query(plan, ctx))[0]!.n;
+      expect([moment, await n(), item.n]).toEqual([moment, 1, isEdited ? 9 : 1]);
+      await items.save(item).persist();
+      expect(await n()).toBe(isEdited ? 9 : 1);
+    }
+  });
+});
+
+describe("a hook that doesn't wait for what it persists", () => {
+  it("doesn't end the process when the write it runs for is refused", async () => {
+    const unhandled: unknown[] = [];
+    const listeners = process.listeners("unhandledRejection");
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", (error) => void unhandled.push(error));
+    try {
+      for (const isOwn of [true, false]) {
+        const store = new InMemoryBackend();
+        const other = await open(store);
+        const orm = new RepositoryManager({
+          backend: new HooksBackend(store, {
+            beforeSave: (model) => {
+              if (model !== "fot_item") return;
+              const lines = isOwn ? logs : other.logs;
+              void lines.save(lines.createInstance({ line: "" })).persist();
+            }
+          })
+        });
+        const items = orm.define({ name: "fot_item", properties: { key: text({ unique: true }), n: integer() } });
+        const logs = orm.define({ name: "fot_log", properties: { line: text() } });
+        const row = { uuid: "a", key: "taken", n: 0 };
+        const insert = () => orm.transaction(async (tx) => void tx.repository<typeof items>("fot_item").save(items.createInstance(row)));
+        expect(await told(items.create(row), insert())).toEqual(["refused", "refused"]);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const stored = await store.query({ model: "fot_log", where: { type: "all" }, order: [], paging: { start: 0 } }, ctx);
+        expect([unhandled, stored]).toEqual([[], []]);
+      }
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      for (const listener of listeners) process.on("unhandledRejection", listener);
+    }
+  });
+});

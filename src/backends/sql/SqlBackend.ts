@@ -54,6 +54,7 @@ import { generateUuid } from "../../core/uuid.ts";
 import { compensatedSum, reduceAggregatePlan } from "../../expressions/aggregateReduce.ts";
 import { compareText } from "../../expressions/nodes.ts";
 import { fieldsNamed, scan, scanPage } from "../util/scan.ts";
+import { asOne, asStored } from "../util/ontoStored.ts";
 import {
   queuedCheck, queuedRewrite, resolveRewrites, splitQueue, type QueuedCheck, type QueuedRewrite, type Resolved
 } from "../util/rewrites.ts";
@@ -2108,6 +2109,8 @@ export class SqlBackend
       for (const tried of [kept, lost]) tried.clear(); // (tried again)
       settled.length = 0;
       await this.runChecks(exec, checks);
+      // A check may have brought the saves queued for its record up to what is stored (`CheckingBackend`).
+      if (checks.length) for (const { merged } of runs) for (const [one, { of }] of merged) one.record = of.reduce(asOne).record;
       const removals = await this.judgeRemovals(exec, conditional, runs.flatMap((run) => [...run.saves, ...run.inserts]), kept);
       const certain = removed.filter((change) => !change.where || removals.certain.has(change));
       for (const [i, run] of runs.entries()) {
@@ -2147,8 +2150,9 @@ export class SqlBackend
     // ignored insert wrote nothing and isn't reported.
     const written = [...runs.flatMap((run) => run.inserts).filter((change) => !lost.has(change)), ...saves];
     const place = new Map(queued.map((change, i) => [change, i]));
-    for (const { last } of runs) for (const [change, at] of last) place.set(change, at);
+    for (const { merged } of runs) for (const [change, { last }] of merged) place.set(change, last);
     written.sort((a, b) => place.get(a)! - place.get(b)!);
+    for (const change of rewritten.saved) asStored(change.record);
     const saved = [...rewritten.saved, ...written];
     removed = [...rewritten.removed, ...removed];
 
@@ -2175,8 +2179,14 @@ export class SqlBackend
     const inserts = new Set(claimInserts(queued.filter((change) => change.insert)));
     const keys = new Map<string, UniqueKeySpec[]>();
     const keysOf = (model: string) => keys.get(model) ?? keys.set(model, uniqueKeySpecs(this.indexes.get(model) ?? [])).get(model)!;
-    const runs: Array<{ inserts: PersistedChange[]; saves: Map<string, PersistedChange>; last: Map<PersistedChange, number>; moved: Set<string> }> = [];
-    const start = () => (runs.push({ inserts: [], saves: new Map(), last: new Map(), moved: new Set() }), runs[runs.length - 1]!);
+    const newRun = () => ({
+      inserts: [] as PersistedChange[],
+      saves: new Map<string, PersistedChange>(),
+      merged: new Map<PersistedChange, MergedSaves>(),
+      moved: new Set<string>()
+    });
+    const runs: Array<ReturnType<typeof newRun>> = [];
+    const start = () => (runs.push(newRun()), runs[runs.length - 1]!);
     let run = start();
     const queuedAs = new Map<string, JsonObject>(); // by record, what this flush has made of it so far
     const savedYet = new Set<string>();
@@ -2199,12 +2209,12 @@ export class SqlBackend
       if (moves || specs.some((spec) => (change.dirty ? movesKey(change.dirty, spec) : there.has(key)))) run.moved.add(model);
       const previous = run.saves.get(key);
       if (!previous) return void run.saves.set(key, change);
-      const { dirty: _dropped, ...rest } = change;
-      const merged = previous.dirty && change.dirty ? { ...rest, dirty: [...new Set([...previous.dirty, ...change.dirty])] } : rest;
-      run.saves.set(key, merged);
-      run.last.set(merged, at);
+      const one = asOne({ ...previous }, { ...change });
+      run.saves.set(key, one);
+      run.merged.set(one, { of: [...(run.merged.get(previous)?.of ?? [previous]), change], last: at });
+      run.merged.delete(previous);
     });
-    return runs.map(({ inserts, saves, last }) => ({ inserts, saves: [...saves.values()], last }));
+    return runs.map(({ inserts, saves, merged }) => ({ inserts, saves: [...saves.values()], merged }));
   }
 
   /** The conditional ones of these removals (`Backend.remove`), by table, condition and what follows if it isn't met. */
@@ -2441,7 +2451,7 @@ export class SqlBackend
     } catch (error) {
       throw this.uniqueViolation(error) ?? error;
     }
-    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: change.record });
+    for (const change of written) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: asStored(change.record) });
     return written.length;
   }
 
@@ -2456,7 +2466,7 @@ export class SqlBackend
    */
   private async patchWithoutTransaction(model: string, plan: QueryPlan, ops: Record<string, PatchOp>, ctx: Context): Promise<number> {
     const written = (await this.patchInOneStatement(model, plan, ops)) ?? (await this.patchByCompareAndSet(model, plan, ops, ctx));
-    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record });
+    for (const record of written) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(record) });
     return written.length;
   }
 
@@ -3672,12 +3682,17 @@ function claimInserts(changes: PersistedChange[]): PersistedChange[] {
   });
 }
 
+interface MergedSaves {
+  of: PersistedChange[];
+  last: number;
+}
+
 /** Saves and inserts a flush writes together (`SqlBackend.writeRuns`). */
 interface WriteRun {
   inserts: PersistedChange[];
   saves: PersistedChange[];
-  /** For a save that stands for several of its record: the place of the last of them in the queue. */
-  last: ReadonlyMap<PersistedChange, number>;
+  /** For a save that stands for several of its record: these, and the place of the last of them in the queue. */
+  merged: ReadonlyMap<PersistedChange, MergedSaves>;
 }
 
 /** Whether a save of the fields `dirty` may change which value of the unique key `spec` its record holds. */

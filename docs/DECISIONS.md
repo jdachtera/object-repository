@@ -21,11 +21,18 @@ A transaction covers the code running inside the `orm.transaction(fn)` callback,
 instead of evicting it.
 
 - Reason: every other committed write updates cached instances in place.
-- For users: an instance held before a `patch()` shows the patched values afterwards.
+- For users: an instance held before a `patch()` shows the patched values afterwards. An `upsert()` of a record that is
+  there, and `restore()`, are held to the same: they store the fields they were given, and an edit made on the instance
+  stays one until it is saved. So it is with one made while they wait for their turn, and with what another `upsert()` of the
+  record is to store.
 
 ## 2a. What a `save()` writes
 
-The fields that changed since the record was last read or stored. When none did, `save()` writes nothing,
+The fields that changed since the record was last read or stored. What else of the record has been written since, by
+another process or by a `patch()` made before the save was flushed, stays: the stores that keep whole records (in
+memory, IndexedDB) put the fields into the record as it is by then. That goes for the saves of several managers that meet in
+one flush, too. (Not for a `SyncBackend` that doesn't sync field by field: there the record is what is stored, and pushed.)
+When none did, `save()` writes nothing,
 and the related records it cascades to are held to the same. A store may keep something else than it was
 given (a `beforeSave` hook or a server normalized a value): the instance takes that when `persist()`
 resolves, except where it has been edited since `save()`.
@@ -60,6 +67,7 @@ was queued when it was called: not what is queued while an earlier flush is stil
 `persist()` it was queued for. A write that is stored at once (`create`, `upsert`, `removeWhere`, `restore`, a `patch`
 where the backend has none of its own) goes by itself. What was queued before it goes ahead in a flush of its
 own; if that is refused, the next `persist()` fails with it, as it would have without the other call in between.
+An `upsert()` and a `removeWhere()` read the records only after that, so they find what was saved before them.
 
 - Reason: one flush for all told each caller of the others' conflicts, or of none: a `persist()` resolved though its
   records had gone down with somebody else's `create()`.
@@ -68,13 +76,27 @@ own; if that is refused, the next `persist()` fails with it, as it would have wi
   `create(b)` that is refused stores `a`: use `queueCreate` for two records that only make sense together. A backend
   from before `takePending` can't set writes apart: calls that meet there may share a flush, and are all told of it.
 - Two managers over one backend object meet on its queue, and a `persist()` of either stores what both have queued. If it
-  is refused, the other manager's next `persist()` is refused too, with the same error. A server's `BackendAdapter` stores a
-  client's writes by themselves, so what the server's own code has queued doesn't go down with them. A `PolicyBackend` has a
-  queue of its own: what a job has queued on the store beneath neither goes with its writes nor down with them, and
-  isn't told to its callers.
+  is refused, the other manager's next `persist()` is refused too, with the same error. So it is with a manager over a
+  `PolicyBackend` or a `SyncBackend` and one over the store beneath: a `persist()` of the first takes along what the second
+  has queued, not the other way round. A `reconcile()` of a `SyncBackend` stores what is queued on it first: where that is
+  refused, whoever saved it is told by the next `persist()`, though the sync may have run in the background.
+- What is stored by itself is so on the store beneath as well: a `create()`, a transaction, and a client's request to a
+  `BackendAdapter`. What a server's own code has queued, on the same backend or on the store beneath the clients' policy,
+  isn't stored with a client's writes, doesn't go down with them and isn't told of in the answer.
+- What a hook (`HooksBackend`, or `beforeCommit` of a `BackendSyncTarget`) queues, with whichever manager, stands or falls with
+  the write it runs for. A `persist()` it calls waits for that write, and tells what became of it, where that is stored at
+  once or is one of several that a `save()` queues together; beside a single `save()` it stores what is queued by then, as it
+  always has. A `create()` or another write that is stored at once, made in a hook, comes after what the hook runs for,
+  whatever became of that. It is the same for a hook above a `PolicyBackend` or a `SyncBackend` that writes to the store
+  beneath. A hook that doesn't ask what became of its `persist()` needn't catch the error.
 - In a transaction, a `persist()` the callback doesn't wait for is part of it. A refusal the callback catches doesn't make
   the rest look stored: on MySQL what was refused is taken back whole and the transaction can go on, on Postgres it
   has ended and `transaction()` rejects with that error, and so it does where the writes are only made at the end.
+- A flush a store couldn't begin (IndexedDB, while another tab holds up its upgrade) fails too. What a `persist()` was
+  to store is then queued for the next one, whose consequences for other records are worked out again; a write that is
+  stored at once is forgotten with its error, so that making it again doesn't make it twice. The calls that wait behind such
+  a flush fail with it, and what they were to store is queued again too, in the order it was saved: stored at once, it would be
+  written over by the earlier writes later.
 
 ## 3. Caches over a shared database
 

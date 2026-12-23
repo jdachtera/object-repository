@@ -1,8 +1,8 @@
 /**
  * A flush that a store couldn't even begin (IndexedDB, while another tab keeps the database from opening) goes back on
  * the store's queue, for the next `persist()` to write: the error says so, and invites that. A caller for whom the
- * failure is final, a transaction that has rolled back, forgets it by that error, which reaches it through whatever
- * layers are in between.
+ * failure is final (a transaction that has rolled back, a write that is stored at once), or that keeps the flush
+ * itself (`Repository.persist`), forgets it by that error, which reaches it through whatever layers are in between.
  */
 const kept = new WeakMap<object, () => void>();
 
@@ -14,6 +14,27 @@ export function keepingFlush(error: unknown, forget: () => void): unknown {
   kept.set(own, forget);
   return own;
 }
+
+/** Whose `persist()` is being called by one that keeps what can't be stored yet itself. */
+let keptOf: object | undefined;
+
+/**
+ * Begin a flush of `store` (`begin` calls its `persist()`) that the caller itself queues again, or gives up, should the store
+ * not be able to begin it. The store isn't to put it back then: before the caller hears of the error, another one would take
+ * it off the queue with its own writes, and it would be stored twice, or after all.
+ */
+export function keptFor<T>(store: object, begin: () => T): T {
+  const before = keptOf;
+  keptOf = store;
+  try {
+    return begin();
+  } finally {
+    keptOf = before;
+  }
+}
+
+/** For `store`, in the first step of its `persist()`: whether it is called so. */
+export const isKeptFor = (store: object): boolean => keptOf === store;
 
 /**
  * For a layer that has set something aside for the flush that failed with `error`: whether that is back on the store's

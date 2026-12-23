@@ -29,12 +29,13 @@ import {
 import { passOn, type FieldHiding } from "./passOn.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
-import { flushAlone, keepsQueue } from "../util/flushAlone.ts";
-import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { hiddenNames, mayWrite, readRule } from "../util/ruleAnswers.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { UniqueConstraintError } from "../util/unique.ts";
+import { forgetFlush, isKeptFor, keepingFlush, notBegun } from "../util/keptFlush.ts";
+import { StoreQueue, keepsQueue, passOn as passFlushOn } from "../../repository/storeQueue.ts";
+import type { Batch } from "../../repository/batch.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
@@ -176,7 +177,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
-    keepsQueue.add(this);
+    keepsQueue(this, inner);
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -546,76 +547,83 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.taken();
+    const { alone } = StoreQueue.of(this);
+    const isKept = isKeptFor(this);
     let result: PersistResult;
     try {
-      result = await this.write(pending, ctx);
+      result = await this.write(pending, alone, ctx);
     } catch (error) {
       if (!forgetFlush(error)) throw error;
-      // The store couldn't be opened, and has kept the writes for the next persist, which judges them anew.
+      if (isKept) throw notBegun(error);
+      // The store couldn't be opened: the next persist judges them anew, and writes them (`keptFlush.ts`).
       this.pending = [...pending, ...this.pending];
       const batch = new Set(pending);
       throw keepingFlush(error, () => void (this.pending = this.pending.filter((change) => !batch.has(change))));
     }
-    // The saves were written with their hidden values put back: hand the caller what it may see.
-    const strip = (change: PersistedChange): PersistedChange => {
-      const hidden = this.hidden(change.model, ctx);
-      return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
+    // The saves were written with their hidden values put back: hand the caller what it may see. What a hook has written
+    // along with its writes may be of a record it can't read.
+    const own = new Set(pending.filter((change) => change.ctx === ctx).map(keyOfWrite));
+    const seen = (kind: ChangeEvent["kind"]) => (change: PersistedChange): PersistedChange[] => {
+      const { model, record } = change;
+      if (!own.has(keyOfWrite(change)) && !this.mayHear({ kind, model, uuid: String(record.uuid), record }, ctx)) return [];
+      const hidden = this.hidden(model, ctx);
+      return [hidden ? { ...change, record: this.strip(record, hidden) } : change];
     };
-    return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
+    return { saved: result.saved.flatMap(seen("saved")), removed: result.removed.flatMap(seen("removed")) };
   }
 
-  /** Judge `pending` and store it, all of it or nothing, until no other write has come in between. */
-  private async write(pending: readonly PendingWrite[], ctx: Context): Promise<PersistResult> {
-    let conflict: { error: UniqueConstraintError; inserted: string[] } | undefined;
-    for (let attempt = 1; ; attempt++) {
+  /** Judge `pending` and store it, all of it or nothing, until no other write has come in between. (`alone`: see `passOn`.) */
+  private async write(pending: readonly PendingWrite[], alone: Batch | null, ctx: Context): Promise<PersistResult> {
+    let judged = this.judge(pending, await this.authorizeExisting(pending)); // refused: none of it reaches the store
+    let attempt = 1;
+    const again = async (error: unknown) => {
+      const { inserted } = judged;
+      const beaten = error instanceof UniqueConstraintError && inserted.length > 0;
+      if (!beaten && !(error instanceof RecordMoved && error.policy === this)) return undefined;
+      if (attempt++ === PATCH_ATTEMPTS) throw new Error("persist: the records kept changing under it; try again.");
+      this.told(judged);
       const stored = await this.authorizeExisting(pending);
       // The uuid that was taken isn't one of a save that was to insert here for want of a record: the caller's own `create`,
       // or another unique key.
-      if (conflict && !conflict.inserted.some((key) => stored.has(key))) throw conflict.error;
-      const judged = this.judge(pending, stored);
-      try {
-        return await this.forward(judged, ctx);
-      } catch (error) {
-        const beaten = error instanceof UniqueConstraintError && judged.inserted.length > 0;
-        if (!beaten && !(error instanceof RecordMoved && error.policy === this)) throw error;
-        if (attempt === PATCH_ATTEMPTS) throw new Error("persist: the records kept changing under it; try again.");
-        conflict = beaten ? { error, inserted: judged.inserted } : undefined;
-      }
-    }
-  }
-
-  /**
-   * Queue the writes on the store beneath and flush them, all of them or none. The store's queue is everybody's: what others
-   * have on it stays there, neither stored for them nor told to this caller (`flushAlone`).
-   */
-  private async forward({ writes, replaced, removals, gone }: Judged, ctx: Context): Promise<PersistResult> {
-    const { inner } = this;
-    const queue = () => {
-      if (isChecking(inner)) {
-        for (const each of replaced.values()) {
-          inner.queueCheck(each.model, each.uuid, (now) => {
-            if (!this.holds(each, now)) throw new RecordMoved(this, each);
-          }, ctx);
-        }
-      }
-      for (const { kind, model, record, ctx, unchanged, dirty, insert, where, unmet, check } of writes) {
-        if (kind === "check") {
-          const seen = (now: JsonObject | undefined) => now && this.strip(now, this.hidden(model, ctx));
-          (inner as Backend & CheckingBackend).queueCheck(model, String(record.uuid), (now) => check!(seen(now)), ctx);
-        } else if (kind === "remove") inner.remove(model, record, ctx, where, unmet);
-        else if (unchanged) inner.resave!(model, record, ctx);
-        else inner.save(model, record, ctx, dirty, insert);
-      }
-      for (const [key, removal] of removals) this.removing.set(key, removal);
+      if (beaten && !inserted.some((key) => stored.has(key))) throw error;
+      judged = this.judge(pending, stored);
+      return () => this.forward(judged, ctx);
     };
     try {
-      const { saved, removed } = await flushAlone(inner, queue, ctx);
+      const { saved, removed } = await passFlushOn(this.inner, alone, () => this.forward(judged, ctx), ctx, again);
+      const { gone } = judged;
       for (const { model, record } of gone) {
         for (const listener of this.listeners) listener({ model, uuid: String(record.uuid), kind: "removed" });
       }
       return { saved, removed: [...removed, ...gone] };
     } finally {
-      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+      this.told(judged);
+    }
+  }
+
+  /** The flush of `judged` is over, and who hears of its removals has heard (`removing`). */
+  private told({ removals }: Judged): void {
+    for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+  }
+
+  /** Queue the writes on the store beneath, each held to the record it was judged by where the store can do that. */
+  private forward({ writes, replaced, removals }: Judged, ctx: Context): void {
+    const { inner } = this;
+    if (isChecking(inner)) {
+      for (const each of replaced.values()) {
+        inner.queueCheck(each.model, each.uuid, (now) => {
+          if (!this.holds(each, now)) throw new RecordMoved(this, each);
+        }, ctx);
+      }
+    }
+    for (const [key, removal] of removals) this.removing.set(key, removal);
+    for (const { kind, model, record, ctx, unchanged, dirty, insert, where, unmet, check } of writes) {
+      if (kind === "check") {
+        const seen = (now: JsonObject | undefined) => now && this.strip(now, this.hidden(model, ctx));
+        (inner as Backend & CheckingBackend).queueCheck(model, String(record.uuid), (now) => check!(seen(now)), ctx);
+      } else if (kind === "remove") inner.remove(model, record, ctx, where, unmet);
+      else if (unchanged) inner.resave!(model, record, ctx);
+      else inner.save(model, record, ctx, dirty, insert);
     }
   }
 
@@ -805,7 +813,10 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return key;
   }
 
-  /** Drop the writes queued here. None is ever left on the inner backend (`forward`): what is queued there is someone else's. */
+  /**
+   * Drop the queued writes — without this, a rolled-back write would commit. Those here: what is on the queue of the store
+   * beneath was queued by others (`persist`).
+   */
   discardPending(): void {
     this.taken();
   }
@@ -821,12 +832,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   changes(listener: ChangeListener, ctx: Context): Unsubscribe {
     const deliver = (event: ChangeEvent): void => {
-      let visible: ChangeEvent | null;
-      try {
-        visible = this.visible(event, ctx);
-      } catch {
-        return; // the rule denies this listener by throwing: no reason to fail the write it would hear of
-      }
+      const visible = this.mayHear(event, ctx);
       if (visible) listener(visible);
     };
     this.listeners.add(deliver);
@@ -835,6 +841,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       this.listeners.delete(deliver);
       unsubscribe();
     };
+  }
+
+  /** `visible`, where a rule that denies `ctx` by throwing is no reason to fail the write it would hear of. */
+  private mayHear(event: ChangeEvent, ctx: Context): ChangeEvent | null {
+    try {
+      return this.visible(event, ctx);
+    } catch {
+      return null;
+    }
   }
 
   /** `event` as `ctx` may see it, or `null`. */
@@ -888,6 +903,9 @@ const narrowed = (where: ExpressionNode, filter: Expression): ExpressionNode => 
 function requireName(name: unknown): void {
   if (typeof name !== "string") throw new PolicyError(`${JSON.stringify(name)} isn't the name of a model or a field.`);
 }
+
+/** The record a write is of. */
+const keyOfWrite = ({ model, record }: { model: string; record: JsonObject }): string => `${model}\0${String(record.uuid)}`;
 
 /** How often a policed patch or persist tries a row that keeps changing under it before giving up. */
 const PATCH_ATTEMPTS = 64;

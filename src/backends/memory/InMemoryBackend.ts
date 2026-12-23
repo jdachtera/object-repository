@@ -23,6 +23,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { PatchOp } from "../../core/Backend.ts";
 import { RemovalConditions } from "../util/removals.ts";
+import { asStored, ontoStored } from "../util/ontoStored.ts";
 import { UniqueConstraintError, uniqueKey, uniqueKeySpecs, type UniqueKeySpec } from "../util/unique.ts";
 import { TextMap } from "../../expressions/textKeys.ts";
 
@@ -152,7 +153,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
     }
     // Insert-only writes: decide against the store *and* earlier inserts in this batch, before
     // anything is mutated, so "fail" leaves the store untouched and "ignore" drops the write.
-    const saved = this.applyInsertModes(queued);
+    const saved = ontoStored(this.applyInsertModes(queued), ({ model, record }) => this.modelStore(model).get(String(record.uuid)));
     const conditions = new RemovalConditions(saved);
     const met = removals.filter((change) => conditions.isMet(change, this.modelStore(change.model).get(String(change.record.uuid))));
     const removed = [...rewritten.removed, ...met];
@@ -177,7 +178,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
         model: change.model,
         uuid: String(change.record.uuid),
         kind: "saved",
-        record: clone(change.record)
+        record: asStored(clone(change.record))
       });
     }
     for (const change of removed) {
@@ -229,7 +230,7 @@ export class InMemoryBackend implements Backend, SchemaAwareBackend, LeasingBack
       this.put(model, clone(record));
       this.addToUniqueIndex(model, record);
     }
-    for (const change of saved) this.emit({ model, uuid: String(change.record.uuid), kind: "saved", record: clone(change.record) });
+    for (const { record } of saved) this.emit({ model, uuid: String(record.uuid), kind: "saved", record: asStored(clone(record)) });
     return saved.length;
   }
 

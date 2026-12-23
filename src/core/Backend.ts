@@ -36,9 +36,10 @@ export interface Backend<_T = JsonObject> {
   /**
    * Queue a record to be written to `model` on the next `persist()`. `dirty`, when present, names
    * the top-level fields that actually changed since the caller's last-known-persisted state (an
-   * optimization hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): a
-   * backend *may* use it to write only those fields instead of the whole record, but `record` is
-   * always the complete, authoritative row, so ignoring `dirty` is always correct.
+   * hint, computed by `Repository` from its write baseline — ARCHITECTURE.md §12): `record` is always the
+   * complete row, but the fields not named are in it as the caller knew them. The library's stores write
+   * only those named, and what another writer has changed of the others stays. A backend that ignores
+   * `dirty` stores what this caller has seen of the record.
    */
   save(model: string, record: JsonObject, ctx: Context, dirty?: readonly string[], insert?: InsertMode): void;
 
@@ -65,8 +66,8 @@ export interface Backend<_T = JsonObject> {
    * Flush queued writes/removes. Resolves with what changed (drives cache + changelog). Takes the
    * whole queue in the call's first synchronous step, before any `await`; a flush that fails leaves
    * nothing queued (and, where `capabilities.transactions` is set, stores none of it). But a flush a store
-   * couldn't begin (IndexedDB, while another tab keeps it from opening) goes back on the queue for the next one;
-   * `RepositoryManager.transaction` takes it off again.
+   * couldn't begin (IndexedDB, while another tab keeps it from opening) goes back on the queue for the next one. A
+   * repository takes it off again for a transaction and for a write that is stored at once (`Repository.create`).
    */
   persist(ctx: Context): Promise<PersistResult>;
 

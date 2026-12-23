@@ -24,8 +24,7 @@ import { applyPatch } from "../repository/patch.ts";
 import { registeredAs, registeredIndexes } from "../backends/util/registeredIndexes.ts";
 import { unchanged } from "../backends/util/unchanged.ts";
 import { migrationTarget } from "../core/Backend.ts";
-import { flushAlone } from "../backends/util/flushAlone.ts";
-import { forgetFlush } from "../backends/util/keptFlush.ts";
+import { flushAlone } from "../repository/storeQueue.ts";
 import { BackendJournal, type JournalRow } from "../migrations/journal.ts";
 import type { MigrationOp } from "../migrations/types.ts";
 import { checkSchemaCompatibility, enforceSchema, type SchemaAdvertisement } from "../core/schema.ts";
@@ -497,7 +496,8 @@ export class BackendAdapter implements TransportAdapter {
    * record still matches the filter) — else the record is read and tried again. So an `inc` from two
    * clients at once counts both, a guard such as `used + 10 <= cap` lets only as many through as fit,
    * and a value the model refuses is never stored. The store's own `patchMany` does each write, so a
-   * `PolicyBackend` judges it as it judges any patch. Resolves the records written, as they now read.
+   * `PolicyBackend` judges it as it judges any patch. Resolves the records written: the other fields as they were read for that,
+   * which a client that has heard of another write since knows better (`RemoteBackend.news`).
    */
   private async patchMany(
     backend: Backend & MultiPatchingBackend,
@@ -579,7 +579,6 @@ export class BackendAdapter implements TransportAdapter {
         const result = await flushAlone(backend, () => backend.save(model, change.record, ctx, undefined, "fail"), ctx);
         return { count: result.saved.length, saved: result.saved };
       } catch (error) {
-        forgetFlush(error);
         if (!(error instanceof UniqueConstraintError)) throw error;
         conflict = error;
       }

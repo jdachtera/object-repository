@@ -72,7 +72,9 @@ const orm = new RepositoryManager({ backend: new IndexedDBBackend({ name: "app" 
 - **Provisioning:** one object store per model, with an IDB index per declared index. A new model or
   index bumps the database version, so an `upgradeneeded` runs. Another open tab blocks it until that
   tab closes its connection. A `persist()` that fails for that reason (`SchemaUpgradeBlockedError`) is written
-  by the next one; a transaction that does is rolled back.
+  by the next one. A `create()`, a `patch()` or another write that is stored at once isn't: make it again. A
+  transaction that fails so is rolled back.
+- **Writes:** a save of a loaded record sets the fields that changed, so two tabs can each edit one of their own.
 - **Queries:** records named by uuid are read by their keys, and a filter on an indexed field becomes a key
   range; the rest of the filter, the sort and the paging run in memory over what was read.
 - **Search:** a `portable` text index is a multi-entry index over each record's words, so `search(query, {
@@ -237,7 +239,8 @@ raises it). [VECTOR_SEARCH.md](VECTOR_SEARCH.md) has the details, and how to add
     rules, so those run as separate reads;
   - `observe()` for timings;
   - `HooksBackend`, whose `beforeSave` may change the record; the saved instance takes what was stored. A
-    patch or an upsert is read and saved, so that the hooks see it. A save that changes nothing runs none;
+    patch or an upsert is read and saved, so that the hooks see it. A save that changes nothing runs none. What a hook
+    saves itself (an audit line) goes with the write it runs for: stored with it, or not at all;
   - `multiWriteBackend` for cutovers, with `copyBackend` to back-fill. Reads and searches are the primary's.
 
 ## Measuring
