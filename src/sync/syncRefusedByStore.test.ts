@@ -17,6 +17,13 @@ import { SyncBackend } from "./SyncBackend.js";
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const plan = (model: string) => ({ model, where: { type: "all" as const }, order: [], paging: { start: 0 } });
 
+/**
+ * What is no number in `n` is kept beside its column (`columnTakes`), where any SQL store takes it. The table of this device
+ * doesn't: the application has given it a rule of its own.
+ */
+const ONLY_NUMBERS = `CREATE TRIGGER only_numbers BEFORE INSERT ON "Note" WHEN NEW."_extra" LIKE '%"n":{"not"%'
+  BEGIN SELECT RAISE(ABORT, 'n is a number'); END`;
+
 /** A device whose build declares `n`, which the server's doesn't yet. */
 function device(remote: SyncTarget, mode: Mode, local: Backend = new SQLiteBackend(new DatabaseSync(":memory:"))) {
   const backend = new SyncBackend({ local, remote, nodeId: "B", fieldLevel: mode === "field", based: mode === "based" });
@@ -41,8 +48,10 @@ describe.each(MODES)("a record this device's store refuses [%s]", (mode) => {
     const push = async (...changes: SyncChange[]) => expect(await adapter.handle({ method: "push", params: { changes } }, ctx)).toMatchObject({ ok: true, result: { conflicts: [] } });
     const refused = other(mode, "n2", { title: "two", n: { not: "a number" } });
     await push(other(mode, "n1", { title: "one", n: 1 }), refused, other(mode, "n3", { title: "three" }));
-    const b = device(remote, mode);
+    const db = new DatabaseSync(":memory:");
+    const b = device(remote, mode, new SQLiteBackend(db));
     await b.notes.create({ uuid: "m1", title: "mine" });
+    db.exec(ONLY_NUMBERS);
     expect(await b.sync()).toMatch(/^NOT_STORED: .* Note "n2" \(.+\)\. All else is synced\.$/);
     expect(await b.rows()).toEqual({ n1: ["one", 1], n3: "three", m1: "mine" });
     expect((await target.latest("Note", "m1", ctx))!.record).toMatchObject({ title: "mine" });
@@ -62,8 +71,11 @@ describe.each(MODES)("a record this device's store refuses [%s]", (mode) => {
     const { target, remote } = serve(mode);
     await target.push([other(mode, "n1", { title: "one" }), other(mode, "n2", { title: "two" })], ctx);
     let meanwhile: (() => Promise<unknown>) | undefined;
-    const b = device({ ...bound(remote), push: async (...sent) => (await meanwhile?.(), remote.push(...sent)) }, mode);
+    const db = new DatabaseSync(":memory:");
+    const pushing: SyncTarget = { ...bound(remote), push: async (...sent) => (await meanwhile?.(), remote.push(...sent)) };
+    const b = device(pushing, mode, new SQLiteBackend(db));
     expect(await b.sync()).toBe("synced");
+    db.exec(ONLY_NUMBERS);
     await b.notes.patch("n1", { title: "here" });
     await b.notes.patch("n2", { title: "here too" });
     const base = (await target.latest("Note", "n1", ctx))!.version;
@@ -88,6 +100,20 @@ describe.each(MODES)("a record this device's store refuses [%s]", (mode) => {
     full = false;
     expect(await b.sync()).toBe("synced");
     expect(await b.rows()).toEqual({ n1: "one", n2: "two" });
+  });
+});
+
+describe.each(MODES)("a value of another kind that another build has sent [%s]", (mode) => {
+  it("is taken with its record, reads as absent, and stays what it is", async () => {
+    const { target, remote } = serve(mode);
+    await target.push([other(mode, "n2", { title: "two", n: { not: "a number" } })], ctx);
+    const b = device(remote, mode);
+    expect(await b.sync()).toBe("synced");
+    const note = (await b.notes.get("n2"))!;
+    expect(note.title).toBe("two");
+    await b.notes.patch("n2", { title: "2" });
+    expect(await b.sync()).toBe("synced");
+    expect((await target.latest("Note", "n2", ctx))!.record).toMatchObject({ title: "2", n: { not: "a number" } });
   });
 });
 
