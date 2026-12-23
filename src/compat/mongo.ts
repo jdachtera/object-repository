@@ -246,8 +246,9 @@ export function mongoCollection<P extends PropertyMap>(repo: Repository<P>): Mon
 
   /**
    * `write` what matches, or insert the document of an upsert where nothing does (`write` answers `null`): the filter's
-   * equalities and `$setOnInsert`, with the update's other operators applied, so `$inc` counts from 0 as it does in Mongo. A document that is there by the time of the insert may be the one another
-   * upsert has just inserted: it is looked for once more, and only refused if it doesn't match.
+   * equalities and `$setOnInsert`, with the update's other operators applied, so `$inc` counts from 0 as it does in Mongo.
+   * A document that is there by the time of the insert may be the one another upsert has just inserted: it is looked for
+   * once more, and only refused if it doesn't match.
    */
   const writeOrInsert = async <R>(filter: MongoFilter, update: MongoUpdate, write: () => Promise<R | null>): Promise<{ written: R } | { inserted: T }> => {
     const written = await write();
