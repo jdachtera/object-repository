@@ -42,11 +42,12 @@ export class PendingWrites {
   /** In a transaction: what it has flushed (or holds, where it only does that at the end) and not committed. */
   private uncommitted: TakenWrites = new Map();
   /**
-   * What failed flushes carried, until one of the whole queue succeeds: a store that wasn't reached may have kept it
-   * queued (IndexedDB does), and one whose answer was lost may have stored it. All of one record as one write, with the
-   * last flush it was part of: a store can be down for long.
+   * What failed flushes carried, by the record it was to change as last known here, and for as long as that is all that is
+   * known of it: a store that wasn't reached may have kept it queued (IndexedDB does), and one whose answer was lost may
+   * have stored it, whatever succeeds after it. All of one record as one write: a store can be down for long. (Shared with
+   * the transactions on the same repositories, whose commit can fail like that too.)
    */
-  private readonly failed = new Map<InstanceHolder, Map<Uuid, { write: QueuedWrite; at: number }>>();
+  private failed = new WeakMap<JsonObject, QueuedWrite>();
   /** How many flushes have failed, and up to which of them one that succeeded has answered. */
   private failures = 0;
   private answered = 0;
@@ -153,8 +154,8 @@ export class PendingWrites {
   /** The saves of `uuid` the store may still take on top of `baseline`, the record it last said to hold. */
   outstanding(holder: InstanceHolder, uuid: Uuid, baseline: JsonObject): QueuedWrite[] {
     const found = this.unstored().flatMap((writes) => writes.get(holder)?.get(uuid) ?? []).filter((write) => !write.isStored);
-    const failed = this.failed.get(holder)?.get(uuid)?.write;
-    if (failed?.baseline === baseline) found.push(failed); // else it has been read, or told of, since
+    const failed = this.failed.get(baseline);
+    if (failed) found.push(failed);
     for (const tx of this.transactions) found.push(...tx.outstanding(holder, uuid, baseline));
     return found;
   }
@@ -354,7 +355,7 @@ export class PendingWrites {
     this.landed(batch);
     if (committed) {
       this.undo = [];
-      this.forgetFailed(batch.retried);
+      this.answered = Math.max(this.answered, batch.retried);
     }
     const stored = new Map<string, JsonObject | null>();
     for (const { model, record } of result.saved) stored.set(`${model}\0${String(record.uuid)}`, record);
@@ -377,25 +378,13 @@ export class PendingWrites {
   }
 
   private rememberFailed(writes: TakenWrites): void {
-    const at = ++this.failures;
-    for (const [holder, queued] of writes) {
-      for (const [uuid, write] of queued) {
+    this.failures++;
+    for (const queued of writes.values()) {
+      for (const write of queued.values()) {
         if (!write?.baseline || write.isStored) continue; // a later save of it is written whole anyway
-        const failed = this.failed.get(holder) ?? new Map<Uuid, { write: QueuedWrite; at: number }>();
-        this.failed.set(holder, failed);
-        const before = failed.get(uuid)?.write;
-        failed.set(uuid, { write: before?.baseline === write.baseline ? eitherOf(before, write) : write, at });
+        const before = this.failed.get(write.baseline);
+        this.failed.set(write.baseline, before ? eitherOf(before, write) : write);
       }
-    }
-  }
-
-  /** A flush has succeeded that took along what the first `upTo` that failed may have left. */
-  private forgetFailed(upTo: number): void {
-    if (upTo <= this.answered) return;
-    this.answered = upTo;
-    for (const [holder, failed] of this.failed) {
-      for (const [uuid, { at }] of failed) if (at <= upTo) failed.delete(uuid);
-      if (failed.size === 0) this.failed.delete(holder);
     }
   }
 
@@ -407,6 +396,7 @@ export class PendingWrites {
   /** The tracker of a transaction opened on these repositories, until `end`. */
   begin(): PendingWrites {
     const transaction = new PendingWrites(undefined, true);
+    transaction.failed = this.failed;
     this.transactions.add(transaction);
     return transaction;
   }

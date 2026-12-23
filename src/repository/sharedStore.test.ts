@@ -438,34 +438,50 @@ describe("a store that often can't begin a flush", () => {
   }
 });
 
-describe("a patch() that succeeds after a flush whose answer was lost", () => {
-  it("doesn't stand for that: a value it may have stored is written again", async () => {
-    let isLost = false;
-    const store = new InMemoryBackend();
+describe("what succeeds after a flush whose answer was lost", () => {
+  const others: [string, (items: Manager["items"]) => Promise<unknown>][] = [
+    ["a patch()", (items) => items.patch("b", { n: inc(1) }, { returning: true })], // in a flush of its own
+    ["a create()", (items) => items.create({ uuid: "c", key: "c" })],
+    ["a persist() of another record", async (items) => items.save(Object.assign((await items.get("b"))!, { n: 1 })).persist()],
+    ["a persist() with nothing to store", (items) => items.persist()]
+  ];
+  /** A store that keeps what it is told while `isLost`, and says it failed. */
+  function losing() {
+    const store = Object.assign(new InMemoryBackend(), { isLost: false });
     const persist = store.persist.bind(store);
     const listeners = (store as unknown as { listeners: Set<unknown> }).listeners;
     store.persist = async (context) => {
-      if (!isLost) return persist(context);
+      if (!store.isLost) return persist(context);
       const those = [...listeners];
       listeners.clear(); // no event told of it, as from a server
       await persist(context);
       for (const listener of those) listeners.add(listener);
       throw new Error("lost");
     };
-    const { items, save } = define(store);
-    save("a");
-    save("b");
-    await items.persist();
-    const a = (await items.get("a"))!;
-    a.n = 5;
-    isLost = true;
-    await expect(items.save(a).persist()).rejects.toThrow("lost");
-    isLost = false;
-    await items.patch("b", { n: inc(1) }, { returning: true }); // in a flush of its own
-    a.n = 0; // what this process last read, but not what the store holds
-    await items.save(a).persist();
-    const [row] = await store.query({ model: "shs_item", where: eq("uuid", "a").serialize(), order: [], paging: { start: 0 } }, ctx);
-    expect(row!.n).toBe(0);
+    return store;
+  }
+  const storedA = async (store: InMemoryBackend) =>
+    (await store.query({ model: "shs_item", where: eq("uuid", "a").serialize(), order: [], paging: { start: 0 } }, ctx))[0]!.n;
+
+  it.each(others)("%s doesn't stand for that: a value it may have stored is written again", async (_, other) => {
+    for (const isInTransaction of [false, true]) {
+      const store = losing();
+      const { orm, items, save } = define(store);
+      save("a");
+      save("b");
+      await items.persist();
+      const a = (await items.get("a"))!;
+      a.n = 5;
+      store.isLost = true;
+      const write = () => items.save(a).persist();
+      await expect(isInTransaction ? orm.transaction(write) : write()).rejects.toThrow("lost");
+      store.isLost = false;
+      expect(await storedA(store)).toBe(5);
+      await other(items);
+      a.n = 0; // what this process last read, but not what the store holds
+      await items.save(a).persist();
+      expect(await storedA(store)).toBe(0);
+    }
   });
 });
 

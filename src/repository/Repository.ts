@@ -3599,7 +3599,7 @@ export class Repository<P extends PropertyMap> implements Queryable<InferModel<P
    */
   private keepBaseline(uuid: Uuid, pending: PendingWrites): JsonObject | undefined {
     const baseline = this.cache.getBaseline(uuid);
-    pending.onDrop(() => (baseline ? this.cache.setBaseline(uuid, baseline) : this.cache.deleteBaseline(uuid)));
+    pending.onDrop(() => (baseline ? this.cache.putBackBaseline(uuid, baseline) : this.cache.deleteBaseline(uuid)));
     return baseline;
   }
 

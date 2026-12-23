@@ -100,6 +100,10 @@ export class QueryCache<T> {
   setBaseline(uuid: Uuid, record: JsonObject): void {
     this.baseline.set(uuid, { ...record });
   }
+  /** Have `baseline`, which `getBaseline` returned before, stand again: itself, as failed writes are known by it (`PendingWrites`). */
+  putBackBaseline(uuid: Uuid, baseline: JsonObject): void {
+    this.baseline.set(uuid, baseline);
+  }
   /** Apply an out-of-band change of the stored shape to every baseline (a migration dropped a field). */
   editBaselines(edit: (record: JsonObject) => void): void {
     for (const record of this.baseline.values()) edit(record);
