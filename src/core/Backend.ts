@@ -78,7 +78,8 @@ export interface Backend<_T = JsonObject> {
    * callback throws, and how a migration drops a page that failed half-queued. Without it, the next
    * `persist()` — anyone's — commits what was rolled back. So `RepositoryManager.transaction()`,
    * `migrate()` and `rollback()` refuse such a backend rather than leave it to chance. A decorator that
-   * forwards writes to an inner backend must forward this too.
+   * forwards writes to an inner backend must forward this too, unless it queues them itself and hands them on only in
+   * the step that flushes them (`PolicyBackend`): what is queued there then is someone else's.
    *
    * Optional in the type only so that a backend that never runs those (a read model, a test double)
    * needn't implement it.

@@ -26,6 +26,8 @@ import { isAggregating, isCounting, isMultiPatching, isRawQueryable, isSchemaAwa
 import { passOn, type FieldHiding } from "./passOn.ts";
 import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
+import { flushAlone, keepsQueue } from "../util/flushAlone.ts";
+import { forgetFlush, keepingFlush } from "../util/keptFlush.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
 import { authoritative, substituteNode } from "../../repository/mirror.ts";
@@ -132,6 +134,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     private readonly policy: AccessPolicy
   ) {
     this.capabilities = inner.capabilities;
+    keepsQueue.add(this);
     // A patch in the store, policed — only where the store can patch at all; else the Repository reads
     // and writes it back through `save`, as before.
     if (isMultiPatching(inner)) {
@@ -493,28 +496,15 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    */
   async persist(ctx: Context): Promise<PersistResult> {
     const pending = this.taken();
-    const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
-    const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
-    for (const change of pending) {
-      if (change.kind === "save") {
-        const record = this.keepHidden(change, stored);
-        // A later save of the same record in this batch keeps what this one wrote, not the stored row.
-        if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
-        if (change.unchanged) this.inner.resave!(change.model, record, change.ctx);
-        else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
-      } else {
-        const key = `${change.model}\0${String(change.record.uuid)}`;
-        // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
-        removals.set(key, { ctx: change.ctx, row: stored.get(key) });
-        this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
-      }
-    }
-    for (const [key, removal] of removals) this.removing.set(key, removal);
     let result: PersistResult;
     try {
-      result = await this.inner.persist(ctx);
-    } finally {
-      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+      result = await this.forward(pending, await this.authorizeExisting(pending), ctx); // refused: none of the batch reaches the store
+    } catch (error) {
+      if (!forgetFlush(error)) throw error;
+      // The store couldn't be opened, and has kept the writes for the next persist, which judges them anew.
+      this.pending = [...pending, ...this.pending];
+      const batch = new Set(pending);
+      throw keepingFlush(error, () => void (this.pending = this.pending.filter((change) => !batch.has(change))));
     }
     // The saves were written with their hidden values put back: hand the caller what it may see.
     const strip = (change: PersistedChange): PersistedChange => {
@@ -522,6 +512,36 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       return hidden ? { ...change, record: this.strip(change.record, hidden) } : change;
     };
     return { saved: result.saved.map(strip), removed: result.removed.map(strip) };
+  }
+
+  /**
+   * Queue the writes on the store beneath and flush them, all of them or none. The store's queue is everybody's: what others
+   * have on it stays there, neither stored for them nor told to this caller (`flushAlone`).
+   */
+  private async forward(pending: PendingWrite[], stored: Map<string, JsonObject>, ctx: Context): Promise<PersistResult> {
+    const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
+    const queue = () => {
+      for (const change of pending) {
+        if (change.kind === "save") {
+          const record = this.keepHidden(change, stored);
+          // A later save of the same record in this batch keeps what this one wrote, not the stored row.
+          if (typeof record.uuid === "string") stored.set(`${change.model}\0${record.uuid}`, record);
+          if (change.unchanged) this.inner.resave!(change.model, record, change.ctx);
+          else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
+        } else {
+          const key = `${change.model}\0${String(change.record.uuid)}`;
+          // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
+          removals.set(key, { ctx: change.ctx, row: stored.get(key) });
+          this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
+        }
+      }
+      for (const [key, removal] of removals) this.removing.set(key, removal);
+    };
+    try {
+      return await flushAlone(this.inner, queue, ctx);
+    } finally {
+      for (const [key, removal] of removals) if (this.removing.get(key) === removal) this.removing.delete(key);
+    }
   }
 
   /**
@@ -590,16 +610,12 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
     return key;
   }
 
-  /** Drop the queued writes here and below — without this, a rolled-back write would commit. */
+  /** Drop the writes queued here. None is ever left on the inner backend (`forward`): what is queued there is someone else's. */
   discardPending(): void {
     this.taken();
-    this.inner.discardPending?.();
   }
 
-  /**
-   * The writes queued here, already checked as sent (they aren't checked again when put back). Writes
-   * reach the inner backend only from `persist`, which queues and flushes them in one step.
-   */
+  /** The writes queued here, already checked as sent (they aren't checked again when put back). */
   takePending(): PendingQueue {
     return this.taken() as unknown as PendingQueue;
   }

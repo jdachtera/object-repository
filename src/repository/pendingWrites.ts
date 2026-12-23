@@ -1,6 +1,7 @@
-import { migrationTarget, type Backend, type InsertMode, type PendingQueue, type PersistResult } from "../core/Backend.ts";
+import { migrationTarget, type Backend, type InsertMode, type MigrationTargeting, type PendingQueue, type PersistResult } from "../core/Backend.ts";
 import type { JsonObject, Uuid } from "../core/types.ts";
 import { ReferenceRestrictError } from "../core/errors.ts";
+import { keepsQueue } from "../backends/util/flushAlone.ts";
 import { UniqueConstraintError } from "../backends/util/unique.ts";
 import { HELD } from "./unitOfWork.ts";
 
@@ -86,11 +87,15 @@ function isLayered(backend: Backend): boolean {
   }
 }
 
-/** The set of `queuedOn` for the store beneath `backend`. */
+/** The set of `queuedOn` for the store beneath `backend`, or a layer on the way there that has a queue of its own. */
 function sharersOf(backend: Backend): Set<PendingWrites> {
   let store = backend;
   try {
-    store = migrationTarget(backend);
+    while (!keepsQueue.has(store)) {
+      const next = (store as Partial<MigrationTargeting>).migrationTarget?.() ?? store;
+      if (next === store) break;
+      store = next;
+    }
   } catch {
     // Over more than one: the layer that writes to them has the queue.
   }

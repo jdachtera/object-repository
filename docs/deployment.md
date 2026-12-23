@@ -112,6 +112,11 @@ Everything a client can do goes through the backend the adapter serves, so wrap 
   it is still as judged. The uuid can't be patched.
 - Commands (`command({ use: [requireRole("admin")] })`) run with the same context; their own writes go
   through the backend they're given, so pass them the secured one.
+- A request stores, and is answered with, its own writes alone, also while a command or a job has some queued on
+  the same backend; refused, it takes none of theirs down with it. A backend of your own needs `takePending` and
+  `restorePending` for that: without them, what is queued goes with whichever request comes next.
+- With hooks as well, wrap the store in them and the policy around both: `new PolicyBackend(new HooksBackend(store,
+  hooks), rules)`. A hook then sees each record as it will be stored, and may set a field the caller can't.
 - `orm.raw()` is not covered by any policy: don't expose it to callers.
 
 Sync has the same rules: `new SyncTargetAdapter({ target, models, policy })` (see [sync.md](sync.md)).
