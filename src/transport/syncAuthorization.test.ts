@@ -5,6 +5,7 @@
 import { describe, it, expect } from "vitest";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
 import { SyncBackend } from "../sync/SyncBackend.js";
+import { SQLiteBackend } from "../backends/sqlite/SQLiteBackend.js";
 import { BackendSyncTarget, type SyncMerge } from "../sync/BackendSyncTarget.js";
 import { InMemorySyncTarget } from "../sync/InMemorySyncTarget.js";
 import { RemoteSyncTarget } from "../sync/RemoteSyncTarget.js";
@@ -19,6 +20,7 @@ import type { QueryPlan } from "../core/QueryPlan.js";
 import type { SyncChange, SyncPushResult, SyncTarget } from "../core/SyncTarget.js";
 import type { WireResponse } from "../core/Transport.js";
 
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const alice: Context = { identity: { id: "alice" } };
 const bob: Context = { identity: { id: "bob" } };
 const allNotes: QueryPlan = { model: "Note", where: all().serialize(), order: [], paging: { start: 0 } };
@@ -268,6 +270,27 @@ describe("SyncTargetAdapter options form: pushes", () => {
       expect((await target.latest("Note", "n1", admin))!.record).toMatchObject({ owner: "bob", text: "published", n: 7 });
     });
 
+    it("and that starts from no version of it its user couldn't see", async () => {
+      const bases: unknown[] = [];
+      const merge: SyncMerge = ({ base, ours, theirs }) => {
+        bases.push(base?.text);
+        return ours.record!.text === base!.text ? { ...theirs.record } : null; // (so the answer says whether it is that)
+      };
+      const target = new BackendSyncTarget(new InMemoryBackend(), { compareAndSet: true, merge });
+      const { adapter } = serve(target);
+      const of = (owner: string, version: string, base: string | null, text: string) => ({ ...change("n1", { owner, text }, version), base: base && hlc(base) });
+      await push(adapter, [of("alice", "v1", null, "pin 1234")], alice);
+      await push(adapter, [{ ...of("alice", "v2", "v1", ""), kind: "removed" }], alice);
+      await push(adapter, [of("bob", "v3", "v2", "bob's"), of("bob", "v4", "v3", "bob's own")], bob);
+      const answers = [];
+      for (const guess of ["pin 0000", "pin 1234"]) answers.push(await push(adapter, [of("bob", "v5", "v1", guess)], bob));
+      expect(answers[1]).toEqual(answers[0]);
+      expect(refusals(answers[0]!)).toEqual(["STALE_BASE"]);
+      expect(bases).toEqual([]);
+      expect(refusals(await push(adapter, [of("bob", "v6", "v3", "bob's")], bob))).toEqual([]); // his own he can
+      expect(bases).toEqual(["bob's"]);
+    });
+
     it("and stores nothing of a push while judging which a rule fails", async () => {
       const failing: AccessPolicy = {
         write: (_model, { text }) => {
@@ -434,6 +457,65 @@ describe("SyncTargetAdapter options form: what a push can't smuggle in", () => {
     expect(pulled!.fieldVersions).toEqual({ text: "v1" });
   });
 
+  it.each<[string, () => SyncTarget]>([
+    ["InMemorySyncTarget", () => new InMemorySyncTarget()],
+    ["BackendSyncTarget with a stamp hook", () => new BackendSyncTarget(new InMemoryBackend(), { stamp: ({ record }) => ({ ...record, n: 7 }) })]
+  ])("the values of hidden fields don't come back as the record a change was made from, on %s", async (_name, make) => {
+    const { target, adapter } = serve(make());
+    await target.push([change("a1", { owner: "alice", text: "t", secret: "s3cret" }, "v1")], alice);
+    const based = { base: hlc("v1"), baseRecord: { uuid: "a1", owner: "alice", text: "t" }, seq: 1, note: "for all to read" };
+    const pushed = await push(adapter, [{ ...change("a1", { owner: "alice", text: "new" }, "v2"), ...based }], alice);
+    expect((await target.latest!("Note", "a1", alice))!.record).toMatchObject({ text: "new", secret: "s3cret" });
+    const pulled = await adapter.handle({ method: "pull", params: { cursor: null } }, alice);
+    expect(JSON.stringify(pulled)).toContain('"text":"new"');
+    for (const word of ["s3cret", "baseRecord", "for all to read"]) expect(JSON.stringify([pushed, pulled])).not.toContain(word);
+  });
+
+  describe("a record others may write stays writable for them", () => {
+    const shared: AccessPolicy = { read: () => null, write: (_model, record) => record.owner === "team" };
+    const targets: Array<[string, () => SyncTarget]> = [
+      ["BackendSyncTarget", () => new BackendSyncTarget(new InMemoryBackend())],
+      [
+        "a compare-and-set BackendSyncTarget over SQLite",
+        () => new BackendSyncTarget(new SQLiteBackend(new DatabaseSync(":memory:")), { compareAndSet: true })
+      ]
+    ];
+
+    it.each(targets)("after versions a database sorts otherwise than a client does, on %s", async (_name, make) => {
+      const adapter = new SyncTargetAdapter({ target: make(), models: models(), policy: shared });
+      const of = (version: string): SyncChange => ({ ...change("t1", { owner: "team" }, "v1"), version });
+      const time = hlc("v5").slice(0, 23);
+      const began = Date.now();
+      // By UTF-16 the second is the higher, by code points the first: it was taken as new each time it came. So was the one
+      // that SQLite cuts at its NUL.
+      for (const node of ["\u{1F600}", "\uFF01", "\uFF01", "\uFF01", "\uD800", "n\0a", "n\0a", "n\0a"]) await push(adapter, [of(time + node)], bob);
+      const next = await push(adapter, [change("t1", { owner: "team", text: "alice's" }, "v6"), change("a1", { owner: "team" }, "v6")], alice);
+      expect(next).toMatchObject({ ok: true, result: { acknowledged: ["t1", "a1"] } });
+      expect(Date.now() - began).toBeLessThan(5_000); // (it was tried for ten seconds, and everybody else's pushes waited)
+    });
+
+    it.each(targets)("after versions that aren't any clock's, where the server takes those, on %s", async (_name, make) => {
+      const adapter = new SyncTargetAdapter({ target: make(), models: models(), policy: shared, maxClockSkewMs: null });
+      const of = (version: string): SyncChange => ({ ...change("t1", { owner: "team" }, "v1"), version });
+      const began = Date.now();
+      for (const version of ["", "#1", "#2", "#3", "v4"]) {
+        expect(await push(adapter, [of(version)], bob)).toMatchObject({ ok: true, result: { acknowledged: ["t1"] } });
+      }
+      expect(Date.now() - began).toBeLessThan(5_000);
+    });
+
+    it("since names too long for a database's keys are refused", async () => {
+      const { adapter } = serve();
+      const long = { ...change("a1", { owner: "alice" }, "v1"), version: hlc("v1") + "x".repeat(600) };
+      const longField = { ...long, version: hlc("v1"), fieldVersions: { owner: hlc("v1") + "\u00e9".repeat(300) } };
+      expect(refusals(await push(adapter, [long, longField], alice))).toEqual(["VERSION_AHEAD", "VERSION_AHEAD"]);
+      expect(refusals(await push(adapter, [change("\u20ac".repeat(601), { owner: "alice" }, "v1")], alice))).toEqual(["VALIDATION_FAILED"]);
+      expect(refusals(await push(adapter, [change("https://example.com/" + "a".repeat(1_700), { owner: "alice" }, "v1")], alice))).toEqual([]);
+      const open = new SyncTargetAdapter({ target: new InMemorySyncTarget(), models: null });
+      expect(refusals(await push(open, [{ ...change("a1", {}, "v1"), model: "M".repeat(256) }], alice))).toEqual(["FORBIDDEN"]);
+    });
+  });
+
   it("a client with more queued changes than one push may carry still syncs them all", async () => {
     const { remote } = serve(new InMemorySyncTarget(), { maxPush: 1000 });
     const device = new SyncBackend({ local: new InMemoryBackend(), remote, nodeId: "A" });
@@ -570,6 +652,24 @@ describe.each([
     await closed.target.push([change("n1", { ...written, user: "bob" }, "v2")], alice);
     expect(await closed.pulled(bob)).toEqual([]);
     expect((await closed.pulled(alice)).at(-1)).not.toHaveProperty("hash");
+  });
+
+  it("asks who may write a large record without a copy of it for each small change, and leaves it as it is", async () => {
+    const { target, adapter } = await setup();
+    const names = Array.from({ length: 20_000 }, (_, i) => `f${i}`);
+    const by = (version: string, record: JsonObject): SyncChange => {
+      const change_ = change("n2", record, version);
+      return { ...change_, fieldVersions: Object.fromEntries(Object.keys(record).map((name) => [name, change_.version])) };
+    };
+    // (The new name has what a build that doesn't write the old one put there.)
+    const large = { owner: "stale", user: "alice", ...Object.fromEntries(names.map((name) => [name, 1])) };
+    expect(refusals(await push(adapter, [by("v1", large)], alice))).toEqual([]);
+    const from = performance.now();
+    const small = Array.from({ length: 300 }, (_, i) => ({ ...by(`v${i + 2}`, { text: `t${i}` }), record: { uuid: "n2", user: "alice", text: `t${i}` } }));
+    expect(refusals(await push(adapter, small, alice))).toEqual([]);
+    expect(performance.now() - from).toBeLessThan(1_500); // (five seconds)
+    const logged = await target.standing!([{ model: "Note", uuid: "n2" }], alice);
+    expect(logged[0]!.record).toMatchObject({ owner: "stale", user: "alice", text: "t299", f19999: 1 });
   });
 });
 

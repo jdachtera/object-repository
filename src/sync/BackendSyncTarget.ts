@@ -127,6 +127,9 @@ export interface SyncStampInput {
 const TRY_MS = 10_000;
 const MIN_TRIES = 8;
 
+/** How long (ms) a push whose changes don't all fit a unique key of the application's is gone through again (`applyPushFitting`). */
+const FITTING_MS = 2_000;
+
 /** The most numbers below its position a cursor keeps asking for (`gapTimeoutMs`): the highest ones. */
 const MAX_GAPS = 1_000;
 
@@ -192,6 +195,14 @@ const LATEST_BATCH = 500;
  * as one. A push and a pull read all of them, and the one who writes a record would else set how long that takes.
  */
 const MAX_LOGGED = 200;
+
+/**
+ * How much (characters of JSON) the changes of one push may add to what was sent, of records it has changed before. A merge
+ * is told, and stored as, the whole record, `stamp` looks at all of it, and what is hidden from a client is stored with each
+ * of its changes, however little that sets: a small push of many changes of one large record would else fill the memory and
+ * the log, or keep the server busy for minutes. (A `SyncBackend` pushes one change of each record at a time.)
+ */
+const MAX_REPEATED = 16 * 1024 * 1024;
 
 /** How long (ms) this goes on without anybody else having a turn (`turns`), give or take one step. */
 const TURN_MS = 25;
@@ -551,18 +562,23 @@ export class BackendSyncTarget implements SyncTarget {
       out.set(recordKey(change), { record: new LoggedRecord(save.fieldVersions ? [] : new Set([save, change])), rows: [] });
     }
     const turn = turns();
-    for (const [model, named] of batches(byField, null)) {
-      for (let after = 0; ; await turn()) {
+    const readFrom = async (some: readonly SyncChange[], after: number): Promise<void> => {
+      for (const [model, named, of] of batches(some, null)) {
         const page = await this.changes.all().filter(and(named, gt("seq", after))).sort("seq").page({ limit: LATEST_BATCH });
-        for (const row of page.items as unknown as ChangeRow[]) {
+        const rows = page.items as unknown as ChangeRow[];
+        for (const row of rows) {
           const read = out.get(recordKey({ model, uuid: row.srcUuid }))!;
           read.record.add(toChange(row));
           read.rows.push({ uuid: row.uuid, version: row.version });
-          after = row.seq;
         }
-        if (!page.hasMore) break;
+        await turn();
+        if (!page.hasMore) continue;
+        // Of fewer records at a time from here on: the store sorts all there is of them for each page.
+        const half = Math.ceil(of.length / 2);
+        for (const part of [of.slice(0, half), of.slice(half)]) await readFrom(part, rows[rows.length - 1]!.seq);
       }
-    }
+    };
+    await readFrom(byField, 0);
     return out;
   }
 
@@ -614,12 +630,17 @@ export class BackendSyncTarget implements SyncTarget {
         await take(part.slice(half));
       }
     };
-    // Again for those refused as long as others go in: one of them may have given up the value another takes.
-    for (let left = changes; ; ) {
+    // Again for those refused as long as others go in: one of them may have given up the value another takes. From the
+    // other end each time, as a row of records that hand theirs on may come in either order. (In the worst one each time
+    // round takes one more record, and all that is pushed here waits: so not without end.)
+    const until = Date.now() + FITTING_MS;
+    for (let left = changes, round = 1; ; round++) {
       refused = [];
       await take(left);
-      if (!refused.length || refused.length === left.length) break;
-      left = refused.map(({ change }) => change);
+      if (!refused.length || refused.length === left.length || (round > 1 && Date.now() > until)) break;
+      const of = new Map<string, SyncChange[]>(); // those of one record stay in their order
+      for (const { change } of refused) of.set(recordKey(change), [...(of.get(recordKey(change)) ?? []), change]);
+      left = [...of.values()].reverse().flat();
     }
     if (answers.length === 1 && !refused.length) return answers[0]!;
     const rejected = answers.flatMap((answer) => answer.rejected ?? []);
@@ -651,13 +672,18 @@ export class BackendSyncTarget implements SyncTarget {
   /** A push, again from a fresh read when another process stored a change of one of its records first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context, judge?: SyncJudge): Promise<SyncPushResult> {
     const until = Date.now() + TRY_MS;
+    let stood = "";
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.applyPush(changes, ctx, judge);
       } catch (error) {
         // Only the log's own guard: for a unique key of the application's (beforeCommit) see `applyPushFitting`.
         if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel) throw error;
-        if (attempt >= MIN_TRIES && Date.now() > until) throw error;
+        // Where nobody has stored anything of these records since it last failed, it fails for something else, again and
+        // again, and all that is pushed here waits for it.
+        const before = stood;
+        stood = JSON.stringify([...(await this.latestRows(changes, null, "seq"))].map(([key, { seq }]) => [key, seq]));
+        if (attempt >= MIN_TRIES && (stood === before || Date.now() > until)) throw error;
         // Not longer with each loss: that would leave the race to the others, who don't wait.
         await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
       }
@@ -693,12 +719,26 @@ export class BackendSyncTarget implements SyncTarget {
     const altered: SyncChange[] = [];
     // Records of which a field-level change came again that had been stored.
     const again = new Set<LoggedRecord>();
+    // The records of the changes so far, and how much more than was sent those after a record's first came to (`MAX_REPEATED`).
+    const named = new Set<string>();
+    let repeated = 0;
+    const sizeOf = (record: JsonObject | undefined): number => JSON.stringify(record ?? null).length;
+    const addsTo = ({ record }: SyncChange, whole: JsonObject | undefined): void => {
+      repeated += Math.max(0, sizeOf(whole) - sizeOf(record));
+    };
     const refuse = ({ model, uuid }: SyncChange, why: Pick<SyncRejection, "code" | "message">, current?: SyncChange | null): void =>
       void rejected.push({ model, uuid, ...why, ...(current === undefined ? {} : { current }) });
     const turn = turns();
     for (const sent of changes) {
       await turn();
       const key = recordKey(sent);
+      const isRepeated = named.has(key);
+      named.add(key);
+      if (isRepeated && repeated >= MAX_REPEATED) {
+        const message = `This push has more changes of ${sent.model} ${JSON.stringify(sent.uuid)} than one may; push the rest separately.`;
+        refuse(sent, { code: "TOO_MANY_CHANGES", message });
+        continue;
+      }
       const record = logged?.get(key)?.record ?? new LoggedRecord();
       if (logged && !logged.has(key)) logged.set(key, { record, rows: [] });
       const unknown = sent.version <= forgotten && !stored.has(key) && !standing.has(key);
@@ -719,7 +759,9 @@ export class BackendSyncTarget implements SyncTarget {
       if (this.compareAndSet && change.base !== undefined && !change.fieldVersions) {
         const row = stored.get(key);
         const current = standing.get(key) ?? (row ? toChange(row) : null);
-        const outcome = await this.compareAndSetOne(change, current);
+        const sees = (base: SyncChange): boolean => !judge || !("code" in (judge(base, record, "base") ?? base));
+        const outcome = await this.compareAndSetOne(change, current, sees);
+        if (isRepeated) addsTo(sent, outcome.kind === "merged" || outcome.kind === "refused" ? current?.record : change.record);
         if (outcome.kind === "refused") {
           refuse(change, { code: "STALE_BASE", message: outcome.message }, current);
           continue;
@@ -732,7 +774,7 @@ export class BackendSyncTarget implements SyncTarget {
           continue;
         }
         const { base: _base, baseRecord: _baseRecord, ...taken } = outcome.change;
-        const verdict = judge && outcome.kind === "merged" ? judge(taken, record, true) : taken;
+        const verdict = judge && outcome.kind === "merged" ? judge(taken, record, "merged") : taken;
         if (!verdict || "code" in verdict) {
           refuse(change, verdict ?? { code: "STALE_BASE", message: "It comes to nothing with what the record is now." }, current);
           continue;
@@ -761,6 +803,7 @@ export class BackendSyncTarget implements SyncTarget {
         known.push(change);
         if (record.standing!.version !== change.version) again.add(record);
       } else if (change.fieldVersions || version === undefined || change.version > version) {
+        if (isRepeated) addsTo(sent, this.stamp && change.fieldVersions && change.kind === "saved" ? record.made(change) : change.record);
         const entry = await this.stampedAlone(change, record, standing.get(key) ?? (current ? toChange(current) : null), ctx);
         if (!entry.fieldVersions) latest.set(key, entry.version);
         acknowledged.push(entry.uuid);
@@ -947,10 +990,12 @@ export class BackendSyncTarget implements SyncTarget {
    * behind the stored version, which would otherwise keep standing), merged with what it missed, refused,
    * or known: the log has it already, from a push whose answer the client didn't get, or a later one of its device.
    * `base`: what a known one was made from there, if it was stored under another version than it was pushed with.
+   * `sees`: whether its client may see what a merge starts from.
    */
   private async compareAndSetOne(
     change: SyncChange,
-    current: SyncChange | null
+    current: SyncChange | null,
+    sees: (base: SyncChange) => boolean
   ): Promise<
     | { kind: "as-is" | "restamped" | "merged"; change: SyncChange }
     | { kind: "known"; change: SyncChange; base?: string | null }
@@ -985,7 +1030,8 @@ export class BackendSyncTarget implements SyncTarget {
     let base: JsonObject | null = null;
     let removed: SyncChange | undefined;
     if (from !== null) {
-      const row = logged.find((candidate) => candidate.version === from);
+      // (Not one its user can't have had: the record was another's then, or another record.)
+      const row = logged.find((candidate) => candidate.version === from && (candidate.kind === "removed" || sees(toChange(candidate))));
       // A version the log doesn't hold: one this client pushed that was merged, and edited on meanwhile.
       const record = row ? (row.kind === "saved" ? row.record : null) : change.baseRecord;
       if (record === undefined) return { kind: "refused", message: `${missed}, and that version is no longer in the log to merge from.` };
@@ -1302,18 +1348,22 @@ function turns(): () => Promise<void> {
 }
 
 /** Filters for the logged changes of the records `changes` name: per model, and `LATEST_BATCH` records at a time. */
-function* batches(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, inScope: Scope): Generator<[model: string, named: ReturnType<typeof and>]> {
-  const byModel = new Map<string, Set<string>>();
+function* batches<T extends Pick<SyncChange, "model" | "uuid">>(
+  changes: readonly T[],
+  inScope: Scope
+): Generator<[model: string, named: ReturnType<typeof and>, of: T[]]> {
+  const byModel = new Map<string, Map<string, T>>();
   for (const change of changes) {
-    const uuids = byModel.get(change.model) ?? new Set<string>();
-    uuids.add(change.uuid);
-    byModel.set(change.model, uuids);
+    const records = byModel.get(change.model) ?? new Map<string, T>();
+    records.set(change.uuid, change);
+    byModel.set(change.model, records);
   }
-  for (const [model, set] of byModel) {
-    const uuids = [...set];
-    for (let at = 0; at < uuids.length; at += LATEST_BATCH) {
-      const named = and(eq("srcModel", model), inList("srcUuid", uuids.slice(at, at + LATEST_BATCH)));
-      yield [model, inScope ? and(named, inScope) : named];
+  for (const [model, records] of byModel) {
+    const all = [...records.values()];
+    for (let at = 0; at < all.length; at += LATEST_BATCH) {
+      const of = all.slice(at, at + LATEST_BATCH);
+      const named = and(eq("srcModel", model), inList("srcUuid", of.map(({ uuid }) => uuid)));
+      yield [model, inScope ? and(named, inScope) : named, of];
     }
   }
 }
@@ -1321,9 +1371,11 @@ function* batches(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, in
 /**
  * What the change after this one of a record is stored on (`ChangeRow.parent`). No two can be stored on the same (a unique
  * key), so of two processes that judged a record by what it was, one is told that it is something else now. It is the
- * version, as compare and set has it; for a field-level change its number, as such a one may be stored twice.
+ * version, as compare and set has it; for a field-level change its number, as such a one may be stored twice, and for a
+ * version that would pass for such a number, or for none (with `maxClockSkewMs: null` a client may send any).
  */
-const guard = (change: SyncChange, seq: number): string => (change.fieldVersions ? `#${seq}` : change.version);
+const guard = ({ fieldVersions, version }: SyncChange, seq: number): string =>
+  fieldVersions || !version || version.startsWith("#") ? `#${seq}` : version;
 
 function toChange(row: ChangeRow): SyncChange {
   return {

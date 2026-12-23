@@ -27,6 +27,8 @@ export interface LocalWrite {
 export interface Blocker {
   fields: string[];
   holder: Uuid | null;
+  /** Where it is no unique index (`fields` is empty): what the store says to the record. */
+  why?: string;
 }
 
 /** The local store as `storeFitting` works on it. */
@@ -43,7 +45,10 @@ const HOLDER_CHUNK = 100;
 
 const at = (model: string, uuid: unknown): string => `${model}\u0000${String(uuid)}`;
 
-/** Store the records of `arriving` that fit, one write per record; resolves what keeps out each of the others. */
+/**
+ * Store the records of `arriving` that fit, one write per record; resolves what keeps out each of the others. For a store
+ * that takes writes, that is: what fails is taken to fail for what it is.
+ */
 export async function storeFitting<Arriving extends LocalWrite>(store: FittingStore, arriving: readonly Arriving[]): Promise<Map<Arriving, Blocker>> {
   const out = new Map<Arriving, Blocker>();
   for (let left = arriving; left.length; ) {
@@ -88,8 +93,7 @@ async function storeTogether<Arriving extends LocalWrite>(
     await store.flush(together);
   } catch (error) {
     if (steps.length) await store.flush(steps.map(({ write, before, given }) => ({ ...write, record: before, dirty: [...given] })));
-    if (!(error instanceof UniqueConstraintError)) throw error;
-    // The store holds them to an index that isn't known here, or compares its values in another way.
+    // The store holds them to an index that isn't known here, or compares its values in another way; or it can't take one.
     await storeApart(store, together, out);
   }
 }
@@ -99,13 +103,17 @@ async function storeApart<Arriving extends LocalWrite>(store: FittingStore, writ
   try {
     if (writes.length) await store.flush(writes);
   } catch (error) {
-    if (!(error instanceof UniqueConstraintError)) throw error;
-    if (writes.length === 1) return void out.set(writes[0]!, { fields: error.fields, holder: null });
+    if (writes.length === 1) {
+      const by = error instanceof UniqueConstraintError ? { fields: error.fields } : { fields: [], why: messageOf(error) };
+      return void out.set(writes[0]!, { ...by, holder: null });
+    }
     const half = writes.length >> 1;
     await storeApart(store, writes.slice(0, half), out);
     await storeApart(store, writes.slice(half), out);
   }
 }
+
+export const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** Another record that holds a value one of the arriving takes. */
 interface Holder {

@@ -43,7 +43,7 @@ import { passOn, type FieldHiding } from "../backends/decorators/passOn.ts";
 import { forgetFlush, isKeptFor, keepingFlush } from "../backends/util/keptFlush.ts";
 import { unmet } from "../backends/util/removals.ts";
 import { UniqueConstraintError, uniqueKeySpecs, type UniqueKeySpec } from "../backends/util/unique.ts";
-import { storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
+import { messageOf, storeFitting, type Blocker, type LocalWrite } from "./fit.ts";
 import { HybridLogicalClock } from "./hlc.ts";
 import { applyChange, changeOf, fieldOf, hasField, isData, isLive, isTombstone } from "./merge.ts";
 import { lastWriteWins, putField, received, revives, versionOf, versionsOf } from "./merge.ts";
@@ -73,11 +73,14 @@ const COUNTED = "model:";
 const ASIDE = "aside:";
 /** Leads the state row naming records made here that a push carried, stored before it goes: the server may have them. */
 const SENT = "sent:";
+/** A state row that says nothing: whether the local store takes a write at all (`isRefusal`). */
+const TRIED = "tried";
 
 /**
  * What the server has of a record and this replica can't store: another record here holds its value of a unique
- * index. The local copy, if there is one, stays as it is until this fits. Later changes of the record are taken into
- * it, and each reconcile tries it again.
+ * index, or it has a value the store can't take. The local copy, if there is one, stays as it is until this fits. Later
+ * changes of the record are taken into it, and each reconcile tries it again (one the store can't take, only when there is
+ * something newer of it, and in the next session).
  */
 interface Aside {
   change: SyncChange;
@@ -393,6 +396,12 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
   private readonly asideChanged = new Set<string>();
   /** While those that wait are tried again. */
   private retrying = false;
+  /** Those of them the store refused in this session for another reason than a unique index. */
+  private readonly refused = new Set<string>();
+  /** The models of the server's this store has no place for, whose name it can't take, say. */
+  private readonly strange = new Set<string>();
+  /** What of the server's isn't stored here for that, and `reconcile` has yet to tell. */
+  private readonly untold: string[] = [];
   /**
    * The versions of records made here that a push carried, each with its row (`SENT`). One still in the outbox got no
    * answer: the server may have it, and what others have done to that record since.
@@ -669,12 +678,18 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       for (const write of queued) write.stored?.();
       return result;
     } catch (error) {
-      if (!(error instanceof UniqueConstraintError) || !queued.some((write) => write.theirs)) throw error;
+      if (!queued.some((write) => write.theirs) || !(await this.isRefusal(error, ctx))) throw error;
       return this.writeFitting(queued, ctx);
     }
   }
 
-  /** `write` where a unique index refused what the server has: that goes first, as far as it fits, and the rest once it is known what doesn't. */
+  /** Whether a flush failed for what it was to store: not where the store is full, busy or gone, and takes nothing else either. */
+  private async isRefusal(error: unknown, ctx: Context): Promise<boolean> {
+    if (error instanceof UniqueConstraintError) return true;
+    return this.flush([{ kind: "save", model: STATE_MODEL, record: { uuid: TRIED } }], ctx).then(() => true, () => false);
+  }
+
+  /** `write` where the store refused what the server has: that goes first, as far as it fits, then the rest, knowing what doesn't. */
   private async writeFitting(queued: readonly Queued[], ctx: Context): Promise<PersistResult> {
     const last = new Map(queued.map((write) => [keyOf(write.model, String(write.record.uuid)), write]));
     // Removals first: they only make room.
@@ -711,6 +726,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
 
   /** What waits of a record; `null`: nothing any more. The next `write` stores it. */
   private setAside(key: string, aside: Aside | null): void {
+    if (aside?.change !== this.aside.get(key)?.change) this.refused.delete(key); // this one the store may take
     if (aside) this.aside.set(key, aside);
     else if (!this.aside.delete(key)) return;
     this.asideChanged.add(key);
@@ -720,7 +736,8 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     return [...this.asideChanged].map((key): LocalWrite => {
       const aside = this.aside.get(key);
       const record = { uuid: ASIDE + key, ...aside } as unknown as JsonObject;
-      return { kind: aside ? "save" : "remove", model: STATE_MODEL, record };
+      // (What the store can't take, it may not take as a part of this row either. The next session's first pull has it again.)
+      return { kind: aside && aside.by.why === undefined ? "save" : "remove", model: STATE_MODEL, record };
     });
   }
 
@@ -730,6 +747,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const change = before && over === undefined && !this.based ? this.asOne(before.change, theirs!) : theirs!;
     const told = before?.told && before.by.holder === by.holder && sameValue(before.by.fields, by.fields);
     this.setAside(key, { change, by, ...((over ?? before?.over) === undefined ? {} : { over: over ?? before!.over! }), ...(told ? { told } : {}) });
+    if (by.why !== undefined) this.refused.add(key);
   }
 
   /** Whether something of the record waits already: what the server has since is taken into that, to be tried with it. */
@@ -759,15 +777,19 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (!this.aside.size && !this.asideChanged.size) return;
     const unsent: Unsent = this.based ? await this.unsent(ctx) : new Map();
     await this.exclusive(async () => {
-      const changes = [...this.aside.values()].map((aside) => aside.change);
+      const changes = [...this.aside].filter(([key]) => !this.refused.has(key)).map(([, aside]) => aside.change);
       this.retrying = true;
       try {
         await (this.based ? this.takeTheirs(changes, unsent, ctx) : this.receiveAll(changes, ctx));
       } finally {
         this.retrying = false;
       }
-      const news = [...this.aside].filter(([, { change, by, told }]) => this.onUniqueConflict && !told && !(by.holder !== null && this.aside.has(keyOf(change.model, by.holder))));
-      for (const [key, aside] of news) this.setAside(key, { ...aside, told: true });
+      const untold = [...this.aside].filter(([, { by, told }]) => !told && by.why !== undefined);
+      this.untold.push(...untold.map(([, { change, by }]) => `${change.model} ${JSON.stringify(change.uuid)} (${by.why})`));
+      const isNews = ({ change, by, told }: Aside): boolean =>
+        !told && by.why === undefined && !(by.holder !== null && this.aside.has(keyOf(change.model, by.holder)));
+      const news = [...this.aside].filter(([, aside]) => this.onUniqueConflict && isNews(aside));
+      for (const [key, aside] of [...untold, ...news]) this.setAside(key, { ...aside, told: true });
       if (!this.asideChanged.size) return;
       const stored = this.write(() => undefined, ctx);
       for (const [, { change, by }] of news) {
@@ -1082,6 +1104,11 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       } finally {
         await this.retryAside(ctx, heard); // the server's answers may have made room, and so may an edit made here offline
       }
+      const [first, ...more] = this.untold.splice(0);
+      if (first !== undefined) {
+        const what = `${first}${more.length ? ` and ${more.length} more` : ""}`;
+        throw new ObjectRepositoryError(`This device's store refuses what the server has: ${what}. All else is synced.`, "NOT_STORED");
+      }
     });
     const run = { ctx, persists, done, heard };
     this.next = run;
@@ -1147,7 +1174,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     if (this.startOver) this.cursor = null;
     for (let starts = 0; ; ) {
       const from = this.cursor;
-      const { changes, cursor, hasMore, reset } = await this.askChanges(from, ctx);
+      const { changes: page, cursor, hasMore, reset } = await this.askChanges(from, ctx);
       if (reset && !(from === null && this.startOver && this.named)) {
         this.named = new Set();
         if (from !== null) {
@@ -1158,7 +1185,7 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
       }
       if (from === null) this.startOver = false; // from here on, all of it comes
       if (from === null || !this.uncounted) this.uncounted = { all: from === null, named: new Set() };
-      await this.exclusive(() => this.takePage(changes, unsent, from === null, ctx));
+      await this.exclusive(async () => this.takePage(await this.placed(page, ctx), unsent, from === null, ctx));
       this.cursor = cursor;
       if (hasMore && cursor !== from) continue;
       if (!this.startOver || ++starts > MAX_STARTS) break;
@@ -1167,6 +1194,24 @@ export class SyncBackend implements Backend, SchemaAwareBackend, CountingBackend
     const uncounted = [...this.models].some((model) => !this.counted.has(model));
     if (this.named || this.cursor !== this.pulledTo || uncounted) await this.exclusive(() => this.pulled(ctx));
     this.uncounted = null;
+  }
+
+  /** The changes of a page but those of a model this store has no place for: one of them would keep all the others from it. */
+  private async placed(changes: readonly SyncChange[], ctx: Context): Promise<readonly SyncChange[]> {
+    for (const model of new Set(changes.map((change) => change.model))) {
+      if (this.models.has(model) || this.strange.has(model) || isLocalOnly(model)) continue;
+      const alike = [...this.derived.keys()].find((declared) => declared.toLowerCase() === model.toLowerCase());
+      try {
+        if (alike !== undefined) throw new Error(`to SQLite, "${alike}" is the same table`);
+        keyOf(model, "");
+        await this.localRecords([{ model, uuid: "" }], ctx);
+      } catch (error) {
+        if (!(await this.isRefusal(error, ctx))) throw error;
+        this.strange.add(model);
+        this.untold.push(`the records of ${JSON.stringify(model)} (${messageOf(error)})`);
+      }
+    }
+    return this.strange.size ? changes.filter(({ model }) => !this.strange.has(model)) : changes;
   }
 
   /** One pull; of fewer changes after one that wasn't answered in time, and of more again with each that is. */

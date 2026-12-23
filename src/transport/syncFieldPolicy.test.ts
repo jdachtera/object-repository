@@ -396,6 +396,40 @@ describe.each(targets)("an ownership policy over field-level sync, on %s", (_nam
   });
 });
 
+it("a push of many small changes of one record doesn't store as many copies of what is hidden from its user", async () => {
+  const models = new RepositoryManager();
+  models.define({ name: "Note", properties: { owner: text(), title: text(), secret: text() } });
+  const target = new BackendSyncTarget(new InMemoryBackend());
+  const adapter = new SyncTargetAdapter({ target, models, policy });
+  const push = async (changes: SyncChange[], ctx: Context) => {
+    const { result } = (await adapter.handle({ method: "push", params: { changes } }, ctx)) as unknown as { result: SyncPushResult };
+    return [result.acknowledged.length, new Set(result.rejected?.map(({ code }) => code))];
+  };
+  await push([put({ owner: "alice", secret: "x".repeat(8 * 1024 * 1024) }, { owner: 1, secret: 1 })], admin);
+  const small = Array.from({ length: 40 }, (_, i) => put({ owner: "alice", title: `t${i}` }, { title: 2 + i }));
+  const [taken, codes] = await push(small, alice); // 6 kB: they came to 320 MB, in one commit
+  expect(taken).toBeLessThan(10);
+  expect(codes).toEqual(new Set(["TOO_MANY_CHANGES"]));
+  expect(await target.history("Note", "n1")).toHaveLength(1 + Number(taken));
+  expect(await push([small[39]!], alice)).toEqual([1, new Set()]);
+});
+
+it("what a push asks of the store grows with the changes its records have, not with that times the records", async () => {
+  const store = new InMemoryBackend();
+  const target = new BackendSyncTarget(store);
+  const uuids = Array.from({ length: 100 }, (_, i) => `n${i}`);
+  const each = (at: number) => uuids.map((uuid) => ({ ...put({ owner: "alice", title: `t${at}` }, { owner: 1, title: at }), uuid }));
+  for (let at = 1; at <= 100; at++) await target.push(each(at), alice);
+  const query = store.query.bind(store);
+  let named = 0; // the records each read looks through the changes of
+  store.query = (plan, ctx) => {
+    named += JSON.stringify(plan.where).match(/"n\d+"/g)?.length ?? 0;
+    return query(plan, ctx);
+  };
+  await target.standing(uuids.map((uuid) => ({ model: "Note", uuid })), alice);
+  expect(named).toBeLessThan(1_000); // (2,000: all of them for each of the twenty pages their changes take)
+});
+
 it("what is pushed of a removed record the log has compacted doesn't lie in wait for whoever brings it back", async () => {
   const later = `${String(Date.now() + 60_000).padStart(15, "0")}:000000:bob`;
   const his = put({ owner: "bob", title: "EVIL" }, { title: 3 });

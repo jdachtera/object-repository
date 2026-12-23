@@ -129,7 +129,8 @@ const backend = new SyncBackend({
 
 Each pushed change names its base, the server version its client last had. The server takes it while
 the record still stands there, merges it with what it missed (the merged record comes back in the push
-result and every client pulls it), or refuses it. A refused edit is not dropped: it stays on its client,
+result and every client pulls it), or refuses it (also where one push has it merge a large record again and again: each merge is
+stored as the whole record). A refused edit is not dropped: it stays on its client,
 held, and pulls leave it alone; `onConflict` hears what the server has instead. The client's next save of
 the record, changed or as it is, pushes from that version and settles it. A pull never replaces a record with local changes
 still to push. Queued changes of one record are pushed as one, the latest. Merging reads the base from
@@ -210,6 +211,11 @@ const backend = new SyncBackend({
   shift of positions. For a swap the records involved give up the value for a moment, in a flush of its own.
 - To have a value unique everywhere, enforce it on the server, in a table kept by `beforeCommit`: the second device's
   record is then refused (`onRejected`, `UNIQUE_CONSTRAINT`) and the first one's takes its place.
+
+A record whose values the store can't take at all (another user sent an object for a field this build declares as an
+integer and the server's doesn't know yet) waits in the same way, and so do those of a model it has no table for. All else is
+synced; `reconcile()` then rejects with `NOT_STORED` and the record's name, once a session. It is tried again when the server has
+something newer of it, and with each new session.
 
 ## Server-pushed sync
 
@@ -316,7 +322,9 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   reads those changes from its log for each pull and push, so run `compact()` where records are edited often.
 - **Limits.** A pull returns at most `maxChanges` (default 1,000) and sets `hasMore`; `SyncBackend`
   keeps pulling until it has everything. A push carries at most `maxPush` (default 1,000) changes, and the HTTP
-  servers take at most `maxBodyBytes` (default 1 MiB). `SyncBackend` pushes up to 500 changes or about 512 kB at
+  servers take at most `maxBodyBytes` (default 1 MiB). Of one record it carries one change; more of them are taken until
+  what the server has to store or look at with each (a merge, `stamp`, hidden fields) comes to 16 MiB more than was sent, and
+  the rest refused (`TOO_MANY_CHANGES`). `SyncBackend` pushes up to 500 changes or about 512 kB at
   a time, and less once a server answers that it was too much (`TOO_MANY_CHANGES`, `PAYLOAD_TOO_LARGE`, a
   proxy's 413) or connections keep breaking on it. A record too large by itself stays in the outbox while the
   others go; `reconcile()` then rejects with `PAYLOAD_TOO_LARGE` and names it.
@@ -332,5 +340,10 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
   included. A counter of more than six digits counts for the time it would carry over to.
   `maxClockSkewMs: null` accepts any version string.
+- **Names are bounded.** A log keeps a record's uuid and versions in the keys of its database, and sorts by them. A uuid of
+  more than 1,800 bytes is refused (`VALIDATION_FAILED`), and so is a version of more than 512, or one with NUL or a
+  character from U+E000 to U+FFFF (full-width letters, for one), which a database stores or sorts otherwise than a client
+  (`VERSION_AHEAD`: the edit stays on the device). A version ends in the device's `nodeId`: keep that short and plain, a
+  uuid say.
 - **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
   Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).
