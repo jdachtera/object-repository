@@ -190,6 +190,36 @@ for (const [alone, asks] of [[true, false], [false, false], [true, true], [false
   });
 }
 
+onEveryEngine(engines, "what is refused as it is judged again is nobody else's affair, as what is refused at once", async (store) => {
+  const define = (backend: Backend, context: Context) => {
+    const orm = new RepositoryManager({ backend, context });
+    return { orm, posts: orm.define({ name: model, properties: { tenant: text(), title: text() } }) };
+  };
+  const job = define(store, system);
+  await job.orm.ready();
+  await job.posts.create({ uuid: "p", tenant: "b", title: "first" });
+  const top = new PolicyBackend(store, policy);
+  // Handed to another tenant, once the policy has read it.
+  const query = store.query.bind(store);
+  let reads = 0;
+  store.query = async (plan, ctx) => {
+    const rows = await query(plan, ctx);
+    if (ctx !== system && ++reads === 2) {
+      await flushAlone(store, () => store.save(model, { uuid: "p", tenant: "a", title: "handed on" }, system), system);
+    }
+    return rows;
+  };
+  job.posts.save(job.posts.createInstance({ uuid: "report", tenant: "a", title: "nightly" }));
+  top.save(model, { uuid: "p", tenant: "b", title: "mine" }, tenant("b"));
+  await expect(top.persist(tenant("b"))).rejects.toMatchObject({ code: "FORBIDDEN" });
+  expect(reads).toBeGreaterThan(2);
+  await job.posts.persist();
+  store.query = query;
+  const every: QueryPlan = { model, where: { type: "all" }, order: [{ property: "uuid", descending: false }], paging: { start: 0 } };
+  const stored = await query(every, system);
+  expect(stored.map(({ uuid, title }) => [uuid, title])).toEqual([["p", "handed on"], ["report", "nightly"]]);
+});
+
 describe("two managers, one over the store and one over the policy", () => {
   it("a refusal of the one above isn't the other's, whose writes the next persist() above takes along", async () => {
     const store = new InMemoryBackend();

@@ -446,6 +446,15 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
   const along = new Batch();
   waiting.claim(along, store);
   waiting.waiting.add(along);
+  /** Whether what failed last was the judging or queueing of `own` alone, for another flush: the store has nothing against the rest. */
+  let isOwn = false;
+  const judged = again && (async (error: unknown) => {
+    if (isOwn) return undefined; // a layer beneath refused one of the writes that are queued instead
+    isOwn = true;
+    const next = await again(error);
+    if (!next) isOwn = false;
+    return next;
+  });
   own.outcome = (async () => {
     try {
       if (along.carried.length && !(waiting.isInOrder && waiting.waiting.size === 1)) await along.ready();
@@ -454,6 +463,7 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
         if (now !== queue) {
           own.queue = undefined;
           queued(now);
+          isOwn = false;
         }
         const stored = waiting.within(own, store, () => {
           store.restorePending!(along.queue!);
@@ -463,16 +473,23 @@ export async function passOn(store: Backend, alone: Batch | null, queue: () => v
         tell(stored);
         return stored;
       };
-      const result = await repeatedly(own, queue, flush, again);
+      const result = await repeatedly(own, queue, flush, judged);
       along.settle(result);
       own.settle(result);
       return result;
     } catch (error) {
       tell(rejected(error)); // (where that flush was never begun)
       const isKept = forgetFlush(error);
-      if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
-      else along.drop(error);
       own.drop(error);
+      if (isKept && !along.isRequeued) waiting.requeue(along, store, error);
+      else if (!isOwn) along.drop(error);
+      else {
+        const rest = (async () => waiting.within(along, store, () => waiting.flush(along, store, ctx)))();
+        await rest.then(
+          (result) => along.settle(result),
+          (reason: unknown) => (forgetFlush(reason) ? waiting.requeue(along, store, reason) : along.drop(reason))
+        );
+      }
       throw isKept ? notBegun(error) : error;
     }
   })();
