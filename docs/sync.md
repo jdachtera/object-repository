@@ -332,5 +332,10 @@ host is bounded as for any adapter ([deployment.md](deployment.md#what-one-conne
   timestamp or is more than `maxClockSkewMs` (default 5 minutes) ahead of its clock, field versions
   included. A counter of more than six digits counts for the time it would carry over to.
   `maxClockSkewMs: null` accepts any version string.
+- **Names are bounded.** A log keeps a record's uuid and versions in the keys of its database, and sorts by them. A uuid of
+  more than 1,800 bytes is refused (`VALIDATION_FAILED`), and so is a version of more than 512, or one with NUL or a
+  character from U+E000 to U+FFFF (full-width letters, for one), which a database stores or sorts otherwise than a client
+  (`VERSION_AHEAD`: the edit stays on the device). A version ends in the device's `nodeId`: keep that short and plain, a
+  uuid say.
 - **Errors.** A store or driver error reaches the client as `SYNC_ERROR: An internal error occurred.`
   Validation and policy refusals keep their message (`VALIDATION_FAILED`, `FORBIDDEN`).

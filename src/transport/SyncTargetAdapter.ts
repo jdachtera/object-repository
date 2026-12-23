@@ -92,6 +92,18 @@ export const SYNC_NOTICE = { kind: "sync" } as const;
 const UNJUDGED = "__unjudged";
 type Unjudged = { by: string; over: string };
 
+/**
+ * How long (bytes) the name of a model, a record's uuid and a version may be. A log has them in keys and sorts by them, and
+ * what is too long for that fails with everything it is among: the next push of the record, whoever's it is, or
+ * everybody's first pull. (Postgres takes 2,704 bytes in one key, which the three are in together.)
+ */
+const [MAX_MODEL, MAX_UUID, MAX_VERSION] = [255, 1_800, 512];
+
+/** What a database has no place for in a text, or stores as another: NUL, and half a character. */
+const NO_TEXT = /\u0000|\p{Cs}/u;
+/** … or sorts otherwise than a client: also the characters whose UTF-16 is above that of those past U+FFFF. */
+const SORTS_OTHERWISE = /[\u0000\uE000-\uFFFF]|\p{Cs}/u;
+
 interface Subscriber {
   readonly ctx: Context;
   readonly onEvent: (event: unknown) => void;
@@ -191,7 +203,7 @@ export class SyncTargetAdapter implements TransportAdapter {
       .then(() => target.standing!(named, SYSTEM_CONTEXT))
       .then((logged) => [...loggedRecords(logged).values()].map((record) => record.standing!), () => undefined)
       .then((standing) => void (standing?.length === 0 || this.tell(standing)))
-      .catch(() => undefined); // a rule that throws: the push went through all the same
+      .catch(() => undefined); // the push went through all the same
   }
 
   /** Of a change told of from outside, a subscriber gets what it gets of any: a notice, if it may pull the record. */
@@ -201,7 +213,11 @@ export class SyncTargetAdapter implements TransportAdapter {
 
   private tell(changes?: readonly SyncChange[]): void {
     for (const subscriber of [...this.subscribers]) {
-      if (changes?.length && !changes.some((change) => this.noticeVisible(change, subscriber.ctx))) continue;
+      try {
+        if (changes?.length && !changes.some((change) => this.noticeVisible(change, subscriber.ctx))) continue;
+      } catch {
+        continue; // a rule that throws for this one (nobody is signed in, say) keeps nothing from the others: its pulls tell why
+      }
       deliver(subscriber);
     }
   }
@@ -213,7 +229,7 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
   private modelAllowed(model: unknown): model is string {
-    if (typeof model !== "string" || !model || model.startsWith("_") || model.includes("\u0000")) return false;
+    if (typeof model !== "string" || !model || model.startsWith("_") || NO_TEXT.test(model) || isLonger(model, MAX_MODEL)) return false;
     if (this.models && !this.models.repository(model)) return false;
     return this.exposed ? this.exposed.has(model) : true;
   }
@@ -314,7 +330,9 @@ export class SyncTargetAdapter implements TransportAdapter {
   }
 
   /** A change as `ctx` may see it, or `null` when it may not see it at all. */
-  private visibleChange(change: SyncChange, ctx: Context): SyncChange | null {
+  private visibleChange(stored: SyncChange, ctx: Context): SyncChange | null {
+    // (What a merge started from is the server's alone: it has the stored values of the hidden fields.)
+    const { baseRecord: _baseRecord, ...change } = stored;
     if (!this.modelAllowed(change.model)) return null;
     if (!change.record) return change;
     if (change.kind === "removed") return { ...change, record: withoutOwn(change.record) };
@@ -467,7 +485,7 @@ export class SyncTargetAdapter implements TransportAdapter {
    */
   private async lookedUp(refused: readonly SyncRejection[], ctx: Context): Promise<SyncRejection[]> {
     if (!this.target.standing && !this.target.latest) return [...refused];
-    const known = ({ model, uuid }: SyncRejection): boolean => this.modelAllowed(model) && uuid !== "";
+    const known = ({ model, uuid }: SyncRejection): boolean => this.modelAllowed(model) && uuid !== "" && !NO_TEXT.test(uuid);
     const logged = await this.logOf(refused.filter(known), ctx);
     return withCurrent(refused, (rejection) => {
       if (!known(rejection)) return undefined;
@@ -561,7 +579,10 @@ export class SyncTargetAdapter implements TransportAdapter {
       if (typeof change !== "object" || change === null) throw new ValidationError([{ message: "A change must be an object." }]);
       const { model, uuid, kind } = change;
       if (!this.modelAllowed(model)) throw new PolicyError(`Model "${String(model)}" is not exposed.`);
-      if (typeof uuid !== "string" || !uuid || uuid.includes("\u0000")) throw new ValidationError([{ message: "A change's uuid must be a non-empty string." }]);
+      if (typeof uuid !== "string" || !uuid || NO_TEXT.test(uuid)) {
+        throw new ValidationError([{ message: "A change's uuid must be a non-empty string." }]);
+      }
+      if (isLonger(uuid, MAX_UUID)) throw new ValidationError([{ message: `A change's uuid can't be longer than ${MAX_UUID} bytes.` }]);
       if (kind !== "saved" && kind !== "removed") throw new ValidationError([{ message: `A change's kind must be "saved" or "removed".` }]);
       if (typeof change.version !== "string") throw new ValidationError([{ message: "A change's version must be a string." }]);
       this.checkVersion(change.version);
@@ -620,9 +641,13 @@ export class SyncTargetAdapter implements TransportAdapter {
       }
       // A removal's record is only its tombstone: built here, so a client can't slip data in with it.
       const tombstone: JsonObject = { uuid, [VERSION_FIELD]: change.version, [TOMBSTONE_FIELD]: true };
-      const { fieldVersions: _sent, ...rest } = change;
+      // Of the change itself only what is known of one: the rest would be passed on to whoever pulls it.
       return {
-        ...rest,
+        model,
+        uuid,
+        kind,
+        version: change.version,
+        ...(change.base !== undefined ? { base: change.base } : {}),
         record: kind === "saved" ? record : tombstone,
         ...(fieldVersions ? { fieldVersions } : {}),
         ...(baseRecord !== undefined ? { baseRecord } : {})
@@ -630,8 +655,12 @@ export class SyncTargetAdapter implements TransportAdapter {
     }
   }
 
-  /** Refuse a version the server can't place in time, or one too far ahead of its clock. */
+  /** Refuse a version the server can't place in time, one too far ahead of its clock, or one a store can't keep in its place. */
   private checkVersion(version: string): void {
+    if (typeof version === "string" && (isLonger(version, MAX_VERSION) || SORTS_OTHERWISE.test(version))) {
+      const why = `at most ${MAX_VERSION} bytes long, without NUL or a character from U+E000 to U+FFFF`;
+      throw new VersionAheadError(`A change's version has to be ${why}: give the device another nodeId.`);
+    }
     if (this.maxClockSkewMs === null) return;
     const physical = hlcPhysicalTime(version);
     if (physical === null) throw new VersionAheadError(`A change's version must be an HLC timestamp, not ${JSON.stringify(version)}.`);
@@ -683,6 +712,11 @@ function positive(name: string, value: number): number | undefined {
 function withoutOwn<T>(fields: Record<string, T>): Record<string, T> {
   return Object.fromEntries(Object.entries(fields).filter(([key]) => !isDerivedName(key)));
 }
+
+/** Whether a text takes more than `bytes` in UTF-8. */
+const isLonger = (text: string, bytes: number): boolean =>
+  text.length > bytes || (text.length * 3 > bytes && encoder.encode(text).length > bytes);
+const encoder = new TextEncoder();
 
 function isVersionMap(value: unknown): value is Record<string, string> {
   return typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((v) => typeof v === "string");

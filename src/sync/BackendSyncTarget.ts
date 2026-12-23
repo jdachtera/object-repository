@@ -651,13 +651,18 @@ export class BackendSyncTarget implements SyncTarget {
   /** A push, again from a fresh read when another process stored a change of one of its records first. */
   private async applyPushTrying(changes: SyncChange[], ctx: Context, judge?: SyncJudge): Promise<SyncPushResult> {
     const until = Date.now() + TRY_MS;
+    let stood = "";
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.applyPush(changes, ctx, judge);
       } catch (error) {
         // Only the log's own guard: for a unique key of the application's (beforeCommit) see `applyPushFitting`.
         if (!(error instanceof UniqueConstraintError) || error.model !== this.changelogModel) throw error;
-        if (attempt >= MIN_TRIES && Date.now() > until) throw error;
+        // Where nobody has stored anything of these records since it last failed, it fails for something else, again and
+        // again, and all that is pushed here waits for it.
+        const before = stood;
+        stood = JSON.stringify([...(await this.latestRows(changes, null, "seq"))].map(([key, { seq }]) => [key, seq]));
+        if (attempt >= MIN_TRIES && (stood === before || Date.now() > until)) throw error;
         // Not longer with each loss: that would leave the race to the others, who don't wait.
         await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
       }
@@ -1321,9 +1326,11 @@ function* batches(changes: ReadonlyArray<Pick<SyncChange, "model" | "uuid">>, in
 /**
  * What the change after this one of a record is stored on (`ChangeRow.parent`). No two can be stored on the same (a unique
  * key), so of two processes that judged a record by what it was, one is told that it is something else now. It is the
- * version, as compare and set has it; for a field-level change its number, as such a one may be stored twice.
+ * version, as compare and set has it; for a field-level change its number, as such a one may be stored twice, and for a
+ * version that would pass for such a number, or for none (with `maxClockSkewMs: null` a client may send any).
  */
-const guard = (change: SyncChange, seq: number): string => (change.fieldVersions ? `#${seq}` : change.version);
+const guard = ({ fieldVersions, version }: SyncChange, seq: number): string =>
+  fieldVersions || !version || version.startsWith("#") ? `#${seq}` : version;
 
 function toChange(row: ChangeRow): SyncChange {
   return {
