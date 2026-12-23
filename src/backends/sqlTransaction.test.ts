@@ -63,6 +63,35 @@ describe("SQL transactions", () => {
     expect(pg.log).toEqual(["BEGIN", "INSERT", "ROLLBACK", "RELEASE"]); // no COMMIT
   });
 
+  it("gives no connection back to the pool whose transaction couldn't be rolled back", async () => {
+    // As with `pg`'s `query_timeout`, which gives up on a ROLLBACK while an earlier statement still runs: the next caller's
+    // write would be part of the open transaction, told to be stored and never committed.
+    const given: string[] = [];
+    const answer = async (sql: string): Promise<never[]> => {
+      if (/^(INSERT|ROLLBACK)/.test(sql)) throw new Error("Query read timeout");
+      return [];
+    };
+    const pg = { query: async (sql: string) => ({ rows: await answer(sql) }), release: (destroy?: boolean) => given.push(destroy ? "destroyed" : "released") };
+    const mysql = {
+      query: async (sql: string): Promise<[never[], unknown]> => [await answer(sql), []],
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => void (await answer("ROLLBACK")),
+      release: () => given.push("released"),
+      destroy: () => given.push("destroyed")
+    };
+    for (const be of [
+      new PostgresBackend({ query: pg.query, connect: async () => pg }),
+      new MySqlBackend({ query: mysql.query, getConnection: async () => mysql })
+    ]) {
+      await be.registerModel("T", [], FIELDS);
+      await expect(be.transaction(async () => 1, ctx)).resolves.toBe(1);
+      be.save("T", { uuid: "a", n: 1 }, ctx);
+      await expect(be.persist(ctx)).rejects.toThrow("Query read timeout");
+    }
+    expect(given).toEqual(["released", "destroyed", "released", "destroyed"]);
+  });
+
   it("an executor without a transaction hook degrades to a batch flush (no BEGIN)", async () => {
     // A bare SqlExecutor (no `transaction`) — the interactive scope can't isolate, so `transaction`
     // just runs the callback and flushes the queue once, with no BEGIN/COMMIT wrapping.

@@ -27,7 +27,7 @@ export interface PgClient {
    * `pg` `Pool.connect()` — checked out so a transaction runs on one dedicated connection. The `connect` of a
    * `pg` `Client`, which opens it, is never called: hand it over connected.
    */
-  connect?(): Promise<{ query: PgClient["query"]; release?: () => void } | void>;
+  connect?(): Promise<{ query: PgClient["query"]; release?: (destroy?: boolean) => void } | void>;
 }
 
 type Query = PgClient["query"];
@@ -54,15 +54,15 @@ async function readInTransaction(query: Query, before: Settings, sql: string, pa
   }
 }
 
-/** Run `fn` between BEGIN and COMMIT; an error rolls back and is thrown again. */
-async function transaction<T>(query: Query, fn: () => Promise<T>): Promise<T> {
+/** Run `fn` between BEGIN and COMMIT; an error rolls back and is thrown again. `stuck` is told where that failed too. */
+async function transaction<T>(query: Query, fn: () => Promise<T>, stuck?: () => void): Promise<T> {
   try {
     await query("BEGIN", []);
     const result = await fn();
     await query("COMMIT", []);
     return result;
   } catch (error) {
-    await query("ROLLBACK", []).catch(() => {});
+    await query("ROLLBACK", []).catch(() => stuck?.());
     throw error;
   }
 }
@@ -91,31 +91,40 @@ const inTransaction = (query: Query, searches: Searches): SqlExecutor => ({
 });
 
 /** A read under settings in a transaction of its own. */
-const readAlone = (query: Query, settings: Settings, sql: string, params: unknown[]) =>
-  transaction(query, async () => {
-    await set(query, settings);
-    return (await query(sql, params)).rows;
-  });
+const readAlone = (query: Query, settings: Settings, sql: string, params: unknown[], stuck?: () => void) =>
+  transaction(
+    query,
+    async () => {
+      await set(query, settings);
+      return (await query(sql, params)).rows;
+    },
+    stuck
+  );
 
 /** Over a pool: each transaction has a connection to itself. */
 function pooledExecutor(pool: PgClient): SqlExecutor {
-  const checkedOut = async <T>(fn: (query: Query) => Promise<T>): Promise<T> => {
+  // One whose transaction couldn't be rolled back isn't given back to the pool: a statement can still be running on it
+  // that the driver no longer waits for (`query_timeout`), and what the next caller writes there would be part of a
+  // transaction that nobody commits.
+  const checkedOut = async <T>(fn: (query: Query, stuck: () => void) => Promise<T>): Promise<T> => {
     const connection = (await pool.connect!())!;
+    let isStuck = false;
     try {
-      return await fn((sql, params) => connection.query(sql, params));
+      return await fn((sql, params) => connection.query(sql, params), () => (isStuck = true));
     } finally {
-      connection.release?.();
+      if (isStuck) connection.release?.(true);
+      else connection.release?.();
     }
   };
   return {
     run: async (sql, params) => (await pool.query(sql, params)).rows,
     transaction: (fn) =>
-      checkedOut((query) => {
+      checkedOut((query, stuck) => {
         const searches = new Searches();
         // One the transaction didn't wait for mustn't reach the connection when it is another's.
-        return transaction(query, () => fn(inTransaction(query, searches)).finally(() => searches.done()));
+        return transaction(query, () => fn(inTransaction(query, searches)).finally(() => searches.done()), stuck);
       }),
-    runWith: (settings, sql, params) => checkedOut((query) => readAlone(query, settings, sql, params))
+    runWith: (settings, sql, params) => checkedOut((query, stuck) => readAlone(query, settings, sql, params, stuck))
   };
 }
 

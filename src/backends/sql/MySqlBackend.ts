@@ -20,7 +20,9 @@ import { executorOf, SAVEPOINT, sharedTransactions } from "./sharedConnection.ts
 export interface MySqlConnection {
   query(sql: string, params: unknown[]): Promise<[Record<string, unknown>[], unknown]>;
   /** `mysql2` pool `getConnection()` — checked out so a transaction runs on one connection. */
-  getConnection?(): Promise<MySqlConnection & { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release?(): void }>;
+  getConnection?(): Promise<
+    MySqlConnection & { beginTransaction(): Promise<void>; commit(): Promise<void>; rollback(): Promise<void>; release?(): void; destroy?(): void }
+  >;
   beginTransaction?(): Promise<void>;
   commit?(): Promise<void>;
   rollback?(): Promise<void>;
@@ -60,16 +62,19 @@ function pooledExecutor(pool: MySqlConnection): SqlExecutor {
     run: async (sql, params) => (await query(pool, sql, params))[0],
     transaction: async (fn) => {
       const connection = await pool.getConnection!();
+      let isStuck = false;
       try {
         await connection.beginTransaction();
         const result = await fn({ run: async (sql, params) => (await query(connection, sql, params))[0] });
         await connection.commit();
         return result;
       } catch (error) {
-        await connection.rollback().catch(() => {});
+        await connection.rollback().catch(() => (isStuck = true));
         throw error;
       } finally {
-        connection.release?.();
+        // (With its transaction still open, what the next caller writes there would be part of it: not for the pool.)
+        if (isStuck && connection.destroy) connection.destroy();
+        else connection.release?.();
       }
     }
   };
