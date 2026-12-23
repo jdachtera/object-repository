@@ -4,7 +4,7 @@
  * and an SSE feed delivers on its own channel after `persist()` has resolved. The feed's echo of the same
  * write is skipped, so a listener sees it once; another client's write still comes through.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createServer, type Server, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import { InMemoryBackend } from "../backends/memory/InMemoryBackend.js";
@@ -16,7 +16,7 @@ import { InProcessTransport } from "./InProcessTransport.js";
 import type { Transport } from "../core/Transport.js";
 import { RepositoryManager } from "../repository/RepositoryManager.js";
 import { text } from "../properties/factories.js";
-import { SYSTEM_CONTEXT } from "../core/types.js";
+import { SYSTEM_CONTEXT, type JsonObject } from "../core/types.js";
 import type { ChangeEvent } from "../core/Backend.js";
 
 async function serve(listener: RequestListener): Promise<{ server: Server; url: string }> {
@@ -108,5 +108,73 @@ describe("RemoteBackend with a feed that runs late", () => {
     await repo.persist();
     await pause(120);
     expect((await repo.get("a"))!.name).toBe("A");
+  });
+});
+
+describe("RemoteBackend with a feed and many records", () => {
+  /** A server that answers a persist with what it was sent, once `answered`, and whose feed `on` speaks for. */
+  function client(answered: Promise<void> = Promise.resolve()) {
+    let on!: (event: unknown) => void;
+    const transport: Transport = {
+      request: async (op) => {
+        await answered;
+        return { ok: true, result: { saved: (op.params as { saves: unknown[] }).saves, removed: [] } };
+      },
+      subscribe: (_op, onEvent) => {
+        on = onEvent;
+        return () => {};
+      }
+    };
+    const remote = new RemoteBackend(transport, new InMemoryBackend().capabilities);
+    const seen: string[] = [];
+    remote.changes((event) => seen.push(event.uuid), SYSTEM_CONTEXT);
+    return { remote, seen, feed: (record: JsonObject) => on({ model: "U", uuid: record.uuid, kind: "saved", record }) };
+  }
+  const records = (count: number): JsonObject[] => Array.from({ length: count }, (_, n) => ({ uuid: `u${n}`, n }));
+
+  it("persists 20,000 records without looking through all of them for each, and skips their echoes", async () => {
+    const { remote, seen, feed } = client();
+    for (const record of records(20_000)) remote.save("U", record, SYSTEM_CONTEXT);
+    const start = performance.now();
+    await remote.persist(SYSTEM_CONTEXT);
+    expect(performance.now() - start).toBeLessThan(2_000); // some 0.1 s; over 5 s if each looked through the others
+    for (const record of records(20_000)) feed(record);
+    expect(seen).toHaveLength(20_000);
+  });
+
+  it("takes a busy feed while a persist waits for its answer, and reports none of it again", async () => {
+    let answer!: () => void;
+    const { remote, seen, feed } = client(new Promise((resolve) => (answer = resolve)));
+    remote.save("U", { uuid: "u7", n: 7 }, SYSTEM_CONTEXT);
+    const persisted = remote.persist(SYSTEM_CONTEXT);
+    const start = performance.now();
+    for (const record of records(12_000)) feed(record);
+    for (let again = 0; again < 12_000; again++) feed({ uuid: "same" });
+    expect(performance.now() - start).toBeLessThan(2_000); // some 0.1 s; over 5 s if each looked through the others
+    answer();
+    await persisted;
+    expect(seen).toHaveLength(24_000);
+  });
+
+  it("forgets an echo that doesn't come within a minute", async () => {
+    vi.useFakeTimers();
+    try {
+      const { remote, seen, feed } = client();
+      const write = async (uuid: string) => {
+        remote.save("U", { uuid }, SYSTEM_CONTEXT);
+        await remote.persist(SYSTEM_CONTEXT);
+      };
+      await write("a");
+      vi.advanceTimersByTime(40_000);
+      await write("a");
+      await write("b");
+      vi.advanceTimersByTime(30_000);
+      await write("c");
+      expect(seen.splice(0)).toEqual(["a", "a", "b", "c"]);
+      for (const uuid of ["a", "a", "b", "c"]) feed({ uuid });
+      expect(seen).toEqual(["a", "a"]); // too long ago: what the feed says of it comes through
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

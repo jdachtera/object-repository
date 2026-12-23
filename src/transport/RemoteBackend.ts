@@ -339,7 +339,7 @@ export class RemoteBackend implements Backend {
       (event) => {
         if (!isChange(event)) return;
         if (isEcho(this.echoes, event)) return; // this client's own write, already reported
-        if (this.persisting > 0) remember(this.fedDuringPersist, [echoKey(event)]);
+        if (this.persisting > 0) note(this.fedDuringPersist, echoKey(event), { at: Date.now() });
         this.fanout(event);
       },
       ctx,
@@ -379,7 +379,7 @@ export class RemoteBackend implements Backend {
    * feed ends or is refused.
    */
   private readonly echoes = new Map<string, Array<{ key: string; at: number }>>();
-  private readonly fedDuringPersist = new Map<string, number[]>();
+  private readonly fedDuringPersist = new Map<string, Array<{ at: number }>>();
   private persisting = 0;
 
 }
@@ -440,16 +440,26 @@ function isChange(event: unknown): event is ChangeEvent {
 /** How long a reported write waits for its echo on the feed before it is forgotten. */
 const ECHO_TTL_MS = 60_000;
 
+/**
+ * Add what happened now to its key's list, and forget what is over `ECHO_TTL_MS` old. A key moves to the end of the map
+ * with each, so the oldest come first and the others needn't be looked at: a persist or a busy feed adds thousands.
+ */
+function note<Entry extends { at: number }>(entries: Map<string, Entry[]>, key: string, entry: Entry): void {
+  const isOld = (other: Entry): boolean => entry.at - other.at >= ECHO_TTL_MS;
+  const list = entries.get(key) ?? [];
+  while (list.length && isOld(list[0]!)) list.shift();
+  list.push(entry);
+  entries.delete(key);
+  entries.set(key, list);
+  for (const [oldest, others] of entries) {
+    if (!isOld(others[others.length - 1]!)) break;
+    entries.delete(oldest);
+  }
+}
+
 /** Expect `event`'s echo on the feed (`isEcho`). */
 function expectEcho(echoes: Map<string, Array<{ key: string; at: number }>>, event: ChangeEvent): void {
-  const record = `${event.model}\u0000${event.uuid}`;
-  const now = Date.now();
-  const pending = (echoes.get(record) ?? []).filter((entry) => now - entry.at < ECHO_TTL_MS);
-  pending.push({ key: echoKey(event), at: now });
-  echoes.set(record, pending);
-  if (echoes.size > 10_000) {
-    for (const [id, entries] of echoes) if (entries.every((entry) => now - entry.at >= ECHO_TTL_MS)) echoes.delete(id);
-  }
+  note(echoes, `${event.model}\u0000${event.uuid}`, { key: echoKey(event), at: Date.now() });
 }
 
 /** Whether a feed event is the next expected echo of its record; any other event for it drops the expectation. */
@@ -463,28 +473,13 @@ function isEcho(echoes: Map<string, Array<{ key: string; at: number }>>, event: 
   return echo;
 }
 
-/** Add one occurrence of each key, dropping the expired ones. */
-function remember(entries: Map<string, number[]>, keys: string[]): void {
-  const now = Date.now();
-  for (const [key, times] of entries) {
-    const live = times.filter((at) => now - at < ECHO_TTL_MS);
-    if (live.length) entries.set(key, live);
-    else entries.delete(key);
-  }
-  for (const key of keys) entries.set(key, [...(entries.get(key) ?? []), now]);
-}
-
 /** Take one live occurrence of `key`, if there is one. */
-function take(entries: Map<string, number[]>, key: string): boolean {
-  const live = (entries.get(key) ?? []).filter((at) => Date.now() - at < ECHO_TTL_MS);
-  if (!live.length) {
-    entries.delete(key);
-    return false;
-  }
-  live.shift();
+function take(entries: Map<string, Array<{ at: number }>>, key: string): boolean {
+  const live = (entries.get(key) ?? []).filter(({ at }) => Date.now() - at < ECHO_TTL_MS);
+  const taken = live.shift() !== undefined;
   if (live.length) entries.set(key, live);
   else entries.delete(key);
-  return true;
+  return taken;
 }
 
 /** An event's identity for echo matching: model, uuid, kind and the record, keys in a fixed order. */
