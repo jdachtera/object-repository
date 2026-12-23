@@ -245,7 +245,8 @@ log them through `onError`, on `BackendAdapter` and `SyncTargetAdapter` alike. A
 validator's error or a plain `new Error("Only team leads may do this.")`; anything else (their query failed) goes
 to `onError`, and the client is told no more than the code says. An answer that can't be written as
 JSON (a command that returns a bigint) is `INTERNAL: The request could not be handled.` to the client, and goes
-to `onError` too, as does a change event that can't: the subscriber goes without it.
+to `onError` too, as does a change event that can't: the subscriber goes without it. An `onError` that fails itself,
+at once or by a promise that is rejected, changes no answer, and nobody hears of it.
 
 ## Schema changes
 

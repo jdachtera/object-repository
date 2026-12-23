@@ -35,6 +35,7 @@ import { executeCommand, CommandError, type CommandMap, type CommandReply } from
 import { DEFAULT_MAX_RESULT_BYTES, fitting } from "./resultSize.ts";
 import { ValidationError } from "../properties/schema.ts";
 import { isRefusal, RemovalConditionError, ScanLimitError, type ObjectRepositoryError } from "../core/errors.ts";
+import { notify } from "../core/notify.ts";
 import { vectorIssue, type VectorMetric } from "../core/vector.ts";
 import { nearestRows } from "../repository/nearest.ts";
 import { PolicyError } from "../backends/decorators/PolicyBackend.ts";
@@ -593,11 +594,7 @@ export class BackendAdapter implements TransportAdapter {
 
   /** Hand an error to `onError`: its own, and what goes wrong in the host (`TransportAdapter.report`). */
   report(error: unknown, request: WireRequest, ctx: Context): void {
-    try {
-      this.onError?.(error, request, ctx);
-    } catch {
-      // a logging hook must not change the answer
-    }
+    notify(() => this.onError?.(error, request, ctx));
   }
 
   /**
