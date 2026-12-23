@@ -57,9 +57,10 @@ import { queuedRewrite, resolveRewrites, splitRewrites, type QueuedRewrite, type
 import { batches, lengthOf } from "../util/batches.ts";
 import { applyPatch, sameValue } from "../../repository/patch.ts";
 import { PatchContentionError } from "../../repository/returning.ts";
-import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, longestList, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
+import { compileAggregate, compileOrder, compileWhere, compileWindow, INLINE_LIST_MAX, jsonSource, leftToMemory, longestList, mayFail, sortableColumn, supersetOf, type SqlFrag } from "./compile.ts";
 import {
   encodeValue,
+  jsonText,
   fieldTypeOfColumn,
   mysqlHash,
   mysqlIndexColumns,
@@ -1266,7 +1267,7 @@ export class SqlBackend
     const narrowed = cols ? supersetOf(plan.where, dialect, cols) : null;
     if (cols && order) {
       let read = 0;
-      const residual: ExpressionNode = { type: "and", expressions: conjuncts(plan.where).filter((node) => !compileWhere(node, dialect, cols)) };
+      const residual: ExpressionNode = { type: "and", expressions: leftToMemory(plan.where, dialect, cols) };
       const page = await scanPage(plan, narrowed ?? { type: "all" }, residual, async (part) => {
         const rows = await this.query(part, ctx);
         read += rows.length;
@@ -2093,7 +2094,7 @@ export class SqlBackend
       let group = groups.find((other) => other.where === where && other.model === model && other.unmet === unmet);
       if (!group) {
         const filter = compileWhere(where, await this.readDialect({ where }), this.columnTypes(model));
-        groups.push((group = { model, where, unmet, filter: filter && filter.params.length < this.maxParams ? filter : null, changes: [] }));
+        groups.push((group = { model, where, unmet, filter: filter && filter.params.length + 2 <= this.maxParams ? filter : null, changes: [] }));
       }
       group.changes.push(change);
     }
@@ -2126,9 +2127,10 @@ export class SqlBackend
       stored.sort((a, b) => byCodePoint(uuidOf(a), uuidOf(b)));
       for (const chunk of chunked(stored, this.rowsPer(1))) {
         const uuids = chunk.map(uuidOf);
-        if (filter && !exec.batchOnly && uuids.length + filter.params.length <= this.maxParams) {
-          const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${key} IN (${uuids.map(() => "?").join(", ")}) AND (${filter.sql}) ORDER BY ${key}`;
-          const rows = await exec.run(this.dialect.finalize(this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`), coerce([...uuids, ...filter.params]));
+        if (filter && !exec.batchOnly && uuids.length * 2 + filter.params.length <= this.maxParams) {
+          const { sql, params } = this.meeting(group, uuids);
+          const matching = `SELECT ${key} AS uuid FROM ${this.dialect.ref(model)} WHERE ${sql} ORDER BY ${key}`;
+          const rows = await exec.run(this.dialect.finalize(this.dialect.name === "sqlite" ? matching : `${matching} FOR UPDATE`), params);
           const met = new Set(rows.map((row) => String(row.uuid)));
           for (const change of chunk) settle(change, met.has(uuidOf(change)) || unmetRemoval(change));
           continue;
@@ -2146,6 +2148,22 @@ export class SqlBackend
     return judged;
   }
 
+  /** Whether a condition is one to compute only on the rows it is of (`meeting`), which takes their uuids twice. */
+  private failsApart({ where }: Pick<RemovalGroup, "where">): boolean {
+    return mayFail(where, this.dialect);
+  }
+
+  /**
+   * The rows of `uuids` that meet the condition of `group`'s removals. One that can fail is computed on those rows
+   * alone: a database is free to compute it on others first, and a failure over one would tell of a record that
+   * whoever removes these may not be able to read.
+   */
+  private meeting({ where, filter }: RemovalGroup, uuids: readonly string[]): { sql: string; params: unknown[] } {
+    const named = `${this.dialect.column("uuid")} IN (${uuids.map(() => "?").join(", ")})`;
+    if (!this.failsApart({ where })) return { sql: `${named} AND (${filter!.sql})`, params: coerce([...uuids, ...filter!.params]) };
+    return { sql: `${named} AND CASE WHEN ${named} THEN (${filter!.sql}) ELSE FALSE END`, params: coerce([...uuids, ...uuids, ...filter!.params]) };
+  }
+
   /** Make the removals their own statements decide (`judgeRemovals`); those that remove nothing go into `kept`. */
   private async removeConditionally(exec: SqlExecutor, { byStatement, asRead }: JudgedRemovals, kept: Set<PersistedChange>, settled: Array<Promise<unknown>>): Promise<void> {
     const key = this.dialect.column("uuid");
@@ -2161,10 +2179,11 @@ export class SqlBackend
         const gone = new Set(rows.map((row) => String(row.uuid)));
         for (const change of changes) if (!gone.has(String(change.record.uuid))) kept.add(change);
       });
-    for (const { filter, changes } of byStatement) {
-      for (const chunk of chunked(changes, Math.min(MAX_BATCH_ROWS, this.maxParams - filter!.params.length))) {
-        const uuids = chunk.map((change) => String(change.record.uuid));
-        await remove(chunk, `${key} IN (${uuids.map(() => "?").join(", ")}) AND (${filter!.sql})`, coerce([...uuids, ...filter!.params]));
+    for (const group of byStatement) {
+      const room = Math.floor((this.maxParams - group.filter!.params.length) / (this.failsApart(group) ? 2 : 1));
+      for (const chunk of chunked(group.changes, Math.min(MAX_BATCH_ROWS, room))) {
+        const { sql, params } = this.meeting(group, chunk.map((change) => String(change.record.uuid)));
+        await remove(chunk, sql, params);
       }
     }
     for (const [change, row] of asRead) {
@@ -3254,7 +3273,7 @@ export class SqlBackend
       };
       const native = (field: string) => cols.get(field) === "bigint" || decimalSpec(cols.get(field)) !== null;
       const keyParam = (field: string, value: JsonValue): JsonValue =>
-        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : JSON.stringify(value);
+        native(field) ? (encodeValue(cols.get(field)!, value, this.dialect) as JsonValue) : field === "uuid" || cols.has(field) ? value : jsonText(value, this.dialect);
       const keyHole = (field: string) => {
         const decimal = decimalSpec(cols.get(field));
         if (decimal) return this.dialect.decimalHole(decimal.precision, decimal.scale);
@@ -3333,7 +3352,7 @@ export class SqlBackend
     for (const f of fields) values.push(encodeValue(f.type, record[f.name] as JsonValue | undefined, this.dialect));
     const extra: JsonObject = {};
     for (const [key, value] of Object.entries(record)) if (!known.has(key)) extra[key] = value;
-    values.push(Object.keys(extra).length ? JSON.stringify(extra) : null);
+    values.push(Object.keys(extra).length ? jsonText(extra, this.dialect) : null);
     return values;
   }
 

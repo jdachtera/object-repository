@@ -28,7 +28,7 @@ import { applyPatch } from "../../repository/patch.ts";
 import { applyDerived, compactName, derivedFields, isDerivedName, wordListName, type DerivedField } from "../../repository/derived.ts";
 import { registeredIndexes } from "../util/registeredIndexes.ts";
 import { unchanged } from "../util/unchanged.ts";
-import { substituteNode } from "../../repository/mirror.ts";
+import { authoritative, substituteNode } from "../../repository/mirror.ts";
 import type { Capabilities, Context, JsonObject, Uuid } from "../../core/types.ts";
 import type { ExpressionNode, QueryPlan } from "../../core/QueryPlan.ts";
 import type { Expression } from "../../expressions/Expression.ts";
@@ -112,6 +112,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   readonly capabilities: Capabilities;
 
   private pending: PendingWrite[] = [];
+  /** The conditions of the removals in `pending` as they are judged, by the one given: a store takes those that share one together. */
+  private conditions = new Map<ExpressionNode, { model: string; ctx: Context; where: ExpressionNode }>();
   /** The removals being flushed, by model and uuid, each with the stored record: who hears of it (`changes`). */
   private readonly removing = new Map<string, { ctx: Context; row?: JsonObject }>();
   /** Per model, its declared fields (`registerModel`): a policed patch holds them all unchanged. */
@@ -223,6 +225,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   ): Promise<number> {
     const hidden = this.hidden(model, ctx);
     const readable = this.readable({ model, where, order: [], paging: { start: 0 } }, ctx, canonicalQuery, hidden);
+    // Under another uuid a store may write the row over the one that has it, which nobody has judged.
+    if ("uuid" in ops) throw new PolicyError(`Patching the uuid of "${model}" is denied.`);
     if (hidden || this.policy.write) {
       const written: Names = [];
       ops = this.rebuilt(`Patching "${model}"`, () => canonicalOps(ops, written));
@@ -382,22 +386,6 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   /**
-   * `record` as the write policy should judge it: during an open window the legacy field is the
-   * authoritative copy (an older build may have handed the record to someone else through it alone),
-   * so each canonical field takes its legacy value — absent where that is — as the read filter does.
-   */
-  private authoritative(model: string, record: JsonObject): JsonObject {
-    const mirrors = this.mirrors.get(model);
-    if (!mirrors) return record;
-    const view = { ...record };
-    for (const [canonical, legacy] of mirrors) {
-      if (record[legacy] === undefined) delete view[canonical];
-      else view[canonical] = record[legacy]!;
-    }
-    return view;
-  }
-
-  /**
    * Migrations run on the store beneath the policy. Row policy is per-request authorization; applied
    * to a migration it would rewrite only the rows the context can see and journal the migration as
    * applied — a silent partial migration — or hide the migration lease and block every run.
@@ -469,8 +457,25 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       throw new PolicyError(`Remove from "${model}" denied: a record's uuid must be a non-empty string.`);
     }
     // Whether the record goes tells whether it matches, as a read by the same filter would.
-    if (where) where = this.judged({ model, where }, ctx, (given, names) => ({ ...given, where: canonicalFilter(given.where, names) })).where;
+    if (where) where = this.condition(model, where, ctx);
     this.pending.push({ kind: "remove", model, record, ctx, where, unmet });
+  }
+
+  /** A removal's condition as the store may judge it (`judged`): the same one for all the removals of a flush it was given for. */
+  private condition(model: string, given: ExpressionNode, ctx: Context): ExpressionNode {
+    const known = this.conditions.get(given);
+    if (known && known.model === model && known.ctx === ctx) return known.where;
+    const { where } = this.judged({ model, where: given }, ctx, (plan, names) => ({ ...plan, where: canonicalFilter(plan.where, names) }));
+    this.conditions.set(given, { model, ctx, where });
+    return where;
+  }
+
+  /** Take the queue, and forget the conditions in it. */
+  private taken(): PendingWrite[] {
+    const { pending } = this;
+    this.pending = [];
+    this.conditions = new Map();
+    return pending;
   }
 
   /**
@@ -485,8 +490,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * creates or changes between the two is written, or removed, as it was judged.
    */
   async persist(ctx: Context): Promise<PersistResult> {
-    const pending = this.pending;
-    this.pending = [];
+    const pending = this.taken();
     const stored = await this.authorizeExisting(pending); // refused: the whole batch is dropped, none of it reaches the store
     const removals = new Map<string, { ctx: Context; row?: JsonObject }>();
     for (const change of pending) {
@@ -498,8 +502,8 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
         else this.inner.save(change.model, record, change.ctx, change.dirty, change.insert);
       } else {
         const key = `${change.model}\0${String(change.record.uuid)}`;
+        // (What is saved of the record beside it is written first, and stays if the removal's condition isn't met.)
         removals.set(key, { ctx: change.ctx, row: stored.get(key) });
-        stored.delete(key);
         this.inner.remove(change.model, change.record, change.ctx, change.where, change.unmet);
       }
     }
@@ -556,12 +560,19 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
       const filter = this.readFilter(model, ctx);
       const readable = filter ? await this.inner.query({ ...byUuid, where: narrowed(byUuid.where, filter) }, ctx) : stored;
       const visible = new Set(readable.map((row) => String(row.uuid)));
+      const named = new Set(uuids);
       for (const row of stored) {
         const uuid = String(row.uuid);
         if (!visible.has(uuid)) {
           throw new PolicyError(`Write to "${model}" denied for the current context: record ${JSON.stringify(uuid)} is not visible to it.`);
         }
         this.authorizeWrite(model, row, ctx); // and the row being replaced must be writable, too
+        // A store may take two spellings for one uuid (an ObjectId in capitals). Under the other one the save would
+        // not be known to replace this row, whose hidden values it is without.
+        const isNew = (change: PendingWrite) => change.kind === "save" && !rows.has(`${model}\0${String(change.record.uuid)}`);
+        if (!named.has(uuid) && this.hidden(model, ctx) && changes.some(isNew)) {
+          throw new PolicyError(`Write to "${model}" denied: record ${JSON.stringify(uuid)} has to be saved under its uuid as it is stored.`);
+        }
       }
     }
     return rows;
@@ -579,7 +590,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
 
   /** Drop the queued writes here and below — without this, a rolled-back write would commit. */
   discardPending(): void {
-    this.pending = [];
+    this.taken();
     this.inner.discardPending?.();
   }
 
@@ -588,9 +599,7 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
    * reach the inner backend only from `persist`, which queues and flushes them in one step.
    */
   takePending(): PendingQueue {
-    const taken = this.pending;
-    this.pending = [];
-    return taken as unknown as PendingQueue;
+    return this.taken() as unknown as PendingQueue;
   }
 
   restorePending(taken: PendingQueue): void {
@@ -627,7 +636,10 @@ export class PolicyBackend implements Backend, SchemaAwareBackend, CountingBacke
   }
 
   private authorizeWrite(model: string, record: JsonObject, ctx: Context): void {
-    if (this.policy.write && !this.policy.write(model, this.authoritative(model, record), ctx)) {
+    // During an open window the legacy field is the authoritative copy (an older build may have handed the record to
+    // someone else through it alone), for this rule as for the read filter.
+    const mirrors = this.mirrors.get(model);
+    if (this.policy.write && !this.policy.write(model, mirrors ? authoritative(record, mirrors) : record, ctx)) {
       throw new PolicyError(`Write to "${model}" denied for the current context.`);
     }
   }

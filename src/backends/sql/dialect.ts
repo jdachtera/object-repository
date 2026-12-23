@@ -15,6 +15,7 @@ import type { FieldSpec } from "../../core/Backend.ts";
 import type { ExpressionNode } from "../../core/QueryPlan.ts";
 import type { JsonValue } from "../../core/types.ts";
 import type { AskedTerm } from "../../expressions/textSearch.ts";
+import { nestedDeeper, ValidationError } from "../../properties/schema.ts";
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -585,7 +586,7 @@ function postgres(types: Record<string, string>, collation?: SqlDialect["collati
       has: (column, path) => `((${column})::jsonb #> '{${path.join(",")}}') IS NOT NULL`,
       size: (column, length) => `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN jsonb_array_length((${column})::jsonb) END) = ${Number(length)}`,
       // `@>` of a one-element array: equal elements, type-exactly; the CASE keeps a non-array out.
-      contains: (column, value) => ({ sql: `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN (${column})::jsonb @> jsonb_build_array(CAST(? AS jsonb)) END)`, params: [JSON.stringify(value)] })
+      contains: (column, value) => ({ sql: `(CASE WHEN jsonb_typeof((${column})::jsonb) = 'array' THEN (${column})::jsonb @> jsonb_build_array(CAST(? AS jsonb)) END)`, params: [jsonText(value, dialect)] })
     },
     stringFn: (fn, operand, args) =>
       fn === "md5"
@@ -677,8 +678,8 @@ export const mysqlDialect: SqlDialect = {
   json: {
     has: (column, path) => `JSON_CONTAINS_PATH(${column}, 'one', '$.${path.join(".")}')`,
     size: (column, length) => `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_LENGTH(${column}) = ${Number(length)})`,
-    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [JSON.stringify(value)] }),
-    containsAny: (column, texts) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_OVERLAPS(${column}, CAST(? AS JSON)))`, params: [JSON.stringify(texts)] })
+    contains: (column, value) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND CAST(? AS JSON) MEMBER OF (${column}))`, params: [jsonText(value, mysqlDialect)] }),
+    containsAny: (column, texts) => ({ sql: `(JSON_TYPE(${column}) = 'ARRAY' AND JSON_OVERLAPS(${column}, CAST(? AS JSON)))`, params: [jsonText([...texts], mysqlDialect)] })
   },
   // `REPLACE` matches case-sensitively under any collation; `CHAR_LENGTH`/`SUBSTRING` count characters.
   stringFn: (fn, operand, args) =>
@@ -759,6 +760,27 @@ function pgSchema(name: string): string {
   return `U&"${[...name].map((char) => (/\w/.test(char) ? char : `\\+${char.codePointAt(0)!.toString(16).padStart(6, "0")}`)).join("")}"`;
 }
 
+/** How many levels of arrays and objects an engine reads in a JSON text. (Postgres reads more than JavaScript writes.) */
+const JSON_LEVELS: Partial<Record<SqlDialect["name"], number>> = { mysql: 100, sqlite: 1000 };
+
+/**
+ * `value` as JSON text for the engine's own JSON functions: what an `array()`, `embedded()` or overflow column
+ * holds, and what is compared with a value in one. An engine fails a statement over a text it can't read, whichever
+ * record was asked for, so one such text would keep every query from looking into the column. Half of a surrogate
+ * pair (what is left of a text cut inside an emoji) becomes U+FFFD, as in any text the drivers send; a value nested
+ * deeper than the engine reads is refused.
+ */
+export function jsonText(value: JsonValue, { name }: Pick<SqlDialect, "name">): string {
+  const levels = JSON_LEVELS[name];
+  if (levels !== undefined && nestedDeeper(value, levels)) {
+    const engine = name === "mysql" ? "MySQL" : "SQLite";
+    throw new ValidationError([{ message: `A value can't be nested deeper than ${levels} levels here: ${engine} reads no deeper JSON.` }]);
+  }
+  const text = JSON.stringify(value);
+  // `JSON.stringify` writes a whole pair as it is, and half of one as its escape. (`\\` first: an escaped backslash.)
+  return text.includes("\\ud") ? text.replace(/\\(?:\\|ud[89a-f][0-9a-f]{2})/g, (escape) => (escape === "\\\\" ? escape : "\ufffd")) : text;
+}
+
 /** Encode a stored value for its column. Scalars go in typed columns; JSON-ish fields are text. */
 export function encodeValue(type: string, value: JsonValue | undefined, dialect: SqlDialect): unknown {
   if (value === undefined || value === null) return null;
@@ -775,6 +797,7 @@ export function encodeValue(type: string, value: JsonValue | undefined, dialect:
       return typeof value === "string" ? value : JSON.stringify(value);
     case "array": // native array → JSON string
     case "embedded": // native subdocument → JSON string (queryable via a JSON extraction)
+      return jsonText(value, dialect);
     case "scalar": // custom stored type → JSON-encode so any JsonValue round-trips (and 5 ≠ "5");
       // a filter compares a comparand's encoding (`compileCompare`/`compileIn`), never the raw value
       return JSON.stringify(value);

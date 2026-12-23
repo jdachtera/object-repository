@@ -21,12 +21,12 @@ import type { JsonValue, SortKey } from "../../core/types.ts";
 import { nullsFirst } from "../../expressions/order.ts";
 import { bigintOfKey, isBigintKey } from "../../core/bigint.ts";
 import { decimalSpec, isDecimalKey } from "../../core/decimal.ts";
-import { OVERFLOW_COLUMN, encodeValue, type SqlDialect } from "./dialect.ts";
+import { OVERFLOW_COLUMN, encodeValue, jsonText, type SqlDialect } from "./dialect.ts";
 import { asciiLower } from "../../expressions/nodes.ts";
 import { hasNode, holdsData } from "../../expressions/names.ts";
 import { conjuncts } from "../util/scan.ts";
 import { formatVector, parseVector, vectorDimensions } from "../../core/vector.ts";
-import { arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
+import { applied, arithFragment, truncated, negFragment, concatFragment, coalesceFragment, compareFragment, nullability, numericOperand } from "./valueSql.ts";
 
 export interface SqlFrag {
   sql: string;
@@ -99,7 +99,7 @@ export function compileWhere(node: ExpressionNode, d: SqlDialect, columns?: Read
     case "and":
     case "or": {
       if (node.expressions.length === 0) return { sql: node.type === "and" ? "1=1" : "0=1", params: [] };
-      if (node.type === "and" && d.name !== "sqlite" && canFail(node)) return guarded(node, d, columns);
+      if (node.type === "and" && mayFail(node, d)) return guarded(node, d, columns);
       const { merged, others } = node.type === "or" ? textsInOneArray(node.expressions, d, columns) : { merged: [], others: node.expressions };
       const parts = [...merged, ...others.map((e) => compileWhere(e, d, columns))];
       if (parts.some((p) => p === null)) return null;
@@ -257,14 +257,34 @@ function hasHugeLiteral(node: unknown): boolean {
  * pattern, a case-insensitive match) doesn't turn the whole query into a read of the table: the
  * conditions beside it still narrow the read. `null` when nothing narrows it — an `or` with an
  * uncompilable branch, or a `not` around one, can't be widened safely except to "all".
+ *
+ * A condition that can fail is left out with it: the database would compute it on rows the uncompilable one
+ * leaves out, an access policy's read filter say, and its failure tell of them (see `guarded`).
  */
 export function supersetOf(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode | null {
-  if (node.type !== "and" && node.type !== "or") return compileWhere(node, d, columns) && node;
+  if (node.type === "and") {
+    const left = new Set(leftToMemory(node, d, columns));
+    const kept = conjuncts(node).flatMap((part) => {
+      if (!left.has(part)) return part;
+      return mayFail(part, d) ? [] : (supersetOf(part, d, columns) ?? []);
+    });
+    return kept.length ? { type: "and", expressions: kept } : null;
+  }
+  if (node.type !== "or") return compileWhere(node, d, columns) && node;
   const parts = node.expressions.map((e) => supersetOf(e, d, columns));
-  const kept = parts.filter((part): part is ExpressionNode => part !== null);
-  if (kept.length === 0 || (node.type === "or" && kept.length < parts.length)) return null;
-  return { type: node.type, expressions: kept };
+  if (!parts.length || parts.some((part) => part === null)) return null;
+  return { type: "or", expressions: parts as ExpressionNode[] };
 }
+
+/** The conditions of `node` that rows read by `supersetOf(node)` have yet to be held to. */
+export function leftToMemory(node: ExpressionNode, d: SqlDialect, columns?: ReadonlyMap<string, string>): ExpressionNode[] {
+  const parts = conjuncts(node);
+  const whole = new Set(parts.filter((part) => compileWhere(part, d, columns)));
+  return whole.size === parts.length ? [] : parts.filter((part) => !whole.has(part) || mayFail(part, d));
+}
+
+/** Whether `d`'s database can fail on a row over what `node` computes (`canFail`). SQLite never does. */
+export const mayFail = (node: ExpressionNode, d: SqlDialect): boolean => d.name !== "sqlite" && canFail(node);
 
 /** A scalar the JSON push-down can bind type-exactly (matches the reference's strict comparison). */
 function isJsonScalar(value: JsonValue): value is string | number | boolean {
@@ -340,7 +360,7 @@ function compileCompare(property: string, op: Comparator, value: JsonValue, d: S
     // (SQL NULL) or of another type matches; other comparators keep the scan fallback.
     if ((op !== "=" && op !== "!=") || !isJsonScalar(value)) return null;
     const equal = `${d.jsonExtract(json.column, json.path)} = ${d.jsonValue()}`;
-    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [JSON.stringify(value)] };
+    return { sql: op === "=" ? equal : `NOT COALESCE((${equal}), FALSE)`, params: [jsonText(value, d)] };
   }
   if (!TOP.test(property)) return null;
   // An array or subdocument column holds JSON text; ordering it would order the text, where the
@@ -429,7 +449,7 @@ function compileIn(kind: "in" | "nin", property: string, list: JsonValue[], d: S
     if (values.length === 0) return { sql: "0=1", params: [] };
     if (!values.every(isJsonScalar)) return null;
     const extract = d.jsonExtract(json.column, json.path);
-    const encoded = values.map((v) => JSON.stringify(v));
+    const encoded = values.map((v) => jsonText(v, d));
     if (d.anyOf && encoded.length > (d.inlineListMax ?? INLINE_LIST_MAX)) return d.anyOf(extract, encoded, "jsonb");
     return { sql: `${extract} IN (${encoded.map(() => d.jsonValue()).join(", ")})`, params: encoded };
   }
@@ -575,28 +595,19 @@ export function compileValue(node: ValueNode, d: SqlDialect, columns?: ReadonlyM
     case "fn": {
       const operand = value(node.operand);
       if (!operand) return null;
-      if (node.fn === "length" || node.fn === "substr" || node.fn === "replaceAll" || node.fn === "md5") {
+      const { fn } = node;
+      if (fn === "length" || fn === "substr" || fn === "replaceAll" || fn === "md5") {
         if (!textOperand(node.operand, columns)) return null;
-        const compiled = d.stringFn?.(node.fn, operand.sql, node.args ?? []);
-        if (!compiled) return null;
-        // The operand comes before the bound arguments, as often as it appears (SQLite tests its type).
-        const uses = compiled.sql.split(operand.sql).length - 1;
-        return { sql: compiled.sql, params: [...Array.from({ length: uses }, () => operand.params).flat(), ...compiled.params] };
+        return applied(operand, (sql) => d.stringFn?.(fn, sql, node.args ?? []));
       }
-      if (node.fn === "lower" || node.fn === "upper") {
-        const sql = d.caseFold?.(operand.sql, node.fn === "upper", textOperand(node.operand, columns));
-        if (!sql) return null;
-        // The operand may appear more than once in the folded SQL: bind its params for each.
-        const uses = sql.split(operand.sql).length - 1;
-        return { sql, params: Array.from({ length: uses }, () => operand.params).flat() };
+      if (fn === "lower" || fn === "upper") {
+        return applied(operand, (sql) => d.caseFold?.(sql, fn === "upper", textOperand(node.operand, columns)));
       }
       // Casting text differs per engine (SQLite reads '12abc' as 12, Postgres refuses it): only a value
       // already numeric on every row compiles; text casts run in memory.
       if (!numericOperand(node.operand, (path) => columns?.get(path))) return null;
-      if (node.fn === "toNumber") return operand;
-      const truncated = d.truncate(operand.sql);
-      const uses = truncated.split(operand.sql).length - 1;
-      return { sql: `(${truncated} + 0)`, params: Array.from({ length: uses }, () => operand.params).flat() };
+      if (fn === "toNumber") return operand;
+      return applied(operand, (sql) => `(${d.truncate(sql)} + 0)`);
     }
     default:
       return null; // datepart / datestring → scan fallback

@@ -15,7 +15,7 @@ import { BackendAdapter } from "./BackendAdapter.js";
 import { RemoteBackend } from "./RemoteBackend.js";
 import { InProcessTransport } from "./InProcessTransport.js";
 import { date, embedded, integer, text } from "../properties/factories.js";
-import { and, eq, gt, or } from "../expressions/index.js";
+import { and, endsWith, eq, gt, or, startsWith } from "../expressions/index.js";
 import { SYSTEM_CONTEXT, type Context, type JsonObject } from "../core/types.js";
 import type { Backend } from "../core/Backend.js";
 import type { ExpressionNode, QueryPlan } from "../core/QueryPlan.js";
@@ -149,6 +149,41 @@ describe("a guest is told nothing of a hidden field", () => {
     ];
   });
 
+  // A rule the store can't test leaves what else there is to the store: it then goes by records the rule keeps out.
+  onEveryEngine(engines, "nor by one beside a rule that is judged in memory", async (store) => {
+    const replies: unknown[] = [];
+    for (const rule of [startsWith("team", "A", { caseInsensitive: true }), startsWith("team", "Á", { fold: true }), or(eq("team", "a"), endsWith("name", "%_"))]) {
+      const { send } = await serve(store, [], { ...policy, read: (_model, ctx) => (ctx.identity ? rule : null) });
+      const large = { type: "arith", op: "*", operands: [field("n"), lit(1e15)] };
+      for (const computed of [large, { type: "arith", op: "&", operands: [large, lit(1)] }]) {
+        const where = { type: "expr", left: computed, comparator: ">=", right: lit(0) };
+        replies.push(
+          await send("count", query(where)),
+          await send("queryUuids", query({ type: "and", expressions: [compare("name", "Ada"), where] })),
+          await send("query", { plan: { ...query(where).plan, paging: { start: 0, end: 10 }, project: undefined } }),
+          byGroup(await send("aggregate", aggregate({ op: "count" }, byUser, where)))
+        );
+      }
+    }
+    expect(replies.slice(0, 2)).toEqual([2, ["u1"]]);
+    return replies;
+  });
+
+  // The value of a statement's every place is bound by its position: one too many before them, and the rule's own
+  // conditions are compared with what the guest wrote.
+  onEveryEngine(engines, "nor of a record it can't read, by a value bound in the place of another", async (store) => {
+    const { send } = await serve(store);
+    const swap = { type: "fn", fn: "replaceAll", operand: lit("-"), args: ["b", "b"] };
+    const labelled = { type: "concat", operands: [field("name"), swap] };
+    const reply = [
+      byGroup(await send("aggregate", aggregate({ op: "count" }, [labelled]))),
+      byGroup(await send("aggregate", aggregate({ op: "countDistinct", value: labelled }))),
+      await send("query", query({ type: "expr", left: swap, comparator: "=", right: lit("-") }, [{ property: "", expr: labelled, descending: true }]))
+    ];
+    expect(reply).toMatchObject([[{ key: ["Ada-"] }, { key: ["Bob-"] }], [{ key: ["u1"] }, { key: ["u2"] }], [{ name: "Bob" }, { name: "Ada" }]]);
+    return reply;
+  });
+
   onEveryEngine(engines, "nor can it take a part of one away", async (store) => {
     const { secured, users } = await serve(store);
     secured.save(MODEL, { uuid: "u1", name: "Ada L.", team: "a", n: 1 }, guest, ["name", "vault.key", "secret"]);
@@ -178,6 +213,17 @@ describe("a guest is told nothing of a hidden field", () => {
     expect(removed(await send("persist", removal(compare("name", "Ada"))))).toBe(0);
     expect(removed(await send("persist", removal({ ...compare("name", "Bob"), type: "compare", path: "secret" })))).toBe(1);
     return (await store.query(plan(everything), SYSTEM_CONTEXT)).map((row) => row.name);
+  });
+
+  // The database is free to compute the condition first, and does on Postgres where that is less work than to look
+  // for the uuids, of which there are several here, in a table it knows to be small.
+  onEveryEngine(engines, "nor of a record it can't read, by a removal's condition that fails over it", async (store) => {
+    const { send } = await serve(store);
+    await (store as Backend & { raw?(query: object, ctx: Context): Promise<unknown> }).raw?.({ sql: `ANALYZE "${MODEL}"` }, SYSTEM_CONTEXT).catch(() => {});
+    const negative = { type: "expr", left: { type: "arith", op: "*", operands: [field("n"), lit(1e15)] }, comparator: "<", right: lit(0) };
+    const uuids = ["u1", "u2", ...Array.from({ length: 5 }, (_, i) => `new${i}`)];
+    const removal = (unmet: string) => ({ saves: [], removes: uuids.map((uuid) => ({ model: MODEL, record: { uuid }, condition: 0 })), conditions: [{ where: negative, unmet }] });
+    return [await send("persist", removal("ignore")), await send("persist", removal("fail"))];
   });
 
   // `$$ROOT` is a document to Mongo, and a field like any other elsewhere.

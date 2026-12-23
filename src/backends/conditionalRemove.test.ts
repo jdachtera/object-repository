@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { onEveryEngine, useEngines, withD1, withReplicaSet } from "../testing/engines.testutil.js";
 import { InMemoryBackend } from "./memory/InMemoryBackend.js";
+import { SQLiteBackend } from "./sqlite/SQLiteBackend.js";
 import { HooksBackend } from "./decorators/HooksBackend.js";
 import { multiWriteBackend } from "./decorators/MultiWriteBackend.js";
 import { observe } from "./decorators/ObservabilityBackend.js";
@@ -24,6 +25,7 @@ import type { ExpressionNode } from "../core/QueryPlan.js";
 import type { Expression } from "../expressions/Expression.js";
 import type { WireRequest } from "../core/Transport.js";
 
+const { DatabaseSync } = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
 const engines = useEngines("crm_");
 withD1(engines);
 withReplicaSet(engines);
@@ -165,6 +167,19 @@ describe("a conditional removal through the layers", () => {
     const backend = new PolicyBackend(new InMemoryBackend(), { hide: () => ["tag"] });
     expect(() => backend.remove(model, { uuid: "i0" }, ctx, where)).toThrow(PolicyError);
     backend.remove(model, { uuid: "i0" }, ctx, node(lt("n", 3)));
+  });
+
+  it("is one statement for all that share the condition, under a policy too", async () => {
+    const db = new DatabaseSync(":memory:");
+    const prepare = db.prepare.bind(db);
+    const statements: string[] = [];
+    db.prepare = (sql: string) => (statements.push(sql), prepare(sql));
+    const backend = new PolicyBackend(new SQLiteBackend(db), { read: () => lt("n", 90), hide: () => ["owner"] });
+    await seed(backend, 80);
+    const [even, low] = [where, node(lt("n", 11))];
+    for (let i = 0; i < 80; i++) backend.remove(model, { uuid: `i${i}` }, ctx, i % 2 ? low : even);
+    expect((await backend.persist(ctx)).removed.length).toBe(2 + 5);
+    expect(statements.filter((sql) => sql.startsWith("DELETE"))).toHaveLength(2);
   });
 
   it("leaves a secondary of its own judgement, but for a flush the primary refused", async () => {

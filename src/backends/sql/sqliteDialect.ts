@@ -14,7 +14,7 @@
  * - A column can't change type in place: `alterColumnTypeSteps` rebuilds it (a new column, the values
  *   copied through its affinity, the old one dropped, the new one renamed).
  */
-import { columnDefs, isFoldKey, type IndexKey, type SqlDialect } from "./dialect.ts";
+import { columnDefs, isFoldKey, jsonText, type IndexKey, type SqlDialect } from "./dialect.ts";
 import { decimalSpec } from "../../core/decimal.ts";
 import { vectorDimensions } from "../../core/vector.ts";
 
@@ -74,7 +74,7 @@ export const sqliteDialect: SqlDialect = {
   jsonKey: (column, path) => jsonKeyPart({ column, path }),
   // One JSON parameter for a whole list, whatever its length. For a JSON path the values come encoded
   // (`compileIn`), and `->` yields the same JSON text, so the comparison stays type-exact.
-  anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(values)] }),
+  anyOf: (expr, values) => ({ sql: `${expr} IN (SELECT value FROM json_each(?))`, params: [jsonText([...values], sqliteDialect)] }),
   inlineListMax: 0,
   columnType: (type) => sqliteType(type),
   concat: (parts) => `(${parts.join(" || ")})`,
@@ -101,7 +101,7 @@ export const sqliteDialect: SqlDialect = {
     },
     containsAny: (column, texts) => ({
       sql: `(json_type(${column}) = 'array' AND EXISTS (SELECT 1 FROM json_each(${column}) WHERE type = 'text' AND value IN (SELECT value FROM json_each(?))))`,
-      params: [JSON.stringify(texts)]
+      params: [jsonText([...texts], sqliteDialect)]
     })
   },
   // `typeof` again: SQLite's `length(5)` is 1, and `substr`/`replace` take a number as its text.

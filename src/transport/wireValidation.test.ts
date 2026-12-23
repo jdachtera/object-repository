@@ -95,6 +95,18 @@ describe("BackendAdapter options form: writes are validated against the server's
     expect((await stored(store, "Post"))[0]).toMatchObject({ fromNewerBuild: 1 });
   });
 
+  it("refuses in a field the model doesn't declare what no declared one may hold either", async () => {
+    const { store, adapter } = server();
+    const nested = (levels: number): unknown => (levels ? [nested(levels - 1)] : 1);
+    for (const note of ["a\u0000b", { deep: ["a\u0000b"] }, { "a\u0000b": 1 }, nested(501)]) {
+      for (const record of [{ title: "Hi", note }, { title: "Hi", meta: { note } }]) {
+        expect([record, await persist(adapter, [{ model: "Post", record: { uuid: "p1", ...record } }])]).toMatchObject([record, { ok: false, error: { code: "VALIDATION_FAILED" } }]);
+      }
+    }
+    expect(await stored(store, "Post")).toEqual([]);
+    expect(await persist(adapter, [{ model: "Post", record: { uuid: "p1", title: "Hi", note: nested(400), meta: { note: nested(400) } } }])).toMatchObject({ ok: true });
+  });
+
   it("checks embedded relations against their own model", async () => {
     const store = new InMemoryBackend();
     const orm = new RepositoryManager({ backend: store });

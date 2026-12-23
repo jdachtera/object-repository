@@ -3,7 +3,7 @@ import { RESERVED_RECORD_FIELDS } from "../core/types.ts";
 import { applyDerived, isDerivedName, type DerivedField } from "../repository/derived.ts";
 import type { AnyProperty } from "../properties/infer.ts";
 import type { PropertyMap } from "../properties/infer.ts";
-import { ValidationError } from "../properties/schema.ts";
+import { jsonNulIssue, nestedDeeper, ValidationError } from "../properties/schema.ts";
 
 /** Looks up a model's declared properties by name (a `RepositoryManager`'s repositories). */
 export type ModelLookup = (model: string) => PropertyMap | undefined;
@@ -22,6 +22,12 @@ function refuse(model: string, path: (string | number)[], message: string): neve
 function isUuid(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\u0000");
 }
+
+/**
+ * How deep a client may nest a value. A store or a transport that comes to one nested too deep for it fails, and
+ * so does every read that has it among its records, whoever asks.
+ */
+const MAX_LEVELS = 500;
 
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -53,7 +59,8 @@ export function isFieldName(key: string): boolean {
  * - a computed field is refused (it is never stored);
  * - a field the model doesn't declare is kept, as a local save keeps it (two builds can share a store),
  *   unless it names a store's internals or can't be a plain field name (`.`, a leading `$` or `_`, NUL,
- *   or a name `Object.prototype` defines, such as `constructor` or `toString`).
+ *   or a name `Object.prototype` defines, such as `constructor` or `toString`), or holds NUL, which a declared one
+ *   can't either.
  */
 export function validateWireRecord(
   lookup: ModelLookup,
@@ -68,6 +75,7 @@ export function validateWireRecord(
   const properties = lookup(model);
   if (!properties) refuse(model, path, "this model is not defined on the server.");
   if (!isPlainObject(record)) refuse(model, path, "a record must be an object.");
+  if (!path.length && nestedDeeper(record, MAX_LEVELS + 1)) refuse(model, path, `a value can't be nested deeper than ${MAX_LEVELS} levels.`);
   const out: JsonObject = {};
   // Fields the model doesn't declare: kept apart and turned into an object with `Object.fromEntries`,
   // which defines each key as an own property, so no client-chosen name ever runs a prototype setter.
@@ -91,6 +99,8 @@ export function validateWireRecord(
     if (!isFieldName(key)) {
       refuse(model, [...path, key], "this field name is reserved or can't be written.");
     }
+    const issue = jsonNulIssue(value); // as in a declared field
+    if (issue) refuse(model, [...path, key], issue);
     undeclared.push([key, value as JsonValue]);
   }
   for (const [name, property] of Object.entries(properties) as [string, AnyProperty][]) {

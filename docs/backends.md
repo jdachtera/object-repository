@@ -121,9 +121,10 @@ const orm = new RepositoryManager({ backend: new PostgresBackend(new Pool({ conn
   - JSON tests (`exists`, `size`, `contains`);
   - an uncorrelated `existsIn` over two columns, as `EXISTS (…)`; `join` as one `JOIN`; `recurse` as one
     `WITH RECURSIVE`.
-  The rest runs in memory over the narrowed rows (see `onScan`). A `text` index is a GIN index over the
-  fields' `tsvector`, which `search(query, { index })` reads through (`language` picks the text search
-  configuration; `simple`, without stemming, by default). `nearest()` runs in the database where the
+  The rest runs in memory over the narrowed rows (see `onScan`). Beside such a condition, one that computes a
+  number runs there too: the database fails where it is out of range, on rows the other leaves out as well.
+  A `text` index is a GIN index over the fields' `tsvector`, which `search(query, { index })` reads through
+  (`language` picks the text search configuration; `simple`, without stemming, by default). `nearest()` runs in the database where the
   `vector` extension (pgvector 0.5 or later) is installed or can be created; a `vector` index is HNSW.
   Where the column still has another type than the field is declared with (`bigint`, say), neither index can
   be built: `onProvisionError` hears of it, and searches read the matching records until a migration has
@@ -181,7 +182,8 @@ const orm = new RepositoryManager({ backend: new MongoBackend(client.db("app"), 
 - **Writes:** a save of a loaded record sets the fields that changed. Any other save (a new instance over an
   existing uuid, a sync, a copy) replaces the document, except for its `_id`.
 - **Queries:** filters, sorts, paging, counts, aggregates and windows run as `find` or aggregation
-  pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to.
+  pipelines. A condition with no Mongo form is checked in memory over the rows the rest narrowed to, and so are
+  the computed ones beside it.
 - **Search:** a `text` index is Mongo's text index, which `search(query, { index })` reads through as
   `$text` (one text index per collection: a second declared one is searched the portable way). `nearest()`
   compares in the process. `$text` can't require several words, so each is searched for by itself, in one

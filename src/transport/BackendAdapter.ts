@@ -45,7 +45,15 @@ import { FeedSessions, type FeedResumeOptions, type FeedSubscription } from "./f
 export interface ModelSource {
   repository(
     model: string
-  ): { readonly properties: PropertyMap; readonly derived?: readonly DerivedField[]; readonly indexes?: readonly IndexSpec[] } | undefined;
+  ):
+    | {
+        readonly properties: PropertyMap;
+        readonly derived?: readonly DerivedField[];
+        readonly indexes?: readonly IndexSpec[];
+        /** Its renames whose compatibility window is open: the new field, and the old one that holds the value. */
+        readonly mirrors?: ReadonlyMap<string, string>;
+      }
+    | undefined;
 }
 
 /**
