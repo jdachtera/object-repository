@@ -89,6 +89,17 @@ async function seedAsync(backend: InMemoryBackend | PostgresBackend) {
   return people;
 }
 
+describe("a document from a request", () => {
+  it("is refused as a filter where it holds no conditions, which would match everything", () => {
+    for (const json of ["[]", "5", '""', "null", '[{"name":"Ann"}]']) expect(() => parseMongoFilter(JSON.parse(json)), json).toThrow("an object of conditions");
+    for (const json of ['{"$or":[5]}', '{"$and":[[]]}', '{"$nor":[""]}', '{"tags":{"$elemMatch":7}}']) expect(() => parseMongoFilter(JSON.parse(json)), json).toThrow("an object of conditions");
+  });
+
+  it("is refused where its only operator is none", () => {
+    expect(() => parseMongoFilter(JSON.parse('{"token":{"$options":"i"}}'))).toThrow('$options on field "token" needs a $regex');
+  });
+});
+
 describe("the same Mongo query runs identically on every backend", () => {
   const backends = (): Array<[string, InMemoryBackend | PostgresBackend]> => [
     ["in-memory", new InMemoryBackend()],
