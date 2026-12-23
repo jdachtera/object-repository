@@ -291,12 +291,13 @@ describe("transport review regressions", () => {
   });
 
   it("a feed passes over an event that isn't JSON, and doesn't ask for it again", async () => {
+    const last = `caf\u00e9/${"3".repeat(900)}`; // an application's own adapter may name its events as it likes
     const good = { model: "U", uuid: "good", kind: "saved" };
     const asked: Array<string | undefined> = [];
     const { impl } = fakeFetch((_url, init) => {
       asked.push((init.headers as Record<string, string>)["last-event-id"]);
-      const events = [`id: s.1\ndata: {"model":"U","uuid":\n\n`, `id: s.2\ndata: ${JSON.stringify(good)}\n\n`, "id: s.3\ndata: <html>\n\n"];
-      return new Response(events.join(""), { headers: { "content-type": "text/event-stream" } });
+      const events = [`id: s.1\ndata: {"model":"U","uuid":`, `id: s.2\ndata: ${JSON.stringify(good)}`, `id: ${last}\ndata: <html>`];
+      return new Response(events.map((event) => `${event}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
     });
     const seen: unknown[] = [];
     const transport = new HttpTransport("http://x", { fetch: impl, reconnect: { initialDelayMs: 5 } });
@@ -304,7 +305,7 @@ describe("transport review regressions", () => {
     await vi.waitFor(() => expect(asked.length).toBeGreaterThan(1));
     stop();
     expect(seen[0]).toEqual(good);
-    expect(asked.slice(0, 2)).toEqual([undefined, "s.3"]);
+    expect(asked.slice(0, 2)).toEqual([undefined, last]);
   });
 
   it.each(["\u015f.1", "s.\u0000", "x".repeat(20_000)])("an event id no request can carry (%#) doesn't end the feed", async (id) => {

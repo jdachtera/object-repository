@@ -205,7 +205,7 @@ export class HttpTransport implements Transport {
               deliverEvent(parsed(line.slice(5)), [onEvent]);
               // Also past one that can't be read: asked for again, it would come again. An id no header can hold
               // would fail every request from here on.
-              if (id && /^[\x20-\x7e]{1,200}$/.test(id)) feed.lastId = id;
+              if (id && /^[\x20-\x7e\x80-\xff]{1,1000}$/.test(id)) feed.lastId = id;
             }
           }
         }
