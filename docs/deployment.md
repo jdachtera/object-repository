@@ -219,7 +219,8 @@ app.patch("/posts/:id", async (req, res) => {
 - **A filter object is a program.** `where({ token: req.body.token })`, and any filter of `object-repository/compat/mongo`, takes
   `{ "$ne": "" }` for an operator, and matches some other record. Check that the value is a string (`z.string()`), or write
   `filter(eq("token", req.body.token))`, which takes any value for the value it is. So does a pipeline given to `orm.raw()`
-  on Mongo (`{ $eq: value }`); on SQL, values go into `params`.
+  on Mongo (`{ $eq: value }`); on SQL, values go into `params`. (An older mysql2 writes an object given there into the
+  statement as `column = value`: check it is none, or give the pool `stringifyObjects: true`.)
 - **Names from a list of yours.** A caller who may name the field of a `sort`, a `groupBy`, a filter or a `select` can read, or
   put in order, any field of the model.
 - **`page()`'s cursor holds the values of the sort keys** of the page's last record, as readable text. Sort by what the caller may
